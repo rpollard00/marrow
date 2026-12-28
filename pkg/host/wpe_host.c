@@ -784,8 +784,16 @@ static gboolean on_script_dialog(WebKitWebView *web_view, WebKitScriptDialog *di
         wv->pending_dialog = NULL;
     }
     wv->pending_dialog = webkit_script_dialog_ref(dialog);
+    WebKitScriptDialogType dtype = webkit_script_dialog_get_dialog_type(dialog);
     const char *msg = webkit_script_dialog_get_message(dialog);
-    bp_wv_push_ev(wv, BP_WEB_EV_SCRIPT_DIALOG, (int32_t)webkit_script_dialog_get_dialog_type(dialog), msg);
+    if (dtype == WEBKIT_SCRIPT_DIALOG_PROMPT) {
+        const char *def = webkit_script_dialog_prompt_get_default_text(dialog);
+        char *packed = g_strdup_printf("%s\x1f%s", msg ? msg : "", def ? def : "");
+        bp_wv_push_ev(wv, BP_WEB_EV_SCRIPT_DIALOG, (int32_t)dtype, packed);
+        g_free(packed);
+    } else {
+        bp_wv_push_ev(wv, BP_WEB_EV_SCRIPT_DIALOG, (int32_t)dtype, msg);
+    }
     return TRUE;
 }
 
@@ -831,11 +839,28 @@ static char *bp_unique_download_path(const char *suggested) {
     }
     g_free(cand);
 
-    const char *dot = strrchr(base, '.');
-    size_t stem_len = (dot && dot > base) ? (size_t)(dot - base) : strlen(base);
-    const char *ext = (dot && dot > base) ? dot : "";
-    for (uint32_t n = 1; n < 10000u; n++) {
-        char *fname = g_strdup_printf("%.*s (%u)%s", (int)stem_len, base, n, ext);
+    const char *ext = "";
+    size_t stem_len = strlen(base);
+    static const char *const k_multi_ext[] = { ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4" };
+    bool matched_multi = false;
+    for (size_t i = 0; i < sizeof(k_multi_ext) / sizeof(k_multi_ext[0]); i++) {
+        size_t elen = strlen(k_multi_ext[i]);
+        if (stem_len > elen && g_ascii_strcasecmp(base + stem_len - elen, k_multi_ext[i]) == 0) {
+            stem_len -= elen;
+            ext = base + stem_len;
+            matched_multi = true;
+            break;
+        }
+    }
+    if (!matched_multi) {
+        const char *dot = strrchr(base, '.');
+        if (dot && dot > base) {
+            stem_len = (size_t)(dot - base);
+            ext = dot;
+        }
+    }
+    for (uint32_t n = 2; n < 10000u; n++) {
+        char *fname = g_strdup_printf("%.*s %u%s", (int)stem_len, base, n, ext);
         cand = g_build_filename(dir, fname, NULL);
         g_free(fname);
         if (!g_file_test(cand, G_FILE_TEST_EXISTS)) {
@@ -891,8 +916,12 @@ static void on_dl_received_data(WebKitDownload *dl, guint64 data_length, gpointe
     uint32_t pct = (prog <= 0.0) ? 0u : (prog >= 1.0 ? 100u : (uint32_t)(prog * 100.0 + 0.5));
     if (pct != ctx->last_pct) {
         ctx->last_pct = pct;
-        char pbuf[32];
-        snprintf(pbuf, sizeof(pbuf), "%u", pct);
+        guint64 recvd = webkit_download_get_received_data_length(dl);
+        WebKitURIResponse *resp = webkit_download_get_response(dl);
+        guint64 total = resp ? webkit_uri_response_get_content_length(resp) : 0;
+        char pbuf[96];
+        snprintf(pbuf, sizeof(pbuf), "%u\t%llu\t%llu",
+                 pct, (unsigned long long)recvd, (unsigned long long)total);
         bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_PROGRESS, (int32_t)(ctx->id & 0x7FFFFFFFu), pbuf);
     }
 }

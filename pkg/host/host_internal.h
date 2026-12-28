@@ -172,6 +172,7 @@ _Static_assert(sizeof(BpHostEvent) == 24, "BpHostEvent size");
 #define BP_EV_DND_MOTION 103u
 #define BP_EV_DND_LEAVE  104u
 #define BP_EV_DND_DROP   105u
+#define BP_EV_LEAVE      106u
 
 #define BP_MOD_CMD       1u
 #define BP_MOD_SHIFT     2u
@@ -179,9 +180,11 @@ _Static_assert(sizeof(BpHostEvent) == 24, "BpHostEvent size");
 #define BP_MOD_CTRL      8u
 #define BP_MOD_REPEAT    16u
 #define BP_BUTTON_SHIFT  16u
-#define BP_BUTTON_LEFT   0u
-#define BP_BUTTON_RIGHT  1u
-#define BP_BUTTON_MIDDLE 2u
+#define BP_BUTTON_LEFT    0u
+#define BP_BUTTON_RIGHT   1u
+#define BP_BUTTON_MIDDLE  2u
+#define BP_BUTTON_BACK    3u
+#define BP_BUTTON_FORWARD 4u
 #define BP_WHEEL_PRECISE (1u << 22)
 
 #define BP_KEY_TAB       9

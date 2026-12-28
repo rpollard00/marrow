@@ -294,7 +294,10 @@ static void on_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, stru
     (void)p; (void)serial;
     BpWlDisplay *d = (BpWlDisplay *)data;
     bp_reset_scroll_frame(d);
-    if (d->pointer_focus && d->pointer_focus->surface == surf) d->pointer_focus = NULL;
+    if (d->pointer_focus && d->pointer_focus->surface == surf) {
+        bp_win_push_ev(d->pointer_focus, BP_EV_LEAVE, d->mods, 0, 0);
+        d->pointer_focus = NULL;
+    }
 }
 
 static void on_ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
@@ -314,7 +317,13 @@ static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uin
     BpWlDisplay *d = (BpWlDisplay *)data;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) d->last_button_serial = serial;
     if (!d->pointer_focus) return;
-    uint32_t btn = (button == 273) ? BP_BUTTON_RIGHT : ((button == 274) ? BP_BUTTON_MIDDLE : BP_BUTTON_LEFT);
+    uint32_t btn;
+    if (button == 272) btn = BP_BUTTON_LEFT;
+    else if (button == 273) btn = BP_BUTTON_RIGHT;
+    else if (button == 274) btn = BP_BUTTON_MIDDLE;
+    else if (button == 275) btn = BP_BUTTON_BACK;
+    else if (button == 276) btn = BP_BUTTON_FORWARD;
+    else return;
     uint32_t mods = d->mods | (btn << BP_BUTTON_SHIFT);
     bp_win_push_ev(d->pointer_focus,
                    state == WL_POINTER_BUTTON_STATE_PRESSED ? BP_EV_DOWN : BP_EV_UP,
@@ -1261,6 +1270,7 @@ uint64_t blood_host_window_open(uint32_t w_pt, uint32_t h_pt,
         return 0;
     }
     xdg_toplevel_add_listener(w->toplevel, &k_tl_listener, w);
+    xdg_toplevel_set_min_size(w->toplevel, 480, 360);
 
     if (d->deco_mgr) {
         w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(d->deco_mgr, w->toplevel);
