@@ -1,0 +1,1958 @@
+#include "host_internal.h"
+
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <gio/gio.h>
+#include <glib-object.h>
+#include <glib.h>
+#include <jsc/jsc.h>
+#include <libsoup/soup.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wpe/webkit.h>
+#include <wpe/wpe-platform.h>
+
+#define BP_MAX_WEBVIEWS         16u
+#define BP_MAX_MSG_QUEUE        128u
+#define BP_MAX_WEB_EVENTS       128u
+#define BP_MAX_SESSIONS         32u
+#define BP_MAX_ACTIVE_DOWNLOADS 32u
+
+typedef struct {
+    uint64_t wv_handle;
+    uint64_t id;
+    uint32_t last_pct;
+} BpDlCtx;
+
+typedef struct {
+    uint64_t id;
+    WebKitDownload *dl;
+    BpDlCtx *ctx;
+} BpActiveDownload;
+
+typedef struct {
+    char *json;
+    uint64_t doc_gen;
+} BpBridgeMsg;
+
+typedef struct {
+    uint32_t kind;
+    int32_t code;
+    uint64_t doc_gen;
+    char *text;
+} BpWebEv;
+
+typedef struct {
+    char *canonical_path;
+    WebKitNetworkSession *session;
+} BpSessionCache;
+
+struct BpWebView {
+    uint64_t handle;
+    WebKitWebView *web_view;
+    WPEView *wpe_view;
+    WPEToplevel *wpe_toplevel;
+    WebKitUserContentManager *ucm;
+    WebKitSettings *settings;
+    WebKitNetworkSession *session;
+    WebKitInputMethodContext *im_ctx;
+    GCancellable *cancellable;
+    char host_nonce[33];
+    char expected_origin[512];
+    char last_error[512];
+    uint64_t doc_gen;
+    uint32_t width_pt;
+    uint32_t height_pt;
+    double scale;
+    bool visible;
+    bool has_frame;
+    uint64_t dmabuf_frames;
+    uint64_t shm_frames;
+    uint64_t rejected_bridge_count;
+
+    WPEBuffer *pending_buf;
+    int pending_fence_fd;
+
+    BpVkTarget *target;
+    uint32_t ext_slot;
+
+    WebKitScriptDialog *pending_dialog;
+    WebKitFileChooserRequest *pending_chooser;
+    BpActiveDownload active_dls[BP_MAX_ACTIVE_DOWNLOADS];
+    uint64_t next_dl_id;
+
+    BpBridgeMsg msgs[BP_MAX_MSG_QUEUE];
+    uint32_t msg_head, msg_tail, msg_count;
+    BpWebEv events[BP_MAX_WEB_EVENTS];
+    uint32_t ev_head, ev_tail, ev_count;
+};
+
+typedef struct {
+    BpWebView *wv;
+    uint32_t gen;
+} BpWvSlot;
+
+static BpWvSlot g_webviews[BP_MAX_WEBVIEWS];
+static uint32_t g_wv_gen = 1;
+static BpSessionCache g_sessions[BP_MAX_SESSIONS];
+static uint32_t g_session_count = 0;
+
+static bool g_wpe_init_done = false;
+static bool g_wpe_force_shm = false;
+static WPEDisplay *g_wpe_display = NULL;
+static char g_wpe_render_node[128];
+static char g_wpe_primary_node[128];
+
+static bool bp_const_time_eq(const char *a, const char *b, size_t n) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static void bp_gen_nonce_hex(char out[33]) {
+    uint8_t raw[16] = {0};
+    if (getrandom(raw, sizeof(raw), 0) != (ssize_t)sizeof(raw)) {
+        uint64_t t = bp_now_ns();
+        memcpy(raw, &t, 8);
+        uint64_t p = (uint64_t)(uintptr_t)out ^ (t * 0x9E3779B97F4A7C15uLL);
+        memcpy(raw + 8, &p, 8);
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 16; i++) {
+        out[i * 2 + 0] = hex[raw[i] >> 4];
+        out[i * 2 + 1] = hex[raw[i] & 0xFu];
+    }
+    out[32] = '\0';
+}
+
+static void bp_wv_push_msg(BpWebView *wv, const char *json) {
+    if (!wv || !json) return;
+    if (wv->msg_count == BP_MAX_MSG_QUEUE) {
+        free(wv->msgs[wv->msg_head].json);
+        wv->msg_head = (wv->msg_head + 1u) % BP_MAX_MSG_QUEUE;
+        wv->msg_count--;
+    }
+    wv->msgs[wv->msg_tail] = (BpBridgeMsg){ .json = strdup(json), .doc_gen = wv->doc_gen };
+    wv->msg_tail = (wv->msg_tail + 1u) % BP_MAX_MSG_QUEUE;
+    wv->msg_count++;
+    bp_loop_wake();
+}
+
+static void bp_wv_push_ev(BpWebView *wv, uint32_t kind, int32_t code, const char *text) {
+    if (!wv) return;
+    if (wv->ev_count == BP_MAX_WEB_EVENTS) {
+        free(wv->events[wv->ev_head].text);
+        wv->ev_head = (wv->ev_head + 1u) % BP_MAX_WEB_EVENTS;
+        wv->ev_count--;
+    }
+    wv->events[wv->ev_tail] = (BpWebEv){
+        .kind = kind,
+        .code = code,
+        .doc_gen = wv->doc_gen,
+        .text = text ? strdup(text) : NULL,
+    };
+    wv->ev_tail = (wv->ev_tail + 1u) % BP_MAX_WEB_EVENTS;
+    wv->ev_count++;
+    bp_loop_wake();
+}
+
+static void bp_release_wpe_buffer_cb(void *ctx, void *wpe_buffer) {
+    WPEView *view = (WPEView *)ctx;
+    WPEBuffer *buf = (WPEBuffer *)wpe_buffer;
+    if (!buf) return;
+    if (view && WPE_IS_VIEW(view)) {
+        wpe_view_buffer_released(view, buf);
+    }
+    g_object_unref(buf);
+}
+
+#define BP_TYPE_TOPLEVEL (bp_wpe_toplevel_get_type())
+G_DECLARE_FINAL_TYPE(BpWpeToplevel, bp_wpe_toplevel, BP, WPE_TOPLEVEL, WPEToplevel)
+
+struct _BpWpeToplevel {
+    WPEToplevel parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE(BpWpeToplevel, bp_wpe_toplevel, WPE_TYPE_TOPLEVEL)
+
+static gboolean bp_toplevel_resize(WPEToplevel *tl, int width, int height) {
+    wpe_toplevel_resized(tl, width, height);
+    return TRUE;
+}
+
+static void bp_wpe_toplevel_class_init(BpWpeToplevelClass *klass) {
+    WPE_TOPLEVEL_CLASS(klass)->resize = bp_toplevel_resize;
+}
+
+static void bp_wpe_toplevel_init(BpWpeToplevel *self) { (void)self; }
+
+#define BP_TYPE_VIEW (bp_wpe_view_get_type())
+G_DECLARE_FINAL_TYPE(BpWpeView, bp_wpe_view, BP, WPE_VIEW, WPEView)
+
+struct _BpWpeView {
+    WPEView parent_instance;
+    BpWebView *owner;
+};
+
+G_DEFINE_FINAL_TYPE(BpWpeView, bp_wpe_view, WPE_TYPE_VIEW)
+
+static gboolean bp_view_can_be_mapped(WPEView *view) {
+    (void)view;
+    return TRUE;
+}
+
+static void bp_view_set_cursor_from_name(WPEView *view, const char *name) {
+    BpWpeView *self = BP_WPE_VIEW(view);
+    if (self->owner && name) bp_wv_push_ev(self->owner, BP_WEB_EV_CURSOR, 0, name);
+}
+
+static gboolean bp_view_render_buffer(WPEView *view,
+                                      WPEBuffer *buffer,
+                                      const WPERectangle *damage_rects,
+                                      guint n_damage_rects,
+                                      GError **error) {
+    (void)damage_rects;
+    (void)n_damage_rects;
+    (void)error;
+    BpWpeView *self = BP_WPE_VIEW(view);
+    BpWebView *wv = self->owner;
+    if (!wv) {
+        wpe_view_buffer_rendered(view, buffer);
+        wpe_view_buffer_released(view, buffer);
+        return TRUE;
+    }
+
+    int fence_fd = wpe_buffer_take_rendering_fence(buffer);
+    if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
+        wv->dmabuf_frames++;
+    } else if (WPE_IS_BUFFER_SHM(buffer)) {
+        wv->shm_frames++;
+    }
+    wv->has_frame = true;
+
+    if (wv->pending_buf) {
+        if (wv->pending_fence_fd >= 0) { close(wv->pending_fence_fd); wv->pending_fence_fd = -1; }
+        wpe_view_buffer_released(view, wv->pending_buf);
+        g_clear_object(&wv->pending_buf);
+    }
+    wv->pending_buf = g_object_ref(buffer);
+    wv->pending_fence_fd = fence_fd;
+
+    wpe_view_buffer_rendered(view, buffer);
+    bp_wv_push_ev(wv, BP_WEB_EV_FRAME, wpe_buffer_get_width(buffer), NULL);
+    return TRUE;
+}
+
+static void bp_wpe_view_class_init(BpWpeViewClass *klass) {
+    WPEViewClass *vc = WPE_VIEW_CLASS(klass);
+    vc->can_be_mapped = bp_view_can_be_mapped;
+    vc->render_buffer = bp_view_render_buffer;
+    vc->set_cursor_from_name = bp_view_set_cursor_from_name;
+}
+
+static void bp_wpe_view_init(BpWpeView *self) {
+    self->owner = NULL;
+}
+
+#define BP_TYPE_CLIPBOARD (bp_wpe_clipboard_get_type())
+G_DECLARE_FINAL_TYPE(BpWpeClipboard, bp_wpe_clipboard, BP, WPE_CLIPBOARD, WPEClipboard)
+
+struct _BpWpeClipboard {
+    WPEClipboard parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE(BpWpeClipboard, bp_wpe_clipboard, WPE_TYPE_CLIPBOARD)
+
+static GBytes *bp_clipboard_read(WPEClipboard *clipboard, const char *format) {
+    (void)clipboard;
+    if (!format) return NULL;
+    if (strcmp(format, "text/plain;charset=utf-8") != 0 && strcmp(format, "text/plain") != 0 &&
+        strcmp(format, "UTF8_STRING") != 0) {
+        return NULL;
+    }
+    uint8_t *buf = malloc(1024u * 1024u);
+    if (!buf) return NULL;
+    uint64_t n = blood_host_clipboard_get(buf, 1024u * 1024u);
+    if (n == 0) {
+        free(buf);
+        return NULL;
+    }
+    return g_bytes_new_take(buf, (gsize)n);
+}
+
+static void bp_clipboard_changed(WPEClipboard *clipboard, GPtrArray *formats,
+                                 gboolean is_local, WPEClipboardContent *content) {
+    if (WPE_CLIPBOARD_CLASS(bp_wpe_clipboard_parent_class)->changed) {
+        WPE_CLIPBOARD_CLASS(bp_wpe_clipboard_parent_class)->changed(clipboard, formats, is_local, content);
+    }
+    if (!is_local || !content) return;
+    const char *txt = wpe_clipboard_content_get_text(content);
+    if (txt) {
+        blood_host_clipboard_set((const uint8_t *)txt, (uint64_t)strlen(txt));
+        return;
+    }
+    GBytes *b = wpe_clipboard_content_get_bytes(content, "text/plain;charset=utf-8");
+    if (!b) b = wpe_clipboard_content_get_bytes(content, "text/plain");
+    if (b) {
+        gsize sz = 0;
+        const uint8_t *p = (const uint8_t *)g_bytes_get_data(b, &sz);
+        if (p && sz > 0) blood_host_clipboard_set(p, (uint64_t)sz);
+    }
+}
+
+static void bp_wpe_clipboard_class_init(BpWpeClipboardClass *klass) {
+    WPEClipboardClass *cc = WPE_CLIPBOARD_CLASS(klass);
+    cc->read = bp_clipboard_read;
+    cc->changed = bp_clipboard_changed;
+}
+
+static void bp_wpe_clipboard_init(BpWpeClipboard *self) { (void)self; }
+
+#define BP_TYPE_IM_CONTEXT (bp_im_context_get_type())
+G_DECLARE_FINAL_TYPE(BpImContext, bp_im_context, BP, IM_CONTEXT, WebKitInputMethodContext)
+
+struct _BpImContext {
+    WebKitInputMethodContext parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE(BpImContext, bp_im_context, WEBKIT_TYPE_INPUT_METHOD_CONTEXT)
+
+static void bp_im_context_class_init(BpImContextClass *klass) { (void)klass; }
+static void bp_im_context_init(BpImContext *self) { (void)self; }
+
+#define BP_TYPE_DISPLAY (bp_wpe_display_get_type())
+G_DECLARE_FINAL_TYPE(BpWpeDisplay, bp_wpe_display, BP, WPE_DISPLAY, WPEDisplay)
+
+struct _BpWpeDisplay {
+    WPEDisplay parent_instance;
+    WPEDRMDevice *drm_device;
+    WPEBufferFormats *formats;
+    WPEKeymap *keymap;
+    WPEClipboard *clipboard;
+};
+
+G_DEFINE_FINAL_TYPE(BpWpeDisplay, bp_wpe_display, WPE_TYPE_DISPLAY)
+
+static gboolean bp_display_connect(WPEDisplay *display, GError **error) {
+    BpWpeDisplay *self = BP_WPE_DISPLAY(display);
+    self->drm_device = wpe_drm_device_new(g_wpe_primary_node, g_wpe_render_node);
+    if (!self->drm_device) {
+        g_set_error(error, WPE_DISPLAY_ERROR, WPE_DISPLAY_ERROR_CONNECTION_FAILED,
+                    "wpe_drm_device_new(%s, %s) failed", g_wpe_primary_node, g_wpe_render_node);
+        return FALSE;
+    }
+
+    if (!g_wpe_force_shm) {
+        BpVkDevice *vk = bp_vk_device_get(g_wpe_render_node);
+        uint32_t count = 0;
+        const BpDrmFmtMod *fmts = bp_vk_device_dmabuf_formats(vk, &count);
+        if (fmts && count > 0) {
+            WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(self->drm_device);
+            wpe_buffer_formats_builder_append_group(builder, NULL, WPE_BUFFER_FORMAT_USAGE_RENDERING);
+            for (uint32_t i = 0; i < count; i++) {
+                wpe_buffer_formats_builder_append_format(builder, fmts[i].fourcc, fmts[i].modifier);
+            }
+            self->formats = wpe_buffer_formats_builder_end(builder);
+            wpe_buffer_formats_builder_unref(builder);
+        }
+    }
+
+    self->keymap = wpe_keymap_xkb_new();
+    self->clipboard = g_object_new(BP_TYPE_CLIPBOARD, "display", display, NULL);
+    return TRUE;
+}
+
+static WPEView *bp_display_create_view(WPEDisplay *display) {
+    WPEView *v = g_object_new(BP_TYPE_VIEW, "display", display, NULL);
+    wpe_view_resized(v, 640, 480);
+    return v;
+}
+
+static WPEToplevel *bp_display_create_toplevel(WPEDisplay *display, guint max_views) {
+    return g_object_new(BP_TYPE_TOPLEVEL, "display", display, "max-views", max_views, NULL);
+}
+
+static gpointer bp_display_get_egl_display(WPEDisplay *display, GError **error) {
+    (void)display; (void)error;
+    return NULL;
+}
+
+static WPEDRMDevice *bp_display_get_drm_device(WPEDisplay *display) {
+    return BP_WPE_DISPLAY(display)->drm_device;
+}
+
+static WPEBufferFormats *bp_display_get_preferred_buffer_formats(WPEDisplay *display) {
+    return g_wpe_force_shm ? NULL : BP_WPE_DISPLAY(display)->formats;
+}
+
+// Keep n_screens = 0 (proven requirement for libWPEWebKit 2.54.6 to avoid SIGABRT on load_uri).
+static guint bp_display_get_n_screens(WPEDisplay *display) { (void)display; return 0; }
+static WPEScreen *bp_display_get_screen(WPEDisplay *display, guint index) { (void)display; (void)index; return NULL; }
+
+static gboolean bp_display_use_explicit_sync(WPEDisplay *display) {
+    (void)display;
+    if (g_wpe_force_shm) return FALSE;
+    BpVkDevice *vk = bp_vk_device_get(g_wpe_render_node);
+    return bp_vk_device_supports_explicit_sync(vk) ? TRUE : FALSE;
+}
+
+static WPEKeymap *bp_display_get_keymap(WPEDisplay *display) {
+    return BP_WPE_DISPLAY(display)->keymap;
+}
+
+static WPEClipboard *bp_display_get_clipboard(WPEDisplay *display) {
+    return BP_WPE_DISPLAY(display)->clipboard;
+}
+
+static void bp_display_dispose(GObject *obj) {
+    BpWpeDisplay *self = BP_WPE_DISPLAY(obj);
+    g_clear_object(&self->formats);
+    g_clear_object(&self->keymap);
+    g_clear_object(&self->clipboard);
+    if (self->drm_device) {
+        wpe_drm_device_unref(self->drm_device);
+        self->drm_device = NULL;
+    }
+    G_OBJECT_CLASS(bp_wpe_display_parent_class)->dispose(obj);
+}
+
+static void bp_wpe_display_class_init(BpWpeDisplayClass *klass) {
+    G_OBJECT_CLASS(klass)->dispose = bp_display_dispose;
+    WPEDisplayClass *dc = WPE_DISPLAY_CLASS(klass);
+    dc->connect = bp_display_connect;
+    dc->create_view = bp_display_create_view;
+    dc->create_toplevel = bp_display_create_toplevel;
+    dc->get_egl_display = bp_display_get_egl_display;
+    dc->get_drm_device = bp_display_get_drm_device;
+    dc->get_preferred_buffer_formats = bp_display_get_preferred_buffer_formats;
+    dc->get_n_screens = bp_display_get_n_screens;
+    dc->get_screen = bp_display_get_screen;
+    dc->use_explicit_sync = bp_display_use_explicit_sync;
+    dc->get_keymap = bp_display_get_keymap;
+    dc->get_clipboard = bp_display_get_clipboard;
+}
+
+void bp_wpe_clipboard_notify_external(void) {
+    if (!g_wpe_display) return;
+    BpWpeDisplay *self = BP_WPE_DISPLAY(g_wpe_display);
+    if (!self->clipboard) return;
+    GPtrArray *fmts = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(fmts, g_strdup("text/plain;charset=utf-8"));
+    g_ptr_array_add(fmts, g_strdup("text/plain"));
+    WPEClipboardClass *cc = WPE_CLIPBOARD_GET_CLASS(self->clipboard);
+    if (cc && cc->changed) {
+        cc->changed(self->clipboard, fmts, FALSE, NULL);
+    }
+    g_ptr_array_unref(fmts);
+}
+
+static void bp_wpe_display_init(BpWpeDisplay *self) { (void)self; }
+
+bool bp_wpe_ensure_init(const char *render_node, bool force_shm) {
+    if (g_wpe_init_done) return g_wpe_display != NULL;
+    g_wpe_init_done = true;
+    g_wpe_force_shm = force_shm;
+
+    BpVkDevice *vk = bp_vk_device_get(render_node);
+    snprintf(g_wpe_render_node, sizeof(g_wpe_render_node), "%s",
+             render_node && render_node[0] ? render_node : bp_vk_device_render_node(vk));
+    snprintf(g_wpe_primary_node, sizeof(g_wpe_primary_node), "%s",
+             bp_vk_device_primary_node(vk));
+
+    g_wpe_display = g_object_new(BP_TYPE_DISPLAY, NULL);
+    GError *err = NULL;
+    if (!wpe_display_connect(g_wpe_display, &err)) {
+        fprintf(stderr, "[wpe] wpe_display_connect failed: %s\n", err ? err->message : "(null)");
+        if (err) g_error_free(err);
+        g_clear_object(&g_wpe_display);
+        return false;
+    }
+    wpe_display_set_primary(g_wpe_display);
+    return true;
+}
+
+void bp_wpe_shutdown(void) {
+    for (uint32_t i = 0; i < g_session_count; i++) {
+        free(g_sessions[i].canonical_path);
+        g_clear_object(&g_sessions[i].session);
+    }
+    g_session_count = 0;
+    if (g_wpe_display) {
+        BpWpeDisplay *self = BP_WPE_DISPLAY(g_wpe_display);
+        g_clear_object(&self->clipboard);
+    }
+    g_clear_object(&g_wpe_display);
+    g_wpe_init_done = false;
+}
+
+static WebKitNetworkSession *bp_get_or_create_session(const char *storage_dir) {
+    char data_dir[1024];
+    char cache_dir[1024];
+    char canon[1024];
+    if (storage_dir && storage_dir[0]) {
+        char *r = realpath(storage_dir, canon);
+        if (!r) snprintf(canon, sizeof(canon), "%s", storage_dir);
+    } else {
+        snprintf(canon, sizeof(canon), "/tmp/bloodpie-default-session");
+    }
+    for (uint32_t i = 0; i < g_session_count; i++) {
+        if (strcmp(g_sessions[i].canonical_path, canon) == 0 && g_sessions[i].session) {
+            return g_object_ref(g_sessions[i].session);
+        }
+    }
+    snprintf(data_dir, sizeof(data_dir), "%s/data", canon);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", canon);
+    g_mkdir_with_parents(data_dir, 0700);
+    g_mkdir_with_parents(cache_dir, 0700);
+    WebKitNetworkSession *sess = webkit_network_session_new(data_dir, cache_dir);
+    if (sess && g_session_count < BP_MAX_SESSIONS) {
+        g_sessions[g_session_count].canonical_path = strdup(canon);
+        g_sessions[g_session_count].session = g_object_ref(sess);
+        g_session_count++;
+    }
+    return sess;
+}
+
+static void on_bridge_message(WebKitUserContentManager *ucm, JSCValue *value, gpointer user_data) {
+    (void)ucm;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (!wv || !value || !jsc_value_is_object(value)) {
+        if (wv) { wv->rejected_bridge_count++; bp_wv_push_ev(wv, BP_WEB_EV_BRIDGE_REJECTED, 1, "non-object"); }
+        return;
+    }
+
+    JSCValue *nonce_v = jsc_value_object_get_property(value, "__bp_nonce");
+    JSCValue *origin_v = jsc_value_object_get_property(value, "__bp_origin");
+    JSCValue *payload_v = jsc_value_object_get_property(value, "__bp_payload");
+
+    bool ok = true;
+    const char *reason = NULL;
+    char *nonce_s = NULL;
+    char *origin_s = NULL;
+
+    if (!nonce_v || !jsc_value_is_string(nonce_v)) {
+        ok = false; reason = "missing-nonce";
+    } else {
+        nonce_s = jsc_value_to_string(nonce_v);
+        if (!nonce_s || strlen(nonce_s) != 32 || !bp_const_time_eq(nonce_s, wv->host_nonce, 32)) {
+            ok = false; reason = "bad-nonce";
+        }
+    }
+
+    if (ok && wv->expected_origin[0]) {
+        if (!origin_v || !jsc_value_is_string(origin_v)) {
+            ok = false; reason = "missing-origin";
+        } else {
+            origin_s = jsc_value_to_string(origin_v);
+            if (!origin_s || strcmp(origin_s, wv->expected_origin) != 0) {
+                ok = false; reason = "bad-origin";
+            }
+        }
+    }
+
+    if (ok && payload_v) {
+        char *payload_json = jsc_value_to_json(payload_v, 0);
+        if (payload_json) {
+            bp_wv_push_msg(wv, payload_json);
+            g_free(payload_json);
+        } else {
+            ok = false; reason = "unserializable-payload";
+        }
+    } else if (ok) {
+        ok = false; reason = "missing-payload";
+    }
+
+    if (!ok) {
+        wv->rejected_bridge_count++;
+        bp_wv_push_ev(wv, BP_WEB_EV_BRIDGE_REJECTED, 2, reason ? reason : "rejected");
+    }
+
+    g_free(nonce_s);
+    g_free(origin_s);
+    g_clear_object(&nonce_v);
+    g_clear_object(&origin_v);
+    g_clear_object(&payload_v);
+}
+
+static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpointer user_data) {
+    BpWebView *wv = (BpWebView *)user_data;
+    const char *uri = webkit_web_view_get_uri(web_view);
+    switch (event) {
+    case WEBKIT_LOAD_STARTED:
+        wv->doc_gen++;
+        bp_wv_push_ev(wv, BP_WEB_EV_LOAD_STARTED, 0, uri);
+        break;
+    case WEBKIT_LOAD_COMMITTED:
+        wv->doc_gen++;
+        bp_wv_push_ev(wv, BP_WEB_EV_LOAD_COMMITTED, 0, uri);
+        break;
+    case WEBKIT_LOAD_FINISHED:
+        bp_wv_push_ev(wv, BP_WEB_EV_LOAD_FINISHED, 0, uri);
+        break;
+    case WEBKIT_LOAD_REDIRECTED:
+        break;
+    }
+}
+
+static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event,
+                               const char *uri, GError *err, gpointer user_data) {
+    (void)web_view; (void)event; (void)uri;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (err && err->domain == WEBKIT_POLICY_ERROR &&
+        err->code == WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) {
+        return TRUE;
+    }
+    if (err && err->domain == WEBKIT_NETWORK_ERROR &&
+        err->code == WEBKIT_NETWORK_ERROR_CANCELLED) {
+        return TRUE;
+    }
+    snprintf(wv->last_error, sizeof(wv->last_error), "%s", err ? err->message : "load failed");
+    bp_wv_push_ev(wv, BP_WEB_EV_LOAD_FAILED, err ? err->code : -1, wv->last_error);
+    return FALSE;
+}
+
+static void on_title_changed(GObject *obj, GParamSpec *pspec, gpointer user_data) {
+    (void)pspec;
+    BpWebView *wv = (BpWebView *)user_data;
+    const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(obj));
+    if (title) bp_wv_push_ev(wv, BP_WEB_EV_TITLE, 0, title);
+}
+
+static void on_web_process_terminated(WebKitWebView *web_view,
+                                      WebKitWebProcessTerminationReason reason,
+                                      gpointer user_data) {
+    (void)web_view;
+    BpWebView *wv = (BpWebView *)user_data;
+    wv->doc_gen++;
+    bp_wv_push_ev(wv, BP_WEB_EV_CRASHED, (int32_t)reason, "terminated");
+}
+
+static bool bp_parse_origin(const char *uri, char *out, size_t out_cap) {
+    if (!uri || !out || out_cap == 0) return false;
+    GUri *u = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    if (!u) return false;
+    const char *scheme = g_uri_get_scheme(u);
+    const char *host = g_uri_get_host(u);
+    gint port = g_uri_get_port(u);
+    if (!scheme || !host || !host[0]) {
+        g_uri_unref(u);
+        return false;
+    }
+    char *lscheme = g_ascii_strdown(scheme, -1);
+    char *lhost = g_ascii_strdown(host, -1);
+    bool is_http = strcmp(lscheme, "http") == 0;
+    bool is_https = strcmp(lscheme, "https") == 0;
+    bool ok = false;
+    if (is_http || is_https) {
+        bool omit_port = (port < 0) || (is_http && port == 80) || (is_https && port == 443);
+        bool is_ipv6 = strchr(lhost, ':') != NULL;
+        int n;
+        if (omit_port) {
+            n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]" : "%s://%s", lscheme, lhost);
+        } else {
+            n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]:%d" : "%s://%s:%d", lscheme, lhost, (int)port);
+        }
+        ok = (n > 0 && (size_t)n < out_cap);
+    }
+    g_free(lscheme);
+    g_free(lhost);
+    g_uri_unref(u);
+    return ok;
+}
+
+static void bp_append_json_str(GString *gs, const char *s) {
+    g_string_append_c(gs, '"');
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        switch (*p) {
+        case '"':  g_string_append(gs, "\\\""); break;
+        case '\\': g_string_append(gs, "\\\\"); break;
+        case '\b': g_string_append(gs, "\\b"); break;
+        case '\f': g_string_append(gs, "\\f"); break;
+        case '\n': g_string_append(gs, "\\n"); break;
+        case '\r': g_string_append(gs, "\\r"); break;
+        case '\t': g_string_append(gs, "\\t"); break;
+        case '<':  g_string_append(gs, "\\u003c"); break;
+        case '>':  g_string_append(gs, "\\u003e"); break;
+        default:
+            if (*p < 0x20u) g_string_append_printf(gs, "\\u%04x", (unsigned)*p);
+            else g_string_append_c(gs, (char)*p);
+            break;
+        }
+    }
+    g_string_append_c(gs, '"');
+}
+
+static bool bp_uri_is_radius_forward(const char *uri) {
+    if (!uri) return false;
+    GUri *u = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    if (!u) return false;
+    const char *path = g_uri_get_path(u);
+    bool match = (path && strcmp(path, "/pi/forward") == 0);
+    g_uri_unref(u);
+    return match;
+}
+
+static gboolean on_decide_policy(WebKitWebView *web_view,
+                                 WebKitPolicyDecision *decision,
+                                 WebKitPolicyDecisionType type,
+                                 gpointer user_data) {
+    (void)web_view;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+        WebKitResponsePolicyDecision *rd = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        if (!webkit_response_policy_decision_is_mime_type_supported(rd)) {
+            webkit_policy_decision_download(decision);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nd);
+        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+        gboolean user_gest = action ? webkit_navigation_action_is_user_gesture(action) : FALSE;
+        if (user_gest && uri && uri[0]) bp_wv_push_ev(wv, BP_WEB_EV_NEW_WINDOW, 0, uri);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nd);
+        const char *frame_name = action ? webkit_navigation_action_get_frame_name(action) : NULL;
+        if (frame_name && frame_name[0] &&
+            strcmp(frame_name, "_top") != 0 && strcmp(frame_name, "_self") != 0) {
+            return FALSE;
+        }
+        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+        if (!uri || !uri[0]) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (strcmp(uri, "about:blank") == 0 ||
+            g_ascii_strncasecmp(uri, "blob:", 5) == 0 ||
+            g_ascii_strncasecmp(uri, "data:", 5) == 0) {
+            return FALSE;
+        }
+        gboolean user_gest = action ? webkit_navigation_action_is_user_gesture(action) : FALSE;
+        WebKitNavigationType nav_type = action ? webkit_navigation_action_get_navigation_type(action) : WEBKIT_NAVIGATION_TYPE_OTHER;
+        gboolean is_redirect = action ? webkit_navigation_action_is_redirect(action) : FALSE;
+        bool user_click = user_gest || (nav_type == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED);
+
+        if (g_ascii_strncasecmp(uri, "mailto:", 7) == 0) {
+            if (user_click) bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (g_ascii_strncasecmp(uri, "http://", 7) == 0 ||
+            g_ascii_strncasecmp(uri, "https://", 8) == 0) {
+            char uri_origin[512];
+            if (!bp_parse_origin(uri, uri_origin, sizeof(uri_origin))) {
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
+            if (wv->expected_origin[0]) {
+                char exp_origin[512];
+                if (!bp_parse_origin(wv->expected_origin, exp_origin, sizeof(exp_origin)) ||
+                    strcmp(uri_origin, exp_origin) != 0) {
+                    if (user_click || (is_redirect && bp_uri_is_radius_forward(uri))) {
+                        bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
+                    }
+                    webkit_policy_decision_ignore(decision);
+                    return TRUE;
+                }
+            }
+            return FALSE;
+        }
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, gpointer user_data) {
+    (void)web_view;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (wv->pending_dialog) {
+        webkit_script_dialog_close(wv->pending_dialog);
+        webkit_script_dialog_unref(wv->pending_dialog);
+        wv->pending_dialog = NULL;
+    }
+    wv->pending_dialog = webkit_script_dialog_ref(dialog);
+    const char *msg = webkit_script_dialog_get_message(dialog);
+    bp_wv_push_ev(wv, BP_WEB_EV_SCRIPT_DIALOG, (int32_t)webkit_script_dialog_get_dialog_type(dialog), msg);
+    return TRUE;
+}
+
+static gboolean on_run_file_chooser(WebKitWebView *web_view, WebKitFileChooserRequest *req, gpointer user_data) {
+    (void)web_view;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (wv->pending_chooser) {
+        webkit_file_chooser_request_cancel(wv->pending_chooser);
+        g_clear_object(&wv->pending_chooser);
+    }
+    wv->pending_chooser = g_object_ref(req);
+    bp_wv_push_ev(wv, BP_WEB_EV_FILE_CHOOSER, webkit_file_chooser_request_get_select_multiple(req) ? 1 : 0, NULL);
+    return TRUE;
+}
+
+static char *bp_unique_download_path(const char *suggested) {
+    const char *xdg_dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    char *owned_dir = NULL;
+    const char *dir = xdg_dl;
+    if (!dir || !dir[0]) {
+        const char *home = g_get_home_dir();
+        if (home && home[0]) {
+            owned_dir = g_build_filename(home, "Downloads", NULL);
+            dir = owned_dir;
+        } else {
+            dir = "/tmp";
+        }
+    }
+    g_mkdir_with_parents(dir, 0755);
+
+    const char *base = suggested ? suggested : "download";
+    const char *slash = strrchr(base, '/');
+    if (slash) base = slash + 1;
+    const char *bslash = strrchr(base, '\\');
+    if (bslash) base = bslash + 1;
+    while (*base == '.') base++;
+    if (!base[0]) base = "download";
+
+    char *cand = g_build_filename(dir, base, NULL);
+    if (!g_file_test(cand, G_FILE_TEST_EXISTS)) {
+        g_free(owned_dir);
+        return cand;
+    }
+    g_free(cand);
+
+    const char *dot = strrchr(base, '.');
+    size_t stem_len = (dot && dot > base) ? (size_t)(dot - base) : strlen(base);
+    const char *ext = (dot && dot > base) ? dot : "";
+    for (uint32_t n = 1; n < 10000u; n++) {
+        char *fname = g_strdup_printf("%.*s (%u)%s", (int)stem_len, base, n, ext);
+        cand = g_build_filename(dir, fname, NULL);
+        g_free(fname);
+        if (!g_file_test(cand, G_FILE_TEST_EXISTS)) {
+            g_free(owned_dir);
+            return cand;
+        }
+        g_free(cand);
+    }
+    cand = g_build_filename(dir, base, NULL);
+    g_free(owned_dir);
+    return cand;
+}
+
+static void bp_remove_active_dl(BpWebView *wv, uint64_t id) {
+    if (!wv) return;
+    for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
+        if (wv->active_dls[i].id == id) {
+            if (wv->active_dls[i].dl && wv->active_dls[i].ctx) {
+                g_signal_handlers_disconnect_by_data(wv->active_dls[i].dl, wv->active_dls[i].ctx);
+            }
+            g_clear_object(&wv->active_dls[i].dl);
+            free(wv->active_dls[i].ctx);
+            wv->active_dls[i].ctx = NULL;
+            wv->active_dls[i].id = 0;
+            return;
+        }
+    }
+}
+
+static gboolean on_dl_decide_destination(WebKitDownload *dl, const gchar *suggested_filename, gpointer user_data) {
+    BpDlCtx *ctx = (BpDlCtx *)user_data;
+    if (!ctx) return FALSE;
+    const char *name = (suggested_filename && suggested_filename[0]) ? suggested_filename : "download";
+    char *dest = bp_unique_download_path(name);
+    webkit_download_set_destination(dl, dest);
+    BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
+    if (wv) {
+        char *info = g_strdup_printf("%s\t%s", name, dest);
+        bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_START, (int32_t)(ctx->id & 0x7FFFFFFFu), info);
+        g_free(info);
+    }
+    g_free(dest);
+    return TRUE;
+}
+
+static void on_dl_received_data(WebKitDownload *dl, guint64 data_length, gpointer user_data) {
+    (void)data_length;
+    BpDlCtx *ctx = (BpDlCtx *)user_data;
+    if (!ctx) return;
+    BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
+    if (!wv) return;
+    double prog = webkit_download_get_estimated_progress(dl);
+    uint32_t pct = (prog <= 0.0) ? 0u : (prog >= 1.0 ? 100u : (uint32_t)(prog * 100.0 + 0.5));
+    if (pct != ctx->last_pct) {
+        ctx->last_pct = pct;
+        char pbuf[32];
+        snprintf(pbuf, sizeof(pbuf), "%u", pct);
+        bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_PROGRESS, (int32_t)(ctx->id & 0x7FFFFFFFu), pbuf);
+    }
+}
+
+static void on_dl_finished(WebKitDownload *dl, gpointer user_data) {
+    BpDlCtx *ctx = (BpDlCtx *)user_data;
+    if (!ctx) return;
+    BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
+    uint64_t id = ctx->id;
+    if (!wv) return;
+    const char *dest = webkit_download_get_destination(dl);
+    bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_DONE, (int32_t)(id & 0x7FFFFFFFu), dest);
+    bp_remove_active_dl(wv, id);
+}
+
+static void on_dl_failed(WebKitDownload *dl, GError *err, gpointer user_data) {
+    (void)dl;
+    BpDlCtx *ctx = (BpDlCtx *)user_data;
+    if (!ctx) return;
+    BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
+    uint64_t id = ctx->id;
+    if (!wv) return;
+    bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_FAIL, (int32_t)(id & 0x7FFFFFFFu), err ? err->message : "download failed");
+    bp_remove_active_dl(wv, id);
+}
+
+static void on_download_started(WebKitNetworkSession *session, WebKitDownload *dl, gpointer user_data) {
+    (void)session;
+    BpWebView *wv = (BpWebView *)user_data;
+    if (!wv) return;
+    uint64_t id = ++wv->next_dl_id;
+
+    WebKitURIResponse *resp = webkit_download_get_response(dl);
+    const char *suggested = resp ? webkit_uri_response_get_suggested_filename(resp) : NULL;
+    WebKitURIRequest *req = webkit_download_get_request(dl);
+    const char *req_uri = req ? webkit_uri_request_get_uri(req) : NULL;
+    if (!suggested || !suggested[0]) {
+        if (req_uri) {
+            const char *sl = strrchr(req_uri, '/');
+            suggested = (sl && sl[1]) ? sl + 1 : "download";
+        } else {
+            suggested = "download";
+        }
+    }
+    const char *existing_dest = webkit_download_get_destination(dl);
+    char *default_dest = NULL;
+    if (!existing_dest || !existing_dest[0]) {
+        default_dest = bp_unique_download_path(suggested);
+        webkit_download_set_destination(dl, default_dest);
+        existing_dest = default_dest;
+    }
+
+    for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
+        if (wv->active_dls[i].id == 0) {
+            BpDlCtx *ctx = calloc(1, sizeof(*ctx));
+            if (ctx) {
+                ctx->wv_handle = wv->handle;
+                ctx->id = id;
+                ctx->last_pct = UINT32_MAX;
+                wv->active_dls[i].id = id;
+                wv->active_dls[i].dl = g_object_ref(dl);
+                wv->active_dls[i].ctx = ctx;
+                g_signal_connect(dl, "decide-destination", G_CALLBACK(on_dl_decide_destination), ctx);
+                g_signal_connect(dl, "received-data", G_CALLBACK(on_dl_received_data), ctx);
+                g_signal_connect(dl, "finished", G_CALLBACK(on_dl_finished), ctx);
+                g_signal_connect(dl, "failed", G_CALLBACK(on_dl_failed), ctx);
+            }
+            break;
+        }
+    }
+    char *info = g_strdup_printf("%s\t%s", suggested, existing_dest ? existing_dest : "");
+    bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_START, (int32_t)(id & 0x7FFFFFFFu), info);
+    g_free(info);
+    g_free(default_dest);
+}
+
+static void on_eval_js_done(GObject *source, GAsyncResult *res, gpointer user_data) {
+    (void)user_data;
+    GError *err = NULL;
+    JSCValue *val = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), res, &err);
+    if (err) g_error_free(err);
+    g_clear_object(&val);
+}
+
+typedef struct {
+    uint64_t wv_handle;
+    uint64_t doc_gen;
+    uint64_t req_id;
+} BpAsyncJsCtx;
+
+static void on_call_async_js_done(GObject *source, GAsyncResult *res, gpointer user_data) {
+    BpAsyncJsCtx *ctx = (BpAsyncJsCtx *)user_data;
+    GError *err = NULL;
+    JSCValue *val = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(source), res, &err);
+    BpWebView *wv = ctx ? bp_wpe_get_ptr(ctx->wv_handle) : NULL;
+    if (wv && wv->doc_gen == ctx->doc_gen) {
+        if (err) {
+            if (!g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+                bp_wv_push_ev(wv, BP_WEB_EV_ASYNC_JS_DONE, -(int32_t)(ctx->req_id & 0x7FFFFFFF), err->message);
+            }
+        } else if (val) {
+            char *json = jsc_value_to_json(val, 0);
+            bp_wv_push_ev(wv, BP_WEB_EV_ASYNC_JS_DONE, (int32_t)(ctx->req_id & 0x7FFFFFFF), json ? json : "null");
+            g_free(json);
+        } else {
+            bp_wv_push_ev(wv, BP_WEB_EV_ASYNC_JS_DONE, (int32_t)(ctx->req_id & 0x7FFFFFFF), "null");
+        }
+    }
+    if (err) g_error_free(err);
+    g_clear_object(&val);
+    free(ctx);
+}
+
+bool bp_wpe_attach_target(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot) {
+    if (!wv) return false;
+    wv->target = tgt;
+    wv->ext_slot = ext_slot;
+    return true;
+}
+
+void bp_wpe_detach_target(BpWebView *wv, BpVkTarget *tgt) {
+    if (!wv) return;
+    if (!tgt || wv->target == tgt) {
+        wv->target = NULL;
+        wv->ext_slot = 0;
+    }
+}
+
+bool bp_wpe_composite_latest(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot, uint32_t *out_flags) {
+    if (!wv || !tgt || ext_slot < 1 || ext_slot > BP_MAX_EXTERNAL) return false;
+    if (!wv->pending_buf) return false;
+
+    WPEBuffer *buf = wv->pending_buf;
+    int fence_fd = wv->pending_fence_fd;
+    wv->pending_buf = NULL;
+    wv->pending_fence_fd = -1;
+
+    uint32_t w = (uint32_t)wpe_buffer_get_width(buf);
+    uint32_t h = (uint32_t)wpe_buffer_get_height(buf);
+    bool ok = false;
+
+    if (WPE_IS_BUFFER_DMA_BUF(buf)) {
+        WPEBufferDMABuf *dmabuf = WPE_BUFFER_DMA_BUF(buf);
+        uint32_t fourcc = wpe_buffer_dma_buf_get_format(dmabuf);
+        uint64_t mod = wpe_buffer_dma_buf_get_modifier(dmabuf);
+        uint32_t n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
+        int fds[4] = { -1, -1, -1, -1 };
+        uint32_t offsets[4] = {0}, strides[4] = {0};
+        for (uint32_t i = 0; i < n_planes && i < 4; i++) {
+            fds[i] = wpe_buffer_dma_buf_get_fd(dmabuf, i);
+            offsets[i] = wpe_buffer_dma_buf_get_offset(dmabuf, i);
+            strides[i] = wpe_buffer_dma_buf_get_stride(dmabuf, i);
+        }
+        ok = bp_vk_target_import_dmabuf(tgt, ext_slot, w, h, fourcc, mod, n_planes, fds, offsets, strides,
+                                        fence_fd, buf, bp_release_wpe_buffer_cb, wv->wpe_view, out_flags);
+        if (!ok) {
+            if (fence_fd >= 0) close(fence_fd);
+            wpe_view_buffer_released(wv->wpe_view, buf);
+            g_object_unref(buf);
+        }
+    } else if (WPE_IS_BUFFER_SHM(buf)) {
+        if (fence_fd >= 0) close(fence_fd);
+        WPEBufferSHM *shm = WPE_BUFFER_SHM(buf);
+        GBytes *bytes = wpe_buffer_shm_get_data(shm);
+        gsize len = 0;
+        const uint8_t *px = bytes ? (const uint8_t *)g_bytes_get_data(bytes, &len) : NULL;
+        uint32_t stride = wpe_buffer_shm_get_stride(shm);
+        WPEPixelFormat pfmt = wpe_buffer_shm_get_format(shm);
+        bool is_bgra = (pfmt == WPE_PIXEL_FORMAT_ARGB8888);
+        if (px && len >= (gsize)stride * h) {
+            ok = bp_vk_target_upload_external_shm(tgt, ext_slot, w, h, stride, is_bgra, false,
+                                                  px, buf, bp_release_wpe_buffer_cb, wv->wpe_view, out_flags);
+        }
+        if (!ok) {
+            wpe_view_buffer_released(wv->wpe_view, buf);
+            g_object_unref(buf);
+        }
+    } else {
+        if (fence_fd >= 0) close(fence_fd);
+        wpe_view_buffer_released(wv->wpe_view, buf);
+        g_object_unref(buf);
+    }
+    return ok;
+}
+
+static uint64_t bp_wv_pack(uint32_t idx, uint32_t gen) { return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u); }
+
+BpWebView *bp_wpe_get_ptr(uint64_t h) {
+    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu) - 1u;
+    uint32_t gen = (uint32_t)(h >> 32);
+    if (h == 0 || idx >= BP_MAX_WEBVIEWS || g_webviews[idx].gen != gen) return NULL;
+    return g_webviews[idx].wv;
+}
+
+uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_len,
+                                 uint32_t w_pt, uint32_t h_pt, double scale,
+                                 const uint8_t *expected_origin, uint64_t origin_len,
+                                 uint32_t force_shm) {
+    if (!bp_wpe_ensure_init(NULL, force_shm != 0)) return 0;
+
+    BpWebView *wv = calloc(1, sizeof(*wv));
+    if (!wv) return 0;
+    wv->pending_fence_fd = -1;
+    wv->width_pt = w_pt ? w_pt : 640;
+    wv->height_pt = h_pt ? h_pt : 480;
+    wv->scale = scale >= 0.25 ? scale : 1.0;
+    wv->doc_gen = 1;
+    wv->cancellable = g_cancellable_new();
+    bp_gen_nonce_hex(wv->host_nonce);
+
+    if (expected_origin && origin_len > 0 && origin_len < sizeof(wv->expected_origin)) {
+        memcpy(wv->expected_origin, expected_origin, origin_len);
+        wv->expected_origin[origin_len] = '\0';
+    }
+
+    char stor_c[512] = {0};
+    if (storage_dir && storage_len > 0 && storage_len < sizeof(stor_c)) {
+        memcpy(stor_c, storage_dir, storage_len);
+        stor_c[storage_len] = '\0';
+    }
+    wv->session = bp_get_or_create_session(stor_c);
+    g_signal_connect(wv->session, "download-started", G_CALLBACK(on_download_started), wv);
+
+    wv->ucm = webkit_user_content_manager_new();
+    g_signal_connect(wv->ucm, "script-message-received::__bloodpie_bridge", G_CALLBACK(on_bridge_message), wv);
+    webkit_user_content_manager_register_script_message_handler(wv->ucm, "__bloodpie_bridge", NULL);
+
+    char script_src[1024];
+    snprintf(script_src, sizeof(script_src),
+             "(() => {"
+             "  if (window !== window.top) return;"
+             "  const _h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__bloodpie_bridge;"
+             "  if (!_h) return;"
+             "  const _bpSend = _h.postMessage.bind(_h);"
+             "  const _bpNonce = '%s';"
+             "  const piHost = Object.freeze({"
+             "    postMessage(msg) {"
+             "      if (window !== window.top) return;"
+             "      _bpSend({ __bp_nonce: _bpNonce, __bp_origin: location.origin, __bp_payload: msg });"
+             "    }"
+             "  });"
+             "  try {"
+             "    Object.defineProperty(window.webkit.messageHandlers, 'piHost', {"
+             "      value: piHost, writable: false, configurable: false, enumerable: true"
+             "    });"
+             "  } catch (_) {"
+             "    window.webkit.messageHandlers.piHost = piHost;"
+             "  }"
+             "})();",
+             wv->host_nonce);
+    WebKitUserScript *us = webkit_user_script_new(
+        script_src,
+        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+        NULL, NULL);
+    webkit_user_content_manager_add_script(wv->ucm, us);
+    webkit_user_script_unref(us);
+
+    wv->settings = webkit_settings_new();
+    webkit_settings_set_enable_developer_extras(wv->settings, TRUE);
+    webkit_settings_set_enable_write_console_messages_to_stdout(wv->settings, TRUE);
+
+    wv->web_view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
+                                "display", g_wpe_display,
+                                "network-session", wv->session,
+                                "user-content-manager", wv->ucm,
+                                "settings", wv->settings,
+                                NULL);
+    wv->im_ctx = g_object_new(BP_TYPE_IM_CONTEXT, NULL);
+    webkit_web_view_set_input_method_context(wv->web_view, wv->im_ctx);
+    wv->wpe_view = webkit_web_view_get_wpe_view(wv->web_view);
+    if (wv->wpe_view) {
+        BP_WPE_VIEW(wv->wpe_view)->owner = wv;
+        wv->wpe_toplevel = wpe_view_get_toplevel(wv->wpe_view);
+        if (wv->wpe_toplevel) {
+            wpe_toplevel_resize(wv->wpe_toplevel, (int)wv->width_pt, (int)wv->height_pt);
+            wpe_toplevel_scale_changed(wv->wpe_toplevel, wv->scale);
+        }
+        wpe_view_resized(wv->wpe_view, (int)wv->width_pt, (int)wv->height_pt);
+        wpe_view_map(wv->wpe_view);
+        wpe_view_set_visible(wv->wpe_view, TRUE);
+        wv->visible = true;
+    }
+
+    g_signal_connect(wv->web_view, "load-changed", G_CALLBACK(on_load_changed), wv);
+    g_signal_connect(wv->web_view, "load-failed", G_CALLBACK(on_load_failed), wv);
+    g_signal_connect(wv->web_view, "notify::title", G_CALLBACK(on_title_changed), wv);
+    g_signal_connect(wv->web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), wv);
+    g_signal_connect(wv->web_view, "decide-policy", G_CALLBACK(on_decide_policy), wv);
+    g_signal_connect(wv->web_view, "script-dialog", G_CALLBACK(on_script_dialog), wv);
+    g_signal_connect(wv->web_view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), wv);
+
+    for (uint32_t i = 0; i < BP_MAX_WEBVIEWS; i++) {
+        if (!g_webviews[i].wv) {
+            g_webviews[i].wv = wv;
+            g_webviews[i].gen = g_wv_gen++;
+            if (g_wv_gen == 0) g_wv_gen = 1;
+            wv->handle = bp_wv_pack(i, g_webviews[i].gen);
+            return wv->handle;
+        }
+    }
+    if (wv->wpe_view) BP_WPE_VIEW(wv->wpe_view)->owner = NULL;
+    if (wv->web_view) {
+        g_signal_handlers_disconnect_by_data(wv->web_view, wv);
+        webkit_web_view_set_input_method_context(wv->web_view, NULL);
+    }
+    if (wv->ucm) g_signal_handlers_disconnect_by_data(wv->ucm, wv);
+    if (wv->session) g_signal_handlers_disconnect_by_data(wv->session, wv);
+    g_clear_object(&wv->cancellable);
+    g_clear_object(&wv->im_ctx);
+    g_clear_object(&wv->web_view);
+    g_clear_object(&wv->settings);
+    g_clear_object(&wv->ucm);
+    g_clear_object(&wv->session);
+    free(wv);
+    return 0;
+}
+
+void blood_host_webview_close(uint64_t h) {
+    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu) - 1u;
+    uint32_t gen = (uint32_t)(h >> 32);
+    if (h == 0 || idx >= BP_MAX_WEBVIEWS || g_webviews[idx].gen != gen) return;
+    BpWebView *wv = g_webviews[idx].wv;
+    g_webviews[idx].wv = NULL;
+    g_webviews[idx].gen = 0;
+
+    wv->doc_gen++;
+    if (wv->cancellable) {
+        g_cancellable_cancel(wv->cancellable);
+        g_clear_object(&wv->cancellable);
+    }
+    if (wv->target) {
+        uint32_t slot = wv->ext_slot;
+        BpVkTarget *tgt = wv->target;
+        wv->target = NULL;
+        bp_vk_target_attach_webview(tgt, NULL, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+        if (slot >= 1 && slot <= BP_MAX_EXTERNAL) {
+            bp_vk_target_release_external_sync(tgt, slot);
+        }
+    }
+    if (wv->pending_fence_fd >= 0) { close(wv->pending_fence_fd); wv->pending_fence_fd = -1; }
+    if (wv->pending_buf) {
+        if (wv->wpe_view) wpe_view_buffer_released(wv->wpe_view, wv->pending_buf);
+        g_clear_object(&wv->pending_buf);
+    }
+    if (wv->pending_dialog) {
+        webkit_script_dialog_close(wv->pending_dialog);
+        webkit_script_dialog_unref(wv->pending_dialog);
+        wv->pending_dialog = NULL;
+    }
+    if (wv->pending_chooser) {
+        webkit_file_chooser_request_cancel(wv->pending_chooser);
+        g_clear_object(&wv->pending_chooser);
+    }
+    for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
+        if (wv->active_dls[i].dl && wv->active_dls[i].ctx) {
+            g_signal_handlers_disconnect_by_data(wv->active_dls[i].dl, wv->active_dls[i].ctx);
+        }
+        g_clear_object(&wv->active_dls[i].dl);
+        free(wv->active_dls[i].ctx);
+        wv->active_dls[i].ctx = NULL;
+        wv->active_dls[i].id = 0;
+    }
+    if (wv->wpe_view) BP_WPE_VIEW(wv->wpe_view)->owner = NULL;
+    if (wv->web_view) {
+        g_signal_handlers_disconnect_by_data(wv->web_view, wv);
+        webkit_web_view_set_input_method_context(wv->web_view, NULL);
+    }
+    if (wv->ucm) g_signal_handlers_disconnect_by_data(wv->ucm, wv);
+    if (wv->session) g_signal_handlers_disconnect_by_data(wv->session, wv);
+    g_clear_object(&wv->im_ctx);
+    g_clear_object(&wv->web_view);
+    g_clear_object(&wv->settings);
+    g_clear_object(&wv->ucm);
+    g_clear_object(&wv->session);
+    for (uint32_t i = 0; i < BP_MAX_MSG_QUEUE; i++) free(wv->msgs[i].json);
+    for (uint32_t i = 0; i < BP_MAX_WEB_EVENTS; i++) free(wv->events[i].text);
+    free(wv);
+}
+
+void blood_host_webview_load_uri(uint64_t h, const uint8_t *uri, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !uri || len == 0 || len >= 4096) return;
+    char buf[4096];
+    memcpy(buf, uri, len);
+    buf[len] = '\0';
+    wv->doc_gen++;
+    webkit_web_view_load_uri(wv->web_view, buf);
+}
+
+void blood_host_webview_reload(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); if (wv) webkit_web_view_reload(wv->web_view); }
+void blood_host_webview_stop(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); if (wv) webkit_web_view_stop_loading(wv->web_view); }
+void blood_host_webview_go_back(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); if (wv) webkit_web_view_go_back(wv->web_view); }
+void blood_host_webview_go_forward(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); if (wv) webkit_web_view_go_forward(wv->web_view); }
+
+void blood_host_webview_resize(uint64_t h, uint32_t w_pt, uint32_t h_pt) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !w_pt || !h_pt) return;
+    wv->width_pt = w_pt;
+    wv->height_pt = h_pt;
+    if (wv->wpe_toplevel) wpe_toplevel_resize(wv->wpe_toplevel, (int)w_pt, (int)h_pt);
+    if (wv->wpe_view) wpe_view_resized(wv->wpe_view, (int)w_pt, (int)h_pt);
+}
+
+void blood_host_webview_set_scale(uint64_t h, double scale) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || scale < 0.25) return;
+    wv->scale = scale;
+    if (wv->wpe_toplevel) wpe_toplevel_scale_changed(wv->wpe_toplevel, scale);
+}
+
+void blood_host_webview_set_visible(uint64_t h, uint32_t visible) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_view) return;
+    wv->visible = visible != 0;
+    wpe_view_set_visible(wv->wpe_view, wv->visible ? TRUE : FALSE);
+}
+
+void blood_host_webview_set_expected_origin(uint64_t h, const uint8_t *origin, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv) return;
+    if (!origin || len == 0 || len >= sizeof(wv->expected_origin)) { wv->expected_origin[0] = '\0'; return; }
+    memcpy(wv->expected_origin, origin, len);
+    wv->expected_origin[len] = '\0';
+}
+
+void blood_host_webview_set_dark_mode(uint64_t wv_h, uint32_t dark) {
+    (void)wv_h;
+    if (!g_wpe_display && !bp_wpe_ensure_init(NULL, g_wpe_force_shm)) return;
+    WPESettings *s = wpe_display_get_settings(g_wpe_display);
+    if (s) {
+        wpe_settings_set_boolean(s, WPE_SETTING_DARK_MODE, dark != 0 ? TRUE : FALSE,
+                                 WPE_SETTINGS_SOURCE_APPLICATION, NULL);
+    }
+}
+
+void blood_host_webview_eval_js(uint64_t h, const uint8_t *js, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !js || len == 0) return;
+    char *src = strndup((const char *)js, len);
+    if (!src) return;
+    webkit_web_view_evaluate_javascript(wv->web_view, src, (gssize)len, NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
+    free(src);
+}
+
+void blood_host_webview_call_async_js(uint64_t h, uint64_t req_id,
+                                      const uint8_t *body, uint64_t body_len,
+                                      const uint8_t *arg_name, uint64_t arg_name_len,
+                                      const uint8_t *arg_val, uint64_t arg_val_len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !body || body_len == 0) return;
+    char *src = strndup((const char *)body, body_len);
+    if (!src) return;
+
+    GVariant *args = NULL;
+    if (arg_name && arg_name_len > 0 && arg_val) {
+        char *k = strndup((const char *)arg_name, arg_name_len);
+        char *v = strndup((const char *)arg_val, arg_val_len);
+        GVariantBuilder b;
+        g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&b, "{sv}", k, g_variant_new_string(v));
+        args = g_variant_builder_end(&b);
+        free(k);
+        free(v);
+    }
+
+    BpAsyncJsCtx *ctx = calloc(1, sizeof(*ctx));
+    ctx->wv_handle = wv->handle;
+    ctx->doc_gen = wv->doc_gen;
+    ctx->req_id = req_id;
+    webkit_web_view_call_async_javascript_function(
+        wv->web_view, src, (gssize)body_len, args, NULL, NULL, wv->cancellable, on_call_async_js_done, ctx);
+    free(src);
+}
+
+static void bp_json_skip_ws(const char *s, uint64_t len, uint64_t *pos) {
+    while (*pos < len) {
+        char c = s[*pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') (*pos)++;
+        else break;
+    }
+}
+
+static int bp_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static char *bp_json_parse_str(const char *s, uint64_t len, uint64_t *pos) {
+    if (*pos >= len || s[*pos] != '"') return NULL;
+    (*pos)++;
+    GString *out = g_string_new(NULL);
+    while (*pos < len) {
+        char c = s[(*pos)++];
+        if (c == '"') return g_string_free(out, FALSE);
+        if (c == '\\') {
+            if (*pos >= len) { g_string_free(out, TRUE); return NULL; }
+            char e = s[(*pos)++];
+            switch (e) {
+            case '"': g_string_append_c(out, '"'); break;
+            case '\\': g_string_append_c(out, '\\'); break;
+            case '/': g_string_append_c(out, '/'); break;
+            case 'b': g_string_append_c(out, '\b'); break;
+            case 'f': g_string_append_c(out, '\f'); break;
+            case 'n': g_string_append_c(out, '\n'); break;
+            case 'r': g_string_append_c(out, '\r'); break;
+            case 't': g_string_append_c(out, '\t'); break;
+            case 'u': {
+                if (*pos + 4 > len) { g_string_free(out, TRUE); return NULL; }
+                uint32_t cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    int d = bp_hex_digit(s[*pos + i]);
+                    if (d < 0) { g_string_free(out, TRUE); return NULL; }
+                    cp = (cp << 4) | (uint32_t)d;
+                }
+                *pos += 4;
+                g_string_append_unichar(out, (gunichar)cp);
+                break;
+            }
+            default: g_string_free(out, TRUE); return NULL;
+            }
+        } else {
+            g_string_append_c(out, c);
+        }
+    }
+    g_string_free(out, TRUE);
+    return NULL;
+}
+
+static bool bp_is_js_ident(const char *s) {
+    if (!s || !s[0]) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$')) return false;
+    for (const unsigned char *p = (const unsigned char *)s + 1; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '$')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void blood_host_webview_call_async_js_json(uint64_t h, uint64_t req_id,
+                                           const uint8_t *body, uint64_t body_len,
+                                           const uint8_t *args_json, uint64_t args_len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !body || body_len == 0) return;
+
+    GVariant *args = NULL;
+    GString *null_prefix = NULL;
+    if (args_json && args_len > 0) {
+        const char *s = (const char *)args_json;
+        uint64_t pos = 0;
+        bp_json_skip_ws(s, args_len, &pos);
+        if (pos < args_len && s[pos] == '{') {
+            pos++;
+            GVariantBuilder b;
+            g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+            bool ok = true;
+            bp_json_skip_ws(s, args_len, &pos);
+            if (pos < args_len && s[pos] == '}') {
+                pos++;
+            } else {
+                while (pos < args_len && ok) {
+                    bp_json_skip_ws(s, args_len, &pos);
+                    char *k = bp_json_parse_str(s, args_len, &pos);
+                    if (!k) { ok = false; break; }
+                    bp_json_skip_ws(s, args_len, &pos);
+                    if (pos >= args_len || s[pos] != ':') { g_free(k); ok = false; break; }
+                    pos++;
+                    bp_json_skip_ws(s, args_len, &pos);
+                    if (pos >= args_len) { g_free(k); ok = false; break; }
+                    if (s[pos] == '"') {
+                        char *v = bp_json_parse_str(s, args_len, &pos);
+                        if (!v) { g_free(k); ok = false; break; }
+                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_string(v));
+                        g_free(v);
+                    } else if (args_len - pos >= 4 && strncmp(s + pos, "null", 4) == 0) {
+                        pos += 4;
+                        // libWPEWebKit-2.0 rejects GVariant maybe (g_variant_new_maybe) in call_async_javascript_function;
+                        // bind JSON null arguments as leading JS parameter-equivalent let-bindings instead.
+                        if (!bp_is_js_ident(k)) { g_free(k); ok = false; break; }
+                        if (!null_prefix) null_prefix = g_string_new(NULL);
+                        g_string_append_printf(null_prefix, "let %s = null;\n", k);
+                    } else if (args_len - pos >= 4 && strncmp(s + pos, "true", 4) == 0) {
+                        pos += 4;
+                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_boolean(TRUE));
+                    } else if (args_len - pos >= 5 && strncmp(s + pos, "false", 5) == 0) {
+                        pos += 5;
+                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_boolean(FALSE));
+                    } else if (s[pos] == '-' || (s[pos] >= '0' && s[pos] <= '9')) {
+                        char numbuf[64];
+                        uint64_t n = 0;
+                        bool is_float = false;
+                        while (pos < args_len && n < sizeof(numbuf) - 1) {
+                            char c = s[pos];
+                            if (c == '.' || c == 'e' || c == 'E') is_float = true;
+                            if (c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' || (c >= '0' && c <= '9')) {
+                                numbuf[n++] = c;
+                                pos++;
+                            } else break;
+                        }
+                        numbuf[n] = '\0';
+                        if (is_float) {
+                            g_variant_builder_add(&b, "{sv}", k, g_variant_new_double(strtod(numbuf, NULL)));
+                        } else {
+                            g_variant_builder_add(&b, "{sv}", k, g_variant_new_int64((gint64)strtoll(numbuf, NULL, 10)));
+                        }
+                    } else {
+                        g_free(k);
+                        ok = false;
+                        break;
+                    }
+                    g_free(k);
+                    bp_json_skip_ws(s, args_len, &pos);
+                    if (pos < args_len && s[pos] == ',') { pos++; continue; }
+                    if (pos < args_len && s[pos] == '}') { pos++; break; }
+                    ok = false;
+                }
+            }
+            if (ok) {
+                args = g_variant_builder_end(&b);
+            } else {
+                g_variant_builder_clear(&b);
+                if (null_prefix) { g_string_free(null_prefix, TRUE); null_prefix = NULL; }
+            }
+        }
+    }
+
+    GString *full_body = g_string_sized_new((null_prefix ? null_prefix->len : 0u) + (gsize)body_len);
+    if (null_prefix) {
+        g_string_append_len(full_body, null_prefix->str, (gssize)null_prefix->len);
+        g_string_free(null_prefix, TRUE);
+    }
+    g_string_append_len(full_body, (const char *)body, (gssize)body_len);
+
+    BpAsyncJsCtx *ctx = calloc(1, sizeof(*ctx));
+    ctx->wv_handle = wv->handle;
+    ctx->doc_gen = wv->doc_gen;
+    ctx->req_id = req_id;
+    webkit_web_view_call_async_javascript_function(
+        wv->web_view, full_body->str, (gssize)full_body->len, args, NULL, NULL, wv->cancellable, on_call_async_js_done, ctx);
+    g_string_free(full_body, TRUE);
+}
+
+static void on_cookie_added(GObject *source, GAsyncResult *res, gpointer user_data) {
+    (void)user_data;
+    GError *err = NULL;
+    webkit_cookie_manager_add_cookie_finish(WEBKIT_COOKIE_MANAGER(source), res, &err);
+    if (err) g_error_free(err);
+}
+
+int32_t blood_host_webview_set_cookie(uint64_t h,
+                                      const uint8_t *name, uint64_t name_len,
+                                      const uint8_t *value, uint64_t value_len,
+                                      const uint8_t *domain, uint64_t domain_len,
+                                      const uint8_t *path, uint64_t path_len,
+                                      uint32_t secure, uint32_t http_only,
+                                      int32_t max_age_sec) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->session || !name || name_len == 0 || !domain || domain_len == 0) return 0;
+    WebKitCookieManager *cm = webkit_network_session_get_cookie_manager(wv->session);
+    if (!cm) return 0;
+    char *cn = strndup((const char *)name, name_len);
+    char *cv = value ? strndup((const char *)value, value_len) : strdup("");
+    char *cd = strndup((const char *)domain, domain_len);
+    char *cp = (path && path_len > 0) ? strndup((const char *)path, path_len) : strdup("/");
+    SoupCookie *cookie = soup_cookie_new(cn, cv, cd, cp, max_age_sec);
+    free(cn); free(cv); free(cd); free(cp);
+    if (!cookie) return 0;
+    soup_cookie_set_secure(cookie, secure != 0);
+    soup_cookie_set_http_only(cookie, http_only != 0);
+    webkit_cookie_manager_add_cookie(cm, cookie, wv->cancellable, on_cookie_added, NULL);
+    soup_cookie_free(cookie);
+    return 1;
+}
+
+int32_t blood_host_webview_answer_dialog(uint64_t h, uint32_t accepted, const uint8_t *text, uint64_t text_len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->pending_dialog) return 0;
+    WebKitScriptDialog *dlg = wv->pending_dialog;
+    wv->pending_dialog = NULL;
+    WebKitScriptDialogType dt = webkit_script_dialog_get_dialog_type(dlg);
+    if (dt == WEBKIT_SCRIPT_DIALOG_CONFIRM || dt == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM) {
+        webkit_script_dialog_confirm_set_confirmed(dlg, accepted != 0);
+    } else if (dt == WEBKIT_SCRIPT_DIALOG_PROMPT) {
+        if (accepted && text) {
+            char *ct = strndup((const char *)text, text_len);
+            webkit_script_dialog_prompt_set_text(dlg, ct);
+            free(ct);
+        } else {
+            webkit_script_dialog_prompt_set_text(dlg, NULL);
+        }
+    }
+    webkit_script_dialog_close(dlg);
+    webkit_script_dialog_unref(dlg);
+    return 1;
+}
+
+int32_t blood_host_webview_answer_file_chooser(uint64_t h, uint32_t cancelled,
+                                               const uint8_t *paths_nul_sep, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->pending_chooser) return 0;
+    WebKitFileChooserRequest *req = wv->pending_chooser;
+    wv->pending_chooser = NULL;
+    if (cancelled || !paths_nul_sep || len == 0) {
+        webkit_file_chooser_request_cancel(req);
+        g_object_unref(req);
+        return 1;
+    }
+    GPtrArray *arr = g_ptr_array_new_with_free_func(free);
+    uint64_t start = 0;
+    for (uint64_t i = 0; i <= len; i++) {
+        if (i == len || paths_nul_sep[i] == 0) {
+            if (i > start) {
+                g_ptr_array_add(arr, strndup((const char *)(paths_nul_sep + start), i - start));
+            }
+            start = i + 1;
+        }
+    }
+    g_ptr_array_add(arr, NULL);
+    if (arr->len > 1) {
+        webkit_file_chooser_request_select_files(req, (const char *const *)arr->pdata);
+    } else {
+        webkit_file_chooser_request_cancel(req);
+    }
+    g_ptr_array_free(arr, TRUE);
+    g_object_unref(req);
+    return 1;
+}
+
+int32_t blood_host_webview_cancel_download(uint64_t h, uint64_t dl_id) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || dl_id == 0) return 0;
+    for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
+        if (wv->active_dls[i].id == dl_id && wv->active_dls[i].dl) {
+            webkit_download_cancel(wv->active_dls[i].dl);
+            bp_remove_active_dl(wv, dl_id);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !detail_json || len == 0) return;
+    GString *script = g_string_sized_new((gsize)len + 160u);
+    if (wv->expected_origin[0]) {
+        char norm_origin[512];
+        const char *want = bp_parse_origin(wv->expected_origin, norm_origin, sizeof(norm_origin))
+            ? norm_origin : wv->expected_origin;
+        g_string_append(script, "if (location.origin === ");
+        bp_append_json_str(script, want);
+        g_string_append(script, ") ");
+    }
+    g_string_append(script, "window.dispatchEvent(new CustomEvent(\"pi-host\", { detail: ");
+    g_string_append_len(script, (const char *)detail_json, (gssize)len);
+    g_string_append(script, " }));");
+    webkit_web_view_evaluate_javascript(wv->web_view, script->str, (gssize)script->len,
+                                        NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
+    g_string_free(script, TRUE);
+}
+
+uint64_t blood_host_webview_poll_message(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || wv->msg_count == 0) return 0;
+    BpBridgeMsg m = wv->msgs[wv->msg_head];
+    wv->msgs[wv->msg_head].json = NULL;
+    wv->msg_head = (wv->msg_head + 1u) % BP_MAX_MSG_QUEUE;
+    wv->msg_count--;
+    uint64_t n = m.json ? strlen(m.json) : 0;
+    if (dst && dst_cap > 0 && n > 0) {
+        uint64_t copy = n < dst_cap ? n : dst_cap;
+        memcpy(dst, m.json, copy);
+        n = copy;
+    }
+    free(m.json);
+    return n;
+}
+
+uint32_t blood_host_webview_poll_event(uint64_t h, int32_t *out_code, uint64_t *out_doc_gen,
+                                       uint8_t *dst, uint64_t dst_cap, uint64_t *out_len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || wv->ev_count == 0) return 0;
+    BpWebEv e = wv->events[wv->ev_head];
+    wv->events[wv->ev_head].text = NULL;
+    wv->ev_head = (wv->ev_head + 1u) % BP_MAX_WEB_EVENTS;
+    wv->ev_count--;
+    if (out_code) *out_code = e.code;
+    if (out_doc_gen) *out_doc_gen = e.doc_gen;
+    uint64_t n = e.text ? strlen(e.text) : 0;
+    if (dst && dst_cap > 0 && n > 0) {
+        uint64_t copy = n < dst_cap ? n : dst_cap;
+        memcpy(dst, e.text, copy);
+        n = copy;
+    }
+    if (out_len) *out_len = n;
+    free(e.text);
+    return e.kind;
+}
+
+void blood_host_webview_open_inspector(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv) return;
+    webkit_web_view_toggle_inspector(wv->web_view);
+}
+
+uint64_t blood_host_webview_doc_gen(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); return wv ? wv->doc_gen : 0; }
+uint32_t blood_host_webview_has_frame(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); return (wv && wv->has_frame) ? 1u : 0u; }
+uint64_t blood_host_webview_dmabuf_frame_count(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); return wv ? wv->dmabuf_frames : 0; }
+uint64_t blood_host_webview_shm_frame_count(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); return wv ? wv->shm_frames : 0; }
+uint64_t blood_host_webview_rejected_bridge_count(uint64_t h) { BpWebView *wv = bp_wpe_get_ptr(h); return wv ? wv->rejected_bridge_count : 0; }
+uint32_t blood_host_webview_is_dmabuf_mode(void) { return g_wpe_force_shm ? 0u : 1u; }
+
+void blood_host_webview_set_zoom(uint64_t h, double zoom) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (wv && zoom >= 0.25 && zoom <= 4.0) webkit_web_view_set_zoom_level(wv->web_view, zoom);
+}
+
+static WPEModifiers bp_mods_to_wpe(uint32_t bp_mods) {
+    WPEModifiers out = 0;
+    if (bp_mods & BP_MOD_CTRL) out |= WPE_MODIFIER_KEYBOARD_CONTROL;
+    if (bp_mods & BP_MOD_SHIFT) out |= WPE_MODIFIER_KEYBOARD_SHIFT;
+    if (bp_mods & BP_MOD_OPT) out |= WPE_MODIFIER_KEYBOARD_ALT;
+    if (bp_mods & BP_MOD_CMD) out |= WPE_MODIFIER_KEYBOARD_META;
+    return out;
+}
+
+static uint32_t bp_wire_key_to_wpe_keyval(uint32_t wire) {
+    switch (wire) {
+    case BP_KEY_TAB: return WPE_KEY_Tab;
+    case BP_KEY_ENTER: return WPE_KEY_Return;
+    case BP_KEY_ESCAPE: return WPE_KEY_Escape;
+    case BP_KEY_SPACE: return WPE_KEY_space;
+    case BP_KEY_BACKSPACE: return WPE_KEY_BackSpace;
+    case BP_KEY_UP: return WPE_KEY_Up;
+    case BP_KEY_DOWN: return WPE_KEY_Down;
+    case BP_KEY_LEFT: return WPE_KEY_Left;
+    case BP_KEY_RIGHT: return WPE_KEY_Right;
+    case BP_KEY_INSERT: return WPE_KEY_Insert;
+    case BP_KEY_DELETE: return WPE_KEY_Delete;
+    case BP_KEY_HOME: return WPE_KEY_Home;
+    case BP_KEY_END: return WPE_KEY_End;
+    case BP_KEY_PAGE_UP: return WPE_KEY_Page_Up;
+    case BP_KEY_PAGE_DOWN: return WPE_KEY_Page_Down;
+    default:
+        if (wire >= (uint32_t)BP_KEY_F1 && wire <= (uint32_t)BP_KEY_F12) {
+            return (uint32_t)WPE_KEY_F1 + (wire - (uint32_t)BP_KEY_F1);
+        }
+        if ((wire >= 0xfe00u && wire <= 0xffffu) || wire >= 0x01000000u) {
+            return wire;
+        }
+        if (wire >= 0x20u && wire <= 0xffu) {
+            return wire;
+        }
+        if (wire > 0xffu && wire <= 0x10ffffu) {
+            return 0x01000000u | wire;
+        }
+        return wire;
+    }
+}
+
+void blood_host_webview_send_pointer(uint64_t h, uint32_t kind, uint32_t button, uint32_t mods, double x, double y) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_view) return;
+    guint32 ms = (guint32)(bp_now_ns() / 1000000uLL);
+    WPEModifiers wmods = bp_mods_to_wpe(mods);
+    WPEEvent *ev = NULL;
+    if (kind == BP_EV_MOVE) {
+        ev = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, wv->wpe_view, WPE_INPUT_SOURCE_MOUSE,
+                                        ms, wmods, x, y, 0.0, 0.0);
+    } else if (kind == BP_EV_DOWN) {
+        ev = wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, wv->wpe_view, WPE_INPUT_SOURCE_MOUSE,
+                                          ms, wmods, button ? button : WPE_BUTTON_PRIMARY, x, y, 1u);
+    } else if (kind == BP_EV_UP) {
+        ev = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, wv->wpe_view, WPE_INPUT_SOURCE_MOUSE,
+                                          ms, wmods, button ? button : WPE_BUTTON_PRIMARY, x, y, 0u);
+    }
+    if (ev) { wpe_view_event(wv->wpe_view, ev); wpe_event_unref(ev); }
+}
+
+void blood_host_webview_send_scroll(uint64_t h, uint32_t mods, double dx, double dy, uint32_t precise, uint32_t is_stop, double x, double y) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_view) return;
+    guint32 ms = (guint32)(bp_now_ns() / 1000000uLL);
+    WPEEvent *ev = wpe_event_scroll_new(wv->wpe_view, WPE_INPUT_SOURCE_MOUSE, ms, bp_mods_to_wpe(mods),
+                                        dx, dy, precise != 0, is_stop != 0, x, y);
+    if (ev) { wpe_view_event(wv->wpe_view, ev); wpe_event_unref(ev); }
+}
+
+void blood_host_webview_send_key(uint64_t h, uint32_t down, uint32_t mods, uint32_t keycode, uint32_t keyval) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_view) return;
+    guint32 ms = (guint32)(bp_now_ns() / 1000000uLL);
+    uint32_t wpe_kv = bp_wire_key_to_wpe_keyval(keyval);
+    WPEEvent *ev = wpe_event_keyboard_new(down ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP,
+                                          wv->wpe_view, WPE_INPUT_SOURCE_KEYBOARD, ms,
+                                          bp_mods_to_wpe(mods), keycode, wpe_kv);
+    if (ev) { wpe_view_event(wv->wpe_view, ev); wpe_event_unref(ev); }
+}
+
+void blood_host_webview_send_focus(uint64_t h, uint32_t focused) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_view) return;
+    if (focused) {
+        wpe_view_focus_in(wv->wpe_view);
+        if (wv->im_ctx) webkit_input_method_context_notify_focus_in(wv->im_ctx);
+    } else {
+        wpe_view_focus_out(wv->wpe_view);
+        if (wv->im_ctx) webkit_input_method_context_notify_focus_out(wv->im_ctx);
+    }
+}
+
+void blood_host_webview_commit_text(uint64_t h, const uint8_t *utf8, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->im_ctx || !utf8 || len == 0) return;
+    char *s = strndup((const char *)utf8, (size_t)len);
+    if (!s) return;
+    g_signal_emit_by_name(wv->im_ctx, "committed", s);
+    free(s);
+}
+
+void blood_host_webview_exec_command(uint64_t h, const uint8_t *cmd, uint64_t len) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->web_view || !cmd || len == 0) return;
+    char *s = strndup((const char *)cmd, (size_t)len);
+    if (!s) return;
+    webkit_web_view_execute_editing_command(wv->web_view, s);
+    free(s);
+}
+
+static char *bp_decode_file_uri(const char *line) {
+    if (!line || g_ascii_strncasecmp(line, "file://", 7) != 0) return NULL;
+    const char *raw = line + 7;
+    if (g_ascii_strncasecmp(raw, "localhost/", 10) == 0) raw += 9;
+    return g_uri_unescape_string(raw, NULL);
+}
+
+static const char *bp_guess_mime_from_name(const char *name) {
+    if (!name) return "application/octet-stream";
+    const char *dot = strrchr(name, '.');
+    if (!dot) return "application/octet-stream";
+    if (g_ascii_strcasecmp(dot, ".png") == 0) return "image/png";
+    if (g_ascii_strcasecmp(dot, ".jpg") == 0 || g_ascii_strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (g_ascii_strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (g_ascii_strcasecmp(dot, ".gif") == 0) return "image/gif";
+    if (g_ascii_strcasecmp(dot, ".svg") == 0) return "image/svg+xml";
+    if (g_ascii_strcasecmp(dot, ".pdf") == 0) return "application/pdf";
+    if (g_ascii_strcasecmp(dot, ".txt") == 0 || g_ascii_strcasecmp(dot, ".md") == 0) return "text/plain";
+    if (g_ascii_strcasecmp(dot, ".json") == 0) return "application/json";
+    return "application/octet-stream";
+}
+
+void blood_host_webview_drop_files(uint64_t h, double x, double y,
+                                   const uint8_t *payload, uint64_t len, uint32_t is_uris) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->web_view || !payload || len == 0) return;
+    char *copy = strndup((const char *)payload, (size_t)len);
+    if (!copy) return;
+
+    if (!is_uris) {
+        GString *js = g_string_new(
+            "const target = document.elementFromPoint(x, y) || document.activeElement || document.body;"
+            "const dt = new DataTransfer();"
+            "dt.setData('text/plain', text);"
+            "const ev = new DragEvent('drop', { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dt });"
+            "return target ? !target.dispatchEvent(ev) : false;");
+        GVariantBuilder b;
+        g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&b, "{sv}", "x", g_variant_new_double(x));
+        g_variant_builder_add(&b, "{sv}", "y", g_variant_new_double(y));
+        g_variant_builder_add(&b, "{sv}", "text", g_variant_new_string(copy));
+        webkit_web_view_call_async_javascript_function(
+            wv->web_view, js->str, (gssize)js->len, g_variant_builder_end(&b),
+            NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
+        g_string_free(js, TRUE);
+        free(copy);
+        return;
+    }
+
+    GString *arr_json = g_string_new("[");
+    size_t total_bytes = 0;
+    uint32_t file_count = 0;
+    char *saveptr = NULL;
+    for (char *line = strtok_r(copy, "\r\n", &saveptr); line && file_count < 16u; line = strtok_r(NULL, "\r\n", &saveptr)) {
+        if (line[0] == '\0' || line[0] == '#') continue;
+        char *path = bp_decode_file_uri(line);
+        if (!path) continue;
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+            (uint64_t)st.st_size <= (16uLL * 1024uLL * 1024uLL) &&
+            total_bytes + (size_t)st.st_size <= (24uLL * 1024uLL * 1024uLL)) {
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                size_t fsz = (size_t)st.st_size;
+                uint8_t *fbuf = malloc(fsz ? fsz : 1u);
+                size_t got = 0;
+                bool ok = fbuf != NULL;
+                while (ok && got < fsz) {
+                    ssize_t r = read(fd, fbuf + got, fsz - got);
+                    if (r > 0) got += (size_t)r;
+                    else if (r < 0 && errno == EINTR) continue;
+                    else { ok = false; break; }
+                }
+                close(fd);
+                if (ok && got == fsz) {
+                    total_bytes += fsz;
+                    char *b64 = g_base64_encode(fbuf, fsz);
+                    const char *base = strrchr(path, '/');
+                    base = base ? base + 1 : path;
+                    const char *mime = bp_guess_mime_from_name(base);
+                    if (file_count > 0) g_string_append_c(arr_json, ',');
+                    g_string_append(arr_json, "{\"name\":");
+                    bp_append_json_str(arr_json, base);
+                    g_string_append(arr_json, ",\"mime\":");
+                    bp_append_json_str(arr_json, mime);
+                    g_string_append(arr_json, ",\"b64\":");
+                    bp_append_json_str(arr_json, b64 ? b64 : "");
+                    g_string_append_c(arr_json, '}');
+                    g_free(b64);
+                    file_count++;
+                }
+                free(fbuf);
+            }
+        }
+        g_free(path);
+    }
+    g_string_append_c(arr_json, ']');
+    free(copy);
+
+    if (file_count == 0) {
+        g_string_free(arr_json, TRUE);
+        return;
+    }
+
+    const char *body =
+        "const items = JSON.parse(filesJson);"
+        "const dt = new DataTransfer();"
+        "for (const it of items) {"
+        "  const raw = atob(it.b64);"
+        "  const bytes = new Uint8Array(raw.length);"
+        "  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);"
+        "  dt.items.add(new File([bytes], it.name, { type: it.mime }));"
+        "}"
+        "const target = document.elementFromPoint(x, y) || document.body;"
+        "if (!target) return 0;"
+        "for (const t of ['dragenter', 'dragover', 'drop']) {"
+        "  target.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));"
+        "}"
+        "return items.length;";
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "x", g_variant_new_double(x));
+    g_variant_builder_add(&b, "{sv}", "y", g_variant_new_double(y));
+    g_variant_builder_add(&b, "{sv}", "filesJson", g_variant_new_string(arr_json->str));
+    webkit_web_view_call_async_javascript_function(
+        wv->web_view, body, (gssize)strlen(body), g_variant_builder_end(&b),
+        NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
+    g_string_free(arr_json, TRUE);
+}
