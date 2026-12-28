@@ -61,3 +61,9 @@ Useful CLI flags:
 cd packaging/arch
 makepkg -si
 ```
+
+## Attribution & License
+
+`bloodpie` is an independent Linux desktop client modeled on [Pi Roam](https://github.com/earendil-works/pi) by Earendil Inc. (MIT License), including its `host-bridge` v1 conformance fixtures under `fixtures/host-bridge/`, and built with the Blood language and `pkg/ui` toolkit by Anomaly (MIT License).
+
+Licensed under the MIT License. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for full license text and third-party notices.
