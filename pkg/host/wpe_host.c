@@ -1120,11 +1120,13 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     g_signal_connect(wv->ucm, "script-message-received::__bloodpie_bridge", G_CALLBACK(on_bridge_message), wv);
     webkit_user_content_manager_register_script_message_handler(wv->ucm, "__bloodpie_bridge", NULL);
 
-    char script_src[1024];
+    char script_src[1280];
     snprintf(script_src, sizeof(script_src),
              "(() => {"
              "  if (window !== window.top) return;"
-             "  const _h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__bloodpie_bridge;"
+             "  const _wk = window.webkit;"
+             "  const _mh = _wk && _wk.messageHandlers;"
+             "  const _h = _mh && _mh.__bloodpie_bridge;"
              "  if (!_h) return;"
              "  const _bpSend = _h.postMessage.bind(_h);"
              "  const _bpNonce = '%s';"
@@ -1135,12 +1137,14 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
              "    }"
              "  });"
              "  try {"
-             "    Object.defineProperty(window.webkit.messageHandlers, 'piHost', {"
+             "    Object.defineProperty(_mh, 'piHost', {"
              "      value: piHost, writable: false, configurable: false, enumerable: true"
              "    });"
              "  } catch (_) {"
-             "    window.webkit.messageHandlers.piHost = piHost;"
+             "    _mh.piHost = piHost;"
              "  }"
+             "  const _pin = Symbol('bp_pin');"
+             "  Object.defineProperty(window, _pin, { value: [_wk, _mh, piHost], enumerable: false, configurable: false, writable: false });"
              "})();",
              wv->host_nonce);
     WebKitUserScript *us = webkit_user_script_new(
