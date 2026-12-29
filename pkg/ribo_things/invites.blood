@@ -1,0 +1,1997 @@
+/// Roam workspace/thing invite links, persons, groups, and invite-attributed role rows
+/// backed by SQLite WAL tables on the shared `marrow.ribo_chord.ChordStore` database.
+///
+/// Mirrors upstream `apps/roam/test/things/invites.test.ts` and `invites-no-secret.test.ts`:
+/// - `INVITE_PATH` links carry `<invite_id>.<secret>` in the fragment (`#...`), verified by
+///   constant-time SHA-256 hash (`marrow.ribo_auth.verify_secret_sha256_hex`).
+/// - Secret is stored alongside its SHA-256 digest so `get_invite_link` can display it again
+///   only to callers who could create it now, and never while a single-use link waits on its
+///   newcomer mid-sign-in. Legacy rows with empty `secret` still redeem by hash.
+/// - Single-use, bounded-count, and unlimited redemption; newcomer self-naming (1..=200 chars,
+///   asking with the inviter's note when omitted without writing anything); keeping higher
+///   existing role rows on signed-in redemption.
+/// - Revocation with/without `remove_people` (taking invite role rows, group memberships, and
+///   unreferenced invite-created persons, refusing agent `remove_people` mid-sign-in).
+/// - Bounded sweep (`100` expired unused links per new invite), keeping expired used links
+///   for revocation; workspace-removal and source cleanup cascades.
+namespace marrow.ribo_things
+
+pub const INVITE_PATH: str = "/invite"
+pub const INVITE_SWEEP_BATCH_LIMIT: u64 = 100u64
+pub const INVITE_NAME_MAX_CHARS: u64 = 200u64
+
+@derive(Copy, Eq, Show)
+pub enum InviteUses {
+    SingleUse
+    Count { max: u64 }
+    Unlimited
+}
+
+@derive(Eq, Show)
+pub enum InviteSource {
+    Person { person_id: str }
+    Agent { session_id: str }
+    Plugin { plugin_id: str, name: str = "" }
+    Thing { thing_id: str }
+}
+
+pub fn InviteSource.key(s: InviteSource) -> str {
+    match s {
+        .Person { person_id } => "person/$person_id"
+        .Agent { session_id } => "agent/$session_id"
+        .Plugin { plugin_id, name } => {
+            if name.is_empty() { "plugin/$plugin_id" } else { "plugin/$plugin_id/$name" }
+        }
+        .Thing { thing_id } => "thing/$thing_id"
+    }
+}
+
+pub fn InviteSource.from_key(k: str) -> InviteSource {
+    if k.starts_with("person/") {
+        return .Person { person_id: k[7..k.len()].clone() }
+    }
+    if k.starts_with("agent/") {
+        return .Agent { session_id: k[6..k.len()].clone() }
+    }
+    if k.starts_with("thing/") {
+        return .Thing { thing_id: k[6..k.len()].clone() }
+    }
+    if k.starts_with("plugin/") {
+        let rest = k[7..k.len()].clone()
+        match try rest.find("/") {
+            .Ok(pos) => return .Plugin {
+                plugin_id: rest[0..pos].clone(),
+                name: rest[pos + 1u64..rest.len()].clone(),
+            }
+            .Err(_) => return .Plugin { plugin_id: rest, name: "" }
+        }
+    }
+    .Plugin { plugin_id: k.clone(), name: "" }
+}
+
+pub fn InviteSource.clone_source(s: InviteSource) -> InviteSource {
+    match s {
+        .Person { person_id } => .Person { person_id: person_id.clone() }
+        .Agent { session_id } => .Agent { session_id: session_id.clone() }
+        .Plugin { plugin_id, name } => .Plugin { plugin_id: plugin_id.clone(), name: name.clone() }
+        .Thing { thing_id } => .Thing { thing_id: thing_id.clone() }
+    }
+}
+
+pub fn invite_source_key(invite_id: str) -> str {
+    "invite/$invite_id"
+}
+
+@derive(Eq, Show)
+pub enum InviteParty {
+    Person { person_id: str }
+    Agent { session_id: str }
+    Group { group_id: str }
+}
+
+pub fn InviteParty.key(p: InviteParty) -> str {
+    match p {
+        .Person { person_id } => "person/$person_id"
+        .Agent { session_id } => "agent/$session_id"
+        .Group { group_id } => "group/$group_id"
+    }
+}
+
+@derive(Eq, Show)
+pub struct InviteRoleRow {
+    pub at_id: str
+    pub party_key: str
+    pub role: RoamRole
+    pub source_key: str
+    pub by_key: str
+}
+
+@derive(Eq, Show)
+pub struct InvitePersonRecord {
+    pub person_id: str
+    pub name: str
+    pub made_by_key: str
+    pub is_owner: bool
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct InviteGroupRecord {
+    pub group_id: str
+    pub name: str
+    pub managed_by_kind: str
+    pub managed_by_id: str
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct InviteMembershipRow {
+    pub group_id: str
+    pub person_id: str
+    pub source_key: str
+}
+
+@derive(Eq, Show)
+pub struct InviteRecord {
+    pub invite_id: str
+    pub workspace_id: str
+    pub target_thing_id: Option<str>
+    pub role: RoamRole
+    pub group_id: Option<str>
+    pub note: str
+    pub secret: str
+    pub secret_hash: str
+    pub by_key: str
+    pub max_uses: Option<i64>
+    pub used: i64
+    pub redeemed_by: str
+    pub expires_at_ms: Option<i64>
+    pub created_at_ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum InviteRefusalReason {
+    Invalid
+    Expired
+    Inviter
+    Gone
+    GroupGone
+}
+
+pub fn InviteRefusalReason.as_str(r: InviteRefusalReason) -> str {
+    match r {
+        .Invalid => "invalid"
+        .Expired => "expired"
+        .Inviter => "inviter"
+        .Gone => "gone"
+        .GroupGone => "groupGone"
+    }
+}
+
+@derive(Eq, Show)
+pub enum InviteRedeemResult {
+    Asks { note: str }
+    Made {
+        invite_id: str
+        person_id: str
+        name: str
+        workspace_id: str
+        thing_id: Option<str>
+        role: RoamRole
+    }
+    Joined {
+        invite_id: str
+        person_id: str
+        workspace_id: str
+        thing_id: Option<str>
+        path: Vec<str>
+        role: RoamRole
+    }
+    Refused { reason: InviteRefusalReason }
+}
+
+@derive(Copy, Eq, Show)
+pub enum InviteSpendResult {
+    Spent
+    Lost
+}
+
+@derive(Eq, Show)
+pub struct InviteCreated {
+    pub invite_id: str
+    pub link: str
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct CreateInviteInput {
+    pub workspace_id: str
+    pub target_thing_id: Option<str> = .None
+    pub role: RoamRole
+    pub group_id: Option<str> = .None
+    pub note: Option<str> = .None
+    pub uses: InviteUses = .SingleUse
+    pub expires_in_ms: Option<i64> = .None
+    pub by: InviteSource
+    pub enforce_caller_checks: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RevokeInviteOutcome {
+    pub revoked: bool
+    pub removed_role_rows: u64
+    pub removed_memberships: u64
+    pub removed_person_ids: Vec<str>
+    pub ended_sign_in_person_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct InvitePersonEntry {
+    pub person_id: str
+    pub name: str
+    pub made_by_this_invite: bool
+    pub removable: bool
+}
+
+/// Initializes the SQLite WAL schema for invite links, persons, groups, memberships,
+/// and invite-attributed role rows on the shared `ChordStore` database.
+pub fn init_roam_invites_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_persons (
+            person_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            made_by_key TEXT NOT NULL,
+            is_owner INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_groups (
+            group_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            managed_by_kind TEXT NOT NULL,
+            managed_by_id TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_group_members (
+            group_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            PRIMARY KEY(group_id, person_id, source_key)
+        );
+        CREATE TABLE IF NOT EXISTS roam_invite_roles (
+            at_id TEXT NOT NULL,
+            party_key TEXT NOT NULL,
+            role TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            by_key TEXT NOT NULL,
+            PRIMARY KEY(at_id, party_key, source_key)
+        );
+        CREATE TABLE IF NOT EXISTS roam_invites (
+            invite_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            target_thing_id TEXT,
+            role TEXT NOT NULL,
+            group_id TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            secret TEXT NOT NULL DEFAULT '',
+            secret_hash TEXT NOT NULL,
+            by_key TEXT NOT NULL,
+            max_uses INTEGER,
+            used INTEGER NOT NULL DEFAULT 0,
+            redeemed_by TEXT NOT NULL DEFAULT '',
+            expires_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL
+        );"
+    match try db.exec(sql) {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn validate_invite_text(field: str, s: str) -> () fails { ThingsError } {
+    let n = count_chars(s)
+    if n == 0u64 || n > INVITE_NAME_MAX_CHARS {
+        fail .InvalidInput { msg: "$field must be 1 to $INVITE_NAME_MAX_CHARS characters" }
+    }
+}
+
+priv fn mint_invite_id() -> str needs { marrow.sys.PiSysFfi } fails { ThingsError } {
+    let tok = match try marrow.ribo_auth.mint_random_token(12u64) {
+        .Ok(t) => t
+        .Err(e) => fail map_auth_err(move e)
+    }
+    "inv-$tok"
+}
+
+priv fn mint_person_id() -> str needs { marrow.sys.PiSysFfi } fails { ThingsError } {
+    let tok = match try marrow.ribo_auth.mint_random_token(12u64) {
+        .Ok(t) => t
+        .Err(e) => fail map_auth_err(move e)
+    }
+    "per-$tok"
+}
+
+priv fn mint_group_id() -> str needs { marrow.sys.PiSysFfi } fails { ThingsError } {
+    let tok = match try marrow.ribo_auth.mint_random_token(12u64) {
+        .Ok(t) => t
+        .Err(e) => fail map_auth_err(move e)
+    }
+    "grp-$tok"
+}
+
+/// Inserts a person record into `roam_persons`.
+pub fn create_invite_person(
+    db: marrow.cyto_sqlite.Db,
+    person_id: str,
+    name: str,
+    made_by: InviteSource,
+    is_owner: bool,
+    now_ms: i64
+) -> InvitePersonRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    validate_identifier("person_id", person_id)?
+    validate_invite_text("name", name)?
+    let made_by_key = made_by.key()
+    let owner_int: i64 = if is_owner { 1 } else { 0 }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT INTO roam_persons (person_id, name, made_by_key, is_owner, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        st.bind_text(2, name)?
+        st.bind_text(3, made_by_key)?
+        st.bind_i64(4, owner_int)?
+        st.bind_i64(5, now_ms)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => InvitePersonRecord {
+            person_id: person_id.clone(),
+            name: name.clone(),
+            made_by_key,
+            is_owner,
+            created_at_ms: now_ms,
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Reads a person record from `roam_persons`.
+pub fn get_invite_person(
+    db: marrow.cyto_sqlite.Db,
+    person_id: str
+) -> Option<InvitePersonRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<InvitePersonRecord>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT person_id, name, made_by_key, is_owner, created_at_ms
+             FROM roam_persons WHERE person_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        if st.step()? == .Row {
+            .Some(InvitePersonRecord {
+                person_id: st.col_text(0)?,
+                name: st.col_text(1)?,
+                made_by_key: st.col_text(2)?,
+                is_owner: st.col_i64(3) != 0,
+                created_at_ms: st.col_i64(4),
+            })
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Lists all persons in `roam_persons`.
+pub fn list_invite_persons(db: marrow.cyto_sqlite.Db) -> Vec<InvitePersonRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<InvitePersonRecord>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT person_id, name, made_by_key, is_owner, created_at_ms
+             FROM roam_persons ORDER BY created_at_ms ASC, person_id ASC;"
+        )?
+        defer st.finalize()
+        let out: Vec<InvitePersonRecord> = []
+        while st.step()? == .Row {
+            out.push(InvitePersonRecord {
+                person_id: st.col_text(0)?,
+                name: st.col_text(1)?,
+                made_by_key: st.col_text(2)?,
+                is_owner: st.col_i64(3) != 0,
+                created_at_ms: st.col_i64(4),
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Creates a group managed by a workspace (`managed_by_kind = "workspace"`).
+pub fn create_workspace_group(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    name: str,
+    now_ms: i64
+) -> InviteGroupRecord
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let gid = mint_group_id()?
+    create_invite_group_record(db, InviteGroupRecord {
+        group_id: gid,
+        name: name.clone(),
+        managed_by_kind: "workspace",
+        managed_by_id: workspace_id.clone(),
+        created_at_ms: now_ms,
+    })?
+}
+
+/// Creates a group managed by machine owners (`managed_by_kind = "people"`).
+pub fn create_people_group(
+    db: marrow.cyto_sqlite.Db,
+    name: str,
+    now_ms: i64
+) -> InviteGroupRecord
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let gid = mint_group_id()?
+    create_invite_group_record(db, InviteGroupRecord {
+        group_id: gid,
+        name: name.clone(),
+        managed_by_kind: "people",
+        managed_by_id: "",
+        created_at_ms: now_ms,
+    })?
+}
+
+/// Creates a group managed by a source key (`managed_by_kind = "source"`).
+pub fn create_source_group(
+    db: marrow.cyto_sqlite.Db,
+    source: InviteSource,
+    name: str,
+    now_ms: i64
+) -> InviteGroupRecord
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let gid = mint_group_id()?
+    create_invite_group_record(db, InviteGroupRecord {
+        group_id: gid,
+        name: name.clone(),
+        managed_by_kind: "source",
+        managed_by_id: source.key(),
+        created_at_ms: now_ms,
+    })?
+}
+
+priv fn create_invite_group_record(
+    db: marrow.cyto_sqlite.Db,
+    move rec: InviteGroupRecord
+) -> InviteGroupRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    validate_invite_text("group.name", rec.name)?
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT INTO roam_groups (group_id, name, managed_by_kind, managed_by_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, rec.group_id)?
+        st.bind_text(2, rec.name)?
+        st.bind_text(3, rec.managed_by_kind)?
+        st.bind_text(4, rec.managed_by_id)?
+        st.bind_i64(5, rec.created_at_ms)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => rec
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Reads a group record from `roam_groups`.
+pub fn get_invite_group(
+    db: marrow.cyto_sqlite.Db,
+    group_id: str
+) -> Option<InviteGroupRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<InviteGroupRecord>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT group_id, name, managed_by_kind, managed_by_id, created_at_ms
+             FROM roam_groups WHERE group_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, group_id)?
+        if st.step()? == .Row {
+            .Some(InviteGroupRecord {
+                group_id: st.col_text(0)?,
+                name: st.col_text(1)?,
+                managed_by_kind: st.col_text(2)?,
+                managed_by_id: st.col_text(3)?,
+                created_at_ms: st.col_i64(4),
+            })
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Sets or updates a role row in `roam_invite_roles` for `(at_id, party, source)`.
+pub fn set_invite_role_row(
+    db: marrow.cyto_sqlite.Db,
+    at_id: str,
+    party: InviteParty,
+    role: RoamRole,
+    source: InviteSource,
+    by: InviteSource
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let pk = party.key()
+    let sk = source.key()
+    let bk = by.key()
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        if role == .None {
+            let st = db.prepare(
+                "DELETE FROM roam_invite_roles WHERE at_id = ?1 AND party_key = ?2 AND source_key = ?3;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, at_id)?
+            st.bind_text(2, pk)?
+            st.bind_text(3, sk)?
+            let _ = st.step()?
+        } else {
+            let st = db.prepare(
+                "INSERT INTO roam_invite_roles (at_id, party_key, role, source_key, by_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(at_id, party_key, source_key)
+                 DO UPDATE SET role = excluded.role, by_key = excluded.by_key;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, at_id)?
+            st.bind_text(2, pk)?
+            st.bind_text(3, role.as_str())?
+            st.bind_text(4, sk)?
+            st.bind_text(5, bk)?
+            let _ = st.step()?
+        }
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Lists role rows recorded at `at_id` (a workspace id or a thing id).
+pub fn list_invite_role_rows_at(
+    db: marrow.cyto_sqlite.Db,
+    at_id: str
+) -> Vec<InviteRoleRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<(str, str, str, str, str)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT at_id, party_key, role, source_key, by_key
+             FROM roam_invite_roles WHERE at_id = ?1
+             ORDER BY party_key ASC, source_key ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, at_id)?
+        let raw: Vec<(str, str, str, str, str)> = []
+        while st.step()? == .Row {
+            raw.push((st.col_text(0)?, st.col_text(1)?, st.col_text(2)?, st.col_text(3)?, st.col_text(4)?))
+        }
+        raw
+    }
+    let rows = match res {
+        .Ok(r) => r
+        .Err(e) => fail map_sql_err(e)
+    }
+    let out: Vec<InviteRoleRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let (a, pk, rs, sk, bk) = rows[i]
+        out.push(InviteRoleRow {
+            at_id: a.clone(),
+            party_key: pk.clone(),
+            role: RoamRole.from_str(rs)?,
+            source_key: sk.clone(),
+            by_key: bk.clone(),
+        })
+    }
+    out
+}
+
+/// Lists group memberships for `person_id`.
+pub fn list_person_memberships(
+    db: marrow.cyto_sqlite.Db,
+    person_id: str
+) -> Vec<InviteMembershipRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<InviteMembershipRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT group_id, person_id, source_key
+             FROM roam_group_members WHERE person_id = ?1
+             ORDER BY group_id ASC, source_key ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        let out: Vec<InviteMembershipRow> = []
+        while st.step()? == .Row {
+            out.push(InviteMembershipRow {
+                group_id: st.col_text(0)?,
+                person_id: st.col_text(1)?,
+                source_key: st.col_text(2)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(list) => list
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn highest_role_for_party_at(
+    db: marrow.cyto_sqlite.Db,
+    at_id: str,
+    party_key: str
+) -> RoamRole
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows = list_invite_role_rows_at(db, at_id)?
+    let best: RoamRole = .None
+    for i in 0..rows.len() {
+        if rows[i].party_key == party_key && rows[i].role.rank() > best.rank() {
+            best = rows[i].role
+        }
+    }
+    best
+}
+
+priv fn person_is_machine_owner(db: marrow.cyto_sqlite.Db, person_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match get_invite_person(db, person_id)? {
+        .Some(p) => p.is_owner
+        .None => false
+    }
+}
+
+/// Computes the effective role of `party_key` at `workspace_id`, inheriting from ancestors
+/// while stopping non-Owners at `is_private` boundaries. Machine owners always hold `.Owner`.
+priv fn effective_role_at_workspace(
+    db: marrow.cyto_sqlite.Db,
+    all_places: [Place],
+    caller: InviteSource,
+    workspace_id: str
+) -> RoamRole
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let party_key = match caller {
+        .Person { person_id } => {
+            if person_is_machine_owner(db, person_id)? {
+                return .Owner
+            }
+            "person/$person_id"
+        }
+        .Agent { session_id } => "agent/$session_id"
+        .Plugin { .. } => return .Owner
+        .Thing { .. } => return .Owner
+    }
+
+    let path = place_ancestor_path(all_places, workspace_id)
+    let current: RoamRole = .None
+    for i in 0..path.len() {
+        let pid = path[i]
+        let is_priv = for j in 0..all_places.len() {
+            if all_places[j].id == pid { break all_places[j].is_private }
+        } else {
+            false
+        }
+        if is_priv && current != .Owner {
+            current = .None
+        }
+        let here_role = highest_role_for_party_at(db, pid, party_key)?
+        if here_role != .None {
+            current = here_role
+        }
+    }
+    current
+}
+
+/// Checks whether `caller` holds `.Owner` (Admin) on `target_thing_id` as seen from `workspace_id`
+/// (either `.Owner` at the workspace/its living place, or an explicit `.Owner` role row on the thing).
+priv fn caller_has_admin_on_thing(
+    db: marrow.cyto_sqlite.Db,
+    all_places: [Place],
+    caller: InviteSource,
+    workspace_id: str,
+    thing_id: str,
+    thing_place_id: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let party_key = match caller {
+        .Person { person_id } => {
+            if person_is_machine_owner(db, person_id)? {
+                return true
+            }
+            "person/$person_id"
+        }
+        .Agent { session_id } => "agent/$session_id"
+        .Plugin { .. } => return true
+        .Thing { .. } => return true
+    }
+    let at_thing = highest_role_for_party_at(db, thing_id, party_key)?
+    if at_thing.at_least(.Owner) { return true }
+    let at_living = effective_role_at_workspace(db, all_places, caller, thing_place_id)?
+    if at_living.at_least(.Owner) { return true }
+    let at_ws = effective_role_at_workspace(db, all_places, caller, workspace_id)?
+    at_ws.at_least(.Owner) && thing_place_id == workspace_id
+}
+
+/// Checks whether `group`'s managing workspace is at or above `workspace_id` in `all_places`.
+priv fn group_in_workspace_subtree(
+    all_places: [Place],
+    group: InviteGroupRecord,
+    workspace_id: str
+) -> bool {
+    if group.managed_by_kind != "workspace" {
+        return true
+    }
+    let path = place_ancestor_path(all_places, workspace_id)
+    path.contains(group.managed_by_id)
+}
+
+/// Checks whether `caller` passes `group`'s manager check:
+/// - `workspace`-managed: caller holds `.Owner` (Admin) at `group.managed_by_id`
+/// - `people`-managed: caller is a machine owner
+/// - `source`-managed: always requires server/plugin code (or machine owner)
+priv fn caller_manages_group(
+    db: marrow.cyto_sqlite.Db,
+    all_places: [Place],
+    caller: InviteSource,
+    group: InviteGroupRecord
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match caller {
+        .Plugin { .. } => true
+        .Thing { .. } => true
+        .Person { person_id } => {
+            if person_is_machine_owner(db, person_id)? {
+                return true
+            }
+            if group.managed_by_kind == "workspace" {
+                let r = effective_role_at_workspace(db, all_places, caller, group.managed_by_id)?
+                r.at_least(.Owner)
+            } else {
+                false
+            }
+        }
+        .Agent { .. } => {
+            if group.managed_by_kind == "workspace" {
+                let r = effective_role_at_workspace(db, all_places, caller, group.managed_by_id)?
+                r.at_least(.Owner)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn caller_is_human_or_agent(s: InviteSource) -> bool {
+    match s {
+        .Person { .. } => true
+        .Agent { .. } => true
+        .Plugin { .. } => false
+        .Thing { .. } => false
+    }
+}
+
+/// Deletes up to `limit` expired unused invite links (`used == 0 AND redeemed_by == ''`).
+/// Expired links that brought someone (`used > 0` or `redeemed_by != ''`) are kept for revocation.
+pub fn sweep_expired_invites(
+    db: marrow.cyto_sqlite.Db,
+    now_ms: i64,
+    limit: u64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if limit == 0u64 { return 0u64 }
+    let res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT invite_id FROM roam_invites
+             WHERE expires_at_ms IS NOT NULL
+               AND expires_at_ms <= ?1
+               AND used = 0
+               AND redeemed_by = ''
+             ORDER BY expires_at_ms ASC, invite_id ASC
+             LIMIT ?2;"
+        )?
+        defer st.finalize()
+        st.bind_i64(1, now_ms)?
+        st.bind_i64(2, limit.to_i64())?
+        let ids: Vec<str> = []
+        while st.step()? == .Row {
+            ids.push(st.col_text(0)?)
+        }
+        ids
+    }
+    let ids = match res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    for i in 0..ids.len() {
+        let del_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("DELETE FROM roam_invites WHERE invite_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, ids[i])?
+            let _ = st.step()?
+        }
+        match del_res {
+            .Ok(_) => {}
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    ids.len()
+}
+
+priv fn load_invite_record(
+    db: marrow.cyto_sqlite.Db,
+    invite_id: str
+) -> Option<InviteRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<(str, str, Option<str>, str, Option<str>, str, str, str, str, Option<i64>, i64, str, Option<i64>, i64)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT invite_id, workspace_id,
+                    target_thing_id IS NULL, COALESCE(target_thing_id, ''),
+                    role,
+                    group_id IS NULL, COALESCE(group_id, ''),
+                    note, secret, secret_hash, by_key,
+                    max_uses IS NULL, COALESCE(max_uses, 0),
+                    used, redeemed_by,
+                    expires_at_ms IS NULL, COALESCE(expires_at_ms, 0),
+                    created_at_ms
+             FROM roam_invites WHERE invite_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, invite_id)?
+        if st.step()? == .Row {
+            let target_opt: Option<str> = if st.col_i64(2) != 0 { .None } else { .Some(st.col_text(3)?) }
+            let group_opt: Option<str> = if st.col_i64(5) != 0 { .None } else { .Some(st.col_text(6)?) }
+            let max_opt: Option<i64> = if st.col_i64(11) != 0 { .None } else { .Some(st.col_i64(12)) }
+            let exp_opt: Option<i64> = if st.col_i64(15) != 0 { .None } else { .Some(st.col_i64(16)) }
+            .Some((
+                st.col_text(0)?,
+                st.col_text(1)?,
+                target_opt,
+                st.col_text(4)?,
+                group_opt,
+                st.col_text(7)?,
+                st.col_text(8)?,
+                st.col_text(9)?,
+                st.col_text(10)?,
+                max_opt,
+                st.col_i64(13),
+                st.col_text(14)?,
+                exp_opt,
+                st.col_i64(17),
+            ))
+        } else {
+            .None
+        }
+    }
+    let raw = match res {
+        .Ok(opt) => opt
+        .Err(e) => fail map_sql_err(e)
+    }
+    let .Some((iid, ws, tgt, role_s, grp, note, secret, shash, by_k, max_u, used, rby, exp, cat)) = raw else {
+        return .None
+    }
+    .Some(InviteRecord {
+        invite_id: iid,
+        workspace_id: ws,
+        target_thing_id: tgt,
+        role: RoamRole.from_str(role_s)?,
+        group_id: grp,
+        note,
+        secret,
+        secret_hash: shash,
+        by_key: by_k,
+        max_uses: max_u,
+        used,
+        redeemed_by: rby,
+        expires_at_ms: exp,
+        created_at_ms: cat,
+    })
+}
+
+/// Lists all invite records currently in `roam_invites`.
+pub fn list_invites(db: marrow.cyto_sqlite.Db) -> Vec<InviteRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT invite_id FROM roam_invites ORDER BY created_at_ms ASC, invite_id ASC;")?
+        defer st.finalize()
+        let ids: Vec<str> = []
+        while st.step()? == .Row {
+            ids.push(st.col_text(0)?)
+        }
+        ids
+    }
+    let ids = match res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    let out: Vec<InviteRecord> = []
+    for i in 0..ids.len() {
+        if load_invite_record(db, ids[i])? is .Some(rec) {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+/// Reads a single invite record by ID.
+pub fn get_invite(db: marrow.cyto_sqlite.Db, invite_id: str) -> Option<InviteRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    load_invite_record(db, invite_id)?
+}
+
+/// Creates a new invite link in SQLite WAL, enforcing Share/target-Admin/group-manager/subtree
+/// rules and running a bounded sweep (100) of expired unused links first.
+pub fn create_invite(
+    store: marrow.ribo_chord.ChordStore,
+    input: CreateInviteInput,
+    now_ms: i64
+) -> InviteCreated
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    if input.role == .None {
+        fail .InvalidInput { msg: "invite role must not be none" }
+    }
+    let note_text = match input.note {
+        .Some(n) => {
+            validate_invite_text("invite.note", n)?
+            n.clone()
+        }
+        .None => ""
+    }
+    let max_uses: Option<i64> = match input.uses {
+        .SingleUse => .Some(1)
+        .Count { max } => {
+            if max == 0u64 {
+                fail .InvalidInput { msg: "invite uses count must be >= 1" }
+            }
+            .Some(max.to_i64())
+        }
+        .Unlimited => .None
+    }
+    if input.expires_in_ms is .Some(dur) {
+        if dur <= 0 {
+            fail .InvalidInput { msg: "invite expires_in_ms must be > 0" }
+        }
+    }
+
+    let all_places = list_places(store, true)?
+    let ws_exists = for i in 0..all_places.len() {
+        if all_places[i].id == input.workspace_id { break true }
+    } else {
+        false
+    }
+    if !ws_exists || is_place_effectively_archived(store, input.workspace_id)? {
+        fail .NotFound { entity: "place", id: input.workspace_id.clone() }
+    }
+
+    if input.enforce_caller_checks && caller_is_human_or_agent(input.by) {
+        let ws_role = effective_role_at_workspace(store.db, all_places.view_of(), input.by, input.workspace_id)?
+        if !ws_role.at_least(.Owner) {
+            fail .Forbidden { reason: "no Share permission at workspace '${input.workspace_id}'" }
+        }
+    }
+
+    if input.target_thing_id is .Some(tid) {
+        let .Some(thing) = get_thing(store, tid)? else {
+            fail .NotFound { entity: "thing", id: tid.clone() }
+        }
+        if input.enforce_caller_checks && caller_is_human_or_agent(input.by) {
+            if !caller_has_admin_on_thing(store.db, all_places.view_of(), input.by, input.workspace_id, tid, thing.meta.place_id)? {
+                fail .Forbidden { reason: "no Share/Admin permission on target thing '$tid'" }
+            }
+        }
+    }
+
+    if input.group_id is .Some(gid) {
+        let .Some(grp) = get_invite_group(store.db, gid)? else {
+            fail .NotFound { entity: "group", id: gid.clone() }
+        }
+        // Subtree invariant is ALWAYS checked, even for server/plugin code.
+        if !group_in_workspace_subtree(all_places.view_of(), grp, input.workspace_id) {
+            fail .Forbidden { reason: "group '$gid' is managed by '${grp.managed_by_id}', outside subtree of '${input.workspace_id}'" }
+        }
+        if input.enforce_caller_checks && caller_is_human_or_agent(input.by) {
+            if !caller_manages_group(store.db, all_places.view_of(), input.by, grp)? {
+                fail .Forbidden { reason: "caller may not add people to group '$gid'" }
+            }
+        }
+    }
+
+    // Bounded sweep of expired unused links per new invite.
+    let _ = sweep_expired_invites(store.db, now_ms, INVITE_SWEEP_BATCH_LIMIT)?
+
+    let invite_id = mint_invite_id()?
+    let secret = match try marrow.ribo_auth.mint_random_token(24u64) {
+        .Ok(t) => t
+        .Err(e) => fail map_auth_err(move e)
+    }
+    let secret_hash = match try marrow.ribo_auth.sha256_hex(secret) {
+        .Ok(h) => h
+        .Err(e) => fail map_auth_err(move e)
+    }
+    let expires_at_ms: Option<i64> = match input.expires_in_ms {
+        .Some(dur) => .Some(now_ms + dur)
+        .None => .None
+    }
+    let by_key = input.by.key()
+
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = store.db.prepare(
+            "INSERT INTO roam_invites
+             (invite_id, workspace_id, target_thing_id, role, group_id, note, secret, secret_hash, by_key, max_uses, used, redeemed_by, expires_at_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, '', ?11, ?12);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, invite_id)?
+        st.bind_text(2, input.workspace_id)?
+        match input.target_thing_id {
+            .Some(tid) => st.bind_text(3, tid)?
+            .None => st.bind_null(3)?
+        }
+        st.bind_text(4, input.role.as_str())?
+        match input.group_id {
+            .Some(gid) => st.bind_text(5, gid)?
+            .None => st.bind_null(5)?
+        }
+        st.bind_text(6, note_text)?
+        st.bind_text(7, secret)?
+        st.bind_text(8, secret_hash)?
+        st.bind_text(9, by_key)?
+        match max_uses {
+            .Some(m) => st.bind_i64(10, m)?
+            .None => st.bind_null(10)?
+        }
+        match expires_at_ms {
+            .Some(exp) => st.bind_i64(11, exp)?
+            .None => st.bind_null(11)?
+        }
+        st.bind_i64(12, now_ms)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {
+            let link = "$invite_id.$secret"
+            let url = "$INVITE_PATH#$link"
+            InviteCreated { invite_id, link, url }
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Returns the shareable `/invite#<id>.<secret>` link again only if:
+/// - the link exists and kept a non-empty `secret` (`invites-no-secret.test.ts`),
+/// - it is NOT a single-use link currently waiting on its newcomer mid-sign-in,
+/// - and if `caller` is a human/agent, they could create that link right now.
+pub fn get_invite_link(
+    store: marrow.ribo_chord.ChordStore,
+    workspace_id: str,
+    invite_id: str,
+    caller: InviteSource,
+    enforce_caller_checks: bool
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(rec) = load_invite_record(store.db, invite_id)? else {
+        return .None
+    }
+    if rec.workspace_id != workspace_id {
+        return .None
+    }
+    if rec.secret.is_empty() {
+        return .None
+    }
+    let is_single = rec.max_uses is .Some(1)
+    if is_single && !rec.redeemed_by.is_empty() {
+        return .None
+    }
+    if enforce_caller_checks && caller_is_human_or_agent(caller) {
+        let all_places = list_places(store, true)?
+        let ws_role = effective_role_at_workspace(store.db, all_places.view_of(), caller, rec.workspace_id)?
+        if !ws_role.at_least(.Owner) {
+            fail .Forbidden { reason: "no Share permission at workspace '${rec.workspace_id}'" }
+        }
+        if rec.target_thing_id is .Some(tid) {
+            let .Some(thing) = get_thing(store, tid)? else {
+                fail .Forbidden { reason: "target thing '$tid' no longer exists" }
+            }
+            if !caller_has_admin_on_thing(store.db, all_places.view_of(), caller, rec.workspace_id, tid, thing.meta.place_id)? {
+                fail .Forbidden { reason: "no Share/Admin permission on target thing '$tid'" }
+            }
+        }
+        if rec.group_id is .Some(gid) {
+            let .Some(grp) = get_invite_group(store.db, gid)? else {
+                fail .Forbidden { reason: "group '$gid' no longer exists" }
+            }
+            if !caller_manages_group(store.db, all_places.view_of(), caller, grp)? {
+                fail .Forbidden { reason: "may not add people to group '$gid'" }
+            }
+        }
+    }
+    .Some("${rec.invite_id}.${rec.secret}")
+}
+
+priv fn delete_invite_row(db: marrow.cyto_sqlite.Db, invite_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("DELETE FROM roam_invites WHERE invite_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, invite_id)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn check_invite_redeemable(
+    store: marrow.ribo_chord.ChordStore,
+    link: str,
+    now_ms: i64
+) -> Result<(InviteRecord, Vec<Place>), InviteRefusalReason>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let .Some((invite_id, secret)) = marrow.ribo_auth.split_dot_token(link) else {
+        return .Err(.Invalid)
+    }
+    let .Some(rec) = load_invite_record(store.db, invite_id)? else {
+        return .Err(.Invalid)
+    }
+    let hash_ok = match try marrow.ribo_auth.verify_secret_sha256_hex(secret, rec.secret_hash) {
+        .Ok(b) => b
+        .Err(e) => fail map_auth_err(move e)
+    }
+    if !hash_ok {
+        return .Err(.Invalid)
+    }
+
+    let all_places = list_places(store, true)?
+    let ws_exists = for i in 0..all_places.len() {
+        if all_places[i].id == rec.workspace_id { break true }
+    } else {
+        false
+    }
+    let ws_archived = if ws_exists { is_place_effectively_archived(store, rec.workspace_id)? } else { true }
+    if !ws_exists || ws_archived {
+        // Used-up link stays so a later revoke after unarchive can still remove its people.
+        if rec.used == 0 && rec.redeemed_by.is_empty() {
+            delete_invite_row(store.db, rec.invite_id)?
+            return .Err(.Gone)
+        }
+        return .Err(.Invalid)
+    }
+
+    // Exhausted check (unless a single-use link is currently waiting on its newcomer).
+    if rec.max_uses is .Some(m) {
+        if rec.used >= m && rec.redeemed_by.is_empty() {
+            return .Err(.Invalid)
+        }
+    }
+
+    // Expiry check happens BEFORE inviter Share recheck (expired link says expired and stays).
+    if rec.expires_at_ms is .Some(exp) {
+        if now_ms >= exp {
+            return .Err(.Expired)
+        }
+    }
+
+    // Group existence & subtree recheck.
+    let grp_opt: Option<InviteGroupRecord> = match rec.group_id {
+        .Some(gid) => {
+            let .Some(grp) = get_invite_group(store.db, gid)? else {
+                return .Err(.GroupGone)
+            }
+            if !group_in_workspace_subtree(all_places.view_of(), grp, rec.workspace_id) {
+                return .Err(.GroupGone)
+            }
+            .Some(grp)
+        }
+        .None => .None
+    }
+
+    // Recheck maker's Share, target Admin, and group manager permissions.
+    let maker = InviteSource.from_key(rec.by_key)
+    if caller_is_human_or_agent(maker) {
+        let ws_role = effective_role_at_workspace(store.db, all_places.view_of(), maker, rec.workspace_id)?
+        if !ws_role.at_least(.Owner) {
+            return .Err(.Inviter)
+        }
+        if rec.target_thing_id is .Some(tid) {
+            let .Some(thing) = get_thing(store, tid)? else {
+                return .Err(.Inviter)
+            }
+            if !caller_has_admin_on_thing(store.db, all_places.view_of(), maker, rec.workspace_id, tid, thing.meta.place_id)? {
+                return .Err(.Inviter)
+            }
+        }
+        if grp_opt is .Some(grp) {
+            if !caller_manages_group(store.db, all_places.view_of(), maker, grp)? {
+                return .Err(.Inviter)
+            }
+        }
+    }
+
+    .Ok((rec, all_places))
+}
+
+/// Redeems an invite link for a newcomer (`name == None` only checks & asks with the inviter's note;
+/// `name == Some(n)` creates the person with `n` — never the note — and writes their role row & group membership).
+pub fn redeem_invite_newcomer(
+    store: marrow.ribo_chord.ChordStore,
+    link: str,
+    name: Option<str>,
+    now_ms: i64
+) -> InviteRedeemResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    if name is .Some(n) {
+        validate_invite_text("name", n)?
+    }
+
+    let (rec, _all_places) = match check_invite_redeemable(store, link, now_ms)? {
+        .Ok(pair) => pair
+        .Err(reason) => return .Refused { reason }
+    }
+
+    let is_single = rec.max_uses is .Some(1)
+    if is_single && !rec.redeemed_by.is_empty() {
+        let existing_name = match get_invite_person(store.db, rec.redeemed_by)? {
+            .Some(p) => p.name
+            .None => ""
+        }
+        return .Made {
+            invite_id: rec.invite_id,
+            person_id: rec.redeemed_by,
+            name: existing_name,
+            workspace_id: rec.workspace_id,
+            thing_id: rec.target_thing_id,
+            role: rec.role,
+        }
+    }
+
+    let .Some(given_name) = name else {
+        // Without a name, only ask (nothing written, nothing marked). Multi-use links hide the note.
+        return .Asks { note: if is_single { rec.note } else { "" } }
+    }
+
+    let person_id = mint_person_id()?
+    let inv_src_key = invite_source_key(rec.invite_id)
+    let at_id = rec.target_thing_id ?? rec.workspace_id
+    let party_key = "person/$person_id"
+
+    let tx_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        store.db.begin_immediate()?
+        {
+            let st = store.db.prepare(
+                "INSERT INTO roam_persons (person_id, name, made_by_key, is_owner, created_at_ms)
+                 VALUES (?1, ?2, ?3, 0, ?4);"
+            )?
+            defer st.finalize()
+            st.bind_text(1, person_id)?
+            st.bind_text(2, given_name)?
+            st.bind_text(3, inv_src_key)?
+            st.bind_i64(4, now_ms)?
+            let _ = st.step()?
+        }
+        {
+            let st = store.db.prepare(
+                "INSERT INTO roam_invite_roles (at_id, party_key, role, source_key, by_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5);"
+            )?
+            defer st.finalize()
+            st.bind_text(1, at_id)?
+            st.bind_text(2, party_key)?
+            st.bind_text(3, rec.role.as_str())?
+            st.bind_text(4, inv_src_key)?
+            st.bind_text(5, rec.by_key)?
+            let _ = st.step()?
+        }
+        if rec.group_id is .Some(gid) {
+            let st = store.db.prepare(
+                "INSERT OR IGNORE INTO roam_group_members (group_id, person_id, source_key)
+                 VALUES (?1, ?2, ?3);"
+            )?
+            defer st.finalize()
+            st.bind_text(1, gid)?
+            st.bind_text(2, person_id)?
+            st.bind_text(3, inv_src_key)?
+            let _ = st.step()?
+        }
+        if is_single {
+            let st = store.db.prepare(
+                "UPDATE roam_invites SET redeemed_by = ?1 WHERE invite_id = ?2;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, person_id)?
+            st.bind_text(2, rec.invite_id)?
+            let _ = st.step()?
+        } else {
+            let st = store.db.prepare(
+                "UPDATE roam_invites SET used = used + 1 WHERE invite_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, rec.invite_id)?
+            let _ = st.step()?
+        }
+        store.db.commit()?
+    }
+    match tx_res {
+        .Ok(_) => .Made {
+            invite_id: rec.invite_id,
+            person_id,
+            name: given_name.clone(),
+            workspace_id: rec.workspace_id,
+            thing_id: rec.target_thing_id,
+            role: rec.role,
+        }
+        .Err(e) => {
+            store.db.rollback()
+            fail map_sql_err(e)
+        }
+    }
+}
+
+/// Redeems an invite link for an already signed-in person:
+/// - keeps any strictly higher role row they already hold at `at_id`,
+/// - joins the link's group with source `invite/<id>`,
+/// - increments `used` immediately (so a single-use link is spent at once).
+pub fn redeem_invite_person(
+    store: marrow.ribo_chord.ChordStore,
+    link: str,
+    person_id: str,
+    now_ms: i64
+) -> InviteRedeemResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let (rec, all_places) = match check_invite_redeemable(store, link, now_ms)? {
+        .Ok(pair) => pair
+        .Err(reason) => return .Refused { reason }
+    }
+    let is_single = rec.max_uses is .Some(1)
+    if is_single && !rec.redeemed_by.is_empty() {
+        return .Refused { reason: .Invalid }
+    }
+
+    let at_id = rec.target_thing_id ?? rec.workspace_id
+    let party_key = "person/$person_id"
+    let inv_src_key = invite_source_key(rec.invite_id)
+    let existing_best = highest_role_for_party_at(store.db, at_id, party_key)?
+    let should_write_role = rec.role.rank() > existing_best.rank()
+
+    let tx_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        store.db.begin_immediate()?
+        if should_write_role {
+            let st = store.db.prepare(
+                "INSERT INTO roam_invite_roles (at_id, party_key, role, source_key, by_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(at_id, party_key, source_key)
+                 DO UPDATE SET role = excluded.role, by_key = excluded.by_key;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, at_id)?
+            st.bind_text(2, party_key)?
+            st.bind_text(3, rec.role.as_str())?
+            st.bind_text(4, inv_src_key)?
+            st.bind_text(5, rec.by_key)?
+            let _ = st.step()?
+        }
+        if rec.group_id is .Some(gid) {
+            let st = store.db.prepare(
+                "INSERT OR IGNORE INTO roam_group_members (group_id, person_id, source_key)
+                 VALUES (?1, ?2, ?3);"
+            )?
+            defer st.finalize()
+            st.bind_text(1, gid)?
+            st.bind_text(2, person_id)?
+            st.bind_text(3, inv_src_key)?
+            let _ = st.step()?
+        }
+        {
+            let st = store.db.prepare(
+                "UPDATE roam_invites SET used = used + 1 WHERE invite_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, rec.invite_id)?
+            let _ = st.step()?
+        }
+        store.db.commit()?
+    }
+    match tx_res {
+        .Ok(_) => {
+            let path = place_ancestor_path(all_places.view_of(), rec.workspace_id)
+            .Joined {
+                invite_id: rec.invite_id,
+                person_id: person_id.clone(),
+                workspace_id: rec.workspace_id,
+                thing_id: rec.target_thing_id,
+                path,
+                role: if should_write_role { rec.role } else { existing_best },
+            }
+        }
+        .Err(e) => {
+            store.db.rollback()
+            fail map_sql_err(e)
+        }
+    }
+}
+
+/// Finishes a single-use newcomer redemption (clearing `redeemed_by` and incrementing `used`),
+/// answering `.Spent` once and `.Lost` for a wrong person, duplicate spend, revoked, or unknown link.
+pub fn spend_invite(
+    db: marrow.cyto_sqlite.Db,
+    link: str,
+    person_id: str
+) -> InviteSpendResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let .Some((invite_id, secret)) = marrow.ribo_auth.split_dot_token(link) else {
+        return .Lost
+    }
+    let .Some(rec) = load_invite_record(db, invite_id)? else {
+        return .Lost
+    }
+    let hash_ok = match try marrow.ribo_auth.verify_secret_sha256_hex(secret, rec.secret_hash) {
+        .Ok(b) => b
+        .Err(e) => fail map_auth_err(move e)
+    }
+    if !hash_ok {
+        return .Lost
+    }
+    let is_single = rec.max_uses is .Some(1)
+    if is_single {
+        if rec.redeemed_by != person_id {
+            return .Lost
+        }
+        if get_invite_person(db, person_id)?.is_none() {
+            return .Lost
+        }
+        let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare(
+                "UPDATE roam_invites SET redeemed_by = '', used = used + 1 WHERE invite_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, invite_id)?
+            let _ = st.step()?
+        }
+        match res {
+            .Ok(_) => .Spent
+            .Err(e) => fail map_sql_err(e)
+        }
+    } else {
+        if get_invite_person(db, person_id)?.is_none() {
+            return .Lost
+        }
+        .Spent
+    }
+}
+
+priv fn person_is_referenced_anywhere(
+    db: marrow.cyto_sqlite.Db,
+    person_id: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let pkey = "person/$person_id"
+    let role_ref: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT 1 FROM roam_invite_roles WHERE party_key = ?1 LIMIT 1;")?
+        defer st.finalize()
+        st.bind_text(1, pkey)?
+        st.step()? == .Row
+    }
+    match role_ref {
+        .Ok(true) => return true
+        .Ok(false) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+    let grp_ref: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT 1 FROM roam_group_members WHERE person_id = ?1 LIMIT 1;")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        st.step()? == .Row
+    }
+    match grp_ref {
+        .Ok(b) => b
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Lists every person brought or created by `invite_id`, and whether `revoke_invite(..., remove_people=true)`
+/// would delete that person record (matching upstream `list-objects.test.ts` link people view).
+pub fn list_invite_people(
+    db: marrow.cyto_sqlite.Db,
+    invite_id: str
+) -> Vec<InvitePersonEntry>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let src_key = invite_source_key(invite_id)
+    let pids: Vec<str> = []
+
+    // 1. Persons created by this invite
+    let made_res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT person_id FROM roam_persons WHERE made_by_key = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, src_key)?
+        let out: Vec<str> = []
+        while st.step()? == .Row { out.push(st.col_text(0)?) }
+        out
+    }
+    let made_ids = match made_res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    for i in 0..made_ids.len() {
+        if !pids.contains(made_ids[i]) { pids.push(made_ids[i].clone()) }
+    }
+
+    // 2. Persons who got a role row from this invite
+    let role_res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT party_key FROM roam_invite_roles WHERE source_key = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, src_key)?
+        let out: Vec<str> = []
+        while st.step()? == .Row {
+            let pk = st.col_text(0)?
+            if pk.starts_with("person/") {
+                out.push(pk[7..pk.len()].clone())
+            }
+        }
+        out
+    }
+    let role_ids = match role_res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    for i in 0..role_ids.len() {
+        if !pids.contains(role_ids[i]) { pids.push(role_ids[i].clone()) }
+    }
+
+    // 3. Persons who only joined a group through this invite
+    let mem_res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT person_id FROM roam_group_members WHERE source_key = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, src_key)?
+        let out: Vec<str> = []
+        while st.step()? == .Row { out.push(st.col_text(0)?) }
+        out
+    }
+    let mem_ids = match mem_res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    for i in 0..mem_ids.len() {
+        if !pids.contains(mem_ids[i]) { pids.push(mem_ids[i].clone()) }
+    }
+
+    let entries: Vec<InvitePersonEntry> = []
+    for i in 0..pids.len() {
+        let pid = pids[i]
+        let .Some(p) = get_invite_person(db, pid)? else { continue }
+        let made_by_this = p.made_by_key == src_key
+        let removable = if made_by_this {
+            // Check if any role row or membership from a DIFFERENT source keeps them.
+            let other_role: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+                let st = db.prepare(
+                    "SELECT 1 FROM roam_invite_roles WHERE party_key = ?1 AND source_key != ?2 LIMIT 1;"
+                )?
+                defer st.finalize()
+                st.bind_text(1, "person/$pid")?
+                st.bind_text(2, src_key)?
+                st.step()? == .Row
+            }
+            let has_other_role = match other_role {
+                .Ok(b) => b
+                .Err(e) => fail map_sql_err(e)
+            }
+            let other_mem: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+                let st = db.prepare(
+                    "SELECT 1 FROM roam_group_members WHERE person_id = ?1 AND source_key != ?2 LIMIT 1;"
+                )?
+                defer st.finalize()
+                st.bind_text(1, pid)?
+                st.bind_text(2, src_key)?
+                st.step()? == .Row
+            }
+            let has_other_mem = match other_mem {
+                .Ok(b) => b
+                .Err(e) => fail map_sql_err(e)
+            }
+            !has_other_role && !has_other_mem
+        } else {
+            false
+        }
+        entries.push(InvitePersonEntry {
+            person_id: pid.clone(),
+            name: p.name,
+            made_by_this_invite: made_by_this,
+            removable,
+        })
+    }
+    entries
+}
+
+/// Revokes `invite_id`.
+/// - Refuses an agent caller with `remove_people = true` while a single-use link still waits on a newcomer (`linkNotShown`).
+/// - With `remove_people = true`: deletes role rows & group memberships written by the link, and removes
+///   persons created by the link whom nothing else references (listing them in `ended_sign_in_person_ids`).
+/// - With `remove_people = false`: deletes only the invite row.
+pub fn revoke_invite(
+    db: marrow.cyto_sqlite.Db,
+    invite_id: str,
+    remove_people: bool,
+    caller: InviteSource
+) -> RevokeInviteOutcome
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(rec) = load_invite_record(db, invite_id)? else {
+        return RevokeInviteOutcome {
+            revoked: false,
+            removed_role_rows: 0u64,
+            removed_memberships: 0u64,
+            removed_person_ids: [],
+            ended_sign_in_person_ids: [],
+        }
+    }
+    if remove_people && (caller is .Agent { .. }) && !rec.redeemed_by.is_empty() {
+        fail .InvalidInput { msg: "linkNotShown: agent cannot remove newcomer mid-sign-in" }
+    }
+
+    let src_key = invite_source_key(invite_id)
+    if !remove_people {
+        delete_invite_row(db, invite_id)?
+        return RevokeInviteOutcome {
+            revoked: true,
+            removed_role_rows: 0u64,
+            removed_memberships: 0u64,
+            removed_person_ids: [],
+            ended_sign_in_person_ids: [],
+        }
+    }
+
+    // Collect counts & candidates before deletion.
+    let role_count: u64 = {
+        let r: Result<i64, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT COUNT(*) FROM roam_invite_roles WHERE source_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            if st.step()? == .Row { st.col_i64(0) } else { 0 }
+        }
+        match r { .Ok(c) => c.to_u64(), .Err(e) => fail map_sql_err(e) }
+    }
+    let mem_count: u64 = {
+        let r: Result<i64, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT COUNT(*) FROM roam_group_members WHERE source_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            if st.step()? == .Row { st.col_i64(0) } else { 0 }
+        }
+        match r { .Ok(c) => c.to_u64(), .Err(e) => fail map_sql_err(e) }
+    }
+    let candidates: Vec<str> = {
+        let r: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT person_id FROM roam_persons WHERE made_by_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    }
+
+    let tx_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        db.begin_immediate()?
+        {
+            let st = db.prepare("DELETE FROM roam_invite_roles WHERE source_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let _ = st.step()?
+        }
+        {
+            let st = db.prepare("DELETE FROM roam_group_members WHERE source_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let _ = st.step()?
+        }
+        {
+            let st = db.prepare("DELETE FROM roam_invites WHERE invite_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, invite_id)?
+            let _ = st.step()?
+        }
+        db.commit()?
+    }
+    match tx_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            db.rollback()
+            fail map_sql_err(e)
+        }
+    }
+
+    let removed_people: Vec<str> = []
+    for i in 0..candidates.len() {
+        let pid = candidates[i]
+        if !person_is_referenced_anywhere(db, pid)? {
+            let del_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                let st = db.prepare("DELETE FROM roam_persons WHERE person_id = ?1;")?
+                defer st.finalize()
+                st.bind_text(1, pid)?
+                let _ = st.step()?
+            }
+            match del_res {
+                .Ok(_) => removed_people.push(pid.clone())
+                .Err(e) => fail map_sql_err(e)
+            }
+        }
+    }
+
+    let ended = clone_str_vec(removed_people.view_of())
+    RevokeInviteOutcome {
+        revoked: true,
+        removed_role_rows: role_count,
+        removed_memberships: mem_count,
+        removed_person_ids: move removed_people,
+        ended_sign_in_person_ids: move ended,
+    }
+}
+
+/// Cascades removal when a workspace is permanently removed: deletes its invites and
+/// any groups managed by that workspace (plus invites naming those groups).
+pub fn cleanup_invites_for_removed_workspace(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let gids: Vec<str> = {
+        let r: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare(
+                "SELECT group_id FROM roam_groups WHERE managed_by_kind = 'workspace' AND managed_by_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, workspace_id)?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    }
+    let removed = 0u64
+    for i in 0..gids.len() {
+        let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("DELETE FROM roam_invites WHERE group_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, gids[i])?
+            let _ = st.step()?
+            let st2 = db.prepare("DELETE FROM roam_group_members WHERE group_id = ?1;")?
+            defer st2.finalize()
+            st2.bind_text(1, gids[i])?
+            let _ = st2.step()?
+            let st3 = db.prepare("DELETE FROM roam_groups WHERE group_id = ?1;")?
+            defer st3.finalize()
+            st3.bind_text(1, gids[i])?
+            let _ = st3.step()?
+        }
+        match r { .Ok(_) => removed += 1u64, .Err(e) => fail map_sql_err(e) }
+    }
+    let r2: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("DELETE FROM roam_invites WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        let _ = st.step()?
+    }
+    match r2 { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    removed
+}
+
+/// Cascades cleanup for an automated/directory source (`store.deleteEverythingFrom`):
+/// - Retires invites naming groups managed by `source`, and deletes those groups.
+/// - Revokes invites created directly by `source` WITH `remove_people = true`.
+/// - Deletes invites created by persons made by `source` (keeping people they brought in!).
+/// - Deletes role rows & group memberships with `source_key == source.key()`, and removes
+///   persons made by `source` whom nothing else references.
+pub fn delete_everything_from_source(
+    db: marrow.cyto_sqlite.Db,
+    source: InviteSource
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let src_key = source.key()
+
+    // 1. Groups managed by this source -> delete their invites, memberships, and group rows.
+    let gids: Vec<str> = {
+        let r: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare(
+                "SELECT group_id FROM roam_groups WHERE managed_by_kind = 'source' AND managed_by_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    }
+    for i in 0..gids.len() {
+        let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("DELETE FROM roam_invites WHERE group_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, gids[i])?
+            let _ = st.step()?
+            let st2 = db.prepare("DELETE FROM roam_group_members WHERE group_id = ?1;")?
+            defer st2.finalize()
+            st2.bind_text(1, gids[i])?
+            let _ = st2.step()?
+            let st3 = db.prepare("DELETE FROM roam_groups WHERE group_id = ?1;")?
+            defer st3.finalize()
+            st3.bind_text(1, gids[i])?
+            let _ = st3.step()?
+        }
+        match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+
+    // 2. Invites made directly by this source -> revoke WITH remove_people = true.
+    let direct_inv_ids: Vec<str> = {
+        let r: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT invite_id FROM roam_invites WHERE by_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    }
+    let removed_people: Vec<str> = []
+    for i in 0..direct_inv_ids.len() {
+        let out = revoke_invite(db, direct_inv_ids[i], true, source)?
+        for j in 0..out.removed_person_ids.len() {
+            if !removed_people.contains(out.removed_person_ids[j]) {
+                removed_people.push(out.removed_person_ids[j].clone())
+            }
+        }
+    }
+
+    // 3. Persons made by this source -> delete invites those persons made (without removing whom they brought in).
+    let src_persons: Vec<str> = {
+        let r: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT person_id FROM roam_persons WHERE made_by_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, src_key)?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    }
+    for i in 0..src_persons.len() {
+        let p_by = "person/${src_persons[i]}"
+        let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("DELETE FROM roam_invites WHERE by_key = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, p_by)?
+            let _ = st.step()?
+            let st2 = db.prepare("DELETE FROM roam_invite_roles WHERE party_key = ?1 AND source_key = ?2;")?
+            defer st2.finalize()
+            st2.bind_text(1, p_by)?
+            st2.bind_text(2, src_key)?
+            let _ = st2.step()?
+        }
+        match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+
+    // 4. Delete direct role rows and memberships from this source.
+    let r3: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("DELETE FROM roam_invite_roles WHERE source_key = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, src_key)?
+        let _ = st.step()?
+        let st2 = db.prepare("DELETE FROM roam_group_members WHERE source_key = ?1;")?
+        defer st2.finalize()
+        st2.bind_text(1, src_key)?
+        let _ = st2.step()?
+    }
+    match r3 { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+
+    // 5. Remove persons made by this source whom nothing else references.
+    for i in 0..src_persons.len() {
+        let pid = src_persons[i]
+        if !person_is_referenced_anywhere(db, pid)? {
+            let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                let st = db.prepare("DELETE FROM roam_persons WHERE person_id = ?1;")?
+                defer st.finalize()
+                st.bind_text(1, pid)?
+                let _ = st.step()?
+            }
+            match r {
+                .Ok(_) => removed_people.push(pid.clone())
+                .Err(e) => fail map_sql_err(e)
+            }
+        }
+    }
+
+    removed_people
+}

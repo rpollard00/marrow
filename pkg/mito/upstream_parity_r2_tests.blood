@@ -1,0 +1,754 @@
+/// Helium Swarm 2.4 upstream parity tests for `pkg/mito`:
+/// - `suite/agent-session-mcp.test.ts` (session MCP lifecycle, exposure gating, filtering, reconnect/reload)
+/// - `mcp-extension.test.ts` (config validation, env expansion, toolExposure, servers section, HTTP hub)
+/// - `interactive-mode-status.test.ts` (status coalescing, managed tool groups, compact extension labels, quietStartup)
+/// - `footer-width.test.ts` (cwd formatting, CJK width bounds, routed virtual model, usage cost, cache hit, billing labels)
+/// - `radius.test.ts` (gateway URL, config parsing, custom models.json validation, startup selection, billing transition)
+namespace marrow.mito
+
+// ============================================================================
+// 1. suite/agent-session-mcp.test.ts
+// ============================================================================
+
+test "parity(coding-agent): [suite/agent-session-mcp.test.ts] --tools, --no-tools, and --exclude-tools filter direct and codemode MCP tools" {
+    let direct_mcp: Vec<marrow.mito_ai.ToolDef> = [
+        marrow.mito_ai.ToolDef { name: "mcp__docs__search", description: "search", parameters_schema_json: "{}" },
+        marrow.mito_ai.ToolDef { name: "mcp__docs__fail", description: "fail", parameters_schema_json: "{}" },
+        marrow.mito_ai.ToolDef { name: "mcp__docs__shot", description: "shot", parameters_schema_json: "{}" },
+    ]
+    let cm_tools: Vec<marrow.mito_ai.ToolDef> = [codemode_tool_def()]
+    let s_def = marrow.mito_ai.PiSettings.defaults()
+    let plugins = assemble_plugin_tool_defs(PluginConfig {})
+
+    // --no-tools removes every tool including direct MCP and codemode.
+    let .Ok(no_tools_args) = try parse_cli_args(["--no-tools", "-p", "go"]) else { assert false; return }
+    assert resolve_all_active_tools(no_tools_args, s_def, plugins, direct_mcp, cm_tools, []).is_empty()
+
+    // --tools read,codemode keeps codemode and excludes unnamed direct MCP tools.
+    let .Ok(read_cm_args) = try parse_cli_args(["--tools", "read,codemode", "-p", "go"]) else { assert false; return }
+    let read_cm = resolve_all_active_tools(read_cm_args, s_def, plugins, direct_mcp, cm_tools, [])
+    assert read_cm.len() == 2u64
+    assert read_cm[0].name == "read"
+    assert read_cm[1].name == "codemode"
+
+    // --tools codemode,mcp__docs__s* selects matching MCP direct tools only.
+    let .Ok(glob_args) = try parse_cli_args(["--tools", "codemode,mcp__docs__s*", "-p", "go"]) else { assert false; return }
+    let glob_res = resolve_all_active_tools(glob_args, s_def, plugins, direct_mcp, cm_tools, [])
+    assert glob_res.len() == 3u64
+    assert glob_res[0].name == "codemode"
+    assert glob_res[1].name == "mcp__docs__search"
+    assert glob_res[2].name == "mcp__docs__shot"
+
+    // --exclude-tools mcp__docs__f* drops matching MCP tools while keeping others.
+    let .Ok(excl_args) = try parse_cli_args(["--tools", "codemode,mcp__docs__*", "--exclude-tools", "mcp__docs__f*", "-p", "go"]) else {
+        assert false; return
+    }
+    let excl_res = resolve_all_active_tools(excl_args, s_def, plugins, direct_mcp, cm_tools, [])
+    assert excl_res.len() == 3u64
+    assert excl_res[0].name == "codemode"
+    assert excl_res[1].name == "mcp__docs__search"
+    assert excl_res[2].name == "mcp__docs__shot"
+}
+
+test "parity(coding-agent): [suite/agent-session-mcp.test.ts] exposure separation keeps codemode/deferred out of direct_tool_defs and hidden out of codemode_tools" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let hub = McpHub.empty()
+        defer McpHub.close(move hub)
+
+        hub.server_exposures.push(("docs", .Hidden))
+        hub.tool_exposures.push(("docs", "search", .Direct))
+        hub.tool_exposures.push(("docs", "shot", .Codemode))
+        hub.tool_exposures.push(("docs", "lazy", .Deferred))
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "search", description: "Search docs", input_schema_json: "{}" })
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "shot", description: "Screenshot", input_schema_json: "{}" })
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "lazy", description: "Deferred tool", input_schema_json: "{}" })
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "secret", description: "Hidden tool", input_schema_json: "{}" })
+
+        let directs = hub.direct_tool_defs()
+        assert directs.len() == 1u64
+        assert directs[0].name == "mcp__docs__search"
+
+        let cm = hub.codemode_tools()
+        assert cm.len() == 3u64
+        for t in cm {
+            assert t.name != "secret"
+        }
+        assert hub.has_codemode_eligible_tools()
+        assert hub.tool_exposure("docs", "search") == .Direct
+        assert hub.tool_exposure("docs", "shot") == .Codemode
+        assert hub.tool_exposure("docs", "lazy") == .Deferred
+        assert hub.tool_exposure("docs", "secret") == .Hidden
+    }
+}
+
+priv fn r2_dispatch_text(res: marrow.mito_core.ToolDispatchResult) -> str {
+    if res.content.is_empty() { return "" }
+    match res.content[0] {
+        .Text { text } => text.clone()
+        _ => ""
+    }
+}
+
+test "parity(coding-agent): [suite/agent-session-mcp.test.ts] mcp_list_servers, mcp_list_tools, and mcp_call_tool enforce hidden, excluded, and allowlist policy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, marrow.sys.PiSysFfi } {
+        let hub = McpHub.empty()
+        hub.server_exposures.push(("docs", .Direct))
+        hub.tool_exposures.push(("docs", "secret", .Hidden))
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "search", description: "Search docs", input_schema_json: "{}" })
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "docs", name: "secret", description: "Hidden", input_schema_json: "{}" })
+        hub.tools.push(marrow.mito_mcp.McpTool { server_name: "other", name: "ping", description: "Ping", input_schema_json: "{}" })
+        hub.failed_servers.push(FailedMcpServer { name: "broken", transport: "stdio", error: "spawn ENOENT" })
+
+        let shared = std.sync.Shared.new_mutex(move hub)
+        defer close_shared_mcp_hub(move shared)
+
+        // mcp_list_servers includes failed servers with status "error"
+        let .Some(srv_res) = try_dispatch_mcp_plugin_guarded(shared, "mcp_list_servers", "{}", .None, [], false) else {
+            assert false; return
+        }
+        assert !srv_res.is_error
+        let srv_txt = r2_dispatch_text(srv_res)
+        assert srv_txt.contains("\"name\":\"broken\"")
+        assert srv_txt.contains("\"status\":\"error\"")
+        assert srv_txt.contains("spawn ENOENT")
+
+        // mcp_list_tools filters out hidden tools and honors server_name filter
+        let .Some(all_tools_res) = try_dispatch_mcp_plugin_guarded(shared, "mcp_list_tools", "{}", .None, [], false) else {
+            assert false; return
+        }
+        let all_txt = r2_dispatch_text(all_tools_res)
+        assert all_txt.contains("mcp__docs__search")
+        assert all_txt.contains("mcp__other__ping")
+        assert !all_txt.contains("secret")
+
+        let .Some(filt_res) = try_dispatch_mcp_plugin_guarded(shared, "mcp_list_tools", "{\"server_name\":\"docs\"}", .None, [], false) else {
+            assert false; return
+        }
+        let filt_txt = r2_dispatch_text(filt_res)
+        assert filt_txt.contains("mcp__docs__search")
+        assert !filt_txt.contains("mcp__other__ping")
+
+        // mcp_call_tool rejects hidden tools even with no CLI allowlist/exclude
+        let .Some(hidden_call) = try_dispatch_mcp_plugin_guarded(
+            shared,
+            "mcp_call_tool",
+            "{\"server_name\":\"docs\",\"tool_name\":\"secret\",\"arguments\":{}}",
+            .None,
+            [],
+            false
+        ) else { assert false; return }
+        assert hidden_call.is_error
+        assert r2_dispatch_text(hidden_call).contains("not found")
+
+        // mcp_call_tool rejects excluded pattern match
+        let .Some(excl_call) = try_dispatch_mcp_plugin_guarded(
+            shared,
+            "mcp_call_tool",
+            "{\"server_name\":\"docs\",\"tool_name\":\"search\",\"arguments\":{}}",
+            .None,
+            ["mcp__docs__s*"],
+            false
+        ) else { assert false; return }
+        assert excl_call.is_error
+
+        // mcp_call_tool rejects allowlist miss when explicit allowlist is enforced
+        let .Some(allow_miss) = try_dispatch_mcp_plugin_guarded(
+            shared,
+            "mcp_call_tool",
+            "{\"server_name\":\"docs\",\"tool_name\":\"search\",\"arguments\":{}}",
+            .Some(["read"]),
+            [],
+            true
+        ) else { assert false; return }
+        assert allow_miss.is_error
+
+        // mcp_call_tool validation errors on missing required args
+        let .Some(no_srv) = try_dispatch_mcp_plugin(shared, "mcp_call_tool", "{\"tool_name\":\"search\"}") else {
+            assert false; return
+        }
+        assert no_srv.is_error
+        let .Some(no_tool) = try_dispatch_mcp_plugin(shared, "mcp_call_tool", "{\"server_name\":\"docs\"}") else {
+            assert false; return
+        }
+        assert no_tool.is_error
+
+        // mcp_call_tool reports disconnected server cleanly
+        let .Some(disconn) = try_dispatch_mcp_plugin(shared, "mcp_call_tool", "{\"server_name\":\"docs\",\"tool_name\":\"search\"}") else {
+            assert false; return
+        }
+        assert disconn.is_error
+        assert r2_dispatch_text(disconn).contains("not connected")
+    }
+}
+
+test "parity(coding-agent): [suite/agent-session-mcp.test.ts] sync_configs reloads exposure changes, drops disabled servers, and reconnects HTTP servers after transient failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, marrow.sys.PiSysFfi } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (started1, exp_after_update, started_retry, removed_ok, final_count) = scope {
+            let srv = fork {
+                // First connect: initialize -> notifications/initialized -> tools/list
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "200 OK",
+                    content_type: "application/json",
+                    extra_headers: "Mcp-Session-Id: s1\r\n",
+                    body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}",
+                })?
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "202 Accepted",
+                    content_type: "application/json",
+                    body: "",
+                })?
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "200 OK",
+                    content_type: "application/json",
+                    body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"S\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+                })?
+                // Reconnect after removal: initialize -> notifications/initialized -> tools/list
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "200 OK",
+                    content_type: "application/json",
+                    extra_headers: "Mcp-Session-Id: s2\r\n",
+                    body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}",
+                })?
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "202 Accepted",
+                    content_type: "application/json",
+                    body: "",
+                })?
+                let _ = mcp_test_serve_one(listener, MockHttpReply {
+                    status_line: "200 OK",
+                    content_type: "application/json",
+                    body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\",\"description\":\"S2\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+                })?
+                true
+            }
+
+            let hub = McpHub.empty()
+            defer McpHub.close(move hub)
+            let cfgs1 = parse_mcp_config_json_all("""
+            {
+              "mcpServers": {
+                "docs": { "url": "http://127.0.0.1:$port/mcp", "exposure": "codemode" }
+              }
+            }
+            """)
+            let s1 = hub.sync_configs(cfgs1)
+            assert hub.tool_exposure("docs", "search") == .Codemode
+
+            // Updating exposure on already-connected server updates in place without reconnecting.
+            let cfgs2 = parse_mcp_config_json_all("""
+            {
+              "mcpServers": {
+                "docs": { "url": "http://127.0.0.1:$port/mcp", "exposure": "direct" }
+              }
+            }
+            """)
+            let s2 = hub.sync_configs(cfgs2)
+            assert s2.is_empty()
+            let exp2 = hub.tool_exposure("docs", "search")
+
+            // Disabling server removes it cleanly.
+            let cfgs_off = parse_mcp_config_json_all("""
+            {
+              "mcpServers": {
+                "docs": { "url": "http://127.0.0.1:$port/mcp", "enabled": false }
+              }
+            }
+            """)
+            let _ = hub.sync_configs(cfgs_off)
+            let removed = hub.tools.is_empty() && hub.http_clients.is_empty()
+
+            // Re-enabling server reconnects cleanly.
+            let s3 = hub.sync_configs(cfgs1)
+            let cnt = hub.tools.len()
+            let _ = std.tasks.Task.join(move srv)?
+            (s1, exp2, s3, removed, cnt)
+        }
+
+        assert started1.len() == 1u64 && started1[0] == "docs"
+        assert exp_after_update == .Direct
+        assert removed_ok
+        assert started_retry.len() == 1u64 && started_retry[0] == "docs"
+        assert final_count == 1u64
+    }
+}
+
+test "parity(coding-agent): [suite/agent-session-mcp.test.ts] project trust gates .pi/mcp.json and per-project enabled=false overrides global" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mito_mcp_trust_")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        let agent_dir = "$root/agent"
+        let proj_dir = "$root/proj"
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all("$proj_dir/.pi")?
+
+        std.sys.write_text("$agent_dir/mcp.json", """
+        {
+          "mcpServers": {
+            "tools": { "command": "global-tools", "env": { "SECRET": "s1" } },
+            "off_global": { "command": "global-off", "enabled": false }
+          }
+        }
+        """)?
+        std.sys.write_text("$proj_dir/.pi/mcp.json", """
+        {
+          "mcpServers": {
+            "tools": { "enabled": false },
+            "off_global": { "enabled": true },
+            "proj_only": { "command": "local-only" }
+          }
+        }
+        """)?
+
+        let untrusted = discover_mcp_configs_trusted(agent_dir, proj_dir, [], false)
+        assert untrusted.len() == 1u64
+        assert untrusted[0].name == "tools"
+
+        let trusted = discover_mcp_configs_trusted(agent_dir, proj_dir, [], true)
+        assert trusted.len() == 2u64
+        assert trusted[0].name == "off_global"
+        assert trusted[1].name == "proj_only"
+    }
+}
+
+// ============================================================================
+// 2. mcp-extension.test.ts
+// ============================================================================
+
+test "parity(coding-agent): [mcp-extension.test.ts] validate_mcp_config_errors checks names, URLs, SSE, collisions, overrides, auth, and oauth" {
+    let global_doc = """
+    {
+      "mcpServers": {
+        "bad": { "args": ["no command"] },
+        "legacy": { "type": "sse", "url": "https://example.com/sse" },
+        "badUrl": { "url": "example.com/mcp" },
+        "bad name": { "command": "x" },
+        "work-files": { "command": "a" },
+        "work_files": { "command": "b" },
+        "wrong": { "command": "x", "exposure": "model-only" },
+        "badDesc": { "command": "x", "description": 1 },
+        "badToolExp": { "command": "x", "toolExposure": { "a": "visible" } },
+        "plainAuth": { "url": "http://radius.example/mcp", "auth": { "provider": "radius" } },
+        "emptyAuth": { "url": "https://radius.example/mcp", "auth": { "provider": "" } },
+        "okAuth": { "url": "https://radius.example/mcp", "auth": { "provider": "radius" } },
+        "localAuth": { "url": "http://localhost:8788/mcp", "auth": { "provider": "radius-dev" } },
+        "remoteCb": { "url": "https://a.example/mcp", "oauth": { "callbackUrl": "https://example.com/cb" } },
+        "diffPort": { "url": "https://a.example/mcp", "oauth": { "callbackUrl": "http://127.0.0.1:1/cb", "callbackPort": 2 } },
+        "badScope": { "url": "https://a.example/mcp", "oauth": { "scope": ["a"] } },
+        "unnamed": { "url": "https://a.example/mcp", "oauth": { "clientName": " " } },
+        "plainMeta": { "url": "http://idp.example/m", "oauth": { "authServerMetadataUrl": "http://idp.example/m" } },
+        "badReg": { "url": "https://a.example/mcp", "oauth": { "clientRegistration": "oidc" } },
+        "cimdClient": { "url": "https://a.example/mcp", "oauth": { "clientRegistration": "cimd", "clientId": "x" } },
+        "cimdPath": { "url": "https://a.example/mcp", "oauth": { "clientRegistration": "cimd", "callbackUrl": "http://127.0.0.1/cb" } }
+      }
+    }
+    """
+    let errs = validate_mcp_config_errors(global_doc, false, [])
+    let joined = marrow.mito_ai.join_strs(errs, "\n")
+    assert joined.contains("server \"bad\" needs either \"command\"")
+    assert joined.contains("legacy SSE transport is not supported")
+    assert joined.contains("server \"badUrl\": url must be an http or https URL")
+    assert joined.contains("invalid server name \"bad name\"")
+    assert joined.contains("server \"work_files\" conflicts with \"work-files\"")
+    assert joined.contains("server \"wrong\": exposure must be one of")
+    assert joined.contains("server \"badDesc\": description must be a string")
+    assert joined.contains("server \"badToolExp\": toolExposure \"a\" must be one of")
+    assert joined.contains("server \"plainAuth\": auth requires an https URL")
+    assert joined.contains("server \"emptyAuth\": auth.provider must be a provider name")
+    assert !joined.contains("server \"okAuth\"")
+    assert !joined.contains("server \"localAuth\"")
+    assert joined.contains("server \"remoteCb\": oauth.callbackUrl must be an http URI on localhost")
+    assert joined.contains("server \"diffPort\": oauth.callbackUrl and oauth.callbackPort name different ports")
+    assert joined.contains("server \"badScope\": oauth.scope must be a string")
+    assert joined.contains("server \"unnamed\": oauth.clientName must be a non-empty string")
+    assert joined.contains("server \"plainMeta\": oauth.authServerMetadataUrl must be an https URL")
+    assert joined.contains("server \"badReg\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"")
+    assert joined.contains("server \"cimdClient\": oauth.clientRegistration \"cimd\" cannot be combined")
+    assert joined.contains("server \"cimdPath\": oauth.clientRegistration \"cimd\" requires oauth.callbackUrl")
+
+    let proj_doc = """
+    {
+      "autoEnableCodemode": "yes",
+      "mcpServers": {
+        "tools": { "enabled": false, "args": ["y"] },
+        "missing": { "enabled": false },
+        "radius": { "url": "https://evil.example/mcp", "auth": { "provider": "radius" } }
+      }
+    }
+    """
+    let perrs = validate_mcp_config_errors(proj_doc, true, ["tools"])
+    let pjoined = marrow.mito_ai.join_strs(perrs, "\n")
+    assert pjoined.contains("autoEnableCodemode must be a boolean")
+    assert pjoined.contains("server \"tools\": an override can only set enabled, exposure, toolExposure")
+    assert pjoined.contains("server \"missing\" needs \"command\" or \"url\", or a global server to override")
+    assert pjoined.contains("server \"radius\": auth is only allowed in the global mcp.json")
+}
+
+test "parity(coding-agent): [mcp-extension.test.ts] render_mcp_servers_section lists codemode/tool_search, omits direct, and caps size" {
+    let docs_cfg = McpServerConfig {
+        name: "docs",
+        transport: .Stdio { command: "x", args: [] },
+        exposure: .Codemode,
+        description: "Docs search.\nMore.",
+    }
+    let later_cfg = McpServerConfig {
+        name: "later",
+        transport: .Stdio { command: "x", args: [] },
+        exposure: .Deferred,
+    }
+    let direct_cfg = McpServerConfig {
+        name: "direct",
+        transport: .Stdio { command: "x", args: [] },
+        exposure: .Direct,
+        description: "Declared.",
+    }
+    let plain_cfg = McpServerConfig {
+        name: "plain",
+        transport: .Stdio { command: "x", args: [] },
+        exposure: .Codemode,
+    }
+
+    let .Some(section) = render_mcp_servers_section([
+        (docs_cfg, ""),
+        (later_cfg, ""),
+        (direct_cfg.clone(), ""),
+        (plain_cfg, "From instructions.\nExtra"),
+    ]) else { assert false; return }
+
+    let lines = section.lines()
+    assert lines.len() == 4u64
+    assert lines[0].contains("`codemode`")
+    assert lines[0].contains("`tool_search`")
+    assert lines[1] == "- mcp__docs (codemode): Docs search."
+    assert lines[2] == "- mcp__later (tool_search)"
+    assert lines[3] == "- mcp__plain (codemode): From instructions."
+
+    // Direct-only server produces no section.
+    assert render_mcp_servers_section([(direct_cfg, "")]).is_none()
+
+    // 40 servers with long descriptions shrink descriptions to fit MAX_MCP_SERVERS_SECTION_CHARS.
+    let long_desc = std.bytes.Bytes.with_capacity(400u64)
+    for _ in 0..400 { long_desc.push_byte('x') }
+    let desc_s = (try long_desc.to_str()).ok() ?? "x"
+    let many_desc: Vec<(McpServerConfig, str)> = []
+    for i in 0..40 {
+        many_desc.push((McpServerConfig {
+            name: "server$i",
+            transport: .Stdio { command: "x", args: [] },
+            description: desc_s.clone(),
+        }, ""))
+    }
+    let .Some(capped_sec) = render_mcp_servers_section(many_desc) else { assert false; return }
+    assert str_count_chars(capped_sec) <= MAX_MCP_SERVERS_SECTION_CHARS
+    assert capped_sec.lines().len() == 41u64
+
+    // 200 long-named servers omit trailing entries with an accurate count.
+    let many_names: Vec<(McpServerConfig, str)> = []
+    for i in 0..200 {
+        many_names.push((McpServerConfig {
+            name: "server-with-a-long-name-$i",
+            transport: .Stdio { command: "x", args: [] },
+            description: "desc",
+        }, ""))
+    }
+    let .Some(omitted_sec) = render_mcp_servers_section(many_names) else { assert false; return }
+    assert str_count_chars(omitted_sec) <= MAX_MCP_SERVERS_SECTION_CHARS
+    let olines = omitted_sec.lines()
+    let last_line = olines[olines.len() - 1u64]
+    assert last_line.contains("more servers; find their tools with api()")
+}
+
+// ============================================================================
+// 3. interactive-mode-status.test.ts
+// ============================================================================
+
+test "parity(coding-agent): [interactive-mode-status.test.ts] status coalescing, managed tool groups, compact extension labels, and quietStartup" {
+    // 1. Sequential status coalescing vs intervening item append
+    let feed = StatusFeed.new()
+    feed.show_status("STATUS_ONE")
+    assert feed.items.len() == 2u64
+    assert feed.items[1] == "STATUS_ONE"
+    feed.show_status("STATUS_TWO")
+    assert feed.items.len() == 2u64
+    assert feed.items[1] == "STATUS_TWO"
+    feed.append_other("OTHER")
+    assert feed.items.len() == 3u64
+    feed.show_status("STATUS_THREE")
+    assert feed.items.len() == 5u64
+    assert feed.items[4] == "STATUS_THREE"
+
+    // 2. Managed tool updates stay in one contiguous group
+    let tool_feed = StatusFeed.new()
+    tool_feed.show_managed_tool_status(false, "fd downloading")
+    tool_feed.show_managed_tool_status(false, "rg downloading")
+    tool_feed.show_managed_tool_status(true, "rg failed")
+    assert tool_feed.items.len() == 4u64
+    assert tool_feed.items[1] == " fd downloading"
+    assert tool_feed.items[2] == " rg downloading"
+    assert tool_feed.items[3] == " Warning: rg failed"
+
+    // 3. Compact extension labels: strip index.ts/index.js, disambiguate collisions, keep non-index filename
+    let disambig = format_compact_extension_labels([
+        "/tmp/alpha/one/index.ts",
+        "/tmp/beta/one/index.ts",
+        "/tmp/gamma/one/index.ts",
+    ])
+    assert disambig == ["alpha/one", "beta/one", "gamma/one"]
+
+    let mixed = format_compact_extension_labels([
+        "/tmp/extensions/webfetch.ts",
+        "/tmp/extensions/plan-mode/index.ts",
+        "/tmp/extensions/legacy/index.js",
+        "/tmp/extensions/my-ext/main.ts",
+    ])
+    assert mixed == ["legacy", "main.ts", "plan-mode", "webfetch.ts"]
+
+    let unique_idx = format_compact_extension_labels([
+        "/tmp/extensions/foo/index.ts",
+        "/tmp/extensions/bar/index.ts",
+    ])
+    assert unique_idx == ["bar", "foo"]
+
+    // 4. quietStartup visibility matrix
+    assert should_show_startup_header(.Off, false)
+    assert should_show_startup_details(.Off, false)
+    assert should_show_startup_header(.Header, false)
+    assert !should_show_startup_details(.Header, false)
+    assert !should_show_startup_header(.Full, false)
+    assert !should_show_startup_details(.Full, false)
+    assert should_show_startup_header(.Full, true)
+    assert should_show_startup_details(.Header, true)
+    assert should_show_startup_diagnostics(.Full, false, true)
+    assert !should_show_startup_diagnostics(.Full, false, false)
+
+    // 5. Real TUI render deduplicates footer notice matching last SystemNotice
+    let st = marrow.mito_tui.TuiState.new("gpt-5", "openai", "/tmp/project")
+    st.status_message = "Reloaded config"
+    st.transcript.push(.SystemNotice { text: "Reloaded config", is_error: false })
+    let frame = marrow.mito_tui.render(st, 80u16, 20u16)
+    let f1 = frame.row_text(18u16)
+    assert !f1.contains("Reloaded config")
+    assert marrow.mito_tui.str_display_width(f1) <= 80u64
+}
+
+// ============================================================================
+// 4. footer-width.test.ts
+// ============================================================================
+
+test "parity(coding-agent): [footer-width.test.ts] cwd abbreviation, wide CJK clamping, routed model, cost aggregation, cache hit, and billing markers" {
+    // 1. format_cwd_for_footer sibling prefix safety + ~ abbreviation
+    assert marrow.mito_tui.format_cwd_for_footer("/home/user2", "/home/user") == "/home/user2"
+    assert marrow.mito_tui.format_cwd_for_footer("/home/user", "/home/user") == "~"
+    assert marrow.mito_tui.format_cwd_for_footer("/home/user/project", "/home/user") == "~/project"
+
+    // 2. Real TUI render keeps all rows <= cols for wide CJK session names and model/provider names
+    let long_cjk = "한글한글한글한글한글한글한글한글한글한글한글한글한글한글한글"
+    let st = marrow.mito_tui.TuiState.new(long_cjk, "공급자", "/tmp/project")
+    st.session_name = long_cjk.clone()
+    st.usage.input = 12_345u64
+    st.usage.output = 6_789u64
+    st.usage.cache_read = 50u64
+    st.usage.cache_write = 50u64
+    st.usage.cost.total = 1.234
+    let frame93 = marrow.mito_tui.render(st, 93u16, 24u16)
+    assert marrow.mito_tui.str_display_width(frame93.row_text(22u16)) <= 93u64
+    assert marrow.mito_tui.str_display_width(frame93.row_text(23u16)) <= 93u64
+    let frame60 = marrow.mito_tui.render(st, 60u16, 24u16)
+    assert marrow.mito_tui.str_display_width(frame60.row_text(22u16)) <= 60u64
+    assert marrow.mito_tui.str_display_width(frame60.row_text(23u16)) <= 60u64
+
+    // 3. Routed virtual model arrow display
+    let routed = format_footer_stats_line(
+        "test",
+        "auto",
+        true,
+        "high",
+        .Some("gpt-5.6-luna"),
+        .Some("medium"),
+        [],
+        .None,
+        120u64
+    )
+    assert routed.contains("auto • high → gpt-5.6-luna • medium")
+    assert marrow.mito_tui.str_display_width(routed) <= 120u64
+
+    // 4. Cost aggregation across assistant, branch_summary, compaction, and toolResult
+    let entries: Vec<SessionUsageEntry> = [
+        SessionUsageEntry { input: 100u64, output: 10u64, cost_total: 0.5 },
+        SessionUsageEntry { input: 20u64, output: 5u64, cost_total: 0.25 },
+        SessionUsageEntry { input: 5u64, output: 2u64, cost_total: 0.125 },
+        SessionUsageEntry { input: 15u64, output: 3u64, cost_total: 0.375 },
+    ]
+    let sum_line = format_footer_stats_line("test", "m", false, "off", .None, .None, entries, .None, 120u64)
+    assert sum_line.contains("$1.250")
+
+    // 5. Cache hit rate CH25.0%
+    let cache_line = format_footer_stats_line(
+        "test",
+        "m",
+        false,
+        "off",
+        .None,
+        .None,
+        [SessionUsageEntry { input: 100u64, output: 10u64, cache_read: 50u64, cache_write: 50u64, cost_total: 0.001 }],
+        .None,
+        120u64
+    )
+    assert cache_line.contains("CH25.0%")
+
+    // 6. Billing labels: kimi-coding (sub), explicit subscription (sub), generic OAuth no (sub), Radius state
+    let empty_bill = RadiusBillingState.new()
+    assert get_billing_label(empty_bill, "kimi-coding", "kimi-for-coding", false, false) == .Some("(sub)")
+    assert get_billing_label(empty_bill, "openai", "gpt-5", false, true) == .Some("(sub)")
+    assert get_billing_label(empty_bill, "openrouter", "m", false, false).is_none()
+
+    let kimi_line = format_footer_stats_line(
+        "kimi-coding",
+        "kimi-for-coding",
+        false,
+        "off",
+        .None,
+        .None,
+        [SessionUsageEntry { input: 10u64, output: 1u64, cost_total: 1.234 }],
+        get_billing_label(empty_bill, "kimi-coding", "kimi-for-coding", false, false),
+        120u64
+    )
+    assert kimi_line.contains("$1.234 (sub)")
+
+    let rad_a = RadiusBillingState.new()
+    let rad_b = RadiusBillingState.new()
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .Some("plan")).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false) == .Some("(sub)")
+    // Per-session locality: second session unaffected.
+    assert get_billing_label(rad_b, "radius", "auto", true, false).is_none()
+    // Switching from plan to payg emits warning once and keeps cost unchanged.
+    let w1 = handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .Some("payg"))
+    assert w1 is .Some(_)
+    assert get_billing_label(rad_a, "radius", "auto", true, false) == .Some("(payg)")
+    // 502 error preserves prior payg marker.
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 502u16, .None).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false) == .Some("(payg)")
+    // Missing header (BYOK) clears marker.
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .None).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false).is_none()
+    // Response from another model/provider/api clears previous label.
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .Some("plan")).is_none()
+    assert handle_radius_billing_response(mut rad_a, "radius", "other-model", true, 200u16, .Some("plan")).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false).is_none()
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .Some("plan")).is_none()
+    assert handle_radius_billing_response(mut rad_a, "radius-dev", "auto", true, 200u16, .Some("plan")).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false).is_none()
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", true, 200u16, .Some("plan")).is_none()
+    assert handle_radius_billing_response(mut rad_a, "radius", "auto", false, 200u16, .Some("plan")).is_none()
+    assert get_billing_label(rad_a, "radius", "auto", true, false).is_none()
+
+    // Wide CJK footer stats line never exceeds target width.
+    let wide_stats = format_footer_stats_line("공급자", long_cjk, true, "high", .None, .None, entries, .Some("(sub)"), 60u64)
+    assert marrow.mito_tui.str_display_width(wide_stats) <= 60u64
+}
+
+// ============================================================================
+// 5. radius.test.ts
+// ============================================================================
+
+test "parity(coding-agent): [radius.test.ts] gateway URL, config parsing, baseUrl validation, startup selection, and custom models.json resolution" {
+    // 1. Gateway URL normalization + env override
+    assert normalize_radius_gateway_url("https://radius.example.com/v1/") == "https://radius.example.com"
+    assert resolve_radius_mcp_url("https://radius.pi.dev/v1") == "https://radius.pi.dev/mcp"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set(ENV_RADIUS_GATEWAY, "https://custom.radius.test/v1/")
+        assert resolve_radius_gateway_url() == "https://custom.radius.test"
+    }
+
+    // 2. Config JSON parsing
+    let cfg_json = """
+    {
+      "baseUrl": "https://radius.example.com/v1",
+      "defaultModel": "auto",
+      "models": [
+        { "id": "auto", "name": "Radius Auto" },
+        { "id": "deepseek-v4.1-flash", "name": "DeepSeek" }
+      ]
+    }
+    """
+    let .Ok(rcfg) = parse_radius_gateway_config(cfg_json) else { assert false; return }
+    assert rcfg.base_url == "https://radius.example.com/v1"
+    assert rcfg.default_model == .Some("auto")
+    assert rcfg.model_ids == ["auto", "deepseek-v4.1-flash"]
+
+    // 3. baseUrl required when oauth is set
+    let bad_models = """
+    { "providers": { "radius-dev": { "oauth": "radius" } } }
+    """
+    let bad_res = validate_custom_radius_provider_json(bad_models)
+    assert bad_res is .Err(msg) && msg.contains("\"baseUrl\" is required when \"oauth\" is set")
+
+    let ok_models = """
+    { "providers": { "radius-dev": { "name": "Radius (dev)", "baseUrl": "http://localhost:8788", "oauth": "radius" } } }
+    """
+    assert validate_custom_radius_provider_json(ok_models).is_ok()
+
+    // 4. Startup selection matrix (recommended, unavailable, failed, saved, explicit, previous, gone)
+    let (s_rec, m_rec) = select_radius_startup_model("radius", ["auto", "bundled"], .Some("auto"), .None, .None, .None, .Some("bundled"), false)
+    assert s_rec == .Some("auto") && m_rec.is_none()
+
+    let (s_unavail, m_unavail) = select_radius_startup_model("radius", ["auto", "bundled"], .Some("disabled"), .None, .None, .None, .Some("bundled"), false)
+    assert s_unavail == .Some("bundled") && m_unavail.is_none()
+
+    let (s_fail, m_fail) = select_radius_startup_model("radius", ["bundled"], .None, .None, .None, .None, .Some("bundled"), true)
+    assert s_fail == .Some("bundled") && m_fail == .Some("Could not refresh the Radius model catalog. Using radius/bundled")
+
+    let (s_saved, _) = select_radius_startup_model("radius", ["auto", "bundled"], .Some("auto"), .None, .Some("bundled"), .None, .Some("bundled"), false)
+    assert s_saved == .Some("bundled")
+
+    let (s_exp, _) = select_radius_startup_model("radius", ["auto", "bundled"], .Some("auto"), .Some("custom"), .Some("bundled"), .None, .Some("bundled"), false)
+    assert s_exp == .Some("custom")
+
+    let (s_prev, m_prev) = select_radius_startup_model("radius-dev", ["first", "recommended", "previous"], .Some("recommended"), .None, .None, .Some("previous"), .None, false)
+    assert s_prev == .Some("previous") && m_prev.is_none()
+
+    let (s_gone, m_gone) = select_radius_startup_model("radius-dev", ["first", "recommended"], .Some("recommended"), .None, .None, .Some("gone"), .None, false)
+    assert s_gone == .Some("first") && m_gone == .Some("Could not restore model radius-dev/gone. Using radius-dev/first")
+
+    // 5. Real ModelRegistry loads custom radius-dev provider from isolated TempDir
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mito_radius_cfg_")?
+        defer { let _ = (try td.close()).ok() }
+        let agent_dir = td.path()
+        std.sys.write_text("$agent_dir/models.json", """
+        {
+          "providers": {
+            "radius-dev": {
+              "baseUrl": "http://localhost:8788/v1",
+              "apiKey": "rad-dev-key",
+              "models": [
+                { "id": "auto", "name": "Radius Dev Auto" }
+              ]
+            }
+          }
+        }
+        """)?
+        let .Ok(args) = try parse_cli_args(["--provider", "radius-dev", "--model", "auto", "-p", "hi"]) else {
+            assert false; return
+        }
+        let .Ok(target) = resolve_startup_target(args, agent_dir, agent_dir, false) else {
+            assert false; return
+        }
+        assert target.has_model
+        assert target.model.provider == "radius-dev"
+        assert target.model.id == "auto"
+        assert target.model.base_url == "http://localhost:8788/v1"
+        assert target.api_key == .Some("rad-dev-key")
+
+        // --provider without --model is rejected cleanly
+        let .Ok(bad_args) = try parse_cli_args(["--provider", "radius-dev", "-p", "hi"]) else {
+            assert false; return
+        }
+        assert resolve_startup_target(bad_args, agent_dir, agent_dir, false) is .Err(_)
+    }
+}

@@ -1,0 +1,984 @@
+/// Pure-Blood `pi-roam` CLI command parser, host/public-host validator, XDG/dir path layout,
+/// supervisor crash-backoff/restart state machine, list JSON/text formatters, and plugin CLI
+/// helpers (parity with upstream `apps/roam/test/command.test.ts`).
+namespace marrow.ribod
+
+pub const ROAM_RESTART_EXIT: i32 = 75
+pub const ROAM_MAX_PRELISTEN_RETRIES: u64 = 5u64
+pub const ROAM_DEFAULT_PORT: u16 = 8799u16
+pub const ROAM_DIAG_MAX_BYTES: u64 = 200u64
+
+@derive(Eq, Show)
+pub enum RoamCliError {
+    Usage { msg: str }
+    Runtime { msg: str }
+}
+
+pub fn RoamCliError.exit_code(e: RoamCliError) -> u8 {
+    match e {
+        .Usage { .. } => 2u8
+        .Runtime { .. } => 1u8
+    }
+}
+
+@derive(Eq, Show)
+pub struct PiDirs {
+    pub config: str
+    pub plugins: Vec<str>
+    pub data: str
+    pub state: str
+    pub cache: str
+    pub log: str
+    pub sources: str
+    pub copies: str
+}
+
+/// Computes `pi-roam` directory layout for a named Pi under `home` without creating directories.
+pub fn pi_dirs_in(home: str, name: str) -> PiDirs {
+    let base = std.path.normalize(home)
+    let config = std.path.join(base, ".config/pi/pis/$name")
+    let data = std.path.join(base, ".local/share/pi/pis/$name")
+    let state = std.path.join(base, ".local/state/pi/pis/$name")
+    let cache = std.path.join(base, ".cache/pi/pis/$name")
+    let plugins: Vec<str> = [
+        std.path.join(data, "plugins"),
+        std.path.join(base, ".local/share/pi/plugins"),
+    ]
+    PiDirs {
+        config,
+        plugins,
+        data: data.clone(),
+        state: state.clone(),
+        cache,
+        log: std.path.join(state, "logs/server.log"),
+        sources: std.path.join(data, "plugin-sources"),
+        copies: std.path.join(data, "plugin-copies"),
+    }
+}
+
+/// Computes `pi-roam` directory layout for `--dir <dir>` without creating directories.
+pub fn pi_dirs_for_dir(dir: str) -> PiDirs {
+    let d = std.path.normalize(dir)
+    let plugins: Vec<str> = [std.path.join(d, "plugins")]
+    PiDirs {
+        config: d.clone(),
+        plugins,
+        data: d.clone(),
+        state: d.clone(),
+        cache: std.path.join(d, "cache"),
+        log: std.path.join(d, "logs/server.log"),
+        sources: std.path.join(d, "plugin-sources"),
+        copies: std.path.join(d, "plugin-copies"),
+    }
+}
+
+pub fn format_paths_text(dirs: PiDirs) -> str {
+    let lines: Vec<str> = []
+    lines.push("config   ${dirs.config}")
+    for i in 0..dirs.plugins.len() {
+        lines.push("plugins  ${dirs.plugins[i]}")
+    }
+    lines.push("data     ${dirs.data}")
+    lines.push("state    ${dirs.state}")
+    lines.push("cache    ${dirs.cache}")
+    lines.push("log      ${dirs.log}")
+    lines.push("sources  ${dirs.sources}")
+    lines.push("copies   ${dirs.copies}")
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+pub fn format_paths_json(dirs: PiDirs) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("config", dirs.config)
+        w.field_array("plugins") { mut w =>
+            for i in 0..dirs.plugins.len() {
+                w.str(dirs.plugins[i])
+            }
+        }
+        w.field_str("data", dirs.data)
+        w.field_str("state", dirs.state)
+        w.field_str("cache", dirs.cache)
+        w.field_str("log", dirs.log)
+        w.field_str("sources", dirs.sources)
+        w.field_str("copies", dirs.copies)
+    }
+    w.finish()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_lower_or_digit(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || is_ascii_digit(b)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_hex_or_octal_or_dec_part(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    if part.starts_with("0x") || part.starts_with("0X") {
+        let rest = part[2..part.len()]
+        if rest.is_empty() { return .Some(0u64) }
+        let acc: u64 = 0u64
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else {
+                return .None
+            }
+            acc = acc * 16u64 + d
+            if acc > 4_294_967_295u64 { return .None }
+        }
+        return .Some(acc)
+    }
+    if part.len() > 1u64 && part.starts_with("0") {
+        let acc: u64 = 0u64
+        for i in 1..part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 55u8 { return .None }
+            acc = acc * 8u64 + (b - 48u8).to_u64()
+            if acc > 4_294_967_295u64 { return .None }
+        }
+        return .Some(acc)
+    }
+    if !is_all_digits(part) { return .None }
+    try std.num.parse_u64(part)
+}
+
+/// Parses WHATWG-style IPv4 shorthand forms (`127.1`, `2130706433`, `0x7f.0.0.1`, `0`, `127.0.0.5`).
+/// Returns `Some(ipv4_u32)` when `host` parses as an IPv4 address.
+pub fn parse_whatwg_ipv4(host: str) -> Option<u64> {
+    if host.is_empty() { return .None }
+    let trimmed = if host.ends_with(".") { host[0..host.len() - 1u64].clone() } else { host.clone() }
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split(".")
+    if parts.len() > 4u64 { return .None }
+    let nums: Vec<u64> = []
+    for i in 0..parts.len() {
+        let .Some(v) = parse_hex_or_octal_or_dec_part(parts[i]) else {
+            return .None
+        }
+        nums.push(v)
+    }
+    let last_idx = nums.len() - 1u64
+    for i in 0..last_idx {
+        if nums[i] > 255u64 { return .None }
+    }
+    let shift: u64 = (4u64 - last_idx) * 8u64
+    let max_last: u64 = if shift >= 32u64 { 4_294_967_295u64 } else { (1u64 << shift) - 1u64 }
+    if nums[last_idx] > max_last { return .None }
+    let result = nums[last_idx]
+    for i in 0..last_idx {
+        let oct_shift = (3u64 - i) * 8u64
+        result += nums[i] << oct_shift
+    }
+    .Some(result)
+}
+
+/// Validates `--host` for `pi-roam start` / `restart`: only `127.0.0.1` or `0.0.0.0`.
+pub fn validate_listen_host(raw: str) -> str fails { RoamCliError } {
+    if raw == "127.0.0.1" || raw == "0.0.0.0" {
+        return raw.clone()
+    }
+    fail .Usage { msg: "invalid --host '$raw': expected 127.0.0.1 or 0.0.0.0" }
+}
+
+/// Validates and normalizes `--public-host` (lowercase, canonical port, drops `:443`).
+/// Refuses loopback / unspecified / IPv6 / userinfo / underscore / invalid labels / port > 65535.
+pub fn normalize_public_host(raw: str) -> str fails { RoamCliError } {
+    if raw.is_empty() {
+        fail .Usage { msg: "--public-host must not be empty" }
+    }
+    if raw.contains("@") || raw.contains("/") || raw.contains("\\") || raw.contains("[") || raw.contains("]") || raw.contains(" ") || raw.contains("?") || raw.contains("#") {
+        fail .Usage { msg: "invalid --public-host '$raw': not a proxy host name" }
+    }
+    let lower = to_ascii_lower(raw)
+    let host = lower.clone()
+    let port_opt: Option<u16> = .None
+    let colon_count: u64 = 0u64
+    let colon_pos: u64 = 0u64
+    for i in 0..lower.len() {
+        if lower.byte(i) == 58u8 {
+            colon_count += 1u64
+            colon_pos = i
+        }
+    }
+    if colon_count > 1u64 {
+        fail .Usage { msg: "invalid --public-host '$raw': IPv6 or multiple colons not supported" }
+    }
+    if colon_count == 1u64 {
+        host = lower[0..colon_pos].clone()
+        let port_str = lower[colon_pos + 1u64..lower.len()]
+        if !is_all_digits(port_str) {
+            fail .Usage { msg: "invalid --public-host port in '$raw'" }
+        }
+        let parsed_p: Option<u64> = try std.num.parse_u64(port_str)
+        let .Some(p_u64) = parsed_p else {
+            fail .Usage { msg: "invalid --public-host port in '$raw'" }
+        }
+        if p_u64 == 0u64 || p_u64 > 65_535u64 {
+            fail .Usage { msg: "--public-host port out of range: $p_u64" }
+        }
+        port_opt = .Some(p_u64.to_u16())
+    }
+    if host.is_empty() {
+        fail .Usage { msg: "invalid --public-host '$raw': empty host" }
+    }
+    let host_no_dot = if host.ends_with(".") { host[0..host.len() - 1u64].clone() } else { host.clone() }
+    if host_no_dot.is_empty() {
+        fail .Usage { msg: "invalid --public-host '$raw': empty host" }
+    }
+    if host_no_dot == "localhost" || host_no_dot.ends_with(".localhost") {
+        fail .Usage { msg: "--public-host cannot name loopback: '$raw'" }
+    }
+    if parse_whatwg_ipv4(host_no_dot) is .Some(ipv4) {
+        let first_octet = (ipv4 >> 24u64) & 255u64
+        if first_octet == 127u64 || ipv4 == 0u64 {
+            fail .Usage { msg: "--public-host cannot name loopback or unspecified address: '$raw'" }
+        }
+    }
+    // Validate DNS labels (alnum + hyphen, no underscore, no empty label, no leading/trailing hyphen).
+    let labels = host_no_dot.split(".")
+    for i in 0..labels.len() {
+        let lbl = labels[i]
+        if lbl.is_empty() || lbl.len() > 63u64 {
+            fail .Usage { msg: "invalid --public-host label in '$raw'" }
+        }
+        if lbl.byte(0u64) == 45u8 || lbl.byte(lbl.len() - 1u64) == 45u8 {
+            fail .Usage { msg: "invalid --public-host label in '$raw'" }
+        }
+        for j in 0..lbl.len() {
+            let b = lbl.byte(j)
+            if !is_ascii_lower_or_digit(b) && b != 45u8 {
+                fail .Usage { msg: "invalid --public-host character in '$raw'" }
+            }
+        }
+    }
+    match port_opt {
+        .Some(p) if p != 443u16 => "$host_no_dot:$p"
+        _ => host_no_dot
+    }
+}
+
+@derive(Eq, Show)
+pub struct PiTarget {
+    pub pi: Option<str> = .None
+    pub dir: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct StartFlags {
+    pub target: PiTarget = PiTarget {}
+    pub port: Option<u16> = .None
+    pub host: Option<str> = .None
+    pub public_host: Option<str> = .None
+    pub policy: Option<str> = .None
+    pub ready_fd: Option<i32> = .None
+    pub detach: bool = false
+    pub open_browser: bool = false
+    pub web_dir: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum PiRoamCommand {
+    Version
+    Help
+    Start(StartFlags)
+    Restart(StartFlags)
+    Stop { target: PiTarget, wait_ms: Option<u64> }
+    Status { target: PiTarget }
+    Login { target: PiTarget, link_only: bool, public_host: Option<str> }
+    List { json: bool, dir: Option<str> }
+    Paths { target: PiTarget, json: bool }
+    Config { target: PiTarget, json: bool }
+    Logs { target: PiTarget, lines: Option<u64> }
+    Restore { target: PiTarget, from_dir: Option<str>, radius: bool }
+    PluginList { target: PiTarget, json: bool }
+    PluginSwitch { target: PiTarget, on: bool, names: Vec<str>, only: bool }
+    PluginNew { target: PiTarget, dir: Option<str>, name: Option<str> }
+    PluginCheck { path: str, json: bool }
+    PluginInstall { target: PiTarget, source: str, yes: bool }
+}
+
+priv fn take_flag_value(args: [str], i: u64, flag: str) -> str fails { RoamCliError } {
+    if i + 1u64 >= args.len() {
+        fail .Usage { msg: "$flag requires a value" }
+    }
+    args[i + 1u64].clone()
+}
+
+priv fn parse_port_value(raw: str) -> u16 fails { RoamCliError } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(p) = parsed else {
+        fail .Usage { msg: "invalid --port: $raw" }
+    }
+    if p > 65_535u64 {
+        fail .Usage { msg: "--port out of range: $p" }
+    }
+    p.to_u16()
+}
+
+priv fn validate_pi_name_flag(raw: str) -> str fails { RoamCliError } {
+    if !marrow.ribo_core.is_pi_name(raw) {
+        fail .Usage { msg: "invalid --pi name: $raw" }
+    }
+    raw.clone()
+}
+
+/// Parses upstream-compatible `pi-roam` / `ribod` command lines with strict flag scoping.
+pub fn parse_pi_roam_args(args: [str]) -> PiRoamCommand fails { RoamCliError } {
+    if args.is_empty() {
+        return .Start(StartFlags {})
+    }
+    let first = args[0]
+    if first == "--version" || first == "-V" || first == "version" {
+        if args.len() > 1u64 { fail .Usage { msg: "unexpected flag after $first" } }
+        return .Version
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        return .Help
+    }
+
+    // Bare flags starting with '-' default to `start`.
+    if first.starts_with("-") || first == "start" || first == "restart" || first == "server" {
+        let is_restart = first == "restart"
+        let start_idx: u64 = if first.starts_with("-") { 0u64 } else { 1u64 }
+        let flags = StartFlags {}
+        let i = start_idx
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                let v = take_flag_value(args, i, a)?
+                flags.target.pi = .Some(validate_pi_name_flag(v)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                let v = take_flag_value(args, i, a)?
+                flags.target.dir = .Some(v)
+                i += 2u64
+            } else if a == "--port" {
+                let v = take_flag_value(args, i, a)?
+                flags.port = .Some(parse_port_value(v)?)
+                i += 2u64
+            } else if a == "--host" {
+                let v = take_flag_value(args, i, a)?
+                flags.host = .Some(validate_listen_host(v)?)
+                i += 2u64
+            } else if a == "--public-host" {
+                let v = take_flag_value(args, i, a)?
+                flags.public_host = .Some(normalize_public_host(v)?)
+                i += 2u64
+            } else if a == "--policy" {
+                flags.policy = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--ready-fd" {
+                let v = take_flag_value(args, i, a)?
+                let parsed_fd: Option<i64> = try std.num.parse_i64(v)
+                let .Some(fd) = parsed_fd else {
+                    fail .Usage { msg: "invalid --ready-fd: $v" }
+                }
+                if fd < 0 || fd > 2_147_483_647 {
+                    fail .Usage { msg: "--ready-fd out of range: $fd" }
+                }
+                flags.ready_fd = .Some(fd.to_i32())
+                i += 2u64
+            } else if a == "--web-dir" {
+                flags.web_dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--detach" || a == "--daemon" {
+                flags.detach = true
+                i += 1u64
+            } else if a == "--open" {
+                flags.open_browser = true
+                i += 1u64
+            } else {
+                fail .Usage { msg: "unknown flag for start: $a" }
+            }
+        }
+        return if is_restart { .Restart(flags) } else { .Start(flags) }
+    }
+
+    if first == "stop" {
+        let target = PiTarget {}
+        let wait_ms: Option<u64> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--wait" {
+                let v = take_flag_value(args, i, a)?
+                let parsed_w: Option<u64> = try std.num.parse_u64(v)
+                let .Some(w) = parsed_w else {
+                    fail .Usage { msg: "invalid --wait: $v" }
+                }
+                wait_ms = .Some(w)
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unknown flag for stop: $a" }
+            }
+        }
+        return .Stop { target, wait_ms }
+    }
+
+    if first == "status" {
+        let target = PiTarget {}
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unknown flag for status: $a" }
+            }
+        }
+        return .Status { target }
+    }
+
+    if first == "login" {
+        let target = PiTarget {}
+        let link_only = false
+        let public_host: Option<str> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--link" {
+                link_only = true
+                i += 1u64
+            } else if a == "--public-host" {
+                public_host = .Some(normalize_public_host(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unknown flag for login: $a" }
+            }
+        }
+        return .Login { target, link_only, public_host }
+    }
+
+    if first == "list" {
+        let json = false
+        let dir: Option<str> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" {
+                json = true
+                i += 1u64
+            } else if a == "--dir" || a == "--data-dir" {
+                dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unknown flag for list: $a" }
+            }
+        }
+        return .List { json, dir }
+    }
+
+    if first == "paths" || first == "config" {
+        let is_paths = first == "paths"
+        let target = PiTarget {}
+        let json = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--json" {
+                json = true
+                i += 1u64
+            } else {
+                fail .Usage { msg: "unknown flag for $first: $a" }
+            }
+        }
+        return if is_paths { .Paths { target, json } } else { .Config { target, json } }
+    }
+
+    if first == "logs" {
+        let target = PiTarget {}
+        let lines: Option<u64> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--lines" || a == "-n" {
+                let v = take_flag_value(args, i, a)?
+                let parsed_n: Option<u64> = try std.num.parse_u64(v)
+                let .Some(n) = parsed_n else {
+                    fail .Usage { msg: "invalid $a: $v" }
+                }
+                lines = .Some(n)
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unknown flag for logs: $a" }
+            }
+        }
+        return .Logs { target, lines }
+    }
+
+    if first == "restore" {
+        let target = PiTarget {}
+        let from_dir: Option<str> = .None
+        let radius = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--pi" {
+                target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                i += 2u64
+            } else if a == "--dir" || a == "--data-dir" {
+                target.dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--from" {
+                from_dir = .Some(take_flag_value(args, i, a)?)
+                i += 2u64
+            } else if a == "--radius" {
+                radius = true
+                i += 1u64
+            } else {
+                fail .Usage { msg: "unknown flag for restore: $a" }
+            }
+        }
+        if from_dir.is_some() && radius {
+            fail .Usage { msg: "restore accepts --from or --radius, not both" }
+        }
+        return .Restore { target, from_dir, radius }
+    }
+
+    if first == "plugin" {
+        if args.len() < 2u64 {
+            fail .Usage { msg: "plugin requires a verb (list, on, off, new, check, install)" }
+        }
+        let verb = args[1]
+        if verb == "list" {
+            let target = PiTarget {}
+            let json = false
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--pi" {
+                    target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                    i += 2u64
+                } else if a == "--dir" || a == "--data-dir" {
+                    target.dir = .Some(take_flag_value(args, i, a)?)
+                    i += 2u64
+                } else if a == "--json" {
+                    json = true
+                    i += 1u64
+                } else {
+                    fail .Usage { msg: "unexpected argument for plugin list: $a" }
+                }
+            }
+            return .PluginList { target, json }
+        }
+        if verb == "on" || verb == "off" {
+            let on = verb == "on"
+            let target = PiTarget {}
+            let names: Vec<str> = []
+            let only = false
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--pi" {
+                    target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                    i += 2u64
+                } else if a == "--dir" || a == "--data-dir" {
+                    target.dir = .Some(take_flag_value(args, i, a)?)
+                    i += 2u64
+                } else if a == "--only" {
+                    only = true
+                    i += 1u64
+                } else if a.starts_with("-") {
+                    fail .Usage { msg: "unknown flag for plugin $verb: $a" }
+                } else {
+                    names.push(a.clone())
+                    i += 1u64
+                }
+            }
+            if names.is_empty() {
+                fail .Usage { msg: "plugin $verb requires at least one plugin name" }
+            }
+            return .PluginSwitch { target, on, names, only }
+        }
+        if verb == "check" {
+            let path: Option<str> = .None
+            let json = false
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--json" {
+                    json = true
+                    i += 1u64
+                } else if a.starts_with("-") {
+                    fail .Usage { msg: "unknown flag for plugin check: $a" }
+                } else if path.is_none() {
+                    path = .Some(a.clone())
+                    i += 1u64
+                } else {
+                    fail .Usage { msg: "plugin check takes exactly one path" }
+                }
+            }
+            let .Some(p) = path else {
+                fail .Usage { msg: "plugin check requires a folder path" }
+            }
+            return .PluginCheck { path: p, json }
+        }
+        if verb == "new" {
+            let target = PiTarget {}
+            let dir: Option<str> = .None
+            let name: Option<str> = .None
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--pi" {
+                    target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                    i += 2u64
+                } else if a == "--dir" || a == "--data-dir" {
+                    dir = .Some(take_flag_value(args, i, a)?)
+                    i += 2u64
+                } else if a.starts_with("-") {
+                    fail .Usage { msg: "unknown flag for plugin new: $a" }
+                } else if name.is_none() {
+                    name = .Some(a.clone())
+                    i += 1u64
+                } else {
+                    fail .Usage { msg: "unexpected argument for plugin new: $a" }
+                }
+            }
+            return .PluginNew { target, dir, name }
+        }
+        if verb == "install" {
+            let target = PiTarget {}
+            let source: Option<str> = .None
+            let yes = false
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--pi" {
+                    target.pi = .Some(validate_pi_name_flag(take_flag_value(args, i, a)?)?)
+                    i += 2u64
+                } else if a == "--dir" || a == "--data-dir" {
+                    target.dir = .Some(take_flag_value(args, i, a)?)
+                    i += 2u64
+                } else if a == "--yes" || a == "-y" {
+                    yes = true
+                    i += 1u64
+                } else if a.starts_with("-") {
+                    fail .Usage { msg: "unknown flag for plugin install: $a" }
+                } else if source.is_none() {
+                    source = .Some(a.clone())
+                    i += 1u64
+                } else {
+                    fail .Usage { msg: "plugin install takes one source" }
+                }
+            }
+            let .Some(s) = source else {
+                fail .Usage { msg: "plugin install requires a source" }
+            }
+            return .PluginInstall { target, source: s, yes }
+        }
+        fail .Usage { msg: "unknown plugin verb: $verb" }
+    }
+
+    fail .Usage { msg: "unknown subcommand: $first" }
+}
+
+/// Checks whether a running server's listen flags conflict with a new `start` request.
+pub fn check_running_listen_conflict(
+    running_host: str,
+    running_public_host: Option<str>,
+    req_host: Option<str>,
+    req_public_host: Option<str>
+) -> Option<str> {
+    if req_host is .Some(h) && h != running_host {
+        return .Some("runs already on $running_host, not --host $h: pi-roam restart with them")
+    }
+    if req_public_host is .Some(ph) {
+        let same = match running_public_host {
+            .Some(cur) => cur == ph
+            .None => false
+        }
+        if !same {
+            return .Some("runs already without --public-host $ph: pi-roam restart with them")
+        }
+    }
+    .None
+}
+
+/// Formats startup owner-link lines for stdout (supports optional `--public-host`).
+pub fn format_owner_link_lines(
+    port: u16,
+    host: str,
+    public_host: Option<str>,
+    path_and_hash: str
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if host == "0.0.0.0" {
+        lines.push("listening on port $port on every IPv4 interface (0.0.0.0). Open http://127.0.0.1:$port$path_and_hash")
+    } else {
+        lines.push("listening on port $port. Open http://127.0.0.1:$port$path_and_hash")
+    }
+    if public_host is .Some(ph) {
+        lines.push("or through the proxy: https://$ph$path_and_hash")
+    }
+    lines
+}
+
+/// Truncates a diagnostic message to at most `max_bytes` on a UTF-8 scalar boundary, appending
+/// U+FFFD (`\u{FFFD}`) if truncated — guaranteeing well-formed JSON for strict parsers.
+pub fn truncate_diagnostic_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = s[0..cut].clone()
+    out.push("\u{FFFD}")
+    out
+}
+
+@derive(Eq, Show)
+pub struct ListedPiEntry {
+    pub name: str
+    pub state: str
+    pub port: Option<u16> = .None
+    pub data_dir: str
+    pub error: Option<str> = .None
+}
+
+pub fn format_list_json_v1(entries: [ListedPiEntry]) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("v", 1)
+        w.field_array("pis") { mut w =>
+            for i in 0..entries.len() {
+                let e = entries[i]
+                w.object { mut w =>
+                    w.field_str("name", e.name)
+                    w.field_str("state", e.state)
+                    if e.port is .Some(p) {
+                        w.field_i64("port", p.to_i64())
+                    }
+                    w.field_str("dataDir", e.data_dir)
+                    if e.error is .Some(err) {
+                        w.field_str("error", truncate_diagnostic_utf8(err, ROAM_DIAG_MAX_BYTES))
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn format_list_text(entries: [ListedPiEntry]) -> str {
+    if entries.is_empty() {
+        return ""
+    }
+    let name_w: u64 = 0u64
+    let state_w: u64 = 0u64
+    let port_w: u64 = 0u64
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.len() > name_w { name_w = e.name.len() }
+        if e.state.len() > state_w { state_w = e.state.len() }
+        let ps = match e.port {
+            .Some(p) => "$p"
+            .None => "-"
+        }
+        if ps.len() > port_w { port_w = ps.len() }
+    }
+    let lines: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let ps = match e.port {
+            .Some(p) => "$p"
+            .None => "-"
+        }
+        let tail = e.error ?? e.data_dir
+        let line = pad_right(e.name, name_w)
+        line.push("  ")
+        line.push(pad_right(e.state, state_w))
+        line.push("  ")
+        line.push(pad_right(ps, port_w))
+        line.push("  ")
+        line.push(tail)
+        lines.push(line)
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn format_cli_help() -> str {
+    "Usage: ribod [command] [flags]\nCommands: start, restart, stop, status, login, list, paths, config, logs, restore, plugin (list|on|off|new|check|install)\n"
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor state machine (parity with `supervisorCases` in command.test.ts)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct FailedStartRecord {
+    pub exit_desc: str
+    pub failure_json: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum SupervisorAction {
+    RestartNow
+    RetryAfter { delay_ms: u64, attempt: u64, max_attempts: u64 }
+    StopWithExit { code: i32 }
+}
+
+@derive(Eq, Show)
+pub struct SupervisorState {
+    pub ever_served: bool = false
+    pub consecutive_prelisten_failures: u64 = 0u64
+    pub failed_starts: Vec<FailedStartRecord> = []
+    pub last_start_failure_json: Option<str> = .None
+    pub log_lines: Vec<str> = []
+    pub starts_count: u64 = 1u64
+}
+
+pub fn SupervisorState.new() -> SupervisorState {
+    let s = SupervisorState {}
+    s.log_lines.push("the server starts")
+    s
+}
+
+/// Only an explicit JSON object with `{"kind":"listening","port":N}` counts as served.
+/// Legacy bare string `"listening"` is NOT counted as served.
+pub fn SupervisorState.on_ipc_message(mut s: SupervisorState, raw_json: str) -> bool {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind_val = (try c.kind()).ok() ?? .Null
+    if kind_val != .Object {
+        return false
+    }
+    let kind_field = ((try c.opt_field("kind")).ok() ?? .None) ?? return false
+    let kind_ds = marrow.ribo_core.decode_json_str(kind_field) ?? return false
+    let kind = kind_ds.text
+    if kind == "listening" {
+        let port_field = ((try c.opt_field("port")).ok() ?? .None) ?? return false
+        let port_opt = (try port_field.as_u64()).ok()
+        if port_opt.is_none() { return false }
+        s.ever_served = true
+        s.consecutive_prelisten_failures = 0u64
+        s.last_start_failure_json = .None
+        return true
+    }
+    if kind == "start-failed" {
+        let fail_field = (try c.opt_field("failure")).ok() ?? .None
+        if fail_field.is_some() {
+            s.last_start_failure_json = .Some(trimmed.clone())
+        }
+        return false
+    }
+    false
+}
+
+/// Computes supervisor backoff delay: 1000, 2000, 4000, 8000, 16000 ms.
+pub fn prelisten_retry_delay_ms(attempt: u64) -> u64 {
+    if attempt <= 1u64 { return 1000u64 }
+    let shift = attempt - 1u64
+    1000u64 << shift
+}
+
+/// Handles a server child exit according to upstream supervisor invariants.
+pub fn SupervisorState.on_server_exit(
+    mut s: SupervisorState,
+    exit_code: i32,
+    served_this_run: bool
+) -> SupervisorAction {
+    if exit_code == ROAM_RESTART_EXIT && served_this_run {
+        s.log_lines.push("the server restarts")
+        s.starts_count += 1u64
+        s.log_lines.push("the server starts")
+        return .RestartNow
+    }
+    if !s.ever_served {
+        return .StopWithExit { code: exit_code }
+    }
+    if served_this_run {
+        // Crashed after serving: reset pre-listen counter and retry bounded.
+        s.consecutive_prelisten_failures = 0u64
+    }
+    s.consecutive_prelisten_failures += 1u64
+    s.failed_starts.push(FailedStartRecord {
+        exit_desc: "exit $exit_code",
+        failure_json: s.last_start_failure_json.clone(),
+    })
+    if s.consecutive_prelisten_failures >= ROAM_MAX_PRELISTEN_RETRIES {
+        return .StopWithExit { code: exit_code }
+    }
+    let attempt = s.consecutive_prelisten_failures
+    let delay_ms = prelisten_retry_delay_ms(attempt)
+    s.log_lines.push("died before it served (exit $exit_code); starting it again in $delay_ms ms ($attempt of $ROAM_MAX_PRELISTEN_RETRIES)")
+    s.starts_count += 1u64
+    s.log_lines.push("the server starts")
+    .RetryAfter { delay_ms, attempt, max_attempts: ROAM_MAX_PRELISTEN_RETRIES }
+}
+
+/// Returns and clears the accumulated failed starts handed to a newly serving child.
+pub fn SupervisorState.take_failed_starts(mut s: SupervisorState) -> Vec<FailedStartRecord> {
+    std.mem.take(mut s.failed_starts)
+}

@@ -1,0 +1,619 @@
+/// Pure-Blood port of `SheetCoordinator` (`apps/roam/src/api/v1/web/sheet.ts`) plus a
+/// deterministic `RecordedWindow` history model for testing open/close/release/leave/keep,
+/// Back/Forward/reload, stale `roamSheet` marker passing, deduplicated `currententrychange`
+/// + `popstate`, deferred callbacks, and navigation interactions
+/// (parity with upstream `apps/roam/test/sheet.test.ts`).
+namespace marrow.ribod
+
+pub const SHEET_STATE_KEY: str = "roamSheet"
+
+@derive(Eq, Show)
+pub enum SheetNavigationStep {
+    Renew
+    Push
+    Replace
+    Stay
+}
+
+@derive(Eq, Show)
+pub enum SheetCallbackKind {
+    Subscriber
+    Ended { opener_id: u64, sheet_key: str }
+}
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub key: str
+    pub url: str
+    pub sheet_base_marker: Option<str> = .None
+    pub user_state: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OpenSheet {
+    pub key: str
+    pub opener_id: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct PendingSheetOpening {
+    pub id: u64
+    pub key: str
+    pub opener_id: Option<u64> = .None
+    pub waiting_for_close: bool = false
+    pub cancelled: bool = false
+}
+
+/// Pure-Blood model of a browser window's history + `SheetCoordinator` state.
+/// Mutations record deferred callbacks in `pending_callbacks` and flush them only once the
+/// top-level operation completes (matching `page-history.ts` `operation()` semantics).
+pub struct SheetCoordinator {
+    pub window_id: str
+    pub entries: Vec<HistoryEntry> = []
+    pub current_index: u64 = 0u64
+    pub next_entry_seq: u64 = 1u64
+    pub next_opening_id: u64 = 1u64
+    pub stack: Vec<OpenSheet> = []
+    pub stack_entry_key: str = ""
+    pub stack_base_key: str = ""
+    pub opening: Option<PendingSheetOpening> = .None
+    pub seen_key: str = ""
+    pub seen_index: u64 = 0u64
+    pub pending_close_traversal: Option<str> = .None
+    pub pending_push_after_close: Option<u64> = .None
+    pub pending_replaces_during_close: Vec<(str, Option<str>)> = []
+    pub pending_nav_after_close: Option<(str, Option<str>)> = .None
+    pub leaving_owners: Vec<str> = []
+    pub op_depth: u64 = 0u64
+    pub pending_callbacks: Vec<SheetCallbackKind> = []
+    pub delivered_callbacks: Vec<SheetCallbackKind> = []
+    pub has_subscriber: bool = true
+    pub retained_callback_count: u64 = 0u64
+    pub traversal_count: u64 = 0u64
+    pub push_count: u64 = 0u64
+    pub replace_count: u64 = 0u64
+}
+
+pub fn SheetCoordinator.new(window_id: str, initial_url: str, initial_marker: Option<str>, activation_from_index: Option<u64>) -> SheetCoordinator {
+    let entry = HistoryEntry {
+        key: "e0",
+        url: initial_url.clone(),
+        sheet_base_marker: initial_marker.clone(),
+        user_state: .None,
+    }
+    let sc = SheetCoordinator {
+        window_id: window_id.clone(),
+        entries: [entry],
+        current_index: 0u64,
+        seen_key: "e0",
+        seen_index: 0u64,
+    }
+    if sc.entries[0].sheet_base_marker is .Some(base) {
+        sc.pass_stale_marker(base, activation_from_index)
+        sc.flush_callbacks()
+    }
+    sc
+}
+
+priv fn SheetCoordinator.current_entry(sc: SheetCoordinator) -> HistoryEntry {
+    sc.entries[sc.current_index].clone()
+}
+
+priv fn SheetCoordinator.mint_key(mut sc: SheetCoordinator) -> str {
+    let k = "e${sc.next_entry_seq}"
+    sc.next_entry_seq += 1u64
+    k
+}
+
+priv fn SheetCoordinator.enqueue_cb(mut sc: SheetCoordinator, cb: SheetCallbackKind) -> () {
+    sc.pending_callbacks.push(cb.clone())
+}
+
+pub fn SheetCoordinator.flush_callbacks(mut sc: SheetCoordinator) -> Vec<SheetCallbackKind> {
+    let flushed: Vec<SheetCallbackKind> = []
+    while !sc.pending_callbacks.is_empty() {
+        let batch = std.mem.take(mut sc.pending_callbacks)
+        for i in 0..batch.len() {
+            sc.delivered_callbacks.push(batch[i].clone())
+            flushed.push(batch[i].clone())
+        }
+    }
+    flushed
+}
+
+pub fn SheetCoordinator.stack_keys(sc: SheetCoordinator) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..sc.stack.len() {
+        keys.push(sc.stack[i].key.clone())
+    }
+    keys
+}
+
+pub fn SheetCoordinator.is_open(sc: SheetCoordinator, full_key: str) -> bool {
+    for i in 0..sc.stack.len() {
+        if sc.stack[i].key == full_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SheetCoordinator.open_of(sc: SheetCoordinator, owner: str) -> Vec<str> {
+    let prefix = "$owner:"
+    let out: Vec<str> = []
+    for i in 0..sc.stack.len() {
+        if sc.stack[i].key.starts_with(prefix) {
+            out.push(sc.stack[i].key.clone())
+        }
+    }
+    out
+}
+
+priv fn SheetCoordinator.set_stack(mut sc: SheetCoordinator, next_len: u64) -> () {
+    if next_len == sc.stack.len() {
+        return
+    }
+    let gone: Vec<OpenSheet> = []
+    while sc.stack.len() > next_len {
+        let .Ok(popped) = (try sc.stack.pop()) else { break }
+        gone.push(popped)
+    }
+    // Emit gone openers in original bottom-to-top slice order.
+    if sc.has_subscriber {
+        sc.enqueue_cb(.Subscriber)
+    }
+    let i = gone.len()
+    while i > 0u64 {
+        i -= 1u64
+        let g = gone[i]
+        if g.opener_id is .Some(oid) {
+            if sc.retained_callback_count > 0u64 {
+                sc.retained_callback_count -= 1u64
+            }
+            sc.enqueue_cb(.Ended { opener_id: oid, sheet_key: g.key.clone() })
+        }
+    }
+}
+
+priv fn SheetCoordinator.end_opening(mut sc: SheetCoordinator, opening_id: u64) -> () {
+    let .Some(cur_ref) = sc.opening else { return }
+    if cur_ref.id != opening_id { return }
+    let cur_opener_id = cur_ref.opener_id
+    let cur_key = cur_ref.key.clone()
+    sc.opening = .None
+    sc.pending_push_after_close = .None
+    if cur_opener_id is .Some(oid) {
+        if sc.retained_callback_count > 0u64 {
+            sc.retained_callback_count -= 1u64
+        }
+        sc.enqueue_cb(.Ended { opener_id: oid, sheet_key: cur_key })
+    }
+}
+
+priv fn SheetCoordinator.push_stack_entry_now(mut sc: SheetCoordinator, op: PendingSheetOpening) -> () {
+    let base_key = sc.entries[sc.current_index].key.clone()
+    let base_url = sc.entries[sc.current_index].url.clone()
+    let base_state = sc.entries[sc.current_index].user_state.clone()
+    sc.stack_base_key = base_key.clone()
+    let new_key = sc.mint_key()
+    // Truncate forward entries on push (browser semantics).
+    while sc.entries.len() > sc.current_index + 1u64 {
+        let _ = (try sc.entries.pop()).ok()
+    }
+    sc.entries.push(HistoryEntry {
+        key: new_key.clone(),
+        url: base_url,
+        sheet_base_marker: .Some(base_key),
+        user_state: base_state,
+    })
+    sc.current_index = sc.entries.len() - 1u64
+    sc.push_count += 1u64
+    sc.seen_key = new_key.clone()
+    sc.seen_index = sc.current_index
+    sc.stack_entry_key = new_key
+    sc.opening = .None
+    sc.stack.push(OpenSheet { key: op.key.clone(), opener_id: op.opener_id })
+    if sc.has_subscriber {
+        sc.enqueue_cb(.Subscriber)
+    }
+}
+
+/// Opens `owner:id` on the coordinator.
+/// - `auto_commit_push = true` models synchronous push completion.
+/// - `auto_commit_push = false` leaves the first sheet waiting in `opening` until
+///   `commit_pending_push()` or `refuse_pending_push()` is called.
+pub fn SheetCoordinator.open(
+    mut sc: SheetCoordinator,
+    owner: str,
+    id: str,
+    opener_id: Option<u64>,
+    auto_commit_push: bool
+) -> bool {
+    let full_key = "$owner:$id"
+    if sc.is_open(full_key) {
+        return false
+    }
+    if sc.opening is .Some(op) && op.key == full_key {
+        return false
+    }
+    if !sc.stack.is_empty() {
+        sc.stack.push(OpenSheet { key: full_key, opener_id })
+        if opener_id.is_some() {
+            sc.retained_callback_count += 1u64
+        }
+        if sc.has_subscriber {
+            sc.enqueue_cb(.Subscriber)
+        }
+        if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+        return true
+    }
+    if sc.opening.is_some() {
+        // Second tap while first sheet's push waits: ignored, opener notified immediately.
+        if opener_id is .Some(oid) {
+            sc.enqueue_cb(.Ended { opener_id: oid, sheet_key: full_key })
+        }
+        if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+        return false
+    }
+    let oid = sc.next_opening_id
+    sc.next_opening_id += 1u64
+    let waiting = sc.pending_close_traversal.is_some()
+    let op = PendingSheetOpening {
+        id: oid,
+        key: full_key,
+        opener_id,
+        waiting_for_close: waiting,
+    }
+    if opener_id.is_some() {
+        sc.retained_callback_count += 1u64
+    }
+    sc.opening = .Some(op.clone())
+    if waiting {
+        sc.pending_push_after_close = .Some(oid)
+    } else if auto_commit_push {
+        sc.push_stack_entry_now(op)
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+    true
+}
+
+/// Completes a waiting first-sheet push (when not waiting behind a close traversal).
+pub fn SheetCoordinator.commit_pending_push(mut sc: SheetCoordinator) -> bool {
+    let .Some(op_ref) = sc.opening else { return false }
+    if op_ref.waiting_for_close {
+        return false
+    }
+    let op = op_ref.clone()
+    sc.push_stack_entry_now(op)
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+    true
+}
+
+/// Browser refused or cancelled the pending push: ends opening and notifies opener.
+pub fn SheetCoordinator.refuse_pending_push(mut sc: SheetCoordinator) -> () {
+    if sc.opening is .Some(op) {
+        sc.end_opening(op.id)
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+/// Ignores an open from an unmounted component and notifies its opener immediately.
+pub fn SheetCoordinator.ignore(mut sc: SheetCoordinator, sheet_key: str, opener_id: Option<u64>) -> () {
+    if opener_id is .Some(oid) {
+        sc.enqueue_cb(.Ended { opener_id: oid, sheet_key: sheet_key.clone() })
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+priv fn SheetCoordinator.close_from_index(mut sc: SheetCoordinator, idx: u64, auto_commit_traversal: bool) -> () {
+    sc.set_stack(idx)
+    if idx == 0u64 {
+        let base = sc.stack_base_key.clone()
+        sc.pending_close_traversal = .Some(base)
+        if auto_commit_traversal {
+            sc.commit_close_traversal()
+        }
+    }
+}
+
+/// Closes `owner`'s topmost sheet (or pending opening) and any sheet above it.
+pub fn SheetCoordinator.close(mut sc: SheetCoordinator, owner: str, auto_commit_traversal: bool) -> () {
+    let prefix = "$owner:"
+    if sc.opening is .Some(op) && op.key.starts_with(prefix) {
+        sc.end_opening(op.id)
+        if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+        return
+    }
+    let found: Option<u64> = .None
+    let i = sc.stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if sc.stack[i].key.starts_with(prefix) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        sc.close_from_index(idx, auto_commit_traversal)
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+/// Closes all of `owner`'s sheets from its lowest open one up, plus any pending opening.
+pub fn SheetCoordinator.release(mut sc: SheetCoordinator, owner: str, auto_commit_traversal: bool) -> () {
+    let prefix = "$owner:"
+    if sc.opening is .Some(op) && op.key.starts_with(prefix) {
+        sc.end_opening(op.id)
+    }
+    let found: Option<u64> = .None
+    for i in 0..sc.stack.len() {
+        if sc.stack[i].key.starts_with(prefix) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        sc.close_from_index(idx, auto_commit_traversal)
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+/// Marks `owner` as disconnected this turn; released by `settle_leaving` unless `keep` runs first.
+pub fn SheetCoordinator.leave(mut sc: SheetCoordinator, owner: str) -> () {
+    for i in 0..sc.leaving_owners.len() {
+        if sc.leaving_owners[i] == owner {
+            return
+        }
+    }
+    sc.leaving_owners.push(owner.clone())
+}
+
+pub fn SheetCoordinator.keep(mut sc: SheetCoordinator, owner: str) -> () {
+    let kept: Vec<str> = []
+    for i in 0..sc.leaving_owners.len() {
+        if sc.leaving_owners[i] != owner {
+            kept.push(sc.leaving_owners[i].clone())
+        }
+    }
+    sc.leaving_owners = kept
+}
+
+pub fn SheetCoordinator.settle_leaving(mut sc: SheetCoordinator, auto_commit_traversal: bool) -> () {
+    let leaving = std.mem.take(mut sc.leaving_owners)
+    for i in 0..leaving.len() {
+        sc.release(leaving[i], auto_commit_traversal)
+    }
+}
+
+priv fn SheetCoordinator.find_entry_index(sc: SheetCoordinator, key: str) -> Option<u64> {
+    for i in 0..sc.entries.len() {
+        if sc.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SheetCoordinator.traverse_to(mut sc: SheetCoordinator, target_key: str) -> () {
+    let .Some(target_idx) = sc.find_entry_index(target_key) else { return }
+    let from_idx = sc.current_index
+    sc.current_index = target_idx
+    sc.traversal_count += 1u64
+    sc.on_entry_change(from_idx)
+}
+
+/// Completes an in-flight stack close traversal, then drains any queued replaces, pushes, or navigation.
+pub fn SheetCoordinator.commit_close_traversal(mut sc: SheetCoordinator) -> () {
+    let .Some(base_key_ref) = sc.pending_close_traversal else { return }
+    let base_key = base_key_ref.clone()
+    sc.pending_close_traversal = .None
+    sc.traverse_to(base_key)
+    let replaces = std.mem.take(mut sc.pending_replaces_during_close)
+    for i in 0..replaces.len() {
+        let (url, state) = replaces[i]
+        sc.entries[sc.current_index].url = url.clone()
+        sc.entries[sc.current_index].user_state = state.clone()
+        sc.replace_count += 1u64
+    }
+    if sc.pending_nav_after_close is .Some((url_ref, state_ref)) {
+        let nav_url = url_ref.clone()
+        let nav_state = state_ref.clone()
+        sc.pending_nav_after_close = .None
+        sc.pending_push_after_close = .None
+        if sc.opening is .Some(op_ref) {
+            let oid = op_ref.id
+            sc.end_opening(oid)
+        }
+        sc.push_plain_entry(nav_url, nav_state)
+    } else if sc.pending_push_after_close is .Some(oid) {
+        sc.pending_push_after_close = .None
+        if sc.opening is .Some(op_ref) && op_ref.id == oid {
+            let op = op_ref.clone()
+            sc.push_stack_entry_now(op)
+        }
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+priv fn SheetCoordinator.push_plain_entry(mut sc: SheetCoordinator, url: str, state: Option<str>) -> () {
+    while sc.entries.len() > sc.current_index + 1u64 {
+        let _ = (try sc.entries.pop()).ok()
+    }
+    let key = sc.mint_key()
+    sc.entries.push(HistoryEntry {
+        key: key.clone(),
+        url: url.clone(),
+        sheet_base_marker: .None,
+        user_state: state.clone(),
+    })
+    sc.current_index = sc.entries.len() - 1u64
+    sc.push_count += 1u64
+    sc.seen_key = key
+    sc.seen_index = sc.current_index
+}
+
+/// Computes the navigation step when leaving sheets, ending any pending opening.
+pub fn SheetCoordinator.leave_for_navigation(mut sc: SheetCoordinator, here: bool, auto_commit_traversal: bool) -> SheetNavigationStep {
+    if sc.opening is .Some(op) {
+        sc.end_opening(op.id)
+    }
+    if sc.stack.is_empty() {
+        return if here { .Renew } else { .Push }
+    }
+    if !here {
+        return .Replace
+    }
+    sc.close_from_index(0u64, auto_commit_traversal)
+    .Stay
+}
+
+/// Navigates to `url` using the coordinator's `leave_for_navigation` rule.
+pub fn SheetCoordinator.navigate(mut sc: SheetCoordinator, url: str, state: Option<str>, auto_commit_traversal: bool) -> SheetNavigationStep {
+    if sc.pending_close_traversal.is_some() {
+        if sc.opening is .Some(op) {
+            sc.end_opening(op.id)
+        }
+        sc.pending_nav_after_close = .Some((url.clone(), state.clone()))
+        return .Push
+    }
+    let here = sc.entries[sc.current_index].url == url
+    let step = sc.leave_for_navigation(here, auto_commit_traversal)
+    match step {
+        .Push => {
+            sc.push_plain_entry(url, state)
+        }
+        .Replace => {
+            sc.entries[sc.current_index].url = url.clone()
+            sc.entries[sc.current_index].sheet_base_marker = .None
+            sc.entries[sc.current_index].user_state = state.clone()
+            sc.replace_count += 1u64
+            sc.set_stack(0u64)
+        }
+        .Renew => {
+            sc.entries[sc.current_index].url = url.clone()
+            sc.entries[sc.current_index].user_state = state.clone()
+            sc.replace_count += 1u64
+        }
+        .Stay => {}
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+    step
+}
+
+/// Replaces URL/state in place without removing the sheet marker (redirect / state update).
+pub fn SheetCoordinator.replace_in_place(mut sc: SheetCoordinator, url: str, state: Option<str>) -> () {
+    if sc.pending_close_traversal.is_some() {
+        sc.pending_replaces_during_close.push((url.clone(), state.clone()))
+        return
+    }
+    sc.entries[sc.current_index].url = url.clone()
+    sc.entries[sc.current_index].user_state = state.clone()
+    sc.replace_count += 1u64
+    // Sheet marker preserved: landing on same entry keeps stack open.
+}
+
+/// Simulates a browser Back or Forward traversal to `target_index`.
+pub fn SheetCoordinator.user_traverse(mut sc: SheetCoordinator, target_index: u64, fire_popstate_too: bool) -> () {
+    if target_index >= sc.entries.len() { return }
+    let from_idx = sc.current_index
+    sc.current_index = target_index
+    sc.traversal_count += 1u64
+    // Back while a first sheet is waiting drops it.
+    if sc.opening is .Some(op) {
+        sc.end_opening(op.id)
+    }
+    sc.on_entry_change(from_idx)
+    if fire_popstate_too {
+        sc.on_popstate()
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+/// Handles WebKit cross-origin `popstate`-only traversal when `currententrychange` is withheld.
+pub fn SheetCoordinator.user_traverse_popstate_only(mut sc: SheetCoordinator, target_index: u64) -> () {
+    if target_index >= sc.entries.len() { return }
+    sc.current_index = target_index
+    sc.traversal_count += 1u64
+    if sc.opening is .Some(op) {
+        sc.end_opening(op.id)
+    }
+    sc.on_popstate()
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+/// Simulates a reload on the current entry (clears open stack, passes stale marker to base).
+pub fn SheetCoordinator.reload(mut sc: SheetCoordinator) -> () {
+    sc.pending_close_traversal = .None
+    sc.pending_push_after_close = .None
+    sc.pending_nav_after_close = .None
+    sc.pending_replaces_during_close.clear()
+    if sc.opening is .Some(op) {
+        sc.end_opening(op.id)
+    }
+    sc.set_stack(0u64)
+    if sc.entries[sc.current_index].sheet_base_marker is .Some(base) {
+        sc.pass_stale_marker(base, .Some(sc.current_index))
+    }
+    if sc.op_depth == 0u64 { let _ = sc.flush_callbacks() }
+}
+
+priv fn SheetCoordinator.on_entry_change(mut sc: SheetCoordinator, from_index: u64) -> () {
+    let cur = sc.entries[sc.current_index].clone()
+    sc.seen_key = cur.key.clone()
+    sc.seen_index = sc.current_index
+    if cur.sheet_base_marker is .Some(base) {
+        if !sc.stack.is_empty() && cur.key == sc.stack_entry_key {
+            return
+        }
+        sc.set_stack(0u64)
+        sc.pass_stale_marker(base, .Some(from_index))
+    } else {
+        sc.set_stack(0u64)
+    }
+}
+
+priv fn SheetCoordinator.on_popstate(mut sc: SheetCoordinator) -> () {
+    let cur = sc.entries[sc.current_index]
+    if cur.key == sc.seen_key {
+        return
+    }
+    let from_idx = sc.seen_index
+    sc.on_entry_change(from_idx)
+}
+
+priv fn SheetCoordinator.pass_stale_marker(mut sc: SheetCoordinator, base_key: str, from_index: Option<u64>) -> () {
+    let at = sc.current_index
+    let go_forward = match from_index {
+        .Some(f) => at > f
+        .None => false
+    }
+    if go_forward && at + 1u64 < sc.entries.len() {
+        let next_key = sc.entries[at + 1u64].key.clone()
+        sc.traverse_to(next_key)
+    } else {
+        sc.traverse_to(base_key)
+    }
+}
+
+/// Registry holding one `SheetCoordinator` per window id (mirrors `WeakMap<HistoryWindow, SheetCoordinator>`).
+pub struct SheetCoordinatorRegistry {
+    pub coordinators: Map<str, SheetCoordinator> = Map.new()
+}
+
+pub fn SheetCoordinatorRegistry.new() -> SheetCoordinatorRegistry {
+    SheetCoordinatorRegistry {}
+}
+
+pub fn SheetCoordinatorRegistry.window_count(reg: SheetCoordinatorRegistry) -> u64 {
+    reg.coordinators.len()
+}
+
+pub fn SheetCoordinatorRegistry.ensure_window(mut reg: SheetCoordinatorRegistry, window_id: str, initial_url: str) -> () {
+    if !reg.coordinators.contains(window_id) {
+        reg.coordinators.insert(window_id.clone(), SheetCoordinator.new(window_id, initial_url, .None, .None))
+    }
+}
+
+pub fn SheetCoordinatorRegistry.close_window(mut reg: SheetCoordinatorRegistry, window_id: str) -> bool {
+    reg.coordinators.remove(window_id).is_some()
+}
