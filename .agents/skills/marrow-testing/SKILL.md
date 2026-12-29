@@ -33,6 +33,7 @@ When encoding a behavioral contract, bug regression, or architecture invariant i
 - **Do not make implementations broader than upstream accidentally** (e.g., auto-discovering `.mjs`/`.mts` when upstream only discovers `.ts`/`.js`) unless the divergence is deliberate and documented.
 - **Do not add unasked-for restrictions that break upstream workflows** (e.g., blocking LAN/Tailscale private IPs or `http://` URLs configured by the user in `models.json`, `mcp.json`, or peer links). Always use `marrow.sys.user_endpoint_stream_config(url)` for user-configured endpoints; reserve strict loopback-only HTTP guards for security-sensitive updater redirect chains (`pkg/marrow_update`).
 - Cite the upstream test file name in parity test names, e.g. `test "parity(resources): [skills.test.ts] ..."`.
+- **Never create unwired test-only shadow structs (`parity_helpers_r*.blood`):** Every new struct, helper, or state machine added to satisfy upstream parity tests MUST be wired into real production runtime paths (e.g., `tui_driver.blood`, `subcommands.blood`, `rpc.blood`, `engine.blood`, `native_workspace.blood`, `server.blood`) and exercised through the real production entry points. Delta auditors MUST reject unwired mock/shadow structs as `0` credited cases so dead test-only code never enters the repo.
 - Never mutate `/home/reese/.pi/agent` in any test, fixture, or script — always use `std.r#test.TempDir`.
 
 ## 3. Running Tests Without Cache Collisions

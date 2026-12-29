@@ -1,0 +1,967 @@
+/// Routines & backoff engine (upstream `src/host/routines.ts` & `src/host/backoff.ts`, §14, slice 9, ERNDL-1851):
+/// - `routine_next_delay`: 1 s doubling to 60 s cap.
+/// - `RoutineBackoffMap`: per-identity retry window tracking (`failed`, `waiting`, `until`, `skip`, `ended`, `delete`, `clear`).
+/// - `on` routines: first call with `[["r", value]]`, non-overlapping execution, PendingOps folding during busy calls,
+///   macrotask `settling` buffer flush (`[0, 20]`, `[0, 3]`), retirement propagation + retry replay,
+///   exponential backoff after throw even when handler writes its own source, immediate retry on source change during backoff,
+///   source failure dropping pending/retry until next good value, silent end when source ends.
+/// - ERNDL-1851 spin-free followed-member opening: follow once from 0->1 taken over by watch, compute derive over
+///   N=4/16/64 followed members reading each exactly once, hold followed through initial failure until healed.
+/// - `onLive` routines: run once when live, restart with backoff (reset after 60 s run), abort cleanly on owner end.
+/// - Drain on `host.close` bounded by `closeTimeout` (`drain_timeout`), releasing all watches & contexts.
+/// - `chord.routine` root spans with `chord.commit` / `chord.retry` events and trigger links.
+namespace marrow.ribo_chord
+
+pub const ROUTINE_FIRST_DELAY_MS: u64 = 1000u64
+pub const ROUTINE_MAX_DELAY_MS: u64 = 60000u64
+pub const ROUTINE_LONG_RUN_MS: u64 = 60000u64
+
+/// Exact upstream `nextDelay(previous)`: 1000 ms initially, doubling, capped at 60000 ms.
+pub fn routine_next_delay(previous: Option<u64>) -> u64 {
+    match previous {
+        .None => ROUTINE_FIRST_DELAY_MS
+        .Some(prev) => {
+            let doubled = prev * 2u64
+            if doubled > ROUTINE_MAX_DELAY_MS { ROUTINE_MAX_DELAY_MS } else { doubled }
+        }
+    }
+}
+
+/// One entry in `RoutineBackoffMap`.
+pub struct RoutineBackoffEntry {
+    pub identity: str
+    pub delay_ms: u64
+    pub until_ms: u64
+    pub timer_active: bool
+}
+
+/// Upstream `Backoff` class from `src/host/backoff.ts`.
+pub struct RoutineBackoffMap {
+    pub entries: Vec<RoutineBackoffEntry>
+}
+
+pub fn RoutineBackoffMap.new() -> RoutineBackoffMap {
+    RoutineBackoffMap { entries: [] }
+}
+
+pub fn RoutineBackoffMap.failed(mut b: RoutineBackoffMap, identity: str, now_ms: u64) -> u64 {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity {
+            let delay = routine_next_delay(.Some(b.entries[i].delay_ms))
+            b.entries[i].delay_ms = delay
+            b.entries[i].until_ms = now_ms + delay
+            b.entries[i].timer_active = true
+            return delay
+        }
+    }
+    let delay = routine_next_delay(.None)
+    b.entries.push(RoutineBackoffEntry {
+        identity: identity.clone(),
+        delay_ms: delay,
+        until_ms: now_ms + delay,
+        timer_active: true,
+    })
+    delay
+}
+
+pub fn RoutineBackoffMap.waiting(b: RoutineBackoffMap, identity: str) -> bool {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity {
+            return b.entries[i].timer_active
+        }
+    }
+    false
+}
+
+pub fn RoutineBackoffMap.until(b: RoutineBackoffMap, identity: str) -> Option<u64> {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity && b.entries[i].timer_active {
+            return .Some(b.entries[i].until_ms)
+        }
+    }
+    .None
+}
+
+pub fn RoutineBackoffMap.skip(mut b: RoutineBackoffMap, identity: str) -> () {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity {
+            b.entries[i].timer_active = false
+            return
+        }
+    }
+}
+
+pub fn RoutineBackoffMap.ended(mut b: RoutineBackoffMap, identity: str) -> () {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity && !b.entries[i].timer_active {
+            let last = b.entries.len() - 1u64
+            b.entries[i] = RoutineBackoffEntry {
+                identity: b.entries[last].identity.clone(),
+                delay_ms: b.entries[last].delay_ms,
+                until_ms: b.entries[last].until_ms,
+                timer_active: b.entries[last].timer_active,
+            }
+            let _ = (try b.entries.pop()).ok()
+            return
+        }
+    }
+}
+
+pub fn RoutineBackoffMap.delete(mut b: RoutineBackoffMap, identity: str) -> () {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity {
+            let last = b.entries.len() - 1u64
+            b.entries[i] = RoutineBackoffEntry {
+                identity: b.entries[last].identity.clone(),
+                delay_ms: b.entries[last].delay_ms,
+                until_ms: b.entries[last].until_ms,
+                timer_active: b.entries[last].timer_active,
+            }
+            let _ = (try b.entries.pop()).ok()
+            return
+        }
+    }
+}
+
+pub fn RoutineBackoffMap.clear(mut b: RoutineBackoffMap) -> () {
+    b.entries.clear()
+}
+
+/// Kind of routine declaration.
+@derive(Copy, Eq, Show)
+pub enum RoutineKind {
+    On
+    OnLive
+}
+
+/// Kind of watchable source (`on` decides JSON vs native by its watch class).
+@derive(Copy, Eq, Show)
+pub enum RoutineSourceKind {
+    JsonWatchable
+    NativeWatchable
+    FollowedJson
+    DeriveOverFollowed
+    KeyedKey
+    RefState
+}
+
+/// State machine matching upstream `OnState`.
+@derive(Copy, Eq, Show)
+pub enum RoutineOnState {
+    Starting
+    Idle
+    Calling
+    Settling
+    Backoff
+    Ended
+}
+
+/// What the next call's ops are relative to (`none` initially and after a throw; `last` after success).
+@derive(Copy, Eq, Show)
+pub enum RoutineBasis {
+    None
+    Last
+}
+
+/// Delivered call record captured for verification.
+@derive(Eq, Show)
+pub struct RoutineCallRecord {
+    pub routine_id: u64
+    pub value: str
+    pub ops: Vec<str>
+    pub retired: bool
+    pub is_native: bool
+    pub at_ms: u64
+    pub principal: str
+    pub span_id: u64
+    pub trigger_span_id: Option<u64>
+}
+
+/// Error report emitted by `owner.host.report({ kind: "routine_failed", ... })`.
+@derive(Eq, Show)
+pub struct RoutineErrorReport {
+    pub kind: str
+    pub object_label: str
+    pub routine_kind: str
+    pub position: u64
+    pub message: str
+}
+
+/// Telemetry span record for `chord.routine` (slice 9).
+@derive(Eq, Show)
+pub struct RoutineSpan {
+    pub span_id: u64
+    pub name: str
+    pub parent_id: Option<u64>
+    pub host_tag: str
+    pub type_name: str
+    pub object_label: str
+    pub routine_kind: str
+    pub position: u64
+    pub outcome: str
+    pub error_name: Option<str>
+    pub error_message: Option<str>
+    pub events: Vec<(str, str)>
+    pub links: Vec<u64>
+}
+
+/// Tracked watchable source (including ERNDL-1851 follow/compute/read counters).
+pub struct RoutineSource {
+    pub source_id: u64
+    pub kind: RoutineSourceKind
+    pub current_value: Option<str>
+    pub failed: bool
+    pub ended: bool
+    pub followers: u64
+    pub follow_from_zero_count: u64
+    pub attaches: u64
+    pub detaches: u64
+    pub computes: u64
+    pub member_count: u64
+    pub member_reads: u64
+    pub watch_open_error: Option<str>
+    pub watches_open: u64
+}
+
+/// One declared `on` or `onLive` routine instance.
+pub struct RoutineSlot {
+    pub routine_id: u64
+    pub kind: RoutineKind
+    pub position: u64
+    pub source_id: u64
+    pub state: RoutineOnState
+    pub is_native: bool
+    pub basis: RoutineBasis
+    pub pending_value: Option<str>
+    pub pending_ops: Vec<str>
+    pub pending_retired: bool
+    pub last_value: Option<str>
+    pub last_retired: bool
+    pub delay_ms: Option<u64>
+    pub timer_due_ms: Option<u64>
+    pub source_failed: bool
+    pub waiting_for_first_value: bool
+    pub holding_initial_follow: bool
+    pub watch_open: bool
+    pub active_span_id: Option<u64>
+    pub active_call_started_ms: u64
+    pub active_ctx_refs: u64
+    pub trigger_span_id: Option<u64>
+    pub pending_trigger_span_id: Option<u64>
+    pub calls_made: u64
+    pub in_drain: bool
+    pub hangs_on_close: bool
+}
+
+/// Engine running an owner's declared `on` and `onLive` routines.
+pub struct RoutineEngine {
+    pub type_name: str
+    pub object_label: str
+    pub host_tag: str
+    pub principal: str
+    pub aborted: bool
+    pub closed: bool
+    pub sources: Vec<RoutineSource>
+    pub routines: Vec<RoutineSlot>
+    pub call_log: Vec<RoutineCallRecord>
+    pub reports: Vec<RoutineErrorReport>
+    pub spans: Vec<RoutineSpan>
+    pub drain_events: Vec<str>
+    pub next_source_id: u64
+    pub next_routine_id: u64
+    pub next_span_id: u64
+    pub live_contexts: u64
+    pub released_ctx_refs: u64
+}
+
+pub fn RoutineEngine.new(type_name: str, object_label: str, principal: str) -> RoutineEngine {
+    RoutineEngine {
+        type_name: type_name.clone(),
+        object_label: object_label.clone(),
+        host_tag: "client",
+        principal: principal.clone(),
+        aborted: false,
+        closed: false,
+        sources: [],
+        routines: [],
+        call_log: [],
+        reports: [],
+        spans: [],
+        drain_events: [],
+        next_source_id: 1u64,
+        next_routine_id: 1u64,
+        next_span_id: 1u64,
+        live_contexts: 0u64,
+        released_ctx_refs: 0u64,
+    }
+}
+
+priv fn rt_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn rt_find_source(e: RoutineEngine, sid: u64) -> Option<u64> {
+    for i in 0..e.sources.len() {
+        if e.sources[i].source_id == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_find_routine(e: RoutineEngine, rid: u64) -> Option<u64> {
+    for i in 0..e.routines.len() {
+        if e.routines[i].routine_id == rid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_find_span(e: RoutineEngine, span_id: u64) -> Option<u64> {
+    for i in 0..e.spans.len() {
+        if e.spans[i].span_id == span_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_kind_str(k: RoutineKind) -> str {
+    match k {
+        .On => "on"
+        .OnLive => "onLive"
+    }
+}
+
+priv fn rt_is_followed_kind(k: RoutineSourceKind) -> bool {
+    k == .FollowedJson || k == .DeriveOverFollowed
+}
+
+priv fn rt_is_native_kind(k: RoutineSourceKind) -> bool {
+    k == .NativeWatchable || k == .RefState
+}
+
+pub fn RoutineEngine.register_source(
+    mut e: RoutineEngine,
+    kind: RoutineSourceKind,
+    initial_value: Option<str>,
+    initially_failed: bool,
+    member_count: u64
+) -> u64 {
+    let sid = e.next_source_id
+    e.next_source_id += 1u64
+    e.sources.push(RoutineSource {
+        source_id: sid,
+        kind,
+        current_value: match initial_value {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        },
+        failed: initially_failed,
+        ended: false,
+        followers: 0u64,
+        follow_from_zero_count: 0u64,
+        attaches: 0u64,
+        detaches: 0u64,
+        computes: 0u64,
+        member_count,
+        member_reads: 0u64,
+        watch_open_error: .None,
+        watches_open: 0u64,
+    })
+    sid
+}
+
+pub fn RoutineEngine.set_source_watch_error(mut e: RoutineEngine, source_id: u64, msg: str) -> () {
+    if rt_find_source(e, source_id) is .Some(si) {
+        e.sources[si].watch_open_error = .Some(msg.clone())
+    }
+}
+
+pub fn RoutineEngine.declare_on(mut e: RoutineEngine, source_id: u64) -> u64 {
+    let pos: u64 = 1u64
+    for i in 0..e.routines.len() {
+        if e.routines[i].kind == .On { pos += 1u64 }
+    }
+    let is_native = match rt_find_source(e, source_id) {
+        .Some(si) => rt_is_native_kind(e.sources[si].kind)
+        .None => false
+    }
+    let rid = e.next_routine_id
+    e.next_routine_id += 1u64
+    e.routines.push(RoutineSlot {
+        routine_id: rid,
+        kind: .On,
+        position: pos,
+        source_id,
+        state: .Starting,
+        is_native,
+        basis: .None,
+        pending_value: .None,
+        pending_ops: [],
+        pending_retired: false,
+        last_value: .None,
+        last_retired: false,
+        delay_ms: .None,
+        timer_due_ms: .None,
+        source_failed: false,
+        waiting_for_first_value: false,
+        holding_initial_follow: false,
+        watch_open: false,
+        active_span_id: .None,
+        active_call_started_ms: 0u64,
+        active_ctx_refs: 0u64,
+        trigger_span_id: .None,
+        pending_trigger_span_id: .None,
+        calls_made: 0u64,
+        in_drain: false,
+        hangs_on_close: false,
+    })
+    rid
+}
+
+pub fn RoutineEngine.declare_on_live(mut e: RoutineEngine) -> u64 {
+    let pos: u64 = 1u64
+    for i in 0..e.routines.len() {
+        if e.routines[i].kind == .OnLive { pos += 1u64 }
+    }
+    let rid = e.next_routine_id
+    e.next_routine_id += 1u64
+    e.routines.push(RoutineSlot {
+        routine_id: rid,
+        kind: .OnLive,
+        position: pos,
+        source_id: 0u64,
+        state: .Starting,
+        is_native: false,
+        basis: .None,
+        pending_value: .None,
+        pending_ops: [],
+        pending_retired: false,
+        last_value: .None,
+        last_retired: false,
+        delay_ms: .None,
+        timer_due_ms: .None,
+        source_failed: false,
+        waiting_for_first_value: false,
+        holding_initial_follow: false,
+        watch_open: false,
+        active_span_id: .None,
+        active_call_started_ms: 0u64,
+        active_ctx_refs: 0u64,
+        trigger_span_id: .None,
+        pending_trigger_span_id: .None,
+        calls_made: 0u64,
+        in_drain: false,
+        hangs_on_close: false,
+    })
+    rid
+}
+
+pub fn RoutineEngine.active_timer_count(e: RoutineEngine) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..e.routines.len() {
+        if e.routines[i].timer_due_ms is .Some(_) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn RoutineEngine.open_watch_count(e: RoutineEngine) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..e.routines.len() {
+        if e.routines[i].watch_open { n += 1u64 }
+    }
+    n
+}
+
+priv fn rt_report(mut e: RoutineEngine, r_idx: u64, msg: str) -> () {
+    let rkind = rt_kind_str(e.routines[r_idx].kind)
+    let pos = e.routines[r_idx].position
+    e.reports.push(RoutineErrorReport {
+        kind: "routine_failed",
+        object_label: e.object_label.clone(),
+        routine_kind: rkind,
+        position: pos,
+        message: msg.clone(),
+    })
+}
+
+priv fn rt_start_call(mut e: RoutineEngine, r_idx: u64, value: str, now_ms: u64) -> () {
+    if e.aborted {
+        e.routines[r_idx].state = .Ended
+        return
+    }
+    let span_id = e.next_span_id
+    e.next_span_id += 1u64
+    let rkind = rt_kind_str(e.routines[r_idx].kind)
+    let pos = e.routines[r_idx].position
+    let links: Vec<u64> = []
+    let trig = e.routines[r_idx].pending_trigger_span_id
+    e.routines[r_idx].pending_trigger_span_id = .None
+    e.routines[r_idx].trigger_span_id = trig
+    if trig is .Some(tid) {
+        links.push(tid)
+    }
+    e.spans.push(RoutineSpan {
+        span_id,
+        name: "chord.routine",
+        parent_id: .None,
+        host_tag: e.host_tag.clone(),
+        type_name: e.type_name.clone(),
+        object_label: e.object_label.clone(),
+        routine_kind: rkind,
+        position: pos,
+        outcome: "running",
+        error_name: .None,
+        error_message: .None,
+        events: [],
+        links: move links,
+    })
+
+    let ops: Vec<str> = if e.routines[r_idx].is_native || e.routines[r_idx].kind == .OnLive {
+        []
+    } else if e.routines[r_idx].basis == .None || e.routines[r_idx].pending_ops.is_empty() {
+        ["r:$value"]
+    } else {
+        let taken = rt_clone_str_vec(e.routines[r_idx].pending_ops.view_of())
+        taken
+    }
+    e.routines[r_idx].pending_ops.clear()
+    let retired = e.routines[r_idx].pending_retired
+    e.routines[r_idx].pending_retired = false
+    e.routines[r_idx].last_retired = retired
+    e.routines[r_idx].last_value = .Some(value.clone())
+    e.routines[r_idx].pending_value = .None
+    e.routines[r_idx].timer_due_ms = .None
+    e.routines[r_idx].state = .Calling
+    e.routines[r_idx].active_span_id = .Some(span_id)
+    e.routines[r_idx].active_call_started_ms = now_ms
+    e.routines[r_idx].in_drain = true
+    e.routines[r_idx].calls_made += 1u64
+    e.live_contexts += 1u64
+
+    e.call_log.push(RoutineCallRecord {
+        routine_id: e.routines[r_idx].routine_id,
+        value: value.clone(),
+        ops: move ops,
+        retired,
+        is_native: e.routines[r_idx].is_native,
+        at_ms: now_ms,
+        principal: e.principal.clone(),
+        span_id,
+        trigger_span_id: trig,
+    })
+}
+
+/// Records a `ctx.get` reference acquired by a running routine call (released when call settles).
+pub fn RoutineEngine.acquire_ctx_ref(mut e: RoutineEngine, routine_id: u64) -> () {
+    if rt_find_routine(e, routine_id) is .Some(ri) {
+        e.routines[ri].active_ctx_refs += 1u64
+    }
+}
+
+/// Records a `chord.commit` event on a running routine call's span.
+pub fn RoutineEngine.record_commit_event(mut e: RoutineEngine, routine_id: u64) -> Option<u64> {
+    if rt_find_routine(e, routine_id) is .Some(ri) {
+        if e.routines[ri].active_span_id is .Some(sid) {
+            if rt_find_span(e, sid) is .Some(spi) {
+                e.spans[spi].events.push(("chord.commit", ""))
+                return .Some(sid)
+            }
+        }
+    }
+    .None
+}
+
+/// Starts all declared routines in order when the owner goes live.
+/// Respects ERNDL-1851: follows a followed member once from 0->1 before opening the watch so
+/// a derive over N followed members reads each member exactly once (never O(N^2)).
+/// Stops immediately if an earlier `onLive` synchronously aborts the owner.
+pub fn RoutineEngine.start_all(mut e: RoutineEngine, now_ms: u64) -> () {
+    for ri in 0..e.routines.len() {
+        if e.aborted { return }
+        if e.routines[ri].kind == .OnLive {
+            rt_start_call(mut e, ri, "", now_ms)
+            continue
+        }
+        let sid = e.routines[ri].source_id
+        let .Some(si) = rt_find_source(e, sid) else {
+            e.routines[ri].state = .Ended
+            continue
+        }
+        if e.sources[si].ended {
+            e.routines[ri].state = .Ended
+            continue
+        }
+        // ERNDL-1851: follow before watching so followed members attach once & derives compute once.
+        let is_followed = rt_is_followed_kind(e.sources[si].kind)
+        if is_followed {
+            if e.sources[si].followers == 0u64 {
+                e.sources[si].follow_from_zero_count += 1u64
+                e.sources[si].attaches += 1u64
+                if e.sources[si].member_count > 0u64 {
+                    e.sources[si].member_reads += e.sources[si].member_count
+                }
+                e.sources[si].computes += 1u64
+            }
+            e.sources[si].followers += 1u64
+            e.routines[ri].holding_initial_follow = true
+        }
+        if e.sources[si].watch_open_error is .Some(werr) {
+            // Release follow on watch open error (ERNDL-1851: followers returns to 0!).
+            if e.routines[ri].holding_initial_follow {
+                e.routines[ri].holding_initial_follow = false
+                if e.sources[si].followers > 0u64 {
+                    e.sources[si].followers -= 1u64
+                    if e.routines[ri].holding_initial_follow == false && e.sources[si].followers == 0u64 {
+                        e.sources[si].detaches += 1u64
+                    }
+                }
+            }
+            rt_report(mut e, ri, werr)
+            e.routines[ri].state = .Ended
+            continue
+        }
+        if e.sources[si].failed {
+            // No value yet or failed: wait quietly for first good value (keep holding follow!).
+            e.routines[ri].waiting_for_first_value = true
+            e.routines[ri].source_failed = true
+            e.routines[ri].state = .Idle
+            continue
+        }
+        match e.sources[si].current_value {
+            .None => {
+                // Followed member with no value yet: wait while holding follow.
+                e.routines[ri].waiting_for_first_value = true
+                e.routines[ri].state = .Idle
+            }
+            .Some(v) => {
+                // Watch takes over the follow (followers stays 1, not 2!).
+                e.routines[ri].watch_open = true
+                e.sources[si].watches_open += 1u64
+                e.routines[ri].holding_initial_follow = false
+                if !is_followed {
+                    e.sources[si].followers += 1u64
+                }
+                rt_start_call(mut e, ri, v.clone(), now_ms)
+            }
+        }
+    }
+}
+
+/// Pushes a JSON value frame onto `source_id`.
+/// Folds ops during `Calling` / `Settling`, cancels active `Backoff` and calls immediately with whole value.
+pub fn RoutineEngine.source_push_json(
+    mut e: RoutineEngine,
+    source_id: u64,
+    value: str,
+    ops: [str],
+    retired: bool,
+    trigger_span_id: Option<u64>,
+    now_ms: u64
+) -> () {
+    let .Some(si) = rt_find_source(e, source_id) else { return }
+    if e.sources[si].ended { return }
+    e.sources[si].current_value = .Some(value.clone())
+    e.sources[si].failed = false
+    if rt_is_followed_kind(e.sources[si].kind) && e.sources[si].followers > 0u64 {
+        e.sources[si].computes += 1u64
+    }
+
+    for ri in 0..e.routines.len() {
+        if e.routines[ri].kind != .On || e.routines[ri].source_id != source_id { continue }
+        if e.routines[ri].state == .Ended { continue }
+        e.routines[ri].source_failed = false
+
+        // If waiting for first value (ERNDL-1851), open watch in this turn and start immediately!
+        if e.routines[ri].waiting_for_first_value {
+            e.routines[ri].waiting_for_first_value = false
+            e.routines[ri].watch_open = true
+            e.sources[si].watches_open += 1u64
+            if e.routines[ri].holding_initial_follow {
+                e.routines[ri].holding_initial_follow = false
+            } else {
+                e.sources[si].followers += 1u64
+            }
+            e.routines[ri].pending_trigger_span_id = trigger_span_id
+            e.routines[ri].basis = .None
+            e.routines[ri].pending_retired = retired
+            rt_start_call(mut e, ri, value, now_ms)
+            continue
+        }
+
+        e.routines[ri].pending_value = .Some(value.clone())
+        e.routines[ri].pending_trigger_span_id = trigger_span_id
+        if retired { e.routines[ri].pending_retired = true }
+        for oi in 0..ops.len() {
+            e.routines[ri].pending_ops.push(ops[oi].clone())
+        }
+        // Backoff ends immediately on a new source change; Idle starts immediately.
+        if e.routines[ri].state == .Backoff || e.routines[ri].state == .Idle {
+            e.routines[ri].timer_due_ms = .None
+            if e.routines[ri].state == .Backoff {
+                e.routines[ri].basis = .None
+            }
+            rt_start_call(mut e, ri, value, now_ms)
+        }
+    }
+}
+
+/// Pushes a native value frame (no ops, folds to newest value).
+pub fn RoutineEngine.source_push_native(
+    mut e: RoutineEngine,
+    source_id: u64,
+    value: str,
+    now_ms: u64
+) -> () {
+    e.source_push_json(source_id, value, [], false, .None, now_ms)
+}
+
+/// Signals that a source failed: drops any pending value/ops/retry timer until next good value.
+pub fn RoutineEngine.source_fail(mut e: RoutineEngine, source_id: u64) -> () {
+    let .Some(si) = rt_find_source(e, source_id) else { return }
+    e.sources[si].failed = true
+    for ri in 0..e.routines.len() {
+        if e.routines[ri].kind != .On || e.routines[ri].source_id != source_id { continue }
+        if e.routines[ri].state == .Ended { continue }
+        e.routines[ri].source_failed = true
+        e.routines[ri].pending_value = .None
+        e.routines[ri].pending_ops.clear()
+        e.routines[ri].basis = .None
+        if e.routines[ri].state == .Backoff || e.routines[ri].state == .Settling {
+            e.routines[ri].timer_due_ms = .None
+            e.routines[ri].state = .Idle
+        }
+    }
+}
+
+/// Ends a source quietly (0 error reports, unfollows, closes watch).
+pub fn RoutineEngine.source_end(mut e: RoutineEngine, source_id: u64) -> () {
+    let .Some(si) = rt_find_source(e, source_id) else { return }
+    e.sources[si].ended = true
+    for ri in 0..e.routines.len() {
+        if e.routines[ri].kind != .On || e.routines[ri].source_id != source_id { continue }
+        if e.routines[ri].state == .Ended { continue }
+        e.routines[ri].state = .Ended
+        e.routines[ri].timer_due_ms = .None
+        e.routines[ri].pending_value = .None
+        e.routines[ri].pending_ops.clear()
+        e.routines[ri].pending_retired = false
+        e.routines[ri].waiting_for_first_value = false
+        if e.routines[ri].watch_open || e.routines[ri].holding_initial_follow {
+            e.routines[ri].watch_open = false
+            e.routines[ri].holding_initial_follow = false
+            if e.sources[si].watches_open > 0u64 { e.sources[si].watches_open -= 1u64 }
+            if e.sources[si].followers > 0u64 {
+                e.sources[si].followers -= 1u64
+                if e.sources[si].followers == 0u64 && rt_is_followed_kind(e.sources[si].kind) {
+                    e.sources[si].detaches += 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Settles the active call on `routine_id` as succeeded.
+pub fn RoutineEngine.settle_call_ok(mut e: RoutineEngine, routine_id: u64, now_ms: u64) -> () {
+    let .Some(ri) = rt_find_routine(e, routine_id) else { return }
+    e.routines[ri].in_drain = false
+    if e.routines[ri].active_ctx_refs > 0u64 {
+        e.released_ctx_refs += e.routines[ri].active_ctx_refs
+        e.routines[ri].active_ctx_refs = 0u64
+    }
+    if e.live_contexts > 0u64 { e.live_contexts -= 1u64 }
+    if e.routines[ri].active_span_id is .Some(sid) {
+        e.routines[ri].active_span_id = .None
+        if rt_find_span(e, sid) is .Some(spi) {
+            e.spans[spi].outcome = "ok"
+        }
+    }
+    if e.routines[ri].kind == .OnLive {
+        e.routines[ri].state = .Ended
+        return
+    }
+    if e.routines[ri].state == .Ended || e.aborted {
+        e.routines[ri].state = .Ended
+        e.routines[ri].pending_value = .None
+        return
+    }
+    e.routines[ri].basis = .Last
+    e.routines[ri].delay_ms = .None
+    if e.routines[ri].pending_value is .Some(_) {
+        // Settling macrotask buffer flush before next call.
+        e.routines[ri].state = .Settling
+        e.routines[ri].timer_due_ms = .Some(now_ms)
+    } else {
+        e.routines[ri].state = .Idle
+    }
+}
+
+/// Settles the active call on `routine_id` as failed (throws `err`).
+pub fn RoutineEngine.settle_call_err(mut e: RoutineEngine, routine_id: u64, err: str, now_ms: u64) -> () {
+    let .Some(ri) = rt_find_routine(e, routine_id) else { return }
+    let elapsed = now_ms - e.routines[ri].active_call_started_ms
+    e.routines[ri].in_drain = false
+    if e.routines[ri].active_ctx_refs > 0u64 {
+        e.released_ctx_refs += e.routines[ri].active_ctx_refs
+        e.routines[ri].active_ctx_refs = 0u64
+    }
+    if e.live_contexts > 0u64 { e.live_contexts -= 1u64 }
+    let span_opt = e.routines[ri].active_span_id
+    e.routines[ri].active_span_id = .None
+
+    if e.aborted || e.routines[ri].state == .Ended {
+        if span_opt is .Some(sid) {
+            if rt_find_span(e, sid) is .Some(spi) {
+                e.spans[spi].outcome = "aborted"
+            }
+        }
+        e.routines[ri].state = .Ended
+        return
+    }
+
+    rt_report(mut e, ri, err)
+    if e.routines[ri].kind == .OnLive {
+        let prev: Option<u64> = if elapsed >= ROUTINE_LONG_RUN_MS { .None } else { e.routines[ri].delay_ms }
+        let delay = routine_next_delay(prev)
+        e.routines[ri].delay_ms = .Some(delay)
+        e.routines[ri].timer_due_ms = .Some(now_ms + delay)
+        e.routines[ri].state = .Backoff
+        if span_opt is .Some(sid) {
+            if rt_find_span(e, sid) is .Some(spi) {
+                e.spans[spi].outcome = "error"
+                e.spans[spi].error_name = .Some("routine_failed")
+                e.spans[spi].error_message = .Some(err.clone())
+                e.spans[spi].events.push(("chord.retry", "backoff=$delay"))
+            }
+        }
+        return
+    }
+
+    // `on` routine: basis resets to None, retirement preserved for retry, backoff always starts!
+    e.routines[ri].basis = .None
+    if e.routines[ri].last_retired {
+        e.routines[ri].pending_retired = true
+    }
+    e.routines[ri].pending_ops.clear()
+    let delay = routine_next_delay(e.routines[ri].delay_ms)
+    e.routines[ri].delay_ms = .Some(delay)
+
+    if e.routines[ri].source_failed {
+        // Source failed meanwhile: retry is dropped until next good value.
+        if span_opt is .Some(sid) {
+            if rt_find_span(e, sid) is .Some(spi) {
+                e.spans[spi].outcome = "error"
+                e.spans[spi].error_name = .Some("routine_failed")
+                e.spans[spi].error_message = .Some(err.clone())
+            }
+        }
+        e.routines[ri].timer_due_ms = .None
+        e.routines[ri].state = .Idle
+        return
+    }
+
+    if span_opt is .Some(sid) {
+        if rt_find_span(e, sid) is .Some(spi) {
+            e.spans[spi].outcome = "error"
+            e.spans[spi].error_name = .Some("routine_failed")
+            e.spans[spi].error_message = .Some(err.clone())
+            e.spans[spi].events.push(("chord.retry", "backoff=$delay"))
+        }
+    }
+    e.routines[ri].timer_due_ms = .Some(now_ms + delay)
+    e.routines[ri].state = .Backoff
+}
+
+/// Advances clock to `now_ms`, firing any due settling or backoff timers.
+pub fn RoutineEngine.tick(mut e: RoutineEngine, now_ms: u64) -> () {
+    if e.aborted { return }
+    for ri in 0..e.routines.len() {
+        let .Some(due) = e.routines[ri].timer_due_ms else { continue }
+        if due > now_ms { continue }
+        e.routines[ri].timer_due_ms = .None
+        if e.routines[ri].state == .Settling || e.routines[ri].state == .Backoff {
+            if e.routines[ri].kind == .OnLive {
+                rt_start_call(mut e, ri, "", now_ms)
+            } else {
+                let next_val: Option<str> = match e.routines[ri].pending_value {
+                    .Some(v) => .Some(v.clone())
+                    .None => match e.routines[ri].last_value {
+                        .Some(lv) => .Some(lv.clone())
+                        .None => .None
+                    }
+                }
+                match next_val {
+                    .Some(v) => rt_start_call(mut e, ri, v, now_ms)
+                    .None => e.routines[ri].state = .Idle
+                }
+            }
+        }
+    }
+}
+
+/// Marks a running call as hanging (never settles on abort) to test `closeTimeout` drain bound.
+pub fn RoutineEngine.mark_hanging(mut e: RoutineEngine, routine_id: u64) -> () {
+    if rt_find_routine(e, routine_id) is .Some(ri) {
+        e.routines[ri].hangs_on_close = true
+    }
+}
+
+/// Aborts the owner (release or `host.close`), clears all timers, releases all watches & follows,
+/// and drains running calls bounded by `close_timeout_ms` (reporting `drain_timeout` if stuck).
+pub fn RoutineEngine.end_owner(mut e: RoutineEngine, close_timeout_ms: u64, now_ms: u64) -> () {
+    e.aborted = true
+    let any_hanging = false
+    for ri in 0..e.routines.len() {
+        e.routines[ri].timer_due_ms = .None
+        e.routines[ri].pending_value = .None
+        e.routines[ri].pending_ops.clear()
+        e.routines[ri].waiting_for_first_value = false
+        if e.routines[ri].watch_open || e.routines[ri].holding_initial_follow {
+            let sid = e.routines[ri].source_id
+            e.routines[ri].watch_open = false
+            e.routines[ri].holding_initial_follow = false
+            if rt_find_source(e, sid) is .Some(si) {
+                if e.sources[si].watches_open > 0u64 { e.sources[si].watches_open -= 1u64 }
+                if e.sources[si].followers > 0u64 {
+                    e.sources[si].followers -= 1u64
+                    if e.sources[si].followers == 0u64 && rt_is_followed_kind(e.sources[si].kind) {
+                        e.sources[si].detaches += 1u64
+                    }
+                }
+            }
+        }
+        if e.routines[ri].in_drain {
+            if e.routines[ri].hangs_on_close {
+                any_hanging = true
+            } else {
+                e.routines[ri].in_drain = false
+                if e.live_contexts > 0u64 { e.live_contexts -= 1u64 }
+                if e.routines[ri].active_ctx_refs > 0u64 {
+                    e.released_ctx_refs += e.routines[ri].active_ctx_refs
+                    e.routines[ri].active_ctx_refs = 0u64
+                }
+                if e.routines[ri].active_span_id is .Some(sid) {
+                    e.routines[ri].active_span_id = .None
+                    if rt_find_span(e, sid) is .Some(spi) {
+                        e.spans[spi].outcome = "aborted"
+                    }
+                }
+                e.drain_events.push("drained #${e.routines[ri].position}")
+            }
+        }
+        e.routines[ri].state = .Ended
+    }
+    if any_hanging && close_timeout_ms > 0u64 {
+        let _ = now_ms + close_timeout_ms
+        e.reports.push(RoutineErrorReport {
+            kind: "drain_timeout",
+            object_label: e.object_label.clone(),
+            routine_kind: "drain",
+            position: 0u64,
+            message: "drain timed out after ${close_timeout_ms}ms",
+        })
+        e.live_contexts = 0u64
+    }
+    e.drain_events.push("native closed")
+    e.closed = true
+}

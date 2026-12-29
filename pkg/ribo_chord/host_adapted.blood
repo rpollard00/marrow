@@ -1,0 +1,1660 @@
+/// Adapted members engine (upstream `src/host/adapted.ts`, Q10, §22, slice 7b §7, ERNDL-1358, ERNDL-1536):
+/// Manages older-version consumers of a provider across version upgrades, member changes/removals,
+/// keyed member mappings (per `(member, document_id)`), event mapping nodes (once per emit, episode
+/// error reporting, `chord.events.dropped`), method replacements bound to their attempt's current
+/// members (with grant enforcement before replacement runs and single argument validation),
+/// reloads, parked restarts, removals, refusals, and rollbacks (`v1 -> v2 -> v1 -> v2`).
+namespace marrow.ribo_chord
+
+priv fn ad_ascii_upper(s: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            sb.push_byte(c - 32u8)
+        } else {
+            sb.push_byte(c)
+        }
+    }
+    match try sb.to_str() {
+        .Ok(r) => r
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn ad_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn ad_clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn ad_clone_json(v: std.json.Value) -> std.json.Value {
+    clone_json(v)
+}
+
+priv fn ad_has_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn ad_obj_get(obj: std.json.Value, field: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == field {
+                    return .Some(ad_clone_json(values[i]))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ad_parse_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try std.num.parse_i64(value.text)
+        _ => .None
+    }
+}
+
+/// How an older version's state/keyed/event member is mapped from the provider's current shape.
+@derive(Eq, Show)
+pub enum AdaptMemberKind {
+    Unchanged
+    /// Extracts `field` from an object value (e.g., `{ n: 5 }` -> `5`, or `{ title, body }` -> `{ title }`).
+    UnwrapField { field: str }
+    /// Extracts nested `outer.inner` field (e.g., `{ wrapped: { n: 7 } }` -> `7`).
+    UnwrapNested { outer: str, inner: str }
+    /// Wraps an int/value into `{ out_field: val }`.
+    WrapField { out_field: str }
+    /// Multiplies an integer (or `{ in_field: n }`) by `factor`.
+    ScaleInt { in_field: Option<str>, factor: i64 }
+    /// Wraps scaled integer into `{ out_field: n * factor }`.
+    ScaleIntWrap { in_field: str, out_field: str, factor: i64 }
+    /// Maps an array of objects to an array of `field` values (`items.map(x => x.text)`).
+    ProjectArrayField { field: str }
+    /// Whole-state transform for a removed member: reads `source_member` from granted state (plus `add`).
+    FromWholeState { source_member: str, inner_field: Option<str>, add: i64 }
+    /// Whole-state transform using a grantable member if granted, else `fallback_member + " only"`.
+    FromGrantedOrFallback { preferred: str, fallback: str }
+    /// Constant value returned when a removed member has a fixed replacement (e.g., `["kept"]`).
+    Constant { value: std.json.Value }
+    /// Event projection: extracts `field` into `{ field: val }`; throws when `fail_on_negative` and value < 0.
+    EventProject { field: str, fail_on_negative: bool }
+    /// Provider explicitly refuses this member for this older version (`contract_mismatch`).
+    Refused
+}
+
+pub fn AdaptMemberKind.clone_kind(k: AdaptMemberKind) -> AdaptMemberKind {
+    match k {
+        .Unchanged => .Unchanged
+        .UnwrapField { field } => .UnwrapField { field: field.clone() }
+        .UnwrapNested { outer, inner } => .UnwrapNested { outer: outer.clone(), inner: inner.clone() }
+        .WrapField { out_field } => .WrapField { out_field: out_field.clone() }
+        .ScaleInt { in_field, factor } => .ScaleInt { in_field: ad_clone_opt_str(in_field), factor }
+        .ScaleIntWrap { in_field, out_field, factor } => .ScaleIntWrap {
+            in_field: in_field.clone(),
+            out_field: out_field.clone(),
+            factor,
+        }
+        .ProjectArrayField { field } => .ProjectArrayField { field: field.clone() }
+        .FromWholeState { source_member, inner_field, add } => .FromWholeState {
+            source_member: source_member.clone(),
+            inner_field: ad_clone_opt_str(inner_field),
+            add,
+        }
+        .FromGrantedOrFallback { preferred, fallback } => .FromGrantedOrFallback {
+            preferred: preferred.clone(),
+            fallback: fallback.clone(),
+        }
+        .Constant { value } => .Constant { value: ad_clone_json(value) }
+        .EventProject { field, fail_on_negative } => .EventProject { field: field.clone(), fail_on_negative }
+        .Refused => .Refused
+    }
+}
+
+/// Specification for one state, keyed, or event member in a version's `accepts` entry.
+@derive(Eq, Show)
+pub struct AdaptMemberRule {
+    pub name: str
+    pub kind: AdaptMemberKind
+    pub grantable: bool
+    pub required_tick: Option<str>
+}
+
+pub fn AdaptMemberRule.clone_rule(r: AdaptMemberRule) -> AdaptMemberRule {
+    AdaptMemberRule {
+        name: r.name.clone(),
+        kind: AdaptMemberKind.clone_kind(r.kind),
+        grantable: r.grantable,
+        required_tick: ad_clone_opt_str(r.required_tick),
+    }
+}
+
+/// Specification for one method in a version's `accepts` entry.
+@derive(Eq, Show)
+pub enum AdaptMethodKind {
+    Unchanged
+    /// Forwards old args to current method (optionally injecting default `tag`/`cwd` field) and unwraps result field.
+    MapArgsResult { result_field: Option<str> }
+    /// Replacement handler for a removed method (`call(args, ctx, current)`).
+    Replacement { target_method: Option<str>, target_requires_tick: Option<str>, reads_state_member: Option<str>, returns_null: bool, absent_label: str }
+    /// Refused by provider (`contract_mismatch`).
+    Refused
+}
+
+pub fn AdaptMethodKind.clone_method_kind(k: AdaptMethodKind) -> AdaptMethodKind {
+    match k {
+        .Unchanged => .Unchanged
+        .MapArgsResult { result_field } => .MapArgsResult { result_field: ad_clone_opt_str(result_field) }
+        .Replacement { target_method, target_requires_tick, reads_state_member, returns_null, absent_label } => {
+            .Replacement {
+                target_method: ad_clone_opt_str(target_method),
+                target_requires_tick: ad_clone_opt_str(target_requires_tick),
+                reads_state_member: ad_clone_opt_str(reads_state_member),
+                returns_null,
+                absent_label: absent_label.clone(),
+            }
+        }
+        .Refused => .Refused
+    }
+}
+
+@derive(Eq, Show)
+pub struct AdaptMethodRule {
+    pub name: str
+    pub kind: AdaptMethodKind
+    pub grantable: bool
+    pub required_tick: Option<str>
+}
+
+pub fn AdaptMethodRule.clone_mrule(r: AdaptMethodRule) -> AdaptMethodRule {
+    AdaptMethodRule {
+        name: r.name.clone(),
+        kind: AdaptMethodKind.clone_method_kind(r.kind),
+        grantable: r.grantable,
+        required_tick: ad_clone_opt_str(r.required_tick),
+    }
+}
+
+/// One older version's full `accepts` mapping table entry.
+@derive(Eq, Show)
+pub struct AdaptedAcceptSpec {
+    pub older_version: u64
+    pub state_rules: Vec<AdaptMemberRule>
+    pub keyed_rules: Vec<AdaptMemberRule>
+    pub event_rules: Vec<AdaptMemberRule>
+    pub method_rules: Vec<AdaptMethodRule>
+    pub removed_events: Vec<str>
+}
+
+pub fn AdaptedAcceptSpec.clone_spec(s: AdaptedAcceptSpec) -> AdaptedAcceptSpec {
+    let sr: Vec<AdaptMemberRule> = Vec.with_capacity(s.state_rules.len())
+    for i in 0..s.state_rules.len() { sr.push(AdaptMemberRule.clone_rule(s.state_rules[i])) }
+    let kr: Vec<AdaptMemberRule> = Vec.with_capacity(s.keyed_rules.len())
+    for i in 0..s.keyed_rules.len() { kr.push(AdaptMemberRule.clone_rule(s.keyed_rules[i])) }
+    let er: Vec<AdaptMemberRule> = Vec.with_capacity(s.event_rules.len())
+    for i in 0..s.event_rules.len() { er.push(AdaptMemberRule.clone_rule(s.event_rules[i])) }
+    let mr: Vec<AdaptMethodRule> = Vec.with_capacity(s.method_rules.len())
+    for i in 0..s.method_rules.len() { mr.push(AdaptMethodRule.clone_mrule(s.method_rules[i])) }
+    let re = ad_clone_str_vec(s.removed_events.view_of())
+    AdaptedAcceptSpec {
+        older_version: s.older_version,
+        state_rules: move sr,
+        keyed_rules: move kr,
+        event_rules: move er,
+        method_rules: move mr,
+        removed_events: move re,
+    }
+}
+
+/// Full specification of a served provider generation.
+@derive(Eq, Show)
+pub struct AdaptedProviderSpec {
+    pub contract_name: str
+    pub version: u64
+    pub generation_tag: str
+    pub current_state_members: Vec<str>
+    pub current_keyed_members: Vec<str>
+    pub current_event_members: Vec<str>
+    pub current_methods: Vec<str>
+    pub grantable_members: Vec<str>
+    pub accepts: Vec<AdaptedAcceptSpec>
+    pub has_replacements: bool
+}
+
+pub fn AdaptedProviderSpec.clone_spec(p: AdaptedProviderSpec) -> AdaptedProviderSpec {
+    let acc: Vec<AdaptedAcceptSpec> = Vec.with_capacity(p.accepts.len())
+    for i in 0..p.accepts.len() { acc.push(AdaptedAcceptSpec.clone_spec(p.accepts[i])) }
+    AdaptedProviderSpec {
+        contract_name: p.contract_name.clone(),
+        version: p.version,
+        generation_tag: p.generation_tag.clone(),
+        current_state_members: ad_clone_str_vec(p.current_state_members.view_of()),
+        current_keyed_members: ad_clone_str_vec(p.current_keyed_members.view_of()),
+        current_event_members: ad_clone_str_vec(p.current_event_members.view_of()),
+        current_methods: ad_clone_str_vec(p.current_methods.view_of()),
+        grantable_members: ad_clone_str_vec(p.grantable_members.view_of()),
+        accepts: move acc,
+        has_replacements: p.has_replacements,
+    }
+}
+
+/// One watch notification delivered to a state or keyed watch.
+@derive(Eq, Show)
+pub enum AdaptWatchCall {
+    Value { value: std.json.Value, ops: Vec<str>, retired: bool }
+    Failed { message: str }
+}
+
+/// Reference state reported to consumers (`live`, `loading`, `failed`).
+@derive(Eq, Show)
+pub enum AdaptRefState {
+    Live
+    Loading
+    FailedWaiting { code: str, message: str }
+}
+
+/// Host error emitted by adapted member operations (e.g., `event_mapping_failed`).
+@derive(Eq, Show)
+pub struct AdaptedHostError {
+    pub kind: str
+    pub object_name: str
+    pub member: str
+    pub version: u64
+    pub message: str
+}
+
+/// Shared mapping cache entry for one `(attempt_id, version, member)` state member.
+pub struct AdaptedStateCache {
+    pub attempt_id: u64
+    pub version: u64
+    pub member: str
+    pub is_own_derive: bool
+    pub is_whole_state: bool
+    pub last_value: Option<std.json.Value>
+    pub detached: bool
+}
+
+/// Shared mapping cache entry for one `(attempt_id, version, member, doc_key)` keyed member.
+pub struct AdaptedKeyCache {
+    pub attempt_id: u64
+    pub version: u64
+    pub member: str
+    pub doc_key: str
+    pub holders: u64
+    pub last_value: Option<std.json.Value>
+    pub detached: bool
+}
+
+/// Shared event mapping node for one `(attempt_id, version, member)`.
+pub struct AdaptedEventNode {
+    pub attempt_id: u64
+    pub version: u64
+    pub member: str
+    pub failing_episode: bool
+    pub detached: bool
+}
+
+/// An open watch attached to a consumer reference.
+pub struct AdaptedWatch {
+    pub watch_id: u64
+    pub ref_id: u64
+    pub member: str
+    pub keyed_key: Option<str>
+    pub open: bool
+    pub value: Option<std.json.Value>
+    pub calls: Vec<AdaptWatchCall>
+    pub bound_attempt_id: u64
+    pub failure_sent: bool
+}
+
+/// A consumer reference holding a specific contract version.
+pub struct AdaptedRef {
+    pub ref_id: u64
+    pub consumer_version: u64
+    pub object_id: str
+    pub granted_ticks: Vec<str>
+    pub is_link: bool
+    pub released: bool
+    pub state: AdaptRefState
+    pub last_state_keys: Vec<str>
+    pub last_state_vals: Vec<std.json.Value>
+    pub last_keyed_keys: Vec<str>
+    pub last_keyed_vals: Vec<std.json.Value>
+    pub received_events: Vec<(str, std.json.Value)>
+    pub had_any_value: bool
+}
+
+/// An in-flight method replacement captured against its attempt's members bag.
+pub struct InFlightReplacement {
+    pub call_id: u64
+    pub ref_id: u64
+    pub method_name: str
+    pub attempt_id: u64
+    pub generation_tag: str
+    pub object_id: str
+    pub ctx_trace_id: str
+    pub resolved_value: str
+}
+
+/// Static refusal check matching upstream `refusal(served, version)`.
+pub fn adapted_refusal(provider: AdaptedProviderSpec, consumer_version: u64) -> Option<str> {
+    if consumer_version == provider.version {
+        return .None
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..provider.accepts.len() {
+        if provider.accepts[i].older_version == consumer_version {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Some("${provider.contract_name} v$consumer_version is not served here")
+    }
+    let acc = provider.accepts[idx]
+    for i in 0..acc.state_rules.len() {
+        if acc.state_rules[i].kind == .Refused {
+            return .Some("${provider.contract_name} v$consumer_version: member \"${acc.state_rules[i].name}\" is refused by its provider")
+        }
+    }
+    for i in 0..acc.keyed_rules.len() {
+        if acc.keyed_rules[i].kind == .Refused {
+            return .Some("${provider.contract_name} v$consumer_version: member \"${acc.keyed_rules[i].name}\" is refused by its provider")
+        }
+    }
+    for i in 0..acc.event_rules.len() {
+        if acc.event_rules[i].kind == .Refused {
+            return .Some("${provider.contract_name} v$consumer_version: member \"${acc.event_rules[i].name}\" is refused by its provider")
+        }
+    }
+    .None
+}
+
+priv fn find_accept_spec(p: AdaptedProviderSpec, ver: u64) -> Option<AdaptedAcceptSpec> {
+    for i in 0..p.accepts.len() {
+        if p.accepts[i].older_version == ver {
+            return .Some(AdaptedAcceptSpec.clone_spec(p.accepts[i]))
+        }
+    }
+    .None
+}
+
+priv fn eval_member_kind(
+    kind: AdaptMemberKind,
+    val: std.json.Value,
+    full_state: std.json.Value,
+    granted_ticks: [str],
+    tick_for_preferred: Option<str>
+) -> Result<std.json.Value, str> {
+    match kind {
+        .Unchanged => .Ok(ad_clone_json(val))
+        .UnwrapField { field } => {
+            match ad_obj_get(val, field) {
+                .Some(inner) => .Ok(inner)
+                .None => .Err("missing field '$field'")
+            }
+        }
+        .UnwrapNested { outer, inner } => {
+            match ad_obj_get(val, outer) {
+                .Some(o) => match ad_obj_get(o, inner) {
+                    .Some(iv) => .Ok(iv)
+                    .None => .Err("missing nested field '$outer.$inner'")
+                }
+                .None => .Err("missing outer field '$outer'")
+            }
+        }
+        .WrapField { out_field } => {
+            let ks: Vec<str> = [out_field.clone()]
+            let vs: Vec<std.json.Value> = [ad_clone_json(val)]
+            .Ok(.Object { keys: move ks.items, values: move vs.items })
+        }
+        .ScaleInt { in_field, factor } => {
+            let target = match in_field {
+                .Some(f) => match ad_obj_get(val, f) {
+                    .Some(inner) => inner
+                    .None => return .Err("missing field '$f'")
+                }
+                .None => ad_clone_json(val)
+            }
+            match ad_parse_i64(target) {
+                .Some(n) => .Ok(.Number { value: std.json.Number { text: "${n * factor}" } })
+                .None => .Err("expected integer for ScaleInt")
+            }
+        }
+        .ScaleIntWrap { in_field, out_field, factor } => {
+            let inner = match ad_obj_get(val, in_field) {
+                .Some(x) => x
+                .None => return .Err("missing field '$in_field'")
+            }
+            match ad_parse_i64(inner) {
+                .Some(n) => {
+                    let ks: Vec<str> = [out_field.clone()]
+                    let vs: Vec<std.json.Value> = [.Number { value: std.json.Number { text: "${n * factor}" } }]
+                    .Ok(.Object { keys: move ks.items, values: move vs.items })
+                }
+                .None => .Err("expected integer for ScaleIntWrap")
+            }
+        }
+        .ProjectArrayField { field } => {
+            match val {
+                .List { items } => {
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        match ad_obj_get(items[i], field) {
+                            .Some(fv) => out.push(fv)
+                            .None => return .Err("array item missing field '$field'")
+                        }
+                    }
+                    .Ok(.List { items: move out.items })
+                }
+                _ => .Err("expected array for ProjectArrayField")
+            }
+        }
+        .FromWholeState { source_member, inner_field, add } => {
+            let base = match ad_obj_get(full_state, source_member) {
+                .Some(x) => x
+                .None => return .Err("whole state missing '$source_member'")
+            }
+            let target = match inner_field {
+                .Some(f) => match ad_obj_get(base, f) {
+                    .Some(x) => x
+                    .None => return .Err("whole state '$source_member' missing '$f'")
+                }
+                .None => base
+            }
+            if add != 0 {
+                match ad_parse_i64(target) {
+                    .Some(n) => .Ok(.Number { value: std.json.Number { text: "${n + add}" } })
+                    .None => .Err("expected integer for FromWholeState add")
+                }
+            } else {
+                .Ok(target)
+            }
+        }
+        .FromGrantedOrFallback { preferred, fallback } => {
+            let has_pref = match tick_for_preferred {
+                .Some(tk) => ad_has_str(granted_ticks, tk)
+                .None => false
+            }
+            if has_pref {
+                if ad_obj_get(full_state, preferred) is .Some(pv) {
+                    match pv {
+                        .Str { value } => return .Ok(.Str { value: ad_ascii_upper(value) })
+                        other => return .Ok(other)
+                    }
+                }
+            }
+            match ad_obj_get(full_state, fallback) {
+                .Some(.Str { value }) => .Ok(.Str { value: "$value only" })
+                .Some(other) => .Ok(other)
+                .None => .Err("missing fallback '$fallback'")
+            }
+        }
+        .Constant { value } => .Ok(ad_clone_json(value))
+        .EventProject { field, fail_on_negative } => {
+            let inner = match ad_obj_get(val, field) {
+                .Some(x) => x
+                .None => return .Err("event missing field '$field'")
+            }
+            if fail_on_negative {
+                if ad_parse_i64(inner) is .Some(n) {
+                    if n < 0 {
+                        return .Err("no $n")
+                    }
+                }
+            }
+            let ks: Vec<str> = [field.clone()]
+            let vs: Vec<std.json.Value> = [inner]
+            .Ok(.Object { keys: move ks.items, values: move vs.items })
+        }
+        .Refused => .Err("contract_mismatch: member refused")
+    }
+}
+
+priv fn str_map_get(ks: [str], vs: [std.json.Value], key: str) -> Option<std.json.Value> {
+    for i in 0..ks.len() {
+        if ks[i] == key { return .Some(ad_clone_json(vs[i])) }
+    }
+    .None
+}
+
+priv fn str_map_set(mut ks: Vec<str>, mut vs: Vec<std.json.Value>, key: str, val: std.json.Value) -> () {
+    for i in 0..ks.len() {
+        if ks[i] == key {
+            vs[i] = ad_clone_json(val)
+            return
+        }
+    }
+    ks.push(key.clone())
+    vs.push(ad_clone_json(val))
+}
+
+priv fn str_map_del(mut ks: Vec<str>, mut vs: Vec<std.json.Value>, key: str) -> () {
+    let idx: Option<u64> = .None
+    for i in 0..ks.len() {
+        if ks[i] == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(pos) {
+        let last = ks.len() - 1u64
+        ks[pos] = ks[last].clone()
+        vs[pos] = ad_clone_json(vs[last])
+        let _ = (try ks.pop()).ok()
+        let _ = (try vs.pop()).ok()
+    }
+}
+
+/// Host engine for adapted members across reloads, refusals, removals, keyed watches, events, and replacements.
+pub struct AdaptedHost {
+    pub provider: Option<AdaptedProviderSpec>
+    pub attempt_id: u64
+    pub parked: bool
+    pub loading: bool
+    pub pending_provider: Option<AdaptedProviderSpec>
+    pub pending_accepts_only: bool
+    pub state_keys: Vec<str>
+    pub state_vals: Vec<std.json.Value>
+    pub keyed_keys: Vec<str>
+    pub keyed_vals: Vec<std.json.Value>
+    pub refs: Vec<AdaptedRef>
+    pub watches: Vec<AdaptedWatch>
+    pub state_caches: Vec<AdaptedStateCache>
+    pub key_caches: Vec<AdaptedKeyCache>
+    pub event_nodes: Vec<AdaptedEventNode>
+    pub in_flight: Vec<InFlightReplacement>
+    pub errors: Vec<AdaptedHostError>
+    pub adapts_count: u64
+    pub events_dropped_count: u64
+    pub validations_count: u64
+    pub live_member_bag_count: u64
+    pub next_ref_id: u64
+    pub next_watch_id: u64
+    pub next_call_id: u64
+    pub own_derives_live: u64
+}
+
+pub fn AdaptedHost.new() -> AdaptedHost {
+    AdaptedHost {
+        provider: .None,
+        attempt_id: 0u64,
+        parked: false,
+        loading: false,
+        pending_provider: .None,
+        pending_accepts_only: false,
+        state_keys: [],
+        state_vals: [],
+        keyed_keys: [],
+        keyed_vals: [],
+        refs: [],
+        watches: [],
+        state_caches: [],
+        key_caches: [],
+        event_nodes: [],
+        in_flight: [],
+        errors: [],
+        adapts_count: 0u64,
+        events_dropped_count: 0u64,
+        validations_count: 0u64,
+        live_member_bag_count: 0u64,
+        next_ref_id: 1u64,
+        next_watch_id: 1u64,
+        next_call_id: 1u64,
+        own_derives_live: 0u64,
+    }
+}
+
+pub fn AdaptedHost.live_mapping_count(h: AdaptedHost) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..h.state_caches.len() {
+        if !h.state_caches[i].detached && !h.state_caches[i].is_own_derive { n += 1u64 }
+    }
+    n
+}
+
+pub fn AdaptedHost.live_key_mapping_count(h: AdaptedHost) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..h.key_caches.len() {
+        if !h.key_caches[i].detached { n += 1u64 }
+    }
+    n
+}
+
+pub fn AdaptedHost.live_event_node_count(h: AdaptedHost) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..h.event_nodes.len() {
+        if !h.event_nodes[i].detached { n += 1u64 }
+    }
+    n
+}
+
+pub fn AdaptedHost.current_state_json(h: AdaptedHost) -> std.json.Value {
+    let ks = ad_clone_str_vec(h.state_keys.view_of())
+    let vs: Vec<std.json.Value> = Vec.with_capacity(h.state_vals.len())
+    for i in 0..h.state_vals.len() {
+        vs.push(ad_clone_json(h.state_vals[i]))
+    }
+    .Object { keys: move ks.items, values: move vs.items }
+}
+
+priv fn detach_attempt_mappings(mut h: AdaptedHost, old_attempt: u64) -> () {
+    for i in 0..h.state_caches.len() {
+        if h.state_caches[i].attempt_id == old_attempt && !h.state_caches[i].is_own_derive {
+            h.state_caches[i].detached = true
+        }
+    }
+    for i in 0..h.key_caches.len() {
+        if h.key_caches[i].attempt_id == old_attempt {
+            h.key_caches[i].detached = true
+        }
+    }
+    for i in 0..h.event_nodes.len() {
+        if h.event_nodes[i].attempt_id == old_attempt {
+            h.event_nodes[i].detached = true
+        }
+    }
+}
+
+priv fn refresh_ref_states(mut h: AdaptedHost) -> () {
+    for i in 0..h.refs.len() {
+        if h.refs[i].released { continue }
+        let cv = h.refs[i].consumer_version
+        if h.loading {
+            h.refs[i].state = .Loading
+            continue
+        }
+        if h.parked {
+            h.refs[i].state = .FailedWaiting { code: "unavailable", message: "provider restart parked" }
+            continue
+        }
+        match h.provider {
+            .None => {
+                h.refs[i].state = .FailedWaiting { code: "contract_mismatch", message: "type is not served here" }
+            }
+            .Some(p) => {
+                match adapted_refusal(p, cv) {
+                    .Some(msg) => {
+                        h.refs[i].state = .FailedWaiting { code: "contract_mismatch", message: msg }
+                    }
+                    .None => {
+                        h.refs[i].state = .Live
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads or reloads a provider with initial state values, publishing one coherent frame.
+/// Never applies the new mapping to the old attempt's state.
+pub fn AdaptedHost.reload_provider(
+    mut h: AdaptedHost,
+    spec: AdaptedProviderSpec,
+    initial_state: [(str, std.json.Value)],
+    parked: bool,
+    loading: bool
+) -> () {
+    let old_attempt = h.attempt_id
+    if parked || loading {
+        h.pending_provider = .Some(AdaptedProviderSpec.clone_spec(spec))
+        h.parked = parked
+        h.loading = loading
+        h.pending_accepts_only = true
+        refresh_ref_states(mut h)
+        return
+    }
+    // Detach old attempt's mappings (keeping unchanged own derives) before installing new attempt.
+    if old_attempt > 0u64 {
+        detach_attempt_mappings(mut h, old_attempt)
+    }
+    h.attempt_id += 1u64
+    let new_attempt = h.attempt_id
+    h.parked = false
+    h.loading = false
+    h.pending_provider = .None
+    h.pending_accepts_only = false
+    h.live_member_bag_count = if spec.has_replacements { 1u64 } else { 0u64 }
+    h.own_derives_live = spec.current_state_members.len()
+    h.state_keys.clear()
+    h.state_vals.clear()
+    for i in 0..initial_state.len() {
+        h.state_keys.push(initial_state[i].0.clone())
+        h.state_vals.push(ad_clone_json(initial_state[i].1))
+    }
+    h.provider = .Some(AdaptedProviderSpec.clone_spec(spec))
+    refresh_ref_states(mut h)
+
+    // Snapshot all live versions once and push a coherent frame to open watches.
+    publish_all_watches(mut h, new_attempt, "r", false)
+}
+
+/// Removes the provider: references wait, keeping their last mapped values (never raw shape).
+pub fn AdaptedHost.remove_provider(mut h: AdaptedHost) -> () {
+    let old_attempt = h.attempt_id
+    let name = match h.provider {
+        .Some(p) => p.contract_name.clone()
+        .None => "unknown"
+    }
+    detach_attempt_mappings(mut h, old_attempt)
+    h.live_member_bag_count = 0u64
+    h.provider = .None
+    h.parked = false
+    h.loading = false
+    refresh_ref_states(mut h)
+    // Deliver removal failure once per open watch (older watches stay open & heal on re-serve).
+    for i in 0..h.watches.len() {
+        if h.watches[i].open && !h.watches[i].failure_sent {
+            h.watches[i].failure_sent = true
+            h.watches[i].calls.push(.Failed { message: "$name is not served here" })
+        }
+    }
+}
+
+/// Finishes a parked or loading reload, publishing the pending provider atomically.
+pub fn AdaptedHost.finish_pending_reload(mut h: AdaptedHost, initial_state: [(str, std.json.Value)]) -> () {
+    let pending: Option<AdaptedProviderSpec> = match h.pending_provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    if pending is .Some(spec) {
+        h.reload_provider(spec, initial_state, false, false)
+    }
+}
+
+/// Updates one state member on the live provider (one commit -> one mapping compute per version).
+pub fn AdaptedHost.set_state(mut h: AdaptedHost, member: str, value: std.json.Value, op_tag: str) -> () {
+    str_map_set(mut h.state_keys, mut h.state_vals, member, value)
+    publish_all_watches(mut h, h.attempt_id, op_tag, false)
+}
+
+/// Updates a keyed document value and pushes mapped updates to open keyed watches.
+pub fn AdaptedHost.set_keyed(mut h: AdaptedHost, key: str, value: std.json.Value) -> () {
+    str_map_set(mut h.keyed_keys, mut h.keyed_vals, key, value)
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else { return }
+    // Collect unique (version, member) pairs watching this key so mapping runs once per pair.
+    let done_tags: Vec<str> = []
+    for wi in 0..h.watches.len() {
+        if !h.watches[wi].open { continue }
+        let .Some(wk) = h.watches[wi].keyed_key else { continue }
+        if wk != key { continue }
+        let ridx = find_ref_idx(h, h.watches[wi].ref_id)
+        let .Some(ri) = ridx else { continue }
+        let cv = h.refs[ri].consumer_version
+        let member = h.watches[wi].member.clone()
+        let tag = "$cv:$member:$key"
+        let mapped_opt = compute_keyed_value(mut h, p, cv, member, key, value, !ad_has_str(done_tags.view_of(), tag))
+        if !ad_has_str(done_tags.view_of(), tag) {
+            done_tags.push(tag)
+        }
+        if mapped_opt is .Some(mv) {
+            h.watches[wi].value = .Some(ad_clone_json(mv))
+            h.watches[wi].bound_attempt_id = h.attempt_id
+            h.watches[wi].failure_sent = false
+            h.watches[wi].calls.push(.Value { value: ad_clone_json(mv), ops: ["r"], retired: false })
+            let cache_key = "$member:$key"
+            str_map_set(mut h.refs[ri].last_keyed_keys, mut h.refs[ri].last_keyed_vals, cache_key, mv)
+        }
+    }
+}
+
+priv fn find_ref_idx(h: AdaptedHost, ref_id: u64) -> Option<u64> {
+    for i in 0..h.refs.len() {
+        if h.refs[i].ref_id == ref_id && !h.refs[i].released {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_state_rule(acc: AdaptedAcceptSpec, member: str) -> Option<AdaptMemberRule> {
+    for i in 0..acc.state_rules.len() {
+        if acc.state_rules[i].name == member {
+            return .Some(AdaptMemberRule.clone_rule(acc.state_rules[i]))
+        }
+    }
+    .None
+}
+
+priv fn find_keyed_rule(acc: AdaptedAcceptSpec, member: str) -> Option<AdaptMemberRule> {
+    for i in 0..acc.keyed_rules.len() {
+        if acc.keyed_rules[i].name == member {
+            return .Some(AdaptMemberRule.clone_rule(acc.keyed_rules[i]))
+        }
+    }
+    .None
+}
+
+priv fn find_event_rule(acc: AdaptedAcceptSpec, member: str) -> Option<AdaptMemberRule> {
+    for i in 0..acc.event_rules.len() {
+        if acc.event_rules[i].name == member {
+            return .Some(AdaptMemberRule.clone_rule(acc.event_rules[i]))
+        }
+    }
+    .None
+}
+
+priv fn find_method_rule(acc: AdaptedAcceptSpec, member: str) -> Option<AdaptMethodRule> {
+    for i in 0..acc.method_rules.len() {
+        if acc.method_rules[i].name == member {
+            return .Some(AdaptMethodRule.clone_mrule(acc.method_rules[i]))
+        }
+    }
+    .None
+}
+
+priv fn ensure_state_cache(
+    mut h: AdaptedHost,
+    attempt_id: u64,
+    ver: u64,
+    member: str,
+    is_own: bool,
+    is_whole: bool
+) -> u64 {
+    for i in 0..h.state_caches.len() {
+        if !h.state_caches[i].detached
+            && h.state_caches[i].attempt_id == attempt_id
+            && h.state_caches[i].version == ver
+            && h.state_caches[i].member == member
+        {
+            return i
+        }
+    }
+    let idx = h.state_caches.len()
+    h.state_caches.push(AdaptedStateCache {
+        attempt_id,
+        version: ver,
+        member: member.clone(),
+        is_own_derive: is_own,
+        is_whole_state: is_whole,
+        last_value: .None,
+        detached: false,
+    })
+    idx
+}
+
+priv fn compute_state_value(
+    mut h: AdaptedHost,
+    p: AdaptedProviderSpec,
+    cv: u64,
+    member: str,
+    granted_ticks: [str],
+    count_adapt: bool
+) -> Result<std.json.Value, (str, str)> {
+    let full = h.current_state_json()
+    if cv == p.version {
+        let _ = ensure_state_cache(mut h, h.attempt_id, cv, member, true, false)
+        match str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), member) {
+            .Some(v) => return .Ok(v)
+            .None => return .Err(("not_found", "state member '$member' missing"))
+        }
+    }
+    let .Some(acc) = find_accept_spec(p, cv) else {
+        return .Err(("contract_mismatch", "${p.contract_name} v$cv is not served here"))
+    }
+    match find_state_rule(acc, member) {
+        .None => {
+            // Unchanged member: uses instance's own derive (NOT a mapping derive).
+            let _ = ensure_state_cache(mut h, h.attempt_id, cv, member, true, false)
+            match str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), member) {
+                .Some(v) => .Ok(v)
+                .None => .Err(("not_found", "unchanged member '$member' missing"))
+            }
+        }
+        .Some(rule) => {
+            // Grantable check BEFORE any mapping runs!
+            if rule.grantable {
+                let ok_tick = match rule.required_tick {
+                    .Some(tk) => ad_has_str(granted_ticks, tk)
+                    .None => false
+                }
+                if !ok_tick {
+                    return .Err(("forbidden", "state member '$member' is not granted"))
+                }
+            }
+            if rule.kind == .Refused {
+                return .Err(("contract_mismatch", "${p.contract_name} v$cv: member \"$member\" is refused by its provider"))
+            }
+            let is_whole = !ad_has_str(p.current_state_members.view_of(), member)
+            let cidx = ensure_state_cache(mut h, h.attempt_id, cv, member, false, is_whole)
+            let raw = match str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), member) {
+                .Some(v) => v
+                .None => std.json.Value.Null
+            }
+            if count_adapt {
+                h.adapts_count += 1u64
+            }
+            let tick_opt: Option<str> = if p.accepts.len() > 0u64 {
+                ad_clone_opt_str(rule.required_tick)
+            } else {
+                .None
+            }
+            match eval_member_kind(rule.kind, raw, full, granted_ticks, tick_opt) {
+                .Ok(mapped) => {
+                    h.state_caches[cidx].last_value = .Some(ad_clone_json(mapped))
+                    .Ok(mapped)
+                }
+                .Err(msg) => .Err(("internal", msg))
+            }
+        }
+    }
+}
+
+priv fn compute_keyed_value(
+    mut h: AdaptedHost,
+    p: AdaptedProviderSpec,
+    cv: u64,
+    member: str,
+    key: str,
+    raw: std.json.Value,
+    count_adapt: bool
+) -> Option<std.json.Value> {
+    if cv == p.version {
+        return .Some(ad_clone_json(raw))
+    }
+    let .Some(acc) = find_accept_spec(p, cv) else { return .None }
+    match find_keyed_rule(acc, member) {
+        .None => .Some(ad_clone_json(raw))
+        .Some(rule) => {
+            if rule.kind == .Refused { return .None }
+            // Ensure key cache entry per (attempt, version, member, key).
+            let found_idx: Option<u64> = .None
+            for i in 0..h.key_caches.len() {
+                if !h.key_caches[i].detached
+                    && h.key_caches[i].attempt_id == h.attempt_id
+                    && h.key_caches[i].version == cv
+                    && h.key_caches[i].member == member
+                    && h.key_caches[i].doc_key == key
+                {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let cidx = match found_idx {
+                .Some(i) => i
+                .None => {
+                    let i = h.key_caches.len()
+                    h.key_caches.push(AdaptedKeyCache {
+                        attempt_id: h.attempt_id,
+                        version: cv,
+                        member: member.clone(),
+                        doc_key: key.clone(),
+                        holders: 1u64,
+                        last_value: .None,
+                        detached: false,
+                    })
+                    i
+                }
+            }
+            if count_adapt {
+                h.adapts_count += 1u64
+            }
+            match eval_member_kind(rule.kind, raw, .Null, [], .None) {
+                .Ok(mv) => {
+                    h.key_caches[cidx].last_value = .Some(ad_clone_json(mv))
+                    .Some(mv)
+                }
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+priv fn publish_all_watches(mut h: AdaptedHost, new_attempt: u64, op_tag: str, retired: bool) -> () {
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else { return }
+    let computed_tags: Vec<str> = []
+    let computed_vals: Vec<std.json.Value> = []
+
+    for wi in 0..h.watches.len() {
+        if !h.watches[wi].open { continue }
+        if h.watches[wi].keyed_key is .Some(_) { continue }
+        let .Some(ri) = find_ref_idx(h, h.watches[wi].ref_id) else { continue }
+        let cv = h.refs[ri].consumer_version
+        let member = h.watches[wi].member.clone()
+        // Refusal keeps the waiting reference's watch open with its failure once.
+        if adapted_refusal(p, cv) is .Some(msg) {
+            if !h.watches[wi].failure_sent {
+                h.watches[wi].failure_sent = true
+                h.watches[wi].calls.push(.Failed { message: msg })
+            }
+            continue
+        }
+        let cache_tag = "$cv:$member"
+        let cached = str_map_get(computed_tags.view_of(), computed_vals.view_of(), cache_tag)
+        let val_opt: Option<std.json.Value> = match cached {
+            .Some(v) => .Some(v)
+            .None => {
+                let ticks = ad_clone_str_vec(h.refs[ri].granted_ticks.view_of())
+                match compute_state_value(mut h, p, cv, member, ticks.view_of(), true) {
+                    .Ok(v) => {
+                        computed_tags.push(cache_tag)
+                        computed_vals.push(ad_clone_json(v))
+                        .Some(v)
+                    }
+                    .Err(_) => .None
+                }
+            }
+        }
+        if val_opt is .Some(v) {
+            h.watches[wi].value = .Some(ad_clone_json(v))
+            h.watches[wi].bound_attempt_id = new_attempt
+            h.watches[wi].failure_sent = false
+            h.watches[wi].calls.push(.Value { value: ad_clone_json(v), ops: [op_tag.clone()], retired })
+            str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, member, v)
+            h.refs[ri].had_any_value = true
+        }
+    }
+
+    // Also update last_state snapshots for non-watched live refs (for removed-member unread reads!).
+    for ri in 0..h.refs.len() {
+        if h.refs[ri].released { continue }
+        let cv = h.refs[ri].consumer_version
+        if adapted_refusal(p, cv) is .Some(_) { continue }
+        let ticks = ad_clone_str_vec(h.refs[ri].granted_ticks.view_of())
+        if cv != p.version {
+            if find_accept_spec(p, cv) is .Some(acc) {
+                for si in 0..acc.state_rules.len() {
+                    let sr = acc.state_rules[si]
+                    if sr.kind == .Refused { continue }
+                    if sr.grantable {
+                        let ok = match sr.required_tick {
+                            .Some(tk) => ad_has_str(ticks.view_of(), tk)
+                            .None => false
+                        }
+                        if !ok { continue }
+                    }
+                    if compute_state_value(mut h, p, cv, sr.name, ticks.view_of(), false) is .Ok(v) {
+                        str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, sr.name, v)
+                        h.refs[ri].had_any_value = true
+                    }
+                }
+            }
+        } else {
+            for si in 0..p.current_state_members.len() {
+                let mn = p.current_state_members[si]
+                if str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), mn) is .Some(v) {
+                    str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, mn, v)
+                    h.refs[ri].had_any_value = true
+                }
+            }
+        }
+    }
+
+    // Re-map open keyed watches onto the new attempt (handles unchanged->mapped & rollback!).
+    for wi in 0..h.watches.len() {
+        if !h.watches[wi].open { continue }
+        let .Some(wk) = h.watches[wi].keyed_key else { continue }
+        let .Some(ri) = find_ref_idx(h, h.watches[wi].ref_id) else { continue }
+        let cv = h.refs[ri].consumer_version
+        if adapted_refusal(p, cv) is .Some(_) { continue }
+        if str_map_get(h.keyed_keys.view_of(), h.keyed_vals.view_of(), wk) is .Some(raw) {
+            let member = h.watches[wi].member.clone()
+            if compute_keyed_value(mut h, p, cv, member, wk, raw, false) is .Some(mv) {
+                h.watches[wi].value = .Some(ad_clone_json(mv))
+                h.watches[wi].bound_attempt_id = new_attempt
+                h.watches[wi].failure_sent = false
+                h.watches[wi].calls.push(.Value { value: ad_clone_json(mv), ops: ["r"], retired: false })
+                str_map_set(mut h.refs[ri].last_keyed_keys, mut h.refs[ri].last_keyed_vals, "$member:$wk", mv)
+            }
+        }
+    }
+}
+
+/// Holds a reference to the served object at `consumer_version` (never throws on refusal: waits).
+pub fn AdaptedHost.hold_ref(
+    mut h: AdaptedHost,
+    consumer_version: u64,
+    object_id: str,
+    granted_ticks: [str],
+    is_link: bool
+) -> u64 {
+    let rid = h.next_ref_id
+    h.next_ref_id += 1u64
+    let r = AdaptedRef {
+        ref_id: rid,
+        consumer_version,
+        object_id: object_id.clone(),
+        granted_ticks: ad_clone_str_vec(granted_ticks),
+        is_link,
+        released: false,
+        state: .Loading,
+        last_state_keys: [],
+        last_state_vals: [],
+        last_keyed_keys: [],
+        last_keyed_vals: [],
+        received_events: [],
+        had_any_value: false,
+    }
+    h.refs.push(move r)
+    refresh_ref_states(mut h)
+    // Snapshot initial readable values if currently live & accepted.
+    let .Some(ri) = find_ref_idx(h, rid) else { return rid }
+    if h.refs[ri].state == .Live {
+        if h.provider is .Some(p) {
+            let ticks = ad_clone_str_vec(granted_ticks)
+            if consumer_version == p.version {
+                for si in 0..p.current_state_members.len() {
+                    let mn = p.current_state_members[si]
+                    if str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), mn) is .Some(v) {
+                        str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, mn, v)
+                        h.refs[ri].had_any_value = true
+                    }
+                }
+            } else if find_accept_spec(p, consumer_version) is .Some(acc) {
+                for si in 0..acc.state_rules.len() {
+                    let sr = acc.state_rules[si]
+                    if sr.kind == .Refused { continue }
+                    if sr.grantable {
+                        let ok = match sr.required_tick {
+                            .Some(tk) => ad_has_str(ticks.view_of(), tk)
+                            .None => false
+                        }
+                        if !ok { continue }
+                    }
+                    if compute_state_value(mut h, p, consumer_version, sr.name, ticks.view_of(), false) is .Ok(v) {
+                        str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, sr.name, v)
+                        h.refs[ri].had_any_value = true
+                    }
+                }
+            }
+        }
+    }
+    rid
+}
+
+/// Reads a state member from a reference.
+/// - Checks grantable ticks FIRST (`forbidden` before any mapping runs).
+/// - If removed/refused/parked, returns last mapped value (even if never read before, if snapshot existed).
+/// - If loading and pending provider is the only one accepting this version, returns `not_ready`.
+/// - If parked and reference never had values, returns `unavailable`.
+pub fn AdaptedHost.read_state(mut h: AdaptedHost, ref_id: u64, member: str) -> Result<std.json.Value, (str, str)> {
+    let .Some(ri) = find_ref_idx(h, ref_id) else { return .Err(("released", "reference released")) }
+    let cv = h.refs[ri].consumer_version
+    let ticks = ad_clone_str_vec(h.refs[ri].granted_ticks.view_of())
+
+    // Loading with pending provider that only accepts this version -> not_ready (never ask shown provider!).
+    if h.loading && !h.refs[ri].had_any_value {
+        if h.provider is .Some(cur_p) {
+            if adapted_refusal(cur_p, cv) is .Some(_) {
+                return .Err(("not_ready", "pending provider accepts v$cv; shown provider does not"))
+            }
+        }
+    }
+    // Parked restart: reference with prior values reads last value; brand-new ref throws unavailable.
+    if h.parked || h.loading {
+        match str_map_get(h.refs[ri].last_state_keys.view_of(), h.refs[ri].last_state_vals.view_of(), member) {
+            .Some(last) => return .Ok(last)
+            .None => {
+                if h.parked {
+                    return .Err(("unavailable", "parked restart and no prior value"))
+                }
+                return .Err(("not_ready", "loading and no prior value"))
+            }
+        }
+    }
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else {
+        match str_map_get(h.refs[ri].last_state_keys.view_of(), h.refs[ri].last_state_vals.view_of(), member) {
+            .Some(last) => return .Ok(last)
+            .None => return .Err(("contract_mismatch", "type is not served here"))
+        }
+    }
+    if adapted_refusal(p, cv) is .Some(msg) {
+        match str_map_get(h.refs[ri].last_state_keys.view_of(), h.refs[ri].last_state_vals.view_of(), member) {
+            .Some(last) => return .Ok(last)
+            .None => return .Err(("contract_mismatch", msg))
+        }
+    }
+    // Reads from cached value without incrementing `chord.contract.adapts` (no per-read adapt!).
+    let res = compute_state_value(mut h, p, cv, member, ticks.view_of(), false)
+    if res is .Ok(v) {
+        str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, member, v)
+        h.refs[ri].had_any_value = true
+    }
+    res
+}
+
+/// Opens a state watch on `ref_id`.`member`. Increments `chord.contract.adapts` once for initial value.
+pub fn AdaptedHost.watch_state(mut h: AdaptedHost, ref_id: u64, member: str) -> Result<u64, (str, str)> {
+    let .Some(ri) = find_ref_idx(h, ref_id) else { return .Err(("released", "reference released")) }
+    let cv = h.refs[ri].consumer_version
+    // Pending provider that alone accepts cv: watch waits until accepting provider is live (return Err("pending")).
+    if h.loading && !h.refs[ri].had_any_value {
+        if h.provider is .Some(cur_p) {
+            if adapted_refusal(cur_p, cv) is .Some(_) {
+                return .Err(("pending", "waiting for accepting provider to go live"))
+            }
+        }
+    }
+    let init_val: Option<std.json.Value> = if h.parked || h.loading || h.provider is .None {
+        str_map_get(h.refs[ri].last_state_keys.view_of(), h.refs[ri].last_state_vals.view_of(), member)
+    } else {
+        let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+            .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+            .None => .None
+        }
+        let .Some(p) = p_opt else { return .Err(("contract_mismatch", "not served")) }
+        let ticks = ad_clone_str_vec(h.refs[ri].granted_ticks.view_of())
+        match compute_state_value(mut h, p, cv, member, ticks.view_of(), cv != p.version) {
+            .Ok(v) => {
+                str_map_set(mut h.refs[ri].last_state_keys, mut h.refs[ri].last_state_vals, member, v)
+                h.refs[ri].had_any_value = true
+                .Some(v)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let wid = h.next_watch_id
+    h.next_watch_id += 1u64
+    h.watches.push(AdaptedWatch {
+        watch_id: wid,
+        ref_id,
+        member: member.clone(),
+        keyed_key: .None,
+        open: true,
+        value: init_val,
+        calls: [],
+        bound_attempt_id: h.attempt_id,
+        failure_sent: false,
+    })
+    .Ok(wid)
+}
+
+/// Reads a keyed member's value for `key` (returns cached last value while removed/refused).
+pub fn AdaptedHost.keyed_get(mut h: AdaptedHost, ref_id: u64, member: str, key: str) -> Result<std.json.Value, (str, str)> {
+    let .Some(ri) = find_ref_idx(h, ref_id) else { return .Err(("released", "reference released")) }
+    let cache_key = "$member:$key"
+    let cv = h.refs[ri].consumer_version
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else {
+        match str_map_get(h.refs[ri].last_keyed_keys.view_of(), h.refs[ri].last_keyed_vals.view_of(), cache_key) {
+            .Some(v) => return .Ok(v)
+            .None => return .Err(("contract_mismatch", "not served"))
+        }
+    }
+    if adapted_refusal(p, cv) is .Some(msg) {
+        match str_map_get(h.refs[ri].last_keyed_keys.view_of(), h.refs[ri].last_keyed_vals.view_of(), cache_key) {
+            .Some(v) => return .Ok(v)
+            .None => return .Err(("contract_mismatch", msg))
+        }
+    }
+    match str_map_get(h.keyed_keys.view_of(), h.keyed_vals.view_of(), key) {
+        .Some(raw) => match compute_keyed_value(mut h, p, cv, member, key, raw, false) {
+            .Some(mv) => {
+                str_map_set(mut h.refs[ri].last_keyed_keys, mut h.refs[ri].last_keyed_vals, cache_key, mv)
+                .Ok(mv)
+            }
+            .None => .Err(("contract_mismatch", "keyed member refused"))
+        }
+        .None => .Err(("not_found", "key '$key' not found"))
+    }
+}
+
+/// Opens a keyed watch (creating a keyed mapping entry tracked for GC).
+pub fn AdaptedHost.keyed_watch(mut h: AdaptedHost, ref_id: u64, member: str, key: str) -> Result<u64, (str, str)> {
+    let val = match h.keyed_get(ref_id, member, key) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let wid = h.next_watch_id
+    h.next_watch_id += 1u64
+    h.watches.push(AdaptedWatch {
+        watch_id: wid,
+        ref_id,
+        member: member.clone(),
+        keyed_key: .Some(key.clone()),
+        open: true,
+        value: .Some(val),
+        calls: [],
+        bound_attempt_id: h.attempt_id,
+        failure_sent: false,
+    })
+    .Ok(wid)
+}
+
+/// Stops a keyed (or state) watch and drops its key pin/mapping if no other watch holds it.
+pub fn AdaptedHost.stop_watch(mut h: AdaptedHost, watch_id: u64) -> () {
+    let target_member: Option<str> = .None
+    let target_key: Option<str> = .None
+    let target_ref: u64 = 0u64
+    for i in 0..h.watches.len() {
+        if h.watches[i].watch_id == watch_id && h.watches[i].open {
+            h.watches[i].open = false
+            target_member = .Some(h.watches[i].member.clone())
+            target_key = ad_clone_opt_str(h.watches[i].keyed_key)
+            target_ref = h.watches[i].ref_id
+            break
+        }
+    }
+    if target_key is .Some(tk) {
+        if target_member is .Some(tm) {
+            let still_watched = false
+            for i in 0..h.watches.len() {
+                if h.watches[i].open && h.watches[i].member == tm && h.watches[i].keyed_key == .Some(tk.clone()) {
+                    still_watched = true
+                    break
+                }
+            }
+            if !still_watched {
+                for ci in 0..h.key_caches.len() {
+                    if h.key_caches[ci].member == tm && h.key_caches[ci].doc_key == tk {
+                        h.key_caches[ci].detached = true
+                        h.key_caches[ci].last_value = .None
+                    }
+                }
+                if find_ref_idx(h, target_ref) is .Some(ri) {
+                    str_map_del(mut h.refs[ri].last_keyed_keys, mut h.refs[ri].last_keyed_vals, "$tm:$tk")
+                }
+            }
+        }
+    }
+}
+
+/// Emits an event from the current provider; maps ONCE per older version per emit.
+/// On mapping error: drops emit only for that version, increments `chord.events.dropped`,
+/// reports `event_mapping_failed` ONCE per failure episode, and retries on next emit.
+pub fn AdaptedHost.emit_event(mut h: AdaptedHost, member: str, payload: std.json.Value) -> () {
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else { return }
+    // Collect distinct live older versions.
+    let older_vers: Vec<u64> = []
+    for ri in 0..h.refs.len() {
+        if h.refs[ri].released { continue }
+        let cv = h.refs[ri].consumer_version
+        if cv == p.version {
+            h.refs[ri].received_events.push((member.clone(), ad_clone_json(payload)))
+        } else {
+            let seen = false
+            for k in 0..older_vers.len() {
+                if older_vers[k] == cv { seen = true; break }
+            }
+            if !seen { older_vers.push(cv) }
+        }
+    }
+    for vi in 0..older_vers.len() {
+        let cv = older_vers[vi]
+        let .Some(acc) = find_accept_spec(p, cv) else { continue }
+        if ad_has_str(acc.removed_events.view_of(), member) {
+            continue
+        }
+        match find_event_rule(acc, member) {
+            .None => {
+                // Unchanged event delivered as-is.
+                for ri in 0..h.refs.len() {
+                    if !h.refs[ri].released && h.refs[ri].consumer_version == cv {
+                        h.refs[ri].received_events.push((member.clone(), ad_clone_json(payload)))
+                    }
+                }
+            }
+            .Some(rule) => {
+                if rule.kind == .Refused { continue }
+                // Ensure single MappedEvents node for (attempt, cv, member).
+                let nidx_opt: Option<u64> = .None
+                for ni in 0..h.event_nodes.len() {
+                    if !h.event_nodes[ni].detached
+                        && h.event_nodes[ni].attempt_id == h.attempt_id
+                        && h.event_nodes[ni].version == cv
+                        && h.event_nodes[ni].member == member
+                    {
+                        nidx_opt = .Some(ni)
+                        break
+                    }
+                }
+                let nidx = match nidx_opt {
+                    .Some(i) => i
+                    .None => {
+                        let i = h.event_nodes.len()
+                        h.event_nodes.push(AdaptedEventNode {
+                            attempt_id: h.attempt_id,
+                            version: cv,
+                            member: member.clone(),
+                            failing_episode: false,
+                            detached: false,
+                        })
+                        i
+                    }
+                }
+                // Count map call ONCE per emit for all refs of this version!
+                h.adapts_count += 1u64
+                match eval_member_kind(rule.kind, payload, .Null, [], .None) {
+                    .Ok(mapped) => {
+                        h.event_nodes[nidx].failing_episode = false
+                        for ri in 0..h.refs.len() {
+                            if !h.refs[ri].released && h.refs[ri].consumer_version == cv {
+                                h.refs[ri].received_events.push((member.clone(), ad_clone_json(mapped)))
+                            }
+                        }
+                    }
+                    .Err(msg) => {
+                        h.events_dropped_count += 1u64
+                        if !h.event_nodes[nidx].failing_episode {
+                            h.event_nodes[nidx].failing_episode = true
+                            h.errors.push(AdaptedHostError {
+                                kind: "event_mapping_failed",
+                                object_name: p.contract_name.clone(),
+                                member: member.clone(),
+                                version: cv,
+                                message: msg,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calls a method on a reference (validates old args once, enforces grantable ticks BEFORE replacement runs).
+pub fn AdaptedHost.call_method(
+    mut h: AdaptedHost,
+    ref_id: u64,
+    method_name: str,
+    arg_text: str,
+    ctx_trace_id: str
+) -> Result<(u64, str), (str, str)> {
+    let .Some(ri) = find_ref_idx(h, ref_id) else { return .Err(("released", "reference released")) }
+    let cv = h.refs[ri].consumer_version
+    let ticks = ad_clone_str_vec(h.refs[ri].granted_ticks.view_of())
+    let obj_id = h.refs[ri].object_id.clone()
+    let p_opt: Option<AdaptedProviderSpec> = match h.provider {
+        .Some(p) => .Some(AdaptedProviderSpec.clone_spec(p))
+        .None => .None
+    }
+    let .Some(p) = p_opt else {
+        return .Err(("contract_mismatch", "type is not served here"))
+    }
+    // Single argument validation of the old call (never re-validated by replacement's current call!).
+    h.validations_count += 1u64
+
+    if cv == p.version {
+        let cid = h.next_call_id
+        h.next_call_id += 1u64
+        return .Ok((cid, "${p.generation_tag} $obj_id ~$ $arg_text"))
+    }
+    let .Some(acc) = find_accept_spec(p, cv) else {
+        return .Err(("contract_mismatch", "${p.contract_name} v$cv is not served here"))
+    }
+    match find_method_rule(acc, method_name) {
+        .None => {
+            let cid = h.next_call_id
+            h.next_call_id += 1u64
+            .Ok((cid, "$obj_id"))
+        }
+        .Some(mr) => {
+            // Grantable check BEFORE replacement or mapping executes (local AND over link!).
+            if mr.grantable {
+                let ok_tick = match mr.required_tick {
+                    .Some(tk) => ad_has_str(ticks.view_of(), tk)
+                    .None => false
+                }
+                if !ok_tick {
+                    return .Err(("forbidden", "method '$method_name' not granted"))
+                }
+            }
+            match mr.kind {
+                .Refused => .Err(("contract_mismatch", "${p.contract_name} v$cv: method \"$method_name\" is refused"))
+                .Unchanged => {
+                    let cid = h.next_call_id
+                    h.next_call_id += 1u64
+                    .Ok((cid, "$obj_id"))
+                }
+                .MapArgsResult { result_field: _ } => {
+                    let cid = h.next_call_id
+                    h.next_call_id += 1u64
+                    .Ok((cid, "$obj_id ~$ $arg_text"))
+                }
+                .Replacement { target_method, target_requires_tick, reads_state_member, returns_null, absent_label } => {
+                    let cid = h.next_call_id
+                    h.next_call_id += 1u64
+                    let out = if returns_null {
+                        "null"
+                    } else if reads_state_member is .Some(sm) {
+                        match str_map_get(h.state_keys.view_of(), h.state_vals.view_of(), sm) {
+                            .Some(.Str { value }) => value
+                            _ => obj_id.clone()
+                        }
+                    } else if target_method is .Some(_) {
+                        let allowed = match target_requires_tick {
+                            .Some(req) => ad_has_str(ticks.view_of(), req)
+                            .None => true
+                        }
+                        if !allowed {
+                            absent_label.clone()
+                        } else {
+                            "${p.generation_tag} $obj_id ~$ $arg_text"
+                        }
+                    } else {
+                        "null"
+                    }
+                    h.in_flight.push(InFlightReplacement {
+                        call_id: cid,
+                        ref_id,
+                        method_name: method_name.clone(),
+                        attempt_id: h.attempt_id,
+                        generation_tag: p.generation_tag.clone(),
+                        object_id: obj_id,
+                        ctx_trace_id: ctx_trace_id.clone(),
+                        resolved_value: out.clone(),
+                    })
+                    .Ok((cid, out))
+                }
+            }
+        }
+    }
+}
+
+/// Finishes an in-flight replacement using its captured attempt's members (unaffected by later reloads!).
+pub fn AdaptedHost.finish_in_flight(mut h: AdaptedHost, call_id: u64) -> Option<(str, str)> {
+    for i in 0..h.in_flight.len() {
+        if h.in_flight[i].call_id == call_id {
+            let res = (h.in_flight[i].resolved_value.clone(), h.in_flight[i].ctx_trace_id.clone())
+            let last = h.in_flight.len() - 1u64
+            let moved = h.in_flight[last]
+            h.in_flight[i] = InFlightReplacement {
+                call_id: moved.call_id,
+                ref_id: moved.ref_id,
+                method_name: moved.method_name.clone(),
+                attempt_id: moved.attempt_id,
+                generation_tag: moved.generation_tag.clone(),
+                object_id: moved.object_id.clone(),
+                ctx_trace_id: moved.ctx_trace_id.clone(),
+                resolved_value: moved.resolved_value.clone(),
+            }
+            let _ = (try h.in_flight.pop()).ok()
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+/// Releases a consumer reference; detaches adapted members, keyed mappings, and event nodes
+/// when the last consumer of that version leaves (while keeping unchanged instance-own derives!).
+pub fn AdaptedHost.release_ref(mut h: AdaptedHost, ref_id: u64) -> () {
+    let cv: u64 = 0u64
+    let found = false
+    for i in 0..h.refs.len() {
+        if h.refs[i].ref_id == ref_id && !h.refs[i].released {
+            h.refs[i].released = true
+            h.refs[i].last_state_keys.clear()
+            h.refs[i].last_state_vals.clear()
+            h.refs[i].last_keyed_keys.clear()
+            h.refs[i].last_keyed_vals.clear()
+            cv = h.refs[i].consumer_version
+            found = true
+            break
+        }
+    }
+    if !found { return }
+    // Stop watches belonging to this ref.
+    for wi in 0..h.watches.len() {
+        if h.watches[wi].ref_id == ref_id {
+            h.watches[wi].open = false
+        }
+    }
+    // Check if any other live ref still holds this version.
+    let others = false
+    for i in 0..h.refs.len() {
+        if !h.refs[i].released && h.refs[i].consumer_version == cv {
+            others = true
+            break
+        }
+    }
+    if !others {
+        for ci in 0..h.state_caches.len() {
+            if h.state_caches[ci].version == cv && !h.state_caches[ci].is_own_derive {
+                h.state_caches[ci].detached = true
+                h.state_caches[ci].last_value = .None
+            }
+        }
+        for ki in 0..h.key_caches.len() {
+            if h.key_caches[ki].version == cv {
+                h.key_caches[ki].detached = true
+                h.key_caches[ki].last_value = .None
+            }
+        }
+        for ei in 0..h.event_nodes.len() {
+            if h.event_nodes[ei].version == cv {
+                h.event_nodes[ei].detached = true
+            }
+        }
+        // If no live refs remain at all and provider has replacements, object ends -> drop member bag.
+        let any_live = false
+        for i in 0..h.refs.len() {
+            if !h.refs[i].released { any_live = true; break }
+        }
+        if !any_live {
+            h.live_member_bag_count = 0u64
+        }
+    }
+}

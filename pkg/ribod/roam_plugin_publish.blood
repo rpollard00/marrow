@@ -1,0 +1,1470 @@
+/// Pure-Blood port of `apps/roam/src/plugin-sources/{source,records,effective,publication,plugin-sources}.ts`:
+/// lossless source key/label/symlink-name computation (SHA-256 + RFC 4648 lowercase base32),
+/// real-path placement without throwing on ENOTDIR/ELOOP/ENOENT, effective layer merging
+/// (`admin` > `file` > `app`), revision & `pi.json` generation fencing, copy integrity & startup
+/// sweep, atomic symlink flips with failed-flip recovery (`exact_recovery` + retry), dropped and
+/// unshadowed source handling, candidate plugin-name clash checks, duplicate source/staging batch
+/// rejection, abort cleanup, failure memory scoped to `(request, generation)`, `deps_changed`,
+/// and `pi.plugin-sources` config report entries
+/// (parity with upstream `apps/roam/test/plugin-sources/publish.test.ts`).
+namespace marrow.ribod
+
+pub const SOURCE_SLUG_MAX: u64 = 32u64
+pub const SOURCE_HASH_CHARS: u64 = 13u64
+pub const SOURCE_RESTART_WHY: str = "restart"
+
+@derive(Eq, Show)
+pub enum SourceLayer {
+    Admin
+    File
+    App
+}
+
+pub fn SourceLayer.rank(layer: SourceLayer) -> u64 {
+    match layer {
+        .Admin => 0u64
+        .File => 1u64
+        .App => 2u64
+    }
+}
+
+pub fn SourceLayer.as_str(layer: SourceLayer) -> str {
+    match layer {
+        .Admin => "admin"
+        .File => "file"
+        .App => "app"
+    }
+}
+
+@derive(Eq, Show)
+pub enum SourceCase {
+    Current
+    ExactRecovery
+    Changed
+    Unshadowed
+    Dropped
+}
+
+pub fn SourceCase.as_str(sc: SourceCase) -> str {
+    match sc {
+        .Current => "current"
+        .ExactRecovery => "exact_recovery"
+        .Changed => "changed"
+        .Unshadowed => "unshadowed"
+        .Dropped => "dropped"
+    }
+}
+
+@derive(Eq, Show)
+pub enum ListedSourceState {
+    Ready
+    Missing
+    Failed { why: str }
+    DepsChanged { next: str }
+}
+
+@derive(Eq, Show)
+pub enum SourceArtifact {
+    Npm { name: str, version: str }
+    Git { url: str, ref_kind: str, ref_name: str, commit: str }
+    Dir { path: str }
+}
+
+pub fn SourceArtifact.shown_version(art: SourceArtifact) -> str {
+    match art {
+        .Npm { name, version } => "$name@$version"
+        .Git { url, ref_kind, ref_name, commit } => {
+            let short = if commit.len() > 7u64 { commit[0u64..7u64].clone() } else { commit.clone() }
+            if ref_kind == "head" || ref_name.is_empty() {
+                "$url@$short"
+            } else {
+                "$url@$ref_name ($short)"
+            }
+        }
+        .Dir { path } => path.clone()
+    }
+}
+
+pub fn SourceArtifact.kind_str(art: SourceArtifact) -> str {
+    match art {
+        .Npm { .. } => "npm"
+        .Git { .. } => "git"
+        .Dir { .. } => "dir"
+    }
+}
+
+@derive(Eq, Show)
+pub struct AppSourceRow {
+    pub source: str
+    pub request: str
+    pub artifact: SourceArtifact
+    pub added_at: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct SourceRecordRow {
+    pub source: str
+    pub layer: SourceLayer
+    pub request: str
+    pub revision: u64
+    pub running: Option<SourceArtifact> = .None
+    pub running_request: Option<str> = .None
+    pub copy_id: Option<str> = .None
+    pub target: Option<SourceArtifact> = .None
+    pub target_copy_id: Option<str> = .None
+    /// `"none"`, `"install"`, or `"remove"`.
+    pub pending: str = "none"
+    pub pending_why: Option<str> = .None
+    pub failed_request: Option<str> = .None
+    pub failed_why: Option<str> = .None
+    pub failed_generation: Option<u64> = .None
+    pub published_at: u64 = 0u64
+    /// `(plugin_name, version)` boundary for "What's new".
+    pub boundary: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct StagedPluginInfo {
+    pub plugin_name: str
+    pub version: str = "1.0.0"
+    pub facets: Vec<str> = ["server"]
+}
+
+@derive(Eq, Show)
+pub struct StagedSource {
+    pub source: str
+    pub label: str
+    pub request: str
+    pub link: str
+    pub artifact: SourceArtifact
+    pub copy_id: Option<str> = .None
+    pub against_revision: u64 = 0u64
+    pub against_generation: Option<u64> = .None
+    pub plugins: Vec<StagedPluginInfo> = []
+    pub offered: Vec<str> = []
+    pub preview_digest: str = ""
+    pub external: bool = false
+}
+
+@derive(Eq, Show)
+pub enum SourceChangeKind {
+    Add { staged: StagedSource, turn_on: Vec<str> }
+    Update { staged: StagedSource }
+    Remove { source: str, revision: u64 }
+    Follow { source: str, revision: u64, staged: Option<StagedSource> }
+}
+
+@derive(Eq, Show)
+pub enum SourceOutcome {
+    Installed { artifact: SourceArtifact }
+    Updated { from: SourceArtifact, to: SourceArtifact }
+    Removed
+    Retried { artifact: Option<SourceArtifact> }
+    Pending { why: str }
+    Refused { why: str }
+    Failed { why: str }
+}
+
+pub fn SourceOutcome.kind_str(out: SourceOutcome) -> str {
+    match out {
+        .Installed { .. } => "installed"
+        .Updated { .. } => "updated"
+        .Removed => "removed"
+        .Retried { .. } => "retried"
+        .Pending { .. } => "pending"
+        .Refused { .. } => "refused"
+        .Failed { .. } => "failed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SourceChangeResult {
+    pub source: str
+    pub label: str
+    pub outcome: SourceOutcome
+}
+
+@derive(Eq, Show)
+pub enum SourceRolloutStatus {
+    None
+    Applied { has_record: bool }
+}
+
+@derive(Eq, Show)
+pub struct SourceSubmitResult {
+    pub changes: Vec<SourceChangeResult>
+    pub rollout: SourceRolloutStatus
+    pub restart_needed: bool
+}
+
+@derive(Eq, Show)
+pub struct SourceViewRow {
+    pub source: str
+    pub label: str
+    pub request: str
+    pub layer: SourceLayer
+    pub link: str
+    pub source_case: SourceCase
+    pub state: ListedSourceState
+    pub revision: u64
+    pub running: Option<SourceArtifact>
+    pub wanted: Option<SourceArtifact>
+    pub pending: Option<str>
+    pub boundary: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct PluginSourcesReportEntry {
+    pub reporter: str
+    pub at: str
+    pub status: str
+    pub text: str
+}
+
+/// Lowercase RFC 4648 base32 encoding (`a-z2-7`, no padding) matching upstream `base32()`.
+priv fn base32_lower(bytes: [u8]) -> str {
+    let alpha = "abcdefghijklmnopqrstuvwxyz234567"
+    let out = std.bytes.Bytes.new()
+    let bits: u64 = 0u64
+    let value: u64 = 0u64
+    for i in 0..bytes.len() {
+        value = (value << 8u64) | bytes[i].to_u64()
+        bits += 8u64
+        while bits >= 5u64 {
+            bits -= 5u64
+            let idx = (value >> bits) & 31u64
+            out.push_byte(alpha.byte(idx))
+        }
+    }
+    if bits > 0u64 {
+        let idx = (value << (5u64 - bits)) & 31u64
+        out.push_byte(alpha.byte(idx))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn is_ascii_alnum_lower(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn last_path_segment(s: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn slugify_segment(raw: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let lc = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if is_ascii_alnum_lower(lc) {
+            buf.push_byte(lc)
+            prev_dash = false
+        } else if !prev_dash {
+            buf.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = (try buf.to_str()).ok() ?? ""
+    if s.len() > SOURCE_SLUG_MAX {
+        s = s[0u64..SOURCE_SLUG_MAX].clone()
+    }
+    while s.ends_with("-") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    while s.starts_with("-") {
+        s = s[1u64..s.len()].clone()
+    }
+    s
+}
+
+/// Computes the exact upstream symlink name: `<kind>-<slug>-<13 base32 chars of sha256(key)>`.
+pub fn source_symlink_name(key: str) -> str {
+    let colon = (try key.find(":")).ok() ?? 0u64
+    let kind = if colon > 0u64 { key[0u64..colon].clone() } else { "dir" }
+    let rest = if colon + 1u64 <= key.len() { key[(colon + 1u64)..key.len()].clone() } else { "" }
+    let slug = slugify_segment(last_path_segment(rest))
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    let dbytes = std.bytes.Bytes.with_capacity(32u64)
+    for di in 0u64..32u64 { dbytes.push_byte(digest[di]) }
+    let b32 = base32_lower(dbytes.view_of())
+    let h = if b32.len() >= SOURCE_HASH_CHARS { b32[0u64..SOURCE_HASH_CHARS].clone() } else { b32 }
+    "$kind-$slug-$h"
+}
+
+priv fn is_base32_lower_13(s: str) -> bool {
+    if s.len() != SOURCE_HASH_CHARS { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Matches upstream `RESERVED` and `RESERVED_TEMP`.
+pub fn is_reserved_source_name(name: str) -> bool {
+    let core = name.clone()
+    if core.starts_with(".") && core.ends_with(".tmp") {
+        core = core[1u64..(core.len() - 4u64)].clone()
+        // Strip `.<nonce>` suffix.
+        let dot: Option<u64> = .None
+        for i in 0..core.len() {
+            if core.byte(i) == 46u8 { dot = .Some(i) }
+        }
+        let .Some(d) = dot else { return false }
+        core = core[0u64..d].clone()
+    }
+    let prefix_ok = core.starts_with("npm-") || core.starts_with("git-") || core.starts_with("dir-")
+    if !prefix_ok || core.len() < 4u64 + 1u64 + SOURCE_HASH_CHARS {
+        return false
+    }
+    let tail_start = core.len() - SOURCE_HASH_CHARS
+    if core.byte(tail_start - 1u64) != 45u8 { return false }
+    let hash_part = core[tail_start..core.len()].clone()
+    is_base32_lower_13(hash_part)
+}
+
+priv fn strip_dir_prefix(raw: str) -> str {
+    if raw.starts_with("dir:") {
+        raw[4u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+/// Normalizes a folder source using `std.sys.Fs.resolve`, never throwing on bad paths.
+pub fn place_source_dir(raw: str) -> str needs { std.sys.Fs } {
+    let path = strip_dir_prefix(raw)
+    match try std.sys.Fs.resolve(path) {
+        .Ok(real) => real
+        .Err(_) => path
+    }
+}
+
+pub fn source_request_info(raw: str) -> (str, str, str) needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("npm:") {
+        return (trimmed.clone(), trimmed.clone(), trimmed.clone())
+    }
+    if trimmed.starts_with("git:") {
+        let key = match try trimmed.find_from("@", 4u64) {
+            .Ok(at) => trimmed[0u64..at].clone()
+            .Err(_) => trimmed.clone()
+        }
+        return (key.clone(), key, trimmed)
+    }
+    let placed = place_source_dir(trimmed)
+    let key = "dir:$placed"
+    (key.clone(), placed, key)
+}
+
+priv fn io_error_reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotDir => "ENOTDIR"
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .NotPermitted => "EPERM"
+        .IsDir => "EISDIR"
+        .Other { code } => {
+            if code == 40 { "ELOOP" } else { "errno $code" }
+        }
+        _ => "IO error"
+    }
+}
+
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn rec_running(opt: Option<SourceRecordRow>) -> Option<SourceArtifact> {
+    match opt {
+        .Some(r) => r.running
+        .None => .None
+    }
+}
+
+priv fn rec_running_request(opt: Option<SourceRecordRow>) -> Option<str> {
+    match opt {
+        .Some(r) => r.running_request
+        .None => .None
+    }
+}
+
+priv fn rec_copy_id(opt: Option<SourceRecordRow>) -> Option<str> {
+    match opt {
+        .Some(r) => r.copy_id
+        .None => .None
+    }
+}
+
+priv fn is_repo_file(name: str) -> bool {
+    name == "package.json"
+        || name == "server.ts"
+        || name == "server.js"
+        || name == "worker.ts"
+        || name == "worker.js"
+        || name == "web.ts"
+        || name == "web.js"
+}
+
+priv fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt: Option<str> = try std.sys.Fs.read_text(path)
+    txt
+}
+
+priv fn folder_has_plugin_at(folder: str) -> bool needs { std.sys.Fs } {
+    let dirs = [folder.clone(), std.path.join(folder, "src")]
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        let entries = match try std.sys.Fs.list(d) {
+            .Ok(xs) => xs
+            .Err(_) => continue
+        }
+        for j in 0..entries.len() {
+            if is_repo_file(entries[j].name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn folder_preview_digest(folder: str) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let files = ["plugin.json", "package.json", "server.ts", "worker.ts", "web.ts"]
+    for i in 0..files.len() {
+        let fp = std.path.join(folder, files[i])
+        if fs_read_text_opt(fp) is .Some(txt) {
+            buf.push_str(files[i])
+            buf.push_byte(0u8)
+            buf.push_str(txt)
+            buf.push_byte(0u8)
+        }
+    }
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    let dbytes = std.bytes.Bytes.with_capacity(32u64)
+    for di in 0u64..32u64 { dbytes.push_byte(digest[di]) }
+    base32_lower(dbytes.view_of())
+}
+
+priv fn extract_json_str(json: str, field: str) -> Option<str> {
+    let needle = "\"$field\":"
+    let idx = match try json.find(needle) {
+        .Ok(i) => i + needle.len()
+        .Err(_) => {
+            let needle2 = "\"$field\": "
+            match try json.find(needle2) {
+                .Ok(i2) => i2 + needle2.len()
+                .Err(_) => return .None
+            }
+        }
+    }
+    while idx < json.len() && (json.byte(idx) == 32u8 || json.byte(idx) == 9u8) {
+        idx += 1u64
+    }
+    if idx >= json.len() || json.byte(idx) != 34u8 {
+        return .None
+    }
+    let start = idx + 1u64
+    let .Ok(end) = try json.find_from("\"", start) else { return .None }
+    .Some(json[start..end].clone())
+}
+
+priv fn read_plugins_in_folder(folder: str) -> Vec<StagedPluginInfo> needs { std.sys.Fs } {
+    let pj = std.path.join(folder, "plugin.json")
+    if fs_read_text_opt(pj) is .Some(txt) {
+        let name = extract_json_str(txt, "name") ?? ""
+        if !name.is_empty() {
+            let ver = extract_json_str(txt, "version") ?? "1.0.0"
+            return [StagedPluginInfo { plugin_name: name, version: ver, facets: ["server"] }]
+        }
+    }
+    []
+}
+
+priv fn parse_pi_json_sources(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, "pi.json")
+    let .Some(txt) = fs_read_text_opt(path) else { return [] }
+    let s_idx = match try txt.find("\"sources\"") {
+        .Ok(i) => i
+        .Err(_) => return []
+    }
+    let open = match try txt.find_from("[", s_idx) {
+        .Ok(i) => i + 1u64
+        .Err(_) => return []
+    }
+    let close = match try txt.find_from("]", open) {
+        .Ok(i) => i
+        .Err(_) => return []
+    }
+    let body = txt[open..close].clone()
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        let q1 = match try body.find_from("\"", pos) {
+            .Ok(i) => i + 1u64
+            .Err(_) => break
+        }
+        let q2 = match try body.find_from("\"", q1) {
+            .Ok(i) => i
+            .Err(_) => break
+        }
+        out.push(body[q1..q2].clone())
+        pos = q2 + 1u64
+    }
+    out
+}
+
+priv fn str_in(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Real-FS + pure-Blood manager for plugin source staging, publication, link flips,
+/// revision/generation fencing, failure memory, candidate clash checks, and startup recovery.
+pub struct PluginSourcesManager {
+    pub data_dir: str
+    pub sources_root: str
+    pub copies_root: str
+    pub file_generation: u64 = 0u64
+    pub file_entries: Vec<(str, str)> = []
+    pub admin_sources: Vec<(str, str)> = []
+    pub app_sources: Map<str, AppSourceRow> = Map.new()
+    pub records: Map<str, SourceRecordRow> = Map.new()
+    /// Monotonic revision watermark per source so stale removals never match a re-added source.
+    pub source_revisions: Map<str, u64> = Map.new()
+    pub deps_changed: Set<str> = Set.new()
+    /// `(source_key, request, generation)` -> failure text for sources needing work.
+    pub failed_memory: Map<str, (str, u64, str)> = Map.new()
+    pub last_report_entries: Vec<PluginSourcesReportEntry> = []
+    pub running_plugins: Map<str, str> = Map.new()
+    pub next_copy_seq: u64 = 1u64
+    pub now_ms: u64 = 1_000u64
+    pub startup_cancelled: bool = false
+    pub startup_errors: Vec<str> = []
+    pub pending_fence_generation: Option<u64> = .None
+    pub force_dep_fail_copy: Option<str> = .None
+}
+
+pub fn PluginSourcesManager.new(data_dir: str) -> PluginSourcesManager needs { std.sys.Fs } {
+    let sources_root = std.path.join(data_dir, "plugin-sources")
+    let copies_root = std.path.join(data_dir, "plugin-copies")
+    let _ = (try std.sys.Fs.make_dir_all(sources_root)).ok()
+    let _ = (try std.sys.Fs.make_dir_all(copies_root)).ok()
+    PluginSourcesManager {
+        data_dir: data_dir.clone(),
+        sources_root,
+        copies_root,
+    }
+}
+
+pub fn PluginSourcesManager.reconcile_pi_json(mut m: PluginSourcesManager) -> () needs { std.sys.Fs } {
+    m.file_generation += 1u64
+    let raw = parse_pi_json_sources(m.data_dir)
+    let next: Vec<(str, str)> = []
+    for i in 0..raw.len() {
+        let (key, _label, req) = source_request_info(raw[i])
+        next.push((key, req))
+    }
+    m.file_entries = next
+}
+
+priv fn PluginSourcesManager.effective_layer_of(
+    m: PluginSourcesManager,
+    key: str,
+) -> Option<(SourceLayer, str, Option<u64>)> {
+    for i in 0..m.admin_sources.len() {
+        if m.admin_sources[i].0 == key {
+            return .Some((.Admin, m.admin_sources[i].1.clone(), .None))
+        }
+    }
+    for i in 0..m.file_entries.len() {
+        if m.file_entries[i].0 == key {
+            return .Some((.File, m.file_entries[i].1.clone(), .Some(m.file_generation)))
+        }
+    }
+    if m.app_sources.lookup(key) is .Some(row) {
+        return .Some((.App, row.request.clone(), .None))
+    }
+    .None
+}
+
+priv fn PluginSourcesManager.copy_holds(
+    m: PluginSourcesManager,
+    copy_id: str,
+    expected_source: str,
+) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(m.copies_root, copy_id)
+    let pkg = std.path.join(dir, "package")
+    let rec = std.path.join(dir, "copy.json")
+    if !(fs_exists(pkg)) {
+        return false
+    }
+    let .Some(txt) = fs_read_text_opt(rec) else { return false }
+    txt.contains(expected_source)
+}
+
+priv fn PluginSourcesManager.record_is_complete(
+    m: PluginSourcesManager,
+    rec: SourceRecordRow,
+) -> bool needs { std.sys.Fs } {
+    let .Some(art) = rec.running.clone() else { return false }
+    match art {
+        .Dir { path } => {
+            match try std.sys.Fs.stat(path) {
+                .Ok(st) => st.kind == .Dir
+                .Err(_) => false
+            }
+        }
+        .Npm { .. } => match rec.copy_id.clone() {
+            .Some(cid) => m.copy_holds(cid, rec.source)
+            .None => false
+        }
+        .Git { .. } => match rec.copy_id.clone() {
+            .Some(cid) => m.copy_holds(cid, rec.source)
+            .None => false
+        }
+    }
+}
+
+priv fn PluginSourcesManager.case_of_source(
+    m: PluginSourcesManager,
+    key: str,
+    layer: SourceLayer,
+    request: str,
+    rec_opt: Option<SourceRecordRow>,
+) -> (SourceCase, Option<SourceArtifact>) needs { std.sys.Fs } {
+    let approved: Option<SourceArtifact> = m.app_sources.lookup(key).map { move a => a.artifact }
+    let .Some(rec) = rec_opt else {
+        return match approved {
+            .Some(a) => (.Unshadowed, .Some(a))
+            .None => (.Changed, .None)
+        }
+    }
+    if layer == .App && rec.layer == .File && approved.is_some() {
+        return (.Unshadowed, approved)
+    }
+    if rec.layer != layer {
+        return (.Changed, .None)
+    }
+    if rec.request == request && rec.target.is_some() {
+        return (.ExactRecovery, rec.target.clone())
+    }
+    if rec.running_request != .Some(request.clone()) || rec.running.is_none() {
+        return (.Changed, .None)
+    }
+    if m.record_is_complete(rec) {
+        (.Current, .None)
+    } else {
+        (.ExactRecovery, rec.running.clone())
+    }
+}
+
+priv fn PluginSourcesManager.remember_failure(
+    mut m: PluginSourcesManager,
+    key: str,
+    request: str,
+    gen: u64,
+    why: str,
+) -> () needs { std.sys.Fs } {
+    // Never overwrite a failure on a source that currently runs what its list asks.
+    if m.effective_layer_of(key) is .Some((layer, cur_req, cur_gen)) {
+        if m.records.lookup(key) is .Some(rec) {
+            let (sc, _) = m.case_of_source(key, layer, cur_req, .Some(rec))
+            if sc == .Current {
+                return
+            }
+        }
+        // Do not let a failed look at another request replace the listed request's failure.
+        if cur_req != request {
+            return
+        }
+        if cur_gen is .Some(g) && g > gen {
+            return
+        }
+    }
+    if m.failed_memory.lookup(key) is .Some((_, prev_gen, _)) && prev_gen > gen {
+        return
+    }
+    m.failed_memory.insert(key.clone(), (request.clone(), gen, why.clone()))
+    m.last_report_entries.push(PluginSourcesReportEntry {
+        reporter: "pi.plugin-sources",
+        at: "/plugins/sources",
+        status: "not-applied",
+        text: why.clone(),
+    })
+}
+
+priv fn PluginSourcesManager.record_applied_report(mut m: PluginSourcesManager, text: str) -> () {
+    m.last_report_entries.push(PluginSourcesReportEntry {
+        reporter: "pi.plugin-sources",
+        at: "/plugins/sources",
+        status: "applied",
+        text: text.clone(),
+    })
+}
+
+priv fn PluginSourcesManager.check_plugin_clashes(
+    m: PluginSourcesManager,
+    source_link: str,
+    plugins: [StagedPluginInfo],
+) -> Option<str> {
+    for i in 0..plugins.len() {
+        let nm = plugins[i].plugin_name
+        if m.running_plugins.lookup(nm) is .Some(owner_link) && owner_link != source_link {
+            return .Some("\"$nm\" is also claimed by $owner_link")
+        }
+    }
+    .None
+}
+
+/// Stages a folder source (real path, bad path ENOTDIR/ELOOP/regular-file refusal, plugin check).
+pub fn PluginSourcesManager.stage_dir(
+    mut m: PluginSourcesManager,
+    raw: str,
+) -> Result<StagedSource, str> needs { std.sys.Fs } {
+    let raw_path = strip_dir_prefix(raw.trim())
+    let resolved = match try std.sys.Fs.resolve(raw_path) {
+        .Ok(r) => r
+        .Err(e) => {
+            let reason = io_error_reason(e)
+            let msg = "$raw_path: can't be looked at ($reason)"
+            let (key, _, req) = source_request_info(raw)
+            m.remember_failure(key, req, m.file_generation, msg)
+            return .Err(msg)
+        }
+    }
+    let st = match try std.sys.Fs.stat(resolved) {
+        .Ok(s) => s
+        .Err(e) => {
+            let reason = io_error_reason(e)
+            let msg = "$resolved: can't be looked at ($reason)"
+            return .Err(msg)
+        }
+    }
+    if st.kind != .Dir {
+        let msg = "$resolved: is no folder"
+        return .Err(msg)
+    }
+    let key = "dir:$resolved"
+    if !folder_has_plugin_at(resolved) {
+        let msg = "$resolved: holds no plugin (no package.json or facet file at its top or in src/)"
+        m.remember_failure(key, key, m.file_generation, msg)
+        return .Err(msg)
+    }
+    let plugins = read_plugins_in_folder(resolved)
+    let link = source_symlink_name(key)
+    if m.check_plugin_clashes(link, plugins.view_of()) is .Some(clash) {
+        return .Err(clash)
+    }
+    let rev = m.records.lookup(key).map { move r => r.revision } ?? 0u64
+    let gen_opt: Option<u64> = match m.effective_layer_of(key) {
+        .Some((.File, _, g)) => g
+        _ => .None
+    }
+    .Ok(StagedSource {
+        source: key.clone(),
+        label: resolved.clone(),
+        request: key,
+        link,
+        artifact: .Dir { path: resolved.clone() },
+        copy_id: .None,
+        against_revision: rev,
+        against_generation: gen_opt,
+        plugins,
+        preview_digest: folder_preview_digest(resolved),
+    })
+}
+
+/// Stages a git source into a real copy under `plugin-copies/<copy_id>/package/` with `copy.json`.
+pub fn PluginSourcesManager.stage_git(
+    mut m: PluginSourcesManager,
+    source_key: str,
+    ref_name: str,
+    commit: str,
+    version: str,
+    plugins: [StagedPluginInfo],
+    unreachable: bool,
+) -> Result<StagedSource, str> needs { std.sys.Fs } {
+    let request = if ref_name.is_empty() { source_key.clone() } else { "$source_key@$ref_name" }
+    if unreachable {
+        let msg = "$request: remote unreachable"
+        m.remember_failure(source_key, request, m.file_generation, msg)
+        return .Err(msg)
+    }
+    let link = source_symlink_name(source_key)
+    if m.check_plugin_clashes(link, plugins) is .Some(clash) {
+        return .Err(clash)
+    }
+    let copy_id = "copy-${m.next_copy_seq}"
+    m.next_copy_seq += 1u64
+    let copy_dir = std.path.join(m.copies_root, copy_id)
+    let pkg_dir = std.path.join(copy_dir, "package")
+    let _ = (try std.sys.Fs.make_dir_all(pkg_dir)).ok()
+    let art = SourceArtifact.Git {
+        url: source_key.clone(),
+        ref_kind: if ref_name.is_empty() { "head" } else { "branch" },
+        ref_name: ref_name.clone(),
+        commit: commit.clone(),
+    }
+    let copy_json = "{\"source\":\"$source_key\",\"artifact\":{\"kind\":\"git\",\"commit\":\"$commit\",\"version\":\"$version\"}}"
+    let _ = (try std.sys.Fs.write_atomic(std.path.join(copy_dir, "copy.json"), std.bytes.of_str(copy_json).view_of())).ok()
+    let plugs: Vec<StagedPluginInfo> = []
+    for i in 0..plugins.len() {
+        let p = plugins[i].clone()
+        plugs.push(p.clone())
+        let pjson = "{\"name\":\"${p.plugin_name}\",\"version\":\"${p.version}\"}"
+        let _ = (try std.sys.Fs.write_atomic(std.path.join(pkg_dir, "plugin.json"), std.bytes.of_str(pjson).view_of())).ok()
+    }
+    let rev = m.records.lookup(source_key).map { move r => r.revision } ?? 0u64
+    let gen_opt: Option<u64> = match m.effective_layer_of(source_key) {
+        .Some((.File, _, g)) => g
+        _ => .None
+    }
+    .Ok(StagedSource {
+        source: source_key.clone(),
+        label: request.clone(),
+        request,
+        link,
+        artifact: art,
+        copy_id: .Some(copy_id),
+        against_revision: rev,
+        against_generation: gen_opt,
+        plugins: plugs,
+    })
+}
+
+pub fn PluginSourcesManager.discard_copy(m: PluginSourcesManager, staged: StagedSource) -> () needs { std.sys.Fs } {
+    if staged.copy_id.clone() is .Some(cid) {
+        let _ = (try std.sys.Fs.remove_tree(std.path.join(m.copies_root, cid))).ok()
+    }
+}
+
+priv fn PluginSourcesManager.staged_target(m: PluginSourcesManager, staged: StagedSource) -> str {
+    match staged.artifact.clone() {
+        .Dir { path } => path
+        .Npm { .. } => std.path.join(std.path.join(m.copies_root, staged.copy_id.clone() ?? ""), "package")
+        .Git { .. } => std.path.join(std.path.join(m.copies_root, staged.copy_id.clone() ?? ""), "package")
+    }
+}
+
+/// Flips `plugin-sources/<link>` atomically; refuses to overwrite a regular non-symlink file.
+priv fn PluginSourcesManager.flip_link(m: PluginSourcesManager, link: str, target: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dest = std.path.join(m.sources_root, link)
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) {
+        if st.kind != .Symlink {
+            return .Err("refusing to replace non-symlink at $link")
+        }
+        let _ = (try std.sys.Fs.remove(dest)).ok()
+    }
+    match try std.sys.Fs.symlink(target, dest) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("symlink failed: ${io_error_reason(e)}")
+    }
+}
+
+priv fn PluginSourcesManager.unlink_source(m: PluginSourcesManager, link: str) -> () needs { std.sys.Fs } {
+    let dest = std.path.join(m.sources_root, link)
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) {
+        if st.kind == .Symlink {
+            let _ = (try std.sys.Fs.remove(dest)).ok()
+        }
+    }
+}
+
+priv fn PluginSourcesManager.clear_link_plugins(mut m: PluginSourcesManager, link: str) -> () {
+    let keys = m.running_plugins.keys_view().to_vec()
+    for i in 0..keys.len() {
+        if (m.running_plugins.lookup(keys[i]) ?? "") == link {
+            let _ = m.running_plugins.remove(keys[i])
+        }
+    }
+}
+
+priv fn PluginSourcesManager.set_link_plugins(mut m: PluginSourcesManager, link: str, plugins: [StagedPluginInfo]) -> () {
+    m.clear_link_plugins(link)
+    for i in 0..plugins.len() {
+        m.running_plugins.insert(plugins[i].plugin_name.clone(), link.clone())
+    }
+}
+
+priv fn PluginSourcesManager.apply_single(
+    mut m: PluginSourcesManager,
+    change: SourceChangeKind,
+) -> (SourceChangeResult, bool) needs { std.sys.Fs } {
+    match change {
+        .Add { staged, .. } => {
+            let key = staged.source.clone()
+            let label = staged.label.clone()
+            if m.effective_layer_of(key).is_some() {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label is listed already" } }, false)
+            }
+            if staged.copy_id.is_none() {
+                if staged.artifact.clone() is .Dir { path } {
+                    if folder_preview_digest(path) != staged.preview_digest {
+                        return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label: the source changed since you looked: look it up again" } }, false)
+                    }
+                }
+            } else if staged.copy_id.clone() is .Some(cid) {
+                if !m.copy_holds(cid, key) {
+                    return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label: its copy is gone: look it up again" } }, false)
+                }
+                if m.force_dep_fail_copy == .Some(cid) {
+                    m.force_dep_fail_copy = .None
+                    m.remember_failure(key, staged.request, m.file_generation, "dependency install failed")
+                    m.discard_copy(staged)
+                    return (SourceChangeResult { source: key, label, outcome: .Failed { why: "dependency install failed" } }, false)
+                }
+            }
+            if m.check_plugin_clashes(staged.link, staged.plugins.view_of()) is .Some(clash) {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: clash } }, false)
+            }
+            let target = m.staged_target(staged)
+            let rev = (m.source_revisions.lookup(key) ?? (m.records.lookup(key).map { move r => r.revision } ?? 0u64)) + 1u64
+            m.source_revisions.insert(key.clone(), rev)
+            let art = staged.artifact.clone()
+            let app_row = AppSourceRow {
+                source: key.clone(),
+                request: staged.request.clone(),
+                artifact: art.clone(),
+                added_at: m.now_ms,
+            }
+            m.app_sources.insert(key.clone(), app_row)
+            let rec = SourceRecordRow {
+                source: key.clone(),
+                layer: .App,
+                request: staged.request.clone(),
+                revision: rev,
+                running: .Some(art.clone()),
+                running_request: .Some(staged.request.clone()),
+                copy_id: staged.copy_id.clone(),
+                published_at: m.now_ms,
+            }
+            let outcome = match m.flip_link(staged.link, target) {
+                .Ok(_) => {
+                    m.set_link_plugins(staged.link, staged.plugins.view_of())
+                    let _ = m.failed_memory.remove(key)
+                    SourceOutcome.Installed { artifact: art }
+                }
+                .Err(why) => {
+                    rec.running = .None
+                    rec.running_request = .None
+                    rec.copy_id = .None
+                    rec.target = .Some(art)
+                    rec.target_copy_id = staged.copy_id.clone()
+                    rec.pending = "install"
+                    rec.pending_why = .Some(why.clone())
+                    SourceOutcome.Pending { why }
+                }
+            }
+            m.records.insert(key.clone(), rec)
+            (SourceChangeResult { source: key, label, outcome }, true)
+        }
+        .Update { staged } => {
+            let key = staged.source.clone()
+            let label = staged.label.clone()
+            let .Some((layer, cur_req, cur_gen)) = m.effective_layer_of(key) else {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label is no longer listed: look it up again" } }, false)
+            }
+            let before_opt = m.records.lookup(key)
+            let cur_rev = before_opt.clone().map { move r => r.revision } ?? 0u64
+            if staged.against_revision != cur_rev {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label changed since it was looked at: look it up again" } }, false)
+            }
+            if staged.against_generation != cur_gen {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label: pi.json changed since it was looked at" } }, false)
+            }
+            if staged.request != cur_req {
+                m.discard_copy(staged)
+                return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label's request changed since it was looked at" } }, false)
+            }
+            if staged.copy_id.clone() is .Some(cid) {
+                if !m.copy_holds(cid, key) {
+                    return (SourceChangeResult { source: key, label, outcome: .Refused { why: "$label: its copy is gone: look it up again" } }, false)
+                }
+                if m.force_dep_fail_copy == .Some(cid) {
+                    m.force_dep_fail_copy = .None
+                    m.remember_failure(key, staged.request, m.file_generation, "dependency install failed")
+                    m.discard_copy(staged)
+                    return (SourceChangeResult { source: key, label, outcome: .Failed { why: "dependency install failed" } }, false)
+                }
+            }
+            let boundary: Vec<(str, str)> = []
+            if before_opt.clone() is .Some(prev) {
+                if prev.copy_id.clone() is .Some(old_cid) {
+                    let pj = std.path.join(std.path.join(m.copies_root, old_cid), "package/plugin.json")
+                    if fs_read_text_opt(pj) is .Some(ptxt) {
+                        let pn = extract_json_str(ptxt, "name") ?? ""
+                        let pv = extract_json_str(ptxt, "version") ?? "1.0.0"
+                        if !pn.is_empty() {
+                            boundary.push((pn, pv))
+                        }
+                    }
+                }
+            }
+            let target = m.staged_target(staged)
+            let art = staged.artifact.clone()
+            let prev_running = rec_running(before_opt.clone())
+            let next_rev = (m.source_revisions.lookup(key) ?? cur_rev) + 1u64
+            m.source_revisions.insert(key.clone(), next_rev)
+            let flip_res = m.flip_link(staged.link, target)
+            match flip_res {
+                .Ok(_) => {
+                    let layer_is_app = layer == .App
+                    let rec = SourceRecordRow {
+                        source: key.clone(),
+                        layer,
+                        request: staged.request.clone(),
+                        revision: next_rev,
+                        running: .Some(art.clone()),
+                        running_request: .Some(staged.request.clone()),
+                        copy_id: staged.copy_id.clone(),
+                        published_at: m.now_ms,
+                        boundary,
+                    }
+                    m.records.insert(key.clone(), rec)
+                    if layer_is_app {
+                        let added = m.app_sources.lookup(key).map { move a => a.added_at } ?? m.now_ms
+                        m.app_sources.insert(key.clone(), AppSourceRow { source: key.clone(), request: staged.request.clone(), artifact: art.clone(), added_at: added })
+                    }
+                    m.set_link_plugins(staged.link, staged.plugins.view_of())
+                    let _ = m.failed_memory.remove(key)
+            let out = match prev_running {
+                .Some(from) => SourceOutcome.Updated { from, to: art }
+                .None => SourceOutcome.Installed { artifact: art }
+            }
+                    (SourceChangeResult { source: key, label, outcome: out }, true)
+                }
+                .Err(why) => {
+                    let rec = SourceRecordRow {
+                        source: key.clone(),
+                        layer,
+                        request: staged.request.clone(),
+                        revision: next_rev,
+                        running: prev_running,
+                        running_request: rec_running_request(before_opt.clone()),
+                        copy_id: rec_copy_id(before_opt.clone()),
+                        target: .Some(art),
+                        target_copy_id: staged.copy_id.clone(),
+                        pending: "install",
+                        pending_why: .Some(why.clone()),
+                        published_at: m.now_ms,
+                        boundary,
+                    }
+                    m.records.insert(key.clone(), rec)
+                    (SourceChangeResult { source: key, label, outcome: .Pending { why } }, true)
+                }
+            }
+        }
+        .Remove { source, revision } => {
+            let .Some((layer, _, _)) = m.effective_layer_of(source) else {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source is no app source" } }, false)
+            }
+            if layer != .App {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source is not an app source" } }, false)
+            }
+            let cur_rev = m.records.lookup(source).map { move r => r.revision } ?? 0u64
+            if cur_rev != revision {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source changed since it was looked at: look it up again" } }, false)
+            }
+            let link = source_symlink_name(source)
+            m.unlink_source(link)
+            m.clear_link_plugins(link)
+            let _ = m.app_sources.remove(source)
+            let _ = m.records.remove(source)
+            m.source_revisions.insert(source.clone(), cur_rev + 1u64)
+            (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Removed }, true)
+        }
+        .Follow { source, revision, staged } => {
+            let link = source_symlink_name(source)
+            let eff = m.effective_layer_of(source)
+            let before_opt = m.records.lookup(source)
+            if eff.is_none() {
+                if staged is .Some(st) {
+                    m.discard_copy(st)
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source is no longer listed: look it up again" } }, false)
+                }
+                let .Some(before) = before_opt else {
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source is no longer listed" } }, false)
+                }
+                if before.revision != revision {
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source changed since it was looked at: look it up again" } }, false)
+                }
+                m.unlink_source(link)
+                m.clear_link_plugins(link)
+                let _ = m.records.remove(source)
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Removed }, true)
+            }
+            let .Some((layer, cur_req, cur_gen)) = eff else {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "unreachable" } }, false)
+            }
+            let cur_rev = before_opt.clone().map { move r => r.revision } ?? 0u64
+            if cur_rev != revision {
+                if staged is .Some(st) { m.discard_copy(st) }
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source changed since it was looked at: look it up again" } }, false)
+            }
+            if staged is .Some(st) {
+                if st.against_revision != cur_rev {
+                    m.discard_copy(st)
+                    return (SourceChangeResult { source: source.clone(), label: st.label.clone(), outcome: .Refused { why: "${st.label} changed since it was looked at" } }, false)
+                }
+                if st.against_generation != cur_gen {
+                    m.discard_copy(st)
+                    return (SourceChangeResult { source: source.clone(), label: st.label.clone(), outcome: .Refused { why: "${st.label}: pi.json changed since it was looked at" } }, false)
+                }
+                let (sc, _) = m.case_of_source(source, layer, cur_req, before_opt.clone())
+                if sc == .Current {
+                    m.discard_copy(st)
+                    return (SourceChangeResult { source: source.clone(), label: st.label.clone(), outcome: .Refused { why: "${st.label} is current already: nothing to follow" } }, false)
+                }
+                if st.copy_id.clone() is .Some(cid) && m.force_dep_fail_copy == .Some(cid) {
+                    m.force_dep_fail_copy = .None
+                    m.remember_failure(source, st.request, m.file_generation, "dependency install failed")
+                    m.discard_copy(st)
+                    return (SourceChangeResult { source: source.clone(), label: st.label.clone(), outcome: .Failed { why: "dependency install failed" } }, false)
+                }
+                let target = m.staged_target(st)
+                let art = st.artifact.clone()
+                let _ = m.flip_link(link, target)
+                m.set_link_plugins(link, st.plugins.view_of())
+                let prev_running = rec_running(before_opt.clone())
+                let layer_is_file = layer == .File
+                m.records.insert(source.clone(), SourceRecordRow {
+                    source: source.clone(),
+                    layer,
+                    request: st.request.clone(),
+                    revision: cur_rev + 1u64,
+                    running: .Some(art.clone()),
+                    running_request: .Some(st.request.clone()),
+                    copy_id: st.copy_id.clone(),
+                    published_at: m.now_ms,
+                })
+                if layer_is_file {
+                    m.record_applied_report("$source applied")
+                }
+                let _ = m.failed_memory.remove(source)
+                let out = match prev_running {
+                    .Some(_) => SourceOutcome.Retried { artifact: .Some(art) }
+                    .None => SourceOutcome.Installed { artifact: art }
+                }
+                return (SourceChangeResult { source: source.clone(), label: st.label.clone(), outcome: out }, true)
+            }
+            // Follow without a stage.
+            let .Some(before) = before_opt else {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source has nothing fetched to link" } }, false)
+            }
+            let (sc, wanted) = m.case_of_source(source, layer, cur_req, .Some(before.clone()))
+            if before.pending == "install" && before.target.is_some() {
+                if before.layer != layer || before.request != cur_req {
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source's pending change no longer stands: look it up again" } }, false)
+                }
+                let target_art = before.target.clone() ?? SourceArtifact.Dir { path: "" }
+                let tcopy = before.target_copy_id.clone()
+                let link_target = match target_art.clone() {
+                    .Dir { path } => {
+                        if !fs_exists(path) {
+                            return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source: folder is gone" } }, false)
+                        }
+                        path
+                    }
+                    _ => {
+                        let cid = tcopy.clone() ?? ""
+                        if !m.copy_holds(cid, source) {
+                            return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source: copy is gone: retry fetches it" } }, false)
+                        }
+                        std.path.join(std.path.join(m.copies_root, cid), "package")
+                    }
+                }
+                let _ = m.flip_link(link, link_target)
+                before.running = .Some(target_art.clone())
+                before.running_request = .Some(before.request.clone())
+                before.copy_id = tcopy
+                before.target = .None
+                before.target_copy_id = .None
+                before.pending = "none"
+                before.pending_why = .None
+                before.revision += 1u64
+                m.records.insert(source.clone(), before)
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Retried { artifact: .Some(target_art) } }, true)
+            }
+            if sc == .Unshadowed {
+                if wanted is .Some(approved) {
+                    let approved_ok = match approved.clone() {
+                        .Dir { path } => fs_exists(path)
+                        _ => false
+                    }
+                    if !approved_ok {
+                        // Stop the file's copy and record exact_recovery targeting the approved artifact.
+                        m.unlink_source(link)
+                        m.clear_link_plugins(link)
+                        before.layer = layer
+                        before.request = cur_req
+                        before.running = .None
+                        before.running_request = .None
+                        before.copy_id = .None
+                        before.target = .Some(approved.clone())
+                        before.target_copy_id = .None
+                        before.pending = "none"
+                        before.revision += 1u64
+                        m.records.insert(source.clone(), before)
+                        return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Pending { why: "the file's copy stopped; ${approved.shown_version()} is fetched by a retry" } }, true)
+                    }
+                }
+            }
+            if sc == .ExactRecovery {
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source: copy is gone: retry fetches it" } }, false)
+            }
+            if sc == .Current {
+                // Verify target still exists before claiming no-op.
+                if !m.record_is_complete(before.clone()) {
+                    m.remember_failure(source, cur_req, m.file_generation, "$source: folder is gone")
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source: folder is gone" } }, false)
+                }
+                return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Retried { artifact: .None } }, false)
+            }
+            // Running folder vanished and link removed.
+            if before.running.clone() is .Some(.Dir { path }) {
+                if !fs_exists(path) {
+                    m.remember_failure(source, cur_req, m.file_generation, "$source: folder is gone")
+                    return (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source: folder is gone" } }, false)
+                }
+            }
+            (SourceChangeResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source has nothing fetched to link" } }, false)
+        }
+    }
+}
+
+priv fn source_of_change(change: SourceChangeKind) -> str {
+    match change {
+        .Add { staged, .. } => staged.source.clone()
+        .Update { staged } => staged.source.clone()
+        .Remove { source, .. } => source.clone()
+        .Follow { source, .. } => source.clone()
+    }
+}
+
+priv fn staged_of_change(change: SourceChangeKind) -> Option<StagedSource> {
+    match change {
+        .Add { staged, .. } => .Some(staged.clone())
+        .Update { staged } => .Some(staged.clone())
+        .Remove { .. } => .None
+        .Follow { staged, .. } => staged.clone()
+    }
+}
+
+/// Submits a batch of source changes against one snapshot.
+/// Matches upstream: duplicate source in one batch refuses the second entry (listed first).
+pub fn PluginSourcesManager.submit_batch(
+    mut m: PluginSourcesManager,
+    changes: [SourceChangeKind],
+    aborted_before_turn: bool,
+) -> Result<SourceSubmitResult, str> needs { std.sys.Fs } {
+    if aborted_before_turn {
+        for i in 0..changes.len() {
+            if staged_of_change(changes[i]) is .Some(st) {
+                m.discard_copy(st)
+            }
+        }
+        return .Err("the caller left")
+    }
+    if m.pending_fence_generation is .Some(fence_gen) {
+        m.pending_fence_generation = .None
+        if fence_gen != m.file_generation {
+            let refused: Vec<SourceChangeResult> = []
+            for i in 0..changes.len() {
+                if staged_of_change(changes[i]) is .Some(st) {
+                    m.discard_copy(st)
+                }
+                let src = source_of_change(changes[i])
+                refused.push(SourceChangeResult { source: src.clone(), label: src, outcome: .Refused { why: "pi.json changed during batch" } })
+            }
+            return .Ok(SourceSubmitResult { changes: refused, rollout: .None, restart_needed: false })
+        }
+    }
+    // Check duplicates first: mark second occurrence as refused, keep first occurrence winning.
+    let seen: Set<str> = Set.new()
+    let dup_indices: Set<u64> = Set.new()
+    let results: Vec<SourceChangeResult> = []
+    for i in 0..changes.len() {
+        let src = source_of_change(changes[i])
+        if seen.contains(src) {
+            let _ = dup_indices.insert(i)
+            results.push(SourceChangeResult { source: src.clone(), label: src, outcome: .Refused { why: "listed twice in one batch" } })
+        } else {
+            let _ = seen.insert(src)
+        }
+    }
+    let any_link_changed = false
+    let any_no_op = false
+    for i in 0..changes.len() {
+        if dup_indices.contains(i) { continue }
+        let (res, changed) = m.apply_single(changes[i])
+        if changed { any_link_changed = true }
+        if res.outcome is .Retried { artifact: .None } { any_no_op = true }
+        results.push(res)
+    }
+    let rollout = if any_link_changed {
+        SourceRolloutStatus.Applied { has_record: true }
+    } else if any_no_op {
+        SourceRolloutStatus.Applied { has_record: false }
+    } else {
+        SourceRolloutStatus.None
+    }
+    .Ok(SourceSubmitResult { changes: results, rollout, restart_needed: false })
+}
+
+/// Startup recovery: reconciles `pi.json`, sweeps unreferenced copies, relinks lost links,
+/// and removes links whose backing folder is gone.
+pub fn PluginSourcesManager.startup(mut m: PluginSourcesManager, cancel_now: bool) -> () needs { std.sys.Fs } {
+    if cancel_now {
+        m.startup_cancelled = true
+        return
+    }
+    m.reconcile_pi_json()
+    let referenced: Set<str> = Set.new()
+    let keys = m.records.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(rec) = m.records.lookup(key) else { continue }
+        if rec.copy_id.clone() is .Some(cid) {
+            let _ = referenced.insert(cid)
+        }
+        if rec.target_copy_id.clone() is .Some(tcid) {
+            let _ = referenced.insert(tcid)
+        }
+        let link = source_symlink_name(key)
+        let link_path = std.path.join(m.sources_root, link)
+        if rec.running.clone() is .Some(art) {
+            let target = match art {
+                .Dir { path } => path
+                _ => std.path.join(std.path.join(m.copies_root, rec.copy_id.clone() ?? ""), "package")
+            }
+            if fs_exists(target) {
+                if !(fs_exists(link_path)) {
+                    let _ = m.flip_link(link, target)
+                }
+            } else {
+                m.unlink_source(link)
+            }
+        }
+    }
+    // Sweep unreferenced copies.
+    if (try std.sys.Fs.list(m.copies_root)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if !referenced.contains(nm) {
+                let _ = (try std.sys.Fs.remove_tree(std.path.join(m.copies_root, nm))).ok()
+            }
+        }
+    }
+}
+
+pub fn PluginSourcesManager.mark_deps_changed(mut m: PluginSourcesManager, key: str) -> () {
+    let _ = m.deps_changed.insert(key.clone())
+}
+
+pub fn PluginSourcesManager.apply_accept_deps(mut m: PluginSourcesManager) -> () {
+    m.deps_changed = Set.new()
+}
+
+pub fn PluginSourcesManager.list(m: PluginSourcesManager) -> Vec<SourceViewRow> needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for i in 0..m.admin_sources.len() {
+        let k = m.admin_sources[i].0
+        if !str_in(keys.view_of(), k) { keys.push(k.clone()) }
+    }
+    for i in 0..m.file_entries.len() {
+        let k = m.file_entries[i].0
+        if !str_in(keys.view_of(), k) { keys.push(k.clone()) }
+    }
+    let app_keys = m.app_sources.keys_view()
+    for i in 0..app_keys.len() {
+        if !str_in(keys.view_of(), app_keys[i]) { keys.push(app_keys[i].clone()) }
+    }
+    let rec_keys = m.records.keys_view()
+    for i in 0..rec_keys.len() {
+        if !str_in(keys.view_of(), rec_keys[i]) { keys.push(rec_keys[i].clone()) }
+    }
+    let out: Vec<SourceViewRow> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let link = source_symlink_name(key)
+        let rec_opt = m.records.lookup(key)
+        let eff = m.effective_layer_of(key)
+        match eff {
+            .None => {
+                if rec_opt is .Some(rec) {
+                    out.push(SourceViewRow {
+                        source: key.clone(),
+                        label: key.clone(),
+                        request: rec.request.clone(),
+                        layer: rec.layer.clone(),
+                        link,
+                        source_case: .Dropped,
+                        state: .Ready,
+                        revision: rec.revision,
+                        running: rec.running.clone(),
+                        wanted: .None,
+                        pending: if rec.pending == "none" { .None } else { .Some(rec.pending.clone()) },
+                        boundary: rec.boundary.clone(),
+                    })
+                }
+            }
+            .Some((layer, req, _)) => {
+                let (sc, wanted) = m.case_of_source(key, layer.clone(), req.clone(), rec_opt.clone())
+                let state: ListedSourceState = if m.deps_changed.contains(key) {
+                    .DepsChanged { next: "apply" }
+                } else if m.failed_memory.lookup(key) is .Some((f_req, _, f_why)) && f_req == req && sc != .Current {
+                    .Failed { why: f_why }
+                } else if sc == .ExactRecovery {
+                    let run_art: Option<SourceArtifact> = rec_running(rec_opt.clone())
+                    if run_art is .Some(.Dir { .. }) {
+                        .Missing
+                    } else {
+                        .Ready
+                    }
+                } else {
+                    .Ready
+                }
+                let rev = rec_opt.clone().map { move r => r.revision } ?? 0u64
+                let run = rec_running(rec_opt.clone())
+                let pend: Option<str> = match rec_opt.clone() {
+                    .Some(r) if r.pending != "none" => .Some(r.pending.clone())
+                    _ => .None
+                }
+                let bnd = rec_opt.map { move r => r.boundary } ?? []
+                out.push(SourceViewRow {
+                    source: key.clone(),
+                    label: key.clone(),
+                    request: req,
+                    layer,
+                    link,
+                    source_case: sc,
+                    state,
+                    revision: rev,
+                    running: run,
+                    wanted,
+                    pending: pend,
+                    boundary: bnd,
+                })
+            }
+        }
+    }
+    out
+}

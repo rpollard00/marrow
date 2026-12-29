@@ -201,6 +201,9 @@ pub struct WorkerProcessModel {
     pub grace_armed: bool = false
     pub grace_deadline_ms: Option<u64> = .None
     pub killed: bool = false
+    pub exited_awaiting_drain: bool = false
+    pub pending_exit_code: Option<i32> = .None
+    pub pending_exit_signal: Option<str> = .None
     pub queued_reloads: Vec<QueuedReload> = []
     pub reload_seq: u64 = 0u64
     pub excluded_updates_sent: u64 = 0u64
@@ -377,7 +380,7 @@ pub fn WorkerProcessModel.ending_reload(mut w: WorkerProcessModel, reload_id: u6
 }
 
 pub fn WorkerProcessModel.stop(mut w: WorkerProcessModel, now_ms: u64) -> () {
-    if w.exit.is_some() || w.status == .Stopping {
+    if w.exit.is_some() || w.exited_awaiting_drain || w.status == .Stopping {
         return
     }
     w.status = .Stopping
@@ -393,7 +396,7 @@ pub fn WorkerProcessModel.on_link_gone(
     server_closing: bool,
     now_ms: u64,
 ) -> () {
-    if w.exit.is_some() {
+    if w.exit.is_some() || w.exited_awaiting_drain {
         return
     }
     if by_server && server_closing {
@@ -714,13 +717,126 @@ pub fn LocalRunnerModel.pids(r: LocalRunnerModel) -> Vec<u64> {
     for i in 0..keys.len() {
         if r.queues.lookup(keys[i]) is .Some(q) {
             if q.worker.clone() is .Some(w) {
-                if w.is_alive() {
+                if w.is_alive() && !w.exited_awaiting_drain {
                     out.push(w.pid)
                 }
             }
         }
     }
     out
+}
+
+/// Marks a worker as having exited at the OS level while waiting for the server store to settle:
+/// PID disappears from `pids()`, link closes, and a subsequent `stop_session` arms no kill.
+pub fn LocalRunnerModel.on_worker_exit_pending_drain(
+    mut r: LocalRunnerModel,
+    session: str,
+    code: Option<i32>,
+    signal: Option<str>,
+) -> bool {
+    let .Some(q) = r.queues.lookup(session.clone()) else { return false }
+    let .Some(w) = q.worker.clone() else { return false }
+    w.exited_awaiting_drain = true
+    w.pending_exit_code = code
+    w.pending_exit_signal = signal.clone()
+    w.status = .Stopping
+    w.grace_armed = false
+    w.grace_deadline_ms = .None
+    q.worker = .Some(w)
+    r.queues.insert(session.clone(), q)
+    true
+}
+
+/// Settles a pending worker exit once the server's store has drained.
+pub fn LocalRunnerModel.settle_store_exit(
+    mut r: LocalRunnerModel,
+    session: str,
+    now_ms: u64,
+) -> Option<WorkerExit> {
+    let .Some(q) = r.queues.lookup(session.clone()) else { return .None }
+    let .Some(w) = q.worker.clone() else { return .None }
+    if !w.exited_awaiting_drain {
+        return .None
+    }
+    let code = w.pending_exit_code
+    let sig = w.pending_exit_signal.clone()
+    .Some(r.record_worker_exit(session, code, sig, now_ms))
+}
+
+/// Refuses a worker link before `ready` (session stopped while starting): clean stop, no failure.
+pub fn LocalRunnerModel.refuse_link(mut r: LocalRunnerModel, session: str, now_ms: u64) -> () {
+    let .Some(q) = r.queues.lookup(session.clone()) else { return }
+    if q.worker.clone() is .Some(w) {
+        w.stop(now_ms)
+        q.worker = .Some(w)
+        r.queues.insert(session.clone(), q)
+    }
+    let _ = r.record_worker_exit(session, .Some(0), .None, now_ms)
+}
+
+/// Models a server link close after the start's context ended (clean stop, starting or running).
+pub fn LocalRunnerModel.on_link_closed_after_start_ended(
+    mut r: LocalRunnerModel,
+    session: str,
+    now_ms: u64,
+) -> () {
+    let .Some(q) = r.queues.lookup(session.clone()) else { return }
+    if q.worker.clone() is .Some(w) {
+        w.status = .Stopping
+        if !w.grace_armed {
+            w.grace_armed = true
+            w.grace_deadline_ms = .Some(now_ms + WORKER_GRACE_MS)
+        }
+        q.worker = .Some(w)
+        r.queues.insert(session.clone(), q)
+    }
+}
+
+/// Models `stop()` arriving after the server already closed the link: converts the grace kill
+/// into a clean stop so the worker's exit records no failure.
+pub fn LocalRunnerModel.stop_after_server_link_close(
+    mut r: LocalRunnerModel,
+    session: str,
+    now_ms: u64,
+) -> () {
+    let .Some(q) = r.queues.lookup(session.clone()) else { return }
+    if q.worker.clone() is .Some(w) {
+        w.status = .Stopping
+        w.lost_by = .None
+        w.lost_decided = false
+        if !w.grace_armed {
+            w.grace_armed = true
+            w.grace_deadline_ms = .Some(now_ms + WORKER_GRACE_MS)
+        }
+        q.worker = .Some(w)
+        r.queues.insert(session.clone(), q)
+    }
+}
+
+/// Models `worker-cache.ts` compile cache directory inside the Pi's cache directory.
+pub fn worker_compile_cache_dir(cache_dir: str) -> str {
+    std.path.join(cache_dir, "workers")
+}
+
+/// Models real worker shutdown sequencing: host close runs, store ALWAYS closes even when
+/// host close fails, and forced exit before `GRACE_MS` records a crash.
+pub fn simulate_worker_close_step(
+    host_close_ok: bool,
+    forced_exit_hit: bool,
+    join_in_progress: bool,
+) -> (bool, bool, WorkerExit) {
+    if join_in_progress {
+        // An end during a reload's Durable close waits for the join past forced exit & idle time.
+        return (true, true, .Clean)
+    }
+    let store_closed = true
+    if forced_exit_hit {
+        return (store_closed, false, .Crash { reason: "exited (code 1)" })
+    }
+    if !host_close_ok {
+        return (store_closed, false, .Crash { reason: "exited (code 1)" })
+    }
+    (store_closed, true, .Clean)
 }
 
 priv fn runner_owned_keys(r: LocalRunnerModel) -> Vec<str> {
@@ -757,6 +873,21 @@ pub fn LocalRunnerModel.states(r: LocalRunnerModel) -> Vec<WorkerStateView> {
 
 pub fn LocalRunnerModel.begin_close(mut r: LocalRunnerModel) -> () {
     r.closing = true
+    let keys = runner_owned_keys(r)
+    for i in 0..keys.len() {
+        let s = keys[i].clone()
+        if r.queues.lookup(s.clone()) is .Some(q) {
+            if q.worker.clone() is .Some(w) {
+                if w.status != .Exited {
+                    w.status = .Stopping
+                    w.lost_by = .None
+                    w.lost_decided = false
+                    q.worker = .Some(w)
+                    r.queues.insert(s, q)
+                }
+            }
+        }
+    }
 }
 
 pub fn LocalRunnerModel.close(mut r: LocalRunnerModel, now_ms: u64) -> () {

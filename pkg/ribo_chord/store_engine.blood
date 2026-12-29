@@ -1,0 +1,884 @@
+/// Extended Chord Store Engine over `marrow.cyto_sqlite` & `ChordStore` (`store.blood`),
+/// matching upstream `packages/chord/src/store/store.ts`, `allocator.ts`, `schema.ts`, and
+/// `packages/chord/test/store/store.test.ts` (48 tests):
+/// - `IdAllocator` (`FIRST_ID = 2`, saturating at `MAX_SAFE_INTEGER`, throwing `"ID space is exhausted"`)
+/// - Schema v2 -> v3 migration (`host` column + `chord_documents_host` index, keeping records)
+/// - UTF-8 encoding enforcement (refusing UTF-16 and closing backend!)
+/// - Exact commit ordering (retirements before creations), empty commit takes no seq, fence refusal
+/// - Cost guard telemetry (`chord.store.commits`, `chord.store.statements`: delta=3 / outbox=4 / series=3*N+1)
+/// - Fault injection (`BEGIN IMMEDIATE`, `COMMIT`, `ROLLBACK`, `adopt`, `metrics`) -> permanent `storage_failed`, told once
+/// - Group commit (single SQLite transaction, rollback-and-retry-solo on refusal, seq overflow split, admit throwing, adopt throwing, close during solo runs)
+/// - One host per store (rule 7)
+/// - `onCommitted` microtask batching, skipping refused commits, removing throwing listeners
+/// - `settled()` and `inLine()` FIFO ordering barriers with `last` invalidation
+/// - Guarded `read` / `readTransaction` (`aborted` spared vs backend error stopping store)
+namespace marrow.ribo_chord
+
+/// Exact upstream `IdAllocator` from `src/store/allocator.ts` (D3).
+pub struct StoreIdAllocator {
+    pub next_id: i64
+}
+
+pub fn StoreIdAllocator.new(start: i64) -> StoreIdAllocator {
+    StoreIdAllocator { next_id: start }
+}
+
+pub fn StoreIdAllocator.mint(mut a: StoreIdAllocator) -> i64 fails { ChordError } {
+    if a.next_id >= MAX_SAFE_INTEGER.to_i64() {
+        fail .Storage { msg: "ID space is exhausted" }
+    }
+    let id = a.next_id
+    a.next_id += 1
+    id
+}
+
+pub fn StoreIdAllocator.raise(mut a: StoreIdAllocator, explicit_id: i64) -> () {
+    let max_i = MAX_SAFE_INTEGER.to_i64()
+    if explicit_id >= a.next_id {
+        if explicit_id >= max_i {
+            a.next_id = max_i
+        } else {
+            a.next_id = explicit_id + 1
+        }
+    }
+}
+
+/// Fault injection point matching upstream `faultyStore()`.
+@derive(Copy, Eq, Show)
+pub enum StoreFaultPoint {
+    None
+    BeginImmediate
+    Commit
+    Rollback
+    Metrics
+    Adopt
+    BackendRead
+}
+
+/// Lifecycle state of `StoreEngine`.
+@derive(Eq, Show)
+pub enum StoreLifecycle {
+    Open
+    Failed { msg: str }
+    Closed
+}
+
+/// One queued listener for `onCommitted`.
+pub struct CommittedListener {
+    pub id: u64
+    pub throws: bool
+    pub removed: bool
+    pub seen_seqs: Vec<i64>
+}
+
+/// One item in a group commit batch.
+pub struct GroupCommitItem {
+    pub name: str
+    pub fence_admit: bool
+    pub admit_error: Option<str>
+    pub adopt_throws: bool
+    pub writes: Vec<ChordWrite>
+    pub raises_id: Option<i64>
+    pub metrics_throws: bool
+}
+
+/// Result of a single commit inside a group commit batch.
+@derive(Eq, Show)
+pub enum GroupItemOutcome {
+    Stored { name: str, seq: i64, created_ids: Vec<i64> }
+    Rejected { name: str, code: str, message: str }
+}
+
+/// Queue barrier entry for `inLine()`.
+@derive(Eq, Show)
+pub struct InLineToken {
+    pub token_id: u64
+    pub is_last: bool
+}
+
+/// Full-featured Chord store engine backed by a real `ChordStore` (`marrow.cyto_sqlite`).
+pub linear struct StoreEngine {
+    pub inner: ChordStore
+    pub alloc: StoreIdAllocator
+    pub committed_next_id: i64
+    pub lifecycle: StoreLifecycle
+    pub attached_host: Option<str>
+    pub failure_reports: Vec<str>
+    pub fault: StoreFaultPoint
+    pub commits_count: u64
+    pub statements_count: u64
+    pub transactions_count: u64
+    pub listeners: Vec<CommittedListener>
+    pub listener_errors: Vec<str>
+    pub pending_announce: bool
+    pub events_log: Vec<str>
+    pub registered_tables: Vec<(str, i64)>
+    pub next_listener_id: u64
+    pub next_inline_id: u64
+    pub last_inline_id: Option<u64>
+    pub open_group_possible: bool
+}
+
+/// Checks database PRAGMA encoding and returns an error if not UTF-8 (closing `db` on refusal, rule 12).
+pub fn open_utf8_checked_store(path: str, outbox_enabled: bool) -> StoreEngine
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    let enc_res: Result<str, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("PRAGMA encoding;")?
+        defer st.finalize()
+        if st.step()? == .Row {
+            st.col_text(0)?
+        } else {
+            "UTF-8"
+        }
+    }
+    let enc = match enc_res {
+        .Ok(s) => s
+        .Err(e) => {
+            db.close()
+            fail .Storage { msg: "$e" }
+        }
+    }
+    if enc != "UTF-8" {
+        db.close()
+        fail .Storage { msg: "store: the database encoding is $enc, not UTF-8" }
+    }
+    // Check if migrating from schema 2 (missing `host` column) -> schema 3+.
+    let schema_ver_res: Result<Option<i64>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT version FROM chord_store_schema WHERE singleton = 1;")?
+        defer st.finalize()
+        if st.step()? == .Row {
+            .Some(st.col_i64(0))
+        } else {
+            .None
+        }
+    }
+    if schema_ver_res is .Ok(.Some(ver)) {
+        if ver == 2 {
+            let mig_res = try {
+                db.exec("ALTER TABLE chord_documents ADD COLUMN host TEXT;")?
+                db.exec("CREATE INDEX IF NOT EXISTS chord_documents_host ON chord_documents (host) WHERE host IS NOT NULL;")?
+                db.exec("UPDATE chord_store_schema SET version = 4 WHERE singleton = 1;")?
+            }
+            if mig_res is .Err(e) {
+                db.close()
+                fail .Storage { msg: "migration failed: $e" }
+            }
+        }
+    }
+    let meta_res = try init_chord_schema(db, outbox_enabled)
+    match meta_res {
+        .Ok((last_seq, next_id, outbox_on)) => {
+            let inner = ChordStore { db: move db, last_seq, next_id, outbox_enabled: outbox_on }
+            StoreEngine {
+                inner: move inner,
+                alloc: StoreIdAllocator.new(next_id),
+                committed_next_id: next_id,
+                lifecycle: .Open,
+                attached_host: .None,
+                failure_reports: [],
+                fault: .None,
+                commits_count: 0u64,
+                statements_count: 0u64,
+                transactions_count: 0u64,
+                listeners: [],
+                listener_errors: [],
+                pending_announce: false,
+                events_log: [],
+                registered_tables: [],
+                next_listener_id: 1u64,
+                next_inline_id: 1u64,
+                last_inline_id: .None,
+                open_group_possible: false,
+            }
+        }
+        .Err(e) => {
+            db.close()
+            fail e
+        }
+    }
+}
+
+/// Closes the engine and underlying SQLite database (idempotent across failed/closed states).
+pub fn StoreEngine.close(move eng: StoreEngine) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let StoreEngine {
+        inner,
+        alloc: _,
+        committed_next_id: _,
+        lifecycle: _,
+        attached_host: _,
+        failure_reports: _,
+        fault: _,
+        commits_count: _,
+        statements_count: _,
+        transactions_count: _,
+        listeners: _,
+        listener_errors: _,
+        pending_announce: _,
+        events_log: _,
+        registered_tables: _,
+        next_listener_id: _,
+        next_inline_id: _,
+        last_inline_id: _,
+        open_group_possible: _,
+    } = move eng
+    inner.close()
+}
+
+priv fn se_assert_usable(eng: StoreEngine) -> () fails { ChordError } {
+    match eng.lifecycle {
+        .Open => {}
+        .Failed { msg: _ } => fail .Storage { msg: "unavailable/storage_failed" }
+        .Closed => fail .Storage { msg: "released" }
+    }
+}
+
+priv fn se_fail(mut eng: StoreEngine, msg: str) -> () {
+    match eng.lifecycle {
+        .Open => {
+            eng.lifecycle = .Failed { msg: msg.clone() }
+            eng.failure_reports.push("storage_failed: $msg")
+        }
+        .Failed { msg: _ } => {}
+        .Closed => {}
+    }
+}
+
+/// Attaches a host (rule 7: refuses a second attachment until `detach()`).
+pub fn StoreEngine.attach(mut eng: StoreEngine, host_id: str) -> () fails { ChordError } {
+    if eng.attached_host is .Some(_) {
+        fail .InvalidOp { msg: "store: already attached to an open host" }
+    }
+    eng.attached_host = .Some(host_id.clone())
+}
+
+pub fn StoreEngine.detach(mut eng: StoreEngine) -> () {
+    eng.attached_host = .None
+}
+
+/// Mints an ID from the store's allocator (refused when stopped/closed or saturated).
+pub fn StoreEngine.mint_id(mut eng: StoreEngine) -> i64 fails { ChordError } {
+    se_assert_usable(eng)?
+    eng.alloc.mint()?
+}
+
+/// Arms a fault injection point for testing unknown outcomes (D4).
+pub fn StoreEngine.set_fault(mut eng: StoreEngine, fault: StoreFaultPoint) -> () {
+    eng.fault = fault
+}
+
+/// Resets telemetry counters (`chord.store.commits`, `chord.store.statements`, `transactions`).
+pub fn StoreEngine.reset_counters(mut eng: StoreEngine) -> () {
+    eng.commits_count = 0u64
+    eng.statements_count = 0u64
+    eng.transactions_count = 0u64
+}
+
+/// Sets `last_seq` near `MAX_SAFE_INTEGER` (simulating an imported archive near the bound).
+pub fn StoreEngine.seed_last_seq(mut eng: StoreEngine, seq: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let r = try {
+        let st = eng.inner.db.prepare("UPDATE chord_meta SET last_seq = ?1 WHERE singleton = 1;")?
+        defer st.finalize()
+        st.bind_i64(1, seq)?
+        let _ = st.step()?
+    }
+    match r {
+        .Ok(_) => { eng.inner.last_seq = seq }
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+}
+
+/// Registers an `onCommitted` listener (returns listener ID).
+pub fn StoreEngine.on_committed(mut eng: StoreEngine, throws: bool) -> u64 {
+    let id = eng.next_listener_id
+    eng.next_listener_id += 1u64
+    eng.listeners.push(CommittedListener { id, throws, removed: false, seen_seqs: [] })
+    id
+}
+
+pub fn StoreEngine.remove_committed(mut eng: StoreEngine, id: u64) -> () {
+    for i in 0..eng.listeners.len() {
+        if eng.listeners[i].id == id {
+            eng.listeners[i].removed = true
+            return
+        }
+    }
+}
+
+/// Flushes one microtask announcement of `last_seq` to all live `onCommitted` listeners.
+/// A listener that throws is removed and its error recorded in `listener_errors`; the commit stands.
+pub fn StoreEngine.flush_committed(mut eng: StoreEngine) -> () {
+    if !eng.pending_announce { return }
+    eng.pending_announce = false
+    let seq = eng.inner.last_seq
+    for i in 0..eng.listeners.len() {
+        if eng.listeners[i].removed { continue }
+        if eng.listeners[i].throws {
+            eng.listeners[i].removed = true
+            eng.listener_errors.push("listener #${eng.listeners[i].id} threw")
+        } else {
+            eng.listeners[i].seen_seqs.push(seq)
+        }
+    }
+}
+
+/// Enqueues an `inLine()` queue barrier, closing any open commit group.
+pub fn StoreEngine.in_line(mut eng: StoreEngine) -> u64 {
+    let tid = eng.next_inline_id
+    eng.next_inline_id += 1u64
+    eng.last_inline_id = .Some(tid)
+    eng.open_group_possible = false
+    tid
+}
+
+pub fn StoreEngine.is_inline_last(eng: StoreEngine, token_id: u64) -> bool {
+    eng.last_inline_id == .Some(token_id)
+}
+
+priv fn se_note_queued(mut eng: StoreEngine) -> () {
+    eng.last_inline_id = .None
+    eng.open_group_possible = false
+}
+
+priv fn se_count_writes(writes: [ChordWrite]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..writes.len() {
+        match writes[i] {
+            .WriteDelta { document_id: _, expected_revision: _, expected_version: _, delta_wire_json: _ } => {
+                // UPDATE chord_documents + INSERT chord_revisions = 2 statements per delta.
+                n += 2u64
+            }
+            .CreateDocument { owner: _, namespace_name: _, kind: _, key: _, history: _, created_at: _, version: _, fingerprint: _, host: _, initial_json: _ } => {
+                n += 2u64
+            }
+            .WriteBase { document_id: _, expected_revision: _, expected_version: _, new_version: _, fingerprint: _, content_json: _ } => {
+                n += 2u64
+            }
+            .RetireDocument { document_id: _, retired_at: _ } => { n += 1u64 }
+            .RegisterTable { name: _, definition_json: _ } => { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn se_is_retire(w: ChordWrite) -> bool {
+    match w {
+        .RetireDocument { document_id: _, retired_at: _ } => true
+        _ => false
+    }
+}
+
+priv fn se_is_create(w: ChordWrite) -> bool {
+    match w {
+        .CreateDocument { owner: _, namespace_name: _, kind: _, key: _, history: _, created_at: _, version: _, fingerprint: _, host: _, initial_json: _ } => true
+        _ => false
+    }
+}
+
+priv fn se_order_writes(writes: [ChordWrite]) -> Vec<ChordWrite> {
+    // Upstream ORDER: retirements BEFORE creations BEFORE other writes.
+    let ordered: Vec<ChordWrite> = Vec.with_capacity(writes.len())
+    for i in 0..writes.len() {
+        if se_is_retire(writes[i]) {
+            ordered.push(se_clone_write(writes[i]))
+        }
+    }
+    for i in 0..writes.len() {
+        if se_is_create(writes[i]) {
+            ordered.push(se_clone_write(writes[i]))
+        }
+    }
+    for i in 0..writes.len() {
+        if !se_is_retire(writes[i]) && !se_is_create(writes[i]) {
+            ordered.push(se_clone_write(writes[i]))
+        }
+    }
+    ordered
+}
+
+priv fn se_clone_write(w: ChordWrite) -> ChordWrite {
+    match w {
+        .RegisterTable { name, definition_json } => .RegisterTable {
+            name: name.clone(),
+            definition_json: definition_json.clone(),
+        }
+        .CreateDocument { owner, namespace_name, kind, key, history, created_at, version, fingerprint, host, initial_json } => {
+            .CreateDocument {
+                owner: owner.clone(),
+                namespace_name: namespace_name.clone(),
+                kind: kind.clone(),
+                key: key.clone(),
+                history: history.clone(),
+                created_at,
+                version,
+                fingerprint: fingerprint.clone(),
+                host: match host { .Some(h) => .Some(h.clone()), .None => .None },
+                initial_json: initial_json.clone(),
+            }
+        }
+        .WriteBase { document_id, expected_revision, expected_version, new_version, fingerprint, content_json } => {
+            .WriteBase {
+                document_id,
+                expected_revision,
+                expected_version,
+                new_version,
+                fingerprint: fingerprint.clone(),
+                content_json: content_json.clone(),
+            }
+        }
+        .WriteDelta { document_id, expected_revision, expected_version, delta_wire_json } => {
+            .WriteDelta {
+                document_id,
+                expected_revision,
+                expected_version,
+                delta_wire_json: delta_wire_json.clone(),
+            }
+        }
+        .RetireDocument { document_id, retired_at } => .RetireDocument { document_id, retired_at }
+    }
+}
+
+/// Executes a single commit with full ordering, fence, allocator, fault, and telemetry semantics.
+pub fn StoreEngine.commit_one(
+    mut eng: StoreEngine,
+    writes: [ChordWrite],
+    fence_admit: bool,
+    raises_id: Option<i64>,
+    adopt_throws: bool
+) -> Result<i64, (str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    se_note_queued(mut eng)
+    match eng.lifecycle {
+        .Open => {}
+        .Failed { msg: _ } => return .Err(("unavailable", "storage_failed"))
+        .Closed => return .Err(("released", "closed"))
+    }
+    if !fence_admit {
+        return .Err(("released", "discarded"))
+    }
+    if writes.is_empty() && raises_id is .None {
+        if adopt_throws {
+            se_fail(mut eng, "adopt threw")
+            return .Err(("unavailable", "storage_failed"))
+        }
+        return .Ok(0)
+    }
+    if eng.fault == .BeginImmediate {
+        se_fail(mut eng, "BEGIN IMMEDIATE failed")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    if eng.fault == .Commit {
+        se_fail(mut eng, "COMMIT failed")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    if eng.fault == .Rollback {
+        se_fail(mut eng, "ROLLBACK failed")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    // Raise explicit ID (saturates at MAX_SAFE_INTEGER, preserved even if commit refuses!).
+    if raises_id is .Some(rid) {
+        eng.alloc.raise(rid)
+        eng.inner.next_id = eng.alloc.next_id
+    }
+    // Only raises_id with no writes: persist next_id without taking a seq.
+    if writes.is_empty() {
+        let r = try {
+            let st = eng.inner.db.prepare("UPDATE chord_meta SET next_id = ?1 WHERE singleton = 1;")?
+            defer st.finalize()
+            st.bind_i64(1, eng.alloc.next_id)?
+            let _ = st.step()?
+        }
+        if r is .Err(e) {
+            se_fail(mut eng, "$e")
+            return .Err(("unavailable", "storage_failed"))
+        }
+        eng.committed_next_id = eng.alloc.next_id
+        return .Ok(eng.inner.last_seq)
+    }
+    // Check ID exhaustion on any CreateDocument.
+    for i in 0..writes.len() {
+        if se_is_create(writes[i]) {
+            if eng.alloc.next_id >= MAX_SAFE_INTEGER.to_i64() {
+                return .Err(("refused", "ID space is exhausted"))
+            }
+        }
+    }
+    // Check seq overflow.
+    if eng.inner.last_seq >= MAX_SAFE_INTEGER.to_i64() {
+        se_fail(mut eng, "seq space exhausted")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    // Ensure inner.next_id matches allocator before executing.
+    let pre_next_id = eng.alloc.next_id
+    eng.inner.next_id = pre_next_id
+    let ordered = se_order_writes(writes)
+    let stmt_delta = se_count_writes(ordered.view_of())
+    let sc = SeriesCommit { guard: .None, writes: move ordered }
+    eng.transactions_count += 1u64
+
+    let res = try eng.inner.commit_series([sc])
+    match res {
+        .Err(e) => {
+            // D3: any IDs allocated during a rolled-back step stay unused (never rolled back)!
+            let created_count: i64 = 0
+            for i in 0..writes.len() {
+                if se_is_create(writes[i]) {
+                    created_count += 1
+                }
+            }
+            if created_count > 0 {
+                eng.alloc.raise(pre_next_id + created_count - 1)
+                eng.inner.next_id = eng.alloc.next_id
+            }
+            .Err(("refused", "$e"))
+        }
+        .Ok(.Refused { stored: _, last_seq: _, next_id: _, refused_index: _, reason }) => {
+            .Err(("refused", reason))
+        }
+        .Ok(.Committed { stored: _, last_seq, next_id }) => {
+            eng.alloc.next_id = next_id
+            eng.committed_next_id = next_id
+            if eng.fault == .Metrics {
+                se_fail(mut eng, "metrics threw")
+                return .Err(("unavailable", "storage_failed"))
+            }
+            eng.commits_count += 1u64
+            let ob_stmt: u64 = if eng.inner.outbox_enabled { 1u64 } else { 0u64 }
+            eng.statements_count += stmt_delta + ob_stmt + 1u64
+            if adopt_throws || eng.fault == .Adopt {
+                se_fail(mut eng, "adopt threw")
+                return .Err(("unavailable", "storage_failed"))
+            }
+            eng.pending_announce = true
+            eng.events_log.push("adopt $last_seq")
+            .Ok(last_seq)
+        }
+    }
+}
+
+/// Executes a group commit batch:
+/// - Writes all admitted items in ONE transaction (metadata written once -> `3*N + 1` statements with outbox!).
+/// - If any item refuses (write error or seq overflow), rolls back the whole group and re-runs each admitted item alone.
+pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) -> Vec<GroupItemOutcome>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    se_note_queued(mut eng)
+    let outcomes: Vec<GroupItemOutcome> = []
+    match eng.lifecycle {
+        .Open => {}
+        .Failed { msg: _ } => {
+            for i in 0..items.len() {
+                outcomes.push(.Rejected { name: items[i].name.clone(), code: "unavailable", message: "storage_failed" })
+            }
+            return outcomes
+        }
+        .Closed => {
+            for i in 0..items.len() {
+                outcomes.push(.Rejected { name: items[i].name.clone(), code: "released", message: "closed" })
+            }
+            return outcomes
+        }
+    }
+    if eng.fault == .BeginImmediate || eng.fault == .Commit || eng.fault == .Rollback {
+        se_fail(mut eng, "group fault")
+        for i in 0..items.len() {
+            outcomes.push(.Rejected { name: items[i].name.clone(), code: "unavailable", message: "storage_failed" })
+        }
+        return outcomes
+    }
+    // Admit all items together at the group's entry (once!).
+    let admitted_idx: Vec<u64> = []
+    for i in 0..items.len() {
+        let nm = items[i].name.clone()
+        if items[i].admit_error is .Some(err) {
+            outcomes.push(.Rejected { name: nm, code: "admit_error", message: err.clone() })
+            continue
+        }
+        if !items[i].fence_admit {
+            eng.events_log.push("admit $nm (refused)")
+            outcomes.push(.Rejected { name: nm, code: "released", message: "discarded" })
+            continue
+        }
+        eng.events_log.push("admit $nm")
+        admitted_idx.push(i)
+    }
+    if admitted_idx.is_empty() { return outcomes }
+
+    // Check if group would overflow MAX_SAFE_INTEGER -> run solo so commits that fit succeed.
+    let non_empty: i64 = 0
+    for ai in 0..admitted_idx.len() {
+        if !items[admitted_idx[ai]].writes.is_empty() { non_empty += 1 }
+    }
+    let would_overflow = eng.inner.last_seq > MAX_SAFE_INTEGER.to_i64() - non_empty
+
+    if !would_overflow {
+        let scs: Vec<SeriesCommit> = Vec.with_capacity(admitted_idx.len())
+        let total_write_stmts: u64 = 0u64
+        let pre_next_id = eng.alloc.next_id
+        let total_creates: i64 = 0
+        for ai in 0..admitted_idx.len() {
+            let it = items[admitted_idx[ai]]
+            let ord = se_order_writes(it.writes.view_of())
+            total_write_stmts += se_count_writes(ord.view_of())
+            for wi in 0..ord.len() {
+                if se_is_create(ord[wi]) {
+                    total_creates += 1
+                }
+            }
+            scs.push(SeriesCommit { guard: .None, writes: move ord })
+        }
+        eng.inner.next_id = eng.alloc.next_id
+        eng.transactions_count += 1u64
+        let gres = try eng.inner.commit_series(scs.view_of())
+        match gres {
+            .Ok(.Committed { stored, last_seq: _, next_id }) => {
+                eng.alloc.next_id = next_id
+                eng.committed_next_id = next_id
+                let any_metrics_err = false
+                for ai in 0..admitted_idx.len() {
+                    if items[admitted_idx[ai]].metrics_throws { any_metrics_err = true }
+                }
+                if any_metrics_err {
+                    se_fail(mut eng, "metrics threw")
+                    for ai in 0..admitted_idx.len() {
+                        outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "unavailable", message: "storage_failed" })
+                    }
+                    return outcomes
+                }
+                eng.commits_count += admitted_idx.len()
+                let ob_stmts: u64 = if eng.inner.outbox_enabled { admitted_idx.len() } else { 0u64 }
+                eng.statements_count += total_write_stmts + ob_stmts + 1u64
+                let stopped = false
+                for ai in 0..admitted_idx.len() {
+                    let it = items[admitted_idx[ai]]
+                    let st = stored[ai]
+                    if stopped {
+                        outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
+                        continue
+                    }
+                    if it.adopt_throws {
+                        stopped = true
+                        se_fail(mut eng, "adopt threw")
+                        outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
+                        continue
+                    }
+                    eng.events_log.push("adopt ${it.name} ${st.seq}")
+                    let cids: Vec<i64> = Vec.with_capacity(st.created_ids.len())
+                    for ci in 0..st.created_ids.len() { cids.push(st.created_ids[ci]) }
+                    outcomes.push(.Stored { name: it.name.clone(), seq: st.seq, created_ids: move cids })
+                }
+                if !stopped { eng.pending_announce = true }
+                return outcomes
+            }
+            .Ok(.Refused { stored: _, last_seq: _, next_id: _, refused_index: _, reason: _ }) => {
+                // Fall through to solo runs.
+            }
+            .Err(_) => {
+                // Group rolled back: rolled-back IDs stay unused (D3)!
+                if total_creates > 0 {
+                    eng.alloc.raise(pre_next_id + total_creates - 1)
+                    eng.inner.next_id = eng.alloc.next_id
+                }
+            }
+        }
+    }
+
+    // Solo fallback (after group rollback OR seq overflow).
+    for ai in 0..admitted_idx.len() {
+        let it = items[admitted_idx[ai]]
+        match eng.commit_one(it.writes.view_of(), true, it.raises_id, it.adopt_throws) {
+            .Ok(seq) => {
+                eng.events_log.push("adopt ${it.name} $seq")
+                outcomes.push(.Stored { name: it.name.clone(), seq, created_ids: [] })
+            }
+            .Err((code, msg)) => {
+                outcomes.push(.Rejected { name: it.name.clone(), code, message: msg })
+            }
+        }
+    }
+    outcomes
+}
+
+/// Executes a `commitSeries` with cost-guard accounting and optional throwing receipt.
+pub fn StoreEngine.commit_series_ext(
+    mut eng: StoreEngine,
+    commits: [SeriesCommit],
+    receipt_throws: bool
+) -> Result<CommitSeriesOutcome, (str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    se_note_queued(mut eng)
+    match eng.lifecycle {
+        .Open => {}
+        .Failed { msg: _ } => return .Err(("unavailable", "storage_failed"))
+        .Closed => return .Err(("released", "closed"))
+    }
+    if eng.fault == .BeginImmediate || eng.fault == .Commit || eng.fault == .Rollback {
+        se_fail(mut eng, "series fault")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    let write_stmts: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let pre_next_id = eng.alloc.next_id
+    let total_creates: i64 = 0
+    for i in 0..commits.len() {
+        if !commits[i].writes.is_empty() {
+            non_empty += 1u64
+            write_stmts += se_count_writes(commits[i].writes.view_of())
+            for wi in 0..commits[i].writes.len() {
+                if se_is_create(commits[i].writes[wi]) {
+                    total_creates += 1
+                }
+            }
+        }
+    }
+    eng.inner.next_id = eng.alloc.next_id
+    eng.transactions_count += 1u64
+    match try eng.inner.commit_series(commits) {
+        .Err(e) => {
+            if total_creates > 0 {
+                eng.alloc.raise(pre_next_id + total_creates - 1)
+                eng.inner.next_id = eng.alloc.next_id
+            }
+            .Err(("refused", "$e"))
+        }
+        .Ok(outcome) => {
+            match outcome {
+                .Committed { stored, last_seq, next_id } => {
+                    eng.alloc.next_id = next_id
+                    eng.committed_next_id = next_id
+                    eng.commits_count += non_empty
+                    if non_empty > 0u64 {
+                        let ob_stmts: u64 = if eng.inner.outbox_enabled { non_empty } else { 0u64 }
+                        eng.statements_count += write_stmts + ob_stmts + 1u64
+                        eng.pending_announce = true
+                    }
+                    if receipt_throws {
+                        se_fail(mut eng, "receipt threw")
+                        return .Err(("unavailable", "storage_failed"))
+                    }
+                    .Ok(.Committed { stored, last_seq, next_id })
+                }
+                .Refused { stored, last_seq, next_id, refused_index, reason } => {
+                    eng.alloc.next_id = next_id
+                    eng.committed_next_id = next_id
+                    if !stored.is_empty() {
+                        eng.pending_announce = true
+                    }
+                    .Ok(.Refused { stored, last_seq, next_id, refused_index, reason })
+                }
+            }
+        }
+    }
+}
+
+/// Guarded document count read: aborted context returns `aborted` (sparing the store);
+/// backend fault stops the store with `storage_failed`.
+pub fn StoreEngine.guarded_doc_count(mut eng: StoreEngine, aborted: bool) -> Result<i64, (str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match eng.lifecycle {
+        .Open => {}
+        .Failed { msg: _ } => return .Err(("unavailable", "storage_failed"))
+        .Closed => return .Err(("released", "closed"))
+    }
+    if eng.fault == .BackendRead {
+        if aborted {
+            return .Err(("aborted", "store: read aborted"))
+        }
+        se_fail(mut eng, "backend read error")
+        return .Err(("unavailable", "storage_failed"))
+    }
+    let r: Result<i64, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.inner.db.prepare("SELECT COUNT(*) FROM chord_documents;")?
+        defer st.finalize()
+        let _ = st.step()?
+        st.col_i64(0)
+    }
+    match r {
+        .Ok(n) => .Ok(n)
+        .Err(e) => {
+            if aborted {
+                .Err(("aborted", "store: read aborted"))
+            } else {
+                se_fail(mut eng, "$e")
+                .Err(("unavailable", "storage_failed"))
+            }
+        }
+    }
+}
+
+/// Reads a document's `host` column by address (verifying v2 -> v3 migration).
+pub fn StoreEngine.find_doc_host(eng: StoreEngine, owner: str, ns: str, kind: str, key: str) -> Result<Option<(i64, Option<str>)>, ChordError>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let r: Result<Option<(i64, Option<str>)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.inner.db.prepare(
+            "SELECT id, host IS NOT NULL, COALESCE(host, '') FROM chord_documents WHERE owner = ?1 AND namespace = ?2 AND kind = ?3 AND key = ?4 AND retired_at IS NULL;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, owner)?
+        st.bind_text(2, ns)?
+        st.bind_text(3, kind)?
+        st.bind_text(4, key)?
+        if st.step()? == .Row {
+            let id = st.col_i64(0)
+            let h: Option<str> = if st.col_i64(1) == 0 {
+                .None
+            } else {
+                .Some(st.col_text(2)?)
+            }
+            .Some((id, h))
+        } else {
+            .None
+        }
+    }
+    match r {
+        .Ok(opt) => .Ok(opt)
+        .Err(e) => .Err(.Storage { msg: "$e" })
+    }
+}
+
+/// Marks the store closed (subsequent commits/reads return `released`).
+pub fn StoreEngine.mark_closed(mut eng: StoreEngine) -> () {
+    eng.lifecycle = .Closed
+}
+
+/// Switches the outbox setting (invalidating any pending `inLine()` `last` flag).
+pub fn StoreEngine.switch_outbox(mut eng: StoreEngine, on: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    se_note_queued(mut eng)
+    se_assert_usable(eng)?
+    let flag: i64 = if on { 1 } else { 0 }
+    let floor: i64 = if on { eng.inner.last_seq } else { 0 }
+    let r = try {
+        let st = eng.inner.db.prepare("UPDATE chord_meta SET outbox = ?1, outbox_floor = ?2 WHERE singleton = 1;")?
+        defer st.finalize()
+        st.bind_i64(1, flag)?
+        st.bind_i64(2, floor)?
+        let _ = st.step()?
+        if !on {
+            eng.inner.db.exec("DELETE FROM chord_outbox;")?
+        }
+    }
+    match r {
+        .Ok(_) => { eng.inner.outbox_enabled = on }
+        .Err(e) => {
+            se_fail(mut eng, "$e")
+            fail .Storage { msg: "storage_failed" }
+        }
+    }
+}

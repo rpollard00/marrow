@@ -1,0 +1,1009 @@
+/// Terminal control protocols, lifecycle guards, and Linux clipboard protocol state machines:
+/// - OSC 7577 Program Resume (`program-resume.ts`)
+/// - OSC 7501 Program Status full formatting & reply matching (`program-status.ts`)
+/// - TUI SIGTSTP suspend signal listener lifecycle (`suspend-signal.test.ts`)
+/// - Terminal mode restoration on process exit (`exit-restore.test.ts`)
+/// - Native Linux X11 clipboard INCR metadata validation, Latin-1 decoding, target fallback,
+///   partial transfer cleanup, deadline handling, and bounded worker pool (`native-clipboard-linux.test.ts`)
+/// - Terminal color scheme reports (`\x1b[?997;1n`/`2n`), OSC 10/11/4 reply parsing, and
+///   batched `TerminalColorQueryManager` with DA1 & late-reply handling (`terminal-colors.ts`)
+/// - `KeybindingsManager` with conflict reporting and non-evicting defaults (`keybindings.ts`)
+namespace marrow.mito_tui
+
+// ---------------------------------------------------------------------------
+// Local helpers
+// ---------------------------------------------------------------------------
+
+priv fn pc_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end <= s.len() { end } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn pc_hex_lower(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn pc_is_hex_digit(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x46u8)
+        || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn pc_hex_val(b: u8) -> u64 {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_u64() }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8 + 10u8).to_u64() }
+    (b - 0x61u8 + 10u8).to_u64()
+}
+
+priv fn pc_has_control_or_surrogate(text: str) -> bool {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        // UTF-8 C1 control U+0080..U+009F = 0xC2 0x80..0x9F
+        if b == 0xc2u8 && i + 1u64 < n {
+            let b1 = text.byte(i + 1u64)
+            if b1 >= 0x80u8 && b1 <= 0x9fu8 {
+                return true
+            }
+        }
+        // UTF-8 encoded lone surrogate U+D800..U+DFFF = 0xED (0xA0..0xBF) (0x80..0xBF)
+        if b == 0xedu8 && i + 2u64 < n {
+            let b1 = text.byte(i + 1u64)
+            if b1 >= 0xa0u8 && b1 <= 0xbfu8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pc_is_valid_utf8_no_surrogate(text: str) -> bool {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80u8 {
+            i += 1u64
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            if i + 1u64 >= n { return false }
+            let b1 = text.byte(i + 1u64)
+            if (b1 & 0xc0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            if i + 2u64 >= n { return false }
+            let b1 = text.byte(i + 1u64)
+            let b2 = text.byte(i + 2u64)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            if b == 0xedu8 && b1 >= 0xa0u8 && b1 <= 0xbfu8 { return false }
+            i += 3u64
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = text.byte(i + 1u64)
+            let b2 = text.byte(i + 2u64)
+            let b3 = text.byte(i + 3u64)
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. OSC 7577 Program Resume (upstream `packages/tui/src/program-resume.ts`)
+// ---------------------------------------------------------------------------
+
+pub const PROGRAM_RESUME_TOKEN_ENV: str = "OSC7577_TOKEN"
+pub const PROGRAM_RESUME_MAX_SEQUENCE_BYTES: u64 = 2048u64
+pub const PROGRAM_RESUME_MAX_ARGV_ELEMENTS: u64 = 64u64
+
+@derive(Eq, Show)
+pub struct ProgramResumeCommand {
+    pub argv: Vec<str>
+    pub cwd: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ProgramResumeSender {
+    pub token: str
+    pub pid: u64
+    pub time: u64
+}
+
+priv fn is_reportable_resume_text(text: str) -> bool {
+    !pc_has_control_or_surrogate(text) && pc_is_valid_utf8_no_surrogate(text)
+}
+
+priv fn is_reportable_resume_command(cmd: ProgramResumeCommand) -> bool {
+    if cmd.argv.is_empty() || cmd.argv.len() > PROGRAM_RESUME_MAX_ARGV_ELEMENTS {
+        return false
+    }
+    let program = cmd.argv[0u64]
+    if program.is_empty() { return false }
+    let has_slash = program.contains("/") || program.contains("\\")
+    let is_bare = !program.starts_with("-") && !has_slash
+    let is_abs = program.starts_with("/")
+    if !is_bare && !is_abs {
+        return false
+    }
+    if cmd.cwd is .Some(cwd) {
+        if !cwd.starts_with("/") || !is_reportable_resume_text(cwd) {
+            return false
+        }
+    }
+    for arg in cmd.argv {
+        if !is_reportable_resume_text(arg) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_resume_report(pairs: Vec<str>, sender: ProgramResumeSender) -> str {
+    let body = std.bytes.Bytes.new()
+    body.push_str("pid=")
+    body.push_u64(sender.pid)
+    body.push_str(":time=")
+    body.push_u64(sender.time)
+    for p in pairs {
+        body.push_byte(0x3au8)
+        body.push_str(p)
+    }
+    let body_str = (try std.text.from_utf8_slice(body.view_of())).ok() ?? ""
+    // Spec uses plain SHA-256 of `${body}:${token}` (not HMAC) so shell scripts can use sha256sum.
+    let hash_input = std.bytes.Bytes.with_capacity(body_str.len() + 1u64 + sender.token.len())
+    hash_input.push_str(body_str)
+    hash_input.push_byte(0x3au8)
+    hash_input.push_str(sender.token)
+    let digest = std.crypto.sha256(hash_input.view_of())
+    let dbytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32u64 { dbytes.push_byte(digest[i]) }
+    let mac = pc_hex_lower(dbytes.view_of())
+    "\x1b]7577;${body_str}:mac=${mac}\x1b\\"
+}
+
+/// Encodes an OSC 7577 program resume report, returning `.None` for commands the protocol
+/// cannot carry (empty/relative program, control characters, lone surrogates, >64 args, or >2048B).
+pub fn format_program_resume(
+    cmd: ProgramResumeCommand,
+    sender: ProgramResumeSender,
+) -> Option<str> {
+    if !is_reportable_resume_command(cmd) {
+        return .None
+    }
+    let encoded_args = std.bytes.Bytes.new()
+    encoded_args.push_str("argv=")
+    for i in 0..cmd.argv.len() {
+        if i > 0u64 { encoded_args.push_byte(0x2cu8) }
+        encoded_args.push_str(base64_encode(std.bytes.of_str(cmd.argv[i]).view_of()))
+    }
+    let pairs: Vec<str> = [(try std.text.from_utf8_slice(encoded_args.view_of())).ok() ?? "argv="]
+    if cmd.cwd is .Some(cwd) {
+        let cwd_b64 = base64_encode(std.bytes.of_str(cwd).view_of())
+        pairs.push("cwd=${cwd_b64}")
+    }
+    let seq = format_resume_report(pairs, sender)
+    if seq.len() <= PROGRAM_RESUME_MAX_SEQUENCE_BYTES {
+        .Some(seq)
+    } else {
+        .None
+    }
+}
+
+/// Encodes an OSC 7577 clear report that removes the sender's registered resume command.
+pub fn format_program_resume_clear(sender: ProgramResumeSender) -> str {
+    format_resume_report(["clear=1"], sender)
+}
+
+/// Extracts `OSC7577_TOKEN` from `env` and removes it so child processes cannot inherit it.
+pub fn take_program_resume_token(mut env: Map<str, str>) -> Option<str> {
+    let tok = env.remove(PROGRAM_RESUME_TOKEN_ENV)
+    match tok {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. OSC 7501 Program Status (full spec: app validation, kind, base64 msg)
+// ---------------------------------------------------------------------------
+
+pub const PROGRAM_STATUS_MAX_MESSAGE_BYTES: u64 = 2048u64
+
+@derive(Eq, Show)
+pub struct ProgramStatusReport {
+    pub state: str
+    pub app: str = ""
+    pub kind: str = ""
+    pub message: str = ""
+}
+
+priv fn is_valid_program_status_app(app: str) -> bool {
+    if app.is_empty() || app.len() > 32u64 { return false }
+    for i in 0..app.len() {
+        let b = app.byte(i)
+        let ok = (b >= 0x41u8 && b <= 0x5au8)
+            || (b >= 0x61u8 && b <= 0x7au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x5fu8
+            || b == 0x2eu8
+            || b == 0x2bu8
+            || b == 0x2du8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = max_bytes
+    while end > 0u64 && !text.is_char_boundary(end) {
+        end -= 1u64
+    }
+    pc_slice(text, 0u64, end)
+}
+
+/// Encodes an OSC 7501 program status report with validated `app`, `blocked`-only `kind`,
+/// control-char-sanitized UTF-8-truncated base64 `msg`.
+pub fn format_program_status_report(status: ProgramStatusReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b]7501;state=")
+    out.push_str(status.state)
+    if is_valid_program_status_app(status.app) {
+        out.push_str(":app=")
+        out.push_str(status.app)
+    }
+    if status.state == "blocked" && !status.kind.is_empty() {
+        out.push_str(":kind=")
+        out.push_str(status.kind)
+    }
+    if !status.message.is_empty() {
+        let sanitized = replace_control_characters(status.message).trim()
+        let truncated = truncate_utf8_bytes(sanitized, PROGRAM_STATUS_MAX_MESSAGE_BYTES)
+        if !truncated.is_empty() {
+            out.push_str(":msg=")
+            out.push_str(base64_encode(std.bytes.of_str(truncated).view_of()))
+        }
+    }
+    out.push_str("\x1b\\")
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Matches an OSC 7501 query echo (`\x1b]7501;?...` with BEL or ST terminator, allowing future pairs).
+pub fn is_program_status_reply_full(seq: str) -> bool {
+    if !seq.starts_with("\x1b]7501;?") { return false }
+    let term_len = if seq.ends_with("\x07") {
+        1u64
+    } else if seq.ends_with("\x1b\\") {
+        2u64
+    } else {
+        return false
+    }
+    let body_end = seq.len() - term_len
+    if body_end < 8u64 { return false }
+    for i in 8..body_end {
+        let b = seq.byte(i)
+        if b == 0x07u8 || b == 0x1bu8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 3. TUI Suspend Signal Handler Lifecycle (#12272)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SuspendSignalState {
+    pub started: bool = false
+    pub has_handler: bool = false
+    pub listener_registered: bool = false
+    pub listener_count: u64 = 0u64
+    pub removal_count: u64 = 0u64
+    pub call_count: u64 = 0u64
+    pub listener_count_during_stop: Vec<u64> = []
+}
+
+pub fn SuspendSignalState.new() -> SuspendSignalState {
+    SuspendSignalState {}
+}
+
+priv fn SuspendSignalState.sync_listener(mut st: SuspendSignalState) {
+    let needed = st.started && st.has_handler
+    if needed && !st.listener_registered {
+        st.listener_registered = true
+        st.listener_count += 1u64
+    } else if !needed && st.listener_registered {
+        st.listener_registered = false
+        if st.listener_count > 0u64 { st.listener_count -= 1u64 }
+        st.removal_count += 1u64
+    }
+}
+
+pub fn SuspendSignalState.set_handler(mut st: SuspendSignalState, enabled: bool) {
+    st.has_handler = enabled
+    st.sync_listener()
+}
+
+pub fn SuspendSignalState.start(mut st: SuspendSignalState) {
+    st.started = true
+    st.sync_listener()
+}
+
+/// Restores terminal state first while keeping the SIGTSTP listener registered, then unregisters it.
+pub fn SuspendSignalState.stop(mut st: SuspendSignalState) {
+    st.listener_count_during_stop.push(st.listener_count)
+    st.started = false
+    st.sync_listener()
+}
+
+pub fn SuspendSignalState.emit_sigtstp(mut st: SuspendSignalState) -> bool {
+    if st.started && st.has_handler && st.listener_registered {
+        st.call_count += 1u64
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 4. Terminal Mode Restoration on Process Exit (#11170)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TerminalExitGuard {
+    pub active: bool = false
+    pub restored: bool = false
+    pub writes: Vec<str> = []
+}
+
+pub fn TerminalExitGuard.new() -> TerminalExitGuard {
+    TerminalExitGuard {}
+}
+
+pub fn TerminalExitGuard.start(mut g: TerminalExitGuard) {
+    g.active = true
+    g.restored = false
+}
+
+priv fn TerminalExitGuard.emit_restore(mut g: TerminalExitGuard) {
+    if !g.active || g.restored { return }
+    g.restored = true
+    g.active = false
+    // Kitty keyboard pop MUST precede leaving alternate screen (\x1b[?1049l).
+    g.writes.push("\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1000l\x1b[<u\x1b[?2004l\x1b[?1049l\x1b[?25h")
+}
+
+pub fn TerminalExitGuard.stop(mut g: TerminalExitGuard) {
+    g.emit_restore()
+}
+
+pub fn TerminalExitGuard.on_process_exit(mut g: TerminalExitGuard) {
+    g.emit_restore()
+}
+
+pub fn TerminalExitGuard.output(g: TerminalExitGuard) -> str {
+    let out = std.bytes.Bytes.new()
+    for w in g.writes { out.push_str(w) }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 5. Native Linux X11 Clipboard Protocol & Worker Limiter
+// ---------------------------------------------------------------------------
+
+pub const X11_CLIPBOARD_DEADLINE_MS: u64 = 2000u64
+pub const X11_CLIPBOARD_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Eq, Show, Copy)
+pub enum X11ClipboardTarget {
+    Targets
+    Utf8String
+    StringLatin1
+    ImagePng
+}
+
+@derive(Eq, Show)
+pub enum X11ClipboardOutcome {
+    Value { text: str }
+    Bytes { data: Vec<u8> }
+    Empty
+    Unavailable
+    Error { message: str }
+}
+
+/// Validates X11 INCR property metadata before accumulating bytes.
+pub fn validate_x11_incr_metadata(
+    format: u8,
+    bytes_after: u32,
+    length_items: u32,
+    accumulated_bytes: u64,
+    max_bytes: u64,
+) -> Result<(), str> {
+    if format != 8u8 {
+        return .Err("X11 clipboard invalid property format: expected 8-bit items")
+    }
+    if bytes_after > 0u32 {
+        return .Err("X11 clipboard truncated property transfer")
+    }
+    if accumulated_bytes + length_items.to_u64() > max_bytes {
+        return .Err("X11 clipboard transfer exceeded maximum size")
+    }
+    .Ok(())
+}
+
+/// Decodes an X11 `STRING` (ISO 8859-1 / Latin-1) byte slice into UTF-8.
+pub fn decode_x11_string_latin1(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xc0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3fu8))
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct X11ClipboardTransfer {
+    pub target: X11ClipboardTarget = .Utf8String
+    pub max_bytes: u64 = X11_CLIPBOARD_MAX_BYTES
+    pub deadline_ms: u64 = X11_CLIPBOARD_DEADLINE_MS
+    pub elapsed_ms: u64 = 0u64
+    pub connected: bool = false
+    pub buffer: Vec<u8> = []
+    pub partial_bytes_freed: bool = false
+    pub closed: bool = false
+}
+
+pub fn X11ClipboardTransfer.new(target: X11ClipboardTarget) -> X11ClipboardTransfer {
+    X11ClipboardTransfer { target: target }
+}
+
+@derive(Eq, Show, Copy)
+pub struct X11OfferedTargets {
+    pub targets_refused: bool = false
+    pub offers_utf8: bool = false
+    pub offers_string: bool = false
+    pub offers_png: bool = false
+}
+
+pub fn X11ClipboardTransfer.choose_text_target(offered: X11OfferedTargets) -> Option<X11ClipboardTarget> {
+    if offered.targets_refused {
+        // When TARGETS is refused, fall back directly to UTF8_STRING.
+        return .Some(.Utf8String)
+    }
+    if offered.offers_utf8 { return .Some(.Utf8String) }
+    if offered.offers_string { return .Some(.StringLatin1) }
+    .None
+}
+
+pub fn X11ClipboardTransfer.choose_image_target(offered: X11OfferedTargets) -> Option<X11ClipboardTarget> {
+    if offered.targets_refused { return .None }
+    if offered.offers_png { .Some(.ImagePng) } else { .None }
+}
+
+pub fn X11ClipboardTransfer.on_connect_timeout(mut tr: X11ClipboardTransfer, waited_ms: u64) -> X11ClipboardOutcome {
+    tr.elapsed_ms += waited_ms
+    tr.closed = true
+    tr.connected = false
+    .Unavailable
+}
+
+pub fn X11ClipboardTransfer.push_incr_chunk(
+    mut tr: X11ClipboardTransfer,
+    format: u8,
+    bytes_after: u32,
+    chunk: [u8],
+) -> Result<(), str> {
+    if validate_x11_incr_metadata(format, bytes_after, chunk.len().to_u32(), tr.buffer.len(), tr.max_bytes) is .Err(msg) {
+        if !tr.buffer.is_empty() {
+            tr.buffer.clear()
+            tr.partial_bytes_freed = true
+        }
+        tr.closed = true
+        return .Err(msg)
+    }
+    for i in 0..chunk.len() {
+        tr.buffer.push(chunk[i])
+    }
+    .Ok(())
+}
+
+pub fn X11ClipboardTransfer.on_disconnect(mut tr: X11ClipboardTransfer) -> X11ClipboardOutcome {
+    if !tr.buffer.is_empty() {
+        tr.buffer.clear()
+        tr.partial_bytes_freed = true
+    }
+    tr.closed = true
+    .Error { message: "X11 clipboard connection disconnected during transfer" }
+}
+
+pub fn X11ClipboardTransfer.on_transfer_timeout(mut tr: X11ClipboardTransfer, waited_ms: u64) -> X11ClipboardOutcome {
+    tr.elapsed_ms += waited_ms
+    if !tr.buffer.is_empty() {
+        tr.buffer.clear()
+        tr.partial_bytes_freed = true
+    }
+    tr.closed = true
+    .Error { message: "X11 clipboard transfer timed out after ${tr.elapsed_ms}ms" }
+}
+
+pub fn X11ClipboardTransfer.finish(mut tr: X11ClipboardTransfer) -> X11ClipboardOutcome {
+    tr.closed = true
+    if tr.buffer.is_empty() {
+        return .Empty
+    }
+    match tr.target {
+        .StringLatin1 => .Value { text: decode_x11_string_latin1(tr.buffer.view_of()) }
+        .Utf8String => {
+            let s = (try std.text.from_utf8_slice(tr.buffer.view_of())).ok() ?? ""
+            .Value { text: s }
+        }
+        .ImagePng => .Bytes { data: tr.buffer.clone() }
+        .Targets => .Empty
+    }
+}
+
+/// Bounds concurrent private Linux clipboard worker slots and guarantees clean teardown.
+@derive(Eq, Show, Copy)
+pub struct ClipboardWorkerLimiter {
+    pub max_concurrent: u64 = 2u64
+    pub active: u64 = 0u64
+    pub peak_active: u64 = 0u64
+    pub cleaned_up: bool = false
+}
+
+pub fn ClipboardWorkerLimiter.new(max_concurrent: u64) -> ClipboardWorkerLimiter {
+    let lim = if max_concurrent == 0u64 { 1u64 } else { max_concurrent }
+    ClipboardWorkerLimiter { max_concurrent: lim }
+}
+
+pub fn ClipboardWorkerLimiter.try_acquire(mut l: ClipboardWorkerLimiter) -> bool {
+    if l.cleaned_up || l.active >= l.max_concurrent { return false }
+    l.active += 1u64
+    if l.active > l.peak_active { l.peak_active = l.active }
+    true
+}
+
+pub fn ClipboardWorkerLimiter.release(mut l: ClipboardWorkerLimiter) {
+    if l.active > 0u64 { l.active -= 1u64 }
+}
+
+pub fn ClipboardWorkerLimiter.cleanup(mut l: ClipboardWorkerLimiter) {
+    l.active = 0u64
+    l.cleaned_up = true
+}
+
+// ---------------------------------------------------------------------------
+// 6. Terminal Color Scheme Reports & OSC 10/11/4 Color Query Manager
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub struct TerminalRgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+@derive(Eq, Show, Copy)
+pub enum OscColorTarget {
+    Foreground
+    Background
+    Palette { index: u8 }
+}
+
+@derive(Eq, Show, Copy)
+pub struct OscColorReply {
+    pub target: OscColorTarget
+    pub rgb: Option<TerminalRgb>
+}
+
+@derive(Eq, Show)
+pub struct TerminalColors {
+    pub foreground: Option<TerminalRgb> = .None
+    pub background: Option<TerminalRgb> = .None
+    pub palette: Option<Vec<TerminalRgb>> = .None
+}
+
+/// Parses `\x1b[?997;1n` (`"dark"`) / `\x1b[?997;2n` (`"light"`), returning the last report
+/// when repeated, and `.None` for malformed or prefixed input.
+pub fn parse_terminal_color_scheme_report(data: str) -> Option<str> {
+    if data.is_empty() { return .None }
+    let i = 0u64
+    let n = data.len()
+    let last: Option<str> = .None
+    while i < n {
+        if i + 9u64 > n { return .None }
+        if pc_slice(data, i, i + 6u64) != "\x1b[?997" || data.byte(i + 6u64) != 0x3bu8 {
+            return .None
+        }
+        let digit = data.byte(i + 7u64)
+        if data.byte(i + 8u64) != 0x6eu8 {
+            return .None
+        }
+        if digit == 0x31u8 {
+            last = .Some("dark")
+        } else if digit == 0x32u8 {
+            last = .Some("light")
+        } else {
+            return .None
+        }
+        i += 9u64
+    }
+    last
+}
+
+priv fn parse_osc_hex_channel(channel: str) -> Option<u8> {
+    if channel.is_empty() || channel.len() > 4u64 { return .None }
+    let val = 0u64
+    let max_val = 0u64
+    for i in 0..channel.len() {
+        let b = channel.byte(i)
+        if !pc_is_hex_digit(b) { return .None }
+        val = val * 16u64 + pc_hex_val(b)
+        max_val = max_val * 16u64 + 15u64
+    }
+    if max_val == 0u64 { return .None }
+    let scaled = (val * 255u64 + max_val / 2u64) / max_val
+    .Some(if scaled > 255u64 { 255u8 } else { scaled.to_u8() })
+}
+
+priv fn parse_osc_color_value(raw: str) -> Option<TerminalRgb> {
+    let val = raw.trim()
+    if val.starts_with("#") {
+        let hex = pc_slice(val, 1u64, val.len())
+        if hex.len() == 6u64 {
+            let .Some(r) = parse_osc_hex_channel(pc_slice(hex, 0u64, 2u64)) else { return .None }
+            let .Some(g) = parse_osc_hex_channel(pc_slice(hex, 2u64, 4u64)) else { return .None }
+            let .Some(b) = parse_osc_hex_channel(pc_slice(hex, 4u64, 6u64)) else { return .None }
+            return .Some(TerminalRgb { r: r, g: g, b: b })
+        }
+        if hex.len() == 12u64 {
+            let .Some(r) = parse_osc_hex_channel(pc_slice(hex, 0u64, 4u64)) else { return .None }
+            let .Some(g) = parse_osc_hex_channel(pc_slice(hex, 4u64, 8u64)) else { return .None }
+            let .Some(b) = parse_osc_hex_channel(pc_slice(hex, 8u64, 12u64)) else { return .None }
+            return .Some(TerminalRgb { r: r, g: g, b: b })
+        }
+        return .None
+    }
+    let body = val.clone()
+    if val.starts_with("rgb:") || val.starts_with("RGB:") {
+        body = pc_slice(val, 4u64, val.len())
+    } else if val.starts_with("rgba:") || val.starts_with("RGBA:") {
+        body = pc_slice(val, 5u64, val.len())
+    }
+    let parts = body.split("/")
+    if parts.len() < 3u64 { return .None }
+    let .Some(r) = parse_osc_hex_channel(parts[0u64]) else { return .None }
+    let .Some(g) = parse_osc_hex_channel(parts[1u64]) else { return .None }
+    let .Some(b) = parse_osc_hex_channel(parts[2u64]) else { return .None }
+    .Some(TerminalRgb { r: r, g: g, b: b })
+}
+
+/// Parses an OSC 10, 11, or 4 color reply (BEL or ST terminated).
+pub fn parse_osc_color_response(data: str) -> Option<OscColorReply> {
+    if !data.starts_with("\x1b]") { return .None }
+    let term_len = if data.ends_with("\x07") {
+        1u64
+    } else if data.ends_with("\x1b\\") {
+        2u64
+    } else {
+        return .None
+    }
+    let body = pc_slice(data, 2u64, data.len() - term_len)
+    if body.contains("\x07") || body.contains("\x1b") { return .None }
+    if body.starts_with("10;") {
+        return .Some(OscColorReply {
+            target: .Foreground,
+            rgb: parse_osc_color_value(pc_slice(body, 3u64, body.len())),
+        })
+    }
+    if body.starts_with("11;") {
+        return .Some(OscColorReply {
+            target: .Background,
+            rgb: parse_osc_color_value(pc_slice(body, 3u64, body.len())),
+        })
+    }
+    if body.starts_with("4;") {
+        let rest = pc_slice(body, 2u64, body.len())
+        let semi = rest.find(";") catch { NotFound => return .None }
+        if semi == 0u64 || semi > 3u64 { return .None }
+        let idx_str = pc_slice(rest, 0u64, semi)
+        let idx_u64 = std.num.parse_u64(idx_str) catch { Malformed => return .None, std.Overflow => return .None }
+        if idx_u64 > 255u64 { return .None }
+        let color_str = pc_slice(rest, semi + 1u64, rest.len())
+        return .Some(OscColorReply {
+            target: .Palette { index: idx_u64.to_u8() },
+            rgb: parse_osc_color_value(color_str),
+        })
+    }
+    .None
+}
+
+priv fn is_da1_reply(seq: str) -> bool {
+    let n = seq.len()
+    if n < 4u64 || !seq.starts_with("\x1b[?") || seq.byte(n - 1u64) != 0x63u8 {
+        return false
+    }
+    for i in 3..(n - 1u64) {
+        let b = seq.byte(i)
+        if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x3bu8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_terminal_colors_query() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b]10;?\x07\x1b]11;?\x07")
+    for i in 0..16u64 {
+        out.push_str("\x1b]4;${i};?\x07")
+    }
+    out.push_str("\x1b[c")
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+@derive(Eq, Show)
+struct PendingColorQuery {
+    pub foreground: Option<TerminalRgb> = .None
+    pub background: Option<TerminalRgb> = .None
+    pub palette_slots: Vec<Option<TerminalRgb>> = []
+    pub timed_out: bool = false
+    pub resolved_early: bool = false
+}
+
+priv fn PendingColorQuery.new() -> PendingColorQuery {
+    let slots: Vec<Option<TerminalRgb>> = []
+    for _ in 0..16u64 { slots.push(.None) }
+    PendingColorQuery { palette_slots: slots }
+}
+
+priv fn PendingColorQuery.is_complete(q: PendingColorQuery) -> bool {
+    if q.foreground.is_none() || q.background.is_none() { return false }
+    for slot in q.palette_slots {
+        if slot.is_none() { return false }
+    }
+    true
+}
+
+priv fn PendingColorQuery.finalize(q: PendingColorQuery) -> TerminalColors {
+    let all_palette = true
+    let pal: Vec<TerminalRgb> = []
+    for slot in q.palette_slots {
+        if slot is .Some(rgb) {
+            pal.push(rgb)
+        } else {
+            all_palette = false
+            break
+        }
+    }
+    TerminalColors {
+        foreground: q.foreground,
+        background: q.background,
+        palette: if all_palette && pal.len() == 16u64 { .Some(pal) } else { .None },
+    }
+}
+
+/// Manages batched `OSC 10 / 11 / 4 + DA1` terminal color queries, FIFO DA1 resolution,
+/// delayed OSC fragment suppression, and late-reply callbacks after timeout.
+@derive(Eq, Show)
+pub struct TerminalColorQueryManager {
+    priv queue: Vec<PendingColorQuery> = []
+    pub writes: Vec<str> = []
+    pub resolved: Vec<TerminalColors> = []
+    pub late_replies: Vec<TerminalColors> = []
+    pub forwarded_inputs: Vec<str> = []
+}
+
+pub fn TerminalColorQueryManager.new() -> TerminalColorQueryManager {
+    TerminalColorQueryManager {}
+}
+
+pub fn TerminalColorQueryManager.query(mut mgr: TerminalColorQueryManager) -> str {
+    let seq = build_terminal_colors_query()
+    mgr.writes.push(seq.clone())
+    mgr.queue.push(PendingColorQuery.new())
+    seq
+}
+
+pub fn TerminalColorQueryManager.has_pending(mgr: TerminalColorQueryManager) -> bool {
+    !mgr.queue.is_empty()
+}
+
+pub fn TerminalColorQueryManager.timeout_oldest(mut mgr: TerminalColorQueryManager) {
+    for i in 0..mgr.queue.len() {
+        if !mgr.queue[i].timed_out && !mgr.queue[i].resolved_early {
+            mgr.queue[i].timed_out = true
+            mgr.resolved.push(mgr.queue[i].finalize())
+            break
+        }
+    }
+}
+
+priv fn pop_front_color_query(mut queue: Vec<PendingColorQuery>) -> Option<PendingColorQuery> {
+    if queue.is_empty() { return .None }
+    let first = queue[0u64].clone()
+    let rest: Vec<PendingColorQuery> = []
+    for i in 1..queue.len() {
+        rest.push(queue[i].clone())
+    }
+    queue = rest
+    .Some(first)
+}
+
+/// Routes a parsed input sequence through pending color queries; returns `true` if consumed.
+pub fn TerminalColorQueryManager.handle_input(mut mgr: TerminalColorQueryManager, data: str) -> bool {
+    if mgr.queue.is_empty() {
+        mgr.forwarded_inputs.push(data.clone())
+        return false
+    }
+    if parse_osc_color_response(data) is .Some(reply) {
+        if reply.rgb is .Some(rgb) {
+            match reply.target {
+                .Foreground => mgr.queue[0u64].foreground = .Some(rgb)
+                .Background => mgr.queue[0u64].background = .Some(rgb)
+                .Palette { index } => {
+                    if index.to_u64() < 16u64 {
+                        mgr.queue[0u64].palette_slots[index.to_u64()] = .Some(rgb)
+                    }
+                }
+            }
+        }
+        if !mgr.queue[0u64].timed_out && !mgr.queue[0u64].resolved_early && mgr.queue[0u64].is_complete() {
+            mgr.resolved.push(mgr.queue[0u64].finalize())
+            // Keep slot until matching DA1 arrives so the trailing DA1 is consumed silently.
+            mgr.queue[0u64].resolved_early = true
+        }
+        return true
+    }
+    if is_da1_reply(data) {
+        if pop_front_color_query(mut mgr.queue) is .Some(done) {
+            if done.resolved_early {
+                // Already resolved when all replies arrived; just consume DA1.
+            } else if done.timed_out {
+                mgr.late_replies.push(done.finalize())
+            } else {
+                mgr.resolved.push(done.finalize())
+            }
+        }
+        return true
+    }
+    mgr.forwarded_inputs.push(data.clone())
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 7. KeybindingsManager (upstream `packages/tui/src/keybindings.ts` parity)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct KeybindingConflict {
+    pub key: str
+    pub keybindings: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct KeybindingsManager {
+    pub defaults: Map<str, Vec<str>>
+    pub user_bindings: Map<str, Vec<str>>
+    pub effective: Map<str, Vec<str>>
+    pub conflicts: Vec<KeybindingConflict>
+}
+
+priv fn add_conflict_entry(mut conflicts: Vec<KeybindingConflict>, key: str, action: str) {
+    for i in 0..conflicts.len() {
+        if conflicts[i].key == key {
+            if !conflicts[i].keybindings.contains(action) {
+                conflicts[i].keybindings.push(action.clone())
+            }
+            return
+        }
+    }
+    conflicts.push(KeybindingConflict { key: key.clone(), keybindings: [action.clone()] })
+}
+
+pub fn default_tui_keybindings() -> Map<str, Vec<str>> {
+    let m: Map<str, Vec<str>> = Map.new()
+    m.insert("tui.input.submit", ["enter"])
+    m.insert("tui.input.newLine", ["shift+enter", "ctrl+j"])
+    m.insert("tui.select.up", ["up"])
+    m.insert("tui.select.down", ["down"])
+    m.insert("tui.select.pageUp", ["pageUp"])
+    m.insert("tui.select.pageDown", ["pageDown"])
+    m.insert("tui.select.confirm", ["enter"])
+    m.insert("tui.select.cancel", ["escape", "ctrl+c"])
+    m.insert("tui.editor.cursorLeft", ["left", "ctrl+b"])
+    m.insert("tui.editor.cursorRight", ["right", "ctrl+f"])
+    m.insert("tui.editor.cursorUp", ["up"])
+    m.insert("tui.editor.cursorDown", ["down"])
+    m.insert("tui.editor.cursorLineStart", ["home", "ctrl+a"])
+    m.insert("tui.editor.cursorLineEnd", ["end", "ctrl+e"])
+    m.insert("tui.editor.pageUp", ["pageUp", "ctrl+pageUp"])
+    m.insert("tui.editor.pageDown", ["pageDown", "ctrl+pageDown"])
+    m.insert("tui.editor.historyPrevious", [])
+    m.insert("tui.editor.historyNext", [])
+    m.insert("tui.altScreen.pageUp", ["pageUp"])
+    m.insert("tui.altScreen.pageDown", ["pageDown"])
+    m.insert("tui.altScreen.halfPageUp", [])
+    m.insert("tui.altScreen.halfPageDown", [])
+    m.insert("tui.altScreen.lineUp", [])
+    m.insert("tui.altScreen.lineDown", [])
+    m.insert("tui.altScreen.previousPrompt", ["ctrl+shift+up", "ctrl+up"])
+    m.insert("tui.altScreen.nextPrompt", ["ctrl+shift+down", "ctrl+down"])
+    m.insert("tui.altScreen.search", ["ctrl+shift+f"])
+    m.insert("tui.altScreen.searchNext", ["enter", "ctrl+g"])
+    m.insert("tui.altScreen.searchPrevious", ["shift+enter", "ctrl+shift+g"])
+    m.insert("tui.altScreen.searchClose", ["escape"])
+    m.insert("tui.altScreen.top", ["ctrl+home"])
+    m.insert("tui.altScreen.bottom", ["ctrl+end"])
+    m
+}
+
+/// Builds a `KeybindingsManager` without evicting default bindings from other actions;
+/// detects only direct conflicts among user-specified bindings.
+pub fn KeybindingsManager.new(
+    defaults: Map<str, Vec<str>>,
+    user_bindings: Map<str, Vec<str>>,
+) -> KeybindingsManager {
+    let effective: Map<str, Vec<str>> = defaults.clone()
+    let user_key_owners: Map<str, Vec<str>> = Map.new()
+    let user_keys = user_bindings.keys_view()
+    for i in 0..user_keys.len() {
+        let action = user_keys[i]
+        let keys = user_bindings.lookup(action) ?? []
+        effective.insert(action.clone(), keys.clone())
+        for k in keys {
+            let owners = user_key_owners.lookup(k) ?? []
+            if !owners.contains(action) { owners.push(action.clone()) }
+            user_key_owners.insert(k.clone(), owners)
+        }
+    }
+    let conflicts: Vec<KeybindingConflict> = []
+    let owner_keys = user_key_owners.keys_view()
+    for i in 0..owner_keys.len() {
+        let k = owner_keys[i]
+        let owners = user_key_owners.lookup(k) ?? []
+        if owners.len() > 1u64 {
+            for owner in owners {
+                add_conflict_entry(mut conflicts, k, owner)
+            }
+        }
+    }
+    KeybindingsManager {
+        defaults: defaults.clone(),
+        user_bindings: user_bindings.clone(),
+        effective: effective,
+        conflicts: conflicts,
+    }
+}
+
+pub fn KeybindingsManager.get_keys(km: KeybindingsManager, action: str) -> Vec<str> {
+    km.effective.lookup(action) ?? []
+}
+
+pub fn KeybindingsManager.get_conflicts(km: KeybindingsManager) -> Vec<KeybindingConflict> {
+    km.conflicts.clone()
+}

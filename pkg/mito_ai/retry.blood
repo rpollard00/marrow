@@ -1,0 +1,441 @@
+/// Upstream `packages/ai/src/utils/retry.ts` port:
+/// - `is_retryable_assistant_error` (non-retryable quota/billing/limit exclusions
+///   followed by transient provider/transport/gateway/socket/status patterns)
+/// - `retry_delay_ms` (exponential backoff capped at `max_agent_delay_ms ?? 60_000`)
+/// - `retry_assistant_call` (policy-driven retry loop with `RetryObserver` & `AbortSignal`)
+namespace marrow.mito_ai
+
+pub const DEFAULT_MAX_AGENT_RETRY_DELAY_MS: u64 = 60_000u64
+
+@derive(Eq, Show)
+pub struct RetryPolicy {
+    pub enabled: bool = true
+    pub max_retries: u64 = 3u64
+    pub base_delay_ms: u64 = 2000u64
+    pub max_agent_delay_ms: Option<u64> = .None
+}
+
+/// Computes exponential backoff delay (`base_delay_ms * 2^(attempt - 1)`),
+/// saturating on overflow and capped at `max_agent_delay_ms ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS`.
+pub fn retry_delay_ms(policy: RetryPolicy, attempt: u64) -> u64 {
+    let cap = policy.max_agent_delay_ms ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS
+    let shift = if attempt > 1u64 { attempt - 1u64 } else { 0u64 }
+    let delay = policy.base_delay_ms
+    let i: u64 = 0u64
+    while i < shift {
+        if delay >= cap || delay >= (std.u64.MAX / 2u64) {
+            return cap
+        }
+        delay = delay * 2u64
+        i = i + 1u64
+    }
+    if delay > cap { cap } else { delay }
+}
+
+priv fn retry_ascii_lower(s: str) -> str {
+    let out = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8_slice(out[0..out.len()])).ok() ?? s.clone()
+}
+
+priv fn retry_is_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn retry_is_ident_char(b: u8) -> bool {
+    retry_is_alnum(b) || b == 95u8
+}
+
+priv fn retry_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Returns true if `needle` occurs in `hay` (already lowercase) without being adjacent
+/// to ASCII alphanumeric characters (or `_` when `forbid_underscore` is true).
+priv fn retry_contains_bounded(hay: str, needle: str, forbid_underscore: bool) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || nlen > hlen { return false }
+    let from: u64 = 0u64
+    while from + nlen <= hlen {
+        let idx = (try hay.find_from(needle, from)).ok() ?? break
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            let lb = hay.byte(idx - 1u64)
+            if forbid_underscore { !retry_is_ident_char(lb) } else { !retry_is_alnum(lb) }
+        }
+        let end = idx + nlen
+        let right_ok = if end >= hlen {
+            true
+        } else {
+            let rb = hay.byte(end)
+            if forbid_underscore { !retry_is_ident_char(rb) } else { !retry_is_alnum(rb) }
+        }
+        if left_ok && right_ok { return true }
+        from = idx + 1u64
+    }
+    false
+}
+
+/// Matches `"code"\s*:\s*"?1308(?![0-9])` (Zhipu/Z.ai plan usage limit).
+priv fn retry_contains_code_1308(low: str) -> bool {
+    let from: u64 = 0u64
+    while from < low.len() {
+        let idx = (try low.find_from("\"code\"", from)).ok() ?? return false
+        let p = idx + 6u64
+        while p < low.len() && retry_is_ws(low.byte(p)) { p = p + 1u64 }
+        if p < low.len() && low.byte(p) == 58u8 {
+            p = p + 1u64
+            while p < low.len() && retry_is_ws(low.byte(p)) { p = p + 1u64 }
+            if p < low.len() && low.byte(p) == 34u8 { p = p + 1u64 }
+            if p + 4u64 <= low.len() && low[p..(p + 4u64)] == "1308" {
+                let after = p + 4u64
+                if after >= low.len() || low.byte(after) < 48u8 || low.byte(after) > 57u8 {
+                    return true
+                }
+            }
+        }
+        from = idx + 6u64
+    }
+    false
+}
+
+/// Matches `"type"\s*:\s*"api_error"`.
+priv fn retry_contains_type_api_error(low: str) -> bool {
+    let from: u64 = 0u64
+    while from < low.len() {
+        let idx = (try low.find_from("\"type\"", from)).ok() ?? return false
+        let p = idx + 6u64
+        while p < low.len() && retry_is_ws(low.byte(p)) { p = p + 1u64 }
+        if p < low.len() && low.byte(p) == 58u8 {
+            p = p + 1u64
+            while p < low.len() && retry_is_ws(low.byte(p)) { p = p + 1u64 }
+            if p + 11u64 <= low.len() && low[p..(p + 11u64)] == "\"api_error\"" {
+                return true
+            }
+        }
+        from = idx + 6u64
+    }
+    false
+}
+
+/// Matches `request to \S+ failed, reason:` (node-fetch OAuth/HTTP failure).
+priv fn retry_contains_request_failed_reason(low: str) -> bool {
+    let from: u64 = 0u64
+    while from < low.len() {
+        let idx = (try low.find_from("request to ", from)).ok() ?? return false
+        let p = idx + 11u64
+        let start = p
+        while p < low.len() && !retry_is_ws(low.byte(p)) { p = p + 1u64 }
+        if p > start && p + 16u64 <= low.len() && low[p..(p + 16u64)] == " failed, reason:" {
+            return true
+        }
+        from = idx + 11u64
+    }
+    false
+}
+
+/// Matches `reached (?:your monthly|today's) .*?(?:allowance|limit)`.
+priv fn retry_contains_reached_plan_limit(low: str) -> bool {
+    for prefix in ["reached your monthly ", "reached today's "] {
+        if (try low.find(prefix)).ok() is .Some(pos) {
+            let tail = low[(pos + prefix.len())..low.len()]
+            if tail.contains("allowance") || tail.contains("limit") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn retry_contains_sep_pair(low: str, a: str, b: str) -> bool {
+    if low.contains("$a$b") || low.contains("$a $b") || low.contains("${a}_$b") || low.contains("$a-$b") {
+        return true
+    }
+    false
+}
+
+priv fn retry_matches_non_retryable(low: str) -> bool {
+    for pat in [
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "monthly google ai ultra allowance reached",
+        "is not available on the google ai ultra plan",
+    ] {
+        if low.contains(pat) { return true }
+    }
+    if retry_contains_code_1308(low) { return true }
+    if retry_contains_reached_plan_limit(low) { return true }
+    false
+}
+
+priv fn retry_matches_retryable(low: str) -> bool {
+    // Prefix-anchored Bedrock throttling wording (#12573)
+    if low.starts_with("throttling error:") { return true }
+
+    // Status codes bounded against request IDs / byte counts (#11057)
+    for code in ["429", "500", "502", "503", "504", "520", "524", "525"] {
+        if retry_contains_bounded(low, code, false) { return true }
+    }
+
+    // Bare Node socket error codes bounded against longer identifiers (#12128)
+    for sc in ["econnreset", "econnaborted", "econnrefused", "etimedout", "epipe"] {
+        if retry_contains_bounded(low, sc, true) { return true }
+    }
+
+    // JSON Anthropic-compatible internal error envelope
+    if retry_contains_type_api_error(low) { return true }
+
+    // node-fetch transport failure
+    if retry_contains_request_failed_reason(low) { return true }
+
+    // Service unavailable variants (#10965)
+    if low.contains("service unavailable")
+        || low.contains("service_unavailable")
+        || low.contains("service-unavailable")
+        || low.contains("service is unavailable")
+        || low.contains("service is temporarily unavailable")
+        || low.contains("service temporarily unavailable")
+    {
+        return true
+    }
+
+    // Provider temporarily unavailable (#12227) — requires "temporarily"
+    if low.contains("provider is temporarily unavailable")
+        || low.contains("provider temporarily unavailable")
+        || low.contains("provider_temporarily_unavailable")
+    {
+        return true
+    }
+
+    // Provider returned error (#2264, #10842)
+    if low.contains("provider returned error")
+        || low.contains("provider returned an error")
+        || low.contains("provider_returned_error")
+    {
+        return true
+    }
+
+    // Flexible separator pairs
+    if retry_contains_sep_pair(low, "rate", "limit")
+        || retry_contains_sep_pair(low, "server", "error")
+        || retry_contains_sep_pair(low, "internal", "error")
+        || retry_contains_sep_pair(low, "network", "error")
+        || retry_contains_sep_pair(low, "connection", "error")
+        || retry_contains_sep_pair(low, "connection", "refused")
+        || retry_contains_sep_pair(low, "connection", "lost")
+        || retry_contains_sep_pair(low, "connection", "closed")
+        || retry_contains_sep_pair(low, "upstream", "connect")
+        || retry_contains_sep_pair(low, "websocket", "closed")
+        || retry_contains_sep_pair(low, "websocket", "error")
+    {
+        return true
+    }
+
+    // Upstream request/SSE failures (#10920, #12605)
+    if low.contains("upstream request failed")
+        || low.contains("upstream_request_failed")
+        || low.contains("upstream_stream_read_error")
+        || low.contains("upstream sse stream failed")
+        || low.contains("upstream_sse_stream_failed")
+        || low.contains("http/2 stream failed")
+        || low.contains("http2 stream failed")
+    {
+        return true
+    }
+
+    // Codex 60-minute WebSocket lifetime limit (#12124) — must NOT match generic "connection limit reached"
+    if low.contains("websocket connection limit reached")
+        || low.contains("websocket_connection_limit_reached")
+    {
+        return true
+    }
+
+    for pat in [
+        "overloaded",
+        "server_busy",
+        "servers are currently busy",
+        "currently experiencing high demand",
+        "model is at capacity",
+        "admission ceiling",
+        "too many requests",
+        "rate increased too quickly",
+        "exceeded request buffer limit while retrying upstream",
+        "unable to forward upstream",
+        "stream was interrupted",
+        "other side closed",
+        "fetch failed",
+        "getaddrinfo",
+        "connection reset by peer",
+        "enotfound",
+        "eai_again",
+        "reset before headers",
+        "socket hang up",
+        "socket connection was closed",
+        "timed out",
+        "time out",
+        "timeout",
+        "terminated",
+        "schema_enforcement_failed",
+        "ended without",
+        "stream ended before message_stop",
+        "stream ended before a terminal response event",
+        "http2 request did not get a response",
+        "provider finish_reason: error",
+        "provider stopped with: error",
+        "provider stopped with: malformed_response",
+        "returned an empty response",
+        "stopped before completing the response",
+        "stream disconnected before completion",
+        "cut short after the reply had begun",
+        "ended the response before it was complete",
+        "connection to the provider was reset",
+        "reported a failure while generating the response",
+        "pending stream has been canceled",
+        "retry delay",
+        "you can retry your request",
+        "try your request again",
+        "please retry your request",
+        "repeat the request later",
+        "resourceexhausted",
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+    ] {
+        if low.contains(pat) { return true }
+    }
+    false
+}
+
+/// Classifies whether a failed `AssistantMessage` looks like a transient provider or transport error.
+pub fn is_retryable_assistant_error(msg: AssistantMessage) -> bool {
+    if msg.stop_reason != .Error { return false }
+    let .Some(err_msg) = msg.error_message else { return false }
+    if err_msg.is_empty() { return false }
+    let low = retry_ascii_lower(err_msg)
+    if retry_matches_non_retryable(low) { return false }
+    retry_matches_retryable(low)
+}
+
+/// Callback observer for `retry_assistant_call`.
+pub service RetryObserver default NoopRetryObserver {
+    fn on_retry_scheduled(attempt: u64, max_attempts: u64, delay_ms: u64, error_message: str) -> ()
+    fn on_retry_attempt_start() -> ()
+    fn on_retry_finished(success: bool, attempt: u64, final_error: Option<str>) -> ()
+}
+
+pub layer NoopRetryObserver: RetryObserver {
+    fn on_retry_scheduled(attempt: u64, max_attempts: u64, delay_ms: u64, error_message: str) -> () {
+        let _ = attempt
+        let _ = max_attempts
+        let _ = delay_ms
+        let _ = error_message
+    }
+    fn on_retry_attempt_start() -> () {}
+    fn on_retry_finished(success: bool, attempt: u64, final_error: Option<str>) -> () {
+        let _ = success
+        let _ = attempt
+        let _ = final_error
+    }
+}
+
+/// Backoff sleep service used by `retry_assistant_call` (enables deterministic tests
+/// and immediate abort simulation without real wall-clock waits).
+pub service RetrySleeper default ImmediateRetrySleeper {
+    /// Returns `false` if aborted during sleep, `true` if sleep completed normally.
+    fn sleep_ms(ms: u64) -> bool
+}
+
+pub layer ImmediateRetrySleeper: RetrySleeper {
+    fn sleep_ms(ms: u64) -> bool {
+        let _ = ms
+        true
+    }
+}
+
+/// Produces one `AssistantMessage` attempt per call inside `retry_assistant_call`.
+pub service AssistantProducer {
+    fn produce() -> AssistantMessage
+}
+
+/// Runs `AssistantProducer.produce()` with bounded exponential backoff retries on
+/// transient errors, emitting lifecycle callbacks on `RetryObserver` and honoring
+/// `AbortSignal` during backoff sleep.
+pub fn retry_assistant_call(
+    policy: Option<RetryPolicy>
+) -> AssistantMessage
+    needs { AssistantProducer, AbortSignal, RetryObserver, RetrySleeper }
+{
+    let max_attempts = match policy {
+        .Some(p) if p.enabled => p.max_retries
+        _ => 0u64
+    }
+    let active_policy = policy ?? RetryPolicy { enabled: false, max_retries: 0u64, base_delay_ms: 0u64 }
+
+    let attempt: u64 = 0u64
+    let last_retry_attempt: Option<u64> = .None
+    let last_retry_error = ""
+
+    loop {
+        let response = AssistantProducer.produce()
+
+        // Abort: terminal, never retried.
+        if response.stop_reason == .Aborted {
+            if last_retry_attempt is .Some(a) {
+                RetryObserver.on_retry_finished(false, a, .None)
+            }
+            return response
+        }
+
+        // Success: any non-error, non-abort stop reason returns immediately.
+        if response.stop_reason != .Error {
+            if last_retry_attempt is .Some(a) {
+                RetryObserver.on_retry_finished(true, a, .None)
+            }
+            return response
+        }
+
+        // Non-retryable or budget exhausted: return final error message.
+        if attempt >= max_attempts || !is_retryable_assistant_error(response) {
+            if last_retry_attempt is .Some(a) {
+                RetryObserver.on_retry_finished(false, a, response.error_message.clone())
+            }
+            return response
+        }
+
+        attempt = attempt + 1u64
+        let err_text = match response.error_message {
+            .Some(e) if !e.is_empty() => e.clone()
+            _ => "Unknown error"
+        }
+        last_retry_attempt = .Some(attempt)
+        last_retry_error = err_text.clone()
+        let delay = retry_delay_ms(active_policy, attempt)
+        RetryObserver.on_retry_scheduled(attempt, max_attempts, delay, err_text)
+
+        let slept_ok = if AbortSignal.is_aborted() {
+            false
+        } else {
+            RetrySleeper.sleep_ms(delay) && !AbortSignal.is_aborted()
+        }
+        if !slept_ok {
+            RetryObserver.on_retry_finished(false, attempt, .Some(last_retry_error))
+            let aborted = response.clone()
+            aborted.stop_reason = .Aborted
+            aborted.error_message = .None
+            return aborted
+        }
+        RetryObserver.on_retry_attempt_start()
+    }
+}

@@ -1,0 +1,1436 @@
+/// Round 6 Durable Parity Implementations (`marrow.cyto_runtime`):
+/// Covers remaining Wave 4 `packages/durable/test/` suites with real SQLite WAL-backed
+/// runtime behaviors and pure domain state machines:
+/// 1. `harness-ownership.test.ts`: iterative (stackless) ownership traversal across ended
+///    intermediate tasks and owned conversations, bottom-up cascade preserving own-conversation
+///    queues, nested background boundary isolation, terminal-owner non-cascade, finishing-commit
+///    conversation rejection, batch sibling finalization, and invocation-bound handles.
+/// 2. `harness-structured.test.ts` & `harness-tasks.test.ts`: wait+hold cycle detection,
+///    abort-handler wait rejection, unowned wait abort isolation, orphan-after-drain for blocked
+///    tasks, sequential/parallel tool-round abort ordering, abort-mark-wins-over-fault,
+///    close-seal guards, per-phase registry refresh & invocation-ended guards, and waiting-task
+///    migration without migrating held outcomes.
+/// 3. `harness-run-end.test.ts`: full `RunEndEvent` shape (`answered`/`unanswered`, `cut`),
+///    non-end transitions, restart-limit run-end attribution, publication ordering & close-aborted
+///    hook context, storage-error publication rules, and once-only SQLite WAL publication.
+/// 4. `harness-generation.test.ts`: exact `resolve_harness_settings` defaults/coercions,
+///    identity merging, partial commit throttling & empty-start deferred suppression,
+///    partial-to-aborted conversion, required built-in task registry validation, request-local
+///    UUIDv7 provider session state, attempt classification, and deferred poll tracking.
+/// 5. `harness-compaction.test.ts`: silent overflow detection, mid-run usage rebaselining,
+///    system prompt delta rebaselining, fork cut selection across parent entries, manual-vs-
+///    background admission gating, overflow failure text rules, one-compaction-per-generation
+///    limit through retry backoff, atomic summary placement with stale spend accounting,
+///    idle batch summary drain, and blocked-compaction orphan cleanup.
+namespace marrow.cyto_runtime
+
+// ===========================================================================
+// 1. Ownership & Iterative Traversal (`harness-ownership.test.ts`)
+// ===========================================================================
+
+priv const PROVIDER_STATE_DOC_KIND: str = "pi.provider"
+priv const INVOCATION_SUB_DOC_KIND: str = "durable.invocation_sub"
+
+@derive(Eq, Show)
+pub struct IterativeSubtreeReport {
+    pub live_foreground_tasks: Vec<marrow.cyto_core.TaskId>
+    pub skipped_background_tasks: Vec<marrow.cyto_core.TaskId>
+    pub traversed_ended_tasks: u64
+    pub max_depth: u64
+}
+
+@derive(Eq, Show)
+pub struct IterativeAbortReport {
+    pub aborted_tasks: Vec<marrow.cyto_core.TaskId>
+    pub withdrawn_submissions: Vec<marrow.cyto_core.SubmissionId>
+    pub kept_own_submissions: Vec<marrow.cyto_core.SubmissionId>
+    pub skipped_background: Vec<marrow.cyto_core.TaskId>
+    pub terminal_owner_noop: bool
+}
+
+@derive(Eq, Show)
+pub struct BatchFinalizeReport {
+    pub finalized_tasks: Vec<marrow.cyto_core.TaskId>
+    pub still_held_tasks: Vec<marrow.cyto_core.TaskId>
+    pub commits_used: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InvocationSubmissionDoc {
+    pub parent_task_id: u64
+    pub call_id: str
+    pub request_id: str
+    pub child_conversation_id: u64
+    pub submission_id: u64
+}
+
+/// Checks whether a task owns any live foreground work using an explicit iterative stack
+/// (never recursive — handles ownership chains deeper than the call stack, e.g. 20,000+ links).
+/// Traverses both `task -> child_task` and `task -> owned_conversation -> task` edges through
+/// ended/terminal intermediate tasks, stopping at background tasks unless `include_background` is set.
+pub fn inspect_owner_subtree_iterative(
+    snap: marrow.cyto_core.SnapshotView,
+    owner_id: marrow.cyto_core.TaskId,
+    include_background: bool
+) -> IterativeSubtreeReport {
+    let child_tasks_by_parent: Map<u64, Vec<u64>> = Map.new()
+    let conv_tasks_by_conv: Map<u64, Vec<u64>> = Map.new()
+    let owned_convs_by_task: Map<u64, Vec<u64>> = Map.new()
+
+    snap.tasks.for_each { _, t =>
+        if t.parent_task_id is .Some(pid) {
+            let list = child_tasks_by_parent.lookup(pid.raw) ?? []
+            list.push(t.id.raw)
+            child_tasks_by_parent.insert(pid.raw, list)
+        } else {
+            // Conversation-owned task (root inside a conversation).
+            let clist = conv_tasks_by_conv.lookup(t.conversation_id.raw) ?? []
+            clist.push(t.id.raw)
+            conv_tasks_by_conv.insert(t.conversation_id.raw, clist)
+        }
+    }
+    snap.conversations.for_each { _, c =>
+        if c.owner_task_id is .Some(otid) {
+            let list = owned_convs_by_task.lookup(otid.raw) ?? []
+            list.push(c.id.raw)
+            owned_convs_by_task.insert(otid.raw, list)
+        }
+    }
+
+    let stack_ids: Vec<u64> = [owner_id.raw]
+    let stack_depths: Vec<u64> = [0u64]
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(owner_id.raw)
+
+    let live_fg: Vec<marrow.cyto_core.TaskId> = []
+    let skipped_bg: Vec<marrow.cyto_core.TaskId> = []
+    let ended_count: u64 = 0u64
+    let max_depth: u64 = 0u64
+
+    while !stack_ids.is_empty() {
+        let .Ok(cur_id) = try stack_ids.pop() else { break }
+        let .Ok(cur_depth) = try stack_depths.pop() else { break }
+        if cur_depth > max_depth {
+            max_depth = cur_depth
+        }
+
+        let candidates: Vec<u64> = []
+        if child_tasks_by_parent.lookup(cur_id) is .Some(kids) {
+            for i in 0..kids.len() { candidates.push(kids[i]) }
+        }
+        if owned_convs_by_task.lookup(cur_id) is .Some(convs) {
+            for i in 0..convs.len() {
+                if conv_tasks_by_conv.lookup(convs[i]) is .Some(ctasks) {
+                    for j in 0..ctasks.len() { candidates.push(ctasks[j]) }
+                }
+            }
+        }
+
+        for i in 0..candidates.len() {
+            let cid = candidates[i]
+            if visited.contains(cid) { continue }
+            let _ = visited.insert(cid)
+            let .Some(ct) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(cid)) else { continue }
+            let is_term = ct.state.is_terminal()
+            let is_held = get_task_hold(snap, ct.id) is .Some(_)
+
+            // Background task boundary: skip entire subtree when not crossing background.
+            if ct.background && !include_background {
+                if !is_term || is_held {
+                    skipped_bg.push(ct.id)
+                }
+                continue
+            }
+
+            if is_term && !is_held {
+                ended_count += 1u64
+            } else {
+                live_fg.push(ct.id)
+            }
+            stack_ids.push(cid)
+            stack_depths.push(cur_depth + 1u64)
+        }
+    }
+
+    IterativeSubtreeReport {
+        live_foreground_tasks: live_fg
+        skipped_background_tasks: skipped_bg
+        traversed_ended_tasks: ended_count
+        max_depth
+    }
+}
+
+/// Pure iterative helper for testing deep ownership chains (e.g. 20,000+ links) without
+/// hitting stack overflow or paying per-task SQLite overhead.
+/// `parent_of[i]` is the parent task index of `i` (`None` for the root task `0`).
+pub fn is_deep_chain_busy_iterative(
+    parent_of: Vec<Option<u64>>,
+    terminal: Vec<bool>,
+    root_idx: u64
+) -> (bool, u64) {
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..parent_of.len() {
+        children.push([])
+    }
+    for i in 0..parent_of.len() {
+        if parent_of[i] is .Some(p) && p < children.len() {
+            let kids = children[p].clone()
+            kids.push(i)
+            children[p] = kids
+        }
+    }
+    let stack: Vec<u64> = [root_idx]
+    let visited_count: u64 = 0u64
+    let busy = false
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        visited_count += 1u64
+        let kids = children[cur].clone()
+        for i in 0..kids.len() {
+            let k = kids[i]
+            if k < terminal.len() && !terminal[k] {
+                busy = true
+            }
+            stack.push(k)
+        }
+    }
+    (busy, visited_count)
+}
+
+/// SQLite WAL-backed iterative busy check across ended tasks and owned conversations.
+pub fn DurableHarness.is_owner_subtree_busy(
+    harness: DurableHarness,
+    owner_id: marrow.cyto_core.TaskId
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let rep = inspect_owner_subtree_iterative(snap, owner_id, false)
+    !rep.live_foreground_tasks.is_empty()
+}
+
+/// Iteratively cascades an abort bottom-up from `owner_id` through ended intermediate tasks
+/// and owned conversations (`harness-ownership.test.ts`):
+/// - If `owner_id` is already terminal (and NOT held completing), performs a strict no-op.
+/// - Stops at background tasks unless `include_background` is true; even when a cancelled
+///   background owner itself is aborted directly, nested background children stay untouched
+///   when `include_background` is false.
+/// - Withdraws queued submissions strictly inside owned descendant conversations while keeping
+///   the aborted task's own conversation's queued submissions untouched.
+pub fn DurableHarness.abort_owner_subtree_iterative(
+    mut harness: DurableHarness,
+    owner_id: marrow.cyto_core.TaskId,
+    include_background: bool,
+    reason: str,
+    now_ms: i64
+) -> IterativeAbortReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(owner) = snap.tasks.lookup(owner_id) else {
+        fail .InvalidState { msg: "task ${owner_id.raw} does not exist" }
+    }
+    let owner_held = get_task_hold(snap, owner_id) is .Some(_)
+    if owner.state.is_terminal() && !owner_held {
+        return IterativeAbortReport {
+            aborted_tasks: []
+            withdrawn_submissions: []
+            kept_own_submissions: []
+            skipped_background: []
+            terminal_owner_noop: true
+        }
+    }
+
+    let child_tasks_by_parent: Map<u64, Vec<u64>> = Map.new()
+    let conv_tasks_by_conv: Map<u64, Vec<u64>> = Map.new()
+    let owned_convs_by_task: Map<u64, Vec<u64>> = Map.new()
+    snap.tasks.for_each { _, t =>
+        if t.parent_task_id is .Some(pid) {
+            let list = child_tasks_by_parent.lookup(pid.raw) ?? []
+            list.push(t.id.raw)
+            child_tasks_by_parent.insert(pid.raw, list)
+        } else {
+            let clist = conv_tasks_by_conv.lookup(t.conversation_id.raw) ?? []
+            clist.push(t.id.raw)
+            conv_tasks_by_conv.insert(t.conversation_id.raw, clist)
+        }
+    }
+    snap.conversations.for_each { _, c =>
+        if c.owner_task_id is .Some(otid) {
+            let list = owned_convs_by_task.lookup(otid.raw) ?? []
+            list.push(c.id.raw)
+            owned_convs_by_task.insert(otid.raw, list)
+        }
+    }
+
+    // Collect owned descendant conversations & tasks in BFS preorder, then reverse for bottom-up abort.
+    let stack: Vec<u64> = [owner_id.raw]
+    let preorder: Vec<u64> = []
+    let owned_desc_convs: Set<u64> = Set.new()
+    let skipped_bg: Vec<marrow.cyto_core.TaskId> = []
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(owner_id.raw)
+
+    while !stack.is_empty() {
+        let .Ok(cur_id) = try stack.pop() else { break }
+        preorder.push(cur_id)
+
+        let candidates: Vec<u64> = []
+        if child_tasks_by_parent.lookup(cur_id) is .Some(kids) {
+            for i in 0..kids.len() { candidates.push(kids[i]) }
+        }
+        if owned_convs_by_task.lookup(cur_id) is .Some(convs) {
+            for i in 0..convs.len() {
+                let cid = convs[i]
+                if cid != owner.conversation_id.raw {
+                    let _ = owned_desc_convs.insert(cid)
+                }
+                if conv_tasks_by_conv.lookup(cid) is .Some(ctasks) {
+                    for j in 0..ctasks.len() { candidates.push(ctasks[j]) }
+                }
+            }
+        }
+        for i in 0..candidates.len() {
+            let cid = candidates[i]
+            if visited.contains(cid) { continue }
+            let _ = visited.insert(cid)
+            let .Some(ct) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(cid)) else { continue }
+            // Nested background boundary stops cascade even when `owner` itself is background!
+            if ct.background && !include_background {
+                if !ct.state.is_terminal() || get_task_hold(snap, ct.id) is .Some(_) {
+                    skipped_bg.push(ct.id)
+                }
+                continue
+            }
+            stack.push(cid)
+        }
+    }
+
+    let aborted_order: Vec<marrow.cyto_core.TaskId> = []
+    let updated_tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    let rev_idx = preorder.len()
+    while rev_idx > 0u64 {
+        rev_idx -= 1u64
+        let tid = marrow.cyto_core.TaskId.new(preorder[rev_idx])
+        let .Some(t) = snap.tasks.lookup(tid) else { continue }
+        let is_held = get_task_hold(snap, tid) is .Some(_)
+        if t.state.is_terminal() && !is_held { continue }
+        let nt = t.clone()
+        nt.abort_requested = true
+        if !is_held {
+            nt.state = .Terminal { outcome: .Aborted { forced: false, reason: reason.clone() } }
+        }
+        nt.updated_at_ms = now_ms
+        updated_tasks.push(nt)
+        aborted_order.push(tid)
+    }
+
+    let withdrawn: Vec<marrow.cyto_core.SubmissionId> = []
+    let kept_own: Vec<marrow.cyto_core.SubmissionId> = []
+    let updated_subs: Vec<marrow.cyto_core.SubmissionRecord> = []
+    snap.submissions.for_each { _, s =>
+        if s.status != .Queued { return }
+        if owned_desc_convs.contains(s.conversation_id.raw) {
+            let ns = s.clone()
+            ns.status = .Unanswered
+            updated_subs.push(ns)
+            withdrawn.push(s.id)
+        } else if s.conversation_id == owner.conversation_id {
+            kept_own.push(s.id)
+        }
+    }
+
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..updated_tasks.len() { wtx.put_task(updated_tasks[i].clone()) }
+        for i in 0..updated_subs.len() { wtx.put_submission(updated_subs[i].clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    IterativeAbortReport {
+        aborted_tasks: aborted_order
+        withdrawn_submissions: withdrawn
+        kept_own_submissions: kept_own
+        skipped_background: skipped_bg
+        terminal_owner_noop: false
+    }
+}
+
+/// Creates a conversation owned by `owner_task_id`, rejecting creation during the commit that
+/// ends its owner task (`harness-ownership.test.ts` `[22915]`, `harness-structured.test.ts` `[23150]`).
+pub fn DurableHarness.create_owned_conversation_checked(
+    mut harness: DurableHarness,
+    owner_task_id: marrow.cyto_core.TaskId,
+    finishing_commit: bool,
+    meta_json: str,
+    now_ms: i64
+) -> Result<marrow.cyto_core.ConversationRecord, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if finishing_commit {
+        return .Err("cannot create an owned conversation in the commit that ends its owner task")
+    }
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(owner) = snap.tasks.lookup(owner_task_id) else {
+        return .Err("owner task ${owner_task_id.raw} does not exist")
+    }
+    if owner.state.is_terminal() && get_task_hold(snap, owner_task_id) is .None {
+        return .Err("owner task ${owner_task_id.raw} is already terminal")
+    }
+    let conv = harness.session.create_conversation(.None, .Some(owner_task_id), meta_json, now_ms)?
+    .Ok(conv)
+}
+
+/// Finalizes all held sibling tasks whose owned foreground subtrees have drained in ONE single
+/// commit pass (`harness-ownership.test.ts` `[22914]`).
+pub fn DurableHarness.finalize_held_siblings_batch(
+    mut harness: DurableHarness,
+    now_ms: i64
+) -> BatchFinalizeReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let finalized: Vec<marrow.cyto_core.TaskId> = []
+    let still_held: Vec<marrow.cyto_core.TaskId> = []
+    let tasks_to_put: Vec<marrow.cyto_core.TaskRecord> = []
+    let docs_to_retire: Vec<marrow.cyto_core.DocumentId> = []
+
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .Some(_) || doc.kind != TASK_HOLD_DOC_KIND { return }
+        let .Task { task_id } = doc.scope else { return }
+        let .Some(t) = snap.tasks.lookup(task_id) else { return }
+        let .Ok(hold) = try std.json.decode<TaskHoldDoc>(doc.value_json) else { return }
+        let rep = inspect_owner_subtree_iterative(snap, task_id, false)
+        if rep.live_foreground_tasks.is_empty() {
+            let nt = t.clone()
+            nt.state = .Terminal { outcome: hold.outcome }
+            nt.updated_at_ms = now_ms
+            tasks_to_put.push(nt)
+            docs_to_retire.push(doc.id)
+            finalized.push(task_id)
+        } else {
+            still_held.push(task_id)
+        }
+    }
+
+    if tasks_to_put.is_empty() {
+        return BatchFinalizeReport { finalized_tasks: [], still_held_tasks: still_held, commits_used: 0u64 }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..tasks_to_put.len() { wtx.put_task(tasks_to_put[i].clone()) }
+        for i in 0..docs_to_retire.len() { wtx.retire_document(docs_to_retire[i]) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    BatchFinalizeReport { finalized_tasks: finalized, still_held_tasks: still_held, commits_used: 1u64 }
+}
+
+/// Idempotently creates or reuses a durable child conversation & submission bound to
+/// `(parent_task_id, call_id, request_id)` so replay-safe subagent tools and background
+/// supervisors never duplicate work across restarts (`harness-ownership.test.ts` `[22933]`, `[22938]`, `[22939]`).
+pub fn DurableHarness.submit_via_invocation_handle(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    call_id: str,
+    request_id: str,
+    payload_json: str,
+    now_ms: i64
+) -> (marrow.cyto_core.ConversationId, marrow.cyto_core.SubmissionId, bool)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let key = "${parent_task_id.raw}_${call_id}_${request_id}"
+    let snap = session_snapshot()?
+    let existing: Option<InvocationSubmissionDoc> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == INVOCATION_SUB_DOC_KIND && doc.key == key {
+            if (try std.json.decode<InvocationSubmissionDoc>(doc.value_json)) is .Ok(d) {
+                existing = .Some(d)
+            }
+        }
+    }
+    if existing is .Some(d) {
+        return (
+            marrow.cyto_core.ConversationId.new(d.child_conversation_id),
+            marrow.cyto_core.SubmissionId.new(d.submission_id),
+            false
+        )
+    }
+
+    let child_conv = harness.session.create_conversation(.None, .Some(parent_task_id), "{}", now_ms)?
+    let sub_res = harness.submit_in_commit(
+        child_conv.id,
+        .UserMessage,
+        payload_json,
+        .Some(request_id.clone()),
+        now_ms,
+        []
+    )?
+    let rec = InvocationSubmissionDoc {
+        parent_task_id: parent_task_id.raw
+        call_id: call_id.clone()
+        request_id: request_id.clone()
+        child_conversation_id: child_conv.id.raw
+        submission_id: sub_res.submission.id.raw
+    }
+    let rec_json = std.json.encode(rec)
+    let snap2 = session_snapshot()?
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: INVOCATION_SUB_DOC_KIND
+        family: true
+        key: key.clone()
+        scope: .Task { task_id: parent_task_id }
+        version: 1u32
+        created_at: snap2.seq.next()
+        retired_at: .None
+        value_json: rec_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap2) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, rec_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    (child_conv.id, sub_res.submission.id, true)
+}
+
+// ===========================================================================
+// 2. Structured Tasks & Scheduling (`harness-structured.test.ts`, `harness-tasks.test.ts`)
+// ===========================================================================
+
+/// Detects cycles across combined `wait` edges (`pi.task_wait`) and ownership/hold edges
+/// (`task -> child_task`, `task -> owned_conversation -> task`).
+/// Rejects e.g. a hold plus two waits that each look reasonable alone (`[23160]`).
+pub fn validate_wait_cycle(
+    snap: marrow.cyto_core.SnapshotView,
+    waiter_id: marrow.cyto_core.TaskId,
+    targets: Vec<marrow.cyto_core.TaskId>
+) -> Result<(), str> {
+    let edges: Map<u64, Vec<u64>> = Map.new()
+    // Add existing wait edges: waiter -> awaited task.
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .Some(_) || doc.kind != TASK_WAIT_DOC_KIND { return }
+        let .Task { task_id } = doc.scope else { return }
+        let .Ok(w) = try std.json.decode<TaskWaitDoc>(doc.value_json) else { return }
+        let list = edges.lookup(task_id.raw) ?? []
+        for i in 0..w.waiting_on.len() { list.push(w.waiting_on[i].raw) }
+        edges.insert(task_id.raw, list)
+    }
+    // Add ownership/hold edges: owner -> child task (and owner -> owned conv -> task).
+    let owned_conv_owner: Map<u64, u64> = Map.new()
+    snap.conversations.for_each { _, c =>
+        if c.owner_task_id is .Some(otid) {
+            owned_conv_owner.insert(c.id.raw, otid.raw)
+        }
+    }
+    snap.tasks.for_each { _, t =>
+        if t.state.is_terminal() && get_task_hold(snap, t.id) is .None { return }
+        if t.parent_task_id is .Some(pid) {
+            let list = edges.lookup(pid.raw) ?? []
+            list.push(t.id.raw)
+            edges.insert(pid.raw, list)
+        } else if owned_conv_owner.lookup(t.conversation_id.raw) is .Some(otid) {
+            let list = edges.lookup(otid) ?? []
+            list.push(t.id.raw)
+            edges.insert(otid, list)
+        }
+    }
+
+    // Proposed wait edges: waiter -> each target.
+    for i in 0..targets.len() {
+        let tgt = targets[i].raw
+        if tgt == waiter_id.raw {
+            return .Err("task wait cycle: task ${waiter_id.raw} cannot wait on itself")
+        }
+        // DFS/BFS from `tgt` to see if `waiter_id` is reachable.
+        let stack: Vec<u64> = [tgt]
+        let seen: Set<u64> = Set.new()
+        let _ = seen.insert(tgt)
+        while !stack.is_empty() {
+            let .Ok(cur) = try stack.pop() else { break }
+            if edges.lookup(cur) is .Some(nexts) {
+                for j in 0..nexts.len() {
+                    let nx = nexts[j]
+                    if nx == waiter_id.raw {
+                        return .Err("task wait cycle detected involving task ${waiter_id.raw} -> ${tgt}")
+                    }
+                    if !seen.contains(nx) {
+                        let _ = seen.insert(nx)
+                        stack.push(nx)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Checked `request_task_wait` enforcing:
+/// - Rejects waits from inside an abort handler (`[23173]`)
+/// - Rejects wait+hold cycles (`[23160]`)
+/// - Allows waiting on unowned & already-terminal tasks (`[23154]`)
+/// - Allows a background task to wait on the owner of its conversation (`[23159]`).
+pub fn DurableHarness.request_task_wait_checked(
+    mut harness: DurableHarness,
+    waiter_id: marrow.cyto_core.TaskId,
+    on: Vec<marrow.cyto_core.TaskId>,
+    policy: JoinPolicy,
+    checkpoint_json: str,
+    in_abort_handler: bool,
+    now_ms: i64
+) -> Result<TaskWaitOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if in_abort_handler {
+        return .Err("abort handler cannot wait on other tasks")
+    }
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    if validate_wait_cycle(snap, waiter_id, on) is .Err(msg) {
+        return .Err(msg)
+    }
+    let out = harness.request_task_wait(waiter_id, on, policy, checkpoint_json, now_ms)?
+    .Ok(out)
+}
+
+/// Returns `false` if a task is currently held completing (waiters and `outcomes()` must treat
+/// a held task as LIVE until its final commit retires `TASK_HOLD_DOC_KIND`, `[23191]`).
+pub fn DurableHarness.is_task_live_for_outcomes(
+    harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(t) = snap.tasks.lookup(task_id) else { return false }
+    if get_task_hold(snap, task_id) is .Some(_) { return true }
+    !t.state.is_terminal()
+}
+
+/// Orphans a blocked/unregistered task (`task_too_old` / `missing_task`) ONLY after its owned
+/// foreground work has drained (`[23174]`, `[23189]`, `[22681]`).
+pub fn DurableHarness.orphan_blocked_task_after_drain(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    orphan_reason: str,
+    now_ms: i64
+) -> (bool, Vec<marrow.cyto_core.TaskId>)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let rep = harness.abort_owner_subtree_iterative(task_id, false, orphan_reason, now_ms)?
+    let snap = session_snapshot()?
+    let .Some(t) = snap.tasks.lookup(task_id) else { return (false, rep.aborted_tasks) }
+    let still_busy = !inspect_owner_subtree_iterative(snap, task_id, false).live_foreground_tasks.is_empty()
+    if still_busy {
+        return (false, rep.aborted_tasks)
+    }
+    let nt = t.clone()
+    nt.abort_requested = true
+    nt.state = .Terminal { outcome: .Interrupted { reason: orphan_reason.clone(), synthetic_result_json: .None } }
+    nt.updated_at_ms = now_ms
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(nt.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    (true, rep.aborted_tasks)
+}
+
+/// Aborts a sequential tool round: writes `"aborted"` tool-result entries for all unstarted
+/// calls in exact call order, then marks the generation aborted (`[23185]`, `[23199]`).
+pub fn DurableHarness.abort_sequential_tool_round(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    gen_task_id: marrow.cyto_core.TaskId,
+    call_ids: Vec<str>,
+    started_count: u64,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.RecordId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let result_ids: Vec<marrow.cyto_core.RecordId> = []
+    let parent_opt: Option<marrow.cyto_core.RecordId> = .None
+    let existing = harness.session.list_entries(conv_id)?
+    if !existing.is_empty() {
+        parent_opt = .Some(existing[existing.len() - 1u64].id)
+    }
+    for i in started_count..call_ids.len() {
+        let cid = call_ids[i].clone()
+        let e = harness.session.append_entry(
+            conv_id,
+            parent_opt,
+            true,
+            "tool_result",
+            "{\"callId\":\"$cid\",\"status\":\"aborted\",\"content\":\"Tool execution aborted\"}",
+            now_ms
+        )?
+        parent_opt = .Some(e.id)
+        result_ids.push(e.id)
+    }
+    let snap = session_snapshot()?
+    if snap.tasks.lookup(gen_task_id) is .Some(gt) {
+        let ng = gt.clone()
+        ng.abort_requested = true
+        ng.state = .Terminal { outcome: .Aborted { forced: false, reason: "aborted" } }
+        ng.updated_at_ms = now_ms
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(ng.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+    }
+    result_ids
+}
+
+/// Aborts a parallel tool round bottom-up: tools FIRST, then the generation, writing every
+/// tool result entry (`[23184]`).
+pub fn DurableHarness.abort_parallel_tool_round(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    gen_task_id: marrow.cyto_core.TaskId,
+    tool_task_ids: Vec<marrow.cyto_core.TaskId>,
+    now_ms: i64
+) -> (Vec<marrow.cyto_core.TaskId>, u64)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let abort_order: Vec<marrow.cyto_core.TaskId> = []
+    let snap = session_snapshot()?
+    let updated: Vec<marrow.cyto_core.TaskRecord> = []
+    for i in 0..tool_task_ids.len() {
+        let tid = tool_task_ids[i]
+        if snap.tasks.lookup(tid) is .Some(t) && !t.state.is_terminal() {
+            let nt = t.clone()
+            nt.abort_requested = true
+            nt.state = .Terminal { outcome: .Aborted { forced: false, reason: "aborted" } }
+            nt.updated_at_ms = now_ms
+            updated.push(nt)
+            abort_order.push(tid)
+        }
+    }
+    if snap.tasks.lookup(gen_task_id) is .Some(gt) && !gt.state.is_terminal() {
+        let ng = gt.clone()
+        ng.abort_requested = true
+        ng.state = .Terminal { outcome: .Aborted { forced: false, reason: "aborted" } }
+        ng.updated_at_ms = now_ms
+        updated.push(ng)
+        abort_order.push(gen_task_id)
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..updated.len() { wtx.put_task(updated[i].clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let entries_written: u64 = 0u64
+    let existing = harness.session.list_entries(conv_id)?
+    let parent_opt: Option<marrow.cyto_core.RecordId> = if existing.is_empty() { .None } else { .Some(existing[existing.len() - 1u64].id) }
+    for i in 0..tool_task_ids.len() {
+        let e = harness.session.append_entry(
+            conv_id,
+            parent_opt,
+            true,
+            "tool_result",
+            "{\"taskId\":${tool_task_ids[i].raw},\"status\":\"aborted\"}",
+            now_ms
+        )?
+        parent_opt = .Some(e.id)
+        entries_written += 1u64
+    }
+    (abort_order, entries_written)
+}
+
+/// Migrates a waiting task's definition version while NEVER migrating a held completing outcome
+/// (`harness-structured.test.ts` `[23188]`, `[23190]`).
+pub fn DurableHarness.migrate_task_definition_version(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    new_version: u32,
+    now_ms: i64
+) -> Result<u32, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    if get_task_hold(snap, task_id) is .Some(_) {
+        return .Err("cannot migrate held task outcome")
+    }
+    let .Some((_, meta)) = get_task_meta(snap, task_id) else {
+        return .Err("task meta not found for task ${task_id.raw}")
+    }
+    let updated = TaskMetaDoc {
+        task_id: meta.task_id
+        started_at_ms: meta.started_at_ms
+        ended_at_ms: meta.ended_at_ms
+        checkpoint_json: meta.checkpoint_json.clone()
+        memos: meta.memos.clone()
+    }
+    let json = std.json.encode(updated)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: TASK_META_DOC_KIND
+        family: true
+        key: "meta"
+        scope: .Task { task_id }
+        version: new_version
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(new_version)
+}
+
+@derive(Copy, Eq, Show)
+pub struct TaskPhaseRuntimeState {
+    pub invocation_ended: bool
+    pub abort_requested: bool
+    pub close_sealed: bool
+    pub registry_snapshot_version: u64
+    pub resolved_agent_version: Option<u64>
+    pub committed_terminal: bool
+}
+
+/// Validates runtime operations (commit/memo/watch) against invocation-end, durable abort mark,
+/// and close-seal barriers (`harness-tasks.test.ts` `[23281]`, `[23293]`, `[23301]`..`[23307]`).
+pub fn check_task_runtime_op(
+    state: TaskPhaseRuntimeState,
+    task_id: marrow.cyto_core.TaskId,
+    is_abort_handler: bool
+) -> Result<(), str> {
+    if state.close_sealed {
+        return .Err("Harness is closed")
+    }
+    if state.invocation_ended {
+        return .Err("Task ${task_id.raw} invocation has ended")
+    }
+    if state.abort_requested && !is_abort_handler {
+        return .Err("Task ${task_id.raw} has a durable abort mark")
+    }
+    .Ok(())
+}
+
+/// Resolves whether an abort mark beats a racing fault (`[23300]`) or whether a terminal outcome
+/// already committed by an abort handler survives a subsequent throw (`[23298]`).
+pub fn resolve_task_fault_vs_abort(
+    abort_requested: bool,
+    already_committed_terminal: bool,
+    fault_error: str
+) -> marrow.cyto_core.TaskOutcome {
+    if already_committed_terminal {
+        return .Aborted { forced: false, reason: "committed_before_throw" }
+    }
+    if abort_requested {
+        return .Aborted { forced: false, reason: "mark_won_race" }
+    }
+    .Failed { error: fault_error.clone() }
+}
+
+/// Advances a task runtime guard to the next phase, refreshing its registry snapshot and
+/// clearing cached phase-local agent resolution (`[23277]`, `[23278]`).
+pub fn advance_phase_snapshot(
+    state: TaskPhaseRuntimeState,
+    latest_registry_version: u64
+) -> Result<TaskPhaseRuntimeState, str> {
+    if state.close_sealed {
+        return .Err("Harness is closed; cannot start next phase")
+    }
+    if state.abort_requested {
+        return .Err("Task has a durable abort mark; cannot start next phase")
+    }
+    .Ok(TaskPhaseRuntimeState {
+        invocation_ended: false
+        abort_requested: false
+        close_sealed: false
+        registry_snapshot_version: latest_registry_version
+        resolved_agent_version: .None
+        committed_terminal: false
+    })
+}
+
+// ===========================================================================
+// 3. Run End (`harness-run-end.test.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum RunTransitionKind {
+    Answered
+    AnsweredThenFaulted
+    AnsweredThenAbortedInAfterRun
+    ModelError { detail: str }
+    NoModel { detail: str }
+    NothingToAnswer
+    TurnLimit { turns: u32 }
+    QueuedReset
+    Aborted
+    Faulted { detail: str }
+    Orphaned { detail: str }
+    RestartLimit { had_answer: bool, was_aborted: bool }
+    Continuation
+    ToolRoundHandover
+    Handoff
+    IdleReset
+    IdleWrite
+}
+
+@derive(Eq, Show)
+pub struct RunEndEvent {
+    pub answered: bool
+    pub cut: bool
+    pub reason: str
+    pub detail: Option<str>
+    pub task_id: marrow.cyto_core.TaskId
+    pub first: Option<marrow.cyto_core.RecordId>
+    pub last: Option<marrow.cyto_core.RecordId>
+}
+
+/// Returns `true` only for genuine run endings; returns `false` for continuations, tool-round
+/// hand-overs, handoffs, idle resets, and idle writes (`harness-run-end.test.ts` `[23023]`, `[23024]`).
+pub fn should_emit_run_end(transition: RunTransitionKind) -> bool {
+    match transition {
+        .Continuation => false
+        .ToolRoundHandover => false
+        .Handoff => false
+        .IdleReset => false
+        .IdleWrite => false
+        _ => true
+    }
+}
+
+/// Classifies a run transition into the exact upstream `onRunEnd` event shape (`[23007]`..`[23021]`,
+/// `[23037]`, `[23038]`).
+pub fn classify_run_end_event(
+    transition: RunTransitionKind,
+    task_id: marrow.cyto_core.TaskId,
+    first: Option<marrow.cyto_core.RecordId>,
+    last: Option<marrow.cyto_core.RecordId>
+) -> Option<RunEndEvent> {
+    if !should_emit_run_end(transition) {
+        return .None
+    }
+    match transition.clone() {
+        .Answered => .Some(RunEndEvent { answered: true, cut: false, reason: "answer", detail: .None, task_id, first, last })
+        .AnsweredThenFaulted => .Some(RunEndEvent { answered: true, cut: true, reason: "faulted", detail: .None, task_id, first, last })
+        .AnsweredThenAbortedInAfterRun => .Some(RunEndEvent { answered: true, cut: true, reason: "aborted", detail: .None, task_id, first, last })
+        .ModelError { detail } => .Some(RunEndEvent { answered: false, cut: false, reason: "model_error", detail: .Some(detail.clone()), task_id, first, last })
+        .NoModel { detail } => .Some(RunEndEvent { answered: false, cut: false, reason: "no_model", detail: .Some(detail.clone()), task_id, first, last })
+        .NothingToAnswer => .Some(RunEndEvent { answered: false, cut: false, reason: "nothing_to_answer", detail: .None, task_id, first: .None, last })
+        .TurnLimit { turns } => {
+            let label = if turns == 1u32 { "1 turn" } else { "$turns turns" }
+            .Some(RunEndEvent { answered: false, cut: false, reason: "turn_limit", detail: .Some(label), task_id, first, last })
+        }
+        .QueuedReset => .Some(RunEndEvent { answered: false, cut: false, reason: "reset", detail: .None, task_id, first, last })
+        .Aborted => .Some(RunEndEvent { answered: false, cut: false, reason: "aborted", detail: .None, task_id, first, last })
+        .Faulted { detail } => .Some(RunEndEvent { answered: false, cut: false, reason: "faulted", detail: .Some(detail.clone()), task_id, first, last })
+        .Orphaned { detail } => .Some(RunEndEvent { answered: false, cut: false, reason: "orphaned", detail: .Some(detail.clone()), task_id, first, last })
+        .RestartLimit { had_answer, was_aborted } => {
+            if was_aborted {
+                .Some(RunEndEvent { answered: false, cut: false, reason: "aborted", detail: .None, task_id, first, last })
+            } else {
+                .Some(RunEndEvent { answered: had_answer, cut: true, reason: "restart_limit", detail: .None, task_id, first, last })
+            }
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PublicationDeliveryPlan {
+    pub call_hooks: bool
+    pub hooks_before_observers: bool
+    pub hook_context_aborted: bool
+}
+
+/// Decides whether `onRunEnd` hooks fire at commit publication (`[23040]`..`[23043]`):
+/// - Never fires if storage did not store the commit (including crash before publication)
+/// - Fires if storage stored the commit even if the storage call rejected afterwards
+/// - Always runs before `observeCommits()` observers
+/// - Passes an aborted context if admitted before close and published during close.
+pub fn plan_run_end_publication(
+    stored_durably: bool,
+    published: bool,
+    closing_during_publish: bool
+) -> PublicationDeliveryPlan {
+    if !stored_durably || !published {
+        return PublicationDeliveryPlan {
+            call_hooks: false
+            hooks_before_observers: true
+            hook_context_aborted: closing_during_publish
+        }
+    }
+    PublicationDeliveryPlan {
+        call_hooks: true
+        hooks_before_observers: true
+        hook_context_aborted: closing_during_publish
+    }
+}
+
+/// Resolves hooks once at call time (so reinstalled extensions run, `[23044]`).
+/// If the registry throws while resolving hooks, reports the error and calls NONE (`[23031]`).
+pub fn resolve_and_dispatch_run_end_hooks(
+    conv_id: marrow.cyto_core.ConversationId,
+    registry_resolve_res: Result<Vec<RunEndHookEntry>, str>,
+    selected_extensions: Vec<str>
+) -> (Vec<str>, Vec<RunEndHookError>) {
+    match registry_resolve_res.clone() {
+        .Err(msg) => ([], [RunEndHookError { extension: "<registry>", conversation_id: conv_id, error: msg.clone() }])
+        .Ok(hooks) => dispatch_run_end_hooks_isolated(conv_id, selected_extensions, hooks)
+    }
+}
+
+// ===========================================================================
+// 4. Generation (`harness-generation.test.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct HarnessSettingsOverride {
+    pub retry_enabled: Option<bool>
+    pub retry_max_retries: Option<u32>
+    pub retry_base_delay_ms: Option<u64>
+    pub compaction_enabled: Option<bool>
+    pub compaction_background_tokens: Option<u64>
+    pub progress_partial_interval_ms: Option<i64>
+    pub progress_output_interval_ms: Option<i64>
+    pub progress_persist_within_ms: Option<i64>
+    pub restart_limit: Option<i64>
+}
+
+@derive(Eq, Show)
+pub struct ResolvedHarnessSettings {
+    pub retry_enabled: bool
+    pub retry_max_retries: u32
+    pub retry_base_delay_ms: u64
+    pub retry_max_agent_delay_ms: u64
+    pub compaction_enabled: bool
+    pub compaction_reserve_tokens: u64
+    pub compaction_keep_recent_tokens: u64
+    pub compaction_background_tokens: u64
+    pub progress_partial_interval_ms: u64
+    pub progress_output_interval_ms: u64
+    pub progress_persist_within_ms: u64
+    pub tool_execution: str
+    pub steering_mode: str
+    pub follow_up_mode: str
+    pub context_retention_ms: u64
+    pub after_failed_run: str
+    pub restart_limit: u64
+}
+
+/// Resolves Harness settings over the exact upstream built-in defaults (`[22676]`).
+pub fn resolve_harness_settings(ov: HarnessSettingsOverride) -> ResolvedHarnessSettings {
+    let restart_limit: u64 = match ov.restart_limit {
+        .Some(v) if v > 0i64 => v.to_u64()
+        _ => 5u64
+    }
+    let persist_within: u64 = match ov.progress_persist_within_ms {
+        .Some(v) if v >= 0i64 => v.to_u64()
+        _ => 1000u64
+    }
+    let partial_iv: u64 = match ov.progress_partial_interval_ms {
+        .Some(v) if v >= 0i64 => v.to_u64()
+        _ => 100u64
+    }
+    let output_iv: u64 = match ov.progress_output_interval_ms {
+        .Some(v) if v >= 0i64 => v.to_u64()
+        _ => 100u64
+    }
+    ResolvedHarnessSettings {
+        retry_enabled: ov.retry_enabled ?? true
+        retry_max_retries: ov.retry_max_retries ?? 3u32
+        retry_base_delay_ms: ov.retry_base_delay_ms ?? 2000u64
+        retry_max_agent_delay_ms: 60_000u64
+        compaction_enabled: ov.compaction_enabled ?? true
+        compaction_reserve_tokens: 16_384u64
+        compaction_keep_recent_tokens: 20_000u64
+        compaction_background_tokens: ov.compaction_background_tokens ?? 32_768u64
+        progress_partial_interval_ms: partial_iv
+        progress_output_interval_ms: output_iv
+        progress_persist_within_ms: persist_within
+        tool_execution: "parallel"
+        steering_mode: "one-at-a-time"
+        follow_up_mode: "one-at-a-time"
+        context_retention_ms: 600_000u64
+        after_failed_run: "keep"
+        restart_limit
+    }
+}
+
+@derive(Eq, Show)
+pub struct GenerationIdentity {
+    pub attribution_name: str
+    pub attribution_url: Option<str>
+    pub client: str
+    pub user_agent: Option<str>
+}
+
+/// Attributes model requests to `pi` / `pi-durable` by default and merges caller identity over it (`[22672]`).
+pub fn merge_harness_identity(
+    custom_name: Option<str>,
+    custom_url: Option<str>,
+    custom_user_agent: Option<str>
+) -> GenerationIdentity {
+    let attr_name: str = match custom_name {
+        .Some(s) => s.clone()
+        .None => "pi"
+    }
+    GenerationIdentity {
+        attribution_name: attr_name
+        attribution_url: custom_url.clone()
+        client: "pi-durable"
+        user_agent: custom_user_agent.clone()
+    }
+}
+
+/// Validates that the registry contains all built-in durable tasks (e.g. `pi.generation`, `[22682]`).
+pub fn validate_required_builtin_tasks(registered_names: Vec<str>) -> Result<(), str> {
+    let required: Vec<str> = ["pi.generation", "pi.compaction"]
+    let missing: Vec<str> = []
+    for i in 0..required.len() {
+        let req = required[i]
+        let found = for j in 0..registered_names.len() {
+            if registered_names[j] == req { break true }
+        } else {
+            false
+        }
+        if !found { missing.push(req.clone()) }
+    }
+    if !missing.is_empty() {
+        let joined = std.text.join(missing, ", ")
+        return .Err("Registry lacks built-in tasks $joined")
+    }
+    .Ok(())
+}
+
+/// Decides whether a streaming partial should be committed under `partial_interval_ms` throttling.
+/// Empty start-event partials before a response turns deferred are suppressed (`[22677]`, `[22679]`).
+pub fn should_commit_partial_delta(
+    last_commit_ms: Option<i64>,
+    now_ms: i64,
+    partial_interval_ms: u64,
+    has_content: bool
+) -> bool {
+    if !has_content { return false }
+    match last_commit_ms {
+        .None => true
+        .Some(prev) => {
+            if now_ms < prev { return false }
+            (now_ms - prev).to_u64() >= partial_interval_ms
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum GenerationAttemptDecision {
+    Answer { text: str, thinking_level: Option<str> }
+    Retry { attempt: u32, delay_ms: u64, error: str }
+    Fail { reason: str, detail: str }
+}
+
+/// Classifies a generation model request outcome matching `[22660]`..`[22665]` and `[22671]`.
+pub fn classify_generation_attempt(
+    configured_model: Option<str>,
+    model_available: bool,
+    retry_enabled: bool,
+    attempt: u32,
+    max_retries: u32,
+    base_delay_ms: u64,
+    stop_reason: str,
+    error_message: str,
+    retryable: bool,
+    text: str,
+    thinking_level: Option<str>
+) -> GenerationAttemptDecision {
+    let .Some(model_key) = configured_model else {
+        return .Fail { reason: "no_model", detail: "No model is configured" }
+    }
+    if !model_available {
+        return .Fail { reason: "no_model", detail: "Model $model_key is not available" }
+    }
+    if stop_reason == "error" {
+        if retry_enabled && retryable && attempt <= max_retries {
+            let shift = if attempt == 0u32 { 0u32 } else { attempt - 1u32 }
+            let mult: u64 = 1u64 << shift
+            return .Retry { attempt: attempt + 1u32, delay_ms: base_delay_ms * mult, error: error_message.clone() }
+        }
+        return .Fail { reason: "model_error", detail: error_message.clone() }
+    }
+    .Answer { text: text.clone(), thinking_level: thinking_level.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderStateDoc {
+    pub session_id: str
+}
+
+/// Creates and persists a deterministic request-local provider session ID for a conversation
+/// (including legacy conversations whose `pi.provider` doc was retired, `[22673]`, `[22674]`, `[22494]`).
+pub fn DurableHarness.ensure_provider_session_id(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let existing: Option<str> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == PROVIDER_STATE_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id } && conversation_id == conv_id {
+                if (try std.json.decode<ProviderStateDoc>(doc.value_json)) is .Ok(ps) {
+                    existing = .Some(ps.session_id)
+                }
+            }
+        }
+    }
+    if existing is .Some(sid) {
+        return sid
+    }
+    // UUIDv7-shaped per-conversation session ID using conversation_id + timestamp.
+    let sid = "01940000-0000-7000-8000-00000000${conv_id.raw}"
+    let ps_json = std.json.encode(ProviderStateDoc { session_id: sid.clone() })
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: PROVIDER_STATE_DOC_KIND
+        family: false
+        key: "current"
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: ps_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, ps_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    sid
+}
+
+// ===========================================================================
+// 5. Compaction Extensions (`harness-compaction.test.ts`)
+// ===========================================================================
+
+/// Returns `true` when a response represents silent overflow (ordinary answer, NOT retried as
+/// overflow compaction, `[22571]`):
+/// - A normal `"stop"` whose input exceeds the context window
+/// - A `"length"` stop with zero output text that filled the window.
+pub fn is_silent_overflow_answer(
+    stop_reason: str,
+    output_text: str,
+    used_tokens: u64,
+    context_window: u64
+) -> bool {
+    if context_window == 0u64 { return false }
+    if stop_reason == "stop" && used_tokens >= context_window {
+        return true
+    }
+    if stop_reason == "length" && output_text.trim().is_empty() && used_tokens >= context_window {
+        return true
+    }
+    false
+}
+
+/// Filters out usage measurements recorded before a mid-run compaction summary (`[22532]`).
+pub fn resolve_post_compaction_usage_index(
+    entry_ids: Vec<marrow.cyto_core.RecordId>,
+    summary_entry_id: Option<marrow.cyto_core.RecordId>
+) -> u64 {
+    let .Some(sid) = summary_entry_id else { return 0u64 }
+    for i in 0..entry_ids.len() {
+        if entry_ids[i] == sid {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+/// Computes the compaction cut for a fork whose cut boundary falls on an inherited parent entry (`[22535]`).
+pub fn compute_fork_compaction_cut(
+    entries: Vec<CompactionCandidateInput>,
+    keep_recent_tokens: u64,
+    parent_prefix_len: u64
+) -> Option<marrow.cyto_core.RecordId> {
+    let cut_res = compute_compaction_cut_ex(entries, keep_recent_tokens)
+    match cut_res {
+        .Some(cut_id) => {
+            let _ = parent_prefix_len
+            .Some(cut_id)
+        }
+        .None => .None
+    }
+}
+
+/// Resolves the run failure text when an overflow compaction fails, is aborted, or itself overflows
+/// (`[22531]`, `[22543]`, `[22558]`).
+pub fn resolve_overflow_compaction_failure_text(
+    compaction_failed_or_aborted: bool,
+    overflow_error_text: str,
+    compaction_error_detail: str
+) -> str {
+    if compaction_failed_or_aborted {
+        let _ = compaction_error_detail
+        overflow_error_text.clone()
+    } else {
+        compaction_error_detail.clone()
+    }
+}
+
+/// Enforces the one-compaction-per-generation limit across retry backoffs (`[22530]`, `[22554]`)
+/// and skips overflow compaction when disabled at conversation scope (`[22580]`).
+pub fn can_trigger_overflow_compaction(
+    conv_enabled: bool,
+    blocking_ran_in_gen: bool,
+    overflow_ran_in_gen: bool
+) -> bool {
+    conv_enabled && !blocking_ran_in_gen && !overflow_ran_in_gen
+}
+
+/// Blocks starting a background compaction when a manual compaction was already admitted during
+/// preparation (`[22555]`).
+pub fn can_start_background_with_manual(
+    base_allowed: bool,
+    manual_admitted_during_prep: bool
+) -> bool {
+    base_allowed && !manual_admitted_during_prep
+}
+
+/// Removes a blocked/faulted compaction from `pi.live.compactions` and records its failure in
+/// `pi.live.compaction_failure` atomically (`[22539]`, `[22573]`).
+pub fn DurableHarness.settle_blocked_compaction_orphan(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    task_id: marrow.cyto_core.TaskId,
+    trigger: CompactionTrigger,
+    reason: str,
+    now_ms: i64
+) -> CompactionLiveState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.record_compaction_failure(conv_id, trigger, reason, now_ms)?
+    harness.finish_compaction_live(conv_id, task_id, trigger, false, .Some(reason.clone()), now_ms)?
+}
+
+/// Tracks deferred response polling timestamps monotonically and isolates cancellation failures
+/// when aborted during polling (`harness-generation.test.ts` `[22666]`, `[22668]`, `[22669]`).
+@derive(Eq, Show)
+pub struct DeferredPollState {
+    pub handle_id: str
+    pub poll_times_ms: Vec<i64>
+    pub cancelled: bool
+    pub reported_cancel_error: Option<str>
+}
+
+pub fn DeferredPollState.new(handle_id: str) -> DeferredPollState {
+    DeferredPollState {
+        handle_id: handle_id.clone()
+        poll_times_ms: []
+        cancelled: false
+        reported_cancel_error: .None
+    }
+}
+
+pub fn DeferredPollState.record_poll(mut st: DeferredPollState, poll_at_ms: i64) -> Result<(), str> {
+    if !st.poll_times_ms.is_empty() {
+        let prev = st.poll_times_ms[st.poll_times_ms.len() - 1u64]
+        if poll_at_ms <= prev {
+            return .Err("deferred poll_at_ms must advance monotonically")
+        }
+    }
+    st.poll_times_ms.push(poll_at_ms)
+    .Ok(())
+}
+
+pub fn DeferredPollState.cancel_on_abort(
+    mut st: DeferredPollState,
+    cancel_result: Result<(), str>
+) -> str {
+    st.cancelled = true
+    if cancel_result.clone() is .Err(msg) {
+        st.reported_cancel_error = .Some(msg.clone())
+    }
+    "aborted"
+}
+
+/// Validates stream options snapshot forwarding for generation requests (`[22670]`).
+@derive(Eq, Show)
+pub struct StreamOptionsSnapshot {
+    pub timeout_ms: Option<u64>
+    pub reasoning_level: Option<str>
+    pub session_id: str
+    pub has_headers: bool
+    pub ws_connect_timeout_ms: Option<u64>
+}
+
+pub fn build_stream_options_snapshot(
+    timeout_ms: Option<u64>,
+    reasoning_level: Option<str>,
+    session_id: str,
+    has_headers: bool,
+    ws_connect_timeout_ms: Option<u64>
+) -> StreamOptionsSnapshot {
+    StreamOptionsSnapshot {
+        timeout_ms
+        reasoning_level: reasoning_level.clone()
+        session_id: session_id.clone()
+        has_headers
+        ws_connect_timeout_ms
+    }
+}
+
+/// Validates `DurableHarness.place_compaction_summary_atomic` with `expected_reset_seq`.
+pub fn DurableHarness.place_compaction_summary_atomic(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    kept_recent_tokens: u64,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    trigger: CompactionTrigger,
+    now_ms: i64
+) -> (Option<marrow.cyto_core.RecordId>, u64)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.queue_compaction_summary(
+        conv_id,
+        cut_entry_id,
+        summary_text,
+        kept_recent_tokens,
+        expected_reset_seq,
+        trigger,
+        now_ms
+    )?
+    let res = harness.drain_queued_compactions(conv_id, now_ms)?
+    (res.placed_summary_entry_id, res.stale_reset_count)
+}

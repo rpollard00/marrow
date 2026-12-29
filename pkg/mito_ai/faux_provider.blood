@@ -1,0 +1,742 @@
+/// Upstream `packages/ai/src/providers/faux.ts` port:
+/// - `faux_text`, `faux_thinking`, `faux_tool_call`, `faux_assistant_message`
+/// - `FauxProvider` with multi-model definitions, queued responses & model-aware factories,
+///   replace/append queue operations, error/aborted/pending validation, exact prompt/output
+///   token estimation, session-scoped prompt prefix caching, fixed-size chunked streaming
+///   with partial `StreamingJsonParser` tool-call deltas, cooperative abort, deferred
+///   submit/poll/redeem/cancel, and `ApiProviderRegistry` registration/unregistration.
+namespace marrow.mito_ai
+
+pub const FAUX_DEFAULT_API: str = "faux"
+pub const FAUX_DEFAULT_PROVIDER: str = "faux"
+pub const FAUX_DEFAULT_MODEL_ID: str = "faux-1"
+pub const FAUX_DEFAULT_MODEL_NAME: str = "Faux Model"
+pub const FAUX_DEFAULT_BASE_URL: str = "http://localhost:0"
+
+@derive(Eq, Show)
+pub struct FauxModelDef {
+    pub id: str
+    pub name: Option<str> = .None
+    pub reasoning: bool = false
+    pub supports_images: bool = false
+    pub context_window: u64 = 128_000u64
+    pub max_tokens: u64 = 8_192u64
+    pub cost: ModelCost = ModelCost {}
+}
+
+@derive(Eq, Show)
+pub struct DeferredHandle {
+    pub provider: str
+    pub model_id: str
+    pub api: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub struct FauxProviderState {
+    pub call_count: u64 = 0u64
+    pub deferred_fetch_count: u64 = 0u64
+    pub cancelled_deferred: Vec<DeferredHandle> = []
+}
+
+@derive(Eq, Show)
+pub struct FauxDeferredConfig {
+    pub pending_fetches: u64 = 0u64
+    pub poll_after_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct FauxProviderConfig {
+    pub api: str = FAUX_DEFAULT_API
+    pub provider: str = FAUX_DEFAULT_PROVIDER
+    pub models: Vec<FauxModelDef> = []
+    pub token_size_min: u64 = 3u64
+    pub token_size_max: u64 = 5u64
+    pub tokens_per_second: Option<u64> = .None
+    pub deferred: Option<FauxDeferredConfig> = .None
+}
+
+@derive(Eq, Show)
+pub struct FauxAssistantResponse {
+    pub message: AssistantMessage
+    /// When true, simulates upstream `stopReason: "pending"` (rejected after streaming blocks).
+    pub is_pending: bool = false
+    pub deferred: Option<DeferredHandle> = .None
+}
+
+/// One queued step in a `FauxProvider`.
+/// Because Blood stored function pointers cannot capture, factories are pure functions
+/// of `(req, state, model)`.
+pub enum FauxResponseStep {
+    Msg { resp: FauxAssistantResponse }
+    Factory { f: fn(StreamRequest, FauxProviderState, Model) -> std.Result<FauxAssistantResponse, str> }
+}
+
+pub fn faux_text(text: str) -> ContentBlock {
+    .Text { text: text.clone() }
+}
+
+pub fn faux_thinking(thinking: str) -> ContentBlock {
+    .Thinking { thinking: thinking.clone() }
+}
+
+pub fn faux_tool_call(name: str, arguments_json: str, id: Option<str> = .None, seq: u64 = 1u64) -> ContentBlock {
+    let tid = match id {
+        .Some(v) if !v.is_empty() => v.clone()
+        _ => "tool:$seq"
+    }
+    .ToolCall {
+        id: tid,
+        name: name.clone(),
+        arguments_json: arguments_json.clone(),
+    }
+}
+
+pub fn faux_assistant_message(
+    content: Vec<ContentBlock>,
+    stop_reason: StopReason = .Stop,
+    error_message: Option<str> = .None,
+    response_id: Option<str> = .None,
+    timestamp_ms: i64 = 0,
+    is_pending: bool = false
+) -> FauxAssistantResponse {
+    FauxAssistantResponse {
+        message: AssistantMessage {
+            content: content.clone(),
+            api: .Custom,
+            provider: FAUX_DEFAULT_PROVIDER,
+            model: FAUX_DEFAULT_MODEL_ID,
+            response_id: response_id.clone(),
+            usage: Usage {},
+            stop_reason,
+            error_message: error_message.clone(),
+            timestamp_ms,
+        },
+        is_pending,
+    }
+}
+
+pub fn faux_assistant_text(
+    text: str,
+    stop_reason: StopReason = .Stop,
+    error_message: Option<str> = .None,
+    is_pending: bool = false
+) -> FauxAssistantResponse {
+    faux_assistant_message([faux_text(text)], stop_reason, error_message, .None, 0, is_pending)
+}
+
+pub fn faux_step_msg(resp: FauxAssistantResponse) -> FauxResponseStep {
+    .Msg { resp: resp.clone() }
+}
+
+pub fn faux_step_text(text: str) -> FauxResponseStep {
+    .Msg { resp: faux_assistant_text(text) }
+}
+
+pub fn faux_step_factory(
+    f: fn(StreamRequest, FauxProviderState, Model) -> std.Result<FauxAssistantResponse, str>
+) -> FauxResponseStep {
+    .Factory { f }
+}
+
+priv fn faux_ceil_div4(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n + 3u64) / 4u64 }
+}
+
+priv fn faux_content_to_text(blocks: Vec<ContentBlock>) -> str {
+    let parts: Vec<str> = []
+    for b in blocks {
+        match b {
+            .Text { text, .. } => parts.push(text.clone())
+            .Image { data_base64, mime_type } => parts.push("[image:$mime_type:${data_base64.len()}]")
+            .Thinking { thinking, .. } => parts.push(thinking.clone())
+            .ToolCall { name, arguments_json, .. } => parts.push("$name:$arguments_json")
+        }
+    }
+    join_strs(parts, "\n")
+}
+
+priv fn faux_tool_result_to_text(msg: ToolResultMessage) -> str {
+    let parts: Vec<str> = [msg.tool_name.clone()]
+    for b in msg.content {
+        parts.push(faux_content_to_text([b.clone()]))
+    }
+    join_strs(parts, "\n")
+}
+
+priv fn faux_tools_json(tools: Vec<ToolDef>) -> str {
+    let w = std.json.Writer.new()
+    w.array { mut w =>
+        for td in tools {
+            w.object { mut w =>
+                w.field_str("name", td.name)
+                w.field_str("description", td.description)
+                let trimmed = td.parameters_schema_json.trim()
+                let payload = if trimmed.is_empty() { "{}" } else { trimmed }
+                if (try w.field_raw("parameters", payload)).is_err() {
+                    let _ = (try w.field_raw("parameters", "{}")).ok()
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Builds the serialized prompt segments matching upstream `withUsageEstimate`.
+pub fn faux_prompt_segments(req: StreamRequest) -> Vec<str> {
+    let segs: Vec<str> = []
+    let sys_text = SystemMessage.render(req.system)
+    if !sys_text.is_empty() || !req.system.tools_added.is_empty() || !req.system.tools_removed.is_empty() {
+        let sp: Vec<str> = []
+        if !sys_text.is_empty() { sp.push(sys_text) }
+        for tr in req.system.tools_removed { sp.push("tool-:$tr") }
+        for ta in req.system.tools_added { sp.push("tool+:$ta") }
+        segs.push("system:${join_strs(sp, "\n")}")
+    }
+    for m in req.messages {
+        match m {
+            .User { msg } => segs.push("user:${faux_content_to_text(msg.content)}")
+            .Assistant { msg } => segs.push("assistant:${faux_content_to_text(msg.content)}")
+            .ToolResult { msg } => segs.push("toolResult:${faux_tool_result_to_text(msg)}")
+        }
+    }
+    if !req.tools.is_empty() {
+        segs.push("tools:${faux_tools_json(req.tools)}")
+    }
+    segs
+}
+
+priv fn faux_joined_len(segs: Vec<str>, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let total = (count - 1u64) * 2u64
+    let i: u64 = 0u64
+    while i < count {
+        total = total + segs[i].len()
+        i = i + 1u64
+    }
+    total
+}
+
+priv fn faux_common_prefix_str(a: str, b: str) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim && a.byte(i) == b.byte(i) {
+        i = i + 1u64
+    }
+    i
+}
+
+/// Computes exact common prefix character count across two prompt segment lists joined by `"\n\n"`.
+pub fn faux_common_prompt_prefix_len(prev: Vec<str>, curr: Vec<str>) -> u64 {
+    let idx: u64 = 0u64
+    while idx < prev.len() && idx < curr.len() && prev[idx] == curr[idx] {
+        idx = idx + 1u64
+    }
+    let prev_rest = if idx >= prev.len() {
+        ""
+    } else {
+        let slice = prev.slice(idx, prev.len())
+        let joined = join_strs(slice, "\n\n")
+        if idx > 0u64 { "\n\n$joined" } else { joined }
+    }
+    let curr_rest = if idx >= curr.len() {
+        ""
+    } else {
+        let slice = curr.slice(idx, curr.len())
+        let joined = join_strs(slice, "\n\n")
+        if idx > 0u64 { "\n\n$joined" } else { joined }
+    }
+    faux_joined_len(prev, idx) + faux_common_prefix_str(prev_rest, curr_rest)
+}
+
+priv fn faux_split_chunks(text: str, min_tok: u64, max_tok: u64) -> Vec<str> {
+    let tsize = if min_tok > 0u64 { min_tok } else { 1u64 }
+    let _ = max_tok
+    let char_size = tsize * 4u64
+    if char_size == 0u64 { char_size = 1u64 }
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let end = pos + char_size
+        if end > text.len() { end = text.len() }
+        // Advance to UTF-8 char boundary if needed
+        let safe_end = end
+        while safe_end < text.len() && !text.is_char_boundary(safe_end) {
+            safe_end = safe_end + 1u64
+        }
+        if safe_end == pos { break }
+        out.push(text[pos..safe_end].clone())
+        pos = safe_end
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv struct FauxDeferredEntry {
+    handle: DeferredHandle
+    resp: FauxAssistantResponse
+    remaining_pending: u64
+    req: StreamRequest
+    model: Model
+}
+
+pub struct FauxProvider {
+    pub api_name: str
+    pub provider_id: str
+    pub models: Vec<Model>
+    pub config: FauxProviderConfig
+    pub state: FauxProviderState = FauxProviderState {}
+    pub queue: Vec<FauxResponseStep> = []
+    pub prompt_cache: Vec<(str, Vec<str>)> = []
+    pub deferred_seq: u64 = 0u64
+    pub deferred_entries: Vec<FauxDeferredEntry> = []
+    pub registered: bool = false
+    pub fail_next_deferred_fetch: Option<str> = .None
+}
+
+pub fn FauxProvider.new(config: FauxProviderConfig = FauxProviderConfig {}) -> FauxProvider {
+    let defs: Vec<FauxModelDef> = if config.models.is_empty() {
+        [FauxModelDef { id: FAUX_DEFAULT_MODEL_ID, name: .Some(FAUX_DEFAULT_MODEL_NAME) }]
+    } else {
+        config.models.clone()
+    }
+    let models: Vec<Model> = []
+    for d in defs {
+        models.push(Model {
+            id: d.id.clone(),
+            name: match d.name { .Some(n) => n.clone(), .None => d.id.clone() },
+            api: KnownApi.parse(config.api),
+            provider: config.provider.clone(),
+            base_url: FAUX_DEFAULT_BASE_URL,
+            reasoning: d.reasoning,
+            supports_images: d.supports_images,
+            context_window: d.context_window,
+            max_tokens: d.max_tokens,
+            cost: d.cost,
+        })
+    }
+    FauxProvider {
+        api_name: config.api.clone(),
+        provider_id: config.provider.clone(),
+        models,
+        config: config.clone(),
+    }
+}
+
+pub fn FauxProvider.register_in(mut fp: FauxProvider, mut reg: ApiProviderRegistry) -> () {
+    register_api_provider(mut reg, ApiProviderEntry {
+        api: KnownApi.parse(fp.api_name),
+        api_name: fp.api_name.clone(),
+        source_id: .Some("faux:${fp.api_name}"),
+        supports_streaming: true,
+        supports_deferred: fp.config.deferred.is_some(),
+    })
+    fp.registered = true
+}
+
+pub fn FauxProvider.unregister_from(mut fp: FauxProvider, mut reg: ApiProviderRegistry) -> () {
+    let _ = unregister_api_providers(mut reg, "faux:${fp.api_name}")
+    fp.registered = false
+}
+
+pub fn FauxProvider.get_model(fp: FauxProvider, model_id: Option<str> = .None) -> Option<Model> {
+    match model_id {
+        .None => if fp.models.is_empty() { .None } else { .Some(fp.models[0].clone()) }
+        .Some(id) => {
+            for m in fp.models {
+                if m.id == id { return .Some(m.clone()) }
+            }
+            .None
+        }
+    }
+}
+
+pub fn FauxProvider.set_responses(mut fp: FauxProvider, responses: Vec<FauxResponseStep>) -> () {
+    fp.queue = responses.clone()
+}
+
+pub fn FauxProvider.append_responses(mut fp: FauxProvider, responses: Vec<FauxResponseStep>) -> () {
+    for r in responses {
+        fp.queue.push(r.clone())
+    }
+}
+
+pub fn FauxProvider.get_pending_response_count(fp: FauxProvider) -> u64 {
+    fp.queue.len()
+}
+
+priv fn faux_cache_lookup(cache: Vec<(str, Vec<str>)>, sid: str) -> Option<Vec<str>> {
+    for pair in cache {
+        if pair.0 == sid { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn faux_cache_store(mut cache: Vec<(str, Vec<str>)>, sid: str, segs: Vec<str>) -> () {
+    for i in 0..cache.len() {
+        if cache[i].0 == sid {
+            cache[i] = (sid.clone(), segs.clone())
+            return
+        }
+    }
+    cache.push((sid.clone(), segs.clone()))
+}
+
+priv fn faux_apply_usage(mut fp: FauxProvider, mut msg: AssistantMessage, req: StreamRequest) -> () {
+    let segs = faux_prompt_segments(req)
+    let prompt_len = faux_joined_len(segs, segs.len())
+    let prompt_tokens = faux_ceil_div4(prompt_len)
+    let output_tokens = faux_ceil_div4(faux_content_to_text(msg.content).len())
+    let input = prompt_tokens
+    let cache_read: u64 = 0u64
+    let cache_write: u64 = 0u64
+    let no_cache = (req.cache_retention ?? "") == "none"
+
+    if !no_cache {
+        if req.session_id is .Some(sid) && !sid.is_empty() {
+            if faux_cache_lookup(fp.prompt_cache, sid) is .Some(prev) {
+                let cached_chars = faux_common_prompt_prefix_len(prev, segs)
+                cache_read = faux_ceil_div4(cached_chars)
+                cache_write = if prompt_tokens > cache_read { prompt_tokens - cache_read } else { 0u64 }
+            } else {
+                cache_write = prompt_tokens
+            }
+            input = 0u64
+            faux_cache_store(mut fp.prompt_cache, sid, segs)
+        }
+    }
+    msg.usage = Usage {
+        input,
+        output: output_tokens,
+        cache_read,
+        cache_write,
+        total_tokens: input + output_tokens + cache_read + cache_write,
+    }
+}
+
+priv fn faux_error_message(detail: str, model: Model) -> AssistantMessage {
+    AssistantMessage {
+        content: [],
+        api: model.api,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        usage: Usage {},
+        stop_reason: .Error,
+        error_message: .Some(detail.clone()),
+    }
+}
+
+priv fn faux_aborted_message(partial: AssistantMessage) -> AssistantMessage {
+    let out = partial.clone()
+    out.stop_reason = .Aborted
+    out.error_message = .Some("Request was aborted")
+    out
+}
+
+priv fn faux_emit_and_stream_resp(
+    mut fp: FauxProvider,
+    resp: FauxAssistantResponse,
+    req: StreamRequest,
+    model: Model
+) -> (AssistantMessage, Vec<AiEvent>) needs { AbortSignal, AiStreamObserver } {
+    let evs: Vec<AiEvent> = []
+    let msg = resp.message.clone()
+    msg.api = KnownApi.parse(fp.api_name)
+    msg.provider = fp.provider_id.clone()
+    msg.model = model.id.clone()
+    faux_apply_usage(mut fp, mut msg, req)
+
+    let partial = AssistantMessage {
+        content: [],
+        api: msg.api,
+        provider: msg.provider.clone(),
+        model: msg.model.clone(),
+        usage: msg.usage,
+        stop_reason: .Stop,
+    }
+
+    if AbortSignal.is_aborted() {
+        let ab = faux_aborted_message(partial)
+        let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+        evs.push(ev.clone())
+        AiStreamObserver.on_ai_event(ev)
+        return (ab, evs)
+    }
+
+    let start_ev = AiEvent.Start { partial: partial.clone() }
+    evs.push(start_ev.clone())
+    AiStreamObserver.on_ai_event(start_ev)
+
+    let min_tok = fp.config.token_size_min
+    let max_tok = fp.config.token_size_max
+
+    for idx in 0..msg.content.len() {
+        if AbortSignal.is_aborted() {
+            let ab = faux_aborted_message(partial)
+            let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+            evs.push(ev.clone())
+            AiStreamObserver.on_ai_event(ev)
+            return (ab, evs)
+        }
+        let blk = msg.content[idx].clone()
+        match blk {
+            .Thinking { thinking, thinking_signature, redacted } => {
+                partial.content.push(.Thinking { thinking: "", thinking_signature: thinking_signature.clone(), redacted })
+                let st_ev = AiEvent.ThinkingStart { content_index: idx }
+                evs.push(st_ev.clone())
+                AiStreamObserver.on_ai_event(st_ev)
+                for chunk in faux_split_chunks(thinking, min_tok, max_tok) {
+                    if AbortSignal.is_aborted() {
+                        let ab = faux_aborted_message(partial)
+                        let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+                        evs.push(ev.clone())
+                        AiStreamObserver.on_ai_event(ev)
+                        return (ab, evs)
+                    }
+                    let prev_blk = partial.content[idx].clone()
+                    if prev_blk is .Thinking { thinking: pt, thinking_signature: ps, redacted: pr } {
+                        partial.content[idx] = .Thinking { thinking: "$pt$chunk", thinking_signature: ps, redacted: pr }
+                    }
+                    let d_ev = AiEvent.ThinkingDelta { content_index: idx, delta: chunk.clone() }
+                    evs.push(d_ev.clone())
+                    AiStreamObserver.on_ai_event(d_ev)
+                }
+                let e_ev = AiEvent.ThinkingEnd { content_index: idx, thinking: thinking.clone() }
+                evs.push(e_ev.clone())
+                AiStreamObserver.on_ai_event(e_ev)
+            }
+            .Text { text, text_signature } => {
+                partial.content.push(.Text { text: "", text_signature: text_signature.clone() })
+                let st_ev = AiEvent.TextStart { content_index: idx }
+                evs.push(st_ev.clone())
+                AiStreamObserver.on_ai_event(st_ev)
+                for chunk in faux_split_chunks(text, min_tok, max_tok) {
+                    if AbortSignal.is_aborted() {
+                        let ab = faux_aborted_message(partial)
+                        let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+                        evs.push(ev.clone())
+                        AiStreamObserver.on_ai_event(ev)
+                        return (ab, evs)
+                    }
+                    let prev_blk = partial.content[idx].clone()
+                    if prev_blk is .Text { text: pt, text_signature: ps } {
+                        partial.content[idx] = .Text { text: "$pt$chunk", text_signature: ps }
+                    }
+                    let d_ev = AiEvent.TextDelta { content_index: idx, delta: chunk.clone() }
+                    evs.push(d_ev.clone())
+                    AiStreamObserver.on_ai_event(d_ev)
+                }
+                let e_ev = AiEvent.TextEnd { content_index: idx, text: text.clone() }
+                evs.push(e_ev.clone())
+                AiStreamObserver.on_ai_event(e_ev)
+            }
+            .ToolCall { id, name, arguments_json, thought_signature } => {
+                partial.content.push(.ToolCall { id: id.clone(), name: name.clone(), arguments_json: "{}", thought_signature: thought_signature.clone() })
+                let st_ev = AiEvent.ToolCallStart { content_index: idx, id: id.clone(), name: name.clone() }
+                evs.push(st_ev.clone())
+                AiStreamObserver.on_ai_event(st_ev)
+                let parser = StreamingJsonParser.new()
+                for chunk in faux_split_chunks(arguments_json, min_tok, max_tok) {
+                    if AbortSignal.is_aborted() {
+                        let ab = faux_aborted_message(partial)
+                        let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+                        evs.push(ev.clone())
+                        AiStreamObserver.on_ai_event(ev)
+                        return (ab, evs)
+                    }
+                    let snap = parser.append(chunk)
+                    partial.content[idx] = .ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_json: snap.json.clone(),
+                        thought_signature: thought_signature.clone(),
+                    }
+                    let d_ev = AiEvent.ToolCallDelta { content_index: idx, delta: chunk.clone() }
+                    evs.push(d_ev.clone())
+                    AiStreamObserver.on_ai_event(d_ev)
+                }
+                partial.content[idx] = .ToolCall { id: id.clone(), name: name.clone(), arguments_json: arguments_json.clone(), thought_signature: thought_signature.clone() }
+                let e_ev = AiEvent.ToolCallEnd { content_index: idx, id: id.clone(), name: name.clone(), arguments_json: arguments_json.clone() }
+                evs.push(e_ev.clone())
+                AiStreamObserver.on_ai_event(e_ev)
+            }
+            .Image { .. } => ()
+        }
+    }
+
+    if resp.is_pending {
+        let err = faux_error_message("Faux response ended without a stop reason", model)
+        let ev = AiEvent.Error { reason: .Error, message: err.clone() }
+        evs.push(ev.clone())
+        AiStreamObserver.on_ai_event(ev)
+        return (err, evs)
+    }
+    if msg.stop_reason == .Error {
+        let ev = AiEvent.Error { reason: .Error, message: msg.clone() }
+        evs.push(ev.clone())
+        AiStreamObserver.on_ai_event(ev)
+        return (msg, evs)
+    }
+    if msg.stop_reason == .Aborted {
+        let ev = AiEvent.Error { reason: .Aborted, message: msg.clone() }
+        evs.push(ev.clone())
+        AiStreamObserver.on_ai_event(ev)
+        return (msg, evs)
+    }
+    let done_ev = AiEvent.Done { reason: msg.stop_reason, message: msg.clone() }
+    evs.push(done_ev.clone())
+    AiStreamObserver.on_ai_event(done_ev)
+    (msg, evs)
+}
+
+/// Streams the next queued response from `fp`, returning `(final_message, emitted_events)`.
+pub fn FauxProvider.stream_events(
+    mut fp: FauxProvider,
+    model: Model,
+    req: StreamRequest
+) -> (AssistantMessage, Vec<AiEvent>) needs { AbortSignal, AiStreamObserver } {
+    fp.state.call_count = fp.state.call_count + 1u64
+    if AbortSignal.is_aborted() {
+        let ab = faux_aborted_message(AssistantMessage {
+            content: [],
+            api: KnownApi.parse(fp.api_name),
+            provider: fp.provider_id.clone(),
+            model: model.id.clone(),
+            stop_reason: .Aborted,
+        })
+        let ev = AiEvent.Error { reason: .Aborted, message: ab.clone() }
+        AiStreamObserver.on_ai_event(ev.clone())
+        return (ab, [ev])
+    }
+    if fp.queue.is_empty() {
+        let err = faux_error_message("No more faux responses queued", model)
+        let ev = AiEvent.Error { reason: .Error, message: err.clone() }
+        AiStreamObserver.on_ai_event(ev.clone())
+        return (err, [ev])
+    }
+    let step = fp.queue[0].clone()
+    fp.queue = fp.queue.slice(1u64, fp.queue.len())
+    match step {
+        .Msg { resp } => faux_emit_and_stream_resp(mut fp, resp.clone(), req, model)
+        .Factory { f } => match f(req, fp.state.clone(), model) {
+            .Ok(resp) => faux_emit_and_stream_resp(mut fp, resp.clone(), req, model)
+            .Err(detail) => {
+                let err = faux_error_message(detail.clone(), model)
+                let ev = AiEvent.Error { reason: .Error, message: err.clone() }
+                AiStreamObserver.on_ai_event(ev.clone())
+                (err, [ev])
+            }
+        }
+    }
+}
+
+/// Completes the next queued response from `fp` (returning `AiError.UnsupportedApi` if unregistered
+/// when checked against `reg`).
+pub fn FauxProvider.complete(
+    mut fp: FauxProvider,
+    model: Model,
+    req: StreamRequest
+) -> AssistantMessage needs { AbortSignal, AiStreamObserver } {
+    let (msg, _) = fp.stream_events(model, req)
+    msg
+}
+
+/// Completes a request routed through `ApiProviderRegistry` (returns `UnsupportedApi` after unregister).
+pub fn FauxProvider.complete_via_registry(
+    mut fp: FauxProvider,
+    reg: ApiProviderRegistry,
+    model: Model,
+    req: StreamRequest
+) -> std.Result<AssistantMessage, str> needs { AbortSignal, AiStreamObserver } {
+    if get_api_provider(reg, fp.api_name).is_none() {
+        return .Err("No API provider registered for api: ${fp.api_name}")
+    }
+    .Ok(fp.complete(model, req))
+}
+
+/// Submits a deferred request and returns its `DeferredHandle`.
+pub fn FauxProvider.submit_deferred(
+    mut fp: FauxProvider,
+    model: Model,
+    req: StreamRequest
+) -> std.Result<DeferredHandle, str> {
+    if fp.queue.is_empty() {
+        return .Err("No more faux responses queued")
+    }
+    let step = fp.queue[0].clone()
+    fp.queue = fp.queue.slice(1u64, fp.queue.len())
+    let resolved_opt: Option<FauxAssistantResponse> = match step {
+        .Msg { resp } => .Some(resp.clone())
+        .Factory { f } => match f(req, fp.state.clone(), model) {
+            .Ok(r) => .Some(r.clone())
+            .Err(_) => .None
+        }
+    }
+    let .Some(resp) = resolved_opt else {
+        return .Err("Deferred submission factory failed")
+    }
+    fp.deferred_seq = fp.deferred_seq + 1u64
+    let handle = DeferredHandle {
+        provider: fp.provider_id.clone(),
+        model_id: model.id.clone(),
+        api: fp.api_name.clone(),
+        id: "faux-deferred-${fp.deferred_seq}",
+    }
+    let pending = match fp.config.deferred {
+        .Some(dc) => dc.pending_fetches
+        .None => 0u64
+    }
+    fp.deferred_entries.push(FauxDeferredEntry {
+        handle: handle.clone(),
+        resp,
+        remaining_pending: pending,
+        req: req.clone(),
+        model: model.clone(),
+    })
+    .Ok(handle)
+}
+
+pub enum DeferredFetchResult {
+    Pending { handle: DeferredHandle, poll_after_ms: u64 }
+    Ready { message: AssistantMessage, events: Vec<AiEvent> }
+    Failed { error_message: str }
+}
+
+/// Polls/redeems a deferred response handle.
+pub fn FauxProvider.fetch_deferred(
+    mut fp: FauxProvider,
+    handle: DeferredHandle
+) -> DeferredFetchResult needs { AbortSignal, AiStreamObserver } {
+    fp.state.deferred_fetch_count = fp.state.deferred_fetch_count + 1u64
+    if fp.fail_next_deferred_fetch is .Some(detail) {
+        let msg = detail.clone()
+        fp.fail_next_deferred_fetch = .None
+        return .Failed { error_message: msg }
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..fp.deferred_entries.len() {
+        if fp.deferred_entries[i].handle.id == handle.id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return .Failed { error_message: "Unknown deferred handle: ${handle.id}" }
+    }
+    if fp.deferred_entries[idx].remaining_pending > 0u64 {
+        fp.deferred_entries[idx].remaining_pending = fp.deferred_entries[idx].remaining_pending - 1u64
+        let poll_ms = match fp.config.deferred {
+            .Some(dc) => dc.poll_after_ms
+            .None => 0u64
+        }
+        return .Pending { handle: fp.deferred_entries[idx].handle.clone(), poll_after_ms: poll_ms }
+    }
+    let entry = fp.deferred_entries[idx].clone()
+    let (msg, evs) = faux_emit_and_stream_resp(mut fp, entry.resp, entry.req, entry.model)
+    .Ready { message: msg, events: evs }
+}
+
+/// Records cancellation of a deferred handle.
+pub fn FauxProvider.cancel_deferred(mut fp: FauxProvider, handle: DeferredHandle) -> () {
+    fp.state.cancelled_deferred.push(handle.clone())
+}

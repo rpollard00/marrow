@@ -1,0 +1,1502 @@
+/// Wave 3 upstream parity suite (round 8) for `marrow.mito_ai`:
+/// 1. `packages/ai/test/faux-provider.test.ts` (all 24 cases)
+/// 2. `packages/ai/test/retry.test.ts` (all 23 cases)
+/// 3. `packages/ai/test/transcript-tool-changes.test.ts` (all 16 non-Anthropic cases)
+/// 4. `packages/ai/test/tokens.test.ts` (all 22 non-Anthropic loopback SSE abort cases)
+/// 5. `packages/ai/test/providers.test.ts` (all 21 non-Anthropic cases)
+/// 6. `packages/ai/test/stream.test.ts` (all 30 actual upstream cases: Cloudflare Workers AI,
+///    Cloudflare AI Gateway -> Workers AI, Cloudflare AI Gateway -> OpenAI BYOK,
+///    Qwen Token Plan Intl, Qwen Token Plan Individual, Qwen Token Plan CN)
+///
+/// Strictly omits Anthropic/Claude providers and tests.
+namespace marrow.mito_ai
+
+// ============================================================================
+// Helpers (shared pure functions & effect layers for r8 tests)
+// ============================================================================
+
+priv fn r8_user(text: str) -> Message {
+    .User { msg: UserMessage { content: [.Text { text: text.clone() }], timestamp_ms: 1 } }
+}
+
+priv fn r8_tool(name: str, desc: str = "") -> ToolDef {
+    ToolDef {
+        name: name.clone(),
+        description: if desc.is_empty() { "$name tool" } else { desc.clone() },
+        parameters_schema_json: "{\"type\":\"object\"}",
+    }
+}
+
+priv fn r8_event_types(evs: Vec<AiEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ev in evs {
+        match ev {
+            .Start { .. } => out.push("start")
+            .ThinkingStart { .. } => out.push("thinking_start")
+            .ThinkingDelta { .. } => out.push("thinking_delta")
+            .ThinkingEnd { .. } => out.push("thinking_end")
+            .TextStart { .. } => out.push("text_start")
+            .TextDelta { .. } => out.push("text_delta")
+            .TextEnd { .. } => out.push("text_end")
+            .ToolCallStart { .. } => out.push("toolcall_start")
+            .ToolCallDelta { .. } => out.push("toolcall_delta")
+            .ToolCallEnd { .. } => out.push("toolcall_end")
+            .Done { .. } => out.push("done")
+            .Error { .. } => out.push("error")
+        }
+    }
+    out
+}
+
+priv fn r8_has_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+priv fn r8_count_str(xs: Vec<str>, s: str) -> u64 {
+    let n: u64 = 0u64
+    for x in xs {
+        if x == s { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn r8_model_factory(
+    req: StreamRequest,
+    state: FauxProviderState,
+    model: Model
+) -> std.Result<FauxAssistantResponse, str> {
+    let _ = req
+    let _ = state
+    .Ok(faux_assistant_text("${model.id}:${model.reasoning}"))
+}
+
+priv fn r8_ctx_state_factory(
+    req: StreamRequest,
+    state: FauxProviderState,
+    model: Model
+) -> std.Result<FauxAssistantResponse, str> {
+    let _ = model
+    .Ok(faux_assistant_text("${req.messages.len()}:${state.call_count}"))
+}
+
+priv fn r8_boom_factory(
+    req: StreamRequest,
+    state: FauxProviderState,
+    model: Model
+) -> std.Result<FauxAssistantResponse, str> {
+    let _ = req
+    let _ = state
+    let _ = model
+    .Err("boom")
+}
+
+priv layer AbortAfterFirstDelta(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    target_kind: str,
+    count: std.sync.Shared<std.sync.Mutex<u64>>
+): AiStreamObserver {
+    fn on_ai_event(ev: AiEvent) -> () {
+        let hit = match ev {
+            .TextDelta { .. } => target_kind == "text"
+            .ThinkingDelta { .. } => target_kind == "thinking"
+            .ToolCallDelta { .. } => target_kind == "toolcall"
+            _ => false
+        }
+        if hit {
+            count.with_mutex { mut c => c = c + 1u64 }
+            flag.with { a => a.store(true, .Release) }
+        }
+    }
+}
+
+priv layer AbortAfter1000CharsObserver(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    chars: std.sync.Shared<std.sync.Mutex<u64>>
+): AiStreamObserver {
+    fn on_ai_event(ev: AiEvent) -> () {
+        let dlen: u64 = match ev {
+            .TextDelta { delta, .. } => delta.len()
+            .ThinkingDelta { delta, .. } => delta.len()
+            _ => 0u64
+        }
+        if dlen > 0u64 {
+            let fire = chars.with_mutex { mut c =>
+                c = c + dlen
+                c >= 1000u64
+            }
+            if fire {
+                flag.with { a => a.store(true, .Release) }
+            }
+        }
+    }
+}
+
+priv struct R8RetryLog {
+    pub events: Vec<str> = []
+    pub scheduled_delays: Vec<u64> = []
+    pub finished_count: u64 = 0u64
+    pub last_success: Option<bool> = .None
+    pub last_attempt: u64 = 0u64
+    pub last_error: Option<str> = .None
+}
+
+priv layer RecordingRetryObserver(log: std.sync.Shared<std.sync.Mutex<R8RetryLog>>): RetryObserver {
+    fn on_retry_scheduled(attempt: u64, max_attempts: u64, delay_ms: u64, error_message: str) -> () {
+        let _ = max_attempts
+        let _ = error_message
+        log.with_mutex { mut l =>
+            l.events.push("retry:$attempt")
+            l.scheduled_delays.push(delay_ms)
+        }
+    }
+    fn on_retry_attempt_start() -> () {
+        log.with_mutex { mut l =>
+            l.events.push("attempt-start")
+        }
+    }
+    fn on_retry_finished(success: bool, attempt: u64, final_error: Option<str>) -> () {
+        log.with_mutex { mut l =>
+            l.finished_count = l.finished_count + 1u64
+            l.last_success = .Some(success)
+            l.last_attempt = attempt
+            l.last_error = final_error.clone()
+        }
+    }
+}
+
+priv struct R8ScriptedProducerState {
+    pub msgs: Vec<AssistantMessage>
+    pub idx: u64 = 0u64
+    pub calls: u64 = 0u64
+    pub events: Vec<str> = []
+}
+
+priv layer ScriptedProducer(st: std.sync.Shared<std.sync.Mutex<R8ScriptedProducerState>>): AssistantProducer {
+    fn produce() -> AssistantMessage {
+        st.with_mutex { mut s =>
+            s.events.push("produce:${s.idx}")
+            s.calls = s.calls + 1u64
+            let m = if s.idx < s.msgs.len() {
+                s.msgs[s.idx].clone()
+            } else {
+                s.msgs[s.msgs.len() - 1u64].clone()
+            }
+            s.idx = s.idx + 1u64
+            m
+        }
+    }
+}
+
+priv layer RecordingProducerWithLog(
+    st: std.sync.Shared<std.sync.Mutex<R8ScriptedProducerState>>,
+    log: std.sync.Shared<std.sync.Mutex<R8RetryLog>>
+): AssistantProducer {
+    fn produce() -> AssistantMessage {
+        let n = st.with_mutex { mut s =>
+            let cur = s.idx
+            s.calls = s.calls + 1u64
+            let m = if s.idx < s.msgs.len() {
+                s.msgs[s.idx].clone()
+            } else {
+                s.msgs[s.msgs.len() - 1u64].clone()
+            }
+            s.idx = s.idx + 1u64
+            (cur, m)
+        }
+        log.with_mutex { mut l => l.events.push("produce:${n.0}") }
+        n.1
+    }
+}
+
+priv layer AbortOnSleepSleeper(flag: std.sync.Shared<std.sync.Atomic<bool>>): RetrySleeper {
+    fn sleep_ms(ms: u64) -> bool {
+        let _ = ms
+        flag.with { a => a.store(true, .Release) }
+        false
+    }
+}
+
+priv struct R8PromptState {
+    pub answers: Vec<str>
+    pub idx: u64 = 0u64
+    pub kinds: Vec<str> = []
+    pub events: Vec<ProviderAuthEvent> = []
+}
+
+priv layer ScriptedAuthPrompt(st: std.sync.Shared<std.sync.Mutex<R8PromptState>>): AuthPrompt {
+    fn prompt(kind: str, label: str) -> str {
+        let _ = label
+        st.with_mutex { mut s =>
+            s.kinds.push(kind.clone())
+            let a = if s.idx < s.answers.len() { s.answers[s.idx].clone() } else { "" }
+            s.idx = s.idx + 1u64
+            a
+        }
+    }
+    fn notify(ev: ProviderAuthEvent) -> () {
+        st.with_mutex { mut s => s.events.push(ev.clone()) }
+    }
+}
+
+priv fn r8_err(text: str) -> AssistantMessage {
+    AssistantMessage { stop_reason: .Error, error_message: .Some(text.clone()) }
+}
+
+priv fn r8_ok(text: str) -> AssistantMessage {
+    AssistantMessage { content: [.Text { text: text.clone() }], stop_reason: .Stop }
+}
+
+priv fn r8_abort_msg() -> AssistantMessage {
+    AssistantMessage { stop_reason: .Aborted }
+}
+
+priv fn r8_chunk_250(ch: str) -> str {
+    let parts: Vec<str> = []
+    for _ in 0u64..250u64 {
+        parts.push(ch.clone())
+    }
+    join_strs(parts, "")
+}
+
+priv fn r8_assert_tokens_on_abort(
+    provider: str,
+    api: KnownApi,
+    model_id: str,
+    expect_input_gt_zero: bool
+) -> ()
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let c1 = r8_chunk_250("A")
+    let c2 = r8_chunk_250("B")
+    let c3 = r8_chunk_250("C")
+    let c4 = r8_chunk_250("D")
+    let c5 = r8_chunk_250("E")
+    let frames: Vec<str> = match api {
+        .OpenAiResponses => [
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tok\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"$c1\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"$c2\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"$c3\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"$c4\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"$c5\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":42,\"output_tokens\":250}}}\n\n",
+        ]
+        _ => if expect_input_gt_zero {
+            [
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c1\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":0}}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c2\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c3\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c4\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c5\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":250}}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        } else {
+            [
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c1\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c2\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c3\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c4\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"cmpl_tok\",\"choices\":[{\"delta\":{\"content\":\"$c5\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":250}}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        }
+    }
+
+    let model = r6_model(provider, api, model_id, "http://127.0.0.1:$port/v1", true, true)
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+    let char_count = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move char_count)
+
+    let res = scope {
+        let srv = fork { r4_serve_one_sse(listener, frames)? }
+        let ch = std.sync.Channel.new<AiEvent>(128u64)
+        let sink = ch.sink()
+        let out = provide {
+            AtomicAbortSignal(abort_flag),
+            AbortAfter1000CharsObserver(abort_flag, char_count),
+            ObservedAbortableHttpTransport,
+        } {
+            try LlmTransport.stream(StreamRequest {
+                model,
+                system: SystemMessage.plain("You are a helpful assistant."),
+                messages: [r8_user("Write a long poem with 20 stanzas about nature.")],
+                api_key: .Some("k-test"),
+                allow_http: true,
+            }, sink)
+        }
+        std.sync.Sink.release(move sink)
+        let _ = std.sync.Channel.into_vec(move ch)
+        let _ = std.tasks.Task.join(move srv)?
+        out
+    }
+
+    let .Ok(msg) = res else { assert false; return }
+    assert msg.stop_reason == .Aborted
+    if expect_input_gt_zero {
+        assert msg.usage.input > 0u64
+        assert msg.usage.output == 0u64
+    } else {
+        assert msg.usage.input == 0u64
+        assert msg.usage.output == 0u64
+    }
+}
+
+priv fn r8_contains_i64_slice(hay: Vec<str>, prefix: Vec<str>) -> bool {
+    if prefix.len() > hay.len() { return false }
+    for i in 0..prefix.len() {
+        if hay[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn r8_parse_responses_input_raws(body: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    let out: Vec<str> = []
+    if (try cur.opt_field("input")).ok() is .Some(.Some(arr)) {
+        let iter = arr
+        while ((try iter.next_elem()).ok() ?? .None) is .Some(item) {
+            let rb = (try item.raw()).ok() ?? []
+            if !rb.is_empty() {
+                out.push((try std.text.from_utf8_slice(rb)).ok() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn r8_parse_completions_messages_raws(body: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    let out: Vec<str> = []
+    if (try cur.opt_field("messages")).ok() is .Some(.Some(arr)) {
+        let iter = arr
+        while ((try iter.next_elem()).ok() ?? .None) is .Some(item) {
+            let rb = (try item.raw()).ok() ?? []
+            if !rb.is_empty() {
+                out.push((try std.text.from_utf8_slice(rb)).ok() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn r8_has_json_field(body: str, key: str) -> bool {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    ((try cur.opt_field(key)).ok() ?? .None).is_some()
+}
+
+// ============================================================================
+// 1. `faux-provider.test.ts` — All 24 Cases
+// ============================================================================
+
+test "parity(ai): [faux-provider.test.ts] registration, helpers, models, factories, queue, rewrite, validation (cases 1-9)" {
+    let reg = ApiProviderRegistry.new()
+    // [12491] registers a custom provider and estimates usage
+    let fp1 = FauxProvider.new()
+    fp1.register_in(mut reg)
+    fp1.set_responses([faux_step_text("hello world")])
+    let .Some(m1) = fp1.get_model() else { assert false; return }
+    let r1 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp1.complete(m1, StreamRequest {
+            model: m1.clone(),
+            system: SystemMessage.plain("Be concise."),
+            messages: [r8_user("hi there")],
+        })
+    }
+    assert r1.text_concat() == "hello world"
+    assert r1.usage.input > 0u64
+    assert r1.usage.output > 0u64
+    assert r1.usage.total_tokens == r1.usage.input + r1.usage.output
+    assert fp1.state.call_count == 1u64
+
+    // [12492] helper blocks for text, thinking, and tool calls
+    fp1.set_responses([faux_step_msg(faux_assistant_message([
+        faux_thinking("think"),
+        faux_tool_call("echo", "{\"text\":\"hi\"}"),
+        faux_text("done"),
+    ], .ToolUse))])
+    let r2 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp1.complete(m1, StreamRequest { model: m1.clone(), messages: [r8_user("hi")] })
+    }
+    assert r2.stop_reason == .ToolUse
+    assert r2.content.len() == 3u64
+    assert r2.content[0] is .Thinking { thinking: "think", .. }
+    assert r2.content[1] is .ToolCall { name: "echo", arguments_json: "{\"text\":\"hi\"}", .. }
+    assert r2.content[2] is .Text { text: "done", .. }
+
+    // [12493] multiple models with per-model reasoning and model-aware factories
+    let fp3 = FauxProvider.new(FauxProviderConfig {
+        models: [
+            FauxModelDef { id: "faux-fast", name: .Some("Faux Fast"), reasoning: false },
+            FauxModelDef { id: "faux-thinker", name: .Some("Faux Thinker"), reasoning: true },
+        ],
+    })
+    fp3.set_responses([faux_step_factory(r8_model_factory), faux_step_factory(r8_model_factory)])
+    assert fp3.models.len() == 2u64
+    let .Some(mfast) = fp3.get_model(.Some("faux-fast")) else { assert false; return }
+    let .Some(mthink) = fp3.get_model(.Some("faux-thinker")) else { assert false; return }
+    assert !mfast.reasoning && mthink.reasoning
+    let rf = provide { NoopAbortSignal, NoopAiObserver } {
+        fp3.complete(mfast, StreamRequest { model: mfast.clone(), messages: [r8_user("hi")] })
+    }
+    let rt = provide { NoopAbortSignal, NoopAiObserver } {
+        fp3.complete(mthink, StreamRequest { model: mthink.clone(), messages: [r8_user("hi")] })
+    }
+    assert rf.text_concat() == "faux-fast:false"
+    assert rt.text_concat() == "faux-thinker:true"
+
+    // [12494] rewrites api, provider, and model on returned messages
+    let fp4 = FauxProvider.new(FauxProviderConfig {
+        api: "faux:test",
+        provider: "faux-provider",
+        models: [FauxModelDef { id: "faux-model" }],
+    })
+    fp4.set_responses([faux_step_text("hello")])
+    let .Some(m4) = fp4.get_model() else { assert false; return }
+    let r4 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp4.complete(m4, StreamRequest { model: m4.clone(), messages: [r8_user("hi")] })
+    }
+    assert r4.provider == "faux-provider" && r4.model == "faux-model"
+    assert fp4.api_name == "faux:test"
+
+    // [12495] consumes queued responses in order and errors when exhausted
+    let fp5 = FauxProvider.new()
+    fp5.set_responses([faux_step_text("first"), faux_step_text("second")])
+    let .Some(m5) = fp5.get_model() else { assert false; return }
+    let req5 = StreamRequest { model: m5.clone(), messages: [r8_user("hi")] }
+    let a = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, req5.clone()) }
+    let b = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, req5.clone()) }
+    let c = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, req5) }
+    assert a.text_concat() == "first" && b.text_concat() == "second"
+    assert c.stop_reason == .Error
+    assert c.error_message == .Some("No more faux responses queued")
+    assert fp5.get_pending_response_count() == 0u64 && fp5.state.call_count == 3u64
+
+    // [12496] can replace and append queued responses
+    fp5.set_responses([faux_step_text("second")])
+    assert fp5.get_pending_response_count() == 1u64
+    let s1 = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, StreamRequest { model: m5.clone(), messages: [r8_user("hi")] }) }
+    assert s1.text_concat() == "second"
+    fp5.append_responses([faux_step_text("third"), faux_step_text("fourth")])
+    assert fp5.get_pending_response_count() == 2u64
+    let s2 = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, StreamRequest { model: m5.clone(), messages: [r8_user("hi")] }) }
+    let s3 = provide { NoopAbortSignal, NoopAiObserver } { fp5.complete(m5, StreamRequest { model: m5.clone(), messages: [r8_user("hi")] }) }
+    assert s2.text_concat() == "third" && s3.text_concat() == "fourth"
+    assert fp5.get_pending_response_count() == 0u64
+
+    // [12497] factory receives context & callCount
+    let fp7 = FauxProvider.new()
+    fp7.set_responses([faux_step_factory(r8_ctx_state_factory)])
+    let .Some(m7) = fp7.get_model() else { assert false; return }
+    let r7 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp7.complete(m7, StreamRequest { model: m7.clone(), messages: [r8_user("hi")] })
+    }
+    assert r7.text_concat() == "1:1"
+
+    // [12498] emits an error when a response factory throws
+    fp7.set_responses([faux_step_factory(r8_boom_factory)])
+    let (_, ev8) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp7.stream_events(m7, StreamRequest { model: m7.clone(), messages: [r8_user("hi")] })
+    }
+    assert ev8.len() == 1u64
+    assert ev8[0] is .Error { reason: .Error, .. }
+    if ev8[0] is .Error { message, .. } {
+        assert message.error_message == .Some("boom")
+    }
+
+    // [12499] rejects a queued response without a terminal stop reason (pending)
+    fp7.set_responses([faux_step_msg(faux_assistant_text("partial", .Stop, .None, true))])
+    let (_, ev9) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp7.stream_events(m7, StreamRequest { model: m7.clone(), messages: [r8_user("hi")] })
+    }
+    let ty9 = r8_event_types(ev9)
+    assert !r8_has_str(ty9, "done")
+    assert ty9[ty9.len() - 1u64] == "error"
+    if ev9[ev9.len() - 1u64] is .Error { message, .. } {
+        assert message.error_message == .Some("Faux response ended without a stop reason")
+    }
+}
+
+test "parity(ai): [faux-provider.test.ts] token estimation and session prompt caching (cases 10-14)" {
+    // [12500] estimates prompt and output tokens from serialized context
+    let fp = FauxProvider.new()
+    fp.set_responses([faux_step_text("done")])
+    let .Some(m) = fp.get_model() else { assert false; return }
+    let tool = ToolDef {
+        name: "echo",
+        description: "Echo back text",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+    }
+    let req10 = StreamRequest {
+        model: m.clone(),
+        system: SystemMessage.plain("sys"),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "hello" }, .Image { mime_type: "image/png", data_base64: "abcd" }] } },
+            .Assistant { msg: AssistantMessage { content: [.Text { text: "prior" }], stop_reason: .Stop } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "tool-1", tool_name: "echo", content: [.Text { text: "tool out" }] } },
+        ],
+        tools: [tool],
+    }
+    let segs = faux_prompt_segments(req10.clone())
+    let joined = join_strs(segs, "\n\n")
+    let exp_in = (joined.len() + 3u64) / 4u64
+    let r10 = provide { NoopAbortSignal, NoopAiObserver } { fp.complete(m, req10) }
+    assert r10.usage.input == exp_in
+    assert r10.usage.output == 1u64
+    assert r10.usage.cache_read == 0u64 && r10.usage.cache_write == 0u64
+    assert r10.usage.total_tokens == exp_in + 1u64
+
+    // [12501] does not share cache across sessions or requests without sessionId
+    let fp11 = FauxProvider.new()
+    fp11.set_responses([faux_step_text("first"), faux_step_text("second"), faux_step_text("third")])
+    let c1 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp11.complete(m, StreamRequest {
+            model: m.clone(),
+            messages: [r8_user("hello")],
+            session_id: .Some("session-1"),
+            cache_retention: .Some("short"),
+        })
+    }
+    assert c1.usage.cache_write > 0u64
+    let c2 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp11.complete(m, StreamRequest {
+            model: m.clone(),
+            messages: [r8_user("hello"), .Assistant { msg: c1 }, r8_user("follow up")],
+            session_id: .Some("session-2"),
+            cache_retention: .Some("short"),
+        })
+    }
+    assert c2.usage.cache_read == 0u64 && c2.usage.cache_write > 0u64
+    let c3 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp11.complete(m, StreamRequest {
+            model: m.clone(),
+            messages: [r8_user("hello"), r8_user("follow up")],
+        })
+    }
+    assert c3.usage.cache_read == 0u64 && c3.usage.cache_write == 0u64
+
+    // [12502] simulates prompt caching per sessionId
+    let fp12 = FauxProvider.new()
+    fp12.set_responses([faux_step_text("first"), faux_step_text("second")])
+    let s1 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp12.complete(m, StreamRequest {
+            model: m.clone(),
+            system: SystemMessage.plain("Be concise."),
+            messages: [r8_user("hello")],
+            session_id: .Some("session-1"),
+            cache_retention: .Some("short"),
+        })
+    }
+    assert s1.usage.cache_read == 0u64 && s1.usage.cache_write > 0u64
+    let s2 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp12.complete(m, StreamRequest {
+            model: m.clone(),
+            system: SystemMessage.plain("Be concise."),
+            messages: [r8_user("hello"), .Assistant { msg: s1 }, r8_user("follow up")],
+            session_id: .Some("session-1"),
+            cache_retention: .Some("short"),
+        })
+    }
+    assert s2.usage.cache_read > 0u64
+
+    // [12503] counts cached characters up to the first difference in the joined prompt
+    let fp13 = FauxProvider.new()
+    fp13.set_responses([faux_step_text("a"), faux_step_text("b"), faux_step_text("c")])
+    let p1 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp13.complete(m, StreamRequest { model: m.clone(), messages: [r8_user("hello world")], session_id: .Some("session-1"), cache_retention: .Some("short") })
+    }
+    assert p1.usage.input == 0u64 && p1.usage.cache_read == 0u64 && p1.usage.cache_write == 4u64
+    let p2 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp13.complete(m, StreamRequest { model: m.clone(), messages: [r8_user("hello world"), r8_user("next")], session_id: .Some("session-1"), cache_retention: .Some("short") })
+    }
+    assert p2.usage.input == 0u64 && p2.usage.cache_read == 4u64 && p2.usage.cache_write == 3u64
+    let p3 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp13.complete(m, StreamRequest { model: m.clone(), messages: [r8_user("hello wide"), r8_user("next")], session_id: .Some("session-1"), cache_retention: .Some("short") })
+    }
+    assert p3.usage.input == 0u64 && p3.usage.cache_read == 3u64 && p3.usage.cache_write == 4u64
+
+    // [12504] does not simulate caching when cacheRetention is none
+    let fp14 = FauxProvider.new()
+    fp14.set_responses([faux_step_text("first"), faux_step_text("second")])
+    let _ = provide { NoopAbortSignal, NoopAiObserver } {
+        fp14.complete(m, StreamRequest { model: m.clone(), messages: [r8_user("hello")], session_id: .Some("session-1"), cache_retention: .Some("none") })
+    }
+    let n2 = provide { NoopAbortSignal, NoopAiObserver } {
+        fp14.complete(m, StreamRequest { model: m.clone(), messages: [r8_user("hello"), r8_user("follow up")], session_id: .Some("session-1"), cache_retention: .Some("none") })
+    }
+    assert n2.usage.cache_read == 0u64 && n2.usage.cache_write == 0u64
+}
+
+test "parity(ai): [faux-provider.test.ts] chunked streaming, event order, explicit errors, aborts, unregister (cases 15-24)" {
+    // [12505] streams thinking, text, and partial tool call deltas
+    let fp15 = FauxProvider.new(FauxProviderConfig { token_size_min: 1u64, token_size_max: 1u64 })
+    fp15.set_responses([faux_step_msg(faux_assistant_message([
+        faux_thinking("thinking text"),
+        faux_text("answer text"),
+        faux_tool_call("echo", "{\"text\":\"hi\",\"count\":12}", .Some("tool-1")),
+    ], .ToolUse))])
+    let .Some(m15) = fp15.get_model() else { assert false; return }
+    let (_, ev15) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp15.stream_events(m15, StreamRequest { model: m15.clone(), messages: [r8_user("hi")] })
+    }
+    let ty15 = r8_event_types(ev15)
+    assert r8_has_str(ty15, "thinking_start") && r8_has_str(ty15, "thinking_delta")
+    assert r8_has_str(ty15, "text_start") && r8_has_str(ty15, "text_delta")
+    assert r8_has_str(ty15, "toolcall_start") && r8_has_str(ty15, "toolcall_delta") && r8_has_str(ty15, "toolcall_end")
+    let tc_deltas: Vec<str> = []
+    for ev in ev15 {
+        if ev is .ToolCallDelta { delta, .. } { tc_deltas.push(delta.clone()) }
+    }
+    assert tc_deltas.len() > 1u64
+    assert join_strs(tc_deltas, "") == "{\"text\":\"hi\",\"count\":12}"
+
+    // [12506] exact event order for fixed-size chunks
+    fp15.set_responses([faux_step_msg(faux_assistant_message([
+        faux_thinking("go"),
+        faux_text("ok"),
+        faux_tool_call("echo", "{}", .Some("tool-1")),
+    ], .ToolUse))])
+    let (_, ev16) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp15.stream_events(m15, StreamRequest { model: m15.clone(), messages: [r8_user("hi")] })
+    }
+    assert r8_event_types(ev16) == [
+        "start",
+        "thinking_start", "thinking_delta", "thinking_end",
+        "text_start", "text_delta", "text_end",
+        "toolcall_start", "toolcall_delta", "toolcall_end",
+        "done",
+    ]
+
+    // [12507] streams multiple tool calls in one message
+    fp15.set_responses([faux_step_msg(faux_assistant_message([
+        faux_tool_call("echo", "{\"text\":\"one\"}", .Some("tool-1")),
+        faux_tool_call("echo", "{\"text\":\"two\"}", .Some("tool-2")),
+    ], .ToolUse))])
+    let (_, ev17) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp15.stream_events(m15, StreamRequest { model: m15.clone(), messages: [r8_user("hi")] })
+    }
+    let ty17 = r8_event_types(ev17)
+    assert r8_count_str(ty17, "toolcall_start") == 2u64
+    assert r8_count_str(ty17, "toolcall_end") == 2u64
+
+    // [12508] streams an explicit assistant error message as a terminal error
+    let fp18 = FauxProvider.new(FauxProviderConfig { token_size_min: 2u64, token_size_max: 2u64 })
+    fp18.set_responses([faux_step_msg(faux_assistant_text("partial", .Error, .Some("upstream failed")))])
+    let .Some(m18) = fp18.get_model() else { assert false; return }
+    let (_, ev18) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp18.stream_events(m18, StreamRequest { model: m18.clone(), messages: [r8_user("hi")] })
+    }
+    assert r8_event_types(ev18) == ["start", "text_start", "text_delta", "text_end", "error"]
+    if ev18[ev18.len() - 1u64] is .Error { reason, message } {
+        assert reason == .Error && message.stop_reason == .Error
+        assert message.error_message == .Some("upstream failed")
+    } else { assert false }
+
+    // [12509] streams an explicit assistant aborted message as a terminal error
+    fp18.set_responses([faux_step_msg(faux_assistant_text("partial", .Aborted, .Some("Request was aborted")))])
+    let (_, ev19) = provide { NoopAbortSignal, NoopAiObserver } {
+        fp18.stream_events(m18, StreamRequest { model: m18.clone(), messages: [r8_user("hi")] })
+    }
+    assert r8_event_types(ev19) == ["start", "text_start", "text_delta", "text_end", "error"]
+    if ev19[ev19.len() - 1u64] is .Error { reason, message } {
+        assert reason == .Aborted && message.stop_reason == .Aborted
+        assert message.error_message == .Some("Request was aborted")
+    } else { assert false }
+
+    // [12510] aborting before the first chunk
+    let pre_ab = std.sync.Shared.new_atomic<bool>(true)
+    defer std.sync.Shared.release_atomic(move pre_ab)
+    fp18.set_responses([faux_step_text("abcdefghijklmnopqrstuvwxyz")])
+    let (_, ev20) = provide { AtomicAbortSignal(pre_ab), NoopAiObserver } {
+        fp18.stream_events(m18, StreamRequest { model: m18.clone(), messages: [r8_user("hi")] })
+    }
+    assert ev20.len() == 1u64 && ev20[0] is .Error { reason: .Aborted, .. }
+
+    // [12511] aborting mid-text stream
+    let f_txt = std.sync.Shared.new_atomic<bool>(false)
+    let c_txt = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move f_txt)
+    defer std.sync.Shared.release_mutex(move c_txt)
+    let fp21 = FauxProvider.new(FauxProviderConfig { token_size_min: 1u64, token_size_max: 1u64 })
+    fp21.set_responses([faux_step_text("abcdefghijklmnopqrstuvwxyz")])
+    let .Some(m21) = fp21.get_model() else { assert false; return }
+    let (_, ev21) = provide { AtomicAbortSignal(f_txt), AbortAfterFirstDelta(f_txt, "text", c_txt) } {
+        fp21.stream_events(m21, StreamRequest { model: m21.clone(), messages: [r8_user("hi")] })
+    }
+    let ty21 = r8_event_types(ev21)
+    assert c_txt.with_mutex { c => c } == 1u64
+    assert r8_has_str(ty21, "text_start") && r8_has_str(ty21, "text_delta")
+    assert r8_has_str(ty21, "error") && !r8_has_str(ty21, "text_end")
+
+    // [12512] aborting mid-thinking stream
+    let f_thk = std.sync.Shared.new_atomic<bool>(false)
+    let c_thk = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move f_thk)
+    defer std.sync.Shared.release_mutex(move c_thk)
+    fp21.set_responses([faux_step_msg(faux_assistant_message([faux_thinking("abcdefghijklmnopqrstuvwxyz")]))])
+    let (_, ev22) = provide { AtomicAbortSignal(f_thk), AbortAfterFirstDelta(f_thk, "thinking", c_thk) } {
+        fp21.stream_events(m21, StreamRequest { model: m21.clone(), messages: [r8_user("hi")] })
+    }
+    let ty22 = r8_event_types(ev22)
+    assert c_thk.with_mutex { c => c } == 1u64
+    assert r8_has_str(ty22, "thinking_start") && r8_has_str(ty22, "thinking_delta")
+    assert r8_has_str(ty22, "error") && !r8_has_str(ty22, "thinking_end")
+
+    // [12513] aborting mid-toolcall stream
+    let f_tc = std.sync.Shared.new_atomic<bool>(false)
+    let c_tc = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move f_tc)
+    defer std.sync.Shared.release_mutex(move c_tc)
+    fp21.set_responses([faux_step_msg(faux_assistant_message([
+        faux_tool_call("echo", "{\"text\":\"abcdefghijklmnopqrstuvwxyz\",\"count\":123456789}", .Some("tool-1")),
+    ], .ToolUse))])
+    let (_, ev23) = provide { AtomicAbortSignal(f_tc), AbortAfterFirstDelta(f_tc, "toolcall", c_tc) } {
+        fp21.stream_events(m21, StreamRequest { model: m21.clone(), messages: [r8_user("hi")] })
+    }
+    let ty23 = r8_event_types(ev23)
+    assert c_tc.with_mutex { c => c } == 1u64
+    assert r8_has_str(ty23, "toolcall_start") && r8_has_str(ty23, "toolcall_delta")
+    assert r8_has_str(ty23, "error") && !r8_has_str(ty23, "toolcall_end")
+
+    // [12514] unregisters the provider
+    let reg = ApiProviderRegistry.new()
+    fp21.register_in(mut reg)
+    fp21.set_responses([faux_step_text("hello")])
+    fp21.unregister_from(mut reg)
+    let unreg_res = provide { NoopAbortSignal, NoopAiObserver } {
+        fp21.complete_via_registry(reg, m21, StreamRequest { model: m21.clone(), messages: [r8_user("hi")] })
+    }
+    assert unreg_res == .Err("No API provider registered for api: ${fp21.api_name}")
+}
+
+// ============================================================================
+// 2. `retry.test.ts` — All 23 Cases
+// ============================================================================
+
+test "parity(ai): [retry.test.ts] provider retry classification and retryDelayMs (cases 1-13)" {
+    // [13392] does not match generic connection limit
+    assert !is_retryable_assistant_error(r8_err("connection limit reached"))
+    assert is_retryable_assistant_error(r8_err("Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."))
+    assert is_retryable_assistant_error(r8_err("Codex error: websocket_connection_limit_reached"))
+
+    // [13393] explicit provider retry guidance
+    assert is_retryable_assistant_error(r8_err("An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists."))
+    assert is_retryable_assistant_error(r8_err("{\"message\":\"The system encountered an unexpected error during processing. Try your request again.\"}"))
+    assert is_retryable_assistant_error(r8_err("ResourceExhausted: Worker local total request limit reached (288/48)"))
+
+    // [13394] Bun fetch socket drop wording
+    assert is_retryable_assistant_error(r8_err("The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"))
+
+    // [13395] upstream request buffer exhaustion wording
+    assert is_retryable_assistant_error(r8_err("Error: exceeded request buffer limit while retrying upstream"))
+
+    // DNS & socket error codes + boundaries
+    assert is_retryable_assistant_error(r8_err("The pending stream has been canceled (caused by: getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com)"))
+    assert is_retryable_assistant_error(r8_err("read ECONNRESET"))
+    assert is_retryable_assistant_error(r8_err("connect ETIMEDOUT 140.82.113.3:443"))
+    assert is_retryable_assistant_error(r8_err("write EPIPE"))
+    assert is_retryable_assistant_error(r8_err("connect ECONNREFUSED 127.0.0.1:443"))
+    assert is_retryable_assistant_error(r8_err("ECONNABORTED"))
+    assert !is_retryable_assistant_error(r8_err("Invalid value EXECONNRESET"))
+    assert !is_retryable_assistant_error(r8_err("Unknown field ETIMEDOUTX"))
+    assert !is_retryable_assistant_error(r8_err("Invalid key ERR_EPIPE_ID"))
+
+    // [13396] stream cut short mid-reply (generic wording, no provider brand needed)
+    assert is_retryable_assistant_error(r8_err("Upstream stream was cut short after the reply had begun"))
+    // Gateway provider failure wording vs lasting unavailable
+    assert is_retryable_assistant_error(r8_err("The provider is temporarily unavailable. Retry shortly."))
+    assert is_retryable_assistant_error(r8_err("The provider ended the response before it was complete."))
+    assert !is_retryable_assistant_error(r8_err("Provider unavailable for this model"))
+    assert !is_retryable_assistant_error(r8_err("The provider is unavailable in your region"))
+
+    // [13397] gateway wording for closed connection
+    assert is_retryable_assistant_error(r8_err("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connection closed.\"}}"))
+
+    // [13398] OpenAI Responses early EOF
+    assert is_retryable_assistant_error(r8_err("OpenAI Responses stream ended before a terminal response event"))
+
+    // [13399] Azure peak-load capacity errors
+    assert is_retryable_assistant_error(r8_err("The system is currently experiencing high demand and cannot process your request. Your request exceeds the maximum usage size allowed during peak load."))
+
+    // [13400] keeps provider limit errors non-retryable
+    assert !is_retryable_assistant_error(r8_err("429 quota exceeded"))
+    // [13401] ChatGPT subscription usage limit non-retryable
+    assert !is_retryable_assistant_error(r8_err("OpenAI API error (429): {\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Usage limit reached.\"}"))
+    // [13402] ChatGPT Business workspace usage limit non-retryable
+    assert !is_retryable_assistant_error(r8_err("OpenAI API error (429): {\"code\":\"subscription_sharing_workplace_individual_usage_limit_exceeded\",\"message\":\"Usage limit reached.\"}"))
+    // Temporary ChatGPT subscription errors retry
+    assert is_retryable_assistant_error(r8_err("subscription_sharing_usage_unavailable: Usage cannot be checked."))
+    assert is_retryable_assistant_error(r8_err("subscription_sharing_user_unavailable: User cannot be loaded."))
+
+    // [13403] classifies assistant error messages (incl. 520/524/525 & negative boundaries)
+    assert is_retryable_assistant_error(r8_err("overloaded_error"))
+    assert is_retryable_assistant_error(r8_err("520 status code (no body)"))
+    assert is_retryable_assistant_error(r8_err("524 status code (no body)"))
+    assert is_retryable_assistant_error(r8_err("525 <!DOCTYPE html><title>SSL handshake failed</title>"))
+    assert !is_retryable_assistant_error(r8_ok("not an error"))
+    assert !is_retryable_assistant_error(r8_err("401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"},\"request_id\":\"req_011CU503xyz\"}"))
+    assert !is_retryable_assistant_error(r8_err("400 image exceeds 5 MB maximum: 5316784 bytes > 5242880 bytes"))
+    assert is_retryable_assistant_error(r8_err("Throttling error: Too many tokens, please wait before trying again."))
+    assert !is_retryable_assistant_error(r8_err("Validation error: unexpected Throttling error: prefix"))
+    assert !is_retryable_assistant_error(r8_err("The operation was aborted"))
+    assert !is_retryable_assistant_error(r8_err("Provider finish_reason: content_filter"))
+    assert !is_retryable_assistant_error(r8_err("Provider stopped with: MALFORMED_FUNCTION_CALL"))
+    assert is_retryable_assistant_error(r8_err("Provider stopped with: MALFORMED_RESPONSE"))
+    assert !is_retryable_assistant_error(r8_err("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Monthly quota exceeded\"}}"))
+
+    // [13404] retryDelayMs caps agent retry delay
+    assert retry_delay_ms(RetryPolicy { base_delay_ms: 2000u64 }, 6u64) == 60_000u64
+    assert retry_delay_ms(RetryPolicy { base_delay_ms: 2000u64, max_agent_delay_ms: .Some(5000u64) }, 5u64) == 5000u64
+    assert retry_delay_ms(RetryPolicy { base_delay_ms: 2000u64, max_agent_delay_ms: .Some(0u64) }, 5u64) == 0u64
+}
+
+test "parity(ai): [retry.test.ts] retryAssistantCall lifecycle, caps, ordering, and backoff abort (cases 14-23)" {
+    let disabled = RetryPolicy { enabled: false, max_retries: 3u64, base_delay_ms: 0u64 }
+    let enabled = RetryPolicy { enabled: true, max_retries: 3u64, base_delay_ms: 0u64 }
+
+    // [13405] returns successful response immediately
+    let p1 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_ok("ok")] })
+    defer std.sync.Shared.release_mutex(move p1)
+    let r1 = provide { ScriptedProducer(p1), NoopAbortSignal, NoopRetryObserver, ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r1.text_concat() == "ok" && p1.with_mutex { s => s.calls } == 1u64
+
+    // [13406] does not retry an aborted message
+    let p2 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_abort_msg()] })
+    let l2 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p2)
+    defer std.sync.Shared.release_mutex(move l2)
+    let r2 = provide { ScriptedProducer(p2), NoopAbortSignal, RecordingRetryObserver(l2), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r2.stop_reason == .Aborted && p2.with_mutex { s => s.calls } == 1u64
+    assert l2.with_mutex { l => l.scheduled_delays.len() } == 0u64
+
+    // [13407] does not retry non-retryable quota/billing error
+    let p3 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_err("insufficient_quota")] })
+    let l3 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p3)
+    defer std.sync.Shared.release_mutex(move l3)
+    let r3 = provide { ScriptedProducer(p3), NoopAbortSignal, RecordingRetryObserver(l3), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r3.stop_reason == .Error && p3.with_mutex { s => s.calls } == 1u64
+    assert l3.with_mutex { l => l.finished_count } == 0u64
+
+    // [13408] retries transient error up to maxRetries then returns final error
+    let p4 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_err("terminated")] })
+    let l4 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p4)
+    defer std.sync.Shared.release_mutex(move l4)
+    let r4 = provide { ScriptedProducer(p4), NoopAbortSignal, RecordingRetryObserver(l4), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r4.stop_reason == .Error && p4.with_mutex { s => s.calls } == 4u64
+    assert l4.with_mutex { l => l.scheduled_delays.len() } == 3u64
+    assert l4.with_mutex { l => l.last_success == .Some(false) && l.last_attempt == 3u64 && l.last_error == .Some("terminated") }
+
+    // [13409] reports capped retry delays
+    let p5 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState {
+        msgs: [r8_err("terminated"), r8_err("terminated"), r8_err("terminated"), r8_err("terminated"), r8_ok("recovered")],
+    })
+    let l5 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p5)
+    defer std.sync.Shared.release_mutex(move l5)
+    let cap_policy = RetryPolicy { enabled: true, max_retries: 4u64, base_delay_ms: 10u64, max_agent_delay_ms: .Some(15u64) }
+    let _ = provide { ScriptedProducer(p5), NoopAbortSignal, RecordingRetryObserver(l5), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(cap_policy))
+    }
+    assert l5.with_mutex { l => l.scheduled_delays.clone() } == [10u64, 15u64, 15u64, 15u64]
+
+    // [13410] stops retrying once call succeeds
+    let p6 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState {
+        msgs: [r8_err("terminated"), r8_err("terminated"), r8_err("terminated"), r8_ok("recovered")],
+    })
+    let l6 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p6)
+    defer std.sync.Shared.release_mutex(move l6)
+    let r6 = provide { ScriptedProducer(p6), NoopAbortSignal, RecordingRetryObserver(l6), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r6.text_concat() == "recovered" && p6.with_mutex { s => s.calls } == 4u64
+    assert l6.with_mutex { l => l.last_success == .Some(true) && l.last_attempt == 3u64 }
+
+    // [13411] reports an aborted retried call as unsuccessful
+    let p7 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState {
+        msgs: [r8_err("terminated"), r8_abort_msg()],
+    })
+    let l7 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p7)
+    defer std.sync.Shared.release_mutex(move l7)
+    let r7 = provide { ScriptedProducer(p7), NoopAbortSignal, RecordingRetryObserver(l7), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r7.stop_reason == .Aborted && p7.with_mutex { s => s.calls } == 2u64
+    assert l7.with_mutex { l => l.last_success == .Some(false) && l.last_attempt == 1u64 }
+
+    // [13412] does not retry when policy is disabled
+    let p8 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_err("terminated")] })
+    let l8 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p8)
+    defer std.sync.Shared.release_mutex(move l8)
+    let r8 = provide { ScriptedProducer(p8), NoopAbortSignal, RecordingRetryObserver(l8), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(disabled))
+    }
+    assert r8.stop_reason == .Error && p8.with_mutex { s => s.calls } == 1u64
+    assert l8.with_mutex { l => l.finished_count } == 0u64
+
+    // [13413] emits onRetryAttemptStart after backoff before each retried call
+    let p9 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState {
+        msgs: [r8_err("terminated"), r8_err("terminated"), r8_ok("recovered")],
+    })
+    let l9 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    defer std.sync.Shared.release_mutex(move p9)
+    defer std.sync.Shared.release_mutex(move l9)
+    let r9 = provide { RecordingProducerWithLog(p9, l9), NoopAbortSignal, RecordingRetryObserver(l9), ImmediateRetrySleeper } {
+        retry_assistant_call(.Some(enabled.clone()))
+    }
+    assert r9.text_concat() == "recovered"
+    assert l9.with_mutex { l => l.events.clone() } == [
+        "produce:0",
+        "retry:1",
+        "attempt-start",
+        "produce:1",
+        "retry:2",
+        "attempt-start",
+        "produce:2",
+    ]
+
+    // [13414] aborts backoff sleep via signal, returns aborted message with error_message=None, emits onRetryFinished(false)
+    let p10 = std.sync.Shared.new_mutex<R8ScriptedProducerState>(R8ScriptedProducerState { msgs: [r8_err("terminated")] })
+    let l10 = std.sync.Shared.new_mutex<R8RetryLog>(R8RetryLog {})
+    let f10 = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_mutex(move p10)
+    defer std.sync.Shared.release_mutex(move l10)
+    defer std.sync.Shared.release_atomic(move f10)
+    let sleep_policy = RetryPolicy { enabled: true, max_retries: 5u64, base_delay_ms: 10_000u64 }
+    let r10 = provide { ScriptedProducer(p10), AtomicAbortSignal(f10), RecordingRetryObserver(l10), AbortOnSleepSleeper(f10) } {
+        retry_assistant_call(.Some(sleep_policy))
+    }
+    assert r10.stop_reason == .Aborted && r10.error_message.is_none()
+    assert p10.with_mutex { s => s.calls } == 1u64
+    assert l10.with_mutex { l => l.last_success == .Some(false) && l.last_attempt == 1u64 && l.last_error == .Some("terminated") }
+}
+
+// ============================================================================
+// 3. `transcript-tool-changes.test.ts` — All 16 Non-Anthropic Cases
+// ============================================================================
+
+test "parity(ai): [transcript-tool-changes.test.ts] OpenAI additional_tools, tool_search, prefix stability, boundary, Kimi & compat" {
+    let base_tool = r8_tool("base_tool")
+    let late_tool = r8_tool("late_tool")
+    let drop_tool = r8_tool("drop_tool")
+    let add_model = Model {
+        id: "gpt-5.4",
+        name: "GPT-5.4",
+        api: .OpenAiResponses,
+        provider: "openai",
+        base_url: "http://127.0.0.1:9",
+        compat: ModelCompat { supports_mid_convo_system_messages: .Some(true), supports_additional_tools: .Some(true) },
+    }
+    let add_ctx: Vec<TranscriptEntry> = [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone()] } },
+        .User { msg: UserMessage { content: [.Text { text: "before" }] } },
+        .System { msg: TranscriptSystemMsg { content: "updated guidance", tools_added: [late_tool.clone()] } },
+    ]
+    let full_ctx: Vec<TranscriptEntry> = [
+        .System { msg: TranscriptSystemMsg {
+            content: "base prompt",
+            sections: [("rules", .Some("<rules>\nold rules\n</rules>")), ("docs", .Some("<docs>\nread docs\n</docs>"))],
+            tools_added: [base_tool.clone()],
+        } },
+        .User { msg: UserMessage { content: [.Text { text: "before" }] } },
+        .System { msg: TranscriptSystemMsg {
+            content: "updated guidance",
+            sections: [("rules", .Some("<rules>\nnew rules\n</rules>")), ("docs", .None)],
+            tools_removed: ["base_tool"],
+            tools_added: [late_tool.clone()],
+        } },
+    ]
+
+    // [13825] declares every OpenAI tool in additional_tools at its developer message
+    let b1 = build_openai_responses_transcript_body(add_model.clone(), add_ctx.clone())
+    assert !r8_has_json_field(b1, "tools")
+    assert b1.contains("\"type\":\"additional_tools\"")
+    assert b1.contains("base_tool") && b1.contains("late_tool")
+    assert b1.contains("incremental tools update")
+
+    // [13826] maps system-message additions into synthetic tool search
+    let ts_model = add_model.clone()
+    ts_model.compat = ModelCompat { supports_mid_convo_system_messages: .Some(true), supports_tool_search: .Some(true) }
+    let b2 = build_openai_responses_transcript_body(ts_model.clone(), add_ctx.clone())
+    assert r8_has_json_field(b2, "tools")
+    assert b2.contains("\"type\":\"tool_search_call\"")
+    assert b2.contains("\"type\":\"tool_search_output\"")
+    assert b2.contains("late_tool")
+
+    // [13827] folds OpenAI updates into leading developer message without native support
+    let fold_model = add_model.clone()
+    fold_model.id = "gpt-4.1"
+    fold_model.compat = ModelCompat { supports_additional_tools: .Some(true) }
+    let b3 = build_openai_responses_transcript_body(fold_model, full_ctx.clone())
+    assert b3.contains("\"role\":\"developer\"")
+    assert b3.contains("base prompt\\n\\nupdated guidance\\n\\n<rules>\\nnew rules\\n</rules>")
+    assert b3.contains("late_tool")
+    assert !b3.contains("base_tool")
+
+    // [13828] announces OpenAI removals as text
+    let b4 = build_openai_responses_transcript_body(add_model.clone(), full_ctx)
+    assert !r8_has_json_field(b4, "tools")
+    assert b4.contains("The following tools are no longer available. Do not call them:\\n- base_tool")
+
+    // [13829] redefines an OpenAI tool with additional_tools instead of announcing a removal
+    let b5 = build_openai_responses_transcript_body(add_model.clone(), [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone()] } },
+        .User { msg: UserMessage { content: [.Text { text: "before" }] } },
+        .System { msg: TranscriptSystemMsg {
+            content: "",
+            tools_removed: ["base_tool"],
+            tools_added: [r8_tool("base_tool", "changed")],
+        } },
+    ])
+    assert !b5.contains("no longer available")
+    assert b5.contains("latest definition replaces the earlier one")
+    assert b5.contains("\"description\":\"changed\"")
+
+    // [13830] keeps the OpenAI request prefix across a removal and later loads
+    let h0: Vec<TranscriptEntry> = [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone(), drop_tool.clone()] } },
+        .User { msg: UserMessage { content: [.Text { text: "first" }] } },
+    ]
+    let h1 = h0.clone()
+    h1.push(.System { msg: TranscriptSystemMsg { content: "", tools_removed: ["drop_tool"] } })
+    h1.push(.User { msg: UserMessage { content: [.Text { text: "after removal" }] } })
+    let h2 = h1.clone()
+    h2.push(.System { msg: TranscriptSystemMsg { content: "", tools_added: [late_tool.clone()] } })
+    h2.push(.User { msg: UserMessage { content: [.Text { text: "after first load" }] } })
+    let h3 = h2.clone()
+    h3.push(.System { msg: TranscriptSystemMsg { content: "", tools_added: [r8_tool("later_tool")] } })
+    h3.push(.User { msg: UserMessage { content: [.Text { text: "after second load" }] } })
+    let p0 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(add_model.clone(), h0))
+    let p1 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(add_model.clone(), h1.clone()))
+    let p2 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(add_model.clone(), h2.clone()))
+    let p3 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(add_model.clone(), h3.clone()))
+    assert r8_contains_i64_slice(p1, p0)
+    assert r8_contains_i64_slice(p2, p1)
+    assert r8_contains_i64_slice(p3, p2)
+    let b_last = build_openai_responses_transcript_body(add_model.clone(), h3.clone())
+    assert b_last.contains("Still unavailable: drop_tool.")
+
+    // [13831] stops listing a tool as unavailable once declared again
+    let b7 = build_openai_responses_transcript_body(add_model.clone(), [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone(), drop_tool.clone()] } },
+        .System { msg: TranscriptSystemMsg { content: "", tools_removed: ["drop_tool"] } },
+        .System { msg: TranscriptSystemMsg { content: "", tools_added: [drop_tool.clone()] } },
+        .User { msg: UserMessage { content: [.Text { text: "go" }] } },
+    ])
+    assert !b7.contains("Still unavailable")
+
+    // [13832] does not list a tool as still unavailable before its removal is announced
+    let b8 = build_openai_responses_transcript_body(add_model, [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone(), drop_tool.clone()] } },
+        .System { msg: TranscriptSystemMsg { content: "", tools_added: [late_tool.clone()], tools_removed: ["drop_tool"] } },
+        .User { msg: UserMessage { content: [.Text { text: "go" }] } },
+    ])
+    assert !b8.contains("Still unavailable")
+    assert b8.contains("no longer available. Do not call them:\\n- drop_tool")
+
+    // [13833] keeps OpenAI tool search prefix across loads after a removal
+    let ts1 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(ts_model.clone(), h1.clone()))
+    let ts2 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(ts_model.clone(), h2.clone()))
+    let ts3 = r8_parse_responses_input_raws(build_openai_responses_transcript_body(ts_model, h3.clone()))
+    assert r8_contains_i64_slice(ts2, ts1)
+    assert r8_contains_i64_slice(ts3, ts2)
+
+    // [13834] resolves top-level tool boundary per transport
+    let sm_list: Vec<TranscriptSystemMsg> = [
+        TranscriptSystemMsg { content: "base prompt", tools_added: [base_tool.clone(), drop_tool.clone()] },
+        TranscriptSystemMsg { content: "", tools_removed: ["drop_tool"] },
+        TranscriptSystemMsg { content: "", tools_added: [drop_tool.clone()] },
+        TranscriptSystemMsg { content: "", tools_added: [r8_tool("late_tool", "x")] },
+        TranscriptSystemMsg { content: "", tools_added: [r8_tool("late_tool", "y")] },
+    ]
+    let r_a = resolve_transcript_tools(sm_list.slice(0u64, 2u64), .Additions)
+    assert r_a.folded_system_messages == 2u64 && r_a.request_tools.len() == 1u64
+    let r_b = resolve_transcript_tools(sm_list.slice(0u64, 4u64), .Additions)
+    assert r_b.folded_system_messages == 3u64 && r_b.request_tools.len() == 2u64
+    let r_c = resolve_transcript_tools(sm_list.clone(), .Additions)
+    assert r_c.folded_system_messages == 5u64 && r_c.request_tools.len() == 3u64
+    assert r_c.request_tools[2].description == "y"
+    let r_ch = resolve_transcript_tools(sm_list.clone(), .Changes)
+    assert r_ch.folded_system_messages == 0u64 && r_ch.request_tools.is_empty()
+    let r_no = resolve_transcript_tools(sm_list, .None)
+    assert r_no.folded_system_messages == 5u64 && r_no.request_tools.len() == 3u64
+
+    // [13835] anchors Kimi additions in tool-bearing system messages
+    let cat = builtin_models_catalog()
+    let reg = ModelRegistry.from_parts(cat, [], ModelsCatalog {}, [], [])
+    let .Some(k3) = reg.get_model("moonshotai", "kimi-k3") else { assert false; return }
+    let bk = build_openai_completions_transcript_body(k3, add_ctx.clone())
+    assert bk.contains("\"role\":\"system\",\"tools\"")
+    assert bk.contains("late_tool")
+
+    // [13836] keeps Kimi prefix across loads after a removal
+    let .Some(kc_k3) = reg.get_model("kimi-coding", "k3") else { assert false; return }
+    let km1 = r8_parse_completions_messages_raws(build_openai_completions_transcript_body(kc_k3.clone(), h1))
+    let km2 = r8_parse_completions_messages_raws(build_openai_completions_transcript_body(kc_k3.clone(), h2))
+    let km3 = r8_parse_completions_messages_raws(build_openai_completions_transcript_body(kc_k3, h3))
+    assert r8_contains_i64_slice(km2, km1)
+    assert r8_contains_i64_slice(km3, km2)
+
+    // [13837] anchors additions for Kimi Coding k3, k3-256k, kimi-for-coding
+    for mid in ["k3", "k3-256k", "kimi-for-coding"] {
+        let .Some(km) = reg.get_model("kimi-coding", mid) else { assert false; return }
+        let b = build_openai_completions_transcript_body(km, add_ctx)
+        assert b.contains("\"role\":\"system\",\"tools\"")
+    }
+
+    // [13838] keeps Kimi Coding Highspeed additions in top-level tools
+    let .Some(khs) = reg.get_model("kimi-coding", "kimi-for-coding-highspeed") else { assert false; return }
+    let bhs = build_openai_completions_transcript_body(khs, add_ctx.clone())
+    assert !bhs.contains("\"role\":\"system\",\"tools\"")
+    assert bhs.contains("base_tool") && bhs.contains("late_tool")
+
+    // [13839] keeps Kimi K2 system text inline without dynamic tool messages
+    let .Some(k27) = reg.get_model("moonshotai", "kimi-k2.7-code") else { assert false; return }
+    let bk2 = build_openai_completions_transcript_body(k27, add_ctx)
+    assert !bk2.contains("\"role\":\"system\",\"tools\"")
+    assert bk2.contains("base prompt") && bk2.contains("updated guidance")
+
+    // [13840] folds OpenAI-compatible updates into system prompt without native support
+    let custom_m = Model {
+        id: "custom-model",
+        name: "Custom",
+        api: .OpenAiCompletions,
+        provider: "custom-provider",
+        base_url: "http://127.0.0.1:9",
+    }
+    let bc = build_openai_completions_transcript_body(custom_m, [
+        .System { msg: TranscriptSystemMsg { content: "base prompt", sections: [("rules", .Some("<rules>\nold\n</rules>"))], tools_added: [base_tool] } },
+        .User { msg: UserMessage { content: [.Text { text: "before" }] } },
+        .System { msg: TranscriptSystemMsg { content: "updated guidance", sections: [("rules", .Some("<rules>\nnew rules\n</rules>"))], tools_removed: ["base_tool"], tools_added: [late_tool] } },
+    ])
+    assert bc.contains("base prompt\\n\\nupdated guidance\\n\\n<rules>\\nnew rules\\n</rules>")
+    assert !bc.contains("base_tool") && bc.contains("late_tool")
+}
+
+// ============================================================================
+// 4. `tokens.test.ts` — All 22 Non-Anthropic Mid-Stream Abort Cases
+// ============================================================================
+
+test "parity(ai): [tokens.test.ts] token stats on mid-stream abort across all 22 non-Anthropic providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        // [13763..13784]
+        r8_assert_tokens_on_abort("xai", .OpenAiResponses, "grok-4.3", false)?
+        r8_assert_tokens_on_abort("groq", .OpenAiCompletions, "openai/gpt-oss-20b", false)?
+        r8_assert_tokens_on_abort("cerebras", .OpenAiCompletions, "gpt-oss-120b", false)?
+        r8_assert_tokens_on_abort("cerebras", .OpenAiCompletions, "zai-glm-4.7", false)?
+        r8_assert_tokens_on_abort("cerebras", .OpenAiCompletions, "llama3.1-8b", false)?
+        r8_assert_tokens_on_abort("huggingface", .OpenAiCompletions, "moonshotai/Kimi-K2.5", false)?
+        r8_assert_tokens_on_abort("together", .OpenAiCompletions, "moonshotai/Kimi-K3", false)?
+        r8_assert_tokens_on_abort("baseten", .OpenAiCompletions, "zai-org/GLM-5.2", false)?
+        r8_assert_tokens_on_abort("zai", .OpenAiCompletions, "glm-5.4", false)?
+        r8_assert_tokens_on_abort("mistral", .MistralConversations, "mistral-medium-latest", false)?
+        r8_assert_tokens_on_abort("minimax", .OpenAiCompletions, "MiniMax-M2.7", false)?
+        // Kimi reports input tokens early, output only in final chunk
+        r8_assert_tokens_on_abort("kimi-coding", .OpenAiCompletions, "kimi-for-coding", true)?
+        r8_assert_tokens_on_abort("meta", .OpenAiResponses, "muse-spark-1.3", false)?
+        r8_assert_tokens_on_abort("vercel-ai-gateway", .OpenAiCompletions, "google/gemini-2.5-flash", false)?
+        // Xiaomi MiMo API billing + Token Plan CN/AMS/SGP
+        r8_assert_tokens_on_abort("xiaomi", .OpenAiCompletions, "mimo-v2.6-pro", false)?
+        r8_assert_tokens_on_abort("xiaomi-token-plan-cn", .OpenAiCompletions, "mimo-v2.6-pro", false)?
+        r8_assert_tokens_on_abort("xiaomi-token-plan-ams", .OpenAiCompletions, "mimo-v2.6-pro", false)?
+        r8_assert_tokens_on_abort("xiaomi-token-plan-sgp", .OpenAiCompletions, "mimo-v2.6-pro", false)?
+        // Qwen Token Plan Intl/Individual/CN/Individual-CN
+        r8_assert_tokens_on_abort("qwen-token-plan", .OpenAiCompletions, "qwen3.7-max", false)?
+        r8_assert_tokens_on_abort("qwen-token-plan-individual", .OpenAiCompletions, "qwen3.8-max", false)?
+        r8_assert_tokens_on_abort("qwen-token-plan-cn", .OpenAiCompletions, "qwen3.7-max", false)?
+        r8_assert_tokens_on_abort("qwen-token-plan-individual-cn", .OpenAiCompletions, "qwen3.8-max", false)?
+    }
+}
+
+// ============================================================================
+// 5. `providers.test.ts` — All 21 Non-Anthropic Cases
+// ============================================================================
+
+test "parity(ai): [providers.test.ts] metadata, image limits, Google effort, mid-convo compat, auth flows, deferred & refresh" {
+    let reg = ModelRegistry.from_parts(builtin_models_catalog(), [], ModelsCatalog {}, [], [])
+
+    // [13310] native constrained-sampling capabilities
+    let .Some(gpt4o) = reg.get_model("openai", "gpt-4o") else { assert false; return }
+    assert gpt4o.compat.supports_strict_mode == .Some(true)
+    assert gpt4o.compat.supports_openai_grammar_tools.is_none()
+    let .Some(gpt54) = reg.get_model("openai", "gpt-5.4") else { assert false; return }
+    assert gpt54.compat.supports_strict_mode == .Some(true)
+    assert gpt54.compat.supports_openai_grammar_tools == .Some(true)
+
+    // [13311] effort changes on GitHub Copilot (non-Anthropic)
+    let .Some(gh6) = reg.get_model("github-copilot", "gpt-6-sol") else { assert false; return }
+    let .Some(gh56) = reg.get_model("github-copilot", "gpt-5.6-sol") else { assert false; return }
+    assert gh6.compat.supports_mid_convo_effort == .Some(true)
+    assert gh56.compat.supports_mid_convo_effort.is_none()
+
+    // [13312] conservative resize profile on every vision model
+    let vision_count: u64 = 0u64
+    for m in reg.all_models() {
+        if m.supports_images {
+            vision_count = vision_count + 1u64
+            let il = m.input_limits_json ?? ""
+            assert il.contains("\"maxWidth\":2000") && il.contains("\"maxHeight\":2000")
+            assert il.contains("\"maxBytes\":4718592") && il.contains("\"jpegQuality\":80")
+        }
+    }
+    assert vision_count > 0u64
+
+    // [13313] direct-provider image request limits
+    let oai_il = gpt4o.input_limits_json ?? ""
+    assert oai_il.contains("\"maxRequestBytes\":536870912") && oai_il.contains("\"maxPerRequest\":1500")
+    let .Some(gm25f) = reg.get_model("google", "gemini-2.5-flash") else { assert false; return }
+    let gm_il = gm25f.input_limits_json ?? ""
+    assert gm_il.contains("\"maxRequestBytes\":20971520") && gm_il.contains("\"maxPerRequest\":3600")
+
+    // [13314] does not infer image limits from gateway API compatibility
+    let .Some(or_img) = reg.get_model("openrouter", "openai/gpt-4o") else { assert false; return }
+    let or_il = or_img.input_limits_json ?? ""
+    assert !or_il.contains("maxRequestBytes") && !or_il.contains("maxPerRequest")
+
+    // [13315] Google thinking model effort levels
+    for prov in ["google", "google-vertex"] {
+        let .Some(g36) = reg.get_model(prov, "gemini-3.6-flash") else { assert false; return }
+        let l36 = supported_thinking_levels(g36)
+        assert l36 == [.Minimal, .Low, .Medium, .High]
+        let .Some(g38) = reg.get_model(prov, "gemini-3.8-flash") else { assert false; return }
+        assert supported_thinking_levels(g38) == [.Low, .Medium, .High]
+        let .Some(g31p) = reg.get_model(prov, "gemini-3.1-pro-preview") else { assert false; return }
+        assert supported_thinking_levels(g31p) == [.Low, .Medium, .High]
+    }
+    let .Some(oc_g38) = reg.get_model("opencode", "gemini-3.8-flash") else { assert false; return }
+    assert supported_thinking_levels(oc_g38) == [.Low, .Medium, .High]
+    let .Some(gemma4) = reg.get_model("google", "gemma-4-31b-it") else { assert false; return }
+    assert supported_thinking_levels(gemma4) == [.Minimal, .High]
+
+    // [13316] enables mid-conversation system messages only for verified non-Anthropic models
+    for pair in [
+        ("moonshotai", "kimi-k2.6"), ("moonshotai", "kimi-k2.7-code"), ("moonshotai", "kimi-k2.7-code-highspeed"), ("moonshotai", "kimi-k3"),
+        ("moonshotai-cn", "kimi-k2.6"), ("moonshotai-cn", "kimi-k2.7-code"), ("moonshotai-cn", "kimi-k2.7-code-highspeed"), ("moonshotai-cn", "kimi-k3"),
+        ("fireworks", "accounts/fireworks/models/kimi-k3"), ("fireworks", "accounts/fireworks/routers/kimi-k3-fast"),
+        ("openai", "gpt-5.4"), ("openai", "gpt-5.5"), ("openai", "gpt-6-astra"), ("openai-codex", "gpt-5.6-sol"),
+        ("opencode", "gpt-5.4"), ("opencode", "gpt-5.6-terra"), ("opencode-go", "gpt-5.6-luna"),
+        ("opencode", "kimi-k3"), ("opencode-go", "kimi-k3"),
+        ("github-copilot", "gpt-6.1-terra"), ("github-copilot", "gpt-5.3-codex"), ("github-copilot", "mai-code-2-flash"),
+        ("deepseek", "deepseek-flash"), ("openrouter", "openai/gpt-5.6-terra"),
+    ] {
+        let .Some(m) = reg.get_model(pair.0, pair.1) else { assert false; return }
+        assert m.compat.supports_mid_convo_system_messages == .Some(true)
+    }
+    for pair in [
+        ("fireworks", "accounts/fireworks/models/deepseek-v4p1-flash"),
+        ("openai", "gpt-4.1"), ("openai", "gpt-5.2"),
+        ("google", "gemini-2.5-pro"), ("opencode", "gpt-5.2"),
+        ("github-copilot", "grok-4.7"), ("deepseek", "deepseek-v4-pro"),
+        ("openrouter", "moonshotai/kimi-k3"), ("openrouter", "openai/gpt-5.6-terra:batch"),
+    ] {
+        let .Some(m) = reg.get_model(pair.0, pair.1) else { assert false; return }
+        assert m.compat.supports_mid_convo_system_messages != .Some(true)
+    }
+
+    // [13317] routes proxied tool changes through verified transports only
+    for pair in [("opencode", "gpt-5.6-terra"), ("github-copilot", "gpt-6.1-terra")] {
+        let .Some(m) = reg.get_model(pair.0, pair.1) else { assert false; return }
+        assert m.compat.supports_additional_tools == .Some(true)
+        assert m.compat.supports_tool_search.is_none()
+    }
+    for prov in ["moonshotai", "moonshotai-cn", "opencode", "opencode-go"] {
+        let .Some(m) = reg.get_model(prov, "kimi-k3") else { assert false; return }
+        assert m.compat.supports_mid_convo_tool_additions == .Some(true)
+    }
+    for prov in ["moonshotai", "moonshotai-cn"] {
+        for mid in ["kimi-k2.6", "kimi-k2.7-code", "kimi-k2.7-code-highspeed"] {
+            let .Some(m) = reg.get_model(prov, mid) else { assert false; return }
+            assert m.compat.supports_mid_convo_tool_additions.is_none()
+        }
+    }
+    assert or_img.compat.supports_mid_convo_tool_additions.is_none()
+
+    // [13322] Bedrock bearer token & AWS profile login flows
+    let br_p1 = std.sync.Shared.new_mutex<R8PromptState>(R8PromptState { answers: ["bearer-token", "bedrock-token"] })
+    defer std.sync.Shared.release_mutex(move br_p1)
+    let br_c1 = provide { ScriptedAuthPrompt(br_p1) } { bedrock_auth_login() }
+    assert br_c1.key == .Some("bedrock-token")
+    let br_p2 = std.sync.Shared.new_mutex<R8PromptState>(R8PromptState { answers: ["aws-profile", "work"] })
+    defer std.sync.Shared.release_mutex(move br_p2)
+    let br_c2 = provide { ScriptedAuthPrompt(br_p2) } { bedrock_auth_login() }
+    assert br_c2.env == [("AWS_PROFILE", "work")]
+    assert br_p2.with_mutex { s => s.events.len() == 1u64 && s.events[0].links[0].label == "AWS credential provider chain" }
+    let br_res = bedrock_auth_resolve([], .Some(br_c2))
+    assert br_res is .Some(ra) && ra.env == [("AWS_PROFILE", "work")]
+
+    // [13324] Cloudflare Workers AI requires account config and returns scoped env
+    assert cloudflare_workers_ai_resolve_auth([("CLOUDFLARE_API_KEY", "cf-key")]).is_none()
+    let cfw = cloudflare_workers_ai_resolve_auth([("CLOUDFLARE_API_KEY", "cf-key"), ("CLOUDFLARE_ACCOUNT_ID", "account-id")])
+    if cfw is .Some(ra) {
+        assert ra.api_key == .Some("cf-key")
+        assert ra.env == [("CLOUDFLARE_ACCOUNT_ID", "account-id")]
+    } else { assert false }
+
+    // [13325] Cloudflare AI Gateway requires account + gateway config and returns scoped env headers
+    assert cloudflare_ai_gateway_resolve_auth([("CLOUDFLARE_API_KEY", "cf-key"), ("CLOUDFLARE_ACCOUNT_ID", "account-id")]).is_none()
+    let cfg = cloudflare_ai_gateway_resolve_auth([
+        ("CLOUDFLARE_API_KEY", "cf-key"),
+        ("CLOUDFLARE_ACCOUNT_ID", "account-id"),
+        ("CLOUDFLARE_GATEWAY_ID", "gateway-id"),
+    ])
+    if cfg is .Some(ra) {
+        assert ra.headers == [
+            ("cf-aig-authorization", .Some("Bearer cf-key")),
+            ("Authorization", .None),
+            ("x-api-key", .None),
+        ]
+        assert ra.env == [("CLOUDFLARE_ACCOUNT_ID", "account-id"), ("CLOUDFLARE_GATEWAY_ID", "gateway-id")]
+    } else { assert false }
+
+    // [13326] Vertex API key and ADC login flows
+    let vx_p1 = std.sync.Shared.new_mutex<R8PromptState>(R8PromptState { answers: ["api-key", "vertex-key"] })
+    defer std.sync.Shared.release_mutex(move vx_p1)
+    let vx_c1 = provide { ScriptedAuthPrompt(vx_p1) } { google_vertex_auth_login() }
+    assert vx_c1.key == .Some("vertex-key")
+    let vx_p2 = std.sync.Shared.new_mutex<R8PromptState>(R8PromptState { answers: ["adc", "project-id", "us-central1"] })
+    defer std.sync.Shared.release_mutex(move vx_p2)
+    let vx_c2 = provide { ScriptedAuthPrompt(vx_p2) } { google_vertex_auth_login() }
+    assert vx_c2.env == [("GOOGLE_CLOUD_PROJECT", "project-id"), ("GOOGLE_CLOUD_LOCATION", "us-central1")]
+    assert vx_p2.with_mutex { s => s.events.len() == 1u64 && s.events[0].links[0].label == "Application Default Credentials" }
+    let vx_res = google_vertex_auth_resolve([], ["~/.config/gcloud/application_default_credentials.json"], .Some(vx_c2))
+    assert vx_res is .Some(ra) && ra.env == [("GOOGLE_CLOUD_PROJECT", "project-id"), ("GOOGLE_CLOUD_LOCATION", "us-central1")]
+
+    // [13329] envApiKeyAuth login prompts for a secret
+    let ep = std.sync.Shared.new_mutex<R8PromptState>(R8PromptState { answers: ["entered-key"] })
+    defer std.sync.Shared.release_mutex(move ep)
+    let ec = provide { ScriptedAuthPrompt(ep) } { env_api_key_auth_login("Test key") }
+    assert ec.key == .Some("entered-key")
+    assert ep.with_mutex { s => s.kinds == ["secret"] }
+
+    // [13330] lazily exposes only declared deferred capabilities
+    let lazy_s = LazyApiState.new(LazyApiCapabilities { fetch_deferred: true, cancel_deferred: false })
+    assert lazy_s.load_count == 0u64
+    assert lazy_s.has_fetch_deferred() && !lazy_s.has_cancel_deferred()
+    assert lazy_s.invoke_fetch_deferred() == .Ok(1u64)
+    assert lazy_s.invoke_fetch_deferred() == .Ok(1u64)
+
+    // [13331] dispatches on model.api for mixed-API providers
+    assert dispatch_mixed_api(["api-a", "api-b"], "api-a", "model-a") == .Ok("api-a:model-a")
+    assert dispatch_mixed_api(["api-a", "api-b"], "api-b", "model-b") == .Ok("api-b:model-b")
+
+    // [13332] merges provider-resolved env into stream options (request wins on shared keys)
+    let merged_env = merge_env_vars([("PROVIDER_ONLY", "provider"), ("SHARED", "provider")], [("REQUEST_ONLY", "request"), ("SHARED", "request")])
+    assert merged_env == [("PROVIDER_ONLY", "provider"), ("SHARED", "request"), ("REQUEST_ONLY", "request")]
+
+    // [13333] applies resolved request options to deferred fetch and cancellation
+    let resolved_opt = apply_resolved_request_options(
+        "https://old.test/v1",
+        ProviderResolvedAuth {
+            api_key: .Some("provider-key"),
+            base_url: .Some("https://resolved.test/v1"),
+            headers: [("Authorization", .Some("Bearer provider")), ("X-Shared", .Some("provider"))],
+            env: [("PROVIDER_ONLY", "provider"), ("SHARED", "provider")],
+        },
+        .Some("request-key"),
+        [("X-Request", "request"), ("x-shared", "request")],
+        [("REQUEST_ONLY", "request"), ("SHARED", "request")],
+        [("X-Transformed", "yes")],
+        .Some(100u64),
+        .Some(50u64)
+    )
+    assert resolved_opt.base_url == "https://resolved.test/v1"
+    assert resolved_opt.api_key == .Some("request-key")
+    assert resolved_opt.wait_ms == .Some(50u64) && resolved_opt.timeout_ms == .Some(100u64)
+    assert resolved_opt.env == [("PROVIDER_ONLY", "provider"), ("SHARED", "request"), ("REQUEST_ONLY", "request")]
+    assert resolved_opt.headers == [
+        ("Authorization", "Bearer provider"),
+        ("x-shared", "request"),
+        ("X-Request", "request"),
+        ("X-Transformed", "yes"),
+    ]
+
+    // [13334] stream error for a model whose api has no implementation
+    let ghost = dispatch_mixed_api(["api-a"], "api-ghost", "model-x")
+    if ghost is .Err(em) {
+        assert em.stop_reason == .Error
+        assert (em.error_message ?? "").contains("no API implementation")
+    } else { assert false }
+
+    // [13335] newer dynamic refresh bypasses and supersedes older network work
+    let drs = DynamicRefreshState {}
+    let g1 = drs.begin_refresh()
+    let g2 = drs.begin_refresh()
+    let m_new: Vec<Model> = [r6_model("dynamic", .OpenAiCompletions, "listed-2", "https://example.test/v1")]
+    let m_old: Vec<Model> = [r6_model("dynamic", .OpenAiCompletions, "listed-1", "https://example.test/v1")]
+    assert drs.commit_refresh(g2, m_new)
+    assert !drs.commit_refresh(g1, m_old)
+    assert drs.current_models.len() == 1u64 && drs.current_models[0].id == "listed-2"
+    assert drs.stored_models.len() == 1u64 && drs.stored_models[0].id == "listed-2"
+
+    // [13337] fauxProvider submits, polls, and redeems deferred responses
+    let fp_def = FauxProvider.new(FauxProviderConfig {
+        deferred: .Some(FauxDeferredConfig { pending_fetches: 1u64, poll_after_ms: 25u64 }),
+    })
+    fp_def.set_responses([faux_step_text("ready")])
+    let .Some(dm) = fp_def.get_model() else { assert false; return }
+    let .Ok(dh) = fp_def.submit_deferred(dm, StreamRequest { model: dm.clone(), messages: [r8_user("hi")] }) else { assert false; return }
+    let p_first = provide { NoopAbortSignal, NoopAiObserver } { fp_def.fetch_deferred(dh.clone()) }
+    assert p_first is .Pending { poll_after_ms: 25u64, .. }
+    let p_second = provide { NoopAbortSignal, NoopAiObserver } { fp_def.fetch_deferred(dh.clone()) }
+    if p_second is .Ready { message, .. } {
+        assert message.text_concat() == "ready"
+    } else { assert false }
+
+    // [13338] fauxProvider records cancellation and returns deferred fetch failures in-band
+    fp_def.cancel_deferred(dh.clone())
+    assert fp_def.state.cancelled_deferred.len() == 1u64
+    fp_def.fail_next_deferred_fetch = .Some("deferred backend exploded")
+    let p_fail = provide { NoopAbortSignal, NoopAiObserver } { fp_def.fetch_deferred(dh) }
+    assert p_fail is .Failed { error_message: "deferred backend exploded" }
+}
+
+// ============================================================================
+// 6. `stream.test.ts` — All 30 Actual Upstream Cases (lines 620-696, 1234-1340)
+// ============================================================================
+
+test "parity(ai): [stream.test.ts] Cloudflare Workers AI, AI Gateway Workers AI & OpenAI BYOK, Qwen Token Plan Intl/Ind/CN (30 cases)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        // [13478..13482] Cloudflare Workers AI (@cf/zai-org/glm-5.3 via OpenAI Completions)
+        r7_assert_openai_stream_suite("cloudflare-workers-ai", "@cf/zai-org/glm-5.3")?
+
+        // [13483..13487] Cloudflare AI Gateway -> Workers AI (workers-ai/@cf/zai-org/glm-5.3 via /compat)
+        r7_assert_openai_stream_suite("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3")?
+
+        // [13488..13492] Cloudflare AI Gateway -> OpenAI BYOK (gpt-5.1 via /openai responses)
+        r7_assert_responses_stream_suite("cloudflare-ai-gateway", "gpt-5.1")?
+
+        // [13590..13594] Qwen Token Plan (qwen3.7-max, international)
+        r7_assert_openai_stream_suite("qwen-token-plan", "qwen3.7-max")?
+
+        // [13595..13599] Qwen Token Plan Individual (qwen3.8-max, international)
+        r7_assert_openai_stream_suite("qwen-token-plan-individual", "qwen3.8-max")?
+
+        // [13605..13609] Qwen Token Plan CN (qwen3.7-max, CN region)
+        r7_assert_openai_stream_suite("qwen-token-plan-cn", "qwen3.7-max")?
+    }
+}
