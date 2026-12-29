@@ -530,6 +530,10 @@ int32_t bp_roam_net_chmod(const uint8_t *path, uint64_t path_len, uint32_t mode)
     return 0;
 }
 
+uint32_t bp_roam_net_umask(uint32_t mask) {
+    return (uint32_t)umask((mode_t)(mask & 0777u));
+}
+
 int32_t bp_roam_net_file_mode(const uint8_t *path, uint64_t path_len, uint32_t *out_mode) {
     if (out_mode) *out_mode = 0u;
     if (!out_mode) return -EINVAL;
@@ -653,4 +657,77 @@ int32_t bp_roam_net_ws_accept_key(
     memcpy(out_buf, b64, (size_t)blen);
     *out_len = (uint64_t)blen;
     return 0;
+}
+
+/* ============================================================================
+ * 6. Nonblocking Wake Pipe, FD Dup (CLOEXEC), and Detached Daemon Fork
+ * ============================================================================ */
+
+int32_t bp_roam_net_wake_pipe(int32_t *out_read_fd, int32_t *out_write_fd) {
+    if (out_read_fd) *out_read_fd = -1;
+    if (out_write_fd) *out_write_fd = -1;
+    if (!out_read_fd || !out_write_fd) return -EINVAL;
+    int fds[2] = { -1, -1 };
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return -errno;
+    }
+    *out_read_fd = (int32_t)fds[0];
+    *out_write_fd = (int32_t)fds[1];
+    return 0;
+}
+
+void bp_roam_net_wake_signal(int32_t write_fd) {
+    if (write_fd < 0) return;
+    uint8_t b = 1u;
+    ssize_t rc = write(write_fd, &b, 1u);
+    (void)rc;
+}
+
+void bp_roam_net_wake_drain(int32_t read_fd) {
+    if (read_fd < 0) return;
+    uint8_t buf[64];
+    for (;;) {
+        ssize_t n = read(read_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+    }
+}
+
+int32_t bp_roam_net_dup_cloexec(int32_t fd) {
+    if (fd < 0) return -EBADF;
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (nfd < 0) return -errno;
+    return (int32_t)nfd;
+}
+
+int32_t bp_roam_net_detach_fork(int32_t *out_child_ready_fd, int32_t *out_parent_read_fd) {
+    if (out_child_ready_fd) *out_child_ready_fd = -1;
+    if (out_parent_read_fd) *out_parent_read_fd = -1;
+    if (!out_child_ready_fd || !out_parent_read_fd) return -EINVAL;
+
+    int fds[2] = { -1, -1 };
+    if (pipe2(fds, O_CLOEXEC) != 0) return -errno;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(fds[0]);
+        close(fds[1]);
+        return -err;
+    }
+    if (pid > 0) {
+        close(fds[1]);
+        *out_parent_read_fd = (int32_t)fds[0];
+        return 1; /* parent */
+    }
+    close(fds[0]);
+    (void)setsid();
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDIN_FILENO);
+        (void)dup2(devnull, STDOUT_FILENO);
+        (void)dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+    *out_child_ready_fd = (int32_t)fds[1];
+    return 0; /* child */
 }

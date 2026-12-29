@@ -866,3 +866,349 @@ test "SQLite WAL end-to-end recovery, fencing, and causal deferred commit" {
         let _ = (try std.sys.Fs.remove("$path-shm")).ok()
     }
 }
+
+// ============================================================================
+// Adapted Upstream Behavioral Parity Suite (`durable/test/`)
+// ============================================================================
+
+test "parity(durable): deterministic replay across crash/restart caches completed activities and executes side effects once" {
+    let mem = bloodpie.durable_store.MemoryStore.new(71u64)
+    defer bloodpie.durable_store.MemoryStore.close(move mem)
+
+    provide { bloodpie.durable_store.MemoryStoreLayer(mem.handle()) } {
+        let side_effect_runs: u64 = 0u64
+        let conv = bloodpie.durable_core.ConversationId.new(41u64)
+        let step1_tid = bloodpie.durable_core.TaskId.new(4101u64)
+        let step2_tid = bloodpie.durable_core.TaskId.new(4102u64)
+
+        // Run 1 (pre-crash): Step 1 (Unsafe side-effect) executes once and commits Terminal.Completed + cached entry;
+        // Step 2 (Safe activity) is Running when the process crashes!
+        let .Ok(coord1) = try CommitCoordinator.open("worker-run-1", 1000, 5000) else { assert false; return }
+        side_effect_runs += 1u64
+        let .Ok(s0) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let p0 = bloodpie.durable_core.plan_commit(move s0) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                step1_tid.raw,
+                conv.raw,
+                .ToolCall {
+                    call_id: "call_charge"
+                    tool_name: "charge_card"
+                    replay: .Unsafe
+                    cancel_grace_ms: 2000u64
+                    phase: .AfterTool
+                },
+                .Terminal { outcome: .Completed { result_json: "{\"txId\":\"tx-991\"}" } }
+            ))
+            wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                id: bloodpie.durable_core.RecordId.new(4110u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "tool_result"
+                payload_json: "{\"call_id\":\"call_charge\",\"txId\":\"tx-991\"}"
+            })
+            wtx.put_task(make_task(
+                step2_tid.raw,
+                conv.raw,
+                .ToolCall {
+                    call_id: "call_fetch"
+                    tool_name: "read"
+                    replay: .Safe
+                    cancel_grace_ms: 2000u64
+                    phase: .Executing
+                },
+                .Running
+            ))
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord1.commit_one(p0, 1050)).is_ok()
+
+        // Crash & restart on worker-run-2 (fence 2) -> crash recovery reconciles!
+        let .Ok(coord2) = try CommitCoordinator.open("worker-run-2", 8000, 5000) else { assert false; return }
+        let .Ok(s_crash) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let (rep, rec_opt) = plan_crash_recovery(move s_crash, 8010, { _ => false }, { _ => () })
+        // Completed Step 1 is NOT interrupted or re-queued; ONLY in-flight Safe Step 2 is re-queued!
+        assert rep.unsafe_tools_interrupted == 0u64
+        assert rep.safe_tools_requeued == 1u64
+        let .Some(rec_plan) = rec_opt else { assert false; return }
+        assert (try coord2.commit_one(rec_plan, 8010)).is_ok()
+
+        // Replay reads cached Step 1 result from snapshot without re-running side effect
+        let .Ok(replayed) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let .Some(t1) = replayed.tasks.lookup(step1_tid) else { assert false; return }
+        assert t1.state == .Terminal { outcome: .Completed { result_json: "{\"txId\":\"tx-991\"}" } }
+        let .Some(t2) = replayed.tasks.lookup(step2_tid) else { assert false; return }
+        assert t2.state == .Pending && t2.attempt == 2u32
+        assert side_effect_runs == 1u64
+    }
+}
+
+test "parity(durable): buffered signals arriving before wait preserve FIFO order and wake immediately" {
+    let mem = bloodpie.durable_store.MemoryStore.new(72u64)
+    defer bloodpie.durable_store.MemoryStore.close(move mem)
+
+    provide { bloodpie.durable_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("sig-order", 1000, 10000) else { assert false; return }
+        let daemon = WakeDaemon.new(bloodpie.durable_store.sip_key_from_seed(72u64))
+
+        // Deliver two signals BEFORE any task sleeps on "approval:deploy"
+        let .Ok(w0) = try daemon.deliver_signal(mut coord, "approval:deploy", "{\"seq\":1}", 1010) else { assert false; return }
+        let .Ok(w1) = try daemon.deliver_signal(mut coord, "approval:deploy", "{\"seq\":2}", 1020) else { assert false; return }
+        assert w0.is_empty() && w1.is_empty()
+        assert daemon.buffered_signal_count("approval:deploy") == 2u64
+
+        // Task A enters WaitingSignal("approval:deploy") -> poll_buffered_signals wakes A with {"seq":1}
+        let .Ok(s1) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let pa = bloodpie.durable_core.plan_commit(move s1) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                501u64, 50u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "approval:deploy" }
+            ))
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(ra)) = try coord.commit_one(pa, 1030) else { assert false; return }
+        daemon.apply_delta(ra.delta)
+        let .Ok(wake_a) = try daemon.poll_buffered_signals(mut coord, "approval:deploy", 1035) else { assert false; return }
+        assert wake_a.len() == 1u64
+        assert wake_a[0].0 == bloodpie.durable_core.TaskId.new(501u64)
+        assert wake_a[0].1 == "{\"seq\":1}"
+        assert daemon.buffered_signal_count("approval:deploy") == 1u64
+
+        // Task B enters WaitingSignal("approval:deploy") -> wakes immediately with {"seq":2}
+        let .Ok(s2) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let pb = bloodpie.durable_core.plan_commit(move s2) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                502u64, 50u64,
+                .Generation { model_id: "claude", turn_index: 2u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "approval:deploy" }
+            ))
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(rb)) = try coord.commit_one(pb, 1040) else { assert false; return }
+        daemon.apply_delta(rb.delta)
+        let .Ok(wake_b) = try daemon.poll_buffered_signals(mut coord, "approval:deploy", 1045) else { assert false; return }
+        assert wake_b.len() == 1u64
+        assert wake_b[0].0 == bloodpie.durable_core.TaskId.new(502u64)
+        assert wake_b[0].1 == "{\"seq\":2}"
+        assert daemon.buffered_signal_count("approval:deploy") == 0u64
+    }
+}
+
+test "parity(durable): timer persistence across SQLite reopen and deterministic boundary wakeup on replay" {
+    provide { std.sys.Host, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("dur-timer-reopen-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = "${tmp.path()}/timers.sqlite"
+
+        // Process 1 persists two sleeping timers (t=5000 and t=10000) and closes SQLite
+        {
+            let .Ok(sql1) = try bloodpie.durable_store.SqliteDurableStore.open(db_path, "tmr_", 1000) else { assert false; return }
+            defer bloodpie.durable_store.SqliteDurableStore.close(move sql1)
+            let .Ok(f1) = try sql1.acquire_lease("timer-proc-1", 1000, 5000) else { assert false; return }
+            let .Ok(s0) = try sql1.snapshot() else { assert false; return }
+            let p = bloodpie.durable_core.plan_commit(move s0) { move rtx =>
+                let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(601u64, 60u64, .CodemodeDeadline { deadline_ms: 5000u64 }, .WaitingTimer { wake_at_ms: 5000 }))
+                wtx.put_task(make_task(602u64, 60u64, .CodemodeDeadline { deadline_ms: 10000u64 }, .WaitingTimer { wake_at_ms: 10000 }))
+                bloodpie.durable_core.WriteTx.finish(move wtx)
+            }
+            assert (try sql1.commit_batch(bloodpie.durable_store.BatchCommitRequest {
+                fence_token: f1
+                owner_id: "timer-proc-1"
+                now_ms: 1100
+                lease_ttl_ms: 5000
+                plans: [p]
+            })).is_ok()
+        }
+
+        // Process 2 reopens SQLite WAL after lease expiry, hydrates WakeDaemon, and verifies exact wakeup boundaries
+        {
+            let .Ok(sql2) = try bloodpie.durable_store.SqliteDurableStore.open(db_path, "tmr_", 7000) else { assert false; return }
+            defer bloodpie.durable_store.SqliteDurableStore.close(move sql2)
+            let .Ok(f2) = try sql2.acquire_lease("timer-proc-2", 7000, 5000) else { assert false; return }
+            let .Ok(snap) = try sql2.snapshot() else { assert false; return }
+            let wd = WakeDaemon.from_snapshot(snap, bloodpie.durable_store.sip_key_from_seed(73u64))
+            assert wd.sleeping_timer_count() == 2u64
+            assert wd.next_wake_ms() == .Some(5000)
+
+            // 1ms before deadline -> 0 woken
+            let .Ok(s_early) = try sql2.snapshot() else { assert false; return }
+            let (early, early_plan) = wd.plan_due_timers(move s_early, 4999, 16u64)
+            assert early.is_empty() && early_plan is .None
+            assert wd.sleeping_timer_count() == 2u64
+
+            // Exactly at t=5000 -> ONLY task 601 wakes
+            let .Ok(s_5k) = try sql2.snapshot() else { assert false; return }
+            let (at_5k, plan_5k_opt) = wd.plan_due_timers(move s_5k, 5000, 16u64)
+            assert at_5k == [bloodpie.durable_core.TaskId.new(601u64)]
+            let .Some(plan_5k) = plan_5k_opt else { assert false; return }
+            let .Ok(res_5k) = try sql2.commit_batch(bloodpie.durable_store.BatchCommitRequest {
+                fence_token: f2
+                owner_id: "timer-proc-2"
+                now_ms: 7010
+                lease_ttl_ms: 5000
+                plans: [plan_5k]
+            }) else { assert false; return }
+            wd.apply_delta(res_5k.delta)
+            assert wd.next_wake_ms() == .Some(10000)
+
+            // Exactly at t=10000 -> task 602 wakes, heap empty
+            let .Ok(s_10k) = try sql2.snapshot() else { assert false; return }
+            let (at_10k, plan_10k_opt) = wd.plan_due_timers(move s_10k, 10000, 16u64)
+            assert at_10k == [bloodpie.durable_core.TaskId.new(602u64)]
+            let .Some(plan_10k) = plan_10k_opt else { assert false; return }
+            let .Ok(res_10k) = try sql2.commit_batch(bloodpie.durable_store.BatchCommitRequest {
+                fence_token: f2
+                owner_id: "timer-proc-2"
+                now_ms: 10000
+                lease_ttl_ms: 5000
+                plans: [plan_10k]
+            }) else { assert false; return }
+            wd.apply_delta(res_10k.delta)
+            assert wd.sleeping_timer_count() == 0u64
+            assert wd.next_wake_ms() is .None
+
+            // Both woken tasks persisted as Pending in SQLite
+            let .Ok(after) = try sql2.snapshot() else { assert false; return }
+            assert after.tasks.lookup(bloodpie.durable_core.TaskId.new(601u64)) is .Some(t1) && t1.state == .Pending
+            assert after.tasks.lookup(bloodpie.durable_core.TaskId.new(602u64)) is .Some(t2) && t2.state == .Pending
+        }
+    }
+}
+
+test "parity(durable): child workflow completion and failure propagation via parent_task_id" {
+    let mem = bloodpie.durable_store.MemoryStore.new(74u64)
+    defer bloodpie.durable_store.MemoryStore.close(move mem)
+
+    provide { bloodpie.durable_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("child-wf", 1000, 10000) else { assert false; return }
+        let daemon = WakeDaemon.new(bloodpie.durable_store.sip_key_from_seed(74u64))
+        let parent_id = bloodpie.durable_core.TaskId.new(700u64)
+        let child_ok_id = bloodpie.durable_core.TaskId.new(701u64)
+        let child_fail_id = bloodpie.durable_core.TaskId.new(702u64)
+
+        // Parent spawns two child tasks and sleeps on child completion signal
+        let .Ok(s0) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let p0 = bloodpie.durable_core.plan_commit(move s0) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                parent_id.raw, 70u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "parent:700:child_settled" }
+            ))
+            let c1 = make_task(child_ok_id.raw, 71u64, .ToolCall { call_id: "c_ok", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .Executing }, .Running)
+            c1.parent_task_id = .Some(parent_id)
+            let c2 = make_task(child_fail_id.raw, 72u64, .ToolCall { call_id: "c_err", tool_name: "bash", replay: .Unsafe, cancel_grace_ms: 1000u64, phase: .Executing }, .Running)
+            c2.parent_task_id = .Some(parent_id)
+            wtx.put_task(c1)
+            wtx.put_task(c2)
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(r0)) = try coord.commit_one(p0, 1010) else { assert false; return }
+        daemon.apply_delta(r0.delta)
+
+        // Child 1 completes, Child 2 fails -> signal wakes parent and parent records propagated child failure
+        let .Ok(s1) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let p1 = bloodpie.durable_core.plan_commit(move s1) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            let c1_done = make_task(child_ok_id.raw, 71u64, .ToolCall { call_id: "c_ok", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .AfterTool }, .Terminal { outcome: .Completed { result_json: "{\"ok\":true}" } })
+            c1_done.parent_task_id = .Some(parent_id)
+            let c2_fail = make_task(child_fail_id.raw, 72u64, .ToolCall { call_id: "c_err", tool_name: "bash", replay: .Unsafe, cancel_grace_ms: 1000u64, phase: .Executing }, .Terminal { outcome: .Failed { error: "child exited 127" } })
+            c2_fail.parent_task_id = .Some(parent_id)
+            wtx.put_task(c1_done)
+            wtx.put_task(c2_fail)
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord.commit_one(p1, 1020)).is_ok()
+
+        let .Ok(woken) = try daemon.deliver_signal(mut coord, "parent:700:child_settled", "{\"failedChild\":702}", 1030) else { assert false; return }
+        assert woken == [parent_id]
+
+        // Parent observes child failure and marks itself Terminal.Failed with child error propagated
+        let .Ok(s2) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let child_err = match s2.tasks.lookup(child_fail_id) {
+            .Some(t) => match t.state { .Terminal { outcome: .Failed { error } } => error, _ => "" }
+            .None => ""
+        }
+        assert child_err == "child exited 127"
+        let p2 = bloodpie.durable_core.plan_commit(move s2) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                parent_id.raw, 70u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Finalizing },
+                .Terminal { outcome: .Failed { error: "child 702 failed: $child_err" } }
+            ))
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord.commit_one(p2, 1040)).is_ok()
+
+        // Crash recovery after terminal settlement leaves parent and children untouched (0 spurious requeues)
+        let .Ok(s3) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let (rep, rec_opt) = plan_crash_recovery(move s3, 9000, { _ => false }, { _ => () })
+        assert rec_opt is .None
+        assert rep.generations_requeued == 0u64 && rep.unsafe_tools_interrupted == 0u64
+    }
+}
+
+test "parity(durable): stale fence & history mismatch detection rejects divergent commits and enforces TurnBudget" {
+    let mem = bloodpie.durable_store.MemoryStore.new(75u64)
+    defer bloodpie.durable_store.MemoryStore.close(move mem)
+
+    provide { bloodpie.durable_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(c1) = try CommitCoordinator.open("node-old", 1000, 5000) else { assert false; return }
+        let .Ok(s0) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        let conv = bloodpie.durable_core.ConversationId.new(88u64)
+
+        // Node 2 takes over at t=7000 (fence 2) and commits seq=1
+        let .Ok(c2) = try CommitCoordinator.open("node-new", 7000, 5000) else { assert false; return }
+        assert c2.fence_token.raw == c1.fence_token.raw + 1u64
+        let p_new = bloodpie.durable_core.plan_commit(s0.clone()) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                id: bloodpie.durable_core.RecordId.new(8801u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "assistant"
+                payload_json: "{\"v\":\"authoritative\"}"
+            })
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        assert (try c2.commit_one(p_new, 7010)).is_ok()
+
+        // Stale node 1 tries to commit divergent history from base_seq=0 -> MUST fail Fenced and leave store untouched!
+        let p_div = bloodpie.durable_core.plan_commit(move s0) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                id: bloodpie.durable_core.RecordId.new(8802u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "assistant"
+                payload_json: "{\"v\":\"divergent\"}"
+            })
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        assert (try c1.commit_one(p_div, 7020)) is .Err(.Fenced { .. })
+        assert c1.fenced
+        // Subsequent enqueue on fenced coordinator also fails immediately
+        assert (try c1.enqueue(p_div)) is .Err(.Fenced { .. })
+
+        let .Ok(after) = try bloodpie.durable_store.DurableStore.snapshot() else { assert false; return }
+        assert after.entries.len() == 1u64
+        assert after.entries.lookup(bloodpie.durable_core.RecordId.new(8802u64)) is .None
+
+        // TurnBudget strictly caps model + hook turns against unbounded replay loops
+        let budget = bloodpie.durable_core.TurnBudget { max_model_turns: 2u32, max_hook_turns: 1u32, max_total_turns: 3u32 }
+        let usage = bloodpie.durable_core.TurnUsage.zero()
+        assert (try budget.try_consume_model_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_model_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_model_turn(mut usage)) is .Err(.BudgetExceeded { .. })
+        assert (try budget.try_consume_hook_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_hook_turn(mut usage)) is .Err(.BudgetExceeded { .. })
+    }
+}

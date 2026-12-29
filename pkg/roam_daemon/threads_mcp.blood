@@ -381,6 +381,63 @@ priv fn post_handoff_import_to_peer(
     resp_text
 }
 
+priv fn post_cancel_to_peer(
+    env: bloodpie.pi_threads.EnvironmentLink,
+    remote_thread_id: str,
+    reason: str
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { DaemonError }
+{
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("thread_id", remote_thread_id)
+        if !reason.is_empty() {
+            w.field_str("reason", reason)
+        }
+    }
+    let full_url = "${env.url}/_pi-roam/threads/cancel"
+    let req = http.ClientRequest.post(full_url).with_json_body(w.finish())
+    req = (try req.with_header("Accept", "application/json")).ok()
+        ?? fail .Protocol { msg: "failed to set Accept header" }
+    req = (try req.with_bearer(env.token)).ok()
+        ?? fail .Protocol { msg: "failed to set Authorization header" }
+    let loopback = bloodpie.pi_threads.is_loopback_url(full_url)
+    let cfg = http.StreamConfig {
+        allow_http: loopback,
+        allow_private_ips: loopback,
+    }
+    let .Ok(stream) = try http.HttpStream.open(req, cfg) else {
+        fail .Threads {
+            err: .Network { detail: "failed to connect to peer ${env.name} at $full_url for cancel" },
+        }
+    }
+    defer http.HttpStream.close(move stream)
+    let st = stream.status()
+    let resp_text = (try stream.read_all_text()).ok() ?? ""
+    if st < 200u16 || st >= 300u16 {
+        fail .Threads {
+            err: .Network { detail: "peer ${env.name} returned HTTP $st for cancel: $resp_text" },
+        }
+    }
+    resp_text
+}
+
+priv fn rollback_failed_handoff(
+    store: bloodpie.pi_threads.ThreadStore,
+    thread_id: str,
+    orig_status: bloodpie.pi_threads.ThreadStatus,
+    orig_work_state: bloodpie.pi_threads.WorkState,
+    now_ms: i64
+) -> ()
+    needs { bloodpie.sqlite_wal.SqlSys }
+{
+    let tid = bloodpie.pi_threads.ThreadId.new(thread_id)
+    // First clear `handed_off_to_env` / `handed_off_thread_id`, then restore exact pre-handoff status & work_state.
+    let _ = (try store.mark_thread_handed_off(tid.clone(), .None, .None, now_ms)).ok()
+    let _ = (try store.update_thread_state(tid, orig_status, orig_work_state, now_ms)).ok()
+}
+
 priv fn extract_remote_thread_id(resp_json: str) -> Option<str> {
     let bytes = std.bytes.of_str(resp_json)
     let cur = std.json.Cursor.new(bytes)
@@ -643,7 +700,7 @@ pub fn handle_thread_handoff_export_json(
     std.json.encode(bundle)
 }
 
-priv fn mcp_list_tools_for_spec(spec: bloodpie.pi_drivers.McpServerSpec) -> Vec<bloodpie.pi_mcp.McpTool>
+pub fn mcp_list_tools_for_spec(spec: bloodpie.pi_drivers.McpServerSpec) -> Vec<bloodpie.pi_mcp.McpTool>
     needs {
         std.sys.Process,
         std.sys.Clock,
@@ -695,7 +752,7 @@ priv fn mcp_list_tools_for_spec(spec: bloodpie.pi_drivers.McpServerSpec) -> Vec<
     fail .InvalidArg { msg: "MCP server '${spec.name}' has neither url nor command" }
 }
 
-priv fn mcp_call_tool_for_spec(
+pub fn mcp_call_tool_for_spec(
     spec: bloodpie.pi_drivers.McpServerSpec,
     tool_name: str,
     arguments_json: str
@@ -881,13 +938,14 @@ pub fn dispatch_t3_or_mcp_method(
             .Err(e) => fail .Threads { err: e }
         }
         let rec_raw = std.json.encode(rec)
+        let eff_work_state = if rec.status == .Idle { "idle" } else { rec.work_state.as_str() }
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_bool("ok", true)
             w.field_str("thread_id", rec.id.raw)
             w.field_str("title", rec.title)
             w.field_str("status", rec.status.as_str())
-            w.field_str("work_state", rec.work_state.as_str())
+            w.field_str("work_state", eff_work_state)
             w.field_str("workspace_dir", rec.workspace_dir)
             write_raw_json_field(mut w, "thread", rec_raw)
         }
@@ -965,24 +1023,126 @@ pub fn dispatch_t3_or_mcp_method(
 
     if method == "thread.cancel" {
         let reason = tm_str(cur, "reason") ?? ""
-        let task_id_str = match tm_str2(cur, "task_id", "taskId") {
-            .Some(tid) if !tid.is_empty() => tid
+        let explicit_task_id = tm_str2(cur, "task_id", "taskId")
+        let explicit_thread_id = tm_str2(cur, "thread_id", "threadId")
+
+        let resolved_task_opt: Option<bloodpie.pi_threads.DelegatedTaskRecord> = match explicit_task_id {
+            .Some(tid) if !tid.is_empty() => {
+                match try orch.store.get_task(bloodpie.pi_threads.TaskId.new(tid.clone())) {
+                    .Ok(.Some(t)) => .Some(t)
+                    .Ok(.None) => fail .Threads { err: .NotFound { entity: "task", id: tid } }
+                    .Err(e) => fail .Threads { err: e }
+                }
+            }
             _ => {
-                let .Some(thr_id) = tm_str2(cur, "thread_id", "threadId") else {
+                let .Some(thr_id) = explicit_thread_id else {
                     fail .InvalidArg { msg: "task_id or thread_id is required" }
                 }
                 match try orch.store.find_task_by_child_thread(bloodpie.pi_threads.ThreadId.new(thr_id)) {
-                    .Ok(.Some(t)) => t.task_id.raw
-                    .Ok(.None) => fail .Threads { err: .NotFound { entity: "task", id: thr_id } }
+                    .Ok(t_opt) => t_opt
                     .Err(e) => fail .Threads { err: e }
                 }
             }
         }
-        let res = match try orch.cancel_task(bloodpie.pi_threads.TaskId.new(task_id_str), reason) {
-            .Ok(r) => r
-            .Err(e) => fail .Threads { err: e }
+
+        if resolved_task_opt is .Some(root_task) {
+            // 1. Propagate cancellation to remote peer FIRST and require acknowledgement
+            //    before marking the local mirror cancelled!
+            if root_task.remote_environment_id is .Some(rem_env_id) {
+                if root_task.remote_thread_id is .Some(rem_tid) && !rem_tid.is_empty() {
+                    let .Some(env_link) = (match try orch.store.get_environment(rem_env_id.clone()) {
+                        .Ok(v) => v
+                        .Err(e) => fail .Threads { err: e }
+                    }) else {
+                        fail .Threads { err: .NotFound { entity: "environment", id: rem_env_id.raw } }
+                    }
+                    let _ = post_cancel_to_peer(env_link, rem_tid, reason)?
+                }
+            }
+            // Also propagate cancellation to any remote descendant tasks before cancelling locally.
+            if (try orch.store.descendants_of(root_task.child_thread_id.clone())) is .Ok(desc) {
+                for di in 0..desc.len() {
+                    if (try orch.store.tasks_of_parent(desc[di].id.clone())) is .Ok(ctasks) {
+                        for ci in 0..ctasks.len() {
+                            if ctasks[ci].remote_environment_id is .Some(reid) {
+                                if ctasks[ci].remote_thread_id is .Some(rtid) && !rtid.is_empty() {
+                                    if (try orch.store.get_environment(reid)).ok() is .Some(.Some(elink)) {
+                                        let _ = post_cancel_to_peer(elink, rtid, reason)?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let res = match try orch.cancel_task(root_task.task_id, reason) {
+                .Ok(r) => r
+                .Err(e) => fail .Threads { err: e }
+            }
+            return std.json.encode(res)
         }
-        return std.json.encode(res)
+
+        // Direct thread cancellation (e.g. top-level or remote-delegated thread on peer daemon B)
+        let .Some(thr_id_str) = explicit_thread_id else {
+            fail .InvalidArg { msg: "task_id or thread_id is required" }
+        }
+        let thr_id = bloodpie.pi_threads.ThreadId.new(thr_id_str.clone())
+        let .Some(trec) = (match try orch.store.get_thread(thr_id.clone()) {
+            .Ok(v) => v
+            .Err(e) => fail .Threads { err: e }
+        }) else {
+            fail .Threads { err: .NotFound { entity: "thread", id: thr_id_str } }
+        }
+        let now = bloodpie.pi_threads.now_unix_ms()
+        let cancel_msg = if reason.trim().is_empty() { "cancelled" } else { reason.trim().clone() }
+        let cancelled_tasks: Vec<str> = []
+        let cancelled_threads: Vec<str> = []
+
+        // First cancel any child tasks (propagating to remote peers if needed)
+        if (try orch.store.tasks_of_parent(thr_id.clone())) is .Ok(child_tasks) {
+            for ci in 0..child_tasks.len() {
+                let ct = child_tasks[ci].clone()
+                if ct.status.is_terminal() { continue }
+                if ct.remote_environment_id is .Some(reid) {
+                    if ct.remote_thread_id is .Some(rtid) && !rtid.is_empty() {
+                        if (try orch.store.get_environment(reid)).ok() is .Some(.Some(elink)) {
+                            let _ = post_cancel_to_peer(elink, rtid, reason)?
+                        }
+                    }
+                }
+                if (try orch.cancel_task(ct.task_id, reason)) is .Ok(cres) {
+                    for ti in 0..cres.cancelled_task_ids.len() {
+                        cancelled_tasks.push(cres.cancelled_task_ids[ti].clone())
+                    }
+                    for thi in 0..cres.cancelled_thread_ids.len() {
+                        cancelled_threads.push(cres.cancelled_thread_ids[thi].clone())
+                    }
+                }
+            }
+        }
+
+        if !trec.status.is_terminal() {
+            match try orch.store.update_thread_state(thr_id.clone(), .Cancelled, .Cancelled, now) {
+                .Ok(()) => {}
+                .Err(e) => fail .Threads { err: e }
+            }
+            let _ = (try orch.store.append_message(
+                thr_id.clone(),
+                "activity",
+                "activity",
+                "cancelled: $cancel_msg",
+                .None,
+                .None,
+                now
+            )).ok()
+            cancelled_threads.push(thr_id.raw.clone())
+        }
+        let direct_res = bloodpie.pi_threads.CancelTaskResult {
+            root_task_id: thr_id.raw,
+            cancelled_task_ids: cancelled_tasks,
+            cancelled_thread_ids: cancelled_threads,
+        }
+        return std.json.encode(direct_res)
     }
 
     if method == "thread.worktree_handoff" {
@@ -1022,8 +1182,27 @@ pub fn dispatch_t3_or_mcp_method(
         let drv_state = tm_str2(cur, "driver_state_json", "driverStateJson") ?? "{}"
         let dest_dir_opt = tm_str2(cur, "dest_dir", "destDir")
 
+        // Capture source thread ownership state BEFORE export so failed remote import rolls back atomically.
+        let .Some(orig_thread) = (match try orch.store.get_thread(bloodpie.pi_threads.ThreadId.new(tid.clone())) {
+            .Ok(v) => v
+            .Err(e) => fail .Threads { err: e }
+        }) else {
+            fail .Threads { err: .NotFound { entity: "thread", id: tid } }
+        }
+
+        // Validate remote environment exists BEFORE exporting/marking source thread handed off.
+        let remote_env_opt: Option<bloodpie.pi_threads.EnvironmentLink> = match resolved_env {
+            .Some(env_id_str) if !env_id_str.is_empty() && env_id_str != orch.local_environment_id => {
+                let .Some(env_link) = find_environment_by_id_or_name(orch.store, env_id_str)? else {
+                    fail .Threads { err: .NotFound { entity: "environment", id: env_id_str.clone() } }
+                }
+                .Some(env_link)
+            }
+            _ => .None
+        }
+
         let bundle = match try orch.handoff_export(
-            bloodpie.pi_threads.ThreadId.new(tid),
+            bloodpie.pi_threads.ThreadId.new(tid.clone()),
             resolved_env,
             cont,
             drv_state
@@ -1033,12 +1212,23 @@ pub fn dispatch_t3_or_mcp_method(
         }
 
         // If targeting a linked remote environment, push the signed HandoffBundle over
-        // authenticated HTTP (`POST /_pi-roam/threads/handoff-import`).
-        if resolved_env is .Some(env_id_str) && !env_id_str.is_empty() && env_id_str != orch.local_environment_id {
-            let .Some(env_link) = find_environment_by_id_or_name(orch.store, env_id_str)? else {
-                fail .Threads { err: .NotFound { entity: "environment", id: env_id_str } }
+        // authenticated HTTP (`POST /_pi-roam/threads/handoff-import`). On ANY failure,
+        // roll back source thread ownership so it is NEVER stranded as `HandedOff`!
+        if remote_env_opt is .Some(env_link) {
+            let remote_resp = match try post_handoff_import_to_peer(env_link, bundle, dest_dir_opt) {
+                .Ok(resp) => resp
+                .Err(err) => {
+                    let now_rb = bloodpie.pi_threads.now_unix_ms()
+                    rollback_failed_handoff(
+                        orch.store,
+                        tid.clone(),
+                        orig_thread.status,
+                        orig_thread.work_state,
+                        now_rb
+                    )
+                    fail err
+                }
             }
-            let remote_resp = post_handoff_import_to_peer(env_link, bundle, dest_dir_opt)?
             let remote_tid = extract_remote_thread_id(remote_resp)
             if remote_tid is .Some(rtid) {
                 let now = bloodpie.pi_threads.now_unix_ms()

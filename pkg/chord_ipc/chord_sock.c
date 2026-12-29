@@ -2,8 +2,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -17,6 +19,7 @@
  *   - AF_UNIX SOCK_STREAM | SOCK_CLOEXEC, 0600 permissions, stale-socket probe
  *   - Mutual SO_PEERCRED UID verification (rejects mismatched UID immediately)
  *   - Length-prefixed binary framing + SCM_RIGHTS / MSG_CMSG_CLOEXEC fd passing
+ *   - True nonblocking recv_frame(timeout_ms == 0) with per-fd partial buffering
  * ============================================================================ */
 
 static const uint8_t BP_IPC_MAGIC_0 = 0x43u; /* 'C' */
@@ -26,6 +29,84 @@ static const uint8_t BP_IPC_FLAG_HAS_FD = 1u;
 static const size_t BP_IPC_HEADER_SIZE = 12u;
 static const uint32_t BP_IPC_MAX_FRAME_BYTES = 16u * 1024u * 1024u;
 static const size_t BP_IPC_CMSG_MAX_FDS = 4u;
+
+typedef struct BpRxPartial {
+    int32_t fd;
+    bool in_use;
+    uint8_t hdr[12];
+    size_t hdr_got;
+    int32_t pending_fd;
+    bool hdr_validated;
+    uint32_t msg_type;
+    uint32_t payload_len;
+    uint8_t *payload;
+    size_t payload_cap;
+    size_t payload_got;
+} BpRxPartial;
+
+static pthread_mutex_t g_rx_mu = PTHREAD_MUTEX_INITIALIZER;
+static BpRxPartial *g_rx_slots = NULL;
+static size_t g_rx_cap = 0u;
+
+static void rx_partial_reset_locked(BpRxPartial *st) {
+    st->hdr_got = 0u;
+    if (st->pending_fd >= 0) {
+        close(st->pending_fd);
+        st->pending_fd = -1;
+    }
+    st->hdr_validated = false;
+    st->msg_type = 0u;
+    st->payload_len = 0u;
+    st->payload_got = 0u;
+}
+
+static void rx_partial_release_fd(int32_t fd) {
+    if (fd < 0) return;
+    pthread_mutex_lock(&g_rx_mu);
+    for (size_t i = 0u; i < g_rx_cap; i++) {
+        if (g_rx_slots[i].in_use && g_rx_slots[i].fd == fd) {
+            rx_partial_reset_locked(&g_rx_slots[i]);
+            free(g_rx_slots[i].payload);
+            g_rx_slots[i].payload = NULL;
+            g_rx_slots[i].payload_cap = 0u;
+            g_rx_slots[i].in_use = false;
+            g_rx_slots[i].fd = -1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rx_mu);
+}
+
+static BpRxPartial *rx_partial_get_locked(int32_t fd) {
+    size_t free_idx = g_rx_cap;
+    for (size_t i = 0u; i < g_rx_cap; i++) {
+        if (g_rx_slots[i].in_use && g_rx_slots[i].fd == fd) {
+            return &g_rx_slots[i];
+        }
+        if (!g_rx_slots[i].in_use && free_idx == g_rx_cap) {
+            free_idx = i;
+        }
+    }
+    if (free_idx == g_rx_cap) {
+        size_t next_cap = g_rx_cap == 0u ? 16u : g_rx_cap * 2u;
+        BpRxPartial *next = (BpRxPartial *)realloc(g_rx_slots, next_cap * sizeof(BpRxPartial));
+        if (!next) return NULL;
+        for (size_t i = g_rx_cap; i < next_cap; i++) {
+            memset(&next[i], 0, sizeof(next[i]));
+            next[i].fd = -1;
+            next[i].pending_fd = -1;
+        }
+        g_rx_slots = next;
+        free_idx = g_rx_cap;
+        g_rx_cap = next_cap;
+    }
+    BpRxPartial *st = &g_rx_slots[free_idx];
+    memset(st, 0, sizeof(*st));
+    st->fd = fd;
+    st->in_use = true;
+    st->pending_fd = -1;
+    return st;
+}
 
 static uint64_t monotonic_ms_now(void) {
     struct timespec ts;
@@ -60,14 +141,21 @@ static int32_t fill_sockaddr_un(const uint8_t *path, uint64_t path_len, struct s
     return 0;
 }
 
-static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64_t deadline_ms) {
+static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64_t deadline_ms, bool nonblocking) {
+    bool polled_once = false;
     for (;;) {
         int wait_ms = -1;
-        if (has_deadline) {
+        if (nonblocking) {
+            wait_ms = 0;
+        } else if (has_deadline) {
             uint64_t now = monotonic_ms_now();
-            if (now >= deadline_ms) return -ETIMEDOUT;
-            uint64_t rem = deadline_ms - now;
-            wait_ms = (rem > (uint64_t)INT32_MAX) ? INT32_MAX : (int)rem;
+            if (now >= deadline_ms) {
+                if (polled_once) return -ETIMEDOUT;
+                wait_ms = 0;
+            } else {
+                uint64_t rem = deadline_ms - now;
+                wait_ms = (rem > (uint64_t)INT32_MAX) ? INT32_MAX : (int)rem;
+            }
         }
 
         struct pollfd pfd;
@@ -80,6 +168,7 @@ static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64
             if (errno == EINTR) continue;
             return -errno;
         }
+        polled_once = true;
         if (rc == 0) return -ETIMEDOUT;
         if ((pfd.revents & POLLNVAL) != 0) return -EBADF;
         return 0;
@@ -163,19 +252,28 @@ int32_t bp_chord_sock_accept_expect_uid(int32_t listen_fd,
     if (out_peer_pid) *out_peer_pid = -1;
     if (listen_fd < 0 || !out_fd) return -EINVAL;
 
-    bool has_deadline = (timeout_ms >= 0);
+    bool nonblocking = (timeout_ms == 0);
+    bool has_deadline = (timeout_ms > 0);
     uint64_t deadline_ms = has_deadline ? (monotonic_ms_now() + (uint64_t)timeout_ms) : 0u;
 
     for (;;) {
-        int32_t wrc = wait_fd_event(listen_fd, POLLIN, has_deadline, deadline_ms);
+        int32_t wrc = wait_fd_event(listen_fd, POLLIN, has_deadline, deadline_ms, nonblocking);
         if (wrc < 0) return wrc;
 
-        int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | (nonblocking ? SOCK_NONBLOCK : 0));
         if (client_fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+                if (nonblocking) return -ETIMEDOUT;
                 continue;
             }
             return -errno;
+        }
+        if (nonblocking) {
+            int fl = fcntl(client_fd, F_GETFL, 0);
+            if (fl >= 0 && (fl & O_NONBLOCK) != 0) {
+                (void)fcntl(client_fd, F_SETFL, fl & ~O_NONBLOCK);
+            }
         }
 
         struct ucred cred;
@@ -351,32 +449,91 @@ int32_t bp_chord_sock_send_frame(int32_t fd,
     return 0;
 }
 
-static int32_t recv_exact_cmsg(int32_t fd,
-                               uint8_t *dst,
-                               size_t need,
-                               bool allow_fd,
-                               bool is_header,
-                               bool has_deadline,
-                               uint64_t deadline_ms,
-                               int32_t *out_fd) {
-    size_t got = 0u;
-    int32_t received_fd = -1;
+static BpRxPartial rx_partial_take(int32_t fd) {
+    BpRxPartial cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.fd = fd;
+    cur.pending_fd = -1;
 
+    pthread_mutex_lock(&g_rx_mu);
+    for (size_t i = 0u; i < g_rx_cap; i++) {
+        if (g_rx_slots[i].in_use && g_rx_slots[i].fd == fd) {
+            cur = g_rx_slots[i];
+            memset(&g_rx_slots[i], 0, sizeof(g_rx_slots[i]));
+            g_rx_slots[i].fd = -1;
+            g_rx_slots[i].pending_fd = -1;
+            g_rx_slots[i].in_use = false;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rx_mu);
+    return cur;
+}
+
+static void rx_partial_save(BpRxPartial *cur) {
+    if (!cur || cur->fd < 0) return;
+    if (cur->hdr_got == 0u && cur->pending_fd < 0 && !cur->hdr_validated && cur->payload_got == 0u) {
+        free(cur->payload);
+        cur->payload = NULL;
+        cur->payload_cap = 0u;
+        return;
+    }
+    pthread_mutex_lock(&g_rx_mu);
+    BpRxPartial *slot = rx_partial_get_locked(cur->fd);
+    if (slot) {
+        if (slot->pending_fd >= 0) close(slot->pending_fd);
+        free(slot->payload);
+        *slot = *cur;
+        slot->in_use = true;
+    } else {
+        if (cur->pending_fd >= 0) close(cur->pending_fd);
+        free(cur->payload);
+    }
+    pthread_mutex_unlock(&g_rx_mu);
+    memset(cur, 0, sizeof(*cur));
+    cur->fd = -1;
+    cur->pending_fd = -1;
+}
+
+static void rx_partial_discard(BpRxPartial *cur) {
+    if (!cur) return;
+    if (cur->pending_fd >= 0) {
+        close(cur->pending_fd);
+        cur->pending_fd = -1;
+    }
+    free(cur->payload);
+    cur->payload = NULL;
+    cur->payload_cap = 0u;
+    cur->hdr_got = 0u;
+    cur->hdr_validated = false;
+    cur->payload_len = 0u;
+    cur->payload_got = 0u;
+}
+
+static int32_t recv_progress_cmsg(int32_t fd,
+                                  uint8_t *dst,
+                                  size_t need,
+                                  size_t *io_got,
+                                  bool allow_fd,
+                                  bool is_header,
+                                  bool nonblocking,
+                                  bool has_deadline,
+                                  uint64_t deadline_ms,
+                                  int32_t *io_fd) {
     union {
         uint8_t buf[CMSG_SPACE(sizeof(int) * 4u)];
         struct cmsghdr align;
     } ctrl;
 
-    while (got < need) {
-        int32_t wrc = wait_fd_event(fd, POLLIN, has_deadline, deadline_ms);
+    while (*io_got < need) {
+        int32_t wrc = wait_fd_event(fd, POLLIN, has_deadline, deadline_ms, nonblocking);
         if (wrc < 0) {
-            if (received_fd >= 0) close(received_fd);
             return wrc;
         }
 
         struct iovec iov;
-        iov.iov_base = dst + got;
-        iov.iov_len = need - got;
+        iov.iov_base = dst + *io_got;
+        iov.iov_len = need - *io_got;
 
         memset(&ctrl, 0, sizeof(ctrl));
         struct msghdr msg;
@@ -386,10 +543,13 @@ static int32_t recv_exact_cmsg(int32_t fd,
         msg.msg_control = ctrl.buf;
         msg.msg_controllen = sizeof(ctrl.buf);
 
-        ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+        ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (received_fd >= 0) close(received_fd);
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (nonblocking) return -ETIMEDOUT;
+                continue;
+            }
             return -errno;
         }
 
@@ -409,8 +569,8 @@ static int32_t recv_exact_cmsg(int32_t fd,
                 for (size_t i = 0u; i < n_fds; i++) {
                     int rfd = -1;
                     memcpy(&rfd, data + i * sizeof(int), sizeof(int));
-                    if (allow_fd && received_fd < 0 && !cmsg_err && i < BP_IPC_CMSG_MAX_FDS) {
-                        received_fd = (int32_t)rfd;
+                    if (allow_fd && io_fd && *io_fd < 0 && !cmsg_err && i < BP_IPC_CMSG_MAX_FDS) {
+                        *io_fd = (int32_t)rfd;
                     } else {
                         if (rfd >= 0) close(rfd);
                         cmsg_err = true;
@@ -420,24 +580,17 @@ static int32_t recv_exact_cmsg(int32_t fd,
         }
 
         if (cmsg_err) {
-            if (received_fd >= 0) close(received_fd);
             return -EPROTO;
         }
 
         if (n == 0) {
-            if (received_fd >= 0) close(received_fd);
             /* Clean EOF before any header bytes vs mid-frame truncation. */
-            return (is_header && got == 0u) ? -ENODATA : -ECONNRESET;
+            return (is_header && *io_got == 0u) ? -ENODATA : -ECONNRESET;
         }
 
-        got += (size_t)n;
+        *io_got += (size_t)n;
     }
 
-    if (out_fd) {
-        *out_fd = received_fd;
-    } else if (received_fd >= 0) {
-        close(received_fd);
-    }
     return 0;
 }
 
@@ -453,67 +606,115 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
     if (out_fd) *out_fd = -1;
     if (fd < 0 || !out_msg_type || !out_len || !out_fd) return -EINVAL;
 
-    bool has_deadline = (timeout_ms >= 0);
+    bool nonblocking = (timeout_ms == 0);
+    bool has_deadline = (timeout_ms > 0);
     uint64_t deadline_ms = has_deadline ? (monotonic_ms_now() + (uint64_t)timeout_ms) : 0u;
 
-    uint8_t hdr[12];
-    int32_t got_fd = -1;
-    int32_t rc = recv_exact_cmsg(
-        fd, hdr, BP_IPC_HEADER_SIZE, true, true, has_deadline, deadline_ms, &got_fd);
-    if (rc < 0) return rc;
+    BpRxPartial cur = rx_partial_take(fd);
 
-    if (hdr[0] != BP_IPC_MAGIC_0 || hdr[1] != BP_IPC_MAGIC_1 || hdr[2] != BP_IPC_PROTO_VER) {
-        if (got_fd >= 0) close(got_fd);
-        return -EPROTO;
-    }
-
-    uint8_t flags = hdr[3];
-    if ((flags & (uint8_t)(~BP_IPC_FLAG_HAS_FD)) != 0u) {
-        if (got_fd >= 0) close(got_fd);
-        return -EPROTO;
-    }
-
-    bool expects_fd = (flags & BP_IPC_FLAG_HAS_FD) != 0u;
-    if (expects_fd && got_fd < 0) {
-        return -EPROTO;
-    }
-    if (!expects_fd && got_fd >= 0) {
-        close(got_fd);
-        return -EPROTO;
-    }
-
-    uint32_t msg_type = read_u32_le(hdr + 4u);
-    uint32_t payload_len = read_u32_le(hdr + 8u);
-    if (payload_len > BP_IPC_MAX_FRAME_BYTES) {
-        if (got_fd >= 0) close(got_fd);
-        return -EMSGSIZE;
-    }
-    if ((uint64_t)payload_len > buf_cap) {
-        if (got_fd >= 0) close(got_fd);
-        return -EMSGSIZE;
-    }
-
-    if (payload_len > 0u) {
-        if (!buf) {
-            if (got_fd >= 0) close(got_fd);
-            return -EINVAL;
-        }
-        rc = recv_exact_cmsg(
-            fd, buf, (size_t)payload_len, false, false, has_deadline, deadline_ms, NULL);
+    if (!cur.hdr_validated) {
+        int32_t rc = recv_progress_cmsg(
+            fd,
+            cur.hdr,
+            BP_IPC_HEADER_SIZE,
+            &cur.hdr_got,
+            true,
+            true,
+            nonblocking,
+            has_deadline,
+            deadline_ms,
+            &cur.pending_fd);
         if (rc < 0) {
-            if (got_fd >= 0) close(got_fd);
+            if (rc == -ETIMEDOUT) {
+                rx_partial_save(&cur);
+            } else {
+                rx_partial_discard(&cur);
+            }
             return rc;
         }
+
+        if (cur.hdr[0] != BP_IPC_MAGIC_0 || cur.hdr[1] != BP_IPC_MAGIC_1 || cur.hdr[2] != BP_IPC_PROTO_VER) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
+
+        uint8_t flags = cur.hdr[3];
+        if ((flags & (uint8_t)(~BP_IPC_FLAG_HAS_FD)) != 0u) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
+
+        bool expects_fd = (flags & BP_IPC_FLAG_HAS_FD) != 0u;
+        if (expects_fd && cur.pending_fd < 0) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
+        if (!expects_fd && cur.pending_fd >= 0) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
+
+        cur.msg_type = read_u32_le(cur.hdr + 4u);
+        cur.payload_len = read_u32_le(cur.hdr + 8u);
+        if (cur.payload_len > BP_IPC_MAX_FRAME_BYTES) {
+            rx_partial_discard(&cur);
+            return -EMSGSIZE;
+        }
+        cur.hdr_validated = true;
     }
 
-    *out_msg_type = msg_type;
-    *out_len = (uint64_t)payload_len;
-    *out_fd = got_fd;
+    if ((uint64_t)cur.payload_len > buf_cap) {
+        rx_partial_discard(&cur);
+        return -EMSGSIZE;
+    }
+
+    if (cur.payload_len > 0u) {
+        if (!buf) {
+            rx_partial_save(&cur);
+            return -EINVAL;
+        }
+        if (cur.payload_cap < (size_t)cur.payload_len) {
+            uint8_t *next = (uint8_t *)realloc(cur.payload, (size_t)cur.payload_len);
+            if (!next) {
+                rx_partial_save(&cur);
+                return -ENOMEM;
+            }
+            cur.payload = next;
+            cur.payload_cap = (size_t)cur.payload_len;
+        }
+        int32_t rc = recv_progress_cmsg(
+            fd,
+            cur.payload,
+            (size_t)cur.payload_len,
+            &cur.payload_got,
+            false,
+            false,
+            nonblocking,
+            has_deadline,
+            deadline_ms,
+            NULL);
+        if (rc < 0) {
+            if (rc == -ETIMEDOUT) {
+                rx_partial_save(&cur);
+            } else {
+                rx_partial_discard(&cur);
+            }
+            return rc;
+        }
+        memcpy(buf, cur.payload, (size_t)cur.payload_len);
+    }
+
+    *out_msg_type = cur.msg_type;
+    *out_len = (uint64_t)cur.payload_len;
+    *out_fd = cur.pending_fd;
+    cur.pending_fd = -1;
+    rx_partial_discard(&cur);
     return 0;
 }
 
 void bp_chord_sock_close(int32_t fd) {
     if (fd >= 0) {
+        rx_partial_release_fd(fd);
         close(fd);
     }
 }
