@@ -380,6 +380,7 @@ EOF
                         done"
 
                 echo "[release] Building ribo desktop binary inside scripts/dev-shell.sh (Arch Wayland + Vulkan + WPE 2.54)..."
+                MARROW_BLOOD_CACHE_DIR="${MARROW_BLOOD_CACHE_DIR:-$HOME/.cache/blood-release}" \
                 "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
                     [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
                     [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
@@ -398,6 +399,7 @@ EOF
                     done"
             else
                 echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
+                MARROW_BLOOD_CACHE_DIR="${MARROW_BLOOD_CACHE_DIR:-$HOME/.cache/blood-release}" \
                 "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
                     [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
                     [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh

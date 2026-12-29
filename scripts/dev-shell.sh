@@ -3,13 +3,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}"
+BLOOD_CACHE_HOST="${MARROW_BLOOD_CACHE_DIR:-$HOME/.cache/blood}"
+mkdir -p "$BLOOD_CACHE_HOST"
 
 DOCKER_ARGS=(
     --rm
     -i
     -v "$ROOT:/workspace"
     -v "$HOME/.blood:/home/dev/.blood:ro"
-    -v "$HOME/.cache/blood:/home/dev/.cache/blood"
+    -v "$BLOOD_CACHE_HOST:/home/dev/.cache/blood"
     -w /workspace
     -e "BLOOD_CC=clang"
     -e "XDG_RUNTIME_DIR=/tmp/xdg-runtime"

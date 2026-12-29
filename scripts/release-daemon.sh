@@ -149,6 +149,7 @@ run_release_pipeline() {
         git clean -fdx -e dist
         git checkout --detach "$ref"
 
+        export MARROW_BLOOD_CACHE_DIR="${MARROW_BLOOD_CACHE_DIR:-$HOME/.cache/blood-release}"
         if [ "$SKIP_CI" -eq 0 ]; then
             echo "=== [1/2] Full 29-package CI + live binary parity ==="
             ./scripts/ci.sh --all --parity
