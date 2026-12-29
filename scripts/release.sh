@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# Local zero-GitHub-Actions release builder for Marrow (mito, ribo, ribod).
+#
+# Builds Linux x86_64 release binaries locally (natively on Arch/CachyOS or via
+# ./scripts/dev-shell.sh), stages the versioned tarball + Ribo.AppDir (and
+# Ribo-<ver>-x86_64.AppImage when appimagetool is available), generates
+# dist/latest-linux.json and dist/SHA256SUMS, and optionally publishes via `gh`.
+#
+# Usage:
+#   ./scripts/release.sh [--version 0.1.0] [--channel stable|nightly]
+#                        [--out-dir dist] [--notes "..."] [--notes-file FILE]
+#                        [--skip-appimage] [--skip-build --bin-dir DIR]
+#                        [--dry-run] [--publish]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+REPO="${MARROW_REPO:-rpollard00/marrow}"
+VERSION="${MARROW_VERSION:-}"
+CHANNEL="${MARROW_CHANNEL:-}"
+OUT_DIR="dist"
+NOTES=""
+NOTES_FILE=""
+BASE_URL="${MARROW_RELEASE_BASE_URL:-}"
+DRY_RUN=0
+SKIP_APPIMAGE=0
+SKIP_BUILD=0
+PREBUILT_BIN_DIR=""
+PUBLISH=0
+IN_CONTAINER=0
+
+usage() {
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) VERSION="$2"; shift 2 ;;
+        --channel) CHANNEL="$2"; shift 2 ;;
+        --out-dir) OUT_DIR="$2"; shift 2 ;;
+        --repo) REPO="$2"; shift 2 ;;
+        --base-url) BASE_URL="$2"; shift 2 ;;
+        --notes) NOTES="$2"; shift 2 ;;
+        --notes-file) NOTES_FILE="$2"; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --skip-appimage) SKIP_APPIMAGE=1; shift ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        --bin-dir) PREBUILT_BIN_DIR="$2"; shift 2 ;;
+        --publish) PUBLISH=1; shift ;;
+        --in-container) IN_CONTAINER=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "release.sh: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Derive version from git tag if not explicitly specified.
+if [ -z "$VERSION" ]; then
+    if git describe --tags --exact-match >/dev/null 2>&1; then
+        VERSION="$(git describe --tags --exact-match | sed 's/^v//')"
+    else
+        VERSION="0.1.0"
+    fi
+fi
+VERSION="${VERSION#v}"
+
+if [ -z "$CHANNEL" ]; then
+    case "$VERSION" in
+        *-nightly*) CHANNEL="nightly" ;;
+        *) CHANNEL="stable" ;;
+    esac
+fi
+
+case "$CHANNEL" in
+    stable|nightly) ;;
+    *) echo "release.sh: --channel must be stable or nightly (got: $CHANNEL)" >&2; exit 2 ;;
+esac
+
+if [ -n "$NOTES_FILE" ]; then
+    [ -f "$NOTES_FILE" ] || { echo "release.sh: notes file not found: $NOTES_FILE" >&2; exit 1; }
+    NOTES="$(cat "$NOTES_FILE")"
+fi
+
+if [ -z "$NOTES" ]; then
+    NOTES="Marrow v${VERSION} (${CHANNEL}) Linux x86_64 release."
+fi
+
+if [ -z "$BASE_URL" ]; then
+    BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
+fi
+BASE_URL="${BASE_URL%/}"
+
+# Auto-detect Blood entrypoints so this script works both before AND after the Marrow rename.
+read_entry() {
+    local pkg_file="$1"
+    [ -f "$pkg_file" ] || return 1
+    sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg_file" | head -n 1
+}
+
+detect_target() {
+    local candidate
+    for candidate in "$@"; do
+        local pkg_file="$ROOT/pkg/${candidate}/package.blood"
+        if [ -f "$pkg_file" ]; then
+            local entry
+            entry="$(read_entry "$pkg_file")"
+            if [ -n "$entry" ]; then
+                printf '%s\t%s\n' "pkg/${candidate}" "$entry"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+MITO_INFO="$(detect_target mito pi_cli || true)"
+RIBOD_INFO="$(detect_target ribod roam_daemon || true)"
+RIBO_INFO="$(detect_target ribo app || true)"
+
+MITO_PKG="${MITO_INFO%%$'\t'*}"; MITO_ENTRY="${MITO_INFO#*$'\t'}"
+RIBOD_PKG="${RIBOD_INFO%%$'\t'*}"; RIBOD_ENTRY="${RIBOD_INFO#*$'\t'}"
+RIBO_PKG="${RIBO_INFO%%$'\t'*}"; RIBO_ENTRY="${RIBO_INFO#*$'\t'}"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    [ -n "$MITO_ENTRY" ] || { echo "release.sh: could not detect mito/pi_cli entry target" >&2; exit 1; }
+    [ -n "$RIBOD_ENTRY" ] || { echo "release.sh: could not detect ribod/roam_daemon entry target" >&2; exit 1; }
+    [ -n "$RIBO_ENTRY" ] || { echo "release.sh: could not detect ribo/app entry target" >&2; exit 1; }
+fi
+
+OUT_ABS="$OUT_DIR"
+case "$OUT_ABS" in
+    /*) ;;
+    *) OUT_ABS="$ROOT/$OUT_ABS" ;;
+esac
+
+TARBALL_NAME="marrow-v${VERSION}-linux-x86_64.tar.gz"
+APPIMAGE_NAME="Ribo-${VERSION}-x86_64.AppImage"
+APPDIR_PATH="${OUT_ABS}/Ribo.AppDir"
+TARBALL_PATH="${OUT_ABS}/${TARBALL_NAME}"
+APPIMAGE_PATH="${OUT_ABS}/${APPIMAGE_NAME}"
+MANIFEST_PATH="${OUT_ABS}/latest-linux.json"
+SUMS_PATH="${OUT_ABS}/SHA256SUMS"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    cat <<EOF
+[release.sh --dry-run]
+  repo:        ${REPO}
+  version:     ${VERSION}
+  channel:     ${CHANNEL}
+  out_dir:     ${OUT_ABS}
+  base_url:    ${BASE_URL}
+  targets:
+    mito  <- ${MITO_PKG:-<prebuilt>} (${MITO_ENTRY:-prebuilt})
+    ribod <- ${RIBOD_PKG:-<prebuilt>} (${RIBOD_ENTRY:-prebuilt})
+    ribo  <- ${RIBO_PKG:-<prebuilt>} (${RIBO_ENTRY:-prebuilt})
+  artifacts:
+    tarball:   ${TARBALL_PATH}
+    appdir:    ${APPDIR_PATH}
+    appimage:  $( [ "$SKIP_APPIMAGE" -eq 1 ] && echo "<skipped>" || echo "${APPIMAGE_PATH}" )
+    manifest:  ${MANIFEST_PATH}
+    checksums: ${SUMS_PATH}
+  publish:     $( [ "$PUBLISH" -eq 1 ] && echo "gh release create v${VERSION}" || echo "no (local build only)" )
+EOF
+    exit 0
+fi
+
+# Check whether native build toolchain + desktop libs are present, else use dev-shell.sh.
+has_native_build_env() {
+    command -v blood >/dev/null 2>&1 \
+        && command -v pkg-config >/dev/null 2>&1 \
+        && pkg-config --exists sqlite3 openssl wpe-webkit-2.0 wayland-client vulkan 2>/dev/null
+}
+
+mkdir -p "$OUT_ABS"
+STAGE_DIR="$(mktemp -d "${OUT_ABS}/.stage-XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+BIN_STAGE="${STAGE_DIR}/bin"
+mkdir -p "$BIN_STAGE"
+
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    [ -n "$PREBUILT_BIN_DIR" ] || { echo "release.sh: --skip-build requires --bin-dir DIR" >&2; exit 2; }
+    copy_prebuilt() {
+        local dst_name="$1"
+        shift
+        local src_name
+        for src_name in "$@"; do
+            if [ -f "${PREBUILT_BIN_DIR}/${src_name}" ]; then
+                cp "${PREBUILT_BIN_DIR}/${src_name}" "${BIN_STAGE}/${dst_name}"
+                chmod 0755 "${BIN_STAGE}/${dst_name}"
+                return 0
+            fi
+        done
+        echo "release.sh: missing prebuilt binary for ${dst_name} in ${PREBUILT_BIN_DIR}" >&2
+        exit 1
+    }
+    copy_prebuilt mito mito pi-blood
+    copy_prebuilt ribod ribod roamd
+    copy_prebuilt ribo ribo bloodpie
+else
+    build_inside_env() {
+        local out_rel="$1"
+        echo "[release] Building mito (${MITO_ENTRY})..."
+        blood build "$MITO_ENTRY" -o "${out_rel}/mito"
+        echo "[release] Building ribod (${RIBOD_ENTRY})..."
+        blood build "$RIBOD_ENTRY" -o "${out_rel}/ribod"
+        echo "[release] Building ribo (${RIBO_ENTRY})..."
+        blood build "$RIBO_ENTRY" -o "${out_rel}/ribo"
+        chmod 0755 "${out_rel}/mito" "${out_rel}/ribod" "${out_rel}/ribo"
+    }
+
+    if [ "$IN_CONTAINER" -eq 0 ] && ! has_native_build_env; then
+        if command -v docker >/dev/null 2>&1 && docker image inspect "${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}" >/dev/null 2>&1; then
+            REL_BIN_STAGE="${BIN_STAGE#"$ROOT"/}"
+            if [ "$REL_BIN_STAGE" = "$BIN_STAGE" ]; then
+                echo "release.sh: --out-dir must be inside workspace when building via scripts/dev-shell.sh" >&2
+                exit 1
+            fi
+            echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
+            "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
+                blood build '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
+                blood build '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
+                blood build '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
+                chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'"
+        else
+            echo "release.sh: blood + Arch GPU dev libraries not found and Docker image unavailable" >&2
+            exit 1
+        fi
+    else
+        build_inside_env "$BIN_STAGE"
+    fi
+fi
+
+# Generate desktop entry and cellular SVG icon for Ribo.
+SHARE_APPS="${STAGE_DIR}/share/applications"
+SHARE_ICONS="${STAGE_DIR}/share/icons/hicolor/scalable/apps"
+mkdir -p "$SHARE_APPS" "$SHARE_ICONS"
+
+cat > "${SHARE_APPS}/ribo.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Ribo
+GenericName=Marrow AI Workspace
+Comment=Native Wayland + Vulkan AI coding workspace
+Exec=ribo %U
+Icon=ribo
+Terminal=false
+Categories=Development;IDE;Utility;
+StartupWMClass=ribo
+EOF
+
+cat > "${SHARE_ICONS}/ribo.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#111318"/>
+  <circle cx="64" cy="64" r="42" fill="none" stroke="#e25845" stroke-width="8"/>
+  <circle cx="64" cy="64" r="22" fill="#e25845" opacity="0.22"/>
+  <circle cx="64" cy="64" r="11" fill="#f3f5f8"/>
+  <circle cx="94" cy="36" r="7" fill="#e25845"/>
+  <circle cx="34" cy="92" r="7" fill="#e25845"/>
+</svg>
+EOF
+
+# 1. Stage versioned tarball: dist/marrow-v<ver>-linux-x86_64.tar.gz
+TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
+TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
+mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps"
+cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
+cp "${SHARE_APPS}/ribo.desktop" "${TAR_TREE}/share/applications/ribo.desktop"
+cp "${SHARE_ICONS}/ribo.svg" "${TAR_TREE}/share/icons/hicolor/scalable/apps/ribo.svg"
+
+echo "[release] Packing ${TARBALL_PATH}..."
+tar -czf "${TARBALL_PATH}" -C "${STAGE_DIR}" "${TAR_ROOT_NAME}"
+
+# 2. Stage Ribo.AppDir (and optionally pack Ribo-<ver>-x86_64.AppImage)
+rm -rf "${APPDIR_PATH}"
+mkdir -p "${APPDIR_PATH}/usr/bin" \
+    "${APPDIR_PATH}/usr/share/applications" \
+    "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps"
+
+cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
+cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/ribo.desktop"
+cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/usr/share/applications/ribo.desktop"
+cp "${SHARE_ICONS}/ribo.svg" "${APPDIR_PATH}/ribo.svg"
+cp "${SHARE_ICONS}/ribo.svg" "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps/ribo.svg"
+ln -sf "ribo.svg" "${APPDIR_PATH}/.DirIcon"
+
+cat > "${APPDIR_PATH}/AppRun" <<'EOF'
+#!/bin/sh
+set -eu
+SELF="$(readlink -f "$0")"
+HERE="$(dirname "$SELF")"
+export MARROW_APPDIR="$HERE"
+export PATH="${HERE}/usr/bin:${PATH}"
+
+entry="${MARROW_APPIMAGE_ENTRYPOINT:-}"
+if [ -z "$entry" ]; then
+    case "$(basename "${ARGV0:-$0}")" in
+        mito) entry="mito" ;;
+        ribod) entry="ribod" ;;
+        *) entry="ribo" ;;
+    esac
+fi
+
+case "$entry" in
+    mito) exec "${HERE}/usr/bin/mito" "$@" ;;
+    ribod) exec "${HERE}/usr/bin/ribod" "$@" ;;
+    *) exec "${HERE}/usr/bin/ribo" "$@" ;;
+esac
+EOF
+chmod 0755 "${APPDIR_PATH}/AppRun"
+
+HAS_APPIMAGE=0
+if [ "$SKIP_APPIMAGE" -eq 0 ]; then
+    if command -v appimagetool >/dev/null 2>&1; then
+        echo "[release] Building ${APPIMAGE_PATH} with appimagetool..."
+        ARCH=x86_64 appimagetool --no-appstream "${APPDIR_PATH}" "${APPIMAGE_PATH}"
+        chmod 0755 "${APPIMAGE_PATH}"
+        HAS_APPIMAGE=1
+    else
+        echo "[release] Note: appimagetool not found; staged ${APPDIR_PATH} (install appimagetool to emit ${APPIMAGE_NAME})." >&2
+    fi
+fi
+
+# 3. Compute exact SHA-256 digests and sizes, write SHA256SUMS and latest-linux.json
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+file_size() {
+    stat -c '%s' "$1" 2>/dev/null || wc -c < "$1" | tr -d '[:space:]'
+}
+
+TB_SHA="$(sha256_file "${TARBALL_PATH}")"
+TB_SIZE="$(file_size "${TARBALL_PATH}")"
+TB_URL="${BASE_URL}/${TARBALL_NAME}"
+
+{
+    printf '%s  %s\n' "${TB_SHA}" "${TARBALL_NAME}"
+    if [ "$HAS_APPIMAGE" -eq 1 ]; then
+        AI_SHA="$(sha256_file "${APPIMAGE_PATH}")"
+        AI_SIZE="$(file_size "${APPIMAGE_PATH}")"
+        AI_URL="${BASE_URL}/${APPIMAGE_NAME}"
+        printf '%s  %s\n' "${AI_SHA}" "${APPIMAGE_NAME}"
+    fi
+} > "${SUMS_PATH}"
+
+PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+python3 - "$MANIFEST_PATH" "$VERSION" "$CHANNEL" "$PUBLISHED_AT" "$NOTES" \
+    "$TB_URL" "$TB_SHA" "$TB_SIZE" \
+    "$HAS_APPIMAGE" "${AI_URL:-}" "${AI_SHA:-}" "${AI_SIZE:-0}" <<'PY'
+import json, sys
+
+(
+    manifest_path,
+    version,
+    channel,
+    published_at,
+    notes,
+    tb_url,
+    tb_sha,
+    tb_size,
+    has_ai,
+    ai_url,
+    ai_sha,
+    ai_size,
+) = sys.argv[1:13]
+
+doc = {
+    "version": version,
+    "channel": channel,
+    "published_at": published_at,
+    "notes": notes,
+    "tarball": {
+        "url": tb_url,
+        "sha256": tb_sha,
+        "size": int(tb_size),
+    },
+    "appimage": (
+        {
+            "url": ai_url,
+            "sha256": ai_sha,
+            "size": int(ai_size),
+        }
+        if has_ai == "1"
+        else None
+    ),
+}
+
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+PY
+
+echo "[release] Generated:"
+echo "  - ${TARBALL_PATH} (${TB_SIZE} bytes, sha256=${TB_SHA})"
+if [ "$HAS_APPIMAGE" -eq 1 ]; then
+    echo "  - ${APPIMAGE_PATH} (${AI_SIZE} bytes, sha256=${AI_SHA})"
+else
+    echo "  - ${APPDIR_PATH}/ (AppDir staged)"
+fi
+echo "  - ${MANIFEST_PATH}"
+echo "  - ${SUMS_PATH}"
+
+if [ "$PUBLISH" -eq 1 ]; then
+    command -v gh >/dev/null 2>&1 || { echo "release.sh: gh CLI is required for --publish" >&2; exit 1; }
+    UPLOAD_FILES=("${TARBALL_PATH}" "${MANIFEST_PATH}" "${SUMS_PATH}")
+    if [ "$HAS_APPIMAGE" -eq 1 ]; then
+        UPLOAD_FILES+=("${APPIMAGE_PATH}")
+    fi
+    GH_FLAGS=(--repo "${REPO}" --title "Marrow v${VERSION}" --notes "${NOTES}")
+    if [ "$CHANNEL" = "nightly" ]; then
+        GH_FLAGS+=(--prerelease)
+    fi
+    echo "[release] Publishing v${VERSION} to ${REPO} via gh release create..."
+    gh release create "v${VERSION}" "${UPLOAD_FILES[@]}" "${GH_FLAGS[@]}"
+fi

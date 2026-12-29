@@ -1,0 +1,627 @@
+/// Marrow self-updater: offline guard, manifest check, SHA-256 verification,
+/// atomic AppImage replacement, atomic versioned tarball install, and rollback.
+namespace bloodpie.marrow_update
+
+pub const DEFAULT_REPO: str = "rpollard00/marrow"
+pub const DEFAULT_MANIFEST_URL: str = "https://github.com/rpollard00/marrow/releases/latest/download/latest-linux.json"
+pub const DEFAULT_RELEASE_BASE_URL: str = "https://github.com/rpollard00/marrow/releases/download"
+
+priv const MAX_REDIRECTS: u64 = 5u64
+priv const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
+priv const IO_CHUNK_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub enum InstallKind {
+    AppImage { path: str }
+    VersionedDir { home_dir: str, bin_dir: str }
+}
+
+@derive(Eq, Show)
+pub enum UpdateCheckResult {
+    UpToDate
+    Available { manifest: ReleaseManifest }
+    Offline
+    Error { message: str }
+}
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    Offline
+    Network { detail: str }
+    HttpStatus { url: str, status: u16 }
+    InvalidManifest { detail: str }
+    ChecksumMismatch { path: str, expected: str, actual: str }
+    SizeMismatch { path: str, expected: u64, actual: u64 }
+    InvalidVersion { version: str }
+    MissingBinary { path: str }
+    VersionNotInstalled { version: str, path: str }
+    Io { detail: str }
+    ExtractFailed { detail: str }
+}
+
+priv fn env_is_truthy(val_opt: Option<str>) -> bool {
+    let .Some(raw) = val_opt else { return false }
+    let norm = ascii_lower_str(raw.trim())
+    norm == "1" || norm == "true" || norm == "yes" || norm == "on"
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+/// Returns true when `MARROW_OFFLINE=1` or `PI_OFFLINE=1` is set.
+pub fn is_update_offline() -> bool needs { std.sys.Env } {
+    env_is_truthy(std.sys.Env.var("MARROW_OFFLINE"))
+        || env_is_truthy(std.sys.Env.var("PI_OFFLINE"))
+}
+
+/// Resolves the update manifest URL honoring explicit override, `MARROW_UPDATE_URL`,
+/// `MARROW_RELEASE_BASE_URL`, and default GitHub Releases endpoints.
+pub fn resolve_manifest_url(channel: ReleaseChannel, manifest_url_opt: Option<str>) -> str needs { std.sys.Env } {
+    if manifest_url_opt is .Some(u) {
+        let trimmed = u.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if std.sys.Env.var("MARROW_UPDATE_URL") is .Some(u) {
+        let trimmed = u.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if std.sys.Env.var("MARROW_RELEASE_BASE_URL") is .Some(base) {
+        let trimmed = trim_trailing_slashes(base.trim())
+        if !trimmed.is_empty() {
+            return match channel {
+                .Stable => "$trimmed/latest-linux.json"
+                .Nightly => "$trimmed/nightly/latest-linux.json"
+            }
+        }
+    }
+    match channel {
+        .Stable => DEFAULT_MANIFEST_URL
+        .Nightly => "$DEFAULT_RELEASE_BASE_URL/nightly/latest-linux.json"
+    }
+}
+
+/// Auto-detects AppImage mode via `$APPIMAGE`, otherwise `~/.marrow` + `~/.local/bin`
+/// (overridable via `MARROW_HOME` and `MARROW_BIN_DIR`).
+pub fn detect_install_kind() -> InstallKind needs { std.sys.Env } {
+    if std.sys.Env.var("APPIMAGE") is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            return .AppImage { path: trimmed }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let marrow_home = match std.sys.Env.var("MARROW_HOME") {
+        .Some(v) if !v.trim().is_empty() => trim_trailing_slashes(v.trim())
+        _ => if home.is_empty() { ".marrow" } else { std.path.join(home, ".marrow") }
+    }
+    let bin_dir = match std.sys.Env.var("MARROW_BIN_DIR") {
+        .Some(v) if !v.trim().is_empty() => trim_trailing_slashes(v.trim())
+        _ => if home.is_empty() { ".local/bin" } else { std.path.join(home, ".local/bin") }
+    }
+    .VersionedDir { home_dir: marrow_home, bin_dir }
+}
+
+/// Computes lowercase hex SHA-256 for an in-memory byte slice using `std.crypto.sha256`.
+pub fn compute_sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Streams a file from disk in 64 KiB chunks and returns its lowercase hex SHA-256 digest.
+pub fn compute_file_sha256_hex(path: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => f
+        .Err(_) => fail .Io { detail: "failed to open $path for SHA-256 verification" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    loop {
+        chunk.clear()
+        let n = match try std.sys.Fs.read_some(fd, mut chunk) {
+            .Ok(got) => got
+            .Err(_) => fail .Io { detail: "failed to read $path during SHA-256 verification" }
+        }
+        if n == 0u64 { break }
+        hasher.update(chunk.view_of()[0..n])
+    }
+    let digest = hasher.finish()
+    std.enc.hex_32(digest)
+}
+
+priv fn ct_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Verifies a file on disk matches `expected_hex` (case-insensitive 64-char SHA-256 hex).
+pub fn verify_file_sha256(path: str, expected_hex: str) -> bool needs { std.sys.Fs } fails { UpdateError } {
+    let expected = ascii_lower_str(expected_hex.trim())
+    if expected.len() != 64u64 || !std.enc.is_lower_hex(expected) {
+        return false
+    }
+    let actual = compute_file_sha256_hex(path)?
+    ct_str_eq(actual, expected)
+}
+
+priv fn is_loopback_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://127.0.0.1/")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://localhost/")
+        || url.starts_with("http://[::1]:")
+        || url.starts_with("http://[::1]/")
+        || url.starts_with("https://127.0.0.1:")
+        || url.starts_with("https://localhost:")
+        || url.starts_with("https://[::1]:")
+}
+
+priv fn url_origin(url: str) -> Option<str> {
+    let scheme_end = match try url.find("://") {
+        .Ok(idx) => idx + 3u64
+        .Err(_) => return .None
+    }
+    match try url.find_from("/", scheme_end) {
+        .Ok(slash_idx) => .Some(url[0..slash_idx].clone())
+        .Err(_) => .Some(url.clone())
+    }
+}
+
+priv fn resolve_redirect_url(current_url: str, location: str) -> str fails { UpdateError } {
+    let loc = location.trim()
+    if loc.starts_with("https://") {
+        return loc
+    }
+    if loc.starts_with("http://") {
+        // Refuse HTTPS -> non-loopback HTTP downgrade on redirects.
+        if current_url.starts_with("https://") && !is_loopback_url(loc) {
+            fail .Network { detail: "refused HTTPS to HTTP redirect downgrade to $loc" }
+        }
+        return loc
+    }
+    if loc.starts_with("/") {
+        let .Some(origin) = url_origin(current_url) else {
+            fail .Network { detail: "cannot resolve relative redirect $loc from $current_url" }
+        }
+        return "$origin$loc"
+    }
+    fail .Network { detail: "unsupported redirect location: $loc" }
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn open_http_get_following_redirects(
+    initial_url: str,
+    accept: str,
+    max_body_bytes: Option<u64>
+) -> http.HttpStream
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { UpdateError }
+{
+    let cur_url = initial_url.clone()
+    let hops: u64 = 0u64
+    loop {
+        let loopback = is_loopback_url(cur_url)
+        let req = http.ClientRequest.get(cur_url)
+        req = (try req.with_header("Accept", accept)).ok()
+            ?? fail .Network { detail: "invalid Accept header" }
+        req = (try req.with_header("User-Agent", "marrow-updater/0.1")).ok()
+            ?? fail .Network { detail: "invalid User-Agent header" }
+
+        let cfg = http.StreamConfig {
+            allow_http: loopback
+            allow_private_ips: loopback
+            max_body_bytes,
+        }
+        let stream = match try http.HttpStream.open(req, cfg) {
+            .Ok(s) => s
+            .Err(e) => fail .Network { detail: "HTTP GET $cur_url failed: ${e.describe()}" }
+        }
+        let status = stream.status()
+        if is_redirect_status(status) {
+            let loc_opt = stream.header("location")
+            http.HttpStream.close(move stream)
+            if hops >= MAX_REDIRECTS {
+                fail .Network { detail: "too many HTTP redirects fetching $initial_url" }
+            }
+            let .Some(loc) = loc_opt else {
+                fail .HttpStatus { url: cur_url, status }
+            }
+            cur_url = resolve_redirect_url(cur_url, loc)?
+            hops += 1u64
+            continue
+        }
+        if status < 200u16 || status >= 300u16 {
+            http.HttpStream.close(move stream)
+            fail .HttpStatus { url: cur_url, status }
+        }
+        return stream
+    }
+}
+
+priv fn http_get_text(url: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { UpdateError }
+{
+    let stream = open_http_get_following_redirects(url, "application/json, */*", .Some(MAX_MANIFEST_BYTES))?
+    defer http.HttpStream.close(move stream)
+    match try stream.read_all_text() {
+        .Ok(txt) => txt
+        .Err(e) => fail .Network { detail: "failed reading response from $url: ${e.describe()}" }
+    }
+}
+
+priv fn http_download_to_file(url: str, dest_path: str, mode: u32) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { UpdateError }
+{
+    let stream = open_http_get_following_redirects(url, "application/octet-stream, */*", .None)?
+    defer http.HttpStream.close(move stream)
+
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest_path), .CreateNew, mode) {
+        .Ok(f) => f
+        .Err(_) => fail .Io { detail: "failed to create temp file $dest_path" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let total: u64 = 0u64
+    loop {
+        let chunk_opt = match try stream.next_chunk() {
+            .Ok(opt) => opt
+            .Err(e) => fail .Network { detail: "download stream error for $url: ${e.describe()}" }
+        }
+        let .Some(chunk) = chunk_opt else { break }
+        if !chunk.is_empty() {
+            match try std.sys.Fs.write_all(fd, chunk.view_of()) {
+                .Ok(()) => ()
+                .Err(_) => fail .Io { detail: "failed writing download bytes to $dest_path" }
+            }
+            total += chunk.len()
+        }
+    }
+    let _ = (try std.sys.Fs.sync(fd, .Ordered)).ok()
+    total
+}
+
+/// Checks whether a newer Marrow release is available for `current_version`.
+/// Respects `MARROW_OFFLINE=1` and `PI_OFFLINE=1` with zero network calls.
+pub fn check_for_update(
+    current_version: str,
+    channel: ReleaseChannel,
+    manifest_url_opt: Option<str>
+) -> UpdateCheckResult
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    if is_update_offline() {
+        return .Offline
+    }
+    let manifest_url = resolve_manifest_url(channel, manifest_url_opt)
+    let raw_json = match try http_get_text(manifest_url) {
+        .Ok(t) => t
+        .Err(e) => return .Error { message: std.text.show(e) }
+    }
+    let manifest = match try parse_manifest_json(raw_json) {
+        .Ok(m) => m
+        .Err(e) => return .Error { message: std.text.show(e) }
+    }
+    match try is_newer(manifest.version, current_version) {
+        .Ok(true) => .Available { manifest }
+        .Ok(false) => .UpToDate
+        .Err(e) => .Error { message: std.text.show(e) }
+    }
+}
+
+priv fn validate_safe_version(version: str) -> str fails { UpdateError } {
+    let trimmed = version.trim()
+    if trimmed.is_empty() || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        fail .InvalidVersion { version: version.clone() }
+    }
+    match try SemVer.parse(trimmed) {
+        .Ok(sv) => SemVer.to_string(sv)
+        .Err(_) => fail .InvalidVersion { version: version.clone() }
+    }
+}
+
+priv fn chmod_0755(path: str) -> () needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "0755")
+    std.sys.arg(mut cmd, path)
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        fail .Io { detail: "chmod 0755 failed for $path" }
+    }
+}
+
+priv fn atomic_symlink(target: str, link_path: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("symlink")
+    let tmp_link = "$link_path.tmp.$pid.$nonce"
+    match try std.sys.Fs.symlink(target, tmp_link) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed creating temp symlink $tmp_link -> $target" }
+    }
+    errdefer {
+        let _ = (try std.sys.Fs.remove(tmp_link)).ok()
+    }
+    match try std.sys.Fs.rename(tmp_link, link_path) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed atomically swapping symlink $link_path -> $target" }
+    }
+}
+
+/// Downloads an AppImage release asset to `<appimage_path>.tmp.<pid>.<nonce>`,
+/// strictly verifies its SHA-256 digest (cleaning up and failing without touching
+/// `appimage_path` on mismatch), sets `0755`, and atomically `rename()`s it into place.
+pub fn apply_appimage_update(
+    appimage_path: str,
+    asset: ReleaseAsset,
+    expected_sha256: str
+) -> ()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, http.Tls, http.HostLookup }
+    fails { UpdateError }
+{
+    if is_update_offline() {
+        fail .Offline
+    }
+    let exp_arg = ascii_lower_str(expected_sha256.trim())
+    let exp_asset = ascii_lower_str(asset.sha256.trim())
+    let target_sha = if !exp_arg.is_empty() { exp_arg.clone() } else { exp_asset.clone() }
+    if !exp_arg.is_empty() && !exp_asset.is_empty() && !ct_str_eq(exp_arg, exp_asset) {
+        fail .ChecksumMismatch { path: appimage_path.clone(), expected: exp_arg, actual: exp_asset }
+    }
+    if target_sha.len() != 64u64 || !std.enc.is_lower_hex(target_sha) {
+        fail .ChecksumMismatch { path: appimage_path.clone(), expected: target_sha, actual: "" }
+    }
+
+    if (try std.path.parent(appimage_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        match try std.sys.Fs.make_dir_all(parent_dir) {
+            .Ok(()) => ()
+            .Err(_) => fail .Io { detail: "failed creating parent directory $parent_dir" }
+        }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("appimage")
+    let tmp_path = "$appimage_path.tmp.$pid.$nonce"
+    let downloaded = http_download_to_file(asset.url, tmp_path, 0o755u32)?
+    errdefer {
+        let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+    }
+
+    if asset.size > 0u64 && downloaded != asset.size {
+        fail .SizeMismatch { path: tmp_path.clone(), expected: asset.size, actual: downloaded }
+    }
+    let actual_sha = compute_file_sha256_hex(tmp_path)?
+    if !ct_str_eq(actual_sha, target_sha) {
+        fail .ChecksumMismatch { path: tmp_path.clone(), expected: target_sha, actual: actual_sha }
+    }
+
+    chmod_0755(tmp_path)?
+    match try std.sys.Fs.rename(tmp_path, appimage_path) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed atomically replacing AppImage at $appimage_path" }
+    }
+}
+
+priv fn locate_unpacked_root(unpacked_dir: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let direct_bin = std.path.join(unpacked_dir, "bin")
+    if ((try std.sys.Fs.exists(direct_bin)).ok() ?? false) {
+        return unpacked_dir.clone()
+    }
+    let entries = match try std.sys.Fs.list(unpacked_dir) {
+        .Ok(es) => es
+        .Err(_) => fail .ExtractFailed { detail: "failed listing extracted archive directory $unpacked_dir" }
+    }
+    if entries.len() == 1u64 {
+        let candidate = std.path.join(unpacked_dir, entries[0].name)
+        let nested_bin = std.path.join(candidate, "bin")
+        if ((try std.sys.Fs.exists(nested_bin)).ok() ?? false) {
+            return candidate
+        }
+    }
+    fail .MissingBinary { path: direct_bin }
+}
+
+priv fn verify_bin_dir_nonempty(version_root: str) -> Vec<str> needs { std.sys.Fs } fails { UpdateError } {
+    let bin_path = std.path.join(version_root, "bin")
+    let entries = match try std.sys.Fs.list(bin_path) {
+        .Ok(es) => es
+        .Err(_) => fail .MissingBinary { path: bin_path }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !e.name.starts_with(".") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.is_empty() {
+        fail .MissingBinary { path: bin_path }
+    }
+    names
+}
+
+/// Downloads a `.tar.gz` release asset, verifies SHA-256, unpacks into
+/// `<marrow_home>/versions/<version>/`, verifies `bin/` contents, atomically swaps
+/// `<marrow_home>/current`, and ensures `<bin_dir>/{mito,ribo,ribod}` symlinks
+/// point through `<marrow_home>/current/bin/*` while preserving previous versions
+/// for instant rollback.
+pub fn apply_tarball_update(
+    marrow_home: str,
+    bin_dir: str,
+    version: str,
+    asset: ReleaseAsset
+) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, http.Tls, http.HostLookup }
+    fails { UpdateError }
+{
+    if is_update_offline() {
+        fail .Offline
+    }
+    let clean_ver = validate_safe_version(version)?
+    let expected_sha = ascii_lower_str(asset.sha256.trim())
+    if expected_sha.len() != 64u64 || !std.enc.is_lower_hex(expected_sha) {
+        fail .ChecksumMismatch { path: asset.url.clone(), expected: expected_sha, actual: "" }
+    }
+
+    let home = trim_trailing_slashes(marrow_home)
+    let bdir = trim_trailing_slashes(bin_dir)
+    let versions_dir = std.path.join(home, "versions")
+    match try std.sys.Fs.make_dir_all(versions_dir) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed creating $versions_dir" }
+    }
+    match try std.sys.Fs.make_dir_all(bdir) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed creating $bdir" }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("tarball")
+    let staging_dir = std.path.join(versions_dir, ".staging-$clean_ver-$pid-$nonce")
+    let unpacked_dir = std.path.join(staging_dir, "unpacked")
+    match try std.sys.Fs.make_dir_all(unpacked_dir) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed creating staging dir $staging_dir" }
+    }
+    defer {
+        let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+    }
+
+    let archive_path = std.path.join(staging_dir, "release.tar.gz")
+    let downloaded = http_download_to_file(asset.url, archive_path, 0o600u32)?
+    if asset.size > 0u64 && downloaded != asset.size {
+        fail .SizeMismatch { path: archive_path, expected: asset.size, actual: downloaded }
+    }
+    let actual_sha = compute_file_sha256_hex(archive_path)?
+    if !ct_str_eq(actual_sha, expected_sha) {
+        fail .ChecksumMismatch { path: archive_path, expected: expected_sha, actual: actual_sha }
+    }
+
+    let tar_cmd = std.sys.command("tar")
+    std.sys.arg(mut tar_cmd, "-xzf")
+    std.sys.arg(mut tar_cmd, archive_path)
+    std.sys.arg(mut tar_cmd, "-C")
+    std.sys.arg(mut tar_cmd, unpacked_dir)
+    let tar_res: Option<std.sys.Output> = try std.sys.Process.run(tar_cmd)
+    if tar_res.is_none() {
+        fail .ExtractFailed { detail: "tar -xzf failed extracting $archive_path" }
+    }
+
+    let extracted_root = locate_unpacked_root(unpacked_dir)?
+    let installed_bins = verify_bin_dir_nonempty(extracted_root)?
+
+    let version_dir = std.path.join(versions_dir, clean_ver)
+    if ((try std.sys.Fs.exists(version_dir)).ok() ?? false) {
+        match try std.sys.Fs.remove_tree(version_dir) {
+            .Ok(()) => ()
+            .Err(_) => fail .Io { detail: "failed removing existing version dir $version_dir" }
+        }
+    }
+    match try std.sys.Fs.rename(extracted_root, version_dir) {
+        .Ok(()) => ()
+        .Err(_) => fail .Io { detail: "failed moving extracted release into $version_dir" }
+    }
+
+    let current_link = std.path.join(home, "current")
+    atomic_symlink("versions/$clean_ver", current_link)?
+
+    // Link canonical Marrow binaries (and any present executables from `bin/`) through `current/bin/*`.
+    let canonical: Vec<str> = ["mito", "ribo", "ribod"]
+    for name in canonical {
+        if installed_bins.contains(name) {
+            let link_path = std.path.join(bdir, name)
+            let target_bin = std.path.join(std.path.join(current_link, "bin"), name)
+            atomic_symlink(target_bin, link_path)?
+        }
+    }
+    for name in installed_bins {
+        if !canonical.contains(name) {
+            let link_path = std.path.join(bdir, name)
+            let target_bin = std.path.join(std.path.join(current_link, "bin"), name)
+            atomic_symlink(target_bin, link_path)?
+        }
+    }
+
+    version_dir
+}
+
+/// Atomically switches `<marrow_home>/current` back to a previously installed version.
+pub fn rollback_version(marrow_home: str, target_version: str) -> str
+    needs { std.sys.Fs }
+    fails { UpdateError }
+{
+    let clean_ver = validate_safe_version(target_version)?
+    let home = trim_trailing_slashes(marrow_home)
+    let version_dir = std.path.join(std.path.join(home, "versions"), clean_ver)
+    let version_bin = std.path.join(version_dir, "bin")
+    if !((try std.sys.Fs.exists(version_dir)).ok() ?? false) || !((try std.sys.Fs.exists(version_bin)).ok() ?? false) {
+        fail .VersionNotInstalled { version: clean_ver, path: version_dir }
+    }
+    let current_link = std.path.join(home, "current")
+    atomic_symlink("versions/$clean_ver", current_link)?
+    version_dir
+}
+
+/// Returns the version currently pointed to by `<marrow_home>/current`, if any.
+pub fn current_installed_version(marrow_home: str) -> Option<str> needs { std.sys.Fs } {
+    let home = trim_trailing_slashes(marrow_home)
+    let current_link = std.path.join(home, "current")
+    let target = (try std.sys.Fs.read_link(current_link)).ok() ?? return .None
+    let prefix = "versions/"
+    if target.starts_with(prefix) {
+        let rest = target[prefix.len()..target.len()].clone()
+        if !rest.is_empty() && !rest.contains("/") {
+            return .Some(rest)
+        }
+    }
+    .None
+}
+
+/// Lists installed SemVer directories under `<marrow_home>/versions/`, sorted oldest-to-newest.
+pub fn list_installed_versions(marrow_home: str) -> Vec<str> needs { std.sys.Fs } fails { UpdateError } {
+    let home = trim_trailing_slashes(marrow_home)
+    let versions_dir = std.path.join(home, "versions")
+    if !((try std.sys.Fs.exists(versions_dir)).ok() ?? false) {
+        return []
+    }
+    let entries = match try std.sys.Fs.list(versions_dir) {
+        .Ok(es) => es
+        .Err(_) => fail .Io { detail: "failed listing $versions_dir" }
+    }
+    let parsed: Vec<SemVer> = []
+    for e in entries {
+        if !e.name.starts_with(".") {
+            if (try SemVer.parse(e.name)) is .Ok(sv) {
+                parsed.push(sv)
+            }
+        }
+    }
+    parsed.sort_by { a, b => SemVer.compare(a, b) }
+    let out: Vec<str> = []
+    for sv in parsed {
+        out.push(SemVer.to_string(sv))
+    }
+    out
+}
