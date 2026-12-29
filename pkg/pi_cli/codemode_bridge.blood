@@ -1,0 +1,298 @@
+/// QuickJS-NG `code_mode` tool wiring (`bloodpie.pi_codemode.CodemodeEngine` + BM25 `api()`)
+/// and unified `ExtendedToolDispatch` layers connecting MCP tools + `code_mode` right inside
+/// `LocalToolRunnerAdapter`.
+namespace bloodpie.pi_cli
+
+pub const CODE_MODE_TOOL_NAME: str = "code_mode"
+
+/// Returns the LLM `ToolDef` exposing sandboxed QuickJS-NG `code_mode` execution.
+pub fn code_mode_tool_def() -> bloodpie.pi_ai.ToolDef {
+    bloodpie.pi_ai.ToolDef {
+        name: CODE_MODE_TOOL_NAME,
+        description: "Execute JavaScript in a sandboxed QuickJS-NG runtime with BM25 api(query), describeNamespace(ns), and hostCall(ns, fn, args) access to workspace and MCP tools.",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute in the sandbox. May call api(query), describeNamespace(ns), and hostCall(ns, fn, args).\"},\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Optional execution timeout in milliseconds (default 5000)\"}},\"required\":[\"code\"]}",
+    }
+}
+
+/// Builds a BM25 `ApiCatalog` from active built-in workspace tools and discovered MCP tools.
+pub fn build_codemode_catalog(
+    local_tools: Vec<bloodpie.pi_ai.ToolDef>,
+    mcp_tools: Vec<bloodpie.pi_mcp.McpTool>
+) -> bloodpie.pi_codemode.ApiCatalog {
+    let cat = bloodpie.pi_codemode.ApiCatalog.new()
+    cat.add_namespace(
+        "tools",
+        "Built-in workspace file, search, and shell tools.",
+        "Invoke via hostCall('tools', '<name>', argsObj).",
+        ["local", "pi", "workspace"]
+    )
+    for td in local_tools {
+        if td.name == CODE_MODE_TOOL_NAME || td.name.starts_with("mcp__") {
+            continue
+        }
+        cat.add_function("tools", td.name, td.description, [], "json")
+    }
+
+    let seen_servers: Vec<str> = []
+    for mt in mcp_tools {
+        let already = for s in seen_servers {
+            if s == mt.server_name { break true }
+        } else {
+            false
+        }
+        if !already {
+            seen_servers.push(mt.server_name.clone())
+            cat.add_namespace(
+                mt.server_name,
+                "MCP server '${mt.server_name}' tools.",
+                "Invoke via hostCall('${mt.server_name}', '<tool>', argsObj).",
+                ["mcp__${mt.server_name}"]
+            )
+        }
+        cat.add_function(mt.server_name, mt.name, mt.description, [], "json")
+    }
+    cat
+}
+
+/// Holds a ready-to-run `CodemodeEngine` (BM25 index + replay journal).
+pub struct CodemodeRunner {
+    pub engine: bloodpie.pi_codemode.CodemodeEngine
+    pub enabled: bool
+}
+
+pub fn CodemodeRunner.new(
+    local_tools: Vec<bloodpie.pi_ai.ToolDef>,
+    mcp_tools: Vec<bloodpie.pi_mcp.McpTool>,
+    enabled: bool
+) -> CodemodeRunner needs { std.sys.Random } fails { bloodpie.pi_codemode.CodemodeError } {
+    let cat = build_codemode_catalog(local_tools, mcp_tools)
+    let index = bloodpie.pi_codemode.Bm25Index.build(cat)?
+    let engine = bloodpie.pi_codemode.CodemodeEngine.new(bloodpie.pi_codemode.CodemodeConfig.default(), move index)
+    CodemodeRunner { engine, enabled }
+}
+
+priv fn dispatch_result_to_host_response(
+    res: bloodpie.pi_core.ToolDispatchResult
+) -> bloodpie.pi_codemode.HostCallResponse {
+    let parts: Vec<str> = []
+    for b in res.content {
+        if b is .Text { text, .. } { parts.push(text.clone()) }
+    }
+    let text = bloodpie.pi_ai.join_strs(parts, "\n")
+    if res.is_error {
+        return bloodpie.pi_codemode.HostCallResponse.err(text)
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("text", text)
+        w.field_bool("isError", false)
+    }
+    bloodpie.pi_codemode.HostCallResponse.ok(w.finish())
+}
+
+priv fn format_codemode_outcome(outcome: bloodpie.pi_codemode.CodemodeOutcome) -> bloodpie.pi_core.ToolDispatchResult {
+    let status_str = match outcome.status {
+        .Ok => "ok"
+        .Timeout => "timeout"
+        .Oom => "oom"
+        .Exception => "exception"
+        .HostCallNeeded => "host_call_needed"
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("status", status_str)
+        if outcome.is_ok() {
+            write_raw_json_or(mut w, "result", outcome.result_json, "null")
+        } else {
+            w.field_str("error", outcome.error_text)
+        }
+        if !outcome.console_output.is_empty() {
+            w.field_str("console", outcome.console_output)
+        }
+        w.field_u64("liveCalls", outcome.live_calls)
+        w.field_u64("replayedCalls", outcome.replayed_calls)
+    }
+    bloodpie.pi_core.ToolDispatchResult {
+        content: [.Text { text: w.finish() }],
+        is_error: !outcome.is_ok(),
+    }
+}
+
+priv fn run_codemode_args(
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    args_json: str
+) -> bloodpie.pi_core.ToolDispatchResult
+    needs { bloodpie.pi_codemode.QjsFfi, std.sys.Random, bloodpie.pi_codemode.HostToolHandler }
+{
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if c_kind(cur) != .Object {
+        return bloodpie.pi_core.ToolDispatchResult {
+            content: [.Text { text: "code_mode arguments must be a JSON object with a 'code' string" }],
+            is_error: true,
+        }
+    }
+    let code = c_fstr(cur, "code") ?? ""
+    if code.trim().is_empty() {
+        return bloodpie.pi_core.ToolDispatchResult {
+            content: [.Text { text: "code_mode requires non-empty 'code' parameter" }],
+            is_error: true,
+        }
+    }
+    let timeout_override = c_fu64(cur, "timeoutMs")
+
+    let outcome_res: Result<bloodpie.pi_codemode.CodemodeOutcome, str> = runner.with_mutex { mut r =>
+        if !r.enabled {
+            return Result<bloodpie.pi_codemode.CodemodeOutcome, str>.Err("code_mode is not enabled")
+        }
+        let prev_timeout = r.engine.config.timeout_ms
+        if timeout_override is .Some(ms) && ms > 0u64 {
+            r.engine.config.timeout_ms = ms
+        }
+        let res = try r.engine.execute(code)
+        r.engine.config.timeout_ms = prev_timeout
+        match res {
+            .Ok(o) => Result<bloodpie.pi_codemode.CodemodeOutcome, str>.Ok(o)
+            .Err(err) => Result<bloodpie.pi_codemode.CodemodeOutcome, str>.Err("code_mode error: $err")
+        }
+    }
+
+    match outcome_res {
+        .Ok(outcome) => format_codemode_outcome(outcome)
+        .Err(msg) => bloodpie.pi_core.ToolDispatchResult {
+            content: [.Text { text: msg }],
+            is_error: true,
+        }
+    }
+}
+
+/// Host call handler dispatching `hostCall('tools', fn, args)` to local `ToolExecutor`.
+priv layer LocalCodemodeHostHandler(cwd: str, timeout_ms: u64): bloodpie.pi_codemode.HostToolHandler
+    needs { bloodpie.pi_tools.ToolExecutor }
+{
+    fn invoke(req: bloodpie.pi_codemode.HostCallRequest) -> bloodpie.pi_codemode.HostCallResponse {
+        if req.ns == "tools" || req.ns == "local" || req.ns == "pi" || req.ns == "workspace" {
+            let out = bloodpie.pi_tools.ToolExecutor.execute(req.fn_name, req.args_json, cwd, timeout_ms)
+            return dispatch_result_to_host_response(bloodpie.pi_core.ToolDispatchResult {
+                content: out.content,
+                is_error: out.is_error,
+            })
+        }
+        bloodpie.pi_codemode.HostCallResponse.err("Unknown code_mode host namespace '${req.ns}'")
+    }
+}
+
+/// Host call handler dispatching `hostCall` to local `ToolExecutor` and connected stdio MCP servers.
+priv layer FullCodemodeHostHandler(
+    cwd: str,
+    timeout_ms: u64,
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>
+): bloodpie.pi_codemode.HostToolHandler
+    needs {
+        bloodpie.pi_tools.ToolExecutor,
+        std.sys.Clock
+    }
+{
+    fn invoke(req: bloodpie.pi_codemode.HostCallRequest) -> bloodpie.pi_codemode.HostCallResponse {
+        if req.ns == "tools" || req.ns == "local" || req.ns == "pi" || req.ns == "workspace" {
+            let out = bloodpie.pi_tools.ToolExecutor.execute(req.fn_name, req.args_json, cwd, timeout_ms)
+            return dispatch_result_to_host_response(bloodpie.pi_core.ToolDispatchResult {
+                content: out.content,
+                is_error: out.is_error,
+            })
+        }
+        let server_name = if req.ns.starts_with("mcp__") {
+            req.ns[5u64..req.ns.len()].clone()
+        } else {
+            req.ns.clone()
+        }
+        let mcp_res = mcp_hub.with_mutex { mut h =>
+            h.call_stdio_tool(server_name, req.fn_name, req.args_json)
+        }
+        match mcp_res {
+            .Some(res) => dispatch_result_to_host_response(res)
+            .None => bloodpie.pi_codemode.HostCallResponse.err("Unknown code_mode host target '${req.ns}.${req.fn_name}'")
+        }
+    }
+}
+
+/// Extension dispatch service queried by `LocalToolRunnerAdapter` before built-in tools,
+/// enabling MCP (`mcp__<server>__<tool>`) and `code_mode` tools cleanly.
+pub service ExtendedToolDispatch {
+    fn try_execute(name: str, args_json: str) -> Option<bloodpie.pi_core.ToolDispatchResult>
+}
+
+/// Default no-op `ExtendedToolDispatch` (built-in local tools only).
+pub layer NoopExtendedTools: ExtendedToolDispatch {
+    fn try_execute(name: str, args_json: str) -> Option<bloodpie.pi_core.ToolDispatchResult> {
+        let _ = name
+        let _ = args_json
+        .None
+    }
+}
+
+/// `ExtendedToolDispatch` for stdio MCP servers only (used in unit tests without network/TLS).
+pub layer StdioMcpExtendedTools(mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>): ExtendedToolDispatch
+    needs { std.sys.Clock }
+{
+    fn try_execute(name: str, args_json: str) -> Option<bloodpie.pi_core.ToolDispatchResult> {
+        if parse_mcp_tool_name(name) is .Some((server, tool)) {
+            return mcp_hub.with_mutex { mut h =>
+                h.call_stdio_tool(server, tool, args_json)
+            }
+        }
+        .None
+    }
+}
+
+/// `ExtendedToolDispatch` for `code_mode` + local tools (used in unit tests without network/TLS).
+pub layer CodemodeExtendedTools(
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    cwd: str,
+    timeout_ms: u64
+): ExtendedToolDispatch
+    needs { bloodpie.pi_codemode.QjsFfi, std.sys.Random, bloodpie.pi_tools.ToolExecutor }
+{
+    fn try_execute(name: str, args_json: str) -> Option<bloodpie.pi_core.ToolDispatchResult> {
+        if name == CODE_MODE_TOOL_NAME {
+            provide { LocalCodemodeHostHandler(cwd, timeout_ms) } {
+                return .Some(run_codemode_args(runner, args_json))
+            }
+        }
+        .None
+    }
+}
+
+/// Production `ExtendedToolDispatch` combining all connected MCP servers (stdio + HTTP)
+/// and QuickJS-NG `code_mode` sandbox execution.
+pub layer FullExtendedTools(
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    cwd: str,
+    timeout_ms: u64
+): ExtendedToolDispatch
+    needs {
+        bloodpie.pi_codemode.QjsFfi,
+        std.sys.Random,
+        bloodpie.pi_tools.ToolExecutor,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    fn try_execute(name: str, args_json: str) -> Option<bloodpie.pi_core.ToolDispatchResult> {
+        if name == CODE_MODE_TOOL_NAME {
+            provide { FullCodemodeHostHandler(cwd, timeout_ms, mcp_hub) } {
+                return .Some(run_codemode_args(runner, args_json))
+            }
+        }
+        if parse_mcp_tool_name(name) is .Some((server, tool)) {
+            return mcp_hub.with_mutex { mut h =>
+                h.call_any_tool(server, tool, args_json)
+            }
+        }
+        .None
+    }
+}

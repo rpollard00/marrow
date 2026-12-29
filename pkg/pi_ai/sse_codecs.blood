@@ -1,8 +1,9 @@
-/// Streaming HTTP/SSE codecs for the 4 flagship LLM APIs:
-/// - `openai-completions` (OpenAI, llama-swap, OpenRouter, vLLM, Groq, etc.)
-/// - `openai-responses` (OpenAI Responses & Codex Responses)
-/// - `anthropic-messages` (Anthropic Messages API)
-/// - `google-generative-ai` (Google Gemini `streamGenerateContent?alt=sse`)
+/// Streaming HTTP/SSE codecs for all 11 `KnownApi` wire protocols:
+/// - `openai-completions`, `mistral-conversations`, `custom`
+/// - `openai-responses`, `openai-codex-responses`, `azure-openai-responses`
+/// - `anthropic-messages`
+/// - `google-generative-ai`, `google-vertex`, `google-gemini-cli`
+/// - `bedrock-converse-stream`
 ///
 /// Runs over Blood's `http.HttpStream` + `OpenSslTls` + `http.SseParser`.
 namespace bloodpie.pi_ai
@@ -927,7 +928,7 @@ pub struct GoogleGenAiAcc {
 pub fn GoogleGenAiAcc.new(model: Model) -> GoogleGenAiAcc {
     GoogleGenAiAcc {
         msg: AssistantMessage {
-            api: .GoogleGenerativeAi,
+            api: model.api,
             provider: model.provider.clone(),
             model: model.id.clone(),
             stop_reason: .Stop,
@@ -944,8 +945,14 @@ pub fn GoogleGenAiAcc.feed(
     let trimmed = data.trim()
     if trimmed.is_empty() { return }
     let bytes = std.bytes.of_str(trimmed)
-    let cur = std.json.Cursor.new(bytes)
-    if c_kind(cur) != .Object { return }
+    let raw_cur = std.json.Cursor.new(bytes)
+    if c_kind(raw_cur) != .Object { return }
+
+    // Gemini CLI (`v1internal:streamGenerateContent`) wraps each chunk in `{"response": {...}}`.
+    let cur = match obj_field(raw_cur, "response") {
+        .Some(inner) if c_kind(inner) == .Object => inner
+        _ => raw_cur
+    }
 
     if obj_field(cur, "usageMetadata") is .Some(uv) && c_kind(uv) == .Object {
         if obj_field(uv, "promptTokenCount") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.input = n } }
@@ -1004,12 +1011,766 @@ pub fn GoogleGenAiAcc.feed(
 }
 
 // ============================================================================
-// 5. Production `HttpTransport` layer (`http.HttpStream` + `OpenSslTls` + `SseParser`)
+// 5. Azure OpenAI Responses (`azure-openai-responses`)
 // ============================================================================
 
-priv fn emit_events(sink: std.sync.Sink<AiEvent>, events: Vec<AiEvent>) -> () {
+/// Builds the Azure OpenAI Responses endpoint URL, preserving any `?api-version=...` query string.
+pub fn build_azure_openai_responses_url(base_url: str) -> str {
+    let q_opt: Option<u64> = try base_url.find("?")
+    match q_opt {
+        .Some(qi) => {
+            let path_part = base_url[0u64..qi]
+            let query_part = base_url[qi..base_url.len()]
+            let joined = join_url(path_part, "/responses")
+            "$joined$query_part"
+        }
+        .None => join_url(base_url, "/responses")
+    }
+}
+
+pub fn build_azure_openai_responses_body(req: StreamRequest) -> str {
+    build_openai_responses_body(req)
+}
+
+// ============================================================================
+// 6. Mistral Conversations (`mistral-conversations`)
+// ============================================================================
+
+/// Builds a Mistral `/chat/completions` streaming request body with strict 9-char
+/// alphanumeric tool call IDs (`[a-zA-Z0-9]{9}`).
+pub fn build_mistral_conversations_body(req: StreamRequest) -> str {
+    let mistral_model = req.model.clone()
+    mistral_model.api = .MistralConversations
+    let clean_msgs = transform_messages(req.messages, mistral_model)
+    let sys_text = SystemMessage.render(req.system)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model.id)
+        w.field_bool("stream", true)
+        if req.max_tokens is .Some(mt) {
+            w.field_u64("max_tokens", mt)
+        }
+        if req.temperature is .Some(t) {
+            w.field_f64("temperature", t)
+        }
+        w.field_array("messages") { mut w =>
+            if !sys_text.is_empty() {
+                w.object { mut w =>
+                    w.field_str("role", "system")
+                    w.field_str("content", sys_text)
+                }
+            }
+            for m in clean_msgs {
+                match m {
+                    .User { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "user")
+                            let parts: Vec<str> = []
+                            for b in msg.content {
+                                if b is .Text { text, .. } { parts.push(text.clone()) }
+                            }
+                            w.field_str("content", join_strs(parts, ""))
+                        }
+                    }
+                    .Assistant { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "assistant")
+                            let txt_parts: Vec<str> = []
+                            let calls: Vec<(str, str, str)> = []
+                            for b in msg.content {
+                                match b {
+                                    .Text { text, .. } => txt_parts.push(text.clone())
+                                    .ToolCall { id, name, arguments_json, .. } => {
+                                        let norm_id = normalize_mistral_tool_call_id(id)
+                                        calls.push((norm_id, name.clone(), arguments_json.clone()))
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            w.field_str("content", join_strs(txt_parts, ""))
+                            if !calls.is_empty() {
+                                w.field_array("tool_calls") { mut w =>
+                                    for c in calls {
+                                        w.object { mut w =>
+                                            w.field_str("id", c.0)
+                                            w.field_str("type", "function")
+                                            w.field_object("function") { mut w =>
+                                                w.field_str("name", c.1)
+                                                w.field_str("arguments", c.2)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ToolResult { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "tool")
+                            w.field_str("tool_call_id", normalize_mistral_tool_call_id(msg.tool_call_id))
+                            w.field_str("name", msg.tool_name)
+                            let parts: Vec<str> = []
+                            for b in msg.content {
+                                if b is .Text { text, .. } { parts.push(text.clone()) }
+                            }
+                            w.field_str("content", join_strs(parts, "\n"))
+                        }
+                    }
+                }
+            }
+        }
+        if !req.tools.is_empty() {
+            w.field_array("tools") { mut w =>
+                for td in req.tools {
+                    w.object { mut w =>
+                        w.field_str("type", "function")
+                        w.field_object("function") { mut w =>
+                            w.field_str("name", td.name)
+                            w.field_str("description", td.description)
+                            write_raw_field(mut w, "parameters", td.parameters_schema_json)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+// ============================================================================
+// 7. Google Vertex AI & Google Gemini CLI (`google-vertex`, `google-gemini-cli`)
+// ============================================================================
+
+pub fn build_google_vertex_url(base_url: str, model_id: str) -> str {
+    join_url(base_url, "/models/$model_id:streamGenerateContent?alt=sse")
+}
+
+pub fn build_google_vertex_body(req: StreamRequest) -> str {
+    build_google_genai_body(req)
+}
+
+pub fn build_google_gemini_cli_url(base_url: str, model_id: str) -> str {
+    if base_url.ends_with(":streamGenerateContent") {
+        return "$base_url?alt=sse"
+    }
+    if base_url.contains("v1internal") || base_url.contains("cloudcode-pa") {
+        let trimmed = if base_url.ends_with("/") {
+            base_url[0u64..base_url.len() - 1u64]
+        } else {
+            base_url
+        }
+        if trimmed.ends_with("/v1internal") {
+            return "$trimmed:streamGenerateContent?alt=sse"
+        }
+        return "$trimmed/v1internal:streamGenerateContent?alt=sse"
+    }
+    join_url(base_url, "/models/$model_id:streamGenerateContent?alt=sse")
+}
+
+pub fn build_google_gemini_cli_body(req: StreamRequest) -> str {
+    let inner = build_google_genai_body(req)
+    if req.model.base_url.contains("v1internal") || req.model.base_url.contains("cloudcode-pa") {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("model", req.model.id)
+            write_raw_field(mut w, "request", inner)
+        }
+        return w.finish()
+    }
+    inner
+}
+
+// ============================================================================
+// 8. AWS Bedrock ConverseStream (`bedrock-converse-stream`)
+// ============================================================================
+
+pub fn build_bedrock_converse_url(base_url: str, model_id: str) -> str {
+    join_url(base_url, "/model/$model_id/converse-stream")
+}
+
+pub fn build_bedrock_converse_body(req: StreamRequest) -> str {
+    let clean_msgs = transform_messages(req.messages, req.model)
+    let sys_text = SystemMessage.render(req.system)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if !sys_text.is_empty() {
+            w.field_array("system") { mut w =>
+                w.object { mut w =>
+                    w.field_str("text", sys_text)
+                }
+            }
+        }
+        if req.max_tokens is .Some(_) || req.temperature is .Some(_) {
+            w.field_object("inferenceConfig") { mut w =>
+                if req.max_tokens is .Some(mt) {
+                    w.field_u64("maxTokens", mt)
+                }
+                if req.temperature is .Some(t) {
+                    w.field_f64("temperature", t)
+                }
+            }
+        }
+        w.field_array("messages") { mut w =>
+            for m in clean_msgs {
+                match m {
+                    .User { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "user")
+                            w.field_array("content") { mut w =>
+                                for b in msg.content {
+                                    match b {
+                                        .Text { text, .. } => {
+                                            w.object { mut w => w.field_str("text", text) }
+                                        }
+                                        .Image { data_base64, mime_type } => {
+                                            let fmt = if mime_type.contains("jpeg") || mime_type.contains("jpg") {
+                                                "jpeg"
+                                            } else if mime_type.contains("gif") {
+                                                "gif"
+                                            } else if mime_type.contains("webp") {
+                                                "webp"
+                                            } else {
+                                                "png"
+                                            }
+                                            w.object { mut w =>
+                                                w.field_object("image") { mut w =>
+                                                    w.field_str("format", fmt)
+                                                    w.field_object("source") { mut w =>
+                                                        w.field_str("bytes", data_base64)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Assistant { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "assistant")
+                            w.field_array("content") { mut w =>
+                                for b in msg.content {
+                                    match b {
+                                        .Text { text, .. } => {
+                                            w.object { mut w => w.field_str("text", text) }
+                                        }
+                                        .Thinking { thinking, thinking_signature, redacted } => {
+                                            if !redacted {
+                                                w.object { mut w =>
+                                                    w.field_object("reasoningContent") { mut w =>
+                                                        w.field_object("reasoningText") { mut w =>
+                                                            w.field_str("text", thinking)
+                                                            if thinking_signature is .Some(sig) {
+                                                                w.field_str("signature", sig)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .ToolCall { id, name, arguments_json, .. } => {
+                                            w.object { mut w =>
+                                                w.field_object("toolUse") { mut w =>
+                                                    w.field_str("toolUseId", id)
+                                                    w.field_str("name", name)
+                                                    write_raw_field(mut w, "input", arguments_json)
+                                                }
+                                            }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ToolResult { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "user")
+                            w.field_array("content") { mut w =>
+                                w.object { mut w =>
+                                    w.field_object("toolResult") { mut w =>
+                                        w.field_str("toolUseId", msg.tool_call_id)
+                                        w.field_str("status", if msg.is_error { "error" } else { "success" })
+                                        w.field_array("content") { mut w =>
+                                            for b in msg.content {
+                                                if b is .Text { text, .. } {
+                                                    w.object { mut w => w.field_str("text", text) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !req.tools.is_empty() {
+            w.field_object("toolConfig") { mut w =>
+                w.field_array("tools") { mut w =>
+                    for td in req.tools {
+                        w.object { mut w =>
+                            w.field_object("toolSpec") { mut w =>
+                                w.field_str("name", td.name)
+                                w.field_str("description", td.description)
+                                w.field_object("inputSchema") { mut w =>
+                                    write_raw_field(mut w, "json", td.parameters_schema_json)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+pub struct BedrockConverseAcc {
+    pub msg: AssistantMessage
+    /// Maps Bedrock `contentBlockIndex` -> `msg.content` index
+    pub block_map: Vec<(u64, u64)> = []
+}
+
+pub fn BedrockConverseAcc.new(model: Model) -> BedrockConverseAcc {
+    BedrockConverseAcc {
+        msg: AssistantMessage {
+            api: .BedrockConverseStream,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Stop,
+        },
+    }
+}
+
+priv fn bedrock_find_ci(acc: BedrockConverseAcc, api_idx: u64) -> Option<u64> {
+    for p in acc.block_map {
+        if p.0 == api_idx { return .Some(p.1) }
+    }
+    .None
+}
+
+/// Processes one Bedrock ConverseStream JSON/SSE event chunk (supports both envelope
+/// form `{"contentBlockDelta": {...}}` and flat event payloads).
+pub fn BedrockConverseAcc.feed(
+    mut acc: BedrockConverseAcc,
+    data: str,
+    model: Model,
+    mut events: Vec<AiEvent>
+) -> () {
+    let trimmed = data.trim()
+    if trimmed.is_empty() || trimmed == "[DONE]" { return }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes)
+    if c_kind(cur) != .Object { return }
+
+    // 1. contentBlockStart
+    let start_obj: Option<std.json.Cursor> = match obj_field(cur, "contentBlockStart") {
+        .Some(v) if c_kind(v) == .Object => .Some(v)
+        _ => if obj_field(cur, "start") is .Some(_) { .Some(cur) } else { .None }
+    }
+    if start_obj is .Some(so) {
+        let api_idx = if obj_field(so, "contentBlockIndex") is .Some(v) { c_u64(v) ?? 0u64 } else { 0u64 }
+        if obj_field(so, "start") is .Some(st) && c_kind(st) == .Object {
+            if obj_field(st, "toolUse") is .Some(tu) && c_kind(tu) == .Object {
+                let id = if obj_field(tu, "toolUseId") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let name = if obj_field(tu, "name") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let ci = acc.msg.content.len()
+                acc.block_map.push((api_idx, ci))
+                acc.msg.content.push(.ToolCall { id: id.clone(), name: name.clone(), arguments_json: "" })
+                events.push(.ToolCallStart { content_index: ci, id, name })
+            }
+        }
+    }
+
+    // 2. contentBlockDelta
+    let delta_obj: Option<std.json.Cursor> = match obj_field(cur, "contentBlockDelta") {
+        .Some(v) if c_kind(v) == .Object => .Some(v)
+        _ => if obj_field(cur, "delta") is .Some(_) { .Some(cur) } else { .None }
+    }
+    if delta_obj is .Some(dob) {
+        let api_idx = if obj_field(dob, "contentBlockIndex") is .Some(v) { c_u64(v) ?? 0u64 } else { 0u64 }
+        if obj_field(dob, "delta") is .Some(d) && c_kind(d) == .Object {
+            if obj_field(d, "text") is .Some(tv) {
+                if c_str(tv) is .Some(chunk) && !chunk.is_empty() {
+                    let ci = match bedrock_find_ci(acc, api_idx) {
+                        .Some(i) => i
+                        .None => {
+                            let i = acc.msg.content.len()
+                            acc.block_map.push((api_idx, i))
+                            acc.msg.content.push(.Text { text: "" })
+                            events.push(.TextStart { content_index: i })
+                            i
+                        }
+                    }
+                    append_text_block(mut acc.msg, ci, chunk)
+                    events.push(.TextDelta { content_index: ci, delta: chunk })
+                }
+            }
+            if obj_field(d, "reasoningContent") is .Some(rc) && c_kind(rc) == .Object {
+                let ci = match bedrock_find_ci(acc, api_idx) {
+                    .Some(i) => i
+                    .None => {
+                        let i = acc.msg.content.len()
+                        acc.block_map.push((api_idx, i))
+                        acc.msg.content.push(.Thinking { thinking: "" })
+                        events.push(.ThinkingStart { content_index: i })
+                        i
+                    }
+                }
+                if obj_field(rc, "text") is .Some(rtv) {
+                    if c_str(rtv) is .Some(chunk) && !chunk.is_empty() {
+                        append_thinking_block(mut acc.msg, ci, chunk)
+                        events.push(.ThinkingDelta { content_index: ci, delta: chunk })
+                    }
+                }
+                if obj_field(rc, "signature") is .Some(sv) {
+                    if c_str(sv) is .Some(sig) && !sig.is_empty() {
+                        append_sig_block(mut acc.msg, ci, sig)
+                    }
+                }
+            }
+            if obj_field(d, "toolUse") is .Some(tu) && c_kind(tu) == .Object {
+                if obj_field(tu, "input") is .Some(iv) {
+                    if c_str(iv) is .Some(chunk) && !chunk.is_empty() {
+                        if bedrock_find_ci(acc, api_idx) is .Some(ci) {
+                            append_tool_args_block(mut acc.msg, ci, chunk)
+                            events.push(.ToolCallDelta { content_index: ci, delta: chunk })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. contentBlockStop
+    let stop_obj: Option<std.json.Cursor> = match obj_field(cur, "contentBlockStop") {
+        .Some(v) if c_kind(v) == .Object => .Some(v)
+        _ => {
+            if obj_field(cur, "type") is .Some(tv) && (c_str(tv) ?? "") == "contentBlockStop" {
+                .Some(cur)
+            } else {
+                .None
+            }
+        }
+    }
+    if stop_obj is .Some(stb) {
+        let api_idx = if obj_field(stb, "contentBlockIndex") is .Some(v) { c_u64(v) ?? 0u64 } else { 0u64 }
+        if bedrock_find_ci(acc, api_idx) is .Some(ci) {
+            match acc.msg.content[ci] {
+                .Text { text, .. } => events.push(.TextEnd { content_index: ci, text: text.clone() })
+                .Thinking { thinking, .. } => events.push(.ThinkingEnd { content_index: ci, thinking: thinking.clone() })
+                .ToolCall { id, name, arguments_json, .. } => {
+                    events.push(.ToolCallEnd {
+                        content_index: ci,
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_json: arguments_json.clone(),
+                    })
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // 4. messageStop
+    let mstop_obj: Option<std.json.Cursor> = match obj_field(cur, "messageStop") {
+        .Some(v) if c_kind(v) == .Object => .Some(v)
+        _ => if obj_field(cur, "stopReason") is .Some(_) { .Some(cur) } else { .None }
+    }
+    if mstop_obj is .Some(ms) {
+        if obj_field(ms, "stopReason") is .Some(sv) {
+            if c_str(sv) is .Some(sr) && !sr.is_empty() {
+                acc.msg.stop_reason = StopReason.parse(sr)
+            }
+        }
+    }
+
+    // 5. metadata (usage)
+    let meta_obj: Option<std.json.Cursor> = match obj_field(cur, "metadata") {
+        .Some(v) if c_kind(v) == .Object => .Some(v)
+        _ => if obj_field(cur, "usage") is .Some(_) { .Some(cur) } else { .None }
+    }
+    if meta_obj is .Some(mo) {
+        if obj_field(mo, "usage") is .Some(uv) && c_kind(uv) == .Object {
+            if obj_field(uv, "inputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.input = n } }
+            if obj_field(uv, "outputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.output = n } }
+            if obj_field(uv, "totalTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.total_tokens = n } }
+            if obj_field(uv, "cacheReadInputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.cache_read = n } }
+            if obj_field(uv, "cacheWriteInputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.cache_write = n } }
+            if acc.msg.usage.total_tokens == 0u64 {
+                acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
+            }
+            acc.msg.usage.cost = calculate_cost(model, acc.msg.usage)
+        }
+    }
+}
+
+pub fn BedrockConverseAcc.finish(mut acc: BedrockConverseAcc, mut events: Vec<AiEvent>) -> AssistantMessage {
+    let has_tools = false
+    for b in acc.msg.content {
+        if b is .ToolCall { .. } { has_tools = true }
+    }
+    if has_tools && acc.msg.stop_reason == .Stop {
+        acc.msg.stop_reason = .ToolUse
+    }
+    if acc.msg.usage.total_tokens == 0u64 {
+        acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
+    }
+    events.push(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    acc.msg.clone()
+}
+
+// ============================================================================
+// 9. Unified Request Dispatchers (All 11 `KnownApi` Variants — Zero UnsupportedApi)
+// ============================================================================
+
+/// Builds the wire endpoint URL for any of the 11 `KnownApi` variants.
+pub fn build_request_url(req: StreamRequest) -> str {
+    match req.model.api {
+        .OpenAiCompletions | .MistralConversations => join_url(req.model.base_url, "/chat/completions")
+        .OpenAiResponses | .OpenAiCodexResponses => join_url(req.model.base_url, "/responses")
+        .AzureOpenAiResponses => build_azure_openai_responses_url(req.model.base_url)
+        .AnthropicMessages => join_url(req.model.base_url, "/v1/messages")
+        .GoogleGenerativeAi => {
+            let key = req.api_key ?? ""
+            let base = join_url(req.model.base_url, "/models/${req.model.id}:streamGenerateContent?alt=sse")
+            if key.is_empty() { base } else { "$base&key=$key" }
+        }
+        .GoogleVertex => build_google_vertex_url(req.model.base_url, req.model.id)
+        .GoogleGeminiCli => build_google_gemini_cli_url(req.model.base_url, req.model.id)
+        .BedrockConverseStream => build_bedrock_converse_url(req.model.base_url, req.model.id)
+        .Custom => {
+            if req.model.base_url.ends_with("/chat/completions") || req.model.base_url.ends_with("/responses") {
+                req.model.base_url.clone()
+            } else {
+                join_url(req.model.base_url, "/chat/completions")
+            }
+        }
+    }
+}
+
+/// Builds the serialized JSON request body for any of the 11 `KnownApi` variants.
+pub fn build_request_body(req: StreamRequest) -> str {
+    match req.model.api {
+        .OpenAiCompletions | .Custom => build_openai_completions_body(req)
+        .MistralConversations => build_mistral_conversations_body(req)
+        .OpenAiResponses | .OpenAiCodexResponses => build_openai_responses_body(req)
+        .AzureOpenAiResponses => build_azure_openai_responses_body(req)
+        .AnthropicMessages => build_anthropic_messages_body(req)
+        .GoogleGenerativeAi => build_google_genai_body(req)
+        .GoogleVertex => build_google_vertex_body(req)
+        .GoogleGeminiCli => build_google_gemini_cli_body(req)
+        .BedrockConverseStream => build_bedrock_converse_body(req)
+    }
+}
+
+/// Builds provider-specific authentication headers for any of the 11 `KnownApi` variants.
+pub fn build_auth_headers(req: StreamRequest) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(key) = req.api_key else { return out }
+    if key.is_empty() { return out }
+    match req.model.api {
+        .AnthropicMessages => {
+            out.push(("x-api-key", key.clone()))
+            out.push(("anthropic-version", "2023-06-01"))
+        }
+        .AzureOpenAiResponses => {
+            out.push(("api-key", key.clone()))
+        }
+        .GoogleGenerativeAi => ()
+        .OpenAiCompletions
+        | .OpenAiResponses
+        | .OpenAiCodexResponses
+        | .MistralConversations
+        | .GoogleVertex
+        | .GoogleGeminiCli
+        | .BedrockConverseStream
+        | .Custom => {
+            out.push(("Authorization", "Bearer $key"))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 10. Production `HttpTransport` layer (`http.HttpStream` + `OpenSslTls` + `SseParser`)
+// ============================================================================
+
+priv fn emit_one(sink: std.sync.Sink<AiEvent>, ev: AiEvent) -> () needs { AiStreamObserver } {
+    AiStreamObserver.on_ai_event(ev)
+    let _ = sink.try_send(ev.clone())
+}
+
+priv fn emit_events(sink: std.sync.Sink<AiEvent>, events: Vec<AiEvent>) -> () needs { AiStreamObserver } {
     for ev in events {
-        let _ = sink.try_send(ev.clone())
+        emit_one(sink, ev)
+    }
+}
+
+priv fn run_http_stream(
+    req: StreamRequest,
+    sink: std.sync.Sink<AiEvent>
+) -> AssistantMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AiStreamObserver }
+    fails { AiError }
+{
+    let url = build_request_url(req)
+    let body = build_request_body(req)
+
+    let hreq = http.ClientRequest.post(url).with_json_body(body)
+    hreq = (try hreq.with_header("Accept", "text/event-stream")).ok() ?? fail .Protocol { detail: "invalid Accept header" }
+    for h in req.model.headers {
+        hreq = (try hreq.with_header(h.0, h.1)).ok() ?? fail .Protocol { detail: "invalid custom header" }
+    }
+    for ah in build_auth_headers(req) {
+        hreq = (try hreq.with_header(ah.0, ah.1)).ok() ?? fail .Protocol { detail: "invalid auth header" }
+    }
+
+    let cfg = http.StreamConfig {
+        allow_http: req.allow_http || req.model.base_url.starts_with("http://")
+        allow_private_ips: req.allow_private_ips
+            || req.model.base_url.contains("127.0.0.1")
+            || req.model.base_url.contains("localhost")
+    }
+    let .Ok(stream) = try http.HttpStream.open(hreq, cfg) else {
+        fail .Network { detail: "failed to open HTTP stream to $url" }
+    }
+    defer http.HttpStream.close(move stream)
+
+    let status = stream.status()
+    if status < 200u16 || status >= 300u16 {
+        let err_body = (try stream.read_all_text()).ok() ?? ""
+        fail .HttpStatus { status, body: err_body }
+    }
+
+    let parser = http.SseParser.new()
+    match req.model.api {
+        .OpenAiCompletions | .MistralConversations | .Custom => {
+            let acc = OpenAiCompletionsAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
+        }
+        .AnthropicMessages => {
+            let acc = AnthropicAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+            acc.msg
+        }
+        .OpenAiResponses | .OpenAiCodexResponses | .AzureOpenAiResponses => {
+            let acc = OpenAiResponsesAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            if acc.text_idx is .Some(ti) {
+                if acc.msg.content[ti] is .Text { text, .. } {
+                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
+                }
+            }
+            for p in acc.item_map {
+                if acc.msg.content[p.1] is .ToolCall { id, name, arguments_json, .. } {
+                    emit_one(sink, .ToolCallEnd {
+                        content_index: p.1,
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_json: arguments_json.clone(),
+                    })
+                }
+            }
+            if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
+                acc.msg.stop_reason = .ToolUse
+            }
+            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+            acc.msg
+        }
+        .GoogleGenerativeAi | .GoogleVertex | .GoogleGeminiCli => {
+            let acc = GoogleGenAiAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            if acc.text_idx is .Some(ti) {
+                if acc.msg.content[ti] is .Text { text, .. } {
+                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
+                }
+            }
+            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+            acc.msg
+        }
+        .BedrockConverseStream => {
+            let acc = BedrockConverseAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
+        }
     }
 }
 
@@ -1019,164 +1780,27 @@ pub layer HttpTransport: LlmTransport
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
     fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
-        let url = match req.model.api {
-            .OpenAiCompletions => join_url(req.model.base_url, "/chat/completions")
-            .OpenAiResponses | .OpenAiCodexResponses => join_url(req.model.base_url, "/responses")
-            .AnthropicMessages => join_url(req.model.base_url, "/v1/messages")
-            .GoogleGenerativeAi => {
-                let key = req.api_key ?? ""
-                let base = join_url(req.model.base_url, "/models/${req.model.id}:streamGenerateContent?alt=sse")
-                if key.is_empty() { base } else { "$base&key=$key" }
-            }
-            other => fail .UnsupportedApi { api: KnownApi.as_str(other) }
+        provide { NoopAiObserver } {
+            run_http_stream(req, sink)?
         }
-        let body = match req.model.api {
-            .OpenAiCompletions => build_openai_completions_body(req)
-            .OpenAiResponses | .OpenAiCodexResponses => build_openai_responses_body(req)
-            .AnthropicMessages => build_anthropic_messages_body(req)
-            .GoogleGenerativeAi => build_google_genai_body(req)
-            other => fail .UnsupportedApi { api: KnownApi.as_str(other) }
-        }
+    }
 
-        let hreq = http.ClientRequest.post(url).with_json_body(body)
-        hreq = (try hreq.with_header("Accept", "text/event-stream")).ok() ?? fail .Protocol { detail: "invalid Accept header" }
-        for h in req.model.headers {
-            hreq = (try hreq.with_header(h.0, h.1)).ok() ?? fail .Protocol { detail: "invalid custom header" }
-        }
-        if req.api_key is .Some(key) && !key.is_empty() {
-            match req.model.api {
-                .AnthropicMessages => {
-                    hreq = (try hreq.with_header("x-api-key", key)).ok() ?? fail .Protocol { detail: "invalid x-api-key header" }
-                    hreq = (try hreq.with_header("anthropic-version", "2023-06-01")).ok() ?? fail .Protocol { detail: "invalid anthropic-version header" }
-                }
-                .GoogleGenerativeAi => ()
-                _ => {
-                    hreq = (try hreq.with_bearer(key)).ok() ?? fail .Protocol { detail: "invalid bearer header" }
-                }
-            }
-        }
+    fn streams_live_to_observer() -> bool {
+        false
+    }
+}
 
-        let cfg = http.StreamConfig {
-            allow_http: req.allow_http || req.model.base_url.starts_with("http://")
-            allow_private_ips: req.allow_private_ips
-                || req.model.base_url.contains("127.0.0.1")
-                || req.model.base_url.contains("localhost")
-        }
-        let .Ok(stream) = try http.HttpStream.open(hreq, cfg) else {
-            fail .Network { detail: "failed to open HTTP stream to $url" }
-        }
-        defer http.HttpStream.close(move stream)
+/// Production live-observed `LlmTransport` executing real HTTPS/HTTP SSE requests over
+/// `http.HttpStream` + `bloodpie.pi_sys.OpenSslTls` and forwarding every `AiEvent` inline
+/// to `AiStreamObserver` with 0 ms buffering lag.
+pub layer ObservedHttpTransport: LlmTransport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AiStreamObserver }
+{
+    fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
+        run_http_stream(req, sink)?
+    }
 
-        let status = stream.status()
-        if status < 200u16 || status >= 300u16 {
-            let err_body = (try stream.read_all_text()).ok() ?? ""
-            fail .HttpStatus { status, body: err_body }
-        }
-
-        let parser = http.SseParser.new()
-        match req.model.api {
-            .OpenAiCompletions => {
-                let acc = OpenAiCompletionsAcc.new(req.model)
-                let _ = sink.try_send(.Start { partial: acc.msg.clone() })
-                loop {
-                    let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
-                        fail .Network { detail: "SSE read error" }
-                    }
-                    match ev_opt {
-                        .Some(ev) => {
-                            let batch: Vec<AiEvent> = []
-                            acc.feed(ev.data, req.model, mut batch)
-                            emit_events(sink, batch)
-                        }
-                        .None => break
-                    }
-                }
-                let final_ev: Vec<AiEvent> = []
-                let final_msg = acc.finish(mut final_ev)
-                emit_events(sink, final_ev)
-                final_msg
-            }
-            .AnthropicMessages => {
-                let acc = AnthropicAcc.new(req.model)
-                let _ = sink.try_send(.Start { partial: acc.msg.clone() })
-                loop {
-                    let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
-                        fail .Network { detail: "SSE read error" }
-                    }
-                    match ev_opt {
-                        .Some(ev) => {
-                            let batch: Vec<AiEvent> = []
-                            acc.feed(ev.data, req.model, mut batch)
-                            emit_events(sink, batch)
-                        }
-                        .None => break
-                    }
-                }
-                let _ = sink.try_send(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-                acc.msg
-            }
-            .OpenAiResponses | .OpenAiCodexResponses => {
-                let acc = OpenAiResponsesAcc.new(req.model)
-                let _ = sink.try_send(.Start { partial: acc.msg.clone() })
-                loop {
-                    let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
-                        fail .Network { detail: "SSE read error" }
-                    }
-                    match ev_opt {
-                        .Some(ev) => {
-                            let batch: Vec<AiEvent> = []
-                            acc.feed(ev.data, req.model, mut batch)
-                            emit_events(sink, batch)
-                        }
-                        .None => break
-                    }
-                }
-                if acc.text_idx is .Some(ti) {
-                    if acc.msg.content[ti] is .Text { text, .. } {
-                        let _ = sink.try_send(.TextEnd { content_index: ti, text: text.clone() })
-                    }
-                }
-                for p in acc.item_map {
-                    if acc.msg.content[p.1] is .ToolCall { id, name, arguments_json, .. } {
-                        let _ = sink.try_send(.ToolCallEnd {
-                            content_index: p.1,
-                            id: id.clone(),
-                            name: name.clone(),
-                            arguments_json: arguments_json.clone(),
-                        })
-                    }
-                }
-                if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
-                    acc.msg.stop_reason = .ToolUse
-                }
-                let _ = sink.try_send(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-                acc.msg
-            }
-            .GoogleGenerativeAi => {
-                let acc = GoogleGenAiAcc.new(req.model)
-                let _ = sink.try_send(.Start { partial: acc.msg.clone() })
-                loop {
-                    let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
-                        fail .Network { detail: "SSE read error" }
-                    }
-                    match ev_opt {
-                        .Some(ev) => {
-                            let batch: Vec<AiEvent> = []
-                            acc.feed(ev.data, req.model, mut batch)
-                            emit_events(sink, batch)
-                        }
-                        .None => break
-                    }
-                }
-                if acc.text_idx is .Some(ti) {
-                    if acc.msg.content[ti] is .Text { text, .. } {
-                        let _ = sink.try_send(.TextEnd { content_index: ti, text: text.clone() })
-                    }
-                }
-                let _ = sink.try_send(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-                acc.msg
-            }
-            other => fail .UnsupportedApi { api: KnownApi.as_str(other) }
-        }
+    fn streams_live_to_observer() -> bool {
+        true
     }
 }

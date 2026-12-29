@@ -1,15 +1,20 @@
 /// Entry point for `pi-blood` (`bloodpie.pi_cli.main`):
 /// Wires OpenSSL TLS (`bloodpie.pi_sys.OpenSslTls`), DNS (`http.DnsLookup`),
-/// streaming LLM HTTP transport (`bloodpie.pi_ai.HttpTransport`), local tools
-/// (`bloodpie.pi_tools.LocalToolExecutor` -> `bloodpie.pi_core.ToolRunner`),
-/// `SessionEngine`, external CLI drivers (`claude`/`agy`/`codex`), and `pi_tui`.
+/// live-observed streaming LLM HTTP transport (`bloodpie.pi_ai.ObservedHttpTransport`),
+/// local tools + MCP (`mcp__<server>__<tool>`) + QuickJS-NG `code_mode`
+/// (`LocalToolRunnerAdapter`), durable SQLite WAL persistence (`--durable`),
+/// `SessionEngine`, external CLI drivers (`claude`/`agy`/`codex`), and live `pi_tui`.
 namespace bloodpie.pi_cli
 
-/// Adapts `bloodpie.pi_tools.ToolExecutor` (cwd + timeout-aware) to `bloodpie.pi_core.ToolRunner`.
+/// Adapts `bloodpie.pi_tools.ToolExecutor` (cwd + timeout-aware) + `ExtendedToolDispatch`
+/// (MCP tools + QuickJS-NG `code_mode`) to `bloodpie.pi_core.ToolRunner`.
 pub layer LocalToolRunnerAdapter(cwd: str, timeout_ms: u64): bloodpie.pi_core.ToolRunner
-    needs { bloodpie.pi_tools.ToolExecutor }
+    needs { bloodpie.pi_tools.ToolExecutor, ExtendedToolDispatch }
 {
     fn execute(name: str, args_json: str) -> bloodpie.pi_core.ToolDispatchResult {
+        if ExtendedToolDispatch.try_execute(name, args_json) is .Some(res) {
+            return res
+        }
         let outcome = bloodpie.pi_tools.ToolExecutor.execute(name, args_json, cwd, timeout_ms)
         bloodpie.pi_core.ToolDispatchResult {
             content: outcome.content,
@@ -33,6 +38,126 @@ priv fn write_stdout_str(text: str) -> () needs { std.sys.Stdio } {
 priv fn now_timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
 }
+
+// ============================================================================
+// Live Real-Time Streaming Observers (`-p`, `--mode json`, `--mode rpc`, `--mode tui`)
+// ============================================================================
+
+/// Tracks incremental stdout emission state during live `-p` text streaming.
+@derive(Copy)
+pub struct LiveTextState {
+    pub wrote_any: bool = false
+    pub ends_with_nl: bool = false
+}
+
+/// Streams text deltas directly to stdout with 0 ms buffering lag and forwards
+/// every event to `DurableSink`.
+pub layer LiveTextObserver(
+    state: std.sync.Shared<std.sync.Mutex<LiveTextState>>
+): bloodpie.pi_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: bloodpie.pi_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        if ev is .MessageUpdate { event } {
+            if event is .TextDelta { delta, .. } && !delta.is_empty() {
+                write_stdout_str(delta)
+                state.with_mutex { mut s =>
+                    s.wrote_any = true
+                    s.ends_with_nl = delta.ends_with("\n")
+                }
+            }
+        }
+    }
+}
+
+/// Immediately flushes every `SessionEvent` as a `partial`-stripped NDJSON line to stdout
+/// and forwards every event to `DurableSink` (used by `--mode json` and `--mode rpc`).
+pub layer LiveJsonObserver: bloodpie.pi_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: bloodpie.pi_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        write_stdout_line(encode_session_event_json(ev))
+    }
+}
+
+priv fn apply_single_session_event_to_tui(
+    mut st: bloodpie.pi_tui.TuiState,
+    ev: bloodpie.pi_core.SessionEvent
+) -> bool {
+    match ev {
+        .MessageUpdate { event } => {
+            st.apply_ai_event(event)
+            true
+        }
+        .ToolExecutionStart { .. } => {
+            st.status = .RunningTool
+            true
+        }
+        .ToolExecutionEnd { tool_call_id, result, .. } => {
+            let parts: Vec<str> = []
+            for b in result.content {
+                if b is .Text { text, .. } { parts.push(text.clone()) }
+            }
+            let out_txt = bloodpie.pi_ai.join_strs(parts, "")
+            st.complete_tool_card(tool_call_id, out_txt, result.is_error)
+            true
+        }
+        .TurnEnd { message, .. } => {
+            st.usage.input = st.usage.input + message.usage.input
+            st.usage.output = st.usage.output + message.usage.output
+            st.usage.cache_read = st.usage.cache_read + message.usage.cache_read
+            st.usage.cache_write = st.usage.cache_write + message.usage.cache_write
+            st.usage.total_tokens = st.usage.total_tokens + message.usage.total_tokens
+            st.usage.cost.total = st.usage.cost.total + message.usage.cost.total
+            true
+        }
+        .CompactionEnd { summary, .. } => {
+            st.push_notice("Compacted session: $summary", false)
+            true
+        }
+        .AgentEnd { .. } => {
+            st.status = .Idle
+            true
+        }
+        _ => false
+    }
+}
+
+/// Real-time TUI observer: applies every streaming token delta & tool card update
+/// to `TuiSession` and repaints immediately with 0 ms buffering lag.
+pub layer LiveTuiObserver(
+    tui_box: std.sync.Shared<std.sync.Mutex<bloodpie.pi_tui.TuiSession>>
+): bloodpie.pi_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: bloodpie.pi_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        let bytes_to_write: Vec<u8> = tui_box.with_mutex { mut sess =>
+            if apply_single_session_event_to_tui(mut sess.state, ev) {
+                let _ = sess.paint()
+                if !sess.out_buf.is_empty() {
+                    let out: Vec<u8> = []
+                    let v = sess.out_buf.view_of()
+                    for i in 0..v.len() { out.push(v[i]) }
+                    out
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+        }
+        if !bytes_to_write.is_empty() {
+            let _ = (try std.sys.Stdio.write_out(bytes_to_write[0..bytes_to_write.len()])).ok()
+        }
+    }
+}
+
+// ============================================================================
+// External CLI Drivers (`claude` / `agy` / `codex`)
+// ============================================================================
 
 priv fn format_driver_error(err: bloodpie.pi_drivers.DriverError) -> str {
     match err {
@@ -241,36 +366,44 @@ priv fn run_external_driver(
     }
 }
 
-priv fn apply_session_events_to_tui(
-    mut st: bloodpie.pi_tui.TuiState,
-    events: Vec<bloodpie.pi_core.SessionEvent>,
-    total_usage: bloodpie.pi_ai.Usage
-) -> () {
-    for ev in events {
-        match ev {
-            .MessageUpdate { event } => st.apply_ai_event(event)
-            .ToolExecutionEnd { tool_call_id, result, .. } => {
-                let parts: Vec<str> = []
-                for b in result.content {
-                    if b is .Text { text, .. } { parts.push(text.clone()) }
-                }
-                let out_txt = bloodpie.pi_ai.join_strs(parts, "")
-                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
-            }
-            .CompactionEnd { summary, .. } => {
-                st.push_notice("Compacted session: $summary", false)
-            }
-            .AgentEnd { .. } => {
-                st.status = .Idle
-            }
-            _ => ()
+// ============================================================================
+// Interactive Live-Streaming TUI (`--mode tui`)
+// ============================================================================
+
+priv fn parse_model_slash_arg(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let slash_opt: Option<u64> = try trimmed.find("/")
+    match slash_opt {
+        .Some(idx) if idx > 0u64 && idx + 1u64 < trimmed.len() => {
+            (trimmed[0u64..idx].clone(), trimmed[idx + 1u64..trimmed.len()].clone())
+        }
+        _ => ("", trimmed)
+    }
+}
+
+priv fn paint_tui_box(
+    tui_box: std.sync.Shared<std.sync.Mutex<bloodpie.pi_tui.TuiSession>>
+) -> () needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = tui_box.with_mutex { mut sess =>
+        let _ = sess.paint()
+        if !sess.out_buf.is_empty() {
+            let out: Vec<u8> = []
+            let v = sess.out_buf.view_of()
+            for i in 0..v.len() { out.push(v[i]) }
+            out
+        } else {
+            []
         }
     }
-    st.usage = total_usage
+    if !bytes.is_empty() {
+        let _ = (try std.sys.Stdio.write_out(bytes[0..bytes.len()])).ok()
+    }
 }
 
 priv fn run_tui_interactive(
     mut eng: bloodpie.pi_core.SessionEngine,
+    catalog: bloodpie.pi_ai.ModelsCatalog,
+    auth_creds: Vec<bloodpie.pi_ai.AuthCredential>,
     cwd: str,
     initial_prompt: Option<str>
 ) -> u8
@@ -278,9 +411,15 @@ priv fn run_tui_interactive(
         std.sys.Stdio,
         std.sys.Tty,
         std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
         std.sys.Clock,
-        bloodpie.pi_ai.LlmTransport,
-        bloodpie.pi_core.ToolRunner
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        bloodpie.pi_core.ToolRunner,
+        DurableSink
     }
 {
     let st = bloodpie.pi_tui.TuiState.new(eng.config.model.id, eng.config.model.provider, cwd)
@@ -305,125 +444,419 @@ priv fn run_tui_interactive(
     }
     defer { let _ = try std.sys.Tty.restore(stdin_fd, orig_mode) }
 
-    let sess = bloodpie.pi_tui.TuiSession.new(move st, init_w, init_h)
-    let enter_seq = sess.renderer.enter_sequence()
+    let init_sess = bloodpie.pi_tui.TuiSession.new(move st, init_w, init_h)
+    let enter_seq = init_sess.renderer.enter_sequence()
     let _ = (try std.sys.Stdio.write_out(enter_seq.view_of())).ok()
+    let tui_box = std.sync.Shared.new_mutex(init_sess)
     defer {
-        let leave_seq = sess.renderer.leave_sequence()
-        let _ = (try std.sys.Stdio.write_out(leave_seq.view_of())).ok()
-    }
-
-    if initial_prompt is .Some(p) && !p.is_empty() {
-        sess.state.push_user_message(p)
-        let evs: Vec<bloodpie.pi_core.SessionEvent> = []
-        match try eng.prompt(p, now_timestamp(), mut evs) {
-            .Ok(_) => apply_session_events_to_tui(mut sess.state, evs, eng.total_usage)
-            .Err(err) => sess.state.push_notice(format_engine_error(err), true)
+        let leave_bytes: Vec<u8> = tui_box.with_mutex { sess =>
+            let ls = sess.renderer.leave_sequence()
+            let out: Vec<u8> = []
+            let v = ls.view_of()
+            for i in 0..v.len() { out.push(v[i]) }
+            out
         }
+        if !leave_bytes.is_empty() {
+            let _ = (try std.sys.Stdio.write_out(leave_bytes[0..leave_bytes.len()])).ok()
+        }
+        std.sync.Shared.release_mutex(move tui_box)
     }
 
-    let _ = sess.paint()
-    if !sess.out_buf.is_empty() {
-        let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
-    }
+    let session_counter: u64 = 1u64
 
-    let read_buf = std.bytes.Bytes.with_capacity(4096u64)
-    let running = true
-    while running {
-        read_buf.clear()
-        let got_res = try std.sys.Stdio.read_in(mut read_buf)
-        let .Ok(got) = got_res else { break }
-        if got == 0u64 { break }
-        let actions = sess.feed_bytes(read_buf.view_of())
-        let needs_paint = false
-        for act in actions {
-            match act {
-                .Quit => {
-                    running = false
-                    break
-                }
-                .Abort => {
-                    if sess.state.status != .Idle {
+    provide {
+        LiveTuiObserver(tui_box),
+        bloodpie.pi_core.ForwardAiToSessionObserver,
+        bloodpie.pi_ai.ObservedHttpTransport
+    } {
+        if initial_prompt is .Some(p) && !p.is_empty() {
+            tui_box.with_mutex { mut sess =>
+                sess.state.push_user_message(p)
+                sess.state.status = .Streaming
+            }
+            paint_tui_box(tui_box)
+            let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+            match try eng.prompt_live(p, now_timestamp(), mut evs) {
+                .Ok(_) => {
+                    tui_box.with_mutex { mut sess =>
+                        sess.state.usage = eng.total_usage
                         sess.state.status = .Idle
-                        sess.state.status_message = "aborted"
-                        needs_paint = true
-                    } else {
-                        running = false
-                        break
                     }
                 }
-                .Submit { text } => {
-                    let trimmed = text.trim()
-                    if trimmed == "/quit" || trimmed == "/exit" {
-                        running = false
-                        break
+                .Err(err) => {
+                    tui_box.with_mutex { mut sess =>
+                        sess.state.status = .Error
+                        sess.state.push_notice(format_engine_error(err), true)
                     }
-                    if trimmed == "/help" {
-                        sess.state.push_notice("Commands: /help /compact /clear /thinking <level> /quit", false)
-                        needs_paint = true
-                        continue
-                    }
-                    if trimmed == "/clear" {
-                        sess.state.transcript = []
-                        sess.state.status_message = "cleared"
-                        needs_paint = true
-                        continue
-                    }
-                    if trimmed == "/compact" {
-                        let evs: Vec<bloodpie.pi_core.SessionEvent> = []
-                        match try eng.compact(now_timestamp(), 4u64, mut evs) {
-                            .Ok(summary) => sess.state.push_notice("Compacted: $summary", false)
-                            .Err(err) => sess.state.push_notice(format_engine_error(err), true)
-                        }
-                        needs_paint = true
-                        continue
-                    }
-                    if trimmed.starts_with("/thinking ") {
-                        let lvl_str = trimmed[10u64..trimmed.len()].trim()
-                        if bloodpie.pi_ai.ThinkingLevel.parse(lvl_str) is .Some(lvl) {
-                            eng.config.thinking = lvl
-                            sess.state.thinking = lvl
-                            sess.state.push_notice("Thinking level set to ${bloodpie.pi_ai.ThinkingLevel.as_str(lvl)}", false)
-                        } else {
-                            sess.state.push_notice("Invalid thinking level: $lvl_str", true)
-                        }
-                        needs_paint = true
-                        continue
-                    }
-                    sess.state.push_user_message(text)
-                    sess.state.status = .Streaming
-                    let _ = sess.paint()
-                    if !sess.out_buf.is_empty() {
-                        let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
-                    }
-                    let evs: Vec<bloodpie.pi_core.SessionEvent> = []
-                    match try eng.prompt(text, now_timestamp(), mut evs) {
-                        .Ok(_) => apply_session_events_to_tui(mut sess.state, evs, eng.total_usage)
-                        .Err(err) => {
-                            sess.state.status = .Error
-                            sess.state.push_notice(format_engine_error(err), true)
-                        }
-                    }
-                    needs_paint = true
                 }
-                .Changed => needs_paint = true
-                _ => ()
             }
         }
-        if running && needs_paint {
-            if (try std.sys.Tty.winsize(stdout_fd)) is .Ok(ws) {
-                if ws.cols > 0u16 && ws.rows > 0u16 {
-                    sess.width = ws.cols
-                    sess.height = ws.rows
+
+        paint_tui_box(tui_box)
+
+        let read_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let running = true
+        while running {
+            read_buf.clear()
+            let got_res = try std.sys.Stdio.read_in(mut read_buf)
+            let .Ok(got) = got_res else { break }
+            if got == 0u64 { break }
+            let actions = tui_box.with_mutex { mut sess =>
+                sess.feed_bytes(read_buf.view_of())
+            }
+            let needs_paint = false
+            for act in actions {
+                match act {
+                    .Quit => {
+                        running = false
+                        break
+                    }
+                    .Abort => {
+                        let was_idle = tui_box.with_mutex { mut sess =>
+                            if sess.state.status != .Idle {
+                                sess.state.status = .Idle
+                                sess.state.status_message = "aborted"
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        if was_idle {
+                            running = false
+                            break
+                        }
+                        needs_paint = true
+                    }
+                    .Submit { text } => {
+                        let trimmed = text.trim()
+                        if trimmed == "/quit" || trimmed == "/exit" {
+                            running = false
+                            break
+                        }
+                        if trimmed == "/help" {
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.push_notice(
+                                    "Commands: /model [provider/]<id> | /thinking <level> | /compact | /new | /clear | /help | /quit",
+                                    false
+                                )
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed == "/clear" {
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.transcript = []
+                                sess.state.status_message = "cleared"
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed == "/new" {
+                            session_counter = session_counter + 1u64
+                            let next_id = "sess-$session_counter"
+                            eng.store = bloodpie.pi_core.SessionStore.in_memory(next_id, cwd, now_timestamp())
+                            eng.total_usage = bloodpie.pi_ai.Usage {}
+                            let _ = eng.clear_queues()
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.transcript = []
+                                sess.state.usage = bloodpie.pi_ai.Usage {}
+                                sess.state.status = .Idle
+                                sess.state.status_message = "new session $next_id"
+                                sess.state.push_notice("Started new session: $next_id", false)
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed == "/model" {
+                            let cur_prov = eng.config.model.provider.clone()
+                            let cur_id = eng.config.model.id.clone()
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.push_notice("Current model: $cur_prov/$cur_id", false)
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed.starts_with("/model ") {
+                            let raw_spec = trimmed[7u64..trimmed.len()].trim()
+                            let (prov, mid) = parse_model_slash_arg(raw_spec)
+                            if mid.is_empty() {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice("Usage: /model [provider/]<model_id>", true)
+                                }
+                            } else {
+                                let (next_model, next_key) = resolve_model_in_session(
+                                    catalog,
+                                    auth_creds,
+                                    prov,
+                                    mid,
+                                    eng.config.model,
+                                    eng.config.api_key
+                                )
+                                eng.config.model = next_model.clone()
+                                eng.config.api_key = next_key
+                                let _ = (try eng.store.append(now_timestamp(), .ModelChange {
+                                    provider: next_model.provider.clone(),
+                                    model_id: next_model.id.clone(),
+                                })).ok()
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.model_name = next_model.id.clone()
+                                    sess.state.provider = next_model.provider.clone()
+                                    sess.state.context_window = next_model.context_window
+                                    sess.state.push_notice("Switched model to ${next_model.provider}/${next_model.id}", false)
+                                }
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed == "/compact" {
+                            let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+                            match try eng.compact_with_llm_live(now_timestamp(), 4u64, mut evs) {
+                                .Ok(_) => {
+                                    tui_box.with_mutex { mut sess =>
+                                        sess.state.usage = eng.total_usage
+                                    }
+                                }
+                                .Err(err) => {
+                                    tui_box.with_mutex { mut sess =>
+                                        sess.state.push_notice(format_engine_error(err), true)
+                                    }
+                                }
+                            }
+                            needs_paint = true
+                            continue
+                        }
+                        if trimmed.starts_with("/thinking ") {
+                            let lvl_str = trimmed[10u64..trimmed.len()].trim()
+                            if bloodpie.pi_ai.ThinkingLevel.parse(lvl_str) is .Some(lvl) {
+                                eng.config.thinking = lvl
+                                let _ = (try eng.store.append(now_timestamp(), .ThinkingLevelChange {
+                                    thinking_level: lvl,
+                                })).ok()
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.thinking = lvl
+                                    sess.state.push_notice("Thinking level set to ${bloodpie.pi_ai.ThinkingLevel.as_str(lvl)}", false)
+                                }
+                            } else {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice("Invalid thinking level: $lvl_str", true)
+                                }
+                            }
+                            needs_paint = true
+                            continue
+                        }
+
+                        tui_box.with_mutex { mut sess =>
+                            sess.state.push_user_message(text)
+                            sess.state.status = .Streaming
+                        }
+                        paint_tui_box(tui_box)
+
+                        let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+                        match try eng.prompt_live(text, now_timestamp(), mut evs) {
+                            .Ok(_) => {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.usage = eng.total_usage
+                                    sess.state.status = .Idle
+                                }
+                            }
+                            .Err(err) => {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.status = .Error
+                                    sess.state.push_notice(format_engine_error(err), true)
+                                }
+                            }
+                        }
+                        needs_paint = true
+                    }
+                    .Changed => needs_paint = true
+                    _ => ()
                 }
             }
-            let _ = sess.paint()
-            if !sess.out_buf.is_empty() {
-                let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
+            if running && needs_paint {
+                if (try std.sys.Tty.winsize(stdout_fd)) is .Ok(ws) {
+                    if ws.cols > 0u16 && ws.rows > 0u16 {
+                        tui_box.with_mutex { mut sess =>
+                            sess.width = ws.cols
+                            sess.height = ws.rows
+                        }
+                    }
+                }
+                paint_tui_box(tui_box)
             }
         }
     }
     0u8
+}
+
+// ============================================================================
+// Mode Dispatch & Startup Wiring
+// ============================================================================
+
+priv fn run_mode_dispatch(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: bloodpie.pi_core.SessionEngine,
+    cwd: str,
+    ts: str
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_core.ToolRunner,
+        DurableSink
+    }
+{
+    match args.mode {
+        .Rpc => {
+            provide {
+                LiveJsonObserver,
+                bloodpie.pi_core.ForwardAiToSessionObserver,
+                bloodpie.pi_ai.ObservedHttpTransport
+            } {
+                let rpc_sess = RpcSession.new(eng, target.catalog, target.auth_creds, cwd, args.no_session)
+                run_rpc_stdio(mut rpc_sess)
+            }
+        }
+        .Tui => {
+            run_tui_interactive(mut eng, target.catalog, target.auth_creds, cwd, args.prompt)
+        }
+        .Text | .Json => {
+            let prompt_text = match args.prompt {
+                .Some(p) => p
+                .None => {
+                    let stdin_bytes_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(16_777_216u64)
+                    match stdin_bytes_opt {
+                        .Some(b) => ((try b.to_str()).ok() ?? "").trim()
+                        .None => ""
+                    }
+                }
+            }
+            if prompt_text.is_empty() {
+                std.sys.Stdio.eprintln("pi-blood: no prompt provided (pass -p <prompt>, --mode rpc, or --help)")
+                return 2u8
+            }
+
+            if args.driver != .Native {
+                return run_external_driver(args, target, mut eng, prompt_text, cwd, ts)
+            }
+
+            if args.mode == .Json {
+                provide {
+                    LiveJsonObserver,
+                    bloodpie.pi_core.ForwardAiToSessionObserver,
+                    bloodpie.pi_ai.ObservedHttpTransport
+                } {
+                    let events: Vec<bloodpie.pi_core.SessionEvent> = []
+                    match try eng.prompt_live(prompt_text, ts, mut events) {
+                        .Ok(_) => 0u8
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("pi-blood: ${format_engine_error(err)}")
+                            1u8
+                        }
+                    }
+                }
+            } else {
+                let text_state = std.sync.Shared.new_mutex(LiveTextState {})
+                defer std.sync.Shared.release_mutex(move text_state)
+                provide {
+                    LiveTextObserver(text_state),
+                    bloodpie.pi_core.ForwardAiToSessionObserver,
+                    bloodpie.pi_ai.ObservedHttpTransport
+                } {
+                    let events: Vec<bloodpie.pi_core.SessionEvent> = []
+                    match try eng.prompt_live(prompt_text, ts, mut events) {
+                        .Ok(last_opt) => {
+                            let (wrote_any, ends_with_nl) = text_state.with_mutex { s =>
+                                (s.wrote_any, s.ends_with_nl)
+                            }
+                            if wrote_any {
+                                if !ends_with_nl {
+                                    write_stdout_str("\n")
+                                }
+                            } else if last_opt is .Some(am) {
+                                let out_txt = am.text_concat()
+                                if !out_txt.is_empty() {
+                                    write_stdout_str(out_txt)
+                                    if !out_txt.ends_with("\n") {
+                                        write_stdout_str("\n")
+                                    }
+                                }
+                            }
+                            0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("pi-blood: ${format_engine_error(err)}")
+                            1u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_with_durable_store(
+    db_path: str,
+    session_id: str,
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: bloodpie.pi_core.SessionEngine,
+    cwd: str,
+    ts: str
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_core.ToolRunner
+    }
+    fails { bloodpie.durable_store.StoreError }
+{
+    let now_ms = now_epoch_ms()
+    provide { bloodpie.durable_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let dstate_res = try DurableSessionState.open_and_recover(
+            "pi-blood-$session_id",
+            session_id,
+            cwd,
+            target.model.id,
+            now_ms
+        )
+        match dstate_res {
+            .Ok(ds) => {
+                let durable_box = std.sync.Shared.new_mutex(ds)
+                defer {
+                    let flush_ms = now_epoch_ms()
+                    durable_box.with_mutex { mut s => s.flush(flush_ms) }
+                    std.sync.Shared.release_mutex(move durable_box)
+                }
+                provide { LiveDurableSink(durable_box) } {
+                    run_mode_dispatch(args, target, mut eng, cwd, ts)
+                }
+            }
+            .Err(rerr) => {
+                std.sys.Stdio.eprintln("pi-blood: durable runtime startup failed: $rerr")
+                1u8
+            }
+        }
+    }
 }
 
 priv fn run_cli(args: CliArgs) -> u8
@@ -434,11 +867,14 @@ priv fn run_cli(args: CliArgs) -> u8
         std.sys.Env,
         std.sys.Process,
         std.sys.Clock,
+        std.sys.Random,
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
         bloodpie.pi_sys.PiSysFfi,
-        bloodpie.pi_sys.OpenSslTlsFfi
+        bloodpie.pi_sys.OpenSslTlsFfi,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.sqlite_wal.SqlSys
     }
 {
     if args.show_version {
@@ -484,75 +920,67 @@ priv fn run_cli(args: CliArgs) -> u8
         bloodpie.pi_core.build_system_message(base_sys, resources)
     }
 
-    let eng_cfg = bloodpie.pi_core.EngineConfig {
-        model: target.model.clone(),
-        system: system_msg,
-        tools: args.tools.to_tool_defs(),
-        api_key: target.api_key.clone(),
-        thinking: args.thinking,
-    }
-    let eng = bloodpie.pi_core.SessionEngine.new(eng_cfg, store)
+    provide { bloodpie.pi_sys.OpenSslTls, http.DnsLookup } {
+        // 1. Auto-discover and connect MCP servers (`~/.pi/agent/mcp.json`, `<cwd>/.pi/mcp.json`, `--mcp-config`)
+        let mcp_cfgs = discover_mcp_configs(agent_dir, cwd, args.mcp_configs)
+        let mcp_owned = if mcp_cfgs.is_empty() {
+            McpHub.empty()
+        } else {
+            McpHub.connect_all(mcp_cfgs)
+        }
+        let mcp_ai_tools = mcp_owned.tool_defs()
+        let mcp_raw_tools = mcp_owned.tools.clone()
+        let mcp_hub = std.sync.Shared.new_mutex(move mcp_owned)
+        defer close_shared_mcp_hub(move mcp_hub)
 
-    provide {
-        bloodpie.pi_sys.OpenSslTls,
-        http.DnsLookup,
-        bloodpie.pi_ai.HttpTransport,
-        bloodpie.pi_tools.LocalToolExecutor(),
-        LocalToolRunnerAdapter(cwd, 120_000u64)
-    } {
-        match args.mode {
-            .Rpc => {
-                let rpc_sess = RpcSession.new(eng, target.catalog, target.auth_creds, cwd, args.no_session)
-                return run_rpc_stdio(mut rpc_sess)
+        // 2. Assemble active tool list: built-in + MCP + optional `code_mode`
+        let active_tools = args.tools.to_tool_defs()
+        for mt in mcp_ai_tools {
+            active_tools.push(mt.clone())
+        }
+        let cm_enabled = args.codemode_enabled()
+        if cm_enabled {
+            active_tools.push(code_mode_tool_def())
+        }
+
+        let cm_runner_owned = match try CodemodeRunner.new(active_tools, mcp_raw_tools, cm_enabled) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi-blood: failed to initialize code_mode BM25 index: $err")
+                return 1u8
             }
-            .Tui => {
-                return run_tui_interactive(mut eng, cwd, args.prompt)
-            }
-            .Text | .Json => {
-                let prompt_text = match args.prompt {
-                    .Some(p) => p
-                    .None => {
-                        let stdin_bytes_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(16_777_216u64)
-                        match stdin_bytes_opt {
-                            .Some(b) => ((try b.to_str()).ok() ?? "").trim()
-                            .None => ""
+        }
+        let cm_runner = std.sync.Shared.new_mutex(cm_runner_owned)
+        defer std.sync.Shared.release_mutex(move cm_runner)
+
+        let session_id = store.header.id.clone()
+        let eng_cfg = bloodpie.pi_core.EngineConfig {
+            model: target.model.clone(),
+            system: system_msg,
+            tools: active_tools,
+            api_key: target.api_key.clone(),
+            thinking: args.thinking,
+        }
+        let eng = bloodpie.pi_core.SessionEngine.new(eng_cfg, store)
+
+        provide {
+            bloodpie.pi_tools.LocalToolExecutor(),
+            FullExtendedTools(mcp_hub, cm_runner, cwd, 120_000u64),
+            LocalToolRunnerAdapter(cwd, 120_000u64)
+        } {
+            match args.durable_path {
+                .Some(db_path) if !db_path.is_empty() => {
+                    match try run_with_durable_store(db_path, session_id, args, target, mut eng, cwd, ts) {
+                        .Ok(code) => code
+                        .Err(serr) => {
+                            std.sys.Stdio.eprintln("pi-blood: failed to open durable SQLite store '$db_path': $serr")
+                            1u8
                         }
                     }
                 }
-                if prompt_text.is_empty() {
-                    std.sys.Stdio.eprintln("pi-blood: no prompt provided (pass -p <prompt>, --mode rpc, or --help)")
-                    return 2u8
-                }
-
-                if args.driver != .Native {
-                    return run_external_driver(args, target, mut eng, prompt_text, cwd, ts)
-                }
-
-                let events: Vec<bloodpie.pi_core.SessionEvent> = []
-                let run_res = try eng.prompt(prompt_text, ts, mut events)
-                if args.mode == .Json {
-                    for ev in events {
-                        write_stdout_line(encode_session_event_json(ev))
-                    }
-                }
-                match run_res {
-                    .Ok(last_opt) => {
-                        if args.mode == .Text {
-                            if last_opt is .Some(am) {
-                                let out_txt = am.text_concat()
-                                if !out_txt.is_empty() {
-                                    write_stdout_str(out_txt)
-                                    if !out_txt.ends_with("\n") {
-                                        write_stdout_str("\n")
-                                    }
-                                }
-                            }
-                        }
-                        0u8
-                    }
-                    .Err(err) => {
-                        std.sys.Stdio.eprintln("pi-blood: ${format_engine_error(err)}")
-                        1u8
+                _ => {
+                    provide { NoopDurableSink } {
+                        run_mode_dispatch(args, target, mut eng, cwd, ts)
                     }
                 }
             }
@@ -561,7 +989,13 @@ priv fn run_cli(args: CliArgs) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi, bloodpie.pi_sys.OpenSslTlsFfi } {
+    provide {
+        std.sys.Host,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.sqlite_wal.SqlSys
+    } {
         let raw_args = std.os.args()
         match try parse_cli_args(raw_args) {
             .Ok(parsed) => run_cli(parsed)

@@ -21,6 +21,28 @@ pub service ToolRunner {
     fn execute(name: str, args_json: str) -> ToolDispatchResult
 }
 
+/// Real-time observer receiving every `SessionEvent` as it occurs during a live turn.
+pub service SessionObserver {
+    fn on_event(ev: SessionEvent) -> ()
+}
+
+/// Default no-op `SessionObserver` layer.
+pub layer NoopObserver: SessionObserver {
+    fn on_event(ev: SessionEvent) -> () {
+        let _ = ev
+    }
+}
+
+/// Bridges `bloodpie.pi_ai.AiStreamObserver` directly into `SessionObserver` so
+/// every streamed `AiEvent` arrives as `SessionEvent.MessageUpdate` with 0 ms lag.
+pub layer ForwardAiToSessionObserver: bloodpie.pi_ai.AiStreamObserver
+    needs { SessionObserver }
+{
+    fn on_ai_event(ev: bloodpie.pi_ai.AiEvent) -> () {
+        SessionObserver.on_event(.MessageUpdate { event: ev.clone() })
+    }
+}
+
 @derive(Eq, Show)
 pub enum SessionEvent {
     AgentStart
@@ -107,6 +129,13 @@ priv fn emit_session_event(mut sink: Vec<SessionEvent>, ev: SessionEvent) -> () 
     sink.push(ev.clone())
 }
 
+priv fn emit_session_event_live(mut sink: Vec<SessionEvent>, ev: SessionEvent) -> ()
+    needs { SessionObserver }
+{
+    SessionObserver.on_event(ev)
+    sink.push(ev.clone())
+}
+
 priv fn add_usage(mut total: bloodpie.pi_ai.Usage, u: bloodpie.pi_ai.Usage) -> () {
     total.input = total.input + u.input
     total.output = total.output + u.output
@@ -120,21 +149,10 @@ priv fn add_usage(mut total: bloodpie.pi_ai.Usage, u: bloodpie.pi_ai.Usage) -> (
     total.cost.total = total.cost.total + u.cost.total
 }
 
-/// Deterministic compaction summary builder: preserves the most recent `keep_tail` entries
-/// and summarizes older messages into a `Compaction` entry.
-pub fn SessionEngine.compact(
-    mut eng: SessionEngine,
-    timestamp: str,
-    keep_tail: u64,
-    mut events: Vec<SessionEvent>
-) -> str needs { std.sys.Fs } fails { EngineError } {
-    emit_session_event(mut events, .CompactionStart)
-    let branch = eng.store.branch_entries(.None)
-    let split_idx = if branch.len() > keep_tail { branch.len() - keep_tail } else { 0u64 }
-    let first_kept = if split_idx < branch.len() { branch[split_idx].id.clone() } else { "" }
-
+priv fn build_extractive_summary(branch: Vec<SessionEntry>, end_idx: u64, empty_fallback: str) -> str {
     let summary_lines: Vec<str> = []
-    for i in 0..split_idx {
+    let limit = if end_idx <= branch.len() { end_idx } else { branch.len() }
+    for i in 0..limit {
         if branch[i].payload is .Message { message } {
             match message {
                 .User { msg } => {
@@ -152,11 +170,68 @@ pub fn SessionEngine.compact(
             }
         }
     }
-    let summary = if summary_lines.is_empty() {
-        "Earlier conversation compacted."
+    if summary_lines.is_empty() {
+        empty_fallback.clone()
     } else {
         bloodpie.pi_ai.join_strs(summary_lines, "\n")
     }
+}
+
+priv fn request_llm_summary(
+    cfg: EngineConfig,
+    instruction: str,
+    transcript: str
+) -> Option<(str, bloodpie.pi_ai.Usage)> needs { bloodpie.pi_ai.LlmTransport } {
+    let req = bloodpie.pi_ai.StreamRequest {
+        model: cfg.model.clone(),
+        system: bloodpie.pi_ai.SystemMessage.plain(instruction),
+        messages: [
+            .User {
+                msg: bloodpie.pi_ai.UserMessage {
+                    content: [.Text { text: transcript.clone() }],
+                },
+            },
+        ],
+        tools: [],
+        api_key: cfg.api_key.clone(),
+        thinking: .Off,
+        max_tokens: .Some(1024u64),
+    }
+    let ch = std.sync.Channel.new<bloodpie.pi_ai.AiEvent>(64u64)
+    let sink = ch.sink()
+    let stream_res = try bloodpie.pi_ai.LlmTransport.stream(req, sink)
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move ch)
+    match stream_res {
+        .Ok(am) => {
+            if am.stop_reason == .Error || am.stop_reason == .Aborted {
+                return .None
+            }
+            let text = am.text_concat().trim()
+            if text.is_empty() {
+                .None
+            } else {
+                .Some((text, am.usage))
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Deterministic compaction summary builder: preserves the most recent `keep_tail` entries
+/// and summarizes older messages into a `Compaction` entry.
+pub fn SessionEngine.compact(
+    mut eng: SessionEngine,
+    timestamp: str,
+    keep_tail: u64,
+    mut events: Vec<SessionEvent>
+) -> str needs { std.sys.Fs } fails { EngineError } {
+    emit_session_event(mut events, .CompactionStart)
+    let branch = eng.store.branch_entries(.None)
+    let split_idx = if branch.len() > keep_tail { branch.len() - keep_tail } else { 0u64 }
+    let first_kept = if split_idx < branch.len() { branch[split_idx].id.clone() } else { "" }
+
+    let summary = build_extractive_summary(branch, split_idx, "Earlier conversation compacted.")
     let .Ok(_) = try eng.store.append(timestamp, .Compaction {
         summary: summary.clone(),
         first_kept_entry_id: first_kept,
@@ -170,34 +245,137 @@ pub fn SessionEngine.compact(
     summary
 }
 
-/// Runs a complete agent prompt loop:
+/// LLM-backed compaction emitting live `SessionObserver` notifications, with clean
+/// fallback to deterministic extractive compaction if the LLM request fails.
+pub fn SessionEngine.compact_with_llm_live(
+    mut eng: SessionEngine,
+    timestamp: str,
+    keep_tail: u64,
+    mut events: Vec<SessionEvent>
+) -> str needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport, SessionObserver } fails { EngineError } {
+    emit_session_event_live(mut events, .CompactionStart)
+    let branch = eng.store.branch_entries(.None)
+    let split_idx = if branch.len() > keep_tail { branch.len() - keep_tail } else { 0u64 }
+    let first_kept = if split_idx < branch.len() { branch[split_idx].id.clone() } else { "" }
+
+    let extractive = build_extractive_summary(branch, split_idx, "Earlier conversation compacted.")
+    let summary = if split_idx == 0u64 || extractive == "Earlier conversation compacted." {
+        extractive
+    } else {
+        match request_llm_summary(
+            eng.config,
+            "Summarize the earlier conversation concisely for future turns. Preserve goals, key decisions, modified files, tool outcomes, constraints, and open tasks.",
+            extractive
+        ) {
+            .Some((llm_summary, usage)) => {
+                add_usage(mut eng.total_usage, usage)
+                llm_summary
+            }
+            .None => extractive
+        }
+    }
+
+    let .Ok(_) = try eng.store.append(timestamp, .Compaction {
+        summary: summary.clone(),
+        first_kept_entry_id: first_kept,
+        tokens_before: eng.total_usage.total_tokens,
+        from_hook: false,
+    }) else {
+        fail .Store { err: .Io { detail: "failed to append compaction entry" } }
+    }
+    let kept = if branch.len() > split_idx { branch.len() - split_idx } else { 0u64 }
+    emit_session_event_live(mut events, .CompactionEnd { summary: summary.clone(), kept_entries: kept })
+    summary
+}
+
+/// LLM-backed compaction that calls `LlmTransport.stream` to generate a model summary
+/// and falls back cleanly to extractive compaction if the LLM fails.
+pub fn SessionEngine.compact_with_llm(
+    mut eng: SessionEngine,
+    timestamp: str,
+    keep_tail: u64,
+    mut events: Vec<SessionEvent>
+) -> str needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport } fails { EngineError } {
+    provide { NoopObserver } {
+        eng.compact_with_llm_live(timestamp, keep_tail, mut events)?
+    }
+}
+
+/// LLM-backed branch summarization: summarizes the branch ending at `from_id` via
+/// `LlmTransport.stream`, falling back cleanly to extractive summarization on failure,
+/// and appends a `BranchSummary` entry to the session store.
+pub fn SessionEngine.summarize_branch_with_llm(
+    mut eng: SessionEngine,
+    from_id: str,
+    timestamp: str
+) -> str needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport } fails { EngineError } {
+    let exists = for e in eng.store.entries {
+        if e.id == from_id { break true }
+    } else {
+        false
+    }
+    if !exists {
+        fail .Store { err: .NotFound { id: from_id.clone() } }
+    }
+
+    let branch = eng.store.branch_entries(.Some(from_id.clone()))
+    let extractive = build_extractive_summary(branch, branch.len(), "Branch had no messages.")
+    let summary = if extractive == "Branch had no messages." {
+        extractive
+    } else {
+        match request_llm_summary(
+            eng.config,
+            "Summarize this abandoned or alternate conversation branch concisely so the main branch retains its findings, decisions, and caveats.",
+            extractive
+        ) {
+            .Some((llm_summary, usage)) => {
+                add_usage(mut eng.total_usage, usage)
+                llm_summary
+            }
+            .None => extractive
+        }
+    }
+
+    let .Ok(_) = try eng.store.append(timestamp, .BranchSummary {
+        from_id: from_id.clone(),
+        summary: summary.clone(),
+        from_hook: false,
+    }) else {
+        fail .Store { err: .Io { detail: "failed to append branch summary entry" } }
+    }
+    summary
+}
+
+/// Runs a complete agent prompt loop, emitting every `SessionEvent` in real time to
+/// `SessionObserver` as it occurs (0 ms lag when paired with `ObservedHttpTransport` /
+/// `ObservedScriptedTransport` + `ForwardAiToSessionObserver`):
 /// 1. Appends user prompt message to JSONL v3 `SessionStore`.
 /// 2. Streams LLM via `bloodpie.pi_ai.LlmTransport`.
 /// 3. Guards truncated tool calls when `stop_reason == .Length` (never executes partial JSON).
 /// 4. Executes tool calls via `ToolRunner`, recording `ToolResult` entries strictly in
 ///    assistant source order, and interleaving any queued steering messages.
 /// 5. Drains follow-up queue once the model produces a non-tool final answer.
-pub fn SessionEngine.prompt(
+pub fn SessionEngine.prompt_live(
     mut eng: SessionEngine,
     prompt_text: str,
     timestamp: str,
     mut events: Vec<SessionEvent>
 ) -> Option<bloodpie.pi_ai.AssistantMessage>
-    needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport, ToolRunner }
+    needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport, ToolRunner, SessionObserver }
     fails { EngineError }
 {
-    emit_session_event(mut events, .AgentStart)
+    emit_session_event_live(mut events, .AgentStart)
 
     let user_msg = bloodpie.pi_ai.Message.User {
         msg: bloodpie.pi_ai.UserMessage {
             content: [.Text { text: prompt_text.clone() }],
         },
     }
-    emit_session_event(mut events, .MessageStart { message: user_msg.clone() })
+    emit_session_event_live(mut events, .MessageStart { message: user_msg.clone() })
     let .Ok(_) = try eng.store.append(timestamp, .Message { message: user_msg.clone() }) else {
         fail .Store { err: .Io { detail: "failed to append user message" } }
     }
-    emit_session_event(mut events, .MessageEnd { message: user_msg })
+    emit_session_event_live(mut events, .MessageEnd { message: user_msg })
 
     let turn_index: u32 = 0u32
     let last_assistant: Option<bloodpie.pi_ai.AssistantMessage> = .None
@@ -207,7 +385,7 @@ pub fn SessionEngine.prompt(
         if turn_index >= eng.config.max_turns {
             fail .MaxTurnsReached { turns: turn_index }
         }
-        emit_session_event(mut events, .TurnStart { turn_index })
+        emit_session_event_live(mut events, .TurnStart { turn_index })
 
         let ctx_msgs = eng.store.build_context_messages(.None)
         let req = bloodpie.pi_ai.StreamRequest {
@@ -219,26 +397,31 @@ pub fn SessionEngine.prompt(
             thinking: eng.config.thinking,
         }
 
+        let live_transport = bloodpie.pi_ai.LlmTransport.streams_live_to_observer()
         let ai_ch = std.sync.Channel.new<bloodpie.pi_ai.AiEvent>(256u64)
         let ai_sink = ai_ch.sink()
         let stream_res = try bloodpie.pi_ai.LlmTransport.stream(req, ai_sink)
         std.sync.Sink.release(move ai_sink)
         let drained = std.sync.Channel.into_vec(move ai_ch)
         for aev in drained {
-            emit_session_event(mut events, .MessageUpdate { event: aev.clone() })
+            if live_transport {
+                emit_session_event(mut events, .MessageUpdate { event: aev.clone() })
+            } else {
+                emit_session_event_live(mut events, .MessageUpdate { event: aev.clone() })
+            }
         }
         let assistant = match stream_res {
             .Ok(m) => m
             .Err(err) => fail .Ai { err }
         }
 
-        // Auto-compaction recovery on context overflow
+        // Auto-compaction recovery on context overflow (LLM-backed with extractive fallback)
         if eng.config.auto_compaction
             && !compacted_once
             && bloodpie.pi_ai.is_context_overflow(assistant, eng.config.model.context_window)
         {
             compacted_once = true
-            let _ = eng.compact(timestamp, 4u64, mut events)?
+            let _ = eng.compact_with_llm_live(timestamp, 4u64, mut events)?
             continue
         }
 
@@ -247,8 +430,8 @@ pub fn SessionEngine.prompt(
         let .Ok(_) = try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() }) else {
             fail .Store { err: .Io { detail: "failed to append assistant message" } }
         }
-        emit_session_event(mut events, .MessageEnd { message: asst_entry_msg })
-        emit_session_event(mut events, .TurnEnd { turn_index, message: assistant.clone() })
+        emit_session_event_live(mut events, .MessageEnd { message: asst_entry_msg })
+        emit_session_event_live(mut events, .TurnEnd { turn_index, message: assistant.clone() })
         last_assistant = .Some(assistant.clone())
         turn_index = turn_index + 1u32
 
@@ -265,13 +448,13 @@ pub fn SessionEngine.prompt(
         if !tool_calls.is_empty() {
             // Execute tool calls and persist ToolResult entries strictly in assistant source order
             for tc in tool_calls {
-                emit_session_event(mut events, .ToolExecutionStart {
+                emit_session_event_live(mut events, .ToolExecutionStart {
                     tool_call_id: tc.0.clone(),
                     tool_name: tc.1.clone(),
                     args_json: tc.2.clone(),
                 })
                 let res = ToolRunner.execute(tc.1, tc.2)
-                emit_session_event(mut events, .ToolExecutionEnd {
+                emit_session_event_live(mut events, .ToolExecutionEnd {
                     tool_call_id: tc.0.clone(),
                     tool_name: tc.1.clone(),
                     result: res.clone(),
@@ -287,7 +470,7 @@ pub fn SessionEngine.prompt(
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: tr_msg.clone() }) else {
                     fail .Store { err: .Io { detail: "failed to append tool result" } }
                 }
-                emit_session_event(mut events, .MessageEnd { message: tr_msg })
+                emit_session_event_live(mut events, .MessageEnd { message: tr_msg })
             }
 
             // Inject any queued steering messages before next model turn
@@ -299,7 +482,7 @@ pub fn SessionEngine.prompt(
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: sm.clone() }) else {
                     fail .Store { err: .Io { detail: "failed to append steering message" } }
                 }
-                emit_session_event(mut events, .MessageEnd { message: sm })
+                emit_session_event_live(mut events, .MessageEnd { message: sm })
             }
             continue
         }
@@ -314,7 +497,7 @@ pub fn SessionEngine.prompt(
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: fm.clone() }) else {
                     fail .Store { err: .Io { detail: "failed to append follow-up message" } }
                 }
-                emit_session_event(mut events, .MessageEnd { message: fm })
+                emit_session_event_live(mut events, .MessageEnd { message: fm })
             }
             continue
         }
@@ -322,6 +505,21 @@ pub fn SessionEngine.prompt(
         break
     }
 
-    emit_session_event(mut events, .AgentEnd { turns: turn_index, last_message: last_assistant.clone() })
+    emit_session_event_live(mut events, .AgentEnd { turns: turn_index, last_message: last_assistant.clone() })
     last_assistant
+}
+
+/// Backward-compatible prompt loop (uses `NoopObserver` internally).
+pub fn SessionEngine.prompt(
+    mut eng: SessionEngine,
+    prompt_text: str,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Option<bloodpie.pi_ai.AssistantMessage>
+    needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport, ToolRunner }
+    fails { EngineError }
+{
+    provide { NoopObserver } {
+        eng.prompt_live(prompt_text, timestamp, mut events)?
+    }
 }

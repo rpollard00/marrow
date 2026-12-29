@@ -433,7 +433,7 @@ test "models.json + auth.json auto-resolution honors priority and LocalToolRunne
         // Case D: LocalToolRunnerAdapter delegates to LocalToolExecutor
         let sample_file = "$dir/hello.txt"
         assert (try std.sys.Fs.write(sample_file, std.bytes.of_str("blood-pi-works\n"))).is_ok()
-        provide { bloodpie.pi_tools.LocalToolExecutor(), LocalToolRunnerAdapter(dir, 5_000u64) } {
+        provide { bloodpie.pi_tools.LocalToolExecutor(), NoopExtendedTools, LocalToolRunnerAdapter(dir, 5_000u64) } {
             let tool_res = bloodpie.pi_core.ToolRunner.execute("read", "{\"path\":\"hello.txt\"}")
             assert !tool_res.is_error
             let txt = match tool_res.content[0] {
@@ -518,4 +518,354 @@ test "rpc handles malformed JSON, numeric IDs, omitted IDs, and driver JSON even
         assert d_line.contains("\"delta\":\"hi driver\"")
         assert !d_line.contains("\"partial\"")
     }
+}
+
+test "CLI flags parse --mcp-config, --codemode, and --durable cleanly" {
+    let .Ok(parsed) = try parse_cli_args([
+        "--mcp-config", "/tmp/a.json",
+        "--mcp-config=/tmp/b.json",
+        "--codemode",
+        "--durable", "/tmp/pi-durable.sqlite",
+        "-p", "hello",
+    ]) else {
+        assert false
+        return
+    }
+    assert parsed.mcp_configs.len() == 2u64
+    assert parsed.mcp_configs[0] == "/tmp/a.json"
+    assert parsed.mcp_configs[1] == "/tmp/b.json"
+    assert parsed.codemode
+    assert parsed.codemode_enabled()
+    assert parsed.durable_path == .Some("/tmp/pi-durable.sqlite")
+
+    let .Ok(all_tools) = try parse_cli_args(["--tools", "all", "-p", "hi"]) else {
+        assert false
+        return
+    }
+    assert !all_tools.codemode
+    assert all_tools.codemode_enabled()
+}
+
+test "MCP mcp.json discovery and live mock stdio MCP tool dispatch through LocalToolRunnerAdapter" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_mcp_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let agent_dir = "$dir/agent"
+        let proj_dir = "$dir/proj"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$proj_dir/.pi")).is_ok()
+
+        // Write a tiny POSIX /bin/sh mock stdio MCP server speaking JSON-RPC 2.0 NDJSON
+        let server_script = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{},"serverInfo":{"name":"mock","version":"1.0"}}}\n'
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo_upper","description":"Echo text in uppercase","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}\n'
+              ;;
+            *'"method":"tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP_ECHO_OK"}],"isError":false}}\n'
+              ;;
+          esac
+        done
+        """
+        let script_path = "$dir/mock_mcp.sh"
+        assert (try std.sys.Fs.write(script_path, std.bytes.of_str(server_script))).is_ok()
+
+        // Global agent mcp.json + project .pi/mcp.json override
+        let global_cfg = """
+        {
+          "mcpServers": {
+            "mock": { "command": "/bin/false", "args": [] },
+            "remote_http": { "url": "https://mcp.example.invalid/rpc", "headers": { "Authorization": "Bearer tok-1" } }
+          }
+        }
+        """
+        let proj_cfg = """
+        {
+          "mcpServers": {
+            "mock": { "command": "/bin/sh", "args": ["$script_path"], "timeoutMs": 5000 }
+          }
+        }
+        """
+        assert (try std.sys.Fs.write("$agent_dir/mcp.json", std.bytes.of_str(global_cfg))).is_ok()
+        assert (try std.sys.Fs.write("$proj_dir/.pi/mcp.json", std.bytes.of_str(proj_cfg))).is_ok()
+
+        let discovered = discover_mcp_configs(agent_dir, proj_dir, [])
+        assert discovered.len() == 2u64
+        // Project config overrode global "mock" server
+        assert discovered[0].name == "mock"
+        assert discovered[0].transport is .Stdio { command: "/bin/sh", .. }
+        assert discovered[1].name == "remote_http"
+        assert discovered[1].transport is .Http { bearer_token: .Some("tok-1"), .. }
+
+        let hub_owned = McpHub.connect_stdio(discovered)
+        let ai_defs = hub_owned.tool_defs()
+        assert ai_defs.len() == 1u64
+        assert ai_defs[0].name == "mcp__mock__echo_upper"
+
+        let mcp_hub = std.sync.Shared.new_mutex(move hub_owned)
+        defer close_shared_mcp_hub(move mcp_hub)
+
+        provide {
+            bloodpie.pi_tools.LocalToolExecutor(),
+            StdioMcpExtendedTools(mcp_hub),
+            LocalToolRunnerAdapter(proj_dir, 5_000u64)
+        } {
+            let res = bloodpie.pi_core.ToolRunner.execute("mcp__mock__echo_upper", "{\"msg\":\"hi\"}")
+            assert !res.is_error
+            assert !res.content.is_empty()
+            let txt = match res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert txt == "MCP_ECHO_OK"
+        }
+    }
+}
+
+test "code_mode QuickJS-NG sandbox executes BM25 api() and hostCall() through LocalToolRunnerAdapter" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi, bloodpie.pi_codemode.QjsFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_codemode_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        assert (try std.sys.Fs.write("$dir/note.txt", std.bytes.of_str("codemode-live-content\n"))).is_ok()
+
+        let local_tools = ToolsPreset.All.to_tool_defs()
+        let .Ok(runner_owned) = try CodemodeRunner.new(local_tools, [], true) else {
+            assert false
+            return
+        }
+        let runner = std.sync.Shared.new_mutex(runner_owned)
+        defer std.sync.Shared.release_mutex(move runner)
+
+        provide {
+            bloodpie.pi_tools.LocalToolExecutor(),
+            CodemodeExtendedTools(runner, dir, 5_000u64),
+            LocalToolRunnerAdapter(dir, 5_000u64)
+        } {
+            let js_args = """
+            {"code":"const apiText = await api('read file'); const r = await hostCall('tools', 'read', { path: 'note.txt' }); return { hasRead: apiText.includes('read'), body: r.text };"}
+            """
+            let res = bloodpie.pi_core.ToolRunner.execute("code_mode", js_args)
+            assert !res.is_error
+            let out_txt = match res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert out_txt.contains("\"status\":\"ok\"")
+            assert out_txt.contains("\"hasRead\":true")
+            assert out_txt.contains("codemode-live-content")
+            assert out_txt.contains("\"liveCalls\":1")
+        }
+    }
+}
+
+priv fn durable_test_phase1(
+    db_path: str,
+    cwd: str,
+    ts: str,
+    m: bloodpie.pi_ai.Model,
+    scripted: std.sync.Shared<std.sync.Mutex<bloodpie.pi_ai.ScriptedResponses>>
+) -> ()
+    needs { std.sys.Fs, std.sys.Clock, bloodpie.pi_sys.PiSysFfi, bloodpie.sqlite_wal.SqlSys }
+    fails { bloodpie.durable_store.StoreError }
+{
+    provide { bloodpie.durable_store.SqliteStoreLayer(db_path, "", 1_000_000) } {
+        let .Ok(ds) = try DurableSessionState.open_and_recover(
+            "owner-1",
+            "sess-dur-1",
+            cwd,
+            m.id,
+            1_000_000
+        ) else {
+            assert false
+            return
+        }
+        let durable_box = std.sync.Shared.new_mutex(ds)
+        defer std.sync.Shared.release_mutex(move durable_box)
+
+        provide {
+            LiveDurableSink(durable_box),
+            MockCliToolRunner
+        } {
+            let obs_log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+            defer std.sync.Shared.release_mutex(move obs_log)
+            provide {
+                RecordingDurableLiveObserver(obs_log),
+                bloodpie.pi_core.ForwardAiToSessionObserver,
+                bloodpie.pi_ai.ObservedScriptedTransport(scripted)
+            } {
+                let store = bloodpie.pi_core.SessionStore.in_memory("sess-dur-1", cwd, ts)
+                let eng = bloodpie.pi_core.SessionEngine.new(
+                    bloodpie.pi_core.EngineConfig { model: m.clone() },
+                    store
+                )
+                let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+                let .Ok(_) = try eng.prompt_live("save durably", ts, mut evs) else {
+                    assert false
+                    return
+                }
+            }
+        }
+        // Stage a simulated pre-crash pi.live doc and flush it to disk before closing
+        durable_box.with_mutex { mut s =>
+            let _ = (try s.coordinator.stage_deferred_live(
+                s.conversation_id,
+                s.live_doc_id,
+                "{\"text\":\"partial before crash\"}",
+                1_000_500,
+                100u64
+            )).ok()
+            s.flush(1_002_000)
+        }
+    }
+}
+
+priv fn durable_test_phase2(
+    db_path: str,
+    cwd: str,
+    model_id: str
+) -> ()
+    needs { bloodpie.pi_sys.PiSysFfi, bloodpie.sqlite_wal.SqlSys }
+    fails { bloodpie.durable_store.StoreError }
+{
+    provide { bloodpie.durable_store.SqliteStoreLayer(db_path, "", 2_000_000) } {
+        let .Ok(reopened) = try DurableSessionState.open_and_recover(
+            "owner-2",
+            "sess-dur-1",
+            cwd,
+            model_id,
+            2_000_000
+        ) else {
+            assert false
+            return
+        }
+        // Startup crash recovery MUST discard the stale pre-crash pi.live doc!
+        assert reopened.recovery.live_docs_discarded >= 1u64
+        assert reopened.last_entry_id is .Some(_)
+
+        let .Ok(snap) = try bloodpie.durable_store.DurableStore.snapshot() else {
+            assert false
+            return
+        }
+        assert snap.conversations.len() == 1u64
+        // User message + Assistant message persisted in SQLite WAL entries table
+        assert snap.entries.len() >= 2u64
+        assert snap.tasks.len() >= 1u64
+    }
+}
+
+test "durable SQLite WAL mode persists turns/entries and recovers cleanly across reopen" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi, bloodpie.sqlite_wal.SqlSys } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_durable_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let db_path = "${tmp.path()}/pi-durable.sqlite"
+        let ts = "2026-12-29T02:00:00Z"
+        let m = test_model("local", "durable-model")
+
+        let turn_msg = bloodpie.pi_ai.AssistantMessage {
+            content: [.Text { text: "durable reply ok" }],
+            api: m.api,
+            provider: m.provider.clone(),
+            model: m.id.clone(),
+            stop_reason: .Stop,
+            usage: bloodpie.pi_ai.Usage { input: 10u64, output: 5u64, total_tokens: 15u64 },
+        }
+        let scripted = std.sync.Shared.new_mutex(bloodpie.pi_ai.ScriptedResponses {
+            turns: [[
+                .Start { partial: bloodpie.pi_ai.AssistantMessage {} },
+                .TextDelta { content_index: 0u64, delta: "durable " },
+                .TextDelta { content_index: 0u64, delta: "reply ok" },
+                .Done { reason: .Stop, message: turn_msg },
+            ]],
+        })
+        defer std.sync.Shared.release_mutex(move scripted)
+
+        assert (try durable_test_phase1(db_path, tmp.path(), ts, m, scripted)).is_ok()
+        assert (try durable_test_phase2(db_path, tmp.path(), m.id)).is_ok()
+    }
+}
+
+priv layer RecordingDurableLiveObserver(
+    log: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+): bloodpie.pi_core.SessionObserver
+    needs { DurableSink }
+{
+    fn on_event(ev: bloodpie.pi_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        log.with_mutex { mut v =>
+            v.push(encode_session_event_json(ev))
+        }
+    }
+}
+
+test "live token-by-token observer emission fires incrementally during RPC handle_line_live" {
+    let m = test_model("local", "stream-model")
+    let msg = bloodpie.pi_ai.AssistantMessage {
+        content: [.Text { text: "one two three" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+    }
+    let scripted = std.sync.Shared.new_mutex(bloodpie.pi_ai.ScriptedResponses {
+        turns: [[
+            .Start { partial: bloodpie.pi_ai.AssistantMessage {} },
+            .TextDelta { content_index: 0u64, delta: "one " },
+            .TextDelta { content_index: 0u64, delta: "two " },
+            .TextDelta { content_index: 0u64, delta: "three" },
+            .Done { reason: .Stop, message: msg },
+        ]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    let emitted: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move emitted)
+
+    provide {
+        std.sys.Host,
+        NoopDurableSink,
+        RecordingDurableLiveObserver(emitted),
+        bloodpie.pi_core.ForwardAiToSessionObserver,
+        bloodpie.pi_ai.ObservedScriptedTransport(scripted),
+        MockCliToolRunner
+    } {
+        let ts = "2026-12-29T02:05:00Z"
+        let store = bloodpie.pi_core.SessionStore.in_memory("sess-live-rpc", "/tmp", ts)
+        let eng = bloodpie.pi_core.SessionEngine.new(bloodpie.pi_core.EngineConfig { model: m }, store)
+        let rpc = RpcSession.new(eng, bloodpie.pi_ai.ModelsCatalog {}, [], "/tmp", true)
+
+        let resp_lines = rpc.handle_line_live("{\"id\":\"live-1\",\"type\":\"prompt\",\"message\":\"count\"}", ts)
+        // handle_line_live emits all events incrementally via SessionObserver and returns only the final response line!
+        assert resp_lines.len() == 1u64
+        assert test_json_cursor_fstr(resp_lines[0], "id") == .Some("live-1")
+        assert test_json_cursor_fbool(resp_lines[0], "success") == .Some(true)
+    }
+
+    let lines = emitted.with_mutex { v => v.clone() }
+    let deltas: Vec<str> = []
+    for l in lines {
+        assert !l.contains("\"partial\"")
+        if l.contains("\"type\":\"text_delta\"") {
+            deltas.push(l.clone())
+        }
+    }
+    assert deltas.len() == 3u64
+    assert deltas[0].contains("\"delta\":\"one \"")
+    assert deltas[1].contains("\"delta\":\"two \"")
+    assert deltas[2].contains("\"delta\":\"three\"")
 }
