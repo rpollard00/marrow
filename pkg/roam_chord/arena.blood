@@ -1,0 +1,690 @@
+/// Flat subscription arenas + `ReadKey` / `can_skip` O(1) commit skip filtering,
+/// plus reactive `AdmitEvaluator` with monotonic `tick_epoch` and cascading `WireFrame.Revoke`.
+/// Zero `dyn Trait` and zero stored capturing closures.
+namespace bloodpie.roam_chord
+
+/// Typed read dependency key recorded for live query skip filtering and reactive admission.
+@derive(Eq, Show)
+pub enum ReadKey {
+    Row { table: str, key: str }
+    EqBucket { table: str, column: str, value: str }
+    Prefix { table: str, column: str, prefix: str }
+    WholeTable { table: str }
+    Role { principal: str }
+    SignIn { principal: str }
+    RadiusAccess
+}
+
+pub fn ReadKey.clone_key(k: ReadKey) -> ReadKey {
+    match k {
+        .Row { table, key } => .Row { table: table.clone(), key: key.clone() }
+        .EqBucket { table, column, value } => .EqBucket { table: table.clone(), column: column.clone(), value: value.clone() }
+        .Prefix { table, column, prefix } => .Prefix { table: table.clone(), column: column.clone(), prefix: prefix.clone() }
+        .WholeTable { table } => .WholeTable { table: table.clone() }
+        .Role { principal } => .Role { principal: principal.clone() }
+        .SignIn { principal } => .SignIn { principal: principal.clone() }
+        .RadiusAccess => .RadiusAccess
+    }
+}
+
+pub fn ReadKey.index_token(k: ReadKey) -> str {
+    match k {
+        .Row { table, key } => "row:$table:$key"
+        .EqBucket { table, column, value } => "eq:$table:$column:$value"
+        .Prefix { table, column, prefix } => "pfx:$table:$column:$prefix"
+        .WholeTable { table } => "tbl:$table"
+        .Role { principal } => "role:$principal"
+        .SignIn { principal } => "signin:$principal"
+        .RadiusAccess => "radius:all"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ColValue {
+    pub column: str
+    pub value: str
+}
+
+/// Write mutation emitted by a committed transaction, used for O(1) candidate lookup and `can_skip`.
+@derive(Eq, Show)
+pub enum WriteChange {
+    Keyed {
+        table: str
+        key: str
+        assigned_columns: Vec<str>
+        post_values: Vec<ColValue>
+        deleted: bool
+    }
+    Bulk { table: str }
+    RoleChanged { principal: str }
+    SignInChanged { principal: str }
+    RadiusAccessChanged
+}
+
+/// 60-bit (2 x 30-bit) O(1) tick closure mask matching upstream `packages/chord/src/contracts/ticks.ts`.
+@derive(Copy, Eq, Show)
+pub struct TickMask {
+    pub low: u64
+    pub high: u64
+}
+
+pub fn TickMask.empty() -> TickMask {
+    TickMask { low: 0u64, high: 0u64 }
+}
+
+pub fn TickMask.with_tick(m: TickMask, bit: u64) -> TickMask {
+    if bit < 30u64 {
+        TickMask { low: m.low | (1u64 << bit), high: m.high }
+    } else if bit < 60u64 {
+        TickMask { low: m.low, high: m.high | (1u64 << (bit - 30u64)) }
+    } else {
+        m
+    }
+}
+
+/// Declarative admission rule stored flat in each subscription slot (no capturing closures).
+@derive(Eq, Show)
+pub enum AdmitRule {
+    AlwaysAllow
+    RequireRole { principal: str, required_role: str }
+    RequireSignIn { principal: str }
+    RequireRadiusAccess { principal: str }
+    RequireRowPresent { table: str, key: str }
+}
+
+pub fn AdmitRule.clone_rule(r: AdmitRule) -> AdmitRule {
+    match r {
+        .AlwaysAllow => .AlwaysAllow
+        .RequireRole { principal, required_role } => .RequireRole { principal: principal.clone(), required_role: required_role.clone() }
+        .RequireSignIn { principal } => .RequireSignIn { principal: principal.clone() }
+        .RequireRadiusAccess { principal } => .RequireRadiusAccess { principal: principal.clone() }
+        .RequireRowPresent { table, key } => .RequireRowPresent { table: table.clone(), key: key.clone() }
+    }
+}
+
+@derive(Eq, Show)
+pub enum AdmitVerdict {
+    Allow { ticks: TickMask }
+    Deny { reason: str }
+}
+
+/// Flat arena slot representing one active subscription (`Hold`).
+pub struct SubSlot {
+    pub sub_id: u64
+    pub active: bool
+    pub link_id: u64
+    pub origin: u64
+    pub hold_id: u64
+    pub principal: str
+    pub read_keys: Vec<ReadKey>
+    pub depends_columns: Vec<str>
+    pub admit_keys: Vec<ReadKey>
+    pub admit_rule: AdmitRule
+    pub granted: TickMask
+    pub in_flight_calls: Vec<u64>
+    pub last_admit_epoch: u64
+}
+
+/// O(1) per-change skip predicate: returns `true` when `sub` is GUARANTEED unaffected by `change`.
+pub fn can_skip(sub: SubSlot, change: WriteChange) -> bool {
+    if !sub.active { return true }
+    match change {
+        .Bulk { table } => {
+            for i in 0..sub.read_keys.len() {
+                if read_key_table(sub.read_keys[i]) == table {
+                    return false
+                }
+            }
+            true
+        }
+        .Keyed { table, key, assigned_columns, post_values, deleted } => {
+            // Fast column-intersection check: if non-delete update touches none of sub's depended columns, skip.
+            if !deleted && !sub.depends_columns.is_empty() && !assigned_columns.is_empty() {
+                if !str_lists_intersect(sub.depends_columns.view_of(), assigned_columns.view_of()) {
+                    // Still must check if key is already in sub's kept rows? Even if kept, non-depended column can skip!
+                    return true
+                }
+            }
+            for i in 0..sub.read_keys.len() {
+                match sub.read_keys[i] {
+                    .WholeTable { table: t } => {
+                        if t == table { return false }
+                    }
+                    .Row { table: t, key: k } => {
+                        if t == table && k == key { return false }
+                    }
+                    .EqBucket { table: t, column, value } => {
+                        if t == table {
+                            if deleted {
+                                // Deletes only affect rows previously kept (handled by Row ReadKey);
+                                // if not kept, delete cannot enter an EqBucket.
+                            } else {
+                                for j in 0..post_values.len() {
+                                    if post_values[j].column == column && post_values[j].value == value {
+                                        return false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Prefix { table: t, column, prefix } => {
+                        if t == table && !deleted {
+                            for j in 0..post_values.len() {
+                                if post_values[j].column == column && post_values[j].value.starts_with(prefix) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    .Role { principal: _ } => {}
+                    .SignIn { principal: _ } => {}
+                    .RadiusAccess => {}
+                }
+            }
+            true
+        }
+        .RoleChanged { principal } => {
+            for i in 0..sub.read_keys.len() {
+                if sub.read_keys[i] == (ReadKey.Role { principal: principal.clone() }) { return false }
+            }
+            true
+        }
+        .SignInChanged { principal } => {
+            for i in 0..sub.read_keys.len() {
+                if sub.read_keys[i] == (ReadKey.SignIn { principal: principal.clone() }) { return false }
+            }
+            true
+        }
+        .RadiusAccessChanged => {
+            for i in 0..sub.read_keys.len() {
+                if sub.read_keys[i] == .RadiusAccess { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn read_key_table(k: ReadKey) -> str {
+    match k {
+        .Row { table, key: _ } => table.clone()
+        .EqBucket { table, column: _, value: _ } => table.clone()
+        .Prefix { table, column: _, prefix: _ } => table.clone()
+        .WholeTable { table } => table.clone()
+        _ => ""
+    }
+}
+
+priv fn str_lists_intersect(a: [str], b: [str]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if a[i] == b[j] { return true }
+        }
+    }
+    false
+}
+
+/// Flat subscription arena with O(1) inverted hash indexes (`SecureMap`) for commit candidate lookup.
+pub struct SubscriptionArena {
+    pub slots: Vec<SubSlot>
+    priv free_list: Vec<u64>
+    priv read_index: std.SecureMap<str, Vec<u64>>
+    priv whole_table_index: std.SecureMap<str, Vec<u64>>
+    priv prefix_index: std.SecureMap<str, Vec<u64>>
+    priv admit_index: std.SecureMap<str, Vec<u64>>
+}
+
+pub fn SubscriptionArena.new_with_key(sip_key: std.crypto.SipKey) -> SubscriptionArena {
+    SubscriptionArena {
+        slots: [],
+        free_list: [],
+        read_index: std.SecureMap.with_key(sip_key),
+        whole_table_index: std.SecureMap.with_key(sip_key),
+        prefix_index: std.SecureMap.with_key(sip_key),
+        admit_index: std.SecureMap.with_key(sip_key),
+    }
+}
+
+pub fn SubscriptionArena.new() -> SubscriptionArena
+    needs { bloodpie.pi_sys.PiSysFfi }
+    fails { ChordError }
+{
+    SubscriptionArena.new_with_key(random_sip_key()?)
+}
+
+priv fn push_unique_index(mut idx: std.SecureMap<str, Vec<u64>>, key: str, sub_id: u64) -> () {
+    match idx.index_of_str_opt(key) {
+        .Some(pos) => {
+            idx.with_value_mut(pos) { mut list =>
+                if !list.contains(sub_id) {
+                    list.push(sub_id)
+                }
+            }
+        }
+        .None => {
+            idx.insert(key.clone(), [sub_id])
+        }
+    }
+}
+
+priv fn index_slot(mut arena: SubscriptionArena, sub_id: u64) -> () {
+    let rkeys: Vec<ReadKey> = []
+    for i in 0..arena.slots[sub_id].read_keys.len() {
+        rkeys.push(ReadKey.clone_key(arena.slots[sub_id].read_keys[i]))
+    }
+    for i in 0..rkeys.len() {
+        let rk = rkeys[i]
+        match rk {
+            .WholeTable { table } => push_unique_index(mut arena.whole_table_index, table, sub_id)
+            .Prefix { table, column: _, prefix: _ } => push_unique_index(mut arena.prefix_index, table, sub_id)
+            _ => push_unique_index(mut arena.read_index, rk.index_token(), sub_id)
+        }
+    }
+    let akeys: Vec<ReadKey> = []
+    for i in 0..arena.slots[sub_id].admit_keys.len() {
+        akeys.push(ReadKey.clone_key(arena.slots[sub_id].admit_keys[i]))
+    }
+    for i in 0..akeys.len() {
+        push_unique_index(mut arena.admit_index, akeys[i].index_token(), sub_id)
+    }
+}
+
+pub fn SubscriptionArena.insert(
+    mut arena: SubscriptionArena,
+    link_id: u64,
+    origin: u64,
+    hold_id: u64,
+    principal: str,
+    move read_keys: Vec<ReadKey>,
+    move depends_columns: Vec<str>,
+    move admit_keys: Vec<ReadKey>,
+    admit_rule: AdmitRule,
+    granted: TickMask,
+    epoch: u64
+) -> u64 {
+    let sub_id = match try arena.free_list.pop() {
+        .Ok(reused) => {
+            arena.slots[reused] = SubSlot {
+                sub_id: reused,
+                active: true,
+                link_id,
+                origin,
+                hold_id,
+                principal: principal.clone(),
+                read_keys: move read_keys,
+                depends_columns: move depends_columns,
+                admit_keys: move admit_keys,
+                admit_rule: AdmitRule.clone_rule(admit_rule),
+                granted,
+                in_flight_calls: [],
+                last_admit_epoch: epoch,
+            }
+            reused
+        }
+        .Err(_) => {
+            let id = arena.slots.len()
+            arena.slots.push(SubSlot {
+                sub_id: id,
+                active: true,
+                link_id,
+                origin,
+                hold_id,
+                principal: principal.clone(),
+                read_keys: move read_keys,
+                depends_columns: move depends_columns,
+                admit_keys: move admit_keys,
+                admit_rule: AdmitRule.clone_rule(admit_rule),
+                granted,
+                in_flight_calls: [],
+                last_admit_epoch: epoch,
+            })
+            id
+        }
+    }
+    index_slot(mut arena, sub_id)
+    sub_id
+}
+
+pub fn SubscriptionArena.remove(mut arena: SubscriptionArena, sub_id: u64) -> () {
+    if sub_id >= arena.slots.len() || !arena.slots[sub_id].active { return }
+    arena.slots[sub_id].active = false
+    arena.slots[sub_id].in_flight_calls.clear()
+    arena.free_list.push(sub_id)
+}
+
+pub fn SubscriptionArena.register_call(mut arena: SubscriptionArena, sub_id: u64, call_id: u64) -> () {
+    if sub_id < arena.slots.len() && arena.slots[sub_id].active {
+        arena.slots[sub_id].in_flight_calls.push(call_id)
+    }
+}
+
+pub fn SubscriptionArena.active_count(arena: SubscriptionArena) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..arena.slots.len() {
+        if arena.slots[i].active { n += 1u64 }
+    }
+    n
+}
+
+priv fn extend_candidates(idx: std.SecureMap<str, Vec<u64>>, key: str, mut out: Vec<u64>) -> () {
+    if idx.get_view_str(key) is .Some(list) {
+        for i in 0..list.len() {
+            if !out.contains(list[i]) {
+                out.push(list[i])
+            }
+        }
+    }
+}
+
+/// O(1) commit candidate selection + exact `can_skip` filtering.
+/// Returns only active subscription IDs that CANNOT skip `change`.
+pub fn SubscriptionArena.dirty_subscriptions(arena: SubscriptionArena, change: WriteChange) -> Vec<u64> {
+    let candidates: Vec<u64> = []
+    match change {
+        .Bulk { table } => {
+            for i in 0..arena.slots.len() {
+                if arena.slots[i].active && !can_skip(arena.slots[i], change) {
+                    candidates.push(i)
+                }
+            }
+            return candidates
+        }
+        .Keyed { table, key, assigned_columns: _, post_values, deleted } => {
+            let row_tok = ReadKey.Row { table: table.clone(), key: key.clone() }.index_token()
+            extend_candidates(arena.read_index, row_tok, mut candidates)
+            extend_candidates(arena.whole_table_index, table, mut candidates)
+            extend_candidates(arena.prefix_index, table, mut candidates)
+            if !deleted {
+                for j in 0..post_values.len() {
+                    let eq_tok = ReadKey.EqBucket {
+                        table: table.clone(),
+                        column: post_values[j].column.clone(),
+                        value: post_values[j].value.clone(),
+                    }.index_token()
+                    extend_candidates(arena.read_index, eq_tok, mut candidates)
+                }
+            }
+        }
+        .RoleChanged { principal } => {
+            extend_candidates(arena.read_index, ReadKey.Role { principal: principal.clone() }.index_token(), mut candidates)
+        }
+        .SignInChanged { principal } => {
+            extend_candidates(arena.read_index, ReadKey.SignIn { principal: principal.clone() }.index_token(), mut candidates)
+        }
+        .RadiusAccessChanged => {
+            extend_candidates(arena.read_index, ReadKey.RadiusAccess.index_token(), mut candidates)
+        }
+    }
+
+    let dirty: Vec<u64> = []
+    for i in 0..candidates.len() {
+        let sid = candidates[i]
+        if sid < arena.slots.len() && arena.slots[sid].active && !can_skip(arena.slots[sid], change) {
+            dirty.push(sid)
+        }
+    }
+    dirty
+}
+
+// ============================================================================
+// Reactive AdmitEvaluator (`tick_epoch` + ReadKey recording + Cascading Revoke)
+// ============================================================================
+
+/// ReadKey recorder passed during admission evaluation.
+pub struct AdmitRecorder {
+    pub keys: Vec<ReadKey>
+}
+
+pub fn AdmitRecorder.new() -> AdmitRecorder {
+    AdmitRecorder { keys: [] }
+}
+
+pub fn AdmitRecorder.record(mut rec: AdmitRecorder, move key: ReadKey) -> () {
+    for i in 0..rec.keys.len() {
+        if rec.keys[i] == key { return }
+    }
+    rec.keys.push(move key)
+}
+
+/// Snapshot of authorization facts evaluated synchronously by `AdmitEvaluator`.
+pub struct AdmitFacts {
+    priv roles: std.SecureMap<str, str>
+    priv active_sign_ins: std.SecureMap<str, bool>
+    priv radius_allowed: std.SecureMap<str, bool>
+    priv present_rows: std.SecureMap<str, bool>
+}
+
+pub fn AdmitFacts.new_with_key(sip_key: std.crypto.SipKey) -> AdmitFacts {
+    AdmitFacts {
+        roles: std.SecureMap.with_key(sip_key),
+        active_sign_ins: std.SecureMap.with_key(sip_key),
+        radius_allowed: std.SecureMap.with_key(sip_key),
+        present_rows: std.SecureMap.with_key(sip_key),
+    }
+}
+
+pub fn AdmitFacts.new() -> AdmitFacts
+    needs { bloodpie.pi_sys.PiSysFfi }
+    fails { ChordError }
+{
+    AdmitFacts.new_with_key(random_sip_key()?)
+}
+
+pub fn AdmitFacts.set_role(mut f: AdmitFacts, principal: str, role: str) -> () {
+    f.roles.insert(principal.clone(), role.clone())
+}
+
+pub fn AdmitFacts.remove_role(mut f: AdmitFacts, principal: str) -> () {
+    let _ = f.roles.remove(principal)
+}
+
+pub fn AdmitFacts.set_sign_in(mut f: AdmitFacts, principal: str, valid: bool) -> () {
+    f.active_sign_ins.insert(principal.clone(), valid)
+}
+
+pub fn AdmitFacts.set_radius_access(mut f: AdmitFacts, principal: str, allowed: bool) -> () {
+    f.radius_allowed.insert(principal.clone(), allowed)
+}
+
+pub fn AdmitFacts.set_row_present(mut f: AdmitFacts, table: str, key: str, present: bool) -> () {
+    f.present_rows.insert("$table:$key", present)
+}
+
+/// Evaluates an `AdmitRule` while recording every `ReadKey` consulted into `rec`.
+pub fn evaluate_admit_rule(facts: AdmitFacts, rule: AdmitRule, mut rec: AdmitRecorder) -> AdmitVerdict {
+    match rule {
+        .AlwaysAllow => .Allow { ticks: TickMask.with_tick(TickMask.empty(), 0u64) }
+        .RequireRole { principal, required_role } => {
+            rec.record(.Role { principal: principal.clone() })
+            match facts.roles.get_cloned_str(principal) {
+                .Some(r) => {
+                    if r == required_role || r == "admin" {
+                        let bit: u64 = if r == "admin" { 2u64 } else { 1u64 }
+                        .Allow { ticks: TickMask.with_tick(TickMask.empty(), bit) }
+                    } else {
+                        .Deny { reason: "role_mismatch" }
+                    }
+                }
+                .None => .Deny { reason: "role_revoked" }
+            }
+        }
+        .RequireSignIn { principal } => {
+            rec.record(.SignIn { principal: principal.clone() })
+            if (facts.active_sign_ins.get_cloned_str(principal) ?? false) {
+                .Allow { ticks: TickMask.with_tick(TickMask.empty(), 1u64) }
+            } else {
+                .Deny { reason: "sign_in_revoked" }
+            }
+        }
+        .RequireRadiusAccess { principal } => {
+            rec.record(.RadiusAccess)
+            if (facts.radius_allowed.get_cloned_str(principal) ?? false) {
+                .Allow { ticks: TickMask.with_tick(TickMask.empty(), 1u64) }
+            } else {
+                .Deny { reason: "radius_access_revoked" }
+            }
+        }
+        .RequireRowPresent { table, key } => {
+            rec.record(.Row { table: table.clone(), key: key.clone() })
+            if (facts.present_rows.get_cloned_str("$table:$key") ?? false) {
+                .Allow { ticks: TickMask.with_tick(TickMask.empty(), 1u64) }
+            } else {
+                .Deny { reason: "row_deleted" }
+            }
+        }
+    }
+}
+
+/// Action emitted when reactive admission re-evaluation revokes a subscription.
+@derive(Eq, Show)
+pub struct RevokeAction {
+    pub sub_id: u64
+    pub link_id: u64
+    pub origin: u64
+    pub hold_id: u64
+    pub principal: str
+    pub reason: str
+    pub canceled_calls: Vec<u64>
+    pub revoke_frame: WireFrame
+}
+
+/// Reactive `AdmitEvaluator`:
+/// - Records `ReadKey`s during admission evaluation
+/// - Maintains monotonic `tick_epoch` bumped whenever commits touch roles, sign-ins,
+///   Radius whole-set access, or any recorded admission key
+/// - Re-evaluates only O(1) dirty subscriptions and emits cascading `WireFrame.Revoke` + call cancellations
+pub struct AdmitEvaluator {
+    pub tick_epoch: u64
+    pub arena: SubscriptionArena
+    pub facts: AdmitFacts
+}
+
+pub fn AdmitEvaluator.new() -> AdmitEvaluator
+    needs { bloodpie.pi_sys.PiSysFfi }
+    fails { ChordError }
+{
+    let k = random_sip_key()?
+    AdmitEvaluator {
+        tick_epoch: 0u64,
+        arena: SubscriptionArena.new_with_key(k),
+        facts: AdmitFacts.new_with_key(k),
+    }
+}
+
+/// Evaluates admission for a new subscription, recording all consulted `ReadKey`s.
+/// Inserts into the flat arena when allowed; fails closed (returns `.Err(reason)`) when denied.
+pub fn AdmitEvaluator.admit_and_subscribe(
+    mut ev: AdmitEvaluator,
+    link_id: u64,
+    origin: u64,
+    hold_id: u64,
+    principal: str,
+    move read_keys: Vec<ReadKey>,
+    move depends_columns: Vec<str>,
+    rule: AdmitRule
+) -> Result<u64, str> {
+    let rec = AdmitRecorder.new()
+    let verdict = evaluate_admit_rule(ev.facts, rule, mut rec)
+    match verdict {
+        .Allow { ticks } => {
+            let sid = ev.arena.insert(
+                link_id,
+                origin,
+                hold_id,
+                principal,
+                move read_keys,
+                move depends_columns,
+                move rec.keys,
+                rule,
+                ticks,
+                ev.tick_epoch
+            )
+            .Ok(sid)
+        }
+        .Deny { reason } => .Err(reason)
+    }
+}
+
+/// Processes committed changes:
+/// - If any change touches roles, sign-ins, Radius access, or recorded admit keys, increments `tick_epoch`.
+/// - Re-evaluates dirty subscriptions in O(1) and emits cascading `WireFrame.Revoke` + call cancels on denial.
+pub fn AdmitEvaluator.on_commit(mut ev: AdmitEvaluator, changes: [WriteChange]) -> Vec<RevokeAction> {
+    let dirty: Vec<u64> = []
+    let bumps_epoch = false
+
+    for i in 0..changes.len() {
+        match changes[i] {
+            .RoleChanged { principal } => {
+                bumps_epoch = true
+                extend_candidates(ev.arena.admit_index, ReadKey.Role { principal: principal.clone() }.index_token(), mut dirty)
+            }
+            .SignInChanged { principal } => {
+                bumps_epoch = true
+                extend_candidates(ev.arena.admit_index, ReadKey.SignIn { principal: principal.clone() }.index_token(), mut dirty)
+            }
+            .RadiusAccessChanged => {
+                bumps_epoch = true
+                extend_candidates(ev.arena.admit_index, ReadKey.RadiusAccess.index_token(), mut dirty)
+            }
+            .Keyed { table, key, assigned_columns: _, post_values: _, deleted: _ } => {
+                let tok = ReadKey.Row { table: table.clone(), key: key.clone() }.index_token()
+                let before = dirty.len()
+                extend_candidates(ev.arena.admit_index, tok, mut dirty)
+                if dirty.len() > before { bumps_epoch = true }
+            }
+            .Bulk { table } => {
+                let tok = ReadKey.WholeTable { table: table.clone() }.index_token()
+                let before = dirty.len()
+                extend_candidates(ev.arena.admit_index, tok, mut dirty)
+                if dirty.len() > before { bumps_epoch = true }
+            }
+        }
+    }
+
+    if bumps_epoch {
+        ev.tick_epoch += 1u64
+    }
+
+    let revokes: Vec<RevokeAction> = []
+    for i in 0..dirty.len() {
+        let sid = dirty[i]
+        if sid >= ev.arena.slots.len() || !ev.arena.slots[sid].active { continue }
+        let rule = AdmitRule.clone_rule(ev.arena.slots[sid].admit_rule)
+        let rec = AdmitRecorder.new()
+        let verdict = evaluate_admit_rule(ev.facts, rule, mut rec)
+        ev.arena.slots[sid].last_admit_epoch = ev.tick_epoch
+        match verdict {
+            .Allow { ticks } => {
+                ev.arena.slots[sid].granted = ticks
+            }
+            .Deny { reason } => {
+                let link_id = ev.arena.slots[sid].link_id
+                let origin = ev.arena.slots[sid].origin
+                let hold_id = ev.arena.slots[sid].hold_id
+                let principal = ev.arena.slots[sid].principal.clone()
+                let calls: Vec<u64> = Vec.with_capacity(ev.arena.slots[sid].in_flight_calls.len())
+                for j in 0..ev.arena.slots[sid].in_flight_calls.len() {
+                    calls.push(ev.arena.slots[sid].in_flight_calls[j])
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("principal", principal)
+                w.field_str("reason", reason)
+                w.field_u64("epoch", ev.tick_epoch)
+                w.end_object()
+                let rev_json = w.finish()
+                ev.arena.remove(sid)
+                revokes.push(RevokeAction {
+                    sub_id: sid,
+                    link_id,
+                    origin,
+                    hold_id,
+                    principal,
+                    reason,
+                    canceled_calls: move calls,
+                    revoke_frame: .Revoke { revocation_json: rev_json },
+                })
+            }
+        }
+    }
+    revokes
+}
