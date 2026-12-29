@@ -329,6 +329,21 @@ int32_t bp_tls_start(int32_t fd, const uint8_t *host, uint64_t host_len,
     const char *extra_ca = getenv("SSL_CERT_FILE");
     if (extra_ca && extra_ca[0]) {
         (void)SSL_CTX_load_verify_locations(ctx, extra_ca, NULL);
+    } else {
+        /* Load standard distro CA bundles so portable binaries built on Arch/OpenSSL 4
+           also verify TLS cleanly on Debian/Ubuntu/Fedora/SUSE hosts. */
+        static const char *const kCaBundles[] = {
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            NULL
+        };
+        for (size_t i = 0; kCaBundles[i] != NULL; ++i) {
+            if (access(kCaBundles[i], R_OK) == 0) {
+                (void)SSL_CTX_load_verify_locations(ctx, kCaBundles[i], NULL);
+                break;
+            }
+        }
     }
 
     SSL *ssl = SSL_new(ctx);

@@ -217,7 +217,8 @@ restore_version_blood() {
 }
 
 BIN_STAGE="${STAGE_DIR}/bin"
-mkdir -p "$BIN_STAGE"
+LIB_STAGE="${STAGE_DIR}/lib"
+mkdir -p "$BIN_STAGE" "$LIB_STAGE"
 
 if [ "$SKIP_BUILD" -eq 1 ]; then
     [ -n "$PREBUILT_BIN_DIR" ] || { echo "release.sh: --skip-build requires --bin-dir DIR" >&2; exit 2; }
@@ -262,44 +263,164 @@ EOF
         fi
     }
 
+    bundle_core_libs() {
+        local bin_dir="$1"
+        local lib_dir="$2"
+        mkdir -p "$lib_dir"
+        local bin line soname resolved
+        for bin in "${bin_dir}/mito" "${bin_dir}/ribod"; do
+            [ -x "$bin" ] || continue
+            while IFS= read -r line; do
+                case "$line" in
+                    *"=> /"*)
+                        soname="$(printf '%s\n' "$line" | awk '{print $1}')"
+                        resolved="$(printf '%s\n' "$line" | awk '{print $3}')"
+                        case "$soname" in
+                            libssl.so.* | libcrypto.so.* | libsqlite3.so.* | libbrotli*.so.* | libzstd.so.*)
+                                if [ -f "$resolved" ] && [ ! -f "${lib_dir}/${soname}" ]; then
+                                    cp -L "$resolved" "${lib_dir}/${soname}"
+                                    chmod 0755 "${lib_dir}/${soname}"
+                                fi
+                                ;;
+                        esac
+                        ;;
+                esac
+            done < <(ldd "$bin" 2>/dev/null || true)
+        done
+    }
+
+    make_rpath_cc_wrapper() {
+        local wrapper_path="$1"
+        local base_cc="${BLOOD_CC:-clang}"
+        cat > "$wrapper_path" <<EOF
+#!/bin/sh
+is_link=0
+is_compile=0
+for a in "\$@"; do
+    case "\$a" in
+        -c|-E|-S|-v|--version) is_compile=1 ;;
+        -o|-o*) is_link=1 ;;
+    esac
+done
+if [ "\$is_link" -eq 1 ] && [ "\$is_compile" -eq 0 ]; then
+    exec "${base_cc}" "\$@" '-Wl,--disable-new-dtags,-rpath,\$ORIGIN/../lib'
+fi
+exec "${base_cc}" "\$@"
+EOF
+        chmod 0755 "$wrapper_path"
+    }
+
     build_inside_env() {
         local out_dir="$1"
+        local lib_dir="$2"
+        local cc_wrap="${STAGE_DIR}/cc-rpath.sh"
         ensure_generated_assets
+        make_rpath_cc_wrapper "$cc_wrap"
         echo "[release] Building mito (${MITO_ENTRY}, v${VERSION})..."
-        blood build --release "$MITO_ENTRY" -o "${out_dir}/mito"
+        BLOOD_CC="$cc_wrap" blood build --release "$MITO_ENTRY" -o "${out_dir}/mito"
         echo "[release] Building ribod (${RIBOD_ENTRY}, v${VERSION})..."
-        blood build --release "$RIBOD_ENTRY" -o "${out_dir}/ribod"
+        BLOOD_CC="$cc_wrap" blood build --release "$RIBOD_ENTRY" -o "${out_dir}/ribod"
         echo "[release] Building ribo (${RIBO_ENTRY}, v${VERSION})..."
-        blood build --release "$RIBO_ENTRY" -o "${out_dir}/ribo"
+        BLOOD_CC="$cc_wrap" blood build --release "$RIBO_ENTRY" -o "${out_dir}/ribo"
         chmod 0755 "${out_dir}/mito" "${out_dir}/ribod" "${out_dir}/ribo"
+        bundle_core_libs "$out_dir" "$lib_dir"
     }
 
     if [ "$IN_CONTAINER" -eq 0 ] && ! has_native_build_env; then
         if command -v docker >/dev/null 2>&1 && docker image inspect "${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}" >/dev/null 2>&1; then
             REL_BIN_STAGE="${BIN_STAGE#"$ROOT"/}"
+            REL_LIB_STAGE="${LIB_STAGE#"$ROOT"/}"
             COPY_BACK=0
             if [ "$REL_BIN_STAGE" = "$BIN_STAGE" ]; then
                 WORKSPACE_BIN_STAGE="$(mktemp -d "$ROOT/.release-stage-XXXXXX")"
-                REL_BIN_STAGE="${WORKSPACE_BIN_STAGE#"$ROOT"/}"
+                mkdir -p "${WORKSPACE_BIN_STAGE}/bin" "${WORKSPACE_BIN_STAGE}/lib"
+                REL_BIN_STAGE="${WORKSPACE_BIN_STAGE#"$ROOT"/}/bin"
+                REL_LIB_STAGE="${WORKSPACE_BIN_STAGE#"$ROOT"/}/lib"
                 COPY_BACK=1
             fi
-            echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
-            "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
-                [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
-                [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
-                blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
-                blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
-                blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
-                chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'"
+            CC_WRAP_HOST="${ROOT}/${REL_BIN_STAGE}/../cc-rpath.sh"
+            CC_WRAP_CONT="/workspace/${REL_BIN_STAGE}/../cc-rpath.sh"
+            make_rpath_cc_wrapper "$CC_WRAP_HOST"
+
+            # Build portable `mito` + `ribod` on Ubuntu 24.04 (GLIBC 2.39 / OpenSSL 3) so
+            # CLI and daemon binaries run across Ubuntu 24.04+, Debian, Fedora, Arch, and CachyOS.
+            PORTABLE_IMG="${MARROW_PORTABLE_IMAGE:-marrow-ubuntu24-builder:latest}"
+            if ! docker image inspect "$PORTABLE_IMG" >/dev/null 2>&1 && [ -f "$ROOT/docker/Dockerfile.ubuntu24-release" ]; then
+                echo "[release] Building portable Ubuntu 24.04 builder image (${PORTABLE_IMG})..."
+                docker build -t "$PORTABLE_IMG" -f "$ROOT/docker/Dockerfile.ubuntu24-release" "$ROOT/docker"
+            fi
+
+            if docker image inspect "$PORTABLE_IMG" >/dev/null 2>&1; then
+                echo "[release] Building portable mito + ribod inside ${PORTABLE_IMG} (GLIBC 2.39 / OpenSSL 3)..."
+                mkdir -p "$HOME/.cache/blood"
+                docker run --rm -i \
+                    -u "$(id -u):$(id -g)" \
+                    -v "$ROOT:/workspace" \
+                    -v "$HOME/.blood:/home/dev/.blood:ro" \
+                    -v "$HOME/.cache/blood:/home/dev/.cache/blood" \
+                    -w /workspace \
+                    -e "HOME=/home/dev" \
+                    -e "BLOOD_CC=${CC_WRAP_CONT}" \
+                    "$PORTABLE_IMG" bash -lc "set -euo pipefail
+                        blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
+                        blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
+                        chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'
+                        mkdir -p '${REL_LIB_STAGE}'
+                        for bin in '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
+                            ldd \"\$bin\" | awk '/=> \//{print \$1, \$3}' | while read -r so path; do
+                                case \"\$so\" in
+                                    libssl.so.*|libcrypto.so.*|libsqlite3.so.*)
+                                        if [ -f \"\$path\" ] && [ ! -f '${REL_LIB_STAGE}/'\"\$so\" ]; then
+                                            cp -L \"\$path\" '${REL_LIB_STAGE}/'\"\$so\"
+                                            chmod 0755 '${REL_LIB_STAGE}/'\"\$so\"
+                                        fi
+                                        ;;
+                                esac
+                            done
+                        done"
+
+                echo "[release] Building ribo desktop binary inside scripts/dev-shell.sh (Arch Wayland + Vulkan + WPE 2.54)..."
+                "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
+                    [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
+                    [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
+                    BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
+                    chmod 0755 '${REL_BIN_STAGE}/ribo'"
+            else
+                echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
+                "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
+                    [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
+                    [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
+                    BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
+                    BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
+                    BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
+                    chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'
+                    mkdir -p '${REL_LIB_STAGE}'
+                    for bin in '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
+                        ldd \"\$bin\" | awk '/=> \//{print \$1, \$3}' | while read -r so path; do
+                            case \"\$so\" in
+                                libssl.so.*|libcrypto.so.*|libsqlite3.so.*|libbrotli*.so.*|libzstd.so.*)
+                                    if [ -f \"\$path\" ] && [ ! -f '${REL_LIB_STAGE}/'\"\$so\" ]; then
+                                        cp -L \"\$path\" '${REL_LIB_STAGE}/'\"\$so\"
+                                        chmod 0755 '${REL_LIB_STAGE}/'\"\$so\"
+                                    fi
+                                    ;;
+                            esac
+                        done
+                    done"
+            fi
+            rm -f "$CC_WRAP_HOST"
             if [ "$COPY_BACK" -eq 1 ]; then
-                cp "${WORKSPACE_BIN_STAGE}/mito" "${WORKSPACE_BIN_STAGE}/ribod" "${WORKSPACE_BIN_STAGE}/ribo" "${BIN_STAGE}/"
+                cp "${WORKSPACE_BIN_STAGE}/bin/mito" "${WORKSPACE_BIN_STAGE}/bin/ribod" "${WORKSPACE_BIN_STAGE}/bin/ribo" "${BIN_STAGE}/"
+                if [ -d "${WORKSPACE_BIN_STAGE}/lib" ]; then
+                    cp -a "${WORKSPACE_BIN_STAGE}/lib/." "${LIB_STAGE}/" 2>/dev/null || true
+                fi
             fi
         else
             echo "release.sh: blood + Arch GPU dev libraries not found and Docker image unavailable" >&2
             exit 1
         fi
     else
-        build_inside_env "$BIN_STAGE"
+        build_inside_env "$BIN_STAGE" "$LIB_STAGE"
     fi
 
     restore_version_blood
@@ -406,8 +527,9 @@ PY
 # 1. Stage versioned tarball: dist/marrow-v<ver>-linux-x86_64.tar.gz
 TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
 TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
-mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps"
+mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps"
 cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
+cp -a "${LIB_STAGE}/." "${TAR_TREE}/lib/" 2>/dev/null || true
 cp "${SHARE_APPS}/ribo.desktop" "${TAR_TREE}/share/applications/ribo.desktop"
 cp "${SHARE_ICONS}/ribo.svg" "${TAR_TREE}/share/icons/hicolor/scalable/apps/ribo.svg"
 cp "${SHARE_ICONS_256}/ribo.png" "${TAR_TREE}/share/icons/hicolor/256x256/apps/ribo.png"
@@ -418,11 +540,13 @@ tar -czf "${TARBALL_PATH}" -C "${STAGE_DIR}" "${TAR_ROOT_NAME}"
 # 2. Stage Ribo.AppDir (and optionally pack Ribo-<ver>-x86_64.AppImage)
 rm -rf "${APPDIR_PATH}"
 mkdir -p "${APPDIR_PATH}/usr/bin" \
+    "${APPDIR_PATH}/usr/lib" \
     "${APPDIR_PATH}/usr/share/applications" \
     "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps" \
     "${APPDIR_PATH}/usr/share/icons/hicolor/256x256/apps"
 
 cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
+cp -a "${LIB_STAGE}/." "${APPDIR_PATH}/usr/lib/" 2>/dev/null || true
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/ribo.desktop"
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/usr/share/applications/ribo.desktop"
 cp "${SHARE_ICONS}/ribo.svg" "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps/ribo.svg"
@@ -553,6 +677,14 @@ echo "  - ${MANIFEST_PATH}"
 echo "  - ${SUMS_PATH}"
 
 if [ "$PUBLISH" -eq 1 ]; then
+    if [ "$SKIP_BUILD" -eq 0 ] && [ -x "$ROOT/scripts/test-release.sh" ]; then
+        echo "[release] Running pre-publish release verification gate..."
+        if command -v docker >/dev/null 2>&1; then
+            "$ROOT/scripts/test-release.sh" "$OUT_ABS" "$VERSION" --matrix
+        else
+            "$ROOT/scripts/test-release.sh" "$OUT_ABS" "$VERSION"
+        fi
+    fi
     command -v gh >/dev/null 2>&1 || { echo "release.sh: gh CLI is required for --publish" >&2; exit 1; }
     UPLOAD_FILES=("${TARBALL_PATH}" "${MANIFEST_PATH}" "${SUMS_PATH}")
     if [ "$HAS_APPIMAGE" -eq 1 ]; then
