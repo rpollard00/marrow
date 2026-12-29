@@ -1,0 +1,683 @@
+/// Closed-schema fail-closed `/etc/pi` admin policy parser matching upstream `AdminPiConfig`:
+/// - Supports JSONC (`//` line comments and trailing commas; refuses `/* */` block comments).
+/// - Closed schema at every object level: rejects ANY unknown key or invalid type.
+/// - Rejects `radius` pin as unsupported, and rejects `plugins.required` / `plugins.deny` conflicts.
+/// - Checks filesystem safety via `std.sys.Fs.lstat`: refuses symlinks/non-regular files and
+///   refuses world-writable (`mode & 0o002 != 0`) or group-writable (`mode & 0o020 != 0`) files.
+/// - Loads `/etc/pi/pi.json` + sorted `/etc/pi/pi.d/*.json` drop-ins (ignoring dotfiles).
+namespace marrow.ribo_auth
+
+pub const WORLD_WRITE_BIT: u16 = 2u16
+pub const GROUP_WRITE_BIT: u16 = 16u16
+
+@derive(Eq, Show)
+pub enum PolicyError {
+    IoError { path: str, msg: str }
+    NotRegularFile { path: str }
+    InsecurePermissions { path: str, mode: u16, reason: str }
+    SyntaxError { msg: str }
+    UnknownKey { path: str, key: str }
+    InvalidType { path: str, expected: str }
+    UnsupportedField { path: str, msg: str }
+    InvalidValue { path: str, msg: str }
+    Conflict { plugin: str }
+    Crypto { msg: str }
+}
+
+@derive(Eq, Show)
+pub enum SourcePattern {
+    Npm { spec: str }
+    Git { spec: str }
+    Folder { path: str }
+}
+
+@derive(Eq, Show)
+pub enum FileMatcher {
+    Url { url: str }
+    Command { command: str, args: Vec<str>, folder: Option<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KindMakeMode {
+    Kind
+    Listed
+    None
+}
+
+@derive(Eq, Show)
+pub struct AdminPluginsPolicy {
+    pub own_folder: bool
+    pub sources: Vec<str>
+    pub allow_sources: Vec<SourcePattern>
+    pub required: Vec<str>
+    pub deny: Vec<str>
+}
+
+pub fn AdminPluginsPolicy.default() -> AdminPluginsPolicy {
+    AdminPluginsPolicy {
+        own_folder: true,
+        sources: [],
+        allow_sources: [],
+        required: [],
+        deny: [],
+    }
+}
+
+@derive(Eq)
+pub struct AdminKindPolicy {
+    pub value_json: Option<str>
+    pub lock: Option<bool>
+    pub make: Option<KindMakeMode>
+    pub allow: Vec<FileMatcher>
+    pub deny: Vec<FileMatcher>
+}
+
+pub struct AdminPolicy {
+    pub plugins: AdminPluginsPolicy
+    pub kinds: std.SecureMap<str, AdminKindPolicy>
+}
+
+pub fn AdminPolicy.empty() -> AdminPolicy
+    needs { marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    let key = match try random_sip_key() {
+        .Ok(k) => k
+        .Err(e) => fail .Crypto { msg: "$e" }
+    }
+    AdminPolicy {
+        plugins: AdminPluginsPolicy.default(),
+        kinds: std.SecureMap.with_key(key),
+    }
+}
+
+/// Verifies that `path` is a regular file (not a symlink or directory) and is neither
+/// world-writable (`o+w`, `0o002`) nor group-writable (`g+w`, `0o020`).
+pub fn check_policy_file_permissions(path: str) -> ()
+    needs { std.sys.Fs }
+    fails { PolicyError }
+{
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(e) => fail .IoError { path: path.clone(), msg: "$e" }
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { path: path.clone() }
+    }
+    if (st.mode & WORLD_WRITE_BIT) != 0u16 {
+        fail .InsecurePermissions {
+            path: path.clone(),
+            mode: st.mode,
+            reason: "file is world-writable (o+w); chmod o-w it",
+        }
+    }
+    if (st.mode & GROUP_WRITE_BIT) != 0u16 {
+        fail .InsecurePermissions {
+            path: path.clone(),
+            mode: st.mode,
+            reason: "file is group-writable (g+w); chmod g-w it",
+        }
+    }
+}
+
+/// Verifies a policy directory (`etc/pi` or `pi.d`) is a directory and neither world- nor group-writable.
+pub fn check_policy_dir_permissions(path: str) -> ()
+    needs { std.sys.Fs }
+    fails { PolicyError }
+{
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(e) => fail .IoError { path: path.clone(), msg: "$e" }
+    }
+    if st.kind != .Dir {
+        fail .IoError { path: path.clone(), msg: "expected policy directory" }
+    }
+    if (st.mode & WORLD_WRITE_BIT) != 0u16 {
+        fail .InsecurePermissions {
+            path: path.clone(),
+            mode: st.mode,
+            reason: "directory is world-writable (o+w); chmod o-w it",
+        }
+    }
+    if (st.mode & GROUP_WRITE_BIT) != 0u16 {
+        fail .InsecurePermissions {
+            path: path.clone(),
+            mode: st.mode,
+            reason: "directory is group-writable (g+w); chmod g-w it",
+        }
+    }
+}
+
+/// Strips UTF-8 BOM, `//` line comments, and trailing commas before `}` or `]`.
+/// Strictly rejects `/* */` block comments (matching upstream `formats.ts`).
+pub fn strip_jsonc(raw: str) -> str fails { PolicyError } {
+    let b = std.bytes.of_str(raw)
+    let start: u64 = if b.len() >= 3u64 && b[0] == 0xefu8 && b[1] == 0xbbu8 && b[2] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let no_comments = std.bytes.Bytes.with_capacity(b.len())
+    let i = start
+    let in_str = false
+    let escaped = false
+
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            no_comments.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == 34u8 {
+                in_str = false
+            }
+            i += 1u64
+        } else if c == 34u8 {
+            in_str = true
+            no_comments.push_byte(c)
+            i += 1u64
+        } else if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+            // `//` line comment -> skip to newline
+            i += 2u64
+            while i < b.len() && b[i] != 10u8 {
+                i += 1u64
+            }
+        } else if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 42u8 {
+            fail .SyntaxError { msg: "block comments (/* */) are not allowed in /etc/pi JSONC policy" }
+        } else {
+            no_comments.push_byte(c)
+            i += 1u64
+        }
+    }
+
+    // Second pass: remove trailing commas before `}` or `]` outside strings.
+    let src = std.bytes.Bytes.into_vec(move no_comments)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let j: u64 = 0u64
+    let str2 = false
+    let esc2 = false
+    while j < src.len() {
+        let c = src[j]
+        if str2 {
+            out.push_byte(c)
+            if esc2 {
+                esc2 = false
+            } else if c == 92u8 {
+                esc2 = true
+            } else if c == 34u8 {
+                str2 = false
+            }
+            j += 1u64
+        } else if c == 34u8 {
+            str2 = true
+            out.push_byte(c)
+            j += 1u64
+        } else if c == 44u8 {
+            // Look ahead past whitespace for `}` (125) or `]` (93)
+            let k = j + 1u64
+            while k < src.len() && is_ws_byte(src[k]) {
+                k += 1u64
+            }
+            if k < src.len() && (src[k] == 125u8 || src[k] == 93u8) {
+                // Trailing comma -> omit
+                j += 1u64
+            } else {
+                out.push_byte(c)
+                j += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            j += 1u64
+        }
+    }
+
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .SyntaxError { msg: "invalid UTF-8 in policy" }
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Parses and validates an `/etc/pi` admin policy JSONC document using strict closed-schema validation.
+pub fn parse_admin_policy_jsonc(text: str) -> AdminPolicy
+    needs { marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    let cleaned = strip_jsonc(text)?
+    if cleaned.trim().is_empty() {
+        return AdminPolicy.empty()?
+    }
+    let root = match try std.json.Value.parse(cleaned) {
+        .Ok(v) => v
+        .Err(e) => fail .SyntaxError { msg: "invalid JSON in admin policy: $e" }
+    }
+    parse_admin_policy_value(root)?
+}
+
+/// Validates a parsed JSON value against the closed `AdminPiConfig` schema.
+pub fn parse_admin_policy_value(root: std.json.Value) -> AdminPolicy
+    needs { marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    let .Object { keys, values } = root else {
+        fail .InvalidType { path: "/", expected: "object" }
+    }
+    let policy = AdminPolicy.empty()?
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "$$schema" {
+            // Top-level "$schema" hint is allowed and stripped before validation.
+            continue
+        } else if k == "plugins" {
+            policy.plugins = parse_plugins_section(values[i])?
+        } else if k == "kinds" {
+            parse_kinds_section(values[i], mut policy.kinds)?
+        } else if k == "radius" {
+            fail .UnsupportedField {
+                path: "/radius",
+                msg: "the Radius pin isn't supported yet: remove `radius` from admin policy",
+            }
+        } else {
+            fail .UnknownKey { path: "/$k", key: k.clone() }
+        }
+    }
+    validate_policy_invariants(policy)?
+    policy
+}
+
+priv fn parse_str_array(path: str, v: std.json.Value) -> Vec<str> fails { PolicyError } {
+    let .List { items } = v else {
+        fail .InvalidType { path: path.clone(), expected: "string[]" }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .Str { value } = items[i] else {
+            fail .InvalidType { path: "$path/$i", expected: "string" }
+        }
+        if value.is_empty() {
+            fail .InvalidValue { path: "$path/$i", msg: "entry must not be empty" }
+        }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn parse_source_pattern(path: str, v: std.json.Value) -> SourcePattern fails { PolicyError } {
+    let .Object { keys, values } = v else {
+        fail .InvalidType { path: path.clone(), expected: "object ({npm}|{git}|{folder})" }
+    }
+    if keys.len() != 1u64 {
+        if keys.len() == 0u64 {
+            fail .InvalidValue { path: path.clone(), msg: "source pattern must specify exactly one of npm, git, or folder" }
+        }
+        // Check if any key is unknown first
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "npm" && k != "git" && k != "folder" {
+                fail .UnknownKey { path: "$path/$k", key: k.clone() }
+            }
+        }
+        fail .InvalidValue { path: path.clone(), msg: "source pattern must specify exactly one of npm, git, or folder" }
+    }
+    let k = keys[0]
+    let .Str { value: spec } = values[0] else {
+        fail .InvalidType { path: "$path/$k", expected: "string" }
+    }
+    if spec.is_empty() {
+        fail .InvalidValue { path: "$path/$k", msg: "pattern must not be empty" }
+    }
+    if k == "npm" {
+        return .Npm { spec: spec.clone() }
+    }
+    if k == "git" {
+        if !spec.contains("/") {
+            fail .InvalidValue { path: "$path/git", msg: "git pattern must include host/path" }
+        }
+        return .Git { spec: spec.clone() }
+    }
+    if k == "folder" {
+        if !spec.starts_with("/") {
+            fail .InvalidValue { path: "$path/folder", msg: "folder pattern must be an absolute path" }
+        }
+        return .Folder { path: spec.clone() }
+    }
+    fail .UnknownKey { path: "$path/$k", key: k.clone() }
+}
+
+priv fn parse_plugins_section(v: std.json.Value) -> AdminPluginsPolicy fails { PolicyError } {
+    let .Object { keys, values } = v else {
+        fail .InvalidType { path: "/plugins", expected: "object" }
+    }
+    let p = AdminPluginsPolicy.default()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "ownFolder" {
+            let .Bool { value: b } = values[i] else {
+                fail .InvalidType { path: "/plugins/ownFolder", expected: "boolean" }
+            }
+            p.own_folder = b
+        } else if k == "sources" {
+            p.sources = parse_str_array("/plugins/sources", values[i])?
+        } else if k == "allowSources" {
+            let .List { items } = values[i] else {
+                fail .InvalidType { path: "/plugins/allowSources", expected: "SourcePattern[]" }
+            }
+            let pats: Vec<SourcePattern> = Vec.with_capacity(items.len())
+            for j in 0..items.len() {
+                pats.push(parse_source_pattern("/plugins/allowSources/$j", items[j])?)
+            }
+            p.allow_sources = move pats
+        } else if k == "required" {
+            p.required = parse_str_array("/plugins/required", values[i])?
+        } else if k == "deny" {
+            p.deny = parse_str_array("/plugins/deny", values[i])?
+        } else {
+            fail .UnknownKey { path: "/plugins/$k", key: k.clone() }
+        }
+    }
+    p
+}
+
+priv fn parse_file_matcher(path: str, v: std.json.Value) -> FileMatcher fails { PolicyError } {
+    let .Object { keys, values } = v else {
+        fail .InvalidType { path: path.clone(), expected: "object ({url} or {command, args?, folder?})" }
+    }
+    let has_url = false
+    let url_val = ""
+    let has_cmd = false
+    let cmd_val = ""
+    let args_val: Vec<str> = []
+    let folder_val: Option<str> = .None
+    let saw_args_or_folder = false
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "url" {
+            let .Str { value: s } = values[i] else {
+                fail .InvalidType { path: "$path/url", expected: "string" }
+            }
+            if !s.starts_with("http://") && !s.starts_with("https://") {
+                fail .InvalidValue { path: "$path/url", msg: "url must start with http:// or https://" }
+            }
+            if s.contains("?") || s.contains("#") || s.contains("@") {
+                fail .InvalidValue { path: "$path/url", msg: "url must not include query, hash, or credentials" }
+            }
+            has_url = true
+            url_val = s.clone()
+        } else if k == "command" {
+            let .Str { value: s } = values[i] else {
+                fail .InvalidType { path: "$path/command", expected: "string" }
+            }
+            if s.is_empty() {
+                fail .InvalidValue { path: "$path/command", msg: "command must not be empty" }
+            }
+            has_cmd = true
+            cmd_val = s.clone()
+        } else if k == "args" {
+            saw_args_or_folder = true
+            args_val = parse_str_array("$path/args", values[i])?
+        } else if k == "folder" {
+            saw_args_or_folder = true
+            let .Str { value: s } = values[i] else {
+                fail .InvalidType { path: "$path/folder", expected: "string" }
+            }
+            if !s.starts_with("/") {
+                fail .InvalidValue { path: "$path/folder", msg: "folder must be an absolute path" }
+            }
+            folder_val = .Some(s.clone())
+        } else {
+            fail .UnknownKey { path: "$path/$k", key: k.clone() }
+        }
+    }
+
+    if has_url && !has_cmd && !saw_args_or_folder {
+        return .Url { url: url_val }
+    }
+    if has_cmd && !has_url {
+        return .Command { command: cmd_val, args: move args_val, folder: folder_val }
+    }
+    fail .InvalidValue { path: path.clone(), msg: "matcher must be either {url} or {command, args?, folder?}" }
+}
+
+priv fn parse_matcher_array(path: str, v: std.json.Value) -> Vec<FileMatcher> fails { PolicyError } {
+    let .List { items } = v else {
+        fail .InvalidType { path: path.clone(), expected: "FileMatcher[]" }
+    }
+    let out: Vec<FileMatcher> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(parse_file_matcher("$path/$i", items[i])?)
+    }
+    out
+}
+
+priv fn parse_kinds_section(v: std.json.Value, mut out: std.SecureMap<str, AdminKindPolicy>) -> () fails { PolicyError } {
+    let .Object { keys, values } = v else {
+        fail .InvalidType { path: "/kinds", expected: "object" }
+    }
+    for i in 0..keys.len() {
+        let kind_name = keys[i]
+        let kp = "/kinds/$kind_name"
+        let .Object { keys: ek, values: ev } = values[i] else {
+            fail .InvalidType { path: kp, expected: "object" }
+        }
+        let value_json: Option<str> = .None
+        let lock: Option<bool> = .None
+        let make: Option<KindMakeMode> = .None
+        let allow: Vec<FileMatcher> = []
+        let deny: Vec<FileMatcher> = []
+
+        for j in 0..ek.len() {
+            let f = ek[j]
+            if f == "value" {
+                if !ev[j].is_object() {
+                    fail .InvalidType { path: "$kp/value", expected: "object" }
+                }
+                value_json = .Some(ev[j].encode())
+            } else if f == "lock" {
+                let .Bool { value: b } = ev[j] else {
+                    fail .InvalidType { path: "$kp/lock", expected: "boolean" }
+                }
+                lock = .Some(b)
+            } else if f == "make" {
+                let .Str { value: s } = ev[j] else {
+                    fail .InvalidType { path: "$kp/make", expected: "\"kind\" | \"listed\" | \"none\"" }
+                }
+                if s == "kind" {
+                    make = .Some(.Kind)
+                } else if s == "listed" {
+                    make = .Some(.Listed)
+                } else if s == "none" {
+                    make = .Some(.None)
+                } else {
+                    fail .InvalidValue { path: "$kp/make", msg: "invalid make mode: $s" }
+                }
+            } else if f == "allow" {
+                allow = parse_matcher_array("$kp/allow", ev[j])?
+            } else if f == "deny" {
+                deny = parse_matcher_array("$kp/deny", ev[j])?
+            } else {
+                fail .UnknownKey { path: "$kp/$f", key: f.clone() }
+            }
+        }
+        out.insert(kind_name.clone(), AdminKindPolicy {
+            value_json,
+            lock,
+            make,
+            allow: move allow,
+            deny: move deny,
+        })
+    }
+}
+
+priv fn validate_policy_invariants(p: AdminPolicy) -> () fails { PolicyError } {
+    for i in 0..p.plugins.required.len() {
+        let req = p.plugins.required[i]
+        for j in 0..p.plugins.deny.len() {
+            if p.plugins.deny[j] == req {
+                fail .Conflict { plugin: req.clone() }
+            }
+        }
+    }
+}
+
+priv fn read_policy_text(path: str) -> str
+    needs { std.sys.Fs }
+    fails { PolicyError }
+{
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(e) => fail .IoError { path: path.clone(), msg: "$e" }
+    }
+    match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(s) => s
+        .Err(_) => fail .SyntaxError { msg: "$path: invalid UTF-8" }
+    }
+}
+
+priv fn path_exists_checked(path: str) -> bool
+    needs { std.sys.Fs }
+    fails { PolicyError }
+{
+    match try std.sys.Fs.exists(path) {
+        .Ok(b) => b
+        .Err(e) => fail .IoError { path: path.clone(), msg: "$e" }
+    }
+}
+
+/// Loads a single `/etc/pi` policy file with fail-closed permission and closed-schema checks.
+pub fn load_admin_policy_file(path: str) -> AdminPolicy
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    check_policy_file_permissions(path)?
+    let text = read_policy_text(path)?
+    parse_admin_policy_jsonc(text)?
+}
+
+priv fn merge_json_objects(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    match (base, overlay) {
+        (.Object { keys: bk, values: bv }, .Object { keys: ok, values: ov }) => {
+            let ks: Vec<str> = Vec.with_capacity(bk.len() + ok.len())
+            let vs: Vec<std.json.Value> = Vec.with_capacity(bv.len() + ov.len())
+            for i in 0..bk.len() {
+                ks.push(bk[i].clone())
+                vs.push(clone_json_val(bv[i]))
+            }
+            for i in 0..ok.len() {
+                let k = ok[i]
+                let found = false
+                for j in 0..ks.len() {
+                    if ks[j] == k {
+                        found = true
+                        vs[j] = merge_json_objects(vs[j], ov[i])
+                        break
+                    }
+                }
+                if !found {
+                    ks.push(k.clone())
+                    vs.push(clone_json_val(ov[i]))
+                }
+            }
+            .Object { keys: move ks.items, values: move vs.items }
+        }
+        (_, over) => clone_json_val(over)
+    }
+}
+
+priv fn clone_json_val(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(clone_json_val(items[i]))
+            }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec.with_capacity(keys.len())
+            let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(clone_json_val(values[i]))
+            }
+            .Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+priv fn read_validated_json_object(path: str) -> std.json.Value
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    check_policy_file_permissions(path)?
+    let text = read_policy_text(path)?
+    let cleaned = strip_jsonc(text)?
+    if cleaned.trim().is_empty() {
+        let empty_k: Vec<str> = []
+        let empty_v: Vec<std.json.Value> = []
+        return .Object { keys: move empty_k.items, values: move empty_v.items }
+    }
+    let parsed = match try std.json.Value.parse(cleaned) {
+        .Ok(v) => v
+        .Err(e) => fail .SyntaxError { msg: "$path: $e" }
+    }
+    // Validate each individual source fail-closed before merging.
+    let _ = parse_admin_policy_value(parsed)?
+    parsed
+}
+
+/// Loads `/etc/pi/pi.json` + lexicographically sorted `/etc/pi/pi.d/*.json` drop-ins
+/// (ignoring dotfiles), verifying permissions on the directory and every file, merging layers,
+/// and re-validating the merged policy against the closed `AdminPiConfig` schema.
+pub fn load_admin_policy_dir(etc_pi_dir: str) -> AdminPolicy
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { PolicyError }
+{
+    if !path_exists_checked(etc_pi_dir)? {
+        return AdminPolicy.empty()?
+    }
+    check_policy_dir_permissions(etc_pi_dir)?
+
+    let empty_k: Vec<str> = []
+    let empty_v: Vec<std.json.Value> = []
+    let merged: std.json.Value = .Object { keys: move empty_k.items, values: move empty_v.items }
+
+    let main_file = std.path.join(etc_pi_dir, "pi.json")
+    if path_exists_checked(main_file)? {
+        let main_obj = read_validated_json_object(main_file)?
+        merged = merge_json_objects(merged, main_obj)
+    }
+
+    let drop_dir = std.path.join(etc_pi_dir, "pi.d")
+    if path_exists_checked(drop_dir)? {
+        check_policy_dir_permissions(drop_dir)?
+        let entries = match try std.sys.Fs.list(drop_dir) {
+            .Ok(es) => es
+            .Err(e) => fail .IoError { path: drop_dir, msg: "$e" }
+        }
+        let names: Vec<str> = []
+        for i in 0..entries.len() {
+            let n = entries[i].name
+            if !n.starts_with(".") && n.ends_with(".json") {
+                names.push(n.clone())
+            }
+        }
+        names.sort()
+        for i in 0..names.len() {
+            let fp = std.path.join(drop_dir, names[i])
+            let drop_obj = read_validated_json_object(fp)?
+            merged = merge_json_objects(merged, drop_obj)
+        }
+    }
+
+    parse_admin_policy_value(merged)?
+}

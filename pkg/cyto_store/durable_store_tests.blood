@@ -1,0 +1,429 @@
+/// Tests for `marrow.cyto_store`: MemoryStore, FaultInjectStore, and
+/// SqliteDurableStore (13 STRICT tables, prefixable schema, split-brain fencing).
+namespace marrow.cyto_store
+
+priv fn make_sample_task(
+    tid: u64,
+    cid: u64,
+    parent: Option<marrow.cyto_core.TaskId>,
+    state: marrow.cyto_core.TaskState
+) -> marrow.cyto_core.TaskRecord {
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(tid)
+        conversation_id: marrow.cyto_core.ConversationId.new(cid)
+        parent_task_id: parent
+        kind: .Generation { model_id: "claude-sonnet", turn_index: 1u32, phase: .Preparing }
+        state: state.clone()
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: 1000
+        updated_at_ms: 1000
+    }
+}
+
+test "vm_store_crash_cut_invariants" (seed: u64) {
+    let st = MemoryStoreState.new(seed)
+    let .Ok(fence) = try st.acquire_lease("vm-node", 1000, 5000) else { assert false; return }
+    let cut = seed % 3u64
+    let fault = if (seed % 2u64) == 0u64 {
+        FaultState.new(.CrashBeforeCommit { target_commit: cut })
+    } else {
+        FaultState.new(.CrashAfterCommitBeforeReply { target_commit: cut })
+    }
+
+    let committed_before_crash: u64 = 0u64
+    for step in 0..3u64 {
+        let snap = st.snapshot()
+        let tid = 100u64 + step
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(tid, 2u64, .None, .Pending))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        match try fault.commit_batch(mut st, BatchCommitRequest {
+            fence_token: fence
+            owner_id: "vm-node"
+            now_ms: 1000 + step.to_i64() * 10
+            lease_ttl_ms: 5000
+            plans: [plan]
+        }) {
+            .Ok(_) => committed_before_crash += 1u64
+            .Err(.CrashBeforeCommit { .. }) => {
+                // Exact prefix before cut is durable; cut itself is absent.
+                assert st.snapshot().seq.raw == cut
+                break
+            }
+            .Err(.CrashAfterCommitBeforeReply { .. }) => {
+                // Cut IS durably persisted despite missing reply!
+                assert st.snapshot().seq.raw == cut + 1u64
+                break
+            }
+            .Err(_) => { assert false; return }
+        }
+    }
+    assert fault.faults_triggered == 1u64
+    assert committed_before_crash == cut
+}
+
+test "MemoryStore atomic batch commit, mechanical wake/signal derivation, outbox, and lease fencing" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+    let mem = MemoryStore.new(42u64)
+    defer MemoryStore.close(move mem)
+
+    provide { MemoryStoreLayer(mem.handle()) } {
+        let .Ok(fence_a) = try DurableStore.acquire_lease("writer-a", 1000, 5000) else { assert false; return }
+        assert fence_a == marrow.cyto_core.FenceToken.new(1u64)
+
+        let early = try DurableStore.acquire_lease("writer-b", 3000, 5000)
+        assert early is .Err(.LockedByOtherWriter { .. })
+
+        let .Ok(snap) = try DurableStore.snapshot() else { assert false; return }
+        let t_timer = make_sample_task(10u64, 2u64, .None, .WaitingTimer { wake_at_ms: 2500 })
+        let t_sig = make_sample_task(
+            11u64,
+            2u64,
+            .Some(marrow.cyto_core.TaskId.new(10u64)),
+            .WaitingSignal { signal_key: "subagent:done" }
+        )
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(t_timer)
+            wtx.put_task(t_sig)
+            wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
+                id: marrow.cyto_core.OutboxId.new(50u64)
+                kind: .RunEnded
+                conversation_id: marrow.cyto_core.ConversationId.new(2u64)
+                payload_json: "{\"done\":true}"
+                created_at_ms: 1000
+                delivered_at_ms: .None
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+
+        let .Ok(res) = try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "writer-a"
+            now_ms: 1100
+            lease_ttl_ms: 5000
+            plans: [plan]
+        }) else { assert false; return }
+        assert res.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+        assert res.delta.wakes_added.len() == 1u64
+        assert res.delta.signal_waits_added.len() == 1u64
+
+        let .Ok(due_before) = try DurableStore.due_wakes(2000, 10u64) else { assert false; return }
+        assert due_before.is_empty()
+        let .Ok(due_after) = try DurableStore.due_wakes(2500, 10u64) else { assert false; return }
+        assert due_after.len() == 1u64
+        assert due_after[0].task_id == marrow.cyto_core.TaskId.new(10u64)
+
+        let .Ok(waiters) = try DurableStore.signal_waiters("subagent:done") else { assert false; return }
+        assert waiters.len() == 1u64
+        assert waiters[0].task_id == marrow.cyto_core.TaskId.new(11u64)
+
+        let .Ok(snap2) = try DurableStore.snapshot() else { assert false; return }
+        let t_woke = make_sample_task(10u64, 2u64, .None, .Pending)
+        let plan2 = marrow.cyto_core.plan_commit(move snap2) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(t_woke)
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(res2) = try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "writer-a"
+            now_ms: 2500
+            lease_ttl_ms: 5000
+            plans: [plan2]
+        }) else { assert false; return }
+        assert res2.delta.wakes_removed.len() == 1u64
+        let .Ok(due_gone) = try DurableStore.due_wakes(9999, 10u64) else { assert false; return }
+        assert due_gone.is_empty()
+
+        let .Ok(pending) = try DurableStore.pending_outbox(10u64) else { assert false; return }
+        assert pending.len() == 1u64
+        assert (try DurableStore.ack_outbox([marrow.cyto_core.OutboxId.new(50u64)], fence_a, "writer-a", 2600, 5000)).is_ok()
+        let .Ok(pending_after) = try DurableStore.pending_outbox(10u64) else { assert false; return }
+        assert pending_after.is_empty()
+
+        let .Ok(fence_b) = try DurableStore.acquire_lease("writer-b", 8000, 5000) else { assert false; return }
+        assert fence_b == marrow.cyto_core.FenceToken.new(2u64)
+
+        let .Ok(snap3) = try DurableStore.snapshot() else { assert false; return }
+        let stale_plan = marrow.cyto_core.plan_commit(move snap3) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(99u64, 2u64, .None, .Pending))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let fenced = try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "writer-a"
+            now_ms: 8100
+            lease_ttl_ms: 5000
+            plans: [stale_plan]
+        })
+        assert fenced is .Err(.Fenced { expected: marrow.cyto_core.FenceToken { raw: 1u64 } })
+
+        let .Ok(final_snap) = try DurableStore.snapshot() else { assert false; return }
+        assert final_snap.tasks.lookup(marrow.cyto_core.TaskId.new(99u64)) is .None
+    }
+    }
+}
+
+test "FaultInjectLayer simulates CrashBeforeCommit, CrashAfterCommitBeforeReply, and TransientBusy" {
+    let mem = MemoryStore.new(7u64)
+    defer MemoryStore.close(move mem)
+    let ctrl = FaultController.new(.CrashBeforeCommit { target_commit: 0u64 })
+    defer FaultController.close(move ctrl)
+
+    provide { MemoryStoreLayer(mem.handle()), FaultInjectLayer(ctrl.handle()) } {
+        let .Ok(fence) = try DurableStore.acquire_lease("node-1", 1000, 5000) else { assert false; return }
+
+        let .Ok(s0) = try DurableStore.snapshot() else { assert false; return }
+        let p0 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(10u64, 2u64, .None, .Pending))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let r0 = try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: fence
+            owner_id: "node-1"
+            now_ms: 1000
+            lease_ttl_ms: 5000
+            plans: [p0]
+        })
+        assert r0 is .Err(.CrashBeforeCommit { commit_index: 0u64 })
+        let .Ok(after0) = try DurableStore.snapshot() else { assert false; return }
+        assert after0.seq == marrow.cyto_core.CommitSeq.zero()
+        assert after0.tasks.lookup(marrow.cyto_core.TaskId.new(10u64)) is .None
+
+        ctrl.set_rule(.CrashAfterCommitBeforeReply { target_commit: 1u64 })
+        let p1 = marrow.cyto_core.plan_commit(move after0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(10u64, 2u64, .None, .Running))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let r1 = try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: fence
+            owner_id: "node-1"
+            now_ms: 1100
+            lease_ttl_ms: 5000
+            plans: [p1]
+        })
+        assert r1 is .Err(.CrashAfterCommitBeforeReply { commit_index: 1u64 })
+        let .Ok(after1) = try DurableStore.snapshot() else { assert false; return }
+        assert after1.seq == marrow.cyto_core.CommitSeq.new(1u64)
+        assert after1.tasks.lookup(marrow.cyto_core.TaskId.new(10u64)) is .Some(_)
+
+        ctrl.set_rule(.TransientBusy { target_commit: 2u64, remaining_retries: 2u32 })
+        let p2 = marrow.cyto_core.plan_commit(move after1) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(11u64, 2u64, .None, .Pending))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let req2 = BatchCommitRequest {
+            fence_token: fence
+            owner_id: "node-1"
+            now_ms: 1200
+            lease_ttl_ms: 5000
+            plans: [p2]
+        }
+        assert (try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: req2.fence_token
+            owner_id: req2.owner_id.clone()
+            now_ms: req2.now_ms
+            lease_ttl_ms: req2.lease_ttl_ms
+            plans: req2.plans.clone()
+        })) is .Err(.Busy)
+        assert (try DurableStore.commit_batch(BatchCommitRequest {
+            fence_token: req2.fence_token
+            owner_id: req2.owner_id.clone()
+            now_ms: req2.now_ms
+            lease_ttl_ms: req2.lease_ttl_ms
+            plans: req2.plans.clone()
+        })) is .Err(.Busy)
+        let .Ok(r2) = try DurableStore.commit_batch(req2) else { assert false; return }
+        assert r2.new_seq == marrow.cyto_core.CommitSeq.new(2u64)
+    }
+}
+
+test "SqliteDurableStore 13 STRICT tables with prefix and split-brain dual-connection lease fencing" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let ts = std.sys.Clock.now()
+        let path = "/tmp/bloodpie-p3-durable-${ts}.db"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+
+        assert (try SqliteSchema.with_prefix("bad-prefix")).is_err()
+        assert (try SqliteSchema.with_prefix("1starts_digit")).is_err()
+        assert (try SqliteSchema.with_prefix("drop;table")).is_err()
+
+        let .Ok(store_a) = try SqliteDurableStore.open(path, "roam_", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store_a)
+        let .Ok(store_b) = try SqliteDurableStore.open(path, "roam_", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store_b)
+
+        let .Ok(tbl_cnt) = try store_a.table_count() else { assert false; return }
+        assert tbl_cnt == 13
+
+        let .Ok(fence_a) = try store_a.acquire_lease("writer-a", 1000, 5000) else { assert false; return }
+        assert fence_a == marrow.cyto_core.FenceToken.new(1u64)
+
+        let early_b = try store_b.acquire_lease("writer-b", 3000, 5000)
+        assert early_b is .Err(.LockedByOtherWriter { .. })
+
+        let .Ok(snap_a) = try store_a.snapshot() else { assert false; return }
+        let .Ok(ns) = try marrow.cyto_core.MemoNamespace.parse("plugin.test") else { assert false; return }
+        let plan_a = marrow.cyto_core.plan_commit(move snap_a) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                id: marrow.cyto_core.ConversationId.new(2u64)
+                owner_conversation_id: .None
+                owner_task_id: .None
+                run_epoch: marrow.cyto_core.RunEpoch.new(1u64)
+                active_submission: .Some(marrow.cyto_core.SubmissionId.new(3u64))
+                budget: marrow.cyto_core.TurnBudget.default()
+                usage: marrow.cyto_core.TurnUsage.zero()
+                meta_json: "{\"title\":\"alpha\"}"
+            })
+            wtx.put_submission(marrow.cyto_core.SubmissionRecord {
+                id: marrow.cyto_core.SubmissionId.new(3u64)
+                conversation_id: marrow.cyto_core.ConversationId.new(2u64)
+                request_id: .Some("req-1")
+                run_epoch: marrow.cyto_core.RunEpoch.new(1u64)
+                status: .Placed
+                payload_json: "{\"prompt\":\"hi\"}"
+            })
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(4u64)
+                conversation_id: marrow.cyto_core.ConversationId.new(2u64)
+                parent_id: .None
+                is_head: true
+                kind: "user"
+                payload_json: "{\"text\":\"hello\"}"
+            })
+            wtx.put_task(make_sample_task(5u64, 2u64, .None, .WaitingTimer { wake_at_ms: 4000 }))
+            wtx.put_task(make_sample_task(
+                6u64,
+                2u64,
+                .Some(marrow.cyto_core.TaskId.new(5u64)),
+                .WaitingSignal { signal_key: "sig:1" }
+            ))
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(7u64)
+                    kind: "pi.live"
+                    family: false
+                    key: ""
+                    scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(2u64) }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                    retired_at: .None
+                    value_json: "{\"text\":\"partial\"}"
+                },
+                false,
+                "{\"text\":\"partial\"}"
+            )
+            wtx.put_memo(ns, "k", "{\"v\":123}")
+            wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
+                id: marrow.cyto_core.OutboxId.new(8u64)
+                kind: .SubmissionSettled
+                conversation_id: marrow.cyto_core.ConversationId.new(2u64)
+                payload_json: "{\"sub\":3}"
+                created_at_ms: 1000
+                delivered_at_ms: .None
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+
+        let .Ok(res_a) = try store_a.commit_batch(BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "writer-a"
+            now_ms: 1500
+            lease_ttl_ms: 5000
+            plans: [plan_a]
+        }) else { assert false; return }
+        assert res_a.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+
+        let .Ok(wakes) = try store_b.due_wakes(5000, 10u64) else { assert false; return }
+        assert wakes.len() == 1u64 && wakes[0].task_id == marrow.cyto_core.TaskId.new(5u64)
+        let .Ok(sigs) = try store_b.signal_waiters("sig:1") else { assert false; return }
+        assert sigs.len() == 1u64 && sigs[0].task_id == marrow.cyto_core.TaskId.new(6u64)
+        let .Ok(outbox) = try store_b.pending_outbox(10u64) else { assert false; return }
+        assert outbox.len() == 1u64 && outbox[0].id == marrow.cyto_core.OutboxId.new(8u64)
+
+        let .Ok(fence_b) = try store_b.acquire_lease("writer-b", 7000, 5000) else { assert false; return }
+        assert fence_b == marrow.cyto_core.FenceToken.new(2u64)
+
+        let .Ok(snap_stale) = try store_a.snapshot() else { assert false; return }
+        let stale_plan = marrow.cyto_core.plan_commit(move snap_stale) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(999u64)
+                conversation_id: marrow.cyto_core.ConversationId.new(2u64)
+                parent_id: .Some(marrow.cyto_core.RecordId.new(4u64))
+                is_head: true
+                kind: "stale_split_brain"
+                payload_json: "{\"bad\":true}"
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let fenced_commit = try store_a.commit_batch(BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "writer-a"
+            now_ms: 7100
+            lease_ttl_ms: 5000
+            plans: [stale_plan]
+        })
+        assert fenced_commit is .Err(.Fenced { expected: marrow.cyto_core.FenceToken { raw: 1u64 } })
+
+        let fenced_ack = try store_a.ack_outbox([marrow.cyto_core.OutboxId.new(8u64)], fence_a, "writer-a", 7100, 5000)
+        assert fenced_ack is .Err(.Fenced { expected: marrow.cyto_core.FenceToken { raw: 1u64 } })
+
+        assert (try store_b.ack_outbox([marrow.cyto_core.OutboxId.new(8u64)], fence_b, "writer-b", 7200, 5000)).is_ok()
+        let .Ok(verify_snap) = try store_b.snapshot() else { assert false; return }
+        assert verify_snap.seq == marrow.cyto_core.CommitSeq.new(1u64)
+        assert verify_snap.entries.lookup(marrow.cyto_core.RecordId.new(999u64)) is .None
+        assert verify_snap.entries.lookup(marrow.cyto_core.RecordId.new(4u64)) is .Some(_)
+        assert verify_snap.conversations.lookup(marrow.cyto_core.ConversationId.new(2u64)) is .Some(_)
+        assert verify_snap.memos.get_cloned_str("plugin.test:k") == .Some("{\"v\":123}")
+        let .Ok(outbox_done) = try store_b.pending_outbox(10u64) else { assert false; return }
+        assert outbox_done.is_empty()
+
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+        let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+    }
+}
+
+test "SqliteStoreLayer provides DurableStore service cleanly with prefixed WAL tables" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let ts = std.sys.Clock.now()
+        let path = "/tmp/bloodpie-p3-layer-${ts}.db"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+
+        let .Ok(store) = try SqliteDurableStore.open(path, "svc_", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store)
+        let .Ok(fence) = try store.acquire_lease("svc-writer", 1000, 5000) else { assert false; return }
+        let .Ok(snap) = try store.snapshot() else { assert false; return }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_sample_task(42u64, 9u64, .None, .WaitingTimer { wake_at_ms: 9000 }))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(res) = try store.commit_batch(BatchCommitRequest {
+            fence_token: fence
+            owner_id: "svc-writer"
+            now_ms: 1100
+            lease_ttl_ms: 5000
+            plans: [plan]
+        }) else { assert false; return }
+        assert res.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+        let .Ok(nxt) = try store.next_wake_ms() else { assert false; return }
+        assert nxt == .Some(9000)
+
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+        let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+    }
+}

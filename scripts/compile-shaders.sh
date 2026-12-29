@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$ROOT/pkg/host/shaders"
+SRC="$ROOT/pkg/ribo_host/shaders"
 OUT="$SRC/spv"
 mkdir -p "$OUT"
 

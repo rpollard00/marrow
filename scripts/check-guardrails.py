@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast (<100ms) mechanical guardrail checks for the bloodpie monorepo.
+"""Fast (<100ms) mechanical guardrail checks for the Marrow monorepo.
 
 Encodes recurring failure classes caught by audits and live testing into hard,
 runnable CI constraints so agents cannot reintroduce them.
@@ -18,10 +18,10 @@ def read_text(path: pathlib.Path) -> str:
 
 
 def check_pure_core(errors: list[str]) -> None:
-    core_dir = ROOT / "pkg" / "core"
+    core_dir = ROOT / "pkg" / "ribo_core"
     forbidden = [
-        (re.compile(r"\bextern\s+\"C\""), "FFI extern \"C\" forbidden in pure pkg/core"),
-        (re.compile(r"\bstd\.sys\.(Fs|Process|Net|Env)\b"), "OS side-effect capability forbidden in pure pkg/core"),
+        (re.compile(r"\bextern\s+\"C\""), "FFI extern \"C\" forbidden in pure pkg/ribo_core"),
+        (re.compile(r"\bstd\.sys\.(Fs|Process|Net|Env)\b"), "OS side-effect capability forbidden in pure pkg/ribo_core"),
     ]
     for p in sorted(core_dir.glob("*.blood")):
         if p.name.endswith("_tests.blood"):
@@ -33,20 +33,20 @@ def check_pure_core(errors: list[str]) -> None:
 
 
 def check_host_text_scale(errors: list[str]) -> None:
-    text_host = ROOT / "pkg" / "host" / "text_host.c"
+    text_host = ROOT / "pkg" / "ribo_host" / "text_host.c"
     if not text_host.exists():
         return
     txt = read_text(text_host)
     if re.search(r"size_milli\s*/\s*16\.0f?", txt):
         errors.append(
-            "pkg/host/text_host.c: size_milli must be decoded as 1/64 pt (/ 64.0f), never / 16.0f (causes 4x giant text)"
+            "pkg/ribo_host/text_host.c: size_milli must be decoded as 1/64 pt (/ 64.0f), never / 16.0f (causes 4x giant text)"
         )
     if "64.0f" not in txt:
-        errors.append("pkg/host/text_host.c: missing expected 1/64 pt (64.0f) size_milli decoding")
+        errors.append("pkg/ribo_host/text_host.c: missing expected 1/64 pt (64.0f) size_milli decoding")
 
 
 def check_no_internal_ui_jargon(errors: list[str]) -> None:
-    app_dir = ROOT / "pkg" / "app"
+    app_dir = ROOT / "pkg" / "ribo"
     banned = [
         ("Native Chord", "internal architecture jargon must not appear in user-facing UI"),
         ("Widget dock ready", "empty widget dock must collapse instead of showing placeholder text"),
@@ -92,7 +92,7 @@ def check_no_wgpu_dependency(errors: list[str]) -> None:
 
 
 def check_no_anthropic_driver(errors: list[str]) -> None:
-    drivers_dir = ROOT / "pkg" / "pi_drivers"
+    drivers_dir = ROOT / "pkg" / "mito_drivers"
     if not drivers_dir.exists():
         return
     for p in sorted(drivers_dir.glob("*.blood")):
@@ -101,8 +101,8 @@ def check_no_anthropic_driver(errors: list[str]) -> None:
 
 
 def check_strict_no_stubs(errors: list[str]) -> None:
-    """Strict checks for CLI/extension stubs (enforced with --strict once Wave D4 lands)."""
-    subcmd = ROOT / "pkg" / "pi_cli" / "subcommands.blood"
+    """Strict checks for CLI/extension stubs (enforced with --strict)."""
+    subcmd = ROOT / "pkg" / "mito" / "subcommands.blood"
     if subcmd.exists():
         txt = read_text(subcmd)
         stub_patterns = [
@@ -113,7 +113,7 @@ def check_strict_no_stubs(errors: list[str]) -> None:
         ]
         for needle, reason in stub_patterns:
             if needle in txt:
-                errors.append(f"pkg/pi_cli/subcommands.blood: {reason}")
+                errors.append(f"pkg/mito/subcommands.blood: {reason}")
 
 
 def main() -> int:

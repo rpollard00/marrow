@@ -1,0 +1,1207 @@
+/// Unit tests for `marrow.mito_ai`: message hygiene, overflow classifier, cost math,
+/// JSONC models.json + auth.json locking, and all 4 flagship SSE streaming codecs.
+namespace marrow.mito_ai
+
+priv fn test_model(provider: str, api: KnownApi, id: str) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        provider: provider.clone(),
+        base_url: "https://example.invalid/v1",
+        reasoning: true,
+        supports_images: true,
+        context_window: 100_000u64,
+        max_tokens: 4096u64,
+        cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+    }
+}
+
+test "transform_messages drops aborted/error, strips foreign thinking, remaps IDs, synthesizes missing tool results" {
+    let target = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let msgs: Vec<Message> = [
+        .User { msg: UserMessage { content: [.Text { text: "hi" }] } },
+        // Error assistant should be dropped
+        .Assistant { msg: AssistantMessage {
+            content: [.Text { text: "boom" }],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: "gpt-5",
+            stop_reason: .Error,
+        } },
+        // Cross-provider assistant with thinking + foreign pipe-delimited toolCall IDs (2 calls, only 1 result)
+        .Assistant { msg: AssistantMessage {
+            content: [
+                .Thinking { thinking: "plan step", thinking_signature: .Some("sig_foreign") },
+                .ToolCall { id: "call|1:abc", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+                .ToolCall { id: "call|2:def", name: "ls", arguments_json: "{}" },
+            ],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: "gpt-5",
+            stop_reason: .ToolUse,
+        } },
+        .ToolResult { msg: ToolResultMessage {
+            tool_call_id: "call|1:abc",
+            tool_name: "read",
+            content: [
+                .Text { text: "err" },
+                .Image { data_base64: "AAAA", mime_type: "image/png" },
+            ],
+            is_error: true,
+        } },
+        .User { msg: UserMessage { content: [.Text { text: "next" }] } },
+    ]
+
+    let out = transform_messages(msgs, target)
+    // Expected: User("hi"), Assistant(Text("plan step"), ToolCall("call_1_abc"), ToolCall("call_2_def")),
+    // ToolResult("call_1_abc", image stripped), synthetic ToolResult("call_2_def"), User("next")
+    assert out.len() == 5u64
+    if out[1] is .Assistant { msg } {
+        assert msg.content.len() == 3u64
+        assert msg.content[0] is .Text { text: "plan step", text_signature: .None }
+        assert msg.content[1] is .ToolCall { id: "call_1_abc", name: "read", .. }
+        assert msg.content[2] is .ToolCall { id: "call_2_def", name: "ls", .. }
+    } else { assert false }
+
+    if out[2] is .ToolResult { msg } {
+        assert msg.tool_call_id == "call_1_abc"
+        assert msg.content.len() == 1u64
+        assert msg.content[0] is .Text { text: "err", .. }
+    } else { assert false }
+
+    if out[3] is .ToolResult { msg } {
+        assert msg.tool_call_id == "call_2_def"
+        assert msg.is_error
+    } else { assert false }
+}
+
+test "overflow classifier and tiered cost calculation" {
+    let m = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let u = Usage { input: 1_000_000u64, output: 100_000u64, cache_read: 500_000u64, cache_write: 0u64 }
+    let c = calculate_cost(m, u)
+    assert c.input > 2.99 && c.input < 3.01
+    assert c.output > 1.49 && c.output < 1.51
+    assert c.cache_read > 0.14 && c.cache_read < 0.16
+
+    let err_overflow = AssistantMessage {
+        stop_reason: .Error,
+        error_message: .Some("prompt is too long: 213462 tokens > 200000 maximum"),
+    }
+    assert is_context_overflow(err_overflow, 200_000u64)
+
+    let rate_lim = AssistantMessage {
+        stop_reason: .Error,
+        error_message: .Some("Throttling error: Too many tokens, please wait"),
+    }
+    assert !is_context_overflow(rate_lim, 200_000u64)
+
+    let rec_len = AssistantMessage {
+        stop_reason: .Length,
+        usage: Usage { input: 10_000u64, output: 4096u64 },
+    }
+    assert !is_context_overflow(rec_len, 100_000u64)
+    assert is_recoverable_length(rec_len, 100_000u64)
+}
+
+test "JSONC models.json parsing and locked auth.json roundtrip" {
+    let raw = """
+    {
+      // Local llama-swap config
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:8080/v1",
+          "api": "openai-completions",
+          "apiKey": "dummy",
+          "models": [
+            { "id": "muse-glimmer-1.5-30b-radiance", "reasoning": true, "contextWindow": 262144, "maxTokens": 16384, },
+          ],
+        },
+      },
+    }
+    """
+    let .Ok(cat) = try parse_models_json(raw) else { assert false; return }
+    let .Some((pcfg, mdl)) = cat.find("local", "muse-glimmer-1.5-30b-radiance") else { assert false; return }
+    assert pcfg.base_url == "http://127.0.0.1:8080/v1"
+    assert mdl.reasoning
+    assert mdl.context_window == 262144u64
+
+    provide { std.sys.Host } {
+        let p = "/tmp/bloodpie-pi-ai-auth-test.json"
+        let _ = (try std.sys.Fs.remove(p)).ok()
+        let _ = (try std.sys.Fs.remove("$p.lock")).ok()
+        assert (try upsert_auth_credential(p, AuthCredential {
+            provider: "anthropic",
+            kind: "api_key",
+            key: "sk-test-123",
+        })).is_ok()
+        assert (try upsert_auth_credential(p, AuthCredential {
+            provider: "openai",
+            kind: "oauth",
+            key: "acc-1",
+            refresh_token: .Some("ref-1"),
+            expires_at_ms: 999_999,
+        })).is_ok()
+        let .Ok(loaded) = try load_auth_file(p) else { assert false; return }
+        assert loaded.len() == 2u64
+        assert loaded[0].provider == "anthropic" && loaded[0].key == "sk-test-123"
+        assert loaded[1].provider == "openai" && loaded[1].refresh_token == .Some("ref-1")
+        let _ = (try std.sys.Fs.remove(p)).ok()
+        let _ = (try std.sys.Fs.remove("$p.lock")).ok()
+    }
+}
+
+test "SSE codecs parse OpenAI Completions, Anthropic Messages, OpenAI Responses, and Google GenAI frames" {
+    // 1. OpenAI Completions (reasoning + text + streamed tool call + usage)
+    let m1 = test_model("local", .OpenAiCompletions, "muse")
+    let acc1 = OpenAiCompletionsAcc.new(m1)
+    let ev1: Vec<AiEvent> = []
+    acc1.feed("{\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"content\":\"world\"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\".\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}", m1, mut ev1)
+    let msg1 = acc1.finish(mut ev1)
+    assert msg1.stop_reason == .ToolUse
+    assert msg1.text_concat() == "hello world"
+    assert msg1.usage.input == 10u64 && msg1.usage.output == 5u64
+    assert msg1.content.len() == 3u64
+    assert msg1.content[2] is .ToolCall { id: "call_1", name: "ls", arguments_json: "{\"path\":\".\"}", .. }
+
+    // 2. Anthropic Messages
+    let m2 = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let acc2 = AnthropicAcc.new(m2)
+    let ev2: Vec<AiEvent> = []
+    acc2.feed("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":42}}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi!\"}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_stop\",\"index\":0}", m2, mut ev2)
+    acc2.feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}", m2, mut ev2)
+    assert acc2.msg.text_concat() == "hi!"
+    assert acc2.msg.usage.input == 42u64 && acc2.msg.usage.output == 7u64
+    assert acc2.msg.stop_reason == .Stop
+
+    // 3. OpenAI Responses
+    let m3 = test_model("openai", .OpenAiResponses, "gpt-5")
+    let acc3 = OpenAiResponsesAcc.new(m3)
+    let ev3: Vec<AiEvent> = []
+    acc3.feed("{\"type\":\"response.output_text.delta\",\"delta\":\"yo\"}", m3, mut ev3)
+    acc3.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}", m3, mut ev3)
+    assert acc3.msg.text_concat() == "yo"
+    assert acc3.msg.usage.input == 12u64
+
+    // 4. Google Generative AI
+    let m4 = test_model("google", .GoogleGenerativeAi, "gemini-2.5-pro")
+    let acc4 = GoogleGenAiAcc.new(m4)
+    let ev4: Vec<AiEvent> = []
+    acc4.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}", m4, mut ev4)
+    assert acc4.msg.text_concat() == "gem"
+    assert acc4.msg.usage.input == 9u64 && acc4.msg.usage.output == 2u64
+}
+
+test "all 11 KnownApi codecs: Azure, Mistral 9-char IDs, Vertex, GeminiCli, Bedrock ConverseStream, Custom" {
+    let sample_tools: Vec<ToolDef> = [
+        ToolDef {
+            name: "read_file",
+            description: "Read a file",
+            parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+        },
+    ]
+    let sample_msgs: Vec<Message> = [
+        .User { msg: UserMessage { content: [.Text { text: "check Cargo.toml" }] } },
+        .Assistant { msg: AssistantMessage {
+            content: [
+                .ToolCall { id: "call|very_long_openai_id_12345", name: "read_file", arguments_json: "{\"path\":\"a.txt\"}" },
+            ],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: "gpt-5",
+            stop_reason: .ToolUse,
+        } },
+        .ToolResult { msg: ToolResultMessage {
+            tool_call_id: "call|very_long_openai_id_12345",
+            tool_name: "read_file",
+            content: [.Text { text: "ok" }],
+            is_error: false,
+        } },
+    ]
+
+    // 1. AzureOpenAiResponses: api-key header + /responses path (preserving query string)
+    let az_model = Model {
+        id: "gpt-5-azure",
+        name: "GPT-5 Azure",
+        api: .AzureOpenAiResponses,
+        provider: "azure",
+        base_url: "https://myres.openai.azure.com/openai/v1?api-version=preview",
+    }
+    let az_req = StreamRequest {
+        model: az_model.clone(),
+        system: SystemMessage.plain("You are concise."),
+        messages: sample_msgs.clone(),
+        tools: sample_tools.clone(),
+        api_key: .Some("az-secret-key"),
+    }
+    assert build_request_url(az_req) == "https://myres.openai.azure.com/openai/v1/responses?api-version=preview"
+    let az_hdrs = build_auth_headers(az_req)
+    assert az_hdrs.len() == 1u64
+    assert az_hdrs[0].0 == "api-key" && az_hdrs[0].1 == "az-secret-key"
+    let az_body = build_request_body(az_req)
+    assert az_body.contains("\"instructions\":\"You are concise.\"")
+    assert az_body.contains("\"function_call_output\"")
+    let az_acc = OpenAiResponsesAcc.new(az_model)
+    let az_ev: Vec<AiEvent> = []
+    az_acc.feed("{\"type\":\"response.output_text.delta\",\"delta\":\"azure-ok\"}", az_model, mut az_ev)
+    assert az_acc.msg.api == .AzureOpenAiResponses
+    assert az_acc.msg.text_concat() == "azure-ok"
+
+    // 2. MistralConversations: /chat/completions + Bearer + strict 9-char alphanumeric tool call IDs
+    let mi_model = Model {
+        id: "mistral-large-latest",
+        name: "Mistral Large",
+        api: .MistralConversations,
+        provider: "mistral",
+        base_url: "https://api.mistral.ai/v1",
+    }
+    let mi_req = StreamRequest {
+        model: mi_model,
+        messages: sample_msgs.clone(),
+        tools: sample_tools.clone(),
+        api_key: .Some("mi-key"),
+    }
+    assert build_request_url(mi_req) == "https://api.mistral.ai/v1/chat/completions"
+    let mi_hdrs = build_auth_headers(mi_req)
+    assert mi_hdrs.len() == 1u64 && mi_hdrs[0].0 == "Authorization" && mi_hdrs[0].1 == "Bearer mi-key"
+    let norm_id = normalize_mistral_tool_call_id("call|very_long_openai_id_12345")
+    assert norm_id.len() == 9u64
+    assert normalize_mistral_tool_call_id("AbC123xYz") == "AbC123xYz"
+    assert normalize_mistral_tool_call_id("call_1") != normalize_mistral_tool_call_id("call_2")
+    let mi_body = build_request_body(mi_req)
+    assert mi_body.contains("\"id\":\"$norm_id\"")
+    assert mi_body.contains("\"tool_call_id\":\"$norm_id\"")
+    assert !mi_body.contains("call|very_long_openai_id_12345")
+
+    // 3. GoogleVertex: Bearer auth + Gemini SSE URL & framing
+    let vx_model = Model {
+        id: "gemini-2.5-pro",
+        name: "Vertex Gemini",
+        api: .GoogleVertex,
+        provider: "google-vertex",
+        base_url: "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google",
+    }
+    let vx_req = StreamRequest {
+        model: vx_model.clone(),
+        messages: [.User { msg: UserMessage { content: [.Text { text: "hi vertex" }] } }],
+        api_key: .Some("ya29.vertex-token"),
+    }
+    assert build_request_url(vx_req).ends_with("/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+    assert !build_request_url(vx_req).contains("key=")
+    let vx_hdrs = build_auth_headers(vx_req)
+    assert vx_hdrs.len() == 1u64 && vx_hdrs[0].0 == "Authorization" && vx_hdrs[0].1 == "Bearer ya29.vertex-token"
+    let vx_acc = GoogleGenAiAcc.new(vx_model)
+    let vx_ev: Vec<AiEvent> = []
+    vx_acc.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"vertex-hi\"}]},\"finishReason\":\"STOP\"}]}", vx_model, mut vx_ev)
+    assert vx_acc.msg.api == .GoogleVertex
+    assert vx_acc.msg.text_concat() == "vertex-hi"
+
+    // 4. GoogleGeminiCli: Bearer auth + Cloud Code Assist envelope & wrapped response parsing
+    let gc_model = Model {
+        id: "gemini-2.5-flash",
+        name: "Gemini CLI",
+        api: .GoogleGeminiCli,
+        provider: "google-gemini-cli",
+        base_url: "https://cloudcode-pa.googleapis.com/v1internal",
+    }
+    let gc_req = StreamRequest {
+        model: gc_model.clone(),
+        messages: [.User { msg: UserMessage { content: [.Text { text: "hi cli" }] } }],
+        api_key: .Some("ya29.cli-token"),
+    }
+    assert build_request_url(gc_req) == "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+    let gc_hdrs = build_auth_headers(gc_req)
+    assert gc_hdrs.len() == 1u64 && gc_hdrs[0].0 == "Authorization" && gc_hdrs[0].1 == "Bearer ya29.cli-token"
+    let gc_body = build_request_body(gc_req)
+    assert gc_body.contains("\"model\":\"gemini-2.5-flash\"")
+    assert gc_body.contains("\"request\":{")
+    let gc_acc = GoogleGenAiAcc.new(gc_model)
+    let gc_ev: Vec<AiEvent> = []
+    gc_acc.feed("{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"cli-wrapped\"}]},\"finishReason\":\"STOP\"}]}}", gc_model, mut gc_ev)
+    assert gc_acc.msg.api == .GoogleGeminiCli
+    assert gc_acc.msg.text_concat() == "cli-wrapped"
+
+    // 5. BedrockConverseStream: URL, body builder, and JSON/SSE chunk accumulator
+    let br_model = test_model("bedrock", .BedrockConverseStream, "anthropic.claude-sonnet-4-v1:0")
+    let br_req = StreamRequest {
+        model: br_model.clone(),
+        system: SystemMessage.plain("Be helpful"),
+        messages: sample_msgs.clone(),
+        tools: sample_tools.clone(),
+        api_key: .Some("br-bearer"),
+        max_tokens: .Some(2048u64),
+    }
+    assert build_request_url(br_req) == "https://example.invalid/v1/model/anthropic.claude-sonnet-4-v1:0/converse-stream"
+    let br_body = build_request_body(br_req)
+    assert br_body.contains("\"system\":[{\"text\":\"Be helpful\"}]")
+    assert br_body.contains("\"inferenceConfig\":{\"maxTokens\":2048}")
+    assert br_body.contains("\"toolConfig\":{\"tools\":[{\"toolSpec\":")
+    assert br_body.contains("\"toolUseId\":")
+    assert br_body.contains("\"toolResult\":")
+
+    let br_acc = BedrockConverseAcc.new(br_model)
+    let br_ev: Vec<AiEvent> = []
+    br_acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"plan\"}}}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockStop\":{\"contentBlockIndex\":0}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Hello \"}}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Bedrock\"}}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockStop\":{\"contentBlockIndex\":1}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockStart\":{\"contentBlockIndex\":2,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_1\",\"name\":\"read_file\"}}}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"{\\\"path\\\":\\\"x\\\"}\"}}}}", br_model, mut br_ev)
+    br_acc.feed("{\"contentBlockStop\":{\"contentBlockIndex\":2}}", br_model, mut br_ev)
+    br_acc.feed("{\"messageStop\":{\"stopReason\":\"tool_use\"}}", br_model, mut br_ev)
+    br_acc.feed("{\"metadata\":{\"usage\":{\"inputTokens\":100,\"outputTokens\":40,\"totalTokens\":140}}}", br_model, mut br_ev)
+    let br_msg = br_acc.finish(mut br_ev)
+    assert br_msg.api == .BedrockConverseStream
+    assert br_msg.stop_reason == .ToolUse
+    assert br_msg.text_concat() == "Hello Bedrock"
+    assert br_msg.usage.input == 100u64 && br_msg.usage.output == 40u64 && br_msg.usage.total_tokens == 140u64
+    assert br_msg.content.len() == 3u64
+    assert br_msg.content[0] is .Thinking { thinking: "plan", .. }
+    assert br_msg.content[2] is .ToolCall { id: "tu_1", name: "read_file", arguments_json: "{\"path\":\"x\"}", .. }
+
+    // 6. Custom API works without UnsupportedApi
+    let cu_model = test_model("custom", .Custom, "local-custom")
+    let cu_req = StreamRequest {
+        model: cu_model,
+        messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }] } }],
+        api_key: .Some("cu-key"),
+    }
+    assert build_request_url(cu_req) == "https://example.invalid/v1/chat/completions"
+    assert build_request_body(cu_req).contains("\"model\":\"local-custom\"")
+}
+
+priv layer RecordingAiObserver(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): AiStreamObserver {
+    fn on_ai_event(ev: AiEvent) -> () {
+        if ev is .TextDelta { delta, .. } {
+            log.with_mutex { mut v => v.push(delta.clone()) }
+        }
+    }
+}
+
+test "ObservedScriptedTransport invokes AiStreamObserver inline per delta" {
+    let m = test_model("local", .OpenAiCompletions, "muse")
+    let msg = AssistantMessage {
+        content: [.Text { text: "abc" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+    }
+    let scripted = std.sync.Shared.new_mutex(ScriptedResponses {
+        turns: [[
+            .Start { partial: AssistantMessage {} },
+            .TextDelta { content_index: 0u64, delta: "a" },
+            .TextDelta { content_index: 0u64, delta: "b" },
+            .TextDelta { content_index: 0u64, delta: "c" },
+            .Done { reason: .Stop, message: msg },
+        ]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide { RecordingAiObserver(log), ObservedScriptedTransport(scripted) } {
+        assert LlmTransport.streams_live_to_observer()
+        let ch = std.sync.Channel.new<AiEvent>(16u64)
+        let sink = ch.sink()
+        let req = StreamRequest {
+            model: m,
+            messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }] } }],
+        }
+        let res = try LlmTransport.stream(req, sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sync.Channel.into_vec(move ch)
+        assert res.is_ok()
+    }
+
+    let seen = log.with_mutex { v => v.clone() }
+    assert seen.len() == 3u64
+    assert seen[0] == "a" && seen[1] == "b" && seen[2] == "c"
+}
+
+test "PiSettings defaults, layered global+project merge, and atomic 0600 save preserving unknown JSON fields" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-ai-settings-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let agent_dir = "${tmp.path()}/agent"
+        let cwd = "${tmp.path()}/proj"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$cwd/.pi")).is_ok()
+
+        // 1. Missing file returns upstream defaults
+        let .Ok(defs) = try load_settings_file("$agent_dir/settings.json") else { assert false; return }
+        assert defs.theme == "dark"
+        assert !defs.hide_thinking_block
+        assert !defs.quiet_startup
+        assert defs.steering_mode == "one-at-a-time"
+        assert defs.follow_up_mode == "one-at-a-time"
+        assert defs.auto_compact
+        assert defs.auto_retry
+        assert defs.double_escape_action == "tree"
+        assert defs.tree_filter_mode == "default"
+        assert defs.default_project_trust == "ask"
+        assert defs.session_dir.is_none()
+
+        // 2. Global + project merge + unknown field preservation
+        let global_json = """
+        {
+          "defaultProvider": "lab",
+          "defaultModel": "beta-two",
+          "defaultThinkingLevel": "high",
+          "theme": "light",
+          "hideThinkingBlock": true,
+          "quietStartup": true,
+          "enabledModels": ["lab/alpha-one", "lab/beta-two"],
+          "compaction": { "enabled": false, "reserveTokens": 16384 },
+          "customExtensionData": { "flag": true, "count": 7 }
+        }
+        """
+        assert (try std.sys.write_text("$agent_dir/settings.json", global_json)).is_ok()
+        let proj_json = "{\"theme\": \"solarized\", \"defaultProjectTrust\": \"always\"}"
+        assert (try std.sys.write_text("$cwd/.pi/settings.json", proj_json)).is_ok()
+
+        let .Ok(merged) = try load_merged_settings(agent_dir, cwd, true) else { assert false; return }
+        assert merged.default_provider == .Some("lab")
+        assert merged.default_model == .Some("beta-two")
+        assert merged.default_thinking_level == .Some(.High)
+        assert merged.theme == "solarized"
+        assert merged.hide_thinking_block
+        assert merged.quiet_startup
+        assert merged.enabled_models.len() == 2u64
+        assert !merged.auto_compact
+        assert merged.default_project_trust == "always"
+
+        // 3. Atomic save preserves unknown top-level fields & nested compaction fields
+        merged.hide_thinking_block = false
+        assert (try save_settings_file("$agent_dir/settings.json", merged)).is_ok()
+        let saved_raw = std.sys.Fs.read_text("$agent_dir/settings.json")?
+        assert saved_raw.contains("\"customExtensionData\"")
+        assert saved_raw.contains("\"reserveTokens\"")
+        assert saved_raw.contains("\"hideThinkingBlock\": false")
+        let .Ok(reloaded) = try load_settings_file("$agent_dir/settings.json") else { assert false; return }
+        assert !reloaded.hide_thinking_block
+        assert reloaded.default_model == .Some("beta-two")
+    }
+}
+
+test "ModelRegistry: builtin catalog, models-store freshness, strict credential precedence, strict resolution, and malformed JSON error" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-ai-reg-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        // 1. Zero credentials + zero models.json => available_models is EMPTY (never invents fake openai/gpt-4o!)
+        let empty_reg = ModelRegistry.from_parts(builtin_models_catalog(), [], ModelsCatalog {}, [], [], .None)
+        assert empty_reg.available_models().is_empty()
+        assert empty_reg.select_default_model(.None, .None).is_none()
+
+        // 2. Fresh models-store.json overrides contextWindow (54321), stale store is ignored
+        let store_raw = """
+        {
+          "openai": {
+            "lastModified": 1800000000000,
+            "models": [
+              {
+                "id": "probe-store",
+                "name": "Probe Store",
+                "api": "openai-responses",
+                "provider": "openai",
+                "baseUrl": "https://api.openai.com/v1",
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 54321,
+                "maxTokens": 8192
+              }
+            ]
+          },
+          "groq": {
+            "lastModified": 1000,
+            "models": [
+              { "id": "stale-model", "api": "openai-completions", "contextWindow": 999 }
+            ]
+          }
+        }
+        """
+        let .Ok(store_entries) = try parse_models_store_json(store_raw) else { assert false; return }
+        let oai_reg = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            store_entries,
+            ModelsCatalog {},
+            [AuthCredential { provider: "openai", kind: "api_key", key: "sk-oai-file" }],
+            [],
+            .None
+        )
+        let oai_avail = oai_reg.available_models()
+        assert !oai_avail.is_empty()
+        let .Some(def_m) = oai_reg.select_default_model(.None, .None) else { assert false; return }
+        assert def_m.provider == "openai" && def_m.id == "gpt-6.2-sol"
+        let .Ok(probe_rm) = try resolve_model_query(oai_reg, "probe-store") else { assert false; return }
+        assert probe_rm.model.context_window == 54321u64
+        // Stale store model was ignored!
+        assert (try resolve_model_query(oai_reg, "stale-model")).is_err()
+
+        // 3. Strict credential precedence: CLI > auth.json > env > models.json literal apiKey
+        //    AND unprefixed literal "AUDIT_KEY" stays "AUDIT_KEY" (does not silently expand env var!)
+        let lit_opt = resolve_secret_expr("AUDIT_KEY")
+        assert lit_opt == .Some("AUDIT_KEY")
+        let cmd_opt = resolve_secret_expr("!echo CMD_SECRET_VAL")
+        assert cmd_opt == .Some("CMD_SECRET_VAL")
+
+        let custom_raw = """
+        {
+          "providers": {
+            "lab": {
+              "baseUrl": "http://127.0.0.1:19999/v1",
+              "api": "openai-completions",
+              "apiKey": "AUDIT_KEY",
+              "models": [
+                { "id": "alpha-one", "name": "Alpha One", "reasoning": true, "contextWindow": 32000 },
+                { "id": "beta-two", "name": "Beta Two", "reasoning": true, "contextWindow": 32000 }
+              ]
+            }
+          }
+        }
+        """
+        let .Ok(custom_cat) = try parse_models_json(custom_raw) else { assert false; return }
+        // With only models.json literal apiKey
+        let reg_lit = ModelRegistry.from_parts(builtin_models_catalog(), [], custom_cat.clone(), [], [], .None)
+        assert reg_lit.resolve_api_key("lab") == .Some("AUDIT_KEY")
+        // auth.json overrides models.json apiKey
+        let reg_auth = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            custom_cat.clone(),
+            [AuthCredential { provider: "lab", kind: "api_key", key: "FILE_VALUE" }],
+            [("lab", "ENV_VALUE")],
+            .None
+        )
+        assert reg_auth.resolve_api_key("lab") == .Some("FILE_VALUE")
+        // CLI --api-key overrides everything
+        let reg_cli = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            custom_cat.clone(),
+            [AuthCredential { provider: "lab", kind: "api_key", key: "FILE_VALUE" }],
+            [],
+            .Some("CLI_KEY")
+        )
+        assert reg_cli.resolve_api_key("lab") == .Some("CLI_KEY")
+
+        // 4. Strict model resolution: fuzzy, qualified+thinking, glob scope, unknown rejection, known-provider custom warning
+        let .Ok(rm_fuzz) = try resolve_model_query(reg_lit, "bet") else { assert false; return }
+        assert rm_fuzz.model.provider == "lab" && rm_fuzz.model.id == "beta-two"
+        let .Ok(rm_qual) = try resolve_model_query(reg_lit, "lab/beta-two:low") else { assert false; return }
+        assert rm_qual.model.id == "beta-two" && rm_qual.thinking == .Some(.Low)
+        // Unknown bare ID fails ModelNotFound (NEVER invents bogus model!)
+        assert (try resolve_model_query(reg_lit, "wrong123")) is .Err(.ModelNotFound { .. })
+        // Unknown provider fails ModelNotFound
+        assert (try resolve_model_query(reg_lit, "imaginary/zz")) is .Err(.ModelNotFound { .. })
+        // Known provider custom ID warns and stays on lab
+        let .Ok(rm_custom) = try resolve_model_query(reg_lit, "lab/not-in-list") else { assert false; return }
+        assert rm_custom.model.provider == "lab" && rm_custom.model.id == "not-in-list"
+        assert rm_custom.warning.is_some()
+        // Strict session lookup refuses unlisted ID even on known provider
+        assert (try reg_lit.find_strict_model("lab", "not-in-list")) is .Err(.ModelNotFound { .. })
+        // Glob scoping
+        let (scoped, scope_warns) = resolve_model_scope(reg_lit, ["lab/bet*"])
+        assert scope_warns.is_empty()
+        assert scoped.len() == 1u64 && scoped[0].model.id == "beta-two"
+
+        // 5. Malformed models.json reports explicit diagnostic error
+        assert (try parse_models_json("{ \"providers\": { broken")).is_err()
+        let bad_dir = "${tmp.path()}/bad-agent"
+        assert (try std.sys.Fs.make_dir_all(bad_dir)).is_ok()
+        assert (try std.sys.write_text("$bad_dir/models.json", "{ not valid json")).is_ok()
+        let loaded_bad = ModelRegistry.load(bad_dir)
+        assert loaded_bad.models_json_error.is_some()
+        assert !loaded_bad.warnings.is_empty()
+    }
+}
+
+test "thinking clamping, minimal reasoning_effort wire emission, ToolResult image attachment, and cached token cost" {
+    // 1. Clamping: non-reasoning clamps to Off; OpenAI-completions clamps Max/XHigh to High
+    let non_reason = Model {
+        id: "gpt-4o",
+        name: "GPT-4o",
+        api: .OpenAiCompletions,
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        reasoning: false,
+        supports_images: true,
+    }
+    assert clamp_thinking_for_model(non_reason, .High) == .Off
+
+    let lab_model = Model {
+        id: "beta-two",
+        name: "Beta Two",
+        api: .OpenAiCompletions,
+        provider: "lab",
+        base_url: "http://127.0.0.1:8080/v1",
+        reasoning: true,
+        supports_images: true,
+        cost: ModelCost { input: 1.0, output: 2.0, cache_read: 1.0, cache_write: 0.0 },
+    }
+    assert clamp_thinking_for_model(lab_model, .Max) == .High
+    assert clamp_thinking_for_model(lab_model, .Minimal) == .Minimal
+
+    // 2. Explicit --thinking minimal emits "reasoning_effort":"minimal" in OpenAI-completions body
+    //    AND ToolResult with Image attaches follow-up user message with data:image/png;base64,...
+    let req = StreamRequest {
+        model: lab_model.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "inspect img" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"x.png\"}" }],
+                api: .OpenAiCompletions,
+                provider: "lab",
+                model: "beta-two",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage {
+                tool_call_id: "c1",
+                tool_name: "read",
+                content: [
+                    .Text { text: "Read image file [image/png]" },
+                    .Image { data_base64: "iVBORw0KGgo=", mime_type: "image/png" },
+                ],
+                is_error: false,
+            } },
+        ],
+        thinking: .Minimal,
+    }
+    let body = build_openai_completions_body(req)
+    assert body.contains("\"reasoning_effort\":\"minimal\"")
+    assert body.contains("data:image/png;base64,iVBORw0KGgo=")
+
+    // 3. Cached token cost does NOT double-count cached tokens!
+    //    120 prompt tokens (50 cached -> 70 uncached) + 10 output at $1/M in, $1/M cacheRead, $2/M out => $0.00014
+    let acc = OpenAiCompletionsAcc.new(lab_model)
+    let evs: Vec<AiEvent> = []
+    acc.feed("{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":10,\"total_tokens\":130,\"prompt_tokens_details\":{\"cached_tokens\":50}}}", lab_model, mut evs)
+    let msg = acc.finish(mut evs)
+    assert msg.usage.input == 70u64
+    assert msg.usage.cache_read == 50u64
+    assert msg.usage.output == 10u64
+    assert msg.usage.cost.total > 0.000139 && msg.usage.cost.total < 0.000141
+}
+
+test "AbortableScriptedTransport honors cooperative AtomicAbortSignal mid-stream" {
+    let m = test_model("local", .OpenAiCompletions, "muse")
+    let full_msg = AssistantMessage {
+        content: [.Text { text: "AUDIT_REPLY" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+    }
+    let scripted = std.sync.Shared.new_mutex(ScriptedResponses {
+        turns: [[
+            .Start { partial: AssistantMessage {} },
+            .TextDelta { content_index: 0u64, delta: "AUDIT_" },
+            .TextDelta { content_index: 0u64, delta: "REPLY" },
+            .Done { reason: .Stop, message: full_msg },
+        ]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    let abort_flag = std.sync.Shared.new_atomic<bool>(true)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+
+    provide { AtomicAbortSignal(abort_flag), AbortableScriptedTransport(scripted) } {
+        let ch = std.sync.Channel.new<AiEvent>(16u64)
+        let sink = ch.sink()
+        let req = StreamRequest {
+            model: m,
+            messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }] } }],
+        }
+        let .Ok(res) = try LlmTransport.stream(req, sink) else {
+            std.sync.Sink.release(move sink)
+            let _ = std.sync.Channel.into_vec(move ch)
+            assert false
+            return
+        }
+        std.sync.Sink.release(move sink)
+        let _ = std.sync.Channel.into_vec(move ch)
+        assert res.stop_reason == .Aborted
+        assert res.error_message == .Some("Operation aborted")
+    }
+}
+
+// ============================================================================
+// Wave D1: OAuth PKCE, Callback Server, Device-Code Flow, Readiness, & Catalog Parity
+// ============================================================================
+
+priv fn serve_one_http_json(listener: std.os.Fd, status_line: str, json_body: str) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+
+    let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    let content_len: u64 = 0u64
+    let loops: u64 = 0u64
+    while loops < 64u64 {
+        let chunk = std.bytes.Bytes.with_capacity(2048u64)
+        let n = std.sys.Net.recv(client, mut chunk)?
+        if n == 0u64 { break }
+        req_buf.push_bytes(chunk.view_of())
+        let so_far = (try std.text.from_utf8_slice(req_buf.view_of())).ok() ?? ""
+        if hdr_end_opt.is_none() {
+            if (try so_far.find("\r\n\r\n")) is .Ok(pos) {
+                hdr_end_opt = .Some(pos + 4u64)
+                for line in so_far[0u64..pos].lines() {
+                    if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+                        let rest = line[15u64..line.len()].trim()
+                        let parsed_cl: Option<u64> = try std.num.parse_u64(rest)
+                        if parsed_cl is .Some(cl) {
+                            content_len = cl
+                        }
+                    }
+                }
+            }
+        }
+        if hdr_end_opt is .Some(hend) {
+            if req_buf.len() >= hend + content_len {
+                break
+            }
+        }
+        loops = loops + 1u64
+    }
+    let raw = (try std.text.from_utf8_slice(req_buf.view_of())).ok() ?? ""
+    let body_bytes = std.bytes.of_str(json_body)
+    let resp = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n$json_body"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    raw
+}
+
+priv fn send_loopback_get(port: u16, path_and_query: str) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET $path_and_query HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(1024u64)
+        let n = (try std.sys.Net.recv(fd, mut chunk)).ok() ?? 0u64
+        if n == 0u64 { break }
+        out.push_bytes(chunk.view_of())
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+test "PKCE RFC 7636 S256 test vector, random verifier/state, provider registry, and redirect parser" {
+    // 1. Exact RFC 7636 Appendix B test vector
+    let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let rfc_expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert compute_pkce_challenge(rfc_verifier) == rfc_expected
+
+    // 2. Random PKCE & state generation
+    provide { std.sys.Host } {
+        let pkce = generate_pkce()?
+        assert pkce.method == "S256"
+        assert pkce.verifier.len() == 43u64
+        assert pkce.challenge == compute_pkce_challenge(pkce.verifier)
+        let st1 = generate_oauth_state()?
+        let st2 = generate_oauth_state()?
+        assert st1.len() == 32u64
+        assert st1 != st2
+    }
+
+    // 3. OAuth provider registry covers non-Anthropic upstream providers & intentionally omits Anthropic
+    let provs = list_oauth_providers()
+    assert provs.len() >= 8u64
+    assert find_oauth_provider("openai-codex").is_some()
+    assert find_oauth_provider("openai").is_some()
+    assert find_oauth_provider("github-copilot").is_some()
+    assert find_oauth_provider("openrouter").is_some()
+    assert find_oauth_provider("google-ai").is_some()
+    assert find_oauth_provider("google-ai-ultra").is_some()
+    assert find_oauth_provider("google-gemini-cli").is_some()
+    assert find_oauth_provider("kimi-coding").is_some()
+    assert find_oauth_provider("xai").is_some()
+    assert find_oauth_provider("radius").is_some()
+    assert find_oauth_provider("anthropic").is_none()
+
+    // 4. Authorize URL & manual redirect parser
+    let .Some(codex) = find_oauth_provider("openai-codex") else { assert false; return }
+    let pk = PkcePair { verifier: rfc_verifier.clone(), challenge: rfc_expected.clone() }
+    let auth_url = build_oauth_authorize_url(codex, pk, "st_999", "http://localhost:1455/auth/callback")
+    assert auth_url.starts_with("https://auth.openai.com/oauth/authorize?")
+    assert auth_url.contains("code_challenge=$rfc_expected")
+    assert auth_url.contains("code_challenge_method=S256")
+    assert auth_url.contains("state=st_999")
+
+    let parsed_ok = parse_oauth_redirect_input(
+        "http://localhost:1455/auth/callback?code=CODE_ABC&state=st_999",
+        .Some("st_999")
+    )
+    assert parsed_ok == .Ok(OAuthCallbackPayload { code: "CODE_ABC", state: .Some("st_999") })
+    let parsed_bad_state = parse_oauth_redirect_input(
+        "http://localhost:1455/auth/callback?code=CODE_ABC&state=WRONG",
+        .Some("st_999")
+    )
+    assert parsed_bad_state.is_err()
+    let parsed_hash = parse_oauth_redirect_input("CODE_HASH#st_999", .Some("st_999"))
+    assert parsed_hash == .Ok(OAuthCallbackPayload { code: "CODE_HASH", state: .Some("st_999") })
+}
+
+test "loopback OAuth callback server + PKCE token exchange against local mock HTTP server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, NoopAbortSignal } {
+        // 1. Bind ephemeral loopback OAuth callback server
+        let cb = OAuthCallbackListener.bind("OpenAI", "127.0.0.1", 0u16, "/auth/callback")?
+        defer OAuthCallbackListener.close(move cb)
+        let cb_port = cb.port
+        assert cb.redirect_uri() == "http://127.0.0.1:$cb_port/auth/callback"
+
+        // Send wrong path (404), wrong state (400), then valid callback (200) concurrently
+        let (cb_res, r404, r400, r200) = scope {
+            let client_task = fork {
+                let a = send_loopback_get(cb_port, "/wrong/path")?
+                let b = send_loopback_get(cb_port, "/auth/callback?code=BAD&state=WRONG_STATE")?
+                let c = send_loopback_get(cb_port, "/auth/callback?code=AUTH_CODE_777&state=ST_VALID")?
+                (a, b, c)
+            }
+            let got = try cb.wait_for_callback(.Some("ST_VALID"), 5_000u64)
+            let (ra, rb, rc) = std.tasks.Task.join(move client_task)?
+            (got, ra, rb, rc)
+        }
+
+        assert r404.contains("404 Not Found")
+        assert r400.contains("400 Bad Request") && r400.contains("State mismatch")
+        assert r200.contains("200 OK") && r200.contains("Signed in to OpenAI")
+        let .Ok(payload) = cb_res else { assert false; return }
+        assert payload.code == "AUTH_CODE_777"
+        assert payload.state == .Some("ST_VALID")
+
+        // 2. Exchange authorization code against a local mock token server
+        let tok_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let tok_listener = std.sys.Net.listen(tok_addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move tok_listener)
+        let tok_port = std.sys.Net.local_port(tok_listener)?
+
+        let mock_tok_json = "{\"access_token\":\"ACCESS_PKCE_1\",\"refresh_token\":\"REFRESH_PKCE_1\",\"expires_in\":3600}"
+        let (cred_res, raw_post) = scope {
+            let srv = fork { serve_one_http_json(tok_listener, "200 OK", mock_tok_json)? }
+            let ex = try exchange_oauth_code(OAuthCodeExchangeRequest {
+                provider: "openai-codex",
+                token_url: "http://127.0.0.1:$tok_port/oauth/token",
+                client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+                code: payload.code.clone(),
+                code_verifier: "verifier_xyz",
+                redirect_uri: "http://127.0.0.1:$cb_port/auth/callback",
+            })
+            let req_text = std.tasks.Task.join(move srv)?
+            (ex, req_text)
+        }
+        let .Ok(cred) = cred_res else { assert false; return }
+        assert cred.provider == "openai-codex"
+        assert cred.kind == "oauth"
+        assert cred.key == "ACCESS_PKCE_1"
+        assert cred.refresh_token == .Some("REFRESH_PKCE_1")
+        assert cred.expires_at_ms > 1_700_000_000_000
+        assert raw_post.contains("grant_type=authorization_code")
+        assert raw_post.contains("code=AUTH_CODE_777")
+        assert raw_post.contains("code_verifier=verifier_xyz")
+    }
+}
+
+test "RFC 8628 Device-Code flow (authorization_pending -> slow_down -> access_token) and Copilot token exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup, NoopAbortSignal } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let (grant_res, poll_res, copilot_res, saw_auth_hdr) = scope {
+            let srv = fork {
+                // Step 1: POST /login/device/code
+                let _r1 = serve_one_http_json(
+                    listener,
+                    "200 OK",
+                    "{\"device_code\":\"DEV_CODE_42\",\"user_code\":\"WXYZ-9876\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":1,\"expires_in\":300}"
+                )?
+                // Step 2: 1st poll -> authorization_pending
+                let _r2 = serve_one_http_json(
+                    listener,
+                    "400 Bad Request",
+                    "{\"error\":\"authorization_pending\"}"
+                )?
+                // Step 3: 2nd poll -> slow_down
+                let _r3 = serve_one_http_json(
+                    listener,
+                    "400 Bad Request",
+                    "{\"error\":\"slow_down\",\"interval\":2}"
+                )?
+                // Step 4: 3rd poll -> access_token
+                let _r4 = serve_one_http_json(
+                    listener,
+                    "200 OK",
+                    "{\"access_token\":\"GH_OAUTH_TOKEN_55\",\"token_type\":\"bearer\",\"scope\":\"read:user\"}"
+                )?
+                // Step 5: GET /copilot_internal/v2/token
+                let r5 = serve_one_http_json(
+                    listener,
+                    "200 OK",
+                    "{\"token\":\"COPILOT_LIVE_TOKEN\",\"expires_at\":4000000000}"
+                )?
+                r5.contains("Authorization: Bearer GH_OAUTH_TOKEN_55")
+            }
+
+            let g = try request_device_code(
+                "http://127.0.0.1:$port/login/device/code",
+                "Iv1.b507a08c87ecfe98",
+                "read:user"
+            )
+            let p_res: Result<AuthCredential, AiError> = match g {
+                .Ok(grant) => try poll_device_token(
+                    "github-copilot",
+                    "http://127.0.0.1:$port/login/oauth/access_token",
+                    "Iv1.b507a08c87ecfe98",
+                    grant,
+                    .Some(5u64),
+                    .Some(5_000u64),
+                    false
+                )
+                .Err(e) => .Err(e.clone())
+            }
+            let cp_res: Result<AuthCredential, AiError> = match p_res {
+                .Ok(gh_cred) => try exchange_github_copilot_token(
+                    gh_cred.key,
+                    "http://127.0.0.1:$port/copilot_internal/v2/token"
+                )
+                .Err(e) => .Err(e.clone())
+            }
+            let auth_ok = std.tasks.Task.join(move srv)?
+            (g, p_res, cp_res, auth_ok)
+        }
+
+        let .Ok(grant) = grant_res else { assert false; return }
+        assert grant.device_code == "DEV_CODE_42"
+        assert grant.user_code == "WXYZ-9876"
+        assert grant.verification_uri == "https://github.com/login/device"
+        let .Ok(gh_cred) = poll_res else { assert false; return }
+        assert gh_cred.key == "GH_OAUTH_TOKEN_55"
+        let .Ok(cp_cred) = copilot_res else { assert false; return }
+        assert cp_cred.provider == "github-copilot"
+        assert cp_cred.key == "COPILOT_LIVE_TOKEN"
+        assert cp_cred.refresh_token == .Some("GH_OAUTH_TOKEN_55")
+        assert saw_auth_hdr
+    }
+}
+
+test "OAuth bearer resolution, automatic refresh + 0600 auth.json persistence, and check_provider_readiness" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-ai-oauth-ready-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let agent_dir = "${tmp.path()}/agent"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        let auth_path = "$agent_dir/auth.json"
+
+        // 1. Seed unexpired OAuth for openai-codex + API key for openai (no anthropic credential!)
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "openai-codex",
+            kind: "oauth",
+            key: "FAKE_UNEXPIRED_TOKEN",
+            refresh_token: .Some("REF_KEEP"),
+            expires_at_ms: 4_000_000_000_000,
+        })).is_ok()
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "openai",
+            kind: "api_key",
+            key: "sk-api-key-only",
+        })).is_ok()
+
+        let reg = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            ModelsCatalog {},
+            load_auth_file(auth_path)?,
+            [],
+            .None
+        )
+        reg.agent_dir = agent_dir.clone()
+
+        // Unconfigured anthropic -> not_ready (exit 1)
+        let ant_chk = reg.check_provider_readiness(.Some("anthropic"), false)
+        assert ant_chk.len() == 1u64
+        assert ant_chk[0].status == .NotReady
+        assert ant_chk[0].reason == .Some("credentials_not_configured")
+        assert ant_chk[0].exit_code() == 1u8
+        assert ant_chk[0].to_json().contains("\"status\":\"not_ready\"")
+
+        // Unknown provider -> not_ready + provider_not_found
+        let unk_chk = reg.check_provider_readiness(.Some("totally-unknown"), false)
+        assert unk_chk.len() == 1u64
+        assert unk_chk[0].status == .NotReady
+        assert unk_chk[0].reason == .Some("provider_not_found")
+
+        // Unexpired OAuth -> ready + resolves directly without network
+        let codex_chk = reg.check_provider_readiness(.Some("openai-codex"), false)
+        assert codex_chk.len() == 1u64
+        assert codex_chk[0].status == .Ready
+        assert codex_chk[0].auth_type == .Some("oauth")
+        assert codex_chk[0].exit_code() == 0u8
+        assert reg.resolve_bearer_token("openai-codex", false) == .Ok(.Some("FAKE_UNEXPIRED_TOKEN"))
+        assert reg.resolve_oauth_bearer_token("openai-codex", false, 0) == .Ok(.Some("FAKE_UNEXPIRED_TOKEN"))
+
+        // API-key provider: resolve_bearer_token returns key; resolve_oauth_bearer_token rejects API-key-only
+        assert reg.resolve_bearer_token("openai", false) == .Ok(.Some("sk-api-key-only"))
+        assert reg.resolve_oauth_bearer_token("openai", false, 0).is_err()
+
+        // 2. Now expire openai-codex token and test --no-refresh vs allow_refresh
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "openai-codex",
+            kind: "oauth",
+            key: "STALE_TOKEN",
+            refresh_token: .Some("REF_OLD"),
+            expires_at_ms: 1_000,
+        })).is_ok()
+        let reg_exp = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            ModelsCatalog {},
+            load_auth_file(auth_path)?,
+            [],
+            .None
+        )
+        reg_exp.agent_dir = agent_dir.clone()
+
+        // With --no-refresh: expired (not ready!) and resolve_bearer_token returns Err
+        let exp_chk = reg_exp.check_provider_readiness(.Some("openai-codex"), false)
+        assert exp_chk.len() == 1u64
+        assert exp_chk[0].status == .Expired
+        assert !exp_chk[0].is_ready()
+        assert exp_chk[0].exit_code() == 1u8
+        assert reg_exp.resolve_bearer_token("openai-codex", false).is_err()
+
+        // With allow_refresh == true against local mock refresh server -> refreshes & persists atomically!
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let mock_ref = "{\"access_token\":\"FRESH_REFRESHED_TOKEN\",\"refresh_token\":\"REF_NEW\",\"expires_in\":7200}"
+        let (tok_res, post_body) = scope {
+            let srv = fork { serve_one_http_json(listener, "200 OK", mock_ref)? }
+            let r = reg_exp.resolve_bearer_token("openai-codex", true, 0, .Some("http://127.0.0.1:$port/oauth/token"))
+            let req = std.tasks.Task.join(move srv)?
+            (r, req)
+        }
+        assert tok_res == .Ok(.Some("FRESH_REFRESHED_TOKEN"))
+        assert post_body.contains("grant_type=refresh_token")
+        assert post_body.contains("refresh_token=REF_OLD")
+
+        // Verify persisted atomically to auth.json
+        let persisted = load_auth_file(auth_path)?
+        let found_fresh = false
+        for c in persisted {
+            if c.provider == "openai-codex" && c.key == "FRESH_REFRESHED_TOKEN" && c.refresh_token == .Some("REF_NEW") {
+                found_fresh = true
+            }
+        }
+        assert found_fresh
+        // Verify atomic locked removal works too
+        assert remove_auth_credential_locked(auth_path, "openai-codex")?
+        assert !remove_auth_credential_locked(auth_path, "openai-codex")?
+    }
+}
+
+test "OpenAI catalog parity (39 models via env and auth.json, gpt-6.2-sol 272000) and offline-safe remote catalog refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-ai-catalog-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let agent_dir = "${tmp.path()}/agent"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+
+        // 1. Env vs auth.json OpenAI catalog counts must be identical (39 == 39)
+        let reg_env = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            ModelsCatalog {},
+            [],
+            [("openai", "sk-env-key")],
+            .None
+        )
+        let reg_auth = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            ModelsCatalog {},
+            [AuthCredential { provider: "openai", kind: "api_key", key: "sk-file-key" }],
+            [],
+            .None
+        )
+        let env_models = reg_env.available_models()
+        let auth_models = reg_auth.available_models()
+        assert env_models.len() == 39u64
+        assert auth_models.len() == 39u64
+        assert provider_env_var_names("openai-codex").is_empty()
+
+        // 2. gpt-6.2-sol context window is exactly 272000 (matching upstream pi 1.12.0)
+        let .Ok(sol) = try reg_auth.find_strict_model("openai", "gpt-6.2-sol") else { assert false; return }
+        assert sol.context_window == 272_000u64
+        assert sol.max_tokens == 128_000u64
+
+        // 3. Offline refresh strictly makes ZERO network calls
+        let off_res = refresh_remote_catalog_if_stale(
+            mut reg_auth,
+            agent_dir,
+            ["openai"],
+            RemoteCatalogRefreshOptions { offline: true, force: true, catalog_base_url: "http://127.0.0.1:1" }
+        )
+        assert off_res.skipped_offline
+        assert off_res.refreshed_providers.is_empty()
+        assert off_res.errors.is_empty()
+
+        // 4. Online refresh against local mock catalog server merges & persists models-store.json
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let mock_cat = "[{\"id\":\"gpt-remote-live\",\"name\":\"GPT Remote Live\",\"api\":\"openai-responses\",\"baseUrl\":\"https://api.openai.com/v1\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"contextWindow\":512000,\"maxTokens\":64000,\"cost\":{\"input\":1.0,\"output\":5.0,\"cacheRead\":0.1,\"cacheWrite\":0.0}}]"
+        let (on_res, req_raw) = scope {
+            let srv = fork { serve_one_http_json(listener, "200 OK", mock_cat)? }
+            let r = refresh_remote_catalog_if_stale(
+                mut reg_auth,
+                agent_dir,
+                ["openai"],
+                RemoteCatalogRefreshOptions { offline: false, force: true, catalog_base_url: "http://127.0.0.1:$port" }
+            )
+            let req = std.tasks.Task.join(move srv)?
+            (r, req)
+        }
+        assert !on_res.skipped_offline
+        assert on_res.refreshed_providers.len() == 1u64
+        assert on_res.refreshed_providers[0] == "openai"
+        assert on_res.errors.is_empty()
+        assert req_raw.contains("/api/models/providers/openai?types=chat,image,classifier")
+
+        let .Ok(remote_m) = try reg_auth.find_strict_model("openai", "gpt-remote-live") else { assert false; return }
+        assert remote_m.context_window == 512_000u64
+
+        // Second call without force skips because entry is fresh (< 4h)
+        let fresh_res = refresh_remote_catalog_if_stale(
+            mut reg_auth,
+            agent_dir,
+            ["openai"],
+            RemoteCatalogRefreshOptions { offline: false, force: false, catalog_base_url: "http://127.0.0.1:1" }
+        )
+        assert fresh_res.skipped_fresh.len() == 1u64
+        assert fresh_res.errors.is_empty()
+    }
+}

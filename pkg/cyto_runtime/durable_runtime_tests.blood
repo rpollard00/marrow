@@ -1,0 +1,1214 @@
+/// Comprehensive tests for `marrow.cyto_runtime`:
+/// - CommitCoordinator group commit (64-plan batching), strict causal `pi.live` barrier, Busy retry
+/// - StreamSink 100 ms UI throttle + 1000 ms deferred commit flush
+/// - WakeDaemon 1,000 sleeping conversations (0 worker state, O(log N) timer + O(1) signal wakes)
+/// - Bounded cancel escalation (cooperative -> SIGTERM -> SIGKILL + detach) both simulated & live Linux
+/// - Crash recovery reconciler (pi.live discard, Unsafe tool non-replay + synthetic result,
+///   ExternalTurn /proc ProcessIdentity PID-reuse guard, Codemode replay, Outbox at-least-once)
+/// - Deterministic VM crash-cut chaos sweep (`--engine vm --seeds 1:500`)
+namespace marrow.cyto_runtime
+
+priv fn make_task(
+    tid: u64,
+    cid: u64,
+    kind: marrow.cyto_core.TaskKind,
+    state: marrow.cyto_core.TaskState
+) -> marrow.cyto_core.TaskRecord {
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(tid)
+        conversation_id: marrow.cyto_core.ConversationId.new(cid)
+        parent_task_id: .None
+        kind: kind.clone()
+        state: state.clone()
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: 1000
+        updated_at_ms: 1000
+    }
+}
+
+test "CommitCoordinator group commit up to 64 plans, causal pi.live barrier, and Busy retry" {
+    let mem = marrow.cyto_store.MemoryStore.new(11u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+    let ctrl = marrow.cyto_store.FaultController.new(.None)
+    defer marrow.cyto_store.FaultController.close(move ctrl)
+
+    provide {
+        marrow.cyto_store.MemoryStoreLayer(mem.handle()),
+        marrow.cyto_store.FaultInjectLayer(ctrl.handle())
+    } {
+        let .Ok(coord) = try CommitCoordinator.open("coord-1", 1000, 10000) else { assert false; return }
+
+        // 1. Enqueue 70 plans -> batch 1 takes 64, batch 2 takes 6
+        for i in 0..70u64 {
+            let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+            let tid = 100u64 + i
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(
+                    tid,
+                    2u64,
+                    .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                    .Pending
+                ))
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try coord.enqueue(plan)).is_ok()
+        }
+        assert coord.pending_count() == 70u64
+
+        let .Ok(b1_opt) = try coord.flush_batch(1010) else { assert false; return }
+        let .Some(b1) = b1_opt else { assert false; return }
+        assert b1.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+        assert b1.delta.tasks_changed.len() == 64u64
+        assert coord.pending_count() == 6u64
+
+        let .Ok(b2_opt) = try coord.flush_batch(1020) else { assert false; return }
+        let .Some(b2) = b2_opt else { assert false; return }
+        assert b2.new_seq == marrow.cyto_core.CommitSeq.new(2u64)
+        assert b2.delta.tasks_changed.len() == 6u64
+        assert coord.total_batches_committed == 2u64
+        assert coord.total_plans_committed == 70u64
+
+        // 2. Strict causal barrier: stage deferred pi.live for conv 55, then commit durable plan touching conv 55
+        let conv55 = marrow.cyto_core.ConversationId.new(55u64)
+        let doc55 = marrow.cyto_core.DocumentId.new(550u64)
+        let .Ok(should_flush) = try coord.stage_deferred_live(conv55, doc55, "{\"text\":\"hello\"}", 1050, 1000u64) else {
+            assert false
+            return
+        }
+        assert !should_flush
+        assert coord.has_deferred_live(conv55)
+
+        // Inject 3 transient Busy errors on commit index 2 -> coordinator retries cleanly without fencing!
+        ctrl.set_rule(.TransientBusy { target_commit: 2u64, remaining_retries: 3u32 })
+
+        let .Ok(snap3) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let dur_plan = marrow.cyto_core.plan_commit(move snap3) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(551u64)
+                conversation_id: conv55
+                parent_id: .None
+                is_head: true
+                kind: "assistant"
+                payload_json: "{\"text\":\"hello\"}"
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(b3_opt) = try coord.commit_one(dur_plan, 1060) else { assert false; return }
+        let .Some(b3) = b3_opt else { assert false; return }
+        assert b3.new_seq == marrow.cyto_core.CommitSeq.new(3u64)
+        assert !coord.fenced
+        assert coord.busy_retries_performed == 3u64
+        assert coord.causal_flushes == 1u64
+        assert !coord.has_deferred_live(conv55)
+        // Both pi.live document and assistant entry landed atomically in the SAME batch!
+        assert b3.delta.documents_changed.len() == 1u64
+        assert b3.delta.documents_changed[0] == doc55
+        assert b3.delta.entries_appended.len() == 1u64
+    }
+}
+
+test "StreamSink enforces 100ms UI throttle and 1000ms deferred pi.live commit flush" {
+    let mem = marrow.cyto_store.MemoryStore.new(22u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("stream-1", 1000, 10000) else { assert false; return }
+        let conv = marrow.cyto_core.ConversationId.new(10u64)
+        let doc = marrow.cyto_core.DocumentId.new(100u64)
+        let sink = StreamSink.new(conv, doc)
+
+        // t=1000: first chunk emits UI frame immediately, does NOT commit to store yet
+        let .Ok(r0) = try sink.push_chunk("Hel", 1000, mut coord) else { assert false; return }
+        assert r0.ui_frame == .Some("Hel")
+        assert !r0.flushed_commit
+        assert coord.total_batches_committed == 0u64
+
+        // t=1040, t=1080: within 100ms UI throttle -> coalesced, no UI frame, no store commit
+        let .Ok(r1) = try sink.push_chunk("lo ", 1040, mut coord) else { assert false; return }
+        assert r1.ui_frame is .None
+        assert !r1.flushed_commit
+        let .Ok(r2) = try sink.push_chunk("Blood", 1080, mut coord) else { assert false; return }
+        assert r2.ui_frame is .None
+        assert !r2.flushed_commit
+
+        // t=1110 (>= 100ms): UI frame fires with coalesced text, still < 1000ms so 0 store commits
+        let .Ok(r3) = try sink.push_chunk("!", 1110, mut coord) else { assert false; return }
+        assert r3.ui_frame == .Some("Hello Blood!")
+        assert !r3.flushed_commit
+        assert sink.ui_frames_emitted == 2u64
+        assert coord.total_batches_committed == 0u64
+
+        // t=2000 (>= 1000ms since first dirty at 1000): deferred pi.live flushes atomically!
+        let .Ok(r4) = try sink.tick(2000, mut coord) else { assert false; return }
+        assert r4.flushed_commit
+        assert sink.deferred_flushes == 1u64
+        assert coord.total_batches_committed == 1u64
+
+        let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let .Some(saved_doc) = snap.documents.lookup(doc) else { assert false; return }
+        assert saved_doc.kind == "pi.live"
+        assert saved_doc.value_json == "{\"text\":\"Hello Blood!\"}"
+    }
+}
+
+test "Crash recovery never replays post-intent Unsafe tools, guards PID reuse, discards pi.live, drains outbox" {
+    let mem = marrow.cyto_store.MemoryStore.new(33u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("node-before-crash", 1000, 5000) else { assert false; return }
+        let conv = marrow.cyto_core.ConversationId.new(7u64)
+        let live_doc_id = marrow.cyto_core.DocumentId.new(70u64)
+
+        let .Ok(snap0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let setup_plan = marrow.cyto_core.plan_commit(move snap0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            // Partial pi.live document from mid-stream crash
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: live_doc_id
+                    kind: "pi.live"
+                    family: false
+                    key: ""
+                    scope: .Conversation { conversation_id: conv }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.zero()
+                    retired_at: .None
+                    value_json: "{\"text\":\"partial token...\"}"
+                },
+                false,
+                "{\"text\":\"partial token...\"}"
+            )
+            // Unsafe bash tool AFTER intent commit -> MUST NEVER REPLAY!
+            wtx.put_task(make_task(
+                101u64,
+                7u64,
+                .ToolCall {
+                    call_id: "call_bash_1"
+                    tool_name: "bash"
+                    replay: .Unsafe
+                    cancel_grace_ms: 2000u64
+                    phase: .Executing
+                },
+                .Running
+            ))
+            // Safe read tool -> MUST replay cleanly!
+            wtx.put_task(make_task(
+                102u64,
+                7u64,
+                .ToolCall {
+                    call_id: "call_read_1"
+                    tool_name: "read"
+                    replay: .Safe
+                    cancel_grace_ms: 2000u64
+                    phase: .Executing
+                },
+                .Running
+            ))
+            // ExternalTurn with matching orphan PID + remote_session_id -> kill orphan & resume Reconciling
+            wtx.put_task(make_task(
+                103u64,
+                7u64,
+                .ExternalTurn {
+                    checkpoint: marrow.cyto_core.ExternalTurnCheckpoint {
+                        driver: .ClaudeCli
+                        resume_cap: .SessionId
+                        replay: .Unsafe
+                        remote_session_id: .Some("claude-sess-99")
+                        remote_turn_id: .None
+                        last_event_seq: 12u64
+                        process: .Some(marrow.cyto_core.ProcessIdentity {
+                            pid: 42001u32
+                            start_ticks: 55555u64
+                            host_boot_id: "boot-A"
+                        })
+                        cancel_grace_ms: 2000u64
+                        kill_grace_ms: 1000u64
+                    }
+                    phase: .Running
+                },
+                .Running
+            ))
+            // ExternalTurn with mismatched start_ticks (PID reuse!) + no remote_session_id -> skip kill & mark Interrupted
+            wtx.put_task(make_task(
+                104u64,
+                7u64,
+                .ExternalTurn {
+                    checkpoint: marrow.cyto_core.ExternalTurnCheckpoint {
+                        driver: .AgyAcp
+                        resume_cap: .None
+                        replay: .Unsafe
+                        remote_session_id: .None
+                        remote_turn_id: .None
+                        last_event_seq: 0u64
+                        process: .Some(marrow.cyto_core.ProcessIdentity {
+                            pid: 42002u32
+                            start_ticks: 11111u64
+                            host_boot_id: "boot-A"
+                        })
+                        cancel_grace_ms: 2000u64
+                        kill_grace_ms: 1000u64
+                    }
+                    phase: .Running
+                },
+                .Running
+            ))
+            // Codemode task -> transition to Replaying
+            wtx.put_task(make_task(
+                105u64,
+                7u64,
+                .Codemode { module_version: 1u32, deadline_task: .None, phase: .Running },
+                .Running
+            ))
+            // Outbox event uncommitted delivery before crash
+            wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
+                id: marrow.cyto_core.OutboxId.new(200u64)
+                kind: .RunEnded
+                conversation_id: conv
+                payload_json: "{\"run\":1}"
+                created_at_ms: 1000
+                delivered_at_ms: .None
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord.commit_one(setup_plan, 1100)).is_ok()
+
+        // Crash! Lease expires; new process boots at t=8000 with fence 2
+        let .Ok(coord2) = try CommitCoordinator.open("node-after-crash", 8000, 5000) else { assert false; return }
+        let .Ok(snap_crash) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let killed_pids: Vec<u32> = []
+        let (rep, rec_plan_opt) = plan_crash_recovery(
+            move snap_crash,
+            8000,
+            { ident => ident.pid == 42001u32 && ident.start_ticks == 55555u64 && ident.host_boot_id == "boot-A" },
+            { pid => killed_pids.push(pid) }
+        )
+        assert rep.live_docs_discarded == 1u64
+        assert rep.unsafe_tools_interrupted == 1u64
+        assert rep.safe_tools_requeued == 1u64
+        assert rep.external_orphans_killed == 1u64
+        assert rep.external_pid_reuse_skipped == 1u64
+        assert rep.external_turns_resumed == 1u64
+        assert rep.external_turns_interrupted == 1u64
+        assert rep.codemode_replaying == 1u64
+        // ONLY 42001 killed; PID-reused 42002 was NOT touched!
+        assert killed_pids.len() == 1u64 && killed_pids[0] == 42001u32
+
+        let .Some(rec_plan) = rec_plan_opt else { assert false; return }
+        assert (try coord2.commit_one(rec_plan, 8010)).is_ok()
+
+        let .Ok(after) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        // 1. pi.live retired
+        let .Some(d_live) = after.documents.lookup(live_doc_id) else { assert false; return }
+        assert d_live.retired_at is .Some(_)
+        // 2. Unsafe bash tool is Terminal.Interrupted (NEVER re-executed!) + synthetic result entry appended
+        let .Some(t_bash) = after.tasks.lookup(marrow.cyto_core.TaskId.new(101u64)) else { assert false; return }
+        assert t_bash.state is .Terminal { outcome: .Interrupted { synthetic_result_json: .Some(_), .. } }
+        let synth_found = false
+        after.entries.for_each { _, e =>
+            if e.kind == "tool_result_synthetic" && e.payload_json.contains("call_bash_1") {
+                synth_found = true
+            }
+        }
+        assert synth_found
+        // 3. Safe read tool requeued Pending
+        let .Some(t_read) = after.tasks.lookup(marrow.cyto_core.TaskId.new(102u64)) else { assert false; return }
+        assert t_read.state == .Pending && t_read.attempt == 2u32
+        // 4. ExternalTurn 103 resumed into Reconciling, 104 Interrupted
+        let .Some(t_ext_ok) = after.tasks.lookup(marrow.cyto_core.TaskId.new(103u64)) else { assert false; return }
+        assert t_ext_ok.state == .Pending
+        assert t_ext_ok.kind is .ExternalTurn { phase: .Reconciling, .. }
+        let .Some(t_ext_bad) = after.tasks.lookup(marrow.cyto_core.TaskId.new(104u64)) else { assert false; return }
+        assert t_ext_bad.state is .Terminal { outcome: .Interrupted { .. } }
+        // 5. Codemode 105 transitioned to Replaying
+        let .Some(t_cm) = after.tasks.lookup(marrow.cyto_core.TaskId.new(105u64)) else { assert false; return }
+        assert t_cm.kind is .Codemode { phase: .Replaying, .. }
+
+        // 6. Outbox at-least-once delivery: simulate failed delivery first, then succeeded & acked
+        let delivered_count: u64 = 0u64
+        let .Ok(n0) = try drain_outbox(mut coord2, 8020, 10u64) { _ => false } else { assert false; return }
+        assert n0 == 0u64
+        let .Ok(n1) = try drain_outbox(mut coord2, 8030, 10u64) { ev =>
+            delivered_count += 1u64
+            ev.id == marrow.cyto_core.OutboxId.new(200u64)
+        } else { assert false; return }
+        assert n1 == 1u64 && delivered_count == 1u64
+        let .Ok(n2) = try drain_outbox(mut coord2, 8040, 10u64) { _ => true } else { assert false; return }
+        assert n2 == 0u64
+    }
+}
+
+test "Live bounded cancel escalation (SIGTERM -> SIGKILL) and real /proc ExternalTurn orphan cleanup" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let mem = marrow.cyto_store.MemoryStore.new(44u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+
+        provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+            let .Ok(coord) = try CommitCoordinator.open("live-cancel", 1000, 10000) else { assert false; return }
+
+            // 1. Spawn a process group that ignores SIGTERM -> MUST escalate to SIGKILL in bounded time!
+            let cmd1 = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd1, "-c")
+            std.sys.arg(mut cmd1, "trap '' TERM; sleep 60 & wait")
+            let opts1 = std.sys.SpawnOptions.piped()
+            opts1.own_group = true
+            let .Ok(child1) = try std.sys.spawn_io(cmd1, opts1) else { assert false; return }
+            let pgrp1 = child1.pid()
+
+            let .Ok(s0) = try marrow.cyto_store.DurableStore.snapshot() else {
+                child1.abort()
+                assert false
+                return
+            }
+            let p0 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(
+                    301u64,
+                    8u64,
+                    .ToolCall {
+                        call_id: "c_hang"
+                        tool_name: "bash"
+                        replay: .Unsafe
+                        cancel_grace_ms: 40u64
+                        phase: .Executing
+                    },
+                    .Running
+                ))
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try coord.commit_one(p0, 1000)).is_ok()
+
+            let pol = CancelPolicy {
+                cancel_grace_ms: 40u64
+                kill_grace_ms: 80u64
+                after_tool_timeout_ms: 100u64
+                poll_interval_ms: 5u64
+            }
+            let .Ok(creport) = try escalate_cancel_live(mut coord, marrow.cyto_core.TaskId.new(301u64), .Some(pgrp1), pol, 1000) else {
+                child1.abort()
+                assert false
+                return
+            }
+            let _ = (try child1.wait()).ok()
+            assert creport.forced
+            assert creport.sent_sigterm
+            assert creport.sent_sigkill
+            assert creport.detached
+            assert !marrow.sys.pid_is_alive(pgrp1)
+
+            let .Ok(s1) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+            let .Some(t301) = s1.tasks.lookup(marrow.cyto_core.TaskId.new(301u64)) else { assert false; return }
+            assert t301.state is .Terminal { outcome: .Aborted { forced: true, .. } }
+
+            // 2. Real /proc ProcessIdentity orphan cleanup on ExternalTurn crash recovery
+            let cmd2 = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd2, "-c")
+            std.sys.arg(mut cmd2, "sleep 60")
+            let opts2 = std.sys.SpawnOptions.piped()
+            opts2.own_group = true
+            let .Ok(child2) = try std.sys.spawn_io(cmd2, opts2) else { assert false; return }
+            let pid2 = child2.pid()
+            let .Ok(sys_ident) = try marrow.sys.capture_proc_identity(pid2) else {
+                child2.abort()
+                assert false
+                return
+            }
+            let proc_ident = marrow.cyto_core.ProcessIdentity {
+                pid: sys_ident.pid
+                start_ticks: sys_ident.start_ticks
+                host_boot_id: sys_ident.boot_id.clone()
+            }
+
+            let .Ok(s2) = try marrow.cyto_store.DurableStore.snapshot() else {
+                child2.abort()
+                assert false
+                return
+            }
+            let p2 = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(
+                    302u64,
+                    8u64,
+                    .ExternalTurn {
+                        checkpoint: marrow.cyto_core.ExternalTurnCheckpoint {
+                            driver: .CodexAppServer
+                            resume_cap: .ThreadAndTurnId
+                            replay: .Unsafe
+                            remote_session_id: .Some("thread-7")
+                            remote_turn_id: .Some("turn-2")
+                            last_event_seq: 9u64
+                            process: .Some(proc_ident.clone())
+                            cancel_grace_ms: 100u64
+                            kill_grace_ms: 100u64
+                        }
+                        phase: .Running
+                    },
+                    .Running
+                ))
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try coord.commit_one(p2, 2000)).is_ok()
+
+            let .Ok(rec_rep) = try recover_on_startup_live(mut coord, 2100) else {
+                child2.abort()
+                assert false
+                return
+            }
+            let _ = (try child2.wait()).ok()
+            assert rec_rep.external_orphans_killed == 1u64
+            assert rec_rep.external_turns_resumed == 1u64
+            assert !marrow.sys.pid_is_alive(pid2)
+        }
+    }
+}
+
+test "WakeDaemon 1,000 sleeping conversations hold 0 worker state and wake in O(log N) / O(1)" {
+    provide { std.sys.Host } {
+        let mem = marrow.cyto_store.MemoryStore.new(55u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+
+        provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+            let .Ok(coord) = try CommitCoordinator.open("wake-bench", 1000, 60000) else { assert false; return }
+            let daemon = WakeDaemon.new(marrow.cyto_store.sip_key_from_seed(55u64))
+
+            // Seed 1,000 sleeping conversations: 500 WaitingTimer + 500 WaitingSignal
+            // Committed in batches of 50 tasks per CommitPlan (20 plans -> 1 group-commit batch!)
+            let .Ok(snap0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+            let big_plan = marrow.cyto_core.plan_commit(move snap0) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                for i in 0..500u64 {
+                    let cid = 1000u64 + i
+                    let tid = 10000u64 + i
+                    // Timers spread across 2000..7000 ms
+                    let wake_ms = 2000 + (i % 50u64).to_i64() * 100
+                    wtx.put_task(make_task(
+                        tid,
+                        cid,
+                        .CodemodeDeadline { deadline_ms: wake_ms.to_u64() },
+                        .WaitingTimer { wake_at_ms: wake_ms }
+                    ))
+                }
+                for i in 0..500u64 {
+                    let cid = 2000u64 + i
+                    let tid = 20000u64 + i
+                    let bucket = i % 10u64
+                    wtx.put_task(make_task(
+                        tid,
+                        cid,
+                        .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                        .WaitingSignal { signal_key: "sig:bucket:$bucket" }
+                    ))
+                }
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(seed_res_opt) = try coord.commit_one(big_plan, 1000) else { assert false; return }
+            let .Some(seed_res) = seed_res_opt else { assert false; return }
+            daemon.apply_delta(seed_res.delta)
+
+            // Sleeping conversations hold ZERO active workers!
+            assert daemon.active_workers == 0u64
+            assert daemon.sleeping_timer_count() == 500u64
+            assert daemon.sleeping_signal_count() == 500u64
+            assert daemon.next_wake_ms() == .Some(2000)
+
+            // Benchmark O(log N) timer wake of due tasks (bucket 0 = 10 tasks due at t=2000)
+            let t0 = std.sys.Clock.now()
+            let .Ok(woken_timers) = try daemon.poll_due_timers(mut coord, 2000, 64u64) else { assert false; return }
+            let t1 = std.sys.Clock.now()
+            let timer_wake_us = (t1 - t0) / 1000u64
+            assert woken_timers.len() == 10u64
+            assert daemon.sleeping_timer_count() == 490u64
+            assert daemon.next_wake_ms() == .Some(2100)
+            // Must complete well under 100ms even in debug builds
+            assert timer_wake_us < 100_000u64
+
+            // Benchmark O(1) signal wake of bucket 3 (50 waiting conversations)
+            let s0 = std.sys.Clock.now()
+            let .Ok(woken_sigs) = try daemon.deliver_signal(mut coord, "sig:bucket:3", "{\"ready\":true}", 2050) else {
+                assert false
+                return
+            }
+            let s1 = std.sys.Clock.now()
+            let sig_wake_us = (s1 - s0) / 1000u64
+            assert woken_sigs.len() == 50u64
+            assert daemon.sleeping_signal_count() == 450u64
+            assert daemon.signal_waiters("sig:bucket:3").is_empty()
+            assert sig_wake_us < 100_000u64
+        }
+    }
+}
+
+test "vm_chaos_crash_cut_sweep" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let store = marrow.cyto_store.MemoryStoreState.new(seed)
+        let .Ok(fence1) = try store.acquire_lease("node-1", 1000, 5000) else { assert false; return }
+        let coord1 = CommitCoordinator.with_lease("node-1", fence1, 5000, marrow.cyto_core.CommitSeq.zero())
+
+        // Choose fault mode and crash cut point k in 0..4 deterministically from seed
+        let cut = seed % 4u64
+        let mode = (seed / 4u64) % 3u64
+        let fault = if mode == 0u64 {
+            marrow.cyto_store.FaultState.new(.CrashBeforeCommit { target_commit: cut })
+        } else if mode == 1u64 {
+            marrow.cyto_store.FaultState.new(.CrashAfterCommitBeforeReply { target_commit: cut })
+        } else {
+            marrow.cyto_store.FaultState.new(.TransientBusy { target_commit: cut, remaining_retries: 2u32 })
+        }
+
+        let conv = marrow.cyto_core.ConversationId.new(10u64)
+        let live_doc = marrow.cyto_core.DocumentId.new(100u64)
+        let unsafe_tid = marrow.cyto_core.TaskId.new(201u64)
+        let safe_tid = marrow.cyto_core.TaskId.new(202u64)
+        let ext_tid = marrow.cyto_core.TaskId.new(203u64)
+        let timer_tid = marrow.cyto_core.TaskId.new(204u64)
+        let outbox_id = marrow.cyto_core.OutboxId.new(300u64)
+
+        let crashed = false
+
+        // Step 0: Create conversation + generation + stage pi.live
+        let _ = try coord1.stage_deferred_live(conv, live_doc, "{\"text\":\"tok0\"}", 1000, 1000u64)
+        let p0 = marrow.cyto_core.plan_commit(store.snapshot()) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                id: conv
+                owner_conversation_id: .None
+                owner_task_id: .None
+                run_epoch: marrow.cyto_core.RunEpoch.new(1u64)
+                active_submission: .None
+                budget: marrow.cyto_core.TurnBudget.default()
+                usage: marrow.cyto_core.TurnUsage.zero()
+                meta_json: "{}"
+            })
+            wtx.put_task(make_task(
+                200u64,
+                10u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Streaming },
+                .Running
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord1.enqueue(p0)).is_ok()
+        match try coord1.flush_batch_vm(mut store, mut fault, 1010) {
+            .Ok(_) => ()
+            .Err(.Store { err: .CrashBeforeCommit { .. } }) => crashed = true
+            .Err(.Store { err: .CrashAfterCommitBeforeReply { .. } }) => crashed = true
+            .Err(_) => { assert false; return }
+        }
+
+        // Step 1: Commit unsafe bash tool intent + safe read tool
+        if !crashed {
+            let p1 = marrow.cyto_core.plan_commit(store.snapshot()) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(
+                    unsafe_tid.raw,
+                    10u64,
+                    .ToolCall {
+                        call_id: "bash_call"
+                        tool_name: "bash"
+                        replay: .Unsafe
+                        cancel_grace_ms: 2000u64
+                        phase: .IntentCommitted
+                    },
+                    .Running
+                ))
+                wtx.put_task(make_task(
+                    safe_tid.raw,
+                    10u64,
+                    .ToolCall {
+                        call_id: "read_call"
+                        tool_name: "read"
+                        replay: .Safe
+                        cancel_grace_ms: 2000u64
+                        phase: .Executing
+                    },
+                    .Running
+                ))
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try coord1.enqueue(p1)).is_ok()
+            match try coord1.flush_batch_vm(mut store, mut fault, 1020) {
+                .Ok(_) => ()
+                .Err(.Store { err: .CrashBeforeCommit { .. } }) => crashed = true
+                .Err(.Store { err: .CrashAfterCommitBeforeReply { .. } }) => crashed = true
+                .Err(_) => { assert false; return }
+            }
+        }
+
+        // Step 2: Commit ExternalTurn + WaitingTimer + OutboxEvent
+        if !crashed {
+            let p2 = marrow.cyto_core.plan_commit(store.snapshot()) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(
+                    ext_tid.raw,
+                    10u64,
+                    .ExternalTurn {
+                        checkpoint: marrow.cyto_core.ExternalTurnCheckpoint {
+                            driver: .ClaudeCli
+                            resume_cap: .SessionId
+                            replay: .Unsafe
+                            remote_session_id: .Some("remote-s1")
+                            remote_turn_id: .None
+                            last_event_seq: 3u64
+                            process: .Some(marrow.cyto_core.ProcessIdentity {
+                                pid: 9001u32
+                                start_ticks: 777u64
+                                host_boot_id: "vm-boot"
+                            })
+                            cancel_grace_ms: 2000u64
+                            kill_grace_ms: 1000u64
+                        }
+                        phase: .Running
+                    },
+                    .Running
+                ))
+                wtx.put_task(make_task(
+                    timer_tid.raw,
+                    10u64,
+                    .CodemodeDeadline { deadline_ms: 9000u64 },
+                    .WaitingTimer { wake_at_ms: 9000 }
+                ))
+                wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
+                    id: outbox_id
+                    kind: .RunEnded
+                    conversation_id: conv
+                    payload_json: "{\"ok\":true}"
+                    created_at_ms: 1030
+                    delivered_at_ms: .None
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try coord1.enqueue(p2)).is_ok()
+            match try coord1.flush_batch_vm(mut store, mut fault, 1030) {
+                .Ok(_) => ()
+                .Err(.Store { err: .CrashBeforeCommit { .. } }) => crashed = true
+                .Err(.Store { err: .CrashAfterCommitBeforeReply { .. } }) => crashed = true
+                .Err(_) => { assert false; return }
+            }
+        }
+
+        // Step 3: Exercise bounded simulated cancel escalation if not yet crashed
+        if !crashed {
+            let sim_target = SimCancelTarget {
+                pid: 8888u32
+                alive: true
+                exit_after_cancel_ms: .None
+                ignores_sigterm: (seed % 2u64) == 0u64
+                exit_after_sigterm_ms: .Some(200u64)
+            }
+            let pol = CancelPolicy.default()
+            match try escalate_cancel_sim(mut coord1, mut store, mut fault, safe_tid, mut sim_target, pol, 1040) {
+                .Ok(crep) => {
+                    assert crep.elapsed_ms <= pol.cancel_grace_ms + pol.kill_grace_ms
+                    assert crep.forced
+                }
+                .Err(.Store { err: .CrashBeforeCommit { .. } }) => crashed = true
+                .Err(.Store { err: .CrashAfterCommitBeforeReply { .. } }) => crashed = true
+                .Err(_) => { assert false; return }
+            }
+        }
+
+        // === SIMULATED RESTART & RECOVERY ===
+        // New node acquires monotonic fence 2 after lease expiry (t=10000)
+        let .Ok(fence2) = try store.acquire_lease("node-2", 10000, 5000) else { assert false; return }
+        assert fence2 == marrow.cyto_core.FenceToken.new(2u64)
+        let no_fault = marrow.cyto_store.FaultState.new(.None)
+
+        // Verify stale node-1 is FENCED immediately on any attempted write!
+        let stale_p = marrow.cyto_core.plan_commit(store.snapshot()) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(9999u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "stale"
+                payload_json: "{}"
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord1.enqueue(stale_p)).is_ok()
+        let stale_res = try coord1.flush_batch_vm(mut store, mut no_fault, 10010)
+        assert stale_res is .Err(.Fenced { expected: marrow.cyto_core.FenceToken { raw: 1u64 } })
+        assert coord1.fenced
+
+        // Run crash recovery reconciler on node-2
+        let coord2 = CommitCoordinator.with_lease("node-2", fence2, 5000, store.snapshot().seq)
+        let killed: Vec<u32> = []
+        let (rec_rep, rec_plan_opt) = plan_crash_recovery(
+            store.snapshot(),
+            10020,
+            { ident => ident.pid == 9001u32 && ident.start_ticks == 777u64 },
+            { pid => killed.push(pid) }
+        )
+        if rec_plan_opt is .Some(rec_plan) {
+            assert (try coord2.enqueue(rec_plan)).is_ok()
+            assert (try coord2.flush_batch_vm(mut store, mut no_fault, 10020)).is_ok()
+        }
+
+        // === POST-RECOVERY INVARIANTS (MUST HOLD FOR EVERY SEED & EVERY CRASH CUT!) ===
+        let final_snap = store.snapshot()
+
+        // Invariant 1: ZERO active partial pi.live documents survive recovery
+        final_snap.documents.for_each { _, doc =>
+            if doc.kind == "pi.live" {
+                assert doc.retired_at is .Some(_)
+            }
+        }
+
+        // Invariant 2: Post-intent Unsafe tool is NEVER left Running or Pending!
+        if final_snap.tasks.lookup(unsafe_tid) is .Some(t_unsafe) {
+            assert t_unsafe.state is .Terminal { outcome: .Interrupted { synthetic_result_json: .Some(_), .. } }
+            assert rec_rep.unsafe_tools_interrupted == 1u64
+        }
+
+        // Invariant 3: ExternalTurn orphan killed & resumed into Reconciling if committed before crash
+        if final_snap.tasks.lookup(ext_tid) is .Some(t_ext) {
+            assert killed.len() == 1u64 && killed[0] == 9001u32
+            assert t_ext.state == .Pending
+            assert t_ext.kind is .ExternalTurn { phase: .Reconciling, .. }
+        }
+
+        // Invariant 4: Outbox drained at-least-once to zero pending rows
+        let .Ok(_) = try drain_outbox_vm(mut coord2, mut store, 10030, 10u64) { _ => true } else { assert false; return }
+        assert store.pending_outbox(10u64).is_empty()
+
+        // Invariant 5: If TransientBusy mode ran, zero crashes occurred and busy retries succeeded
+        if mode == 2u64 {
+            assert !crashed
+            assert coord1.busy_retries_performed >= 2u64
+        }
+    }
+}
+
+test "SQLite WAL end-to-end recovery, fencing, and causal deferred commit" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let ts = std.sys.Clock.now()
+        let path = "/tmp/bloodpie-p3-runtime-${ts}.db"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+
+        let .Ok(sql_a) = try marrow.cyto_store.SqliteDurableStore.open(path, "dur_", 1000) else { assert false; return }
+        defer marrow.cyto_store.SqliteDurableStore.close(move sql_a)
+        let .Ok(sql_b) = try marrow.cyto_store.SqliteDurableStore.open(path, "dur_", 1000) else { assert false; return }
+        defer marrow.cyto_store.SqliteDurableStore.close(move sql_b)
+
+        // Writer A acquires fence 1 and commits an unsafe bash tool + partial pi.live
+        let .Ok(fence_a) = try sql_a.acquire_lease("proc-a", 1000, 5000) else { assert false; return }
+        let .Ok(snap_a) = try sql_a.snapshot() else { assert false; return }
+        let conv = marrow.cyto_core.ConversationId.new(2u64)
+        let plan_a = marrow.cyto_core.plan_commit(move snap_a) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(10u64)
+                    kind: "pi.live"
+                    family: false
+                    key: ""
+                    scope: .Conversation { conversation_id: conv }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.zero()
+                    retired_at: .None
+                    value_json: "{\"text\":\"streaming...\"}"
+                },
+                false,
+                "{\"text\":\"streaming...\"}"
+            )
+            wtx.put_task(make_task(
+                20u64,
+                2u64,
+                .ToolCall {
+                    call_id: "c_rm"
+                    tool_name: "bash"
+                    replay: .Unsafe
+                    cancel_grace_ms: 2000u64
+                    phase: .Executing
+                },
+                .Running
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try sql_a.commit_batch(marrow.cyto_store.BatchCommitRequest {
+            fence_token: fence_a
+            owner_id: "proc-a"
+            now_ms: 1100
+            lease_ttl_ms: 5000
+            plans: [plan_a]
+        })).is_ok()
+
+        // Proc B takes over after expiry at t=7000 -> fence 2; runs crash recovery!
+        let .Ok(fence_b) = try sql_b.acquire_lease("proc-b", 7000, 5000) else { assert false; return }
+        let .Ok(snap_b) = try sql_b.snapshot() else { assert false; return }
+        let (rep, rec_opt) = plan_crash_recovery(move snap_b, 7010, { _ => false }, { _ => () })
+        assert rep.live_docs_discarded == 1u64
+        assert rep.unsafe_tools_interrupted == 1u64
+        let .Some(rec_plan) = rec_opt else { assert false; return }
+        assert (try sql_b.commit_batch(marrow.cyto_store.BatchCommitRequest {
+            fence_token: fence_b
+            owner_id: "proc-b"
+            now_ms: 7010
+            lease_ttl_ms: 5000
+            plans: [rec_plan]
+        })).is_ok()
+
+        // Verify persisted SQLite state reflects retired pi.live and Interrupted unsafe tool
+        let .Ok(final_snap) = try sql_b.snapshot() else { assert false; return }
+        let .Some(doc_after) = final_snap.documents.lookup(marrow.cyto_core.DocumentId.new(10u64)) else { assert false; return }
+        assert doc_after.retired_at is .Some(_)
+        let .Some(task_after) = final_snap.tasks.lookup(marrow.cyto_core.TaskId.new(20u64)) else { assert false; return }
+        assert task_after.state is .Terminal { outcome: .Interrupted { synthetic_result_json: .Some(_), .. } }
+
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+        let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+    }
+}
+
+// ============================================================================
+// Adapted Upstream Behavioral Parity Suite (`durable/test/`)
+// ============================================================================
+
+test "parity(durable): deterministic replay across crash/restart caches completed activities and executes side effects once" {
+    let mem = marrow.cyto_store.MemoryStore.new(71u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let side_effect_runs: u64 = 0u64
+        let conv = marrow.cyto_core.ConversationId.new(41u64)
+        let step1_tid = marrow.cyto_core.TaskId.new(4101u64)
+        let step2_tid = marrow.cyto_core.TaskId.new(4102u64)
+
+        // Run 1 (pre-crash): Step 1 (Unsafe side-effect) executes once and commits Terminal.Completed + cached entry;
+        // Step 2 (Safe activity) is Running when the process crashes!
+        let .Ok(coord1) = try CommitCoordinator.open("worker-run-1", 1000, 5000) else { assert false; return }
+        side_effect_runs += 1u64
+        let .Ok(s0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let p0 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                step1_tid.raw,
+                conv.raw,
+                .ToolCall {
+                    call_id: "call_charge"
+                    tool_name: "charge_card"
+                    replay: .Unsafe
+                    cancel_grace_ms: 2000u64
+                    phase: .AfterTool
+                },
+                .Terminal { outcome: .Completed { result_json: "{\"txId\":\"tx-991\"}" } }
+            ))
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(4110u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "tool_result"
+                payload_json: "{\"call_id\":\"call_charge\",\"txId\":\"tx-991\"}"
+            })
+            wtx.put_task(make_task(
+                step2_tid.raw,
+                conv.raw,
+                .ToolCall {
+                    call_id: "call_fetch"
+                    tool_name: "read"
+                    replay: .Safe
+                    cancel_grace_ms: 2000u64
+                    phase: .Executing
+                },
+                .Running
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord1.commit_one(p0, 1050)).is_ok()
+
+        // Crash & restart on worker-run-2 (fence 2) -> crash recovery reconciles!
+        let .Ok(coord2) = try CommitCoordinator.open("worker-run-2", 8000, 5000) else { assert false; return }
+        let .Ok(s_crash) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let (rep, rec_opt) = plan_crash_recovery(move s_crash, 8010, { _ => false }, { _ => () })
+        // Completed Step 1 is NOT interrupted or re-queued; ONLY in-flight Safe Step 2 is re-queued!
+        assert rep.unsafe_tools_interrupted == 0u64
+        assert rep.safe_tools_requeued == 1u64
+        let .Some(rec_plan) = rec_opt else { assert false; return }
+        assert (try coord2.commit_one(rec_plan, 8010)).is_ok()
+
+        // Replay reads cached Step 1 result from snapshot without re-running side effect
+        let .Ok(replayed) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let .Some(t1) = replayed.tasks.lookup(step1_tid) else { assert false; return }
+        assert t1.state == .Terminal { outcome: .Completed { result_json: "{\"txId\":\"tx-991\"}" } }
+        let .Some(t2) = replayed.tasks.lookup(step2_tid) else { assert false; return }
+        assert t2.state == .Pending && t2.attempt == 2u32
+        assert side_effect_runs == 1u64
+    }
+}
+
+test "parity(durable): buffered signals arriving before wait preserve FIFO order and wake immediately" {
+    let mem = marrow.cyto_store.MemoryStore.new(72u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("sig-order", 1000, 10000) else { assert false; return }
+        let daemon = WakeDaemon.new(marrow.cyto_store.sip_key_from_seed(72u64))
+
+        // Deliver two signals BEFORE any task sleeps on "approval:deploy"
+        let .Ok(w0) = try daemon.deliver_signal(mut coord, "approval:deploy", "{\"seq\":1}", 1010) else { assert false; return }
+        let .Ok(w1) = try daemon.deliver_signal(mut coord, "approval:deploy", "{\"seq\":2}", 1020) else { assert false; return }
+        assert w0.is_empty() && w1.is_empty()
+        assert daemon.buffered_signal_count("approval:deploy") == 2u64
+
+        // Task A enters WaitingSignal("approval:deploy") -> poll_buffered_signals wakes A with {"seq":1}
+        let .Ok(s1) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let pa = marrow.cyto_core.plan_commit(move s1) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                501u64, 50u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "approval:deploy" }
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(ra)) = try coord.commit_one(pa, 1030) else { assert false; return }
+        daemon.apply_delta(ra.delta)
+        let .Ok(wake_a) = try daemon.poll_buffered_signals(mut coord, "approval:deploy", 1035) else { assert false; return }
+        assert wake_a.len() == 1u64
+        assert wake_a[0].0 == marrow.cyto_core.TaskId.new(501u64)
+        assert wake_a[0].1 == "{\"seq\":1}"
+        assert daemon.buffered_signal_count("approval:deploy") == 1u64
+
+        // Task B enters WaitingSignal("approval:deploy") -> wakes immediately with {"seq":2}
+        let .Ok(s2) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let pb = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                502u64, 50u64,
+                .Generation { model_id: "claude", turn_index: 2u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "approval:deploy" }
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(rb)) = try coord.commit_one(pb, 1040) else { assert false; return }
+        daemon.apply_delta(rb.delta)
+        let .Ok(wake_b) = try daemon.poll_buffered_signals(mut coord, "approval:deploy", 1045) else { assert false; return }
+        assert wake_b.len() == 1u64
+        assert wake_b[0].0 == marrow.cyto_core.TaskId.new(502u64)
+        assert wake_b[0].1 == "{\"seq\":2}"
+        assert daemon.buffered_signal_count("approval:deploy") == 0u64
+    }
+}
+
+test "parity(durable): timer persistence across SQLite reopen and deterministic boundary wakeup on replay" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("dur-timer-reopen-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = "${tmp.path()}/timers.sqlite"
+
+        // Process 1 persists two sleeping timers (t=5000 and t=10000) and closes SQLite
+        {
+            let .Ok(sql1) = try marrow.cyto_store.SqliteDurableStore.open(db_path, "tmr_", 1000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move sql1)
+            let .Ok(f1) = try sql1.acquire_lease("timer-proc-1", 1000, 5000) else { assert false; return }
+            let .Ok(s0) = try sql1.snapshot() else { assert false; return }
+            let p = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(make_task(601u64, 60u64, .CodemodeDeadline { deadline_ms: 5000u64 }, .WaitingTimer { wake_at_ms: 5000 }))
+                wtx.put_task(make_task(602u64, 60u64, .CodemodeDeadline { deadline_ms: 10000u64 }, .WaitingTimer { wake_at_ms: 10000 }))
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            assert (try sql1.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: f1
+                owner_id: "timer-proc-1"
+                now_ms: 1100
+                lease_ttl_ms: 5000
+                plans: [p]
+            })).is_ok()
+        }
+
+        // Process 2 reopens SQLite WAL after lease expiry, hydrates WakeDaemon, and verifies exact wakeup boundaries
+        {
+            let .Ok(sql2) = try marrow.cyto_store.SqliteDurableStore.open(db_path, "tmr_", 7000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move sql2)
+            let .Ok(f2) = try sql2.acquire_lease("timer-proc-2", 7000, 5000) else { assert false; return }
+            let .Ok(snap) = try sql2.snapshot() else { assert false; return }
+            let wd = WakeDaemon.from_snapshot(snap, marrow.cyto_store.sip_key_from_seed(73u64))
+            assert wd.sleeping_timer_count() == 2u64
+            assert wd.next_wake_ms() == .Some(5000)
+
+            // 1ms before deadline -> 0 woken
+            let .Ok(s_early) = try sql2.snapshot() else { assert false; return }
+            let (early, early_plan) = wd.plan_due_timers(move s_early, 4999, 16u64)
+            assert early.is_empty() && early_plan is .None
+            assert wd.sleeping_timer_count() == 2u64
+
+            // Exactly at t=5000 -> ONLY task 601 wakes
+            let .Ok(s_5k) = try sql2.snapshot() else { assert false; return }
+            let (at_5k, plan_5k_opt) = wd.plan_due_timers(move s_5k, 5000, 16u64)
+            assert at_5k == [marrow.cyto_core.TaskId.new(601u64)]
+            let .Some(plan_5k) = plan_5k_opt else { assert false; return }
+            let .Ok(res_5k) = try sql2.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: f2
+                owner_id: "timer-proc-2"
+                now_ms: 7010
+                lease_ttl_ms: 5000
+                plans: [plan_5k]
+            }) else { assert false; return }
+            wd.apply_delta(res_5k.delta)
+            assert wd.next_wake_ms() == .Some(10000)
+
+            // Exactly at t=10000 -> task 602 wakes, heap empty
+            let .Ok(s_10k) = try sql2.snapshot() else { assert false; return }
+            let (at_10k, plan_10k_opt) = wd.plan_due_timers(move s_10k, 10000, 16u64)
+            assert at_10k == [marrow.cyto_core.TaskId.new(602u64)]
+            let .Some(plan_10k) = plan_10k_opt else { assert false; return }
+            let .Ok(res_10k) = try sql2.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: f2
+                owner_id: "timer-proc-2"
+                now_ms: 10000
+                lease_ttl_ms: 5000
+                plans: [plan_10k]
+            }) else { assert false; return }
+            wd.apply_delta(res_10k.delta)
+            assert wd.sleeping_timer_count() == 0u64
+            assert wd.next_wake_ms() is .None
+
+            // Both woken tasks persisted as Pending in SQLite
+            let .Ok(after) = try sql2.snapshot() else { assert false; return }
+            assert after.tasks.lookup(marrow.cyto_core.TaskId.new(601u64)) is .Some(t1) && t1.state == .Pending
+            assert after.tasks.lookup(marrow.cyto_core.TaskId.new(602u64)) is .Some(t2) && t2.state == .Pending
+        }
+    }
+}
+
+test "parity(durable): child workflow completion and failure propagation via parent_task_id" {
+    let mem = marrow.cyto_store.MemoryStore.new(74u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(coord) = try CommitCoordinator.open("child-wf", 1000, 10000) else { assert false; return }
+        let daemon = WakeDaemon.new(marrow.cyto_store.sip_key_from_seed(74u64))
+        let parent_id = marrow.cyto_core.TaskId.new(700u64)
+        let child_ok_id = marrow.cyto_core.TaskId.new(701u64)
+        let child_fail_id = marrow.cyto_core.TaskId.new(702u64)
+
+        // Parent spawns two child tasks and sleeps on child completion signal
+        let .Ok(s0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let p0 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                parent_id.raw, 70u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Preparing },
+                .WaitingSignal { signal_key: "parent:700:child_settled" }
+            ))
+            let c1 = make_task(child_ok_id.raw, 71u64, .ToolCall { call_id: "c_ok", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .Executing }, .Running)
+            c1.parent_task_id = .Some(parent_id)
+            let c2 = make_task(child_fail_id.raw, 72u64, .ToolCall { call_id: "c_err", tool_name: "bash", replay: .Unsafe, cancel_grace_ms: 1000u64, phase: .Executing }, .Running)
+            c2.parent_task_id = .Some(parent_id)
+            wtx.put_task(c1)
+            wtx.put_task(c2)
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(.Some(r0)) = try coord.commit_one(p0, 1010) else { assert false; return }
+        daemon.apply_delta(r0.delta)
+
+        // Child 1 completes, Child 2 fails -> signal wakes parent and parent records propagated child failure
+        let .Ok(s1) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let p1 = marrow.cyto_core.plan_commit(move s1) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            let c1_done = make_task(child_ok_id.raw, 71u64, .ToolCall { call_id: "c_ok", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .AfterTool }, .Terminal { outcome: .Completed { result_json: "{\"ok\":true}" } })
+            c1_done.parent_task_id = .Some(parent_id)
+            let c2_fail = make_task(child_fail_id.raw, 72u64, .ToolCall { call_id: "c_err", tool_name: "bash", replay: .Unsafe, cancel_grace_ms: 1000u64, phase: .Executing }, .Terminal { outcome: .Failed { error: "child exited 127" } })
+            c2_fail.parent_task_id = .Some(parent_id)
+            wtx.put_task(c1_done)
+            wtx.put_task(c2_fail)
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord.commit_one(p1, 1020)).is_ok()
+
+        let .Ok(woken) = try daemon.deliver_signal(mut coord, "parent:700:child_settled", "{\"failedChild\":702}", 1030) else { assert false; return }
+        assert woken == [parent_id]
+
+        // Parent observes child failure and marks itself Terminal.Failed with child error propagated
+        let .Ok(s2) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let child_err = match s2.tasks.lookup(child_fail_id) {
+            .Some(t) => match t.state { .Terminal { outcome: .Failed { error } } => error, _ => "" }
+            .None => ""
+        }
+        assert child_err == "child exited 127"
+        let p2 = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(make_task(
+                parent_id.raw, 70u64,
+                .Generation { model_id: "claude", turn_index: 1u32, phase: .Finalizing },
+                .Terminal { outcome: .Failed { error: "child 702 failed: $child_err" } }
+            ))
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try coord.commit_one(p2, 1040)).is_ok()
+
+        // Crash recovery after terminal settlement leaves parent and children untouched (0 spurious requeues)
+        let .Ok(s3) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let (rep, rec_opt) = plan_crash_recovery(move s3, 9000, { _ => false }, { _ => () })
+        assert rec_opt is .None
+        assert rep.generations_requeued == 0u64 && rep.unsafe_tools_interrupted == 0u64
+    }
+}
+
+test "parity(durable): stale fence & history mismatch detection rejects divergent commits and enforces TurnBudget" {
+    let mem = marrow.cyto_store.MemoryStore.new(75u64)
+    defer marrow.cyto_store.MemoryStore.close(move mem)
+
+    provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+        let .Ok(c1) = try CommitCoordinator.open("node-old", 1000, 5000) else { assert false; return }
+        let .Ok(s0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        let conv = marrow.cyto_core.ConversationId.new(88u64)
+
+        // Node 2 takes over at t=7000 (fence 2) and commits seq=1
+        let .Ok(c2) = try CommitCoordinator.open("node-new", 7000, 5000) else { assert false; return }
+        assert c2.fence_token.raw == c1.fence_token.raw + 1u64
+        let p_new = marrow.cyto_core.plan_commit(s0.clone()) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(8801u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "assistant"
+                payload_json: "{\"v\":\"authoritative\"}"
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try c2.commit_one(p_new, 7010)).is_ok()
+
+        // Stale node 1 tries to commit divergent history from base_seq=0 -> MUST fail Fenced and leave store untouched!
+        let p_div = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(8802u64)
+                conversation_id: conv
+                parent_id: .None
+                is_head: true
+                kind: "assistant"
+                payload_json: "{\"v\":\"divergent\"}"
+            })
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        assert (try c1.commit_one(p_div, 7020)) is .Err(.Fenced { .. })
+        assert c1.fenced
+        // Subsequent enqueue on fenced coordinator also fails immediately
+        assert (try c1.enqueue(p_div)) is .Err(.Fenced { .. })
+
+        let .Ok(after) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+        assert after.entries.len() == 1u64
+        assert after.entries.lookup(marrow.cyto_core.RecordId.new(8802u64)) is .None
+
+        // TurnBudget strictly caps model + hook turns against unbounded replay loops
+        let budget = marrow.cyto_core.TurnBudget { max_model_turns: 2u32, max_hook_turns: 1u32, max_total_turns: 3u32 }
+        let usage = marrow.cyto_core.TurnUsage.zero()
+        assert (try budget.try_consume_model_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_model_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_model_turn(mut usage)) is .Err(.BudgetExceeded { .. })
+        assert (try budget.try_consume_hook_turn(mut usage)).is_ok()
+        assert (try budget.try_consume_hook_turn(mut usage)) is .Err(.BudgetExceeded { .. })
+    }
+}

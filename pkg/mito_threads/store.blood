@@ -1,0 +1,1200 @@
+/// SQLite WAL `STRICT` persistence store for `marrow.mito_threads`.
+/// Co-tenantable inside `roamd`'s `server/store.sqlite` via `init_thread_schema(db)` or standalone.
+namespace marrow.mito_threads
+
+priv fn map_sql_err(e: marrow.cyto_sqlite.SqlError) -> ThreadError {
+    match e {
+        .Busy => .Sql { detail: "sqlite busy" }
+        .DiskFull => .Sql { detail: "sqlite disk full" }
+        .Constraint { msg } => .Conflict { detail: msg.clone() }
+        .LeaseLost { expected } => .Conflict { detail: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Conflict { detail: "locked by $owner_id" }
+        .Sqlite { code, msg } => .Sql { detail: "sqlite($code): $msg" }
+    }
+}
+
+/// Initializes all 5 `STRICT` tables and idempotency/tree indexes on an existing SQLite WAL `Db`.
+pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS pi_threads (
+            id TEXT PRIMARY KEY,
+            parent_thread_id TEXT,
+            environment_id TEXT,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL,
+            work_state TEXT NOT NULL,
+            workspace_dir TEXT NOT NULL,
+            isolation_kind TEXT NOT NULL,
+            isolation_branch TEXT,
+            isolation_base_ref TEXT,
+            target_env_id TEXT,
+            driver_kind TEXT NOT NULL,
+            model TEXT,
+            effort TEXT,
+            access_level TEXT NOT NULL,
+            client_request_id TEXT,
+            handed_off_to_env TEXT,
+            handed_off_thread_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_threads_client_req
+            ON pi_threads(client_request_id) WHERE client_request_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_pi_threads_parent
+            ON pi_threads(parent_thread_id);
+
+        CREATE TABLE IF NOT EXISTS pi_thread_messages (
+            id INTEGER PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            content TEXT NOT NULL,
+            sender_thread_id TEXT,
+            client_request_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            UNIQUE(thread_id, position)
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_msg_client_req
+            ON pi_thread_messages(thread_id, client_request_id) WHERE client_request_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_pi_msg_thread_pos
+            ON pi_thread_messages(thread_id, position);
+
+        CREATE TABLE IF NOT EXISTS pi_thread_tasks (
+            task_id TEXT PRIMARY KEY,
+            parent_thread_id TEXT NOT NULL,
+            child_thread_id TEXT NOT NULL,
+            remote_environment_id TEXT,
+            remote_thread_id TEXT,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL,
+            work_state TEXT NOT NULL,
+            summary TEXT,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            client_request_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_tasks_client_req
+            ON pi_thread_tasks(parent_thread_id, client_request_id) WHERE client_request_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_pi_tasks_parent
+            ON pi_thread_tasks(parent_thread_id);
+        CREATE INDEX IF NOT EXISTS idx_pi_tasks_child
+            ON pi_thread_tasks(child_thread_id);
+
+        CREATE TABLE IF NOT EXISTS pi_thread_mailbox (
+            id INTEGER PRIMARY KEY,
+            target_thread_id TEXT NOT NULL,
+            sender_thread_id TEXT,
+            send_mode TEXT NOT NULL,
+            content TEXT NOT NULL,
+            client_request_id TEXT,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_mailbox_client_req
+            ON pi_thread_mailbox(target_thread_id, client_request_id) WHERE client_request_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_pi_mailbox_target
+            ON pi_thread_mailbox(target_thread_id, delivered, id);
+
+        CREATE TABLE IF NOT EXISTS pi_environments (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            hint TEXT NOT NULL,
+            url TEXT NOT NULL,
+            token_sha256_hex TEXT NOT NULL,
+            token TEXT NOT NULL,
+            access_level TEXT NOT NULL,
+            healthy INTEGER NOT NULL DEFAULT 0,
+            last_probed_ms INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        ) STRICT;
+    "
+    match try db.exec(ddl) {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub linear struct ThreadStore {
+    priv db: marrow.cyto_sqlite.Db
+}
+
+pub fn ThreadStore.open(path: str) -> ThreadStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail map_sql_err(e)
+    }
+    match try init_thread_schema(db) {
+        .Ok(()) => ThreadStore { db }
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail e
+        }
+    }
+}
+
+pub fn ThreadStore.from_db(move db: marrow.cyto_sqlite.Db) -> ThreadStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try init_thread_schema(db) {
+        .Ok(()) => ThreadStore { db }
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail e
+        }
+    }
+}
+
+pub fn ThreadStore.close(move s: ThreadStore) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let ThreadStore { db } = move s
+    marrow.cyto_sqlite.Db.close(move db)
+}
+
+priv fn bind_opt_text(stmt: marrow.cyto_sqlite.Stmt, idx: i32, opt: Option<str>) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let res = match opt {
+        .Some(v) => try stmt.bind_text(idx, v)
+        .None => try stmt.bind_null(idx)
+    }
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn col_opt_text(stmt: marrow.cyto_sqlite.Stmt, col: i32) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let txt = match try stmt.col_text(col) {
+        .Ok(t) => t
+        .Err(e) => fail map_sql_err(e)
+    }
+    if txt.is_empty() { .None } else { .Some(txt) }
+}
+
+priv fn col_text_req(stmt: marrow.cyto_sqlite.Stmt, col: i32) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try stmt.col_text(col) {
+        .Ok(t) => t
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn read_thread_row(stmt: marrow.cyto_sqlite.Stmt) -> ThreadRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let id = ThreadId.new(col_text_req(stmt, 0)?)
+    let parent_thread_id: Option<ThreadId> = match col_opt_text(stmt, 1)? {
+        .Some(p) => .Some(ThreadId.new(p))
+        .None => .None
+    }
+    let environment_id: Option<EnvironmentId> = match col_opt_text(stmt, 2)? {
+        .Some(e) => .Some(EnvironmentId.new(e))
+        .None => .None
+    }
+    let title = col_text_req(stmt, 3)?
+    let status = ThreadStatus.parse(col_text_req(stmt, 4)?)
+    let work_state = WorkState.parse(col_text_req(stmt, 5)?)
+    let workspace_dir = col_text_req(stmt, 6)?
+    let iso_kind = col_text_req(stmt, 7)?
+    let iso_branch = col_opt_text(stmt, 8)?
+    let iso_base = col_opt_text(stmt, 9)?
+    let isolation: WorkspaceIsolation = if iso_kind == "worktree" {
+        .Worktree { branch: iso_branch ?? "", base_ref: iso_base }
+    } else {
+        .Shared
+    }
+    let target = ThreadTarget {
+        environment_id: col_opt_text(stmt, 10)?,
+        driver_kind: col_text_req(stmt, 11)?,
+        model: col_opt_text(stmt, 12)?,
+        effort: col_opt_text(stmt, 13)?,
+    }
+    let access_level = AccessLevel.parse(col_text_req(stmt, 14)?)
+    let client_request_id = col_opt_text(stmt, 15)?
+    let handed_off_to_env = col_opt_text(stmt, 16)?
+    let handed_off_thread_id = col_opt_text(stmt, 17)?
+    let created_at_ms = stmt.col_i64(18)
+    let updated_at_ms = stmt.col_i64(19)
+    ThreadRecord {
+        id,
+        parent_thread_id,
+        environment_id,
+        title,
+        status,
+        work_state,
+        workspace_dir,
+        isolation,
+        target,
+        access_level,
+        client_request_id,
+        handed_off_to_env,
+        handed_off_thread_id,
+        created_at_ms,
+        updated_at_ms,
+    }
+}
+
+priv const SELECT_THREAD_COLS: str = "id, parent_thread_id, environment_id, title, status, work_state, workspace_dir, isolation_kind, isolation_branch, isolation_base_ref, target_env_id, driver_kind, model, effort, access_level, client_request_id, handed_off_to_env, handed_off_thread_id, created_at_ms, updated_at_ms"
+
+pub fn ThreadStore.insert_thread(s: ThreadStore, rec: ThreadRecord) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let sql = "INSERT INTO pi_threads ($SELECT_THREAD_COLS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20);"
+    let stmt = match try s.db.prepare(sql) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+
+    let parent_opt: Option<str> = match rec.parent_thread_id {
+        .Some(p) => .Some(p.raw.clone())
+        .None => .None
+    }
+    let env_opt: Option<str> = match rec.environment_id {
+        .Some(e) => .Some(e.raw.clone())
+        .None => .None
+    }
+    let (iso_kind, iso_branch, iso_base): (str, Option<str>, Option<str>) = match rec.isolation {
+        .Shared => ("shared", .None, .None)
+        .Worktree { branch, base_ref } => ("worktree", .Some(branch.clone()), base_ref.clone())
+    }
+
+    let _ = match try stmt.bind_text(1, rec.id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 2, parent_opt)?
+    bind_opt_text(stmt, 3, env_opt)?
+    let _ = match try stmt.bind_text(4, rec.title) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(5, rec.status.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(6, rec.work_state.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(7, rec.workspace_dir) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(8, iso_kind) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 9, iso_branch)?
+    bind_opt_text(stmt, 10, iso_base)?
+    bind_opt_text(stmt, 11, rec.target.environment_id)?
+    let _ = match try stmt.bind_text(12, rec.target.driver_kind) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 13, rec.target.model)?
+    bind_opt_text(stmt, 14, rec.target.effort)?
+    let _ = match try stmt.bind_text(15, rec.access_level.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 16, rec.client_request_id)?
+    bind_opt_text(stmt, 17, rec.handed_off_to_env)?
+    bind_opt_text(stmt, 18, rec.handed_off_thread_id)?
+    let _ = match try stmt.bind_i64(19, rec.created_at_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(20, rec.updated_at_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(_) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.get_thread(s: ThreadStore, id: ThreadId) -> Option<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("SELECT $SELECT_THREAD_COLS FROM pi_threads WHERE id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_thread_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.find_thread_by_client_request_id(s: ThreadStore, client_req_id: str) -> Option<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("SELECT $SELECT_THREAD_COLS FROM pi_threads WHERE client_request_id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, client_req_id) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_thread_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.update_thread_state(
+    s: ThreadStore,
+    id: ThreadId,
+    status: ThreadStatus,
+    work_state: WorkState,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("UPDATE pi_threads SET status = ?1, work_state = ?2, updated_at_ms = ?3 WHERE id = ?4;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, status.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, work_state.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(3, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(4, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.update_thread_workspace(
+    s: ThreadStore,
+    id: ThreadId,
+    workspace_dir: str,
+    isolation: WorkspaceIsolation,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let (iso_kind, iso_branch, iso_base): (str, Option<str>, Option<str>) = match isolation {
+        .Shared => ("shared", .None, .None)
+        .Worktree { branch, base_ref } => ("worktree", .Some(branch.clone()), base_ref.clone())
+    }
+    let stmt = match try s.db.prepare("UPDATE pi_threads SET workspace_dir = ?1, isolation_kind = ?2, isolation_branch = ?3, isolation_base_ref = ?4, updated_at_ms = ?5 WHERE id = ?6;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, workspace_dir) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, iso_kind) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 3, iso_branch)?
+    bind_opt_text(stmt, 4, iso_base)?
+    let _ = match try stmt.bind_i64(5, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(6, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.mark_thread_handed_off(
+    s: ThreadStore,
+    id: ThreadId,
+    target_env: Option<str>,
+    target_thread_id: Option<str>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("UPDATE pi_threads SET status = 'handed_off', handed_off_to_env = ?1, handed_off_thread_id = ?2, updated_at_ms = ?3 WHERE id = ?4;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    bind_opt_text(stmt, 1, target_env)?
+    bind_opt_text(stmt, 2, target_thread_id)?
+    let _ = match try stmt.bind_i64(3, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(4, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.list_threads(s: ThreadStore, limit: u64) -> Vec<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let cap = if limit == 0u64 { 100u64 } else { limit }
+    let stmt = match try s.db.prepare("SELECT $SELECT_THREAD_COLS FROM pi_threads ORDER BY updated_at_ms DESC, created_at_ms DESC LIMIT ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_i64(1, cap.to_i64()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let out: Vec<ThreadRecord> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_thread_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.children_of(s: ThreadStore, parent_id: ThreadId) -> Vec<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("SELECT $SELECT_THREAD_COLS FROM pi_threads WHERE parent_thread_id = ?1 ORDER BY created_at_ms ASC;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, parent_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let out: Vec<ThreadRecord> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_thread_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.descendants_of(s: ThreadStore, root_id: ThreadId) -> Vec<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let out: Vec<ThreadRecord> = []
+    let queue: Vec<ThreadId> = [root_id.clone()]
+    let visited: Set<str> = Set.new()
+    visited.insert(root_id.raw.clone())
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1u64
+        let kids = s.children_of(cur)?
+        for i in 0..kids.len() {
+            let k = kids[i].clone()
+            if !visited.contains(k.id.raw) {
+                visited.insert(k.id.raw.clone())
+                queue.push(k.id.clone())
+                out.push(k)
+            }
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.ancestors_of(s: ThreadStore, thread_id: ThreadId) -> Vec<ThreadRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let out: Vec<ThreadRecord> = []
+    let visited: Set<str> = Set.new()
+    visited.insert(thread_id.raw.clone())
+    let cur_opt = s.get_thread(thread_id)?
+    loop {
+        let .Some(cur) = cur_opt else { break }
+        let .Some(pid) = cur.parent_thread_id else { break }
+        if visited.contains(pid.raw) { break }
+        visited.insert(pid.raw.clone())
+        let parent_opt = s.get_thread(pid)?
+        match parent_opt {
+            .Some(p) => {
+                out.push(p.clone())
+                cur_opt = .Some(p)
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.pending_child_count(s: ThreadStore, parent_id: ThreadId) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT COUNT(*) FROM pi_thread_tasks WHERE parent_thread_id = ?1 AND status NOT IN ('completed', 'failed', 'cancelled', 'handed_off');"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, parent_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let c = stmt.col_i64(0)
+            if c < 0 { 0u64 } else { c.to_u64() }
+        }
+        .Ok(.Done) => 0u64
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.undelivered_result_count(s: ThreadStore, parent_id: ThreadId) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT COUNT(*) FROM pi_thread_tasks WHERE parent_thread_id = ?1 AND work_state = 'result_available' AND delivered = 0;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, parent_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let c = stmt.col_i64(0)
+            if c < 0 { 0u64 } else { c.to_u64() }
+        }
+        .Ok(.Done) => 0u64
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Recomputes a parent thread's `work_state` (`Working | WaitingForChildren | ResultAvailable | Cancelled`).
+pub fn ThreadStore.recompute_parent_work_state(s: ThreadStore, parent_id: ThreadId, now_ms: i64) -> WorkState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let .Some(parent) = s.get_thread(parent_id.clone())? else {
+        fail .NotFound { entity: "thread", id: parent_id.raw.clone() }
+    }
+    if parent.status == .Cancelled {
+        return .Cancelled
+    }
+    let pending = s.pending_child_count(parent_id.clone())?
+    if pending > 0u64 {
+        let next_status: ThreadStatus = if parent.status == .HandedOff { .HandedOff } else { .WaitingForChildren }
+        s.update_thread_state(parent_id, next_status, .WaitingForChildren, now_ms)?
+        return .WaitingForChildren
+    }
+    let undelivered = s.undelivered_result_count(parent_id.clone())?
+    if undelivered > 0u64 {
+        let next_status: ThreadStatus = if parent.status == .WaitingForChildren { .Idle } else { parent.status }
+        s.update_thread_state(parent_id, next_status, .ResultAvailable, now_ms)?
+        return .ResultAvailable
+    }
+    let next_status: ThreadStatus = if parent.status == .WaitingForChildren { .Idle } else { parent.status }
+    let next_ws: WorkState = if parent.status == .Completed { .ResultAvailable } else { .Working }
+    s.update_thread_state(parent_id, next_status, next_ws, now_ms)?
+    next_ws
+}
+
+// ============================================================================
+// Messages
+// ============================================================================
+
+priv fn read_msg_row(stmt: marrow.cyto_sqlite.Stmt) -> ThreadMessage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    ThreadMessage {
+        id: stmt.col_i64(0),
+        thread_id: ThreadId.new(col_text_req(stmt, 1)?),
+        position: stmt.col_i64(2),
+        role: col_text_req(stmt, 3)?,
+        kind: col_text_req(stmt, 4)?,
+        content: col_text_req(stmt, 5)?,
+        sender_thread_id: col_opt_text(stmt, 6)?,
+        client_request_id: col_opt_text(stmt, 7)?,
+        created_at_ms: stmt.col_i64(8),
+    }
+}
+
+pub fn ThreadStore.find_message_by_client_request_id(
+    s: ThreadStore,
+    thread_id: ThreadId,
+    client_req_id: str
+) -> Option<ThreadMessage>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT id, thread_id, position, role, kind, content, sender_thread_id, client_request_id, created_at_ms FROM pi_thread_messages WHERE thread_id = ?1 AND client_request_id = ?2;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, client_req_id) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_msg_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.append_message(
+    s: ThreadStore,
+    thread_id: ThreadId,
+    role: str,
+    kind: str,
+    content: str,
+    sender_thread_id: Option<str>,
+    client_request_id: Option<str>,
+    now_ms: i64
+) -> ThreadMessage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if client_request_id is .Some(cid) && !cid.is_empty() {
+        if s.find_message_by_client_request_id(thread_id.clone(), cid)? is .Some(existing) {
+            return existing
+        }
+    }
+    let next_pos: i64 = {
+        let q = match try s.db.prepare("SELECT COALESCE(MAX(position), -1) + 1 FROM pi_thread_messages WHERE thread_id = ?1;") {
+            .Ok(st) => st
+            .Err(e) => fail map_sql_err(e)
+        }
+        defer marrow.cyto_sqlite.Stmt.finalize(move q)
+        let _ = match try q.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        match try q.step() {
+            .Ok(.Row) => q.col_i64(0)
+            .Ok(.Done) => 0
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    let stmt = match try s.db.prepare(
+        "INSERT INTO pi_thread_messages (thread_id, position, role, kind, content, sender_thread_id, client_request_id, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(2, next_pos) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(3, role) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(4, kind) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(5, content) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 6, sender_thread_id.clone())?
+    bind_opt_text(stmt, 7, client_request_id.clone())?
+    let _ = match try stmt.bind_i64(8, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+    let row_id = s.db.last_insert_rowid()
+    ThreadMessage {
+        id: row_id,
+        thread_id: thread_id.clone(),
+        position: next_pos,
+        role: role.clone(),
+        kind: kind.clone(),
+        content: content.clone(),
+        sender_thread_id: sender_thread_id.clone(),
+        client_request_id: client_request_id.clone(),
+        created_at_ms: now_ms,
+    }
+}
+
+pub fn ThreadStore.read_messages(
+    s: ThreadStore,
+    thread_id: ThreadId,
+    view: ReadView,
+    after_position: Option<i64>,
+    before_position: Option<i64>,
+    limit: u64
+) -> Vec<ThreadMessage>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let kind_clause = match view {
+        .Messages => " AND kind = 'message'"
+        .Activity => ""
+    }
+    let out: Vec<ThreadMessage> = []
+    if after_position is .Some(after_pos) {
+        let sql = "SELECT id, thread_id, position, role, kind, content, sender_thread_id, client_request_id, created_at_ms FROM pi_thread_messages WHERE thread_id = ?1${kind_clause} AND position > ?2 ORDER BY position ASC LIMIT ?3;"
+        let stmt = match try s.db.prepare(sql) { .Ok(st) => st, .Err(e) => fail map_sql_err(e) }
+        defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+        let _ = match try stmt.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        let _ = match try stmt.bind_i64(2, after_pos) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        let _ = match try stmt.bind_i64(3, cap.to_i64()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => out.push(read_msg_row(stmt)?)
+                .Ok(.Done) => break
+                .Err(e) => fail map_sql_err(e)
+            }
+        }
+        return out
+    }
+    if before_position is .Some(before_pos) {
+        let sql = "SELECT id, thread_id, position, role, kind, content, sender_thread_id, client_request_id, created_at_ms FROM pi_thread_messages WHERE thread_id = ?1${kind_clause} AND position < ?2 ORDER BY position DESC LIMIT ?3;"
+        let stmt = match try s.db.prepare(sql) { .Ok(st) => st, .Err(e) => fail map_sql_err(e) }
+        defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+        let _ = match try stmt.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        let _ = match try stmt.bind_i64(2, before_pos) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        let _ = match try stmt.bind_i64(3, cap.to_i64()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+        let rev: Vec<ThreadMessage> = []
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => rev.push(read_msg_row(stmt)?)
+                .Ok(.Done) => break
+                .Err(e) => fail map_sql_err(e)
+            }
+        }
+        let n = rev.len()
+        for i in 0..n {
+            out.push(rev[n - 1u64 - i].clone())
+        }
+        return out
+    }
+    let sql = "SELECT id, thread_id, position, role, kind, content, sender_thread_id, client_request_id, created_at_ms FROM pi_thread_messages WHERE thread_id = ?1${kind_clause} ORDER BY position ASC LIMIT ?2;"
+    let stmt = match try s.db.prepare(sql) { .Ok(st) => st, .Err(e) => fail map_sql_err(e) }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(2, cap.to_i64()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_msg_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.all_messages(s: ThreadStore, thread_id: ThreadId) -> Vec<ThreadMessage>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    s.read_messages(thread_id, .Activity, .None, .None, 10_000u64)?
+}
+
+// ============================================================================
+// Delegated Tasks
+// ============================================================================
+
+priv fn read_task_row(stmt: marrow.cyto_sqlite.Stmt) -> DelegatedTaskRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let remote_env: Option<EnvironmentId> = match col_opt_text(stmt, 3)? {
+        .Some(e) => .Some(EnvironmentId.new(e))
+        .None => .None
+    }
+    DelegatedTaskRecord {
+        task_id: TaskId.new(col_text_req(stmt, 0)?),
+        parent_thread_id: ThreadId.new(col_text_req(stmt, 1)?),
+        child_thread_id: ThreadId.new(col_text_req(stmt, 2)?),
+        remote_environment_id: remote_env,
+        remote_thread_id: col_opt_text(stmt, 4)?,
+        prompt: col_text_req(stmt, 5)?,
+        status: ThreadStatus.parse(col_text_req(stmt, 6)?),
+        work_state: WorkState.parse(col_text_req(stmt, 7)?),
+        summary: col_opt_text(stmt, 8)?,
+        delivered: stmt.col_i64(9) != 0,
+        client_request_id: col_opt_text(stmt, 10)?,
+        created_at_ms: stmt.col_i64(11),
+        updated_at_ms: stmt.col_i64(12),
+    }
+}
+
+priv const SELECT_TASK_COLS: str = "task_id, parent_thread_id, child_thread_id, remote_environment_id, remote_thread_id, prompt, status, work_state, summary, delivered, client_request_id, created_at_ms, updated_at_ms"
+
+pub fn ThreadStore.insert_task(s: ThreadStore, rec: DelegatedTaskRecord) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "INSERT INTO pi_thread_tasks ($SELECT_TASK_COLS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let rem_env: Option<str> = match rec.remote_environment_id {
+        .Some(e) => .Some(e.raw.clone())
+        .None => .None
+    }
+    let _ = match try stmt.bind_text(1, rec.task_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, rec.parent_thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(3, rec.child_thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 4, rem_env)?
+    bind_opt_text(stmt, 5, rec.remote_thread_id)?
+    let _ = match try stmt.bind_text(6, rec.prompt) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(7, rec.status.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(8, rec.work_state.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 9, rec.summary)?
+    let _ = match try stmt.bind_i64(10, if rec.delivered { 1 } else { 0 }) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 11, rec.client_request_id)?
+    let _ = match try stmt.bind_i64(12, rec.created_at_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(13, rec.updated_at_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.get_task(s: ThreadStore, task_id: TaskId) -> Option<DelegatedTaskRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("SELECT $SELECT_TASK_COLS FROM pi_thread_tasks WHERE task_id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, task_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_task_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.find_task_by_client_request_id(
+    s: ThreadStore,
+    parent_id: ThreadId,
+    client_req_id: str
+) -> Option<DelegatedTaskRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT $SELECT_TASK_COLS FROM pi_thread_tasks WHERE parent_thread_id = ?1 AND client_request_id = ?2;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, parent_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, client_req_id) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_task_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.find_task_by_child_thread(s: ThreadStore, child_id: ThreadId) -> Option<DelegatedTaskRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT $SELECT_TASK_COLS FROM pi_thread_tasks WHERE child_thread_id = ?1 ORDER BY created_at_ms DESC LIMIT 1;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, child_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_task_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.tasks_of_parent(s: ThreadStore, parent_id: ThreadId) -> Vec<DelegatedTaskRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT $SELECT_TASK_COLS FROM pi_thread_tasks WHERE parent_thread_id = ?1 ORDER BY created_at_ms ASC;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, parent_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let out: Vec<DelegatedTaskRecord> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_task_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.update_task_result(
+    s: ThreadStore,
+    task_id: TaskId,
+    status: ThreadStatus,
+    work_state: WorkState,
+    summary: Option<str>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "UPDATE pi_thread_tasks SET status = ?1, work_state = ?2, summary = ?3, updated_at_ms = ?4 WHERE task_id = ?5;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, status.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, work_state.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 3, summary)?
+    let _ = match try stmt.bind_i64(4, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(5, task_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.mark_task_delivered(s: ThreadStore, task_id: TaskId, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("UPDATE pi_thread_tasks SET delivered = 1, updated_at_ms = ?1 WHERE task_id = ?2;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_i64(1, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, task_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+// ============================================================================
+// Peer Mailbox
+// ============================================================================
+
+priv fn read_mailbox_row(stmt: marrow.cyto_sqlite.Stmt) -> MailboxMessage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let sender: Option<ThreadId> = match col_opt_text(stmt, 2)? {
+        .Some(sid) => .Some(ThreadId.new(sid))
+        .None => .None
+    }
+    MailboxMessage {
+        id: stmt.col_i64(0),
+        target_thread_id: ThreadId.new(col_text_req(stmt, 1)?),
+        sender_thread_id: sender,
+        send_mode: SendMode.parse(col_text_req(stmt, 3)?),
+        content: col_text_req(stmt, 4)?,
+        client_request_id: col_opt_text(stmt, 5)?,
+        delivered: stmt.col_i64(6) != 0,
+        created_at_ms: stmt.col_i64(7),
+    }
+}
+
+pub fn ThreadStore.find_mailbox_by_client_request_id(
+    s: ThreadStore,
+    target_thread_id: ThreadId,
+    client_req_id: str
+) -> Option<MailboxMessage>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT id, target_thread_id, sender_thread_id, send_mode, content, client_request_id, delivered, created_at_ms FROM pi_thread_mailbox WHERE target_thread_id = ?1 AND client_request_id = ?2;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, target_thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, client_req_id) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_mailbox_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.enqueue_mailbox(
+    s: ThreadStore,
+    target_thread_id: ThreadId,
+    sender_thread_id: Option<ThreadId>,
+    send_mode: SendMode,
+    content: str,
+    client_request_id: Option<str>,
+    now_ms: i64
+) -> MailboxMessage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if client_request_id is .Some(cid) && !cid.is_empty() {
+        if s.find_mailbox_by_client_request_id(target_thread_id.clone(), cid)? is .Some(existing) {
+            return existing
+        }
+    }
+    let stmt = match try s.db.prepare(
+        "INSERT INTO pi_thread_mailbox (target_thread_id, sender_thread_id, send_mode, content, client_request_id, delivered, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6);"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let sender_opt: Option<str> = match sender_thread_id {
+        .Some(sid) => .Some(sid.raw.clone())
+        .None => .None
+    }
+    let _ = match try stmt.bind_text(1, target_thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 2, sender_opt)?
+    let _ = match try stmt.bind_text(3, send_mode.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(4, content) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    bind_opt_text(stmt, 5, client_request_id.clone())?
+    let _ = match try stmt.bind_i64(6, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+    let row_id = s.db.last_insert_rowid()
+    MailboxMessage {
+        id: row_id,
+        target_thread_id: target_thread_id.clone(),
+        sender_thread_id: sender_thread_id.clone(),
+        send_mode,
+        content: content.clone(),
+        client_request_id: client_request_id.clone(),
+        delivered: false,
+        created_at_ms: now_ms,
+    }
+}
+
+pub fn ThreadStore.pending_mailbox(s: ThreadStore, target_thread_id: ThreadId) -> Vec<MailboxMessage>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT id, target_thread_id, sender_thread_id, send_mode, content, client_request_id, delivered, created_at_ms FROM pi_thread_mailbox WHERE target_thread_id = ?1 AND delivered = 0 ORDER BY id ASC;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, target_thread_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let out: Vec<MailboxMessage> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_mailbox_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.mark_mailbox_delivered(s: ThreadStore, msg_id: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("UPDATE pi_thread_mailbox SET delivered = 1 WHERE id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_i64(1, msg_id) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+// ============================================================================
+// Environments
+// ============================================================================
+
+priv fn read_env_row(stmt: marrow.cyto_sqlite.Stmt) -> EnvironmentLink
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    EnvironmentLink {
+        id: EnvironmentId.new(col_text_req(stmt, 0)?),
+        name: col_text_req(stmt, 1)?,
+        hint: col_text_req(stmt, 2)?,
+        url: col_text_req(stmt, 3)?,
+        token_sha256_hex: col_text_req(stmt, 4)?,
+        token: col_text_req(stmt, 5)?,
+        access_level: AccessLevel.parse(col_text_req(stmt, 6)?),
+        healthy: stmt.col_i64(7) != 0,
+        last_probed_ms: stmt.col_i64(8),
+        created_at_ms: stmt.col_i64(9),
+    }
+}
+
+pub fn ThreadStore.upsert_environment(s: ThreadStore, link: EnvironmentLink) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "INSERT INTO pi_environments (id, name, hint, url, token_sha256_hex, token, access_level, healthy, last_probed_ms, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name, hint=excluded.hint, url=excluded.url, token_sha256_hex=excluded.token_sha256_hex, token=excluded.token, access_level=excluded.access_level, healthy=excluded.healthy, last_probed_ms=excluded.last_probed_ms;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, link.id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, link.name) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(3, link.hint) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(4, link.url) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(5, link.token_sha256_hex) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(6, link.token) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(7, link.access_level.as_str()) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(8, if link.healthy { 1 } else { 0 }) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(9, link.last_probed_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(10, link.created_at_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.get_environment(s: ThreadStore, id: EnvironmentId) -> Option<EnvironmentLink>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT id, name, hint, url, token_sha256_hex, token, access_level, healthy, last_probed_ms, created_at_ms FROM pi_environments WHERE id = ?1;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => .Some(read_env_row(stmt)?)
+        .Ok(.Done) => .None
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ThreadStore.list_environments(s: ThreadStore) -> Vec<EnvironmentLink>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "SELECT id, name, hint, url, token_sha256_hex, token, access_level, healthy, last_probed_ms, created_at_ms FROM pi_environments ORDER BY created_at_ms ASC;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let out: Vec<EnvironmentLink> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => out.push(read_env_row(stmt)?)
+            .Ok(.Done) => break
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn ThreadStore.update_environment_health(
+    s: ThreadStore,
+    id: EnvironmentId,
+    healthy: bool,
+    probed_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "UPDATE pi_environments SET healthy = ?1, last_probed_ms = ?2 WHERE id = ?3;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_i64(1, if healthy { 1 } else { 0 }) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_i64(2, probed_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(3, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ThreadStore.delete_environment(s: ThreadStore, id: EnvironmentId) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("DELETE FROM pi_environments WHERE id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+    s.db.changes() > 0
+}

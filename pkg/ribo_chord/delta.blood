@@ -1,0 +1,1161 @@
+/// 7-op Chord Delta engine (`r`, `s`, `d`, `a`, `t`, `p`, `m`),
+/// `PendingOps` folding (>10,000 ops collapse to `r`),
+/// and whole-path interning (`#`) with within-batch arity omission.
+namespace marrow.ribo_chord
+
+@derive(Eq, Show)
+pub enum PathSeg {
+    Key { name: str }
+    Index { idx: u64 }
+}
+
+pub fn PathSeg.clone_seg(seg: PathSeg) -> PathSeg {
+    match seg {
+        .Key { name } => .Key { name: name.clone() }
+        .Index { idx } => .Index { idx }
+    }
+}
+
+pub fn clone_path(path: [PathSeg]) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.with_capacity(path.len())
+    for i in 0..path.len() {
+        out.push(PathSeg.clone_seg(path[i]))
+    }
+    out
+}
+
+pub fn paths_equal(a: [PathSeg], b: [PathSeg]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn validate_path(path: [PathSeg], allow_empty: bool) -> () fails { ChordError } {
+    if !allow_empty && path.len() == 0u64 {
+        fail .PathError { msg: "path must not be empty" }
+    }
+    for i in 0..path.len() {
+        match path[i] {
+            .Key { name } => {
+                if name == "__proto__" || name == "constructor" || name == "prototype" {
+                    fail .UnsafePath { segment: name.clone() }
+                }
+            }
+            .Index { idx: _ } => {}
+        }
+    }
+}
+
+/// Canonical JSON array key for a path (matches upstream `JSON.stringify(path)`).
+pub fn path_key(path: [PathSeg]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..path.len() {
+        match path[i] {
+            .Key { name } => w.str(name)
+            .Index { idx } => w.u64(idx)
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn parse_path_value(v: std.json.Value) -> Vec<PathSeg> fails { ChordError } {
+    match v {
+        .List { items } => {
+            let out: Vec<PathSeg> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(.Key { name: value.clone() })
+                    .Number { value } => {
+                        let parsed_opt: Option<u64> = try std.num.parse_u64(value.text)
+                        let .Some(parsed) = parsed_opt else {
+                            fail .PathError { msg: "invalid array index segment: ${value.text}" }
+                        }
+                        out.push(.Index { idx: parsed })
+                    }
+                    _ => fail .PathError { msg: "path segment must be string or non-negative integer" }
+                }
+            }
+            out
+        }
+        _ => fail .PathError { msg: "path must be a JSON array" }
+    }
+}
+
+pub fn path_to_json(path: [PathSeg]) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(path.len())
+    for i in 0..path.len() {
+        match path[i] {
+            .Key { name } => items.push(.Str { value: name.clone() })
+            .Index { idx } => items.push(std.json.Value.from_u64(idx))
+        }
+    }
+    .List { items: move items.items }
+}
+
+pub fn clone_json(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(clone_json(items[i]))
+            }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec.with_capacity(keys.len())
+            let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(clone_json(values[i]))
+            }
+            .Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+pub fn is_primitive_json(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .Bool { value: _ } => true
+        .Number { value: _ } => true
+        .Str { value: _ } => true
+        .List { items: _ } => false
+        .Object { keys: _, values: _ } => false
+    }
+}
+
+/// The 7 upstream Chord Delta operations (`r`, `s`, `d`, `a`, `t`, `p`, `m`).
+@derive(Eq)
+pub enum DeltaOp {
+    Replace { value: std.json.Value }
+    Set { path: Vec<PathSeg>, value: std.json.Value }
+    Delete { path: Vec<PathSeg> }
+    Append { path: Vec<PathSeg>, suffix: str }
+    Truncate { path: Vec<PathSeg>, count: u64 }
+    Splice { path: Vec<PathSeg>, index: u64, remove: u64, items: Vec<std.json.Value> }
+    Permute { path: Vec<PathSeg>, permutation: Vec<u64> }
+}
+
+pub fn DeltaOp.clone_op(op: DeltaOp) -> DeltaOp {
+    match op {
+        .Replace { value } => .Replace { value: clone_json(value) }
+        .Set { path, value } => .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+        .Delete { path } => .Delete { path: clone_path(path.view_of()) }
+        .Append { path, suffix } => .Append { path: clone_path(path.view_of()), suffix: suffix.clone() }
+        .Truncate { path, count } => .Truncate { path: clone_path(path.view_of()), count }
+        .Splice { path, index, remove, items } => {
+            let cloned: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                cloned.push(clone_json(items[i]))
+            }
+            .Splice { path: clone_path(path.view_of()), index, remove, items: move cloned }
+        }
+        .Permute { path, permutation } => {
+            let perm: Vec<u64> = Vec.with_capacity(permutation.len())
+            for i in 0..permutation.len() {
+                perm.push(permutation[i])
+            }
+            .Permute { path: clone_path(path.view_of()), permutation: move perm }
+        }
+    }
+}
+
+pub fn DeltaOp.is_replace(op: DeltaOp) -> bool {
+    op is .Replace { .. }
+}
+
+/// Applies a single 7-op `DeltaOp` immutably to a JSON root value.
+pub fn apply_op(root: std.json.Value, op: DeltaOp) -> std.json.Value fails { ChordError } {
+    match op {
+        .Replace { value } => clone_json(value)
+        .Set { path, value } => {
+            validate_path(path.view_of(), false)?
+            apply_set(root, path.view_of(), 0u64, value)?
+        }
+        .Delete { path } => {
+            validate_path(path.view_of(), false)?
+            apply_delete(root, path.view_of(), 0u64)?
+        }
+        .Append { path, suffix } => {
+            validate_path(path.view_of(), false)?
+            apply_append(root, path.view_of(), 0u64, suffix)?
+        }
+        .Truncate { path, count } => {
+            validate_path(path.view_of(), false)?
+            apply_truncate(root, path.view_of(), 0u64, count)?
+        }
+        .Splice { path, index, remove, items } => {
+            validate_path(path.view_of(), true)?
+            apply_splice(root, path.view_of(), 0u64, index, remove, items.view_of())?
+        }
+        .Permute { path, permutation } => {
+            validate_path(path.view_of(), true)?
+            apply_permute(root, path.view_of(), 0u64, permutation.view_of())?
+        }
+    }
+}
+
+/// Applies a batch of `DeltaOp`s. Matches upstream rule: `Replace` (`r`) is only valid at index 0.
+pub fn apply_batch(root: std.json.Value, ops: [DeltaOp]) -> std.json.Value fails { ChordError } {
+    let cur = clone_json(root)
+    for i in 0..ops.len() {
+        if i > 0u64 && ops[i].is_replace() {
+            fail .InvalidOp { msg: "replace op 'r' is only allowed at index 0 of a batch" }
+        }
+        cur = apply_op(cur, ops[i])?
+    }
+    cur
+}
+
+priv fn apply_set(cur: std.json.Value, path: [PathSeg], depth: u64, val: std.json.Value) -> std.json.Value fails { ChordError } {
+    let is_last = depth + 1u64 == path.len()
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len() + 1u64)
+                    let found = false
+                    for i in 0..keys.len() {
+                        if keys[i] == name {
+                            found = true
+                            ks.push(keys[i].clone())
+                            if is_last {
+                                vs.push(clone_json(val))
+                            } else {
+                                vs.push(apply_set(values[i], path, depth + 1u64, val)?)
+                            }
+                        } else {
+                            ks.push(keys[i].clone())
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !found {
+                        if !is_last {
+                            fail .PathError { msg: "missing intermediate object key: $name" }
+                        }
+                        ks.push(name.clone())
+                        vs.push(clone_json(val))
+                    }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object for key segment: $name" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if is_last {
+                        if idx > items.len() {
+                            fail .PathError { msg: "array index $idx out of range (len ${items.len()})" }
+                        }
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len() + 1u64)
+                        for i in 0..items.len() {
+                            if i == idx {
+                                out.push(clone_json(val))
+                            } else {
+                                out.push(clone_json(items[i]))
+                            }
+                        }
+                        if idx == items.len() {
+                            out.push(clone_json(val))
+                        }
+                        .List { items: move out.items }
+                    } else {
+                        if idx >= items.len() {
+                            fail .PathError { msg: "array index $idx out of range (len ${items.len()})" }
+                        }
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                        for i in 0..items.len() {
+                            if i == idx {
+                                out.push(apply_set(items[i], path, depth + 1u64, val)?)
+                            } else {
+                                out.push(clone_json(items[i]))
+                            }
+                        }
+                        .List { items: move out.items }
+                    }
+                }
+                _ => fail .PathError { msg: "expected array for index segment: $idx" }
+            }
+        }
+    }
+}
+
+priv fn apply_delete(cur: std.json.Value, path: [PathSeg], depth: u64) -> std.json.Value fails { ChordError } {
+    let is_last = depth + 1u64 == path.len()
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len())
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+                    let found = false
+                    for i in 0..keys.len() {
+                        if keys[i] == name {
+                            found = true
+                            if !is_last {
+                                ks.push(keys[i].clone())
+                                vs.push(apply_delete(values[i], path, depth + 1u64)?)
+                            }
+                        } else {
+                            ks.push(keys[i].clone())
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !is_last && !found {
+                        fail .PathError { msg: "missing intermediate object key: $name" }
+                    }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object for delete key: $name" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if idx >= items.len() {
+                        fail .PathError { msg: "delete index $idx out of range (len ${items.len()})" }
+                    }
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == idx {
+                            if !is_last {
+                                out.push(apply_delete(items[i], path, depth + 1u64)?)
+                            }
+                        } else {
+                            out.push(clone_json(items[i]))
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => fail .PathError { msg: "expected array for delete index: $idx" }
+            }
+        }
+    }
+}
+
+priv fn apply_append(cur: std.json.Value, path: [PathSeg], depth: u64, suffix: str) -> std.json.Value fails { ChordError } {
+    if depth == path.len() {
+        match cur {
+            .Str { value } => {
+                let s = value.clone()
+                s.push(suffix)
+                return .Str { value: move s }
+            }
+            _ => fail .PathError { msg: "append target must be a string" }
+        }
+    }
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len())
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+                    let found = false
+                    for i in 0..keys.len() {
+                        ks.push(keys[i].clone())
+                        if keys[i] == name {
+                            found = true
+                            vs.push(apply_append(values[i], path, depth + 1u64, suffix)?)
+                        } else {
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !found { fail .PathError { msg: "missing key for append: $name" } }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object on append path" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if idx >= items.len() {
+                        fail .PathError { msg: "append index $idx out of range" }
+                    }
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == idx {
+                            out.push(apply_append(items[i], path, depth + 1u64, suffix)?)
+                        } else {
+                            out.push(clone_json(items[i]))
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => fail .PathError { msg: "expected array on append path" }
+            }
+        }
+    }
+}
+
+/// Truncates `count` leading UTF-16 code units / Unicode scalar chars from string `s`.
+/// For ASCII strings, 1 char == 1 byte == 1 UTF-16 unit. For BMP/supplementary scalars,
+/// counts UTF-16 code units to match JS `String.prototype.slice(count)`.
+priv fn slice_leading_utf16(s: str, count: u64) -> str {
+    if count == 0u64 { return s.clone() }
+    let units: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    while byte_pos < s.len() && units < count {
+        let dec = std.text.decode_char(s, byte_pos)
+        let w: u64 = if dec.c > 65535u32 { 2u64 } else { 1u64 }
+        units += w
+        byte_pos += dec.len
+    }
+    if byte_pos >= s.len() { return "" }
+    s[byte_pos..s.len()].clone()
+}
+
+priv fn apply_truncate(cur: std.json.Value, path: [PathSeg], depth: u64, count: u64) -> std.json.Value fails { ChordError } {
+    if depth == path.len() {
+        match cur {
+            .Str { value } => return .Str { value: slice_leading_utf16(value, count) }
+            _ => fail .PathError { msg: "truncate target must be a string" }
+        }
+    }
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len())
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+                    let found = false
+                    for i in 0..keys.len() {
+                        ks.push(keys[i].clone())
+                        if keys[i] == name {
+                            found = true
+                            vs.push(apply_truncate(values[i], path, depth + 1u64, count)?)
+                        } else {
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !found { fail .PathError { msg: "missing key for truncate: $name" } }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object on truncate path" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if idx >= items.len() {
+                        fail .PathError { msg: "truncate index $idx out of range" }
+                    }
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == idx {
+                            out.push(apply_truncate(items[i], path, depth + 1u64, count)?)
+                        } else {
+                            out.push(clone_json(items[i]))
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => fail .PathError { msg: "expected array on truncate path" }
+            }
+        }
+    }
+}
+
+priv fn apply_splice(
+    cur: std.json.Value,
+    path: [PathSeg],
+    depth: u64,
+    index: u64,
+    remove: u64,
+    new_items: [std.json.Value]
+) -> std.json.Value fails { ChordError } {
+    if depth == path.len() {
+        match cur {
+            .List { items } => {
+                if index > items.len() {
+                    fail .PathError { msg: "splice index $index out of range (len ${items.len()})" }
+                }
+                let avail = items.len() - index
+                let rem = if remove > avail { avail } else { remove }
+                let tail_start = index + rem
+                let out_len = index + new_items.len() + (items.len() - tail_start)
+                let out: Vec<std.json.Value> = Vec.with_capacity(out_len)
+                for i in 0..index {
+                    out.push(clone_json(items[i]))
+                }
+                for i in 0..new_items.len() {
+                    out.push(clone_json(new_items[i]))
+                }
+                for i in tail_start..items.len() {
+                    out.push(clone_json(items[i]))
+                }
+                return .List { items: move out.items }
+            }
+            _ => fail .PathError { msg: "splice target must be an array" }
+        }
+    }
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len())
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+                    let found = false
+                    for i in 0..keys.len() {
+                        ks.push(keys[i].clone())
+                        if keys[i] == name {
+                            found = true
+                            vs.push(apply_splice(values[i], path, depth + 1u64, index, remove, new_items)?)
+                        } else {
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !found { fail .PathError { msg: "missing key for splice: $name" } }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object on splice path" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if idx >= items.len() {
+                        fail .PathError { msg: "splice path index $idx out of range" }
+                    }
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == idx {
+                            out.push(apply_splice(items[i], path, depth + 1u64, index, remove, new_items)?)
+                        } else {
+                            out.push(clone_json(items[i]))
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => fail .PathError { msg: "expected array on splice path" }
+            }
+        }
+    }
+}
+
+priv fn apply_permute(
+    cur: std.json.Value,
+    path: [PathSeg],
+    depth: u64,
+    perm: [u64]
+) -> std.json.Value fails { ChordError } {
+    if depth == path.len() {
+        match cur {
+            .List { items } => {
+                if items.len() != perm.len() {
+                    fail .InvalidOp { msg: "permute length ${perm.len()} does not match array length ${items.len()}" }
+                }
+                let seen = Vec.filled(items.len(), false)
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                for i in 0..perm.len() {
+                    let src = perm[i]
+                    if src >= items.len() {
+                        fail .InvalidOp { msg: "permute index $src out of range" }
+                    }
+                    if seen[src] {
+                        fail .InvalidOp { msg: "permute contains duplicate index $src" }
+                    }
+                    seen[src] = true
+                    out.push(clone_json(items[src]))
+                }
+                return .List { items: move out.items }
+            }
+            _ => fail .PathError { msg: "permute target must be an array" }
+        }
+    }
+    match path[depth] {
+        .Key { name } => {
+            match cur {
+                .Object { keys, values } => {
+                    let ks: Vec<str> = Vec.with_capacity(keys.len())
+                    let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+                    let found = false
+                    for i in 0..keys.len() {
+                        ks.push(keys[i].clone())
+                        if keys[i] == name {
+                            found = true
+                            vs.push(apply_permute(values[i], path, depth + 1u64, perm)?)
+                        } else {
+                            vs.push(clone_json(values[i]))
+                        }
+                    }
+                    if !found { fail .PathError { msg: "missing key for permute: $name" } }
+                    .Object { keys: move ks.items, values: move vs.items }
+                }
+                _ => fail .PathError { msg: "expected object on permute path" }
+            }
+        }
+        .Index { idx } => {
+            match cur {
+                .List { items } => {
+                    if idx >= items.len() {
+                        fail .PathError { msg: "permute path index $idx out of range" }
+                    }
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == idx {
+                            out.push(apply_permute(items[i], path, depth + 1u64, perm)?)
+                        } else {
+                            out.push(clone_json(items[i]))
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => fail .PathError { msg: "expected array on permute path" }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// PendingOps Folding (>10,000 ops collapse to Replace)
+// ============================================================================
+
+pub enum PendingState {
+    Empty
+    SingleBatch { ops: Vec<DeltaOp> }
+    Folding { ops: Vec<DeltaOp>, leaves: std.SecureMap<str, u64> }
+    Replace
+}
+
+@derive(Eq)
+pub enum PendingTake {
+    Empty
+    Ops { ops: Vec<DeltaOp> }
+    Replace
+}
+
+pub struct PendingOps {
+    priv state: PendingState
+    priv sip_key: std.crypto.SipKey
+}
+
+pub fn PendingOps.new_with_key(sip_key: std.crypto.SipKey) -> PendingOps {
+    PendingOps { state: .Empty, sip_key }
+}
+
+pub fn PendingOps.new() -> PendingOps
+    needs { marrow.sys.PiSysFfi }
+    fails { ChordError }
+{
+    PendingOps { state: .Empty, sip_key: random_sip_key()? }
+}
+
+pub fn PendingOps.is_empty(p: PendingOps) -> bool {
+    p.state is .Empty
+}
+
+pub fn PendingOps.is_replace(p: PendingOps) -> bool {
+    p.state is .Replace
+}
+
+pub fn PendingOps.op_count(p: PendingOps) -> u64 {
+    match p.state {
+        .Empty => 0u64
+        .SingleBatch { ops } => ops.len()
+        .Folding { ops, leaves: _ } => ops.len()
+        .Replace => 1u64
+    }
+}
+
+/// Pushes a batch of ops into `PendingOps` following exact upstream folding rules:
+/// - Batch starting with `r` immediately replaces all pending state.
+/// - Leaf ops (`a`, and primitive `s`) fold in place via `leaves` map.
+/// - Structural ops (`d`, `t`, `p`, `m`, and non-primitive `s`) clear `leaves`.
+/// - Exceeding `MAX_PENDING_OPS` (10,000) transitions to `Replace`.
+pub fn PendingOps.push_batch(mut p: PendingOps, move batch: Vec<DeltaOp>) -> () {
+    if batch.is_empty() { return }
+    if batch[0].is_replace() {
+        p.state = .SingleBatch { ops: move batch }
+        return
+    }
+    match p.state {
+        .Replace => return
+        .Empty => {
+            if batch.len() > MAX_PENDING_OPS {
+                p.state = .Replace
+            } else {
+                p.state = .SingleBatch { ops: move batch }
+            }
+            return
+        }
+        .SingleBatch { .. } => {
+            let prev_state = std.mem.replace(mut p.state, .Empty)
+            let .SingleBatch { ops: first } = move prev_state else { return }
+            let acc: Vec<DeltaOp> = Vec.with_capacity(first.len() + batch.len())
+            let leaves: std.SecureMap<str, u64> = std.SecureMap.with_key(p.sip_key)
+            if fold_into(mut acc, mut leaves, first.view_of()) {
+                p.state = .Replace
+                return
+            }
+            if fold_into(mut acc, mut leaves, batch.view_of()) {
+                p.state = .Replace
+                return
+            }
+            p.state = .Folding { ops: move acc, leaves: move leaves }
+        }
+        .Folding { .. } => {
+            let prev_state = std.mem.replace(mut p.state, .Empty)
+            let .Folding { ops: acc, leaves } = move prev_state else { return }
+            if fold_into(mut acc, mut leaves, batch.view_of()) {
+                p.state = .Replace
+                return
+            }
+            p.state = .Folding { ops: move acc, leaves: move leaves }
+        }
+    }
+}
+
+/// Returns `true` if `acc` overflowed `MAX_PENDING_OPS` and must collapse to `Replace`.
+priv fn fold_into(
+    mut acc: Vec<DeltaOp>,
+    mut leaves: std.SecureMap<str, u64>,
+    incoming: [DeltaOp]
+) -> bool {
+    for i in 0..incoming.len() {
+        let op = incoming[i]
+        match op {
+            .Replace { value } => {
+                acc.clear()
+                leaves.clear()
+                acc.push(.Replace { value: clone_json(value) })
+            }
+            .Append { path, suffix } => {
+                let key = path_key(path.view_of())
+                match leaves.get_cloned_str(key) {
+                    .Some(idx) => {
+                        match acc[idx] {
+                            .Append { path: prev_p, suffix: prev_s } => {
+                                let merged = prev_s.clone()
+                                merged.push(suffix)
+                                acc[idx] = .Append { path: clone_path(prev_p.view_of()), suffix: move merged }
+                            }
+                            .Set { path: prev_p, value: .Str { value: prev_s } } => {
+                                let merged = prev_s.clone()
+                                merged.push(suffix)
+                                acc[idx] = .Set { path: clone_path(prev_p.view_of()), value: .Str { value: move merged } }
+                            }
+                            _ => {
+                                let pos = acc.len()
+                                acc.push(.Append { path: clone_path(path.view_of()), suffix: suffix.clone() })
+                                leaves.insert(move key, pos)
+                            }
+                        }
+                    }
+                    .None => {
+                        let pos = acc.len()
+                        acc.push(.Append { path: clone_path(path.view_of()), suffix: suffix.clone() })
+                        leaves.insert(move key, pos)
+                    }
+                }
+            }
+            .Set { path, value } => {
+                if is_primitive_json(value) {
+                    let key = path_key(path.view_of())
+                    match leaves.get_cloned_str(key) {
+                        .Some(idx) => {
+                            acc[idx] = .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+                        }
+                        .None => {
+                            let pos = acc.len()
+                            acc.push(.Set { path: clone_path(path.view_of()), value: clone_json(value) })
+                            leaves.insert(move key, pos)
+                        }
+                    }
+                } else {
+                    leaves.clear()
+                    acc.push(.Set { path: clone_path(path.view_of()), value: clone_json(value) })
+                }
+            }
+            _ => {
+                leaves.clear()
+                acc.push(DeltaOp.clone_op(op))
+            }
+        }
+        if acc.len() > MAX_PENDING_OPS {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PendingOps.take(mut p: PendingOps) -> PendingTake {
+    let prev = std.mem.replace(mut p.state, .Empty)
+    match move prev {
+        .Empty => .Empty
+        .SingleBatch { ops } => .Ops { ops }
+        .Folding { ops, leaves: _ } => .Ops { ops }
+        .Replace => .Replace
+    }
+}
+
+// ============================================================================
+// Whole-Path Interning (`#`) & Arity-Omitted Wire JSON Codec
+// ============================================================================
+
+pub struct DeltaEncoder {
+    priv seen: std.SecureMap<str, bool>
+    priv ids: std.SecureMap<str, u64>
+    priv next_id: u64
+}
+
+pub fn DeltaEncoder.new_with_key(sip_key: std.crypto.SipKey) -> DeltaEncoder {
+    DeltaEncoder {
+        seen: std.SecureMap.with_key(sip_key),
+        ids: std.SecureMap.with_key(sip_key),
+        next_id: 0u64,
+    }
+}
+
+pub fn DeltaEncoder.new() -> DeltaEncoder
+    needs { marrow.sys.PiSysFfi }
+    fails { ChordError }
+{
+    let k = random_sip_key()?
+    DeltaEncoder.new_with_key(k)
+}
+
+pub fn DeltaEncoder.reset(mut enc: DeltaEncoder) -> () {
+    enc.seen.clear()
+    enc.ids.clear()
+    enc.next_id = 0u64
+}
+
+pub fn DeltaEncoder.interned_count(enc: DeltaEncoder) -> u64 {
+    enc.next_id
+}
+
+/// Encodes a batch of `DeltaOp`s into upstream Chord JSON wire tuple array:
+/// - Interns a path (`["#", id, path]`) on its **second** use across batches.
+/// - Omits the path ref when identical to the immediately preceding op in the same batch.
+/// - Resets interning dictionary on `"r"`.
+pub fn DeltaEncoder.encode_json(mut enc: DeltaEncoder, ops: [DeltaOp]) -> str {
+    let out: Vec<std.json.Value> = Vec.with_capacity(ops.len())
+    let prev_key: Option<str> = .None
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Replace { value } => {
+                enc.reset()
+                prev_key = .None
+                let tup: Vec<std.json.Value> = [
+                    .Str { value: "r" },
+                    clone_json(value),
+                ]
+                out.push(.List { items: move tup.items })
+            }
+            .Set { path, value } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(3u64)
+                tup.push(.Str { value: "s" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                tup.push(clone_json(value))
+                out.push(.List { items: move tup.items })
+            }
+            .Delete { path } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(2u64)
+                tup.push(.Str { value: "d" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                out.push(.List { items: move tup.items })
+            }
+            .Append { path, suffix } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(3u64)
+                tup.push(.Str { value: "a" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                tup.push(.Str { value: suffix.clone() })
+                out.push(.List { items: move tup.items })
+            }
+            .Truncate { path, count } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(3u64)
+                tup.push(.Str { value: "t" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                tup.push(std.json.Value.from_u64(count))
+                out.push(.List { items: move tup.items })
+            }
+            .Splice { path, index, remove, items } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(5u64)
+                tup.push(.Str { value: "p" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                tup.push(std.json.Value.from_u64(index))
+                tup.push(std.json.Value.from_u64(remove))
+                let arr: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                for j in 0..items.len() {
+                    arr.push(clone_json(items[j]))
+                }
+                tup.push(.List { items: move arr.items })
+                out.push(.List { items: move tup.items })
+            }
+            .Permute { path, permutation } => {
+                let omitted = emit_path_or_omit(mut enc, path.view_of(), mut prev_key, mut out)
+                let tup: Vec<std.json.Value> = Vec.with_capacity(3u64)
+                tup.push(.Str { value: "m" })
+                if omitted is .Some(pref) { tup.push(pref) }
+                let arr: Vec<std.json.Value> = Vec.with_capacity(permutation.len())
+                for j in 0..permutation.len() {
+                    arr.push(std.json.Value.from_u64(permutation[j]))
+                }
+                tup.push(.List { items: move arr.items })
+                out.push(.List { items: move tup.items })
+            }
+        }
+    }
+    let root: std.json.Value = .List { items: move out.items }
+    root.encode()
+}
+
+/// Returns `.None` if path matches `prev_key` (arity-omitted), else `.Some(pathRef)`.
+priv fn emit_path_or_omit(
+    mut enc: DeltaEncoder,
+    path: [PathSeg],
+    mut prev_key: Option<str>,
+    mut out: Vec<std.json.Value>
+) -> Option<std.json.Value> {
+    let key = path_key(path)
+    if prev_key is .Some(pk) {
+        if pk == key { return .None }
+    }
+    prev_key = .Some(key.clone())
+    match enc.ids.get_cloned_str(key) {
+        .Some(id) => .Some(std.json.Value.from_u64(id))
+        .None => {
+            if enc.seen.contains_str(key) {
+                let id = enc.next_id
+                enc.next_id += 1u64
+                enc.ids.insert(move key, id)
+                let def_tup: Vec<std.json.Value> = [
+                    .Str { value: "#" },
+                    std.json.Value.from_u64(id),
+                    path_to_json(path),
+                ]
+                out.push(.List { items: move def_tup.items })
+                .Some(std.json.Value.from_u64(id))
+            } else {
+                enc.seen.insert(move key, true)
+                .Some(path_to_json(path))
+            }
+        }
+    }
+}
+
+pub struct DeltaDecoder {
+    priv paths: Vec<Vec<PathSeg>>
+}
+
+pub fn DeltaDecoder.new() -> DeltaDecoder {
+    DeltaDecoder { paths: [] }
+}
+
+pub fn DeltaDecoder.reset(mut dec: DeltaDecoder) -> () {
+    dec.paths.clear()
+}
+
+pub fn DeltaDecoder.decode_json(mut dec: DeltaDecoder, text: str) -> Vec<DeltaOp> fails { ChordError } {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "delta json parse error: $e" }
+    }
+    let .List { items } = root else {
+        fail .InvalidOp { msg: "delta wire batch must be a JSON array" }
+    }
+    let out: Vec<DeltaOp> = Vec.with_capacity(items.len())
+    let prev_path: Option<Vec<PathSeg>> = .None
+    for i in 0..items.len() {
+        let .List { items: tup } = items[i] else {
+            fail .InvalidOp { msg: "delta op must be a JSON array" }
+        }
+        if tup.len() == 0u64 {
+            fail .InvalidOp { msg: "empty delta op tuple" }
+        }
+        let .Str { value: tag } = tup[0] else {
+            fail .InvalidOp { msg: "delta op tag must be a string" }
+        }
+        if tag == "#" {
+            if tup.len() != 3u64 {
+                fail .InvalidOp { msg: "path intern op '#' must have 3 elements" }
+            }
+            let id = parse_u64_json(tup[1])?
+            let p = parse_path_value(tup[2])?
+            validate_path(p.view_of(), true)?
+            if id != dec.paths.len() {
+                fail .InvalidOp { msg: "out-of-order intern path id $id (expected ${dec.paths.len()})" }
+            }
+            dec.paths.push(move p)
+        } else if tag == "r" {
+            if tup.len() != 2u64 {
+                fail .InvalidOp { msg: "replace op 'r' must have 2 elements" }
+            }
+            dec.reset()
+            prev_path = .None
+            out.push(.Replace { value: clone_json(tup[1]) })
+        } else if tag == "s" {
+            if tup.len() == 2u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), false)?
+                out.push(.Set { path: move p, value: clone_json(tup[1]) })
+            } else if tup.len() == 3u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), false)?
+                prev_path = .Some(clone_path(p.view_of()))
+                out.push(.Set { path: move p, value: clone_json(tup[2]) })
+            } else {
+                fail .InvalidOp { msg: "set op 's' must have 2 or 3 elements" }
+            }
+        } else if tag == "d" {
+            if tup.len() == 1u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), false)?
+                out.push(.Delete { path: move p })
+            } else if tup.len() == 2u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), false)?
+                prev_path = .Some(clone_path(p.view_of()))
+                out.push(.Delete { path: move p })
+            } else {
+                fail .InvalidOp { msg: "delete op 'd' must have 1 or 2 elements" }
+            }
+        } else if tag == "a" {
+            if tup.len() == 2u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), false)?
+                let .Str { value: suf } = tup[1] else { fail .InvalidOp { msg: "append suffix must be string" } }
+                out.push(.Append { path: move p, suffix: suf.clone() })
+            } else if tup.len() == 3u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), false)?
+                prev_path = .Some(clone_path(p.view_of()))
+                let .Str { value: suf } = tup[2] else { fail .InvalidOp { msg: "append suffix must be string" } }
+                out.push(.Append { path: move p, suffix: suf.clone() })
+            } else {
+                fail .InvalidOp { msg: "append op 'a' must have 2 or 3 elements" }
+            }
+        } else if tag == "t" {
+            if tup.len() == 2u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), false)?
+                let cnt = parse_u64_json(tup[1])?
+                out.push(.Truncate { path: move p, count: cnt })
+            } else if tup.len() == 3u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), false)?
+                prev_path = .Some(clone_path(p.view_of()))
+                let cnt = parse_u64_json(tup[2])?
+                out.push(.Truncate { path: move p, count: cnt })
+            } else {
+                fail .InvalidOp { msg: "truncate op 't' must have 2 or 3 elements" }
+            }
+        } else if tag == "p" {
+            if tup.len() == 4u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), true)?
+                let idx = parse_u64_json(tup[1])?
+                let rem = parse_u64_json(tup[2])?
+                let ins = parse_json_array(tup[3])?
+                out.push(.Splice { path: move p, index: idx, remove: rem, items: move ins })
+            } else if tup.len() == 5u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), true)?
+                prev_path = .Some(clone_path(p.view_of()))
+                let idx = parse_u64_json(tup[2])?
+                let rem = parse_u64_json(tup[3])?
+                let ins = parse_json_array(tup[4])?
+                out.push(.Splice { path: move p, index: idx, remove: rem, items: move ins })
+            } else {
+                fail .InvalidOp { msg: "splice op 'p' must have 4 or 5 elements" }
+            }
+        } else if tag == "m" {
+            if tup.len() == 2u64 {
+                let p = require_prev_path(prev_path)?
+                validate_path(p.view_of(), true)?
+                let perm = parse_u64_array(tup[1])?
+                out.push(.Permute { path: move p, permutation: move perm })
+            } else if tup.len() == 3u64 {
+                let p = resolve_path_ref(dec, tup[1])?
+                validate_path(p.view_of(), true)?
+                prev_path = .Some(clone_path(p.view_of()))
+                let perm = parse_u64_array(tup[2])?
+                out.push(.Permute { path: move p, permutation: move perm })
+            } else {
+                fail .InvalidOp { msg: "permute op 'm' must have 2 or 3 elements" }
+            }
+        } else {
+            fail .InvalidOp { msg: "unknown delta op tag: $tag" }
+        }
+    }
+    out
+}
+
+priv fn resolve_path_ref(dec: DeltaDecoder, v: std.json.Value) -> Vec<PathSeg> fails { ChordError } {
+    match v {
+        .Number { value } => {
+            let id_opt: Option<u64> = try std.num.parse_u64(value.text)
+            let .Some(id) = id_opt else {
+                fail .InvalidOp { msg: "invalid interned path id: ${value.text}" }
+            }
+            if id >= dec.paths.len() {
+                fail .InvalidOp { msg: "unknown interned path id: $id" }
+            }
+            clone_path(dec.paths[id].view_of())
+        }
+        .List { items: _ } => parse_path_value(v)?
+        _ => fail .InvalidOp { msg: "path ref must be path array or intern id" }
+    }
+}
+
+priv fn require_prev_path(prev: Option<Vec<PathSeg>>) -> Vec<PathSeg> fails { ChordError } {
+    match prev {
+        .Some(p) => clone_path(p.view_of())
+        .None => fail .InvalidOp { msg: "omitted path with no previous path in batch" }
+    }
+}
+
+priv fn parse_u64_json(v: std.json.Value) -> u64 fails { ChordError } {
+    match v {
+        .Number { value } => {
+            let n_opt: Option<u64> = try std.num.parse_u64(value.text)
+            let .Some(n) = n_opt else {
+                fail .InvalidOp { msg: "expected non-negative integer, got: ${value.text}" }
+            }
+            n
+        }
+        _ => fail .InvalidOp { msg: "expected non-negative integer" }
+    }
+}
+
+priv fn parse_json_array(v: std.json.Value) -> Vec<std.json.Value> fails { ChordError } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(clone_json(items[i]))
+            }
+            out
+        }
+        _ => fail .InvalidOp { msg: "expected JSON array" }
+    }
+}
+
+priv fn parse_u64_array(v: std.json.Value) -> Vec<u64> fails { ChordError } {
+    match v {
+        .List { items } => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(parse_u64_json(items[i])?)
+            }
+            out
+        }
+        _ => fail .InvalidOp { msg: "expected integer array" }
+    }
+}

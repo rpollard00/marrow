@@ -1,0 +1,1580 @@
+/// Entry point for the `bloodpie` Linux desktop application (Wayland 1.50 + Vulkan 1.4 +
+/// WPE WebKit 2.54.6 + sd-bus StatusNotifierItem/DBusMenu/xdg-desktop-portal).
+namespace marrow.ribo
+
+pub const ACTIVATE_SENTINEL: str = "__activate__"
+const RADIUS_POLL_WINDOW_NS: u64 = 180_000_000_000u64
+const RADIUS_POLL_INTERVAL_NS: u64 = 3_000_000_000u64
+
+priv enum BgWorkReq {
+    ReadLoginEnv { home: str, fallback_vars: Vec<(str, str)> }
+    RefreshLocalPis { xdg: marrow.ribo_client.XdgDirs, login_env: Option<Vec<(str, str)>> }
+    TogglePi { name: str, turn_on: bool, home: str, login_env: Option<Vec<(str, str)>> }
+    StopAllPis { names: Vec<str>, home: str, login_env: Option<Vec<(str, str)>> }
+    Shutdown
+}
+
+priv enum BgWorkDone {
+    LoginEnvReady { env: Vec<(str, str)> }
+    LocalPisListed { listed: Vec<marrow.ribo_client.ListedLocalPi> }
+    PiToggled { name: str, turned_on: bool, error: Option<str> }
+    AllPisStopped
+}
+
+priv linear struct NativeClientSlot {
+    window_id: str
+    client: NativeChordClient
+}
+
+priv fn close_native_client_for_window(
+    mut slots: Vec<NativeClientSlot>,
+    window_id: str
+) needs { marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi } {
+    let old = std.mem.replace(mut slots, Vec.new_linear<NativeClientSlot>())
+    old.drain_with { move slot =>
+        if slot.window_id == window_id {
+            marrow.ribo_host.HostSys.unwatch_fd(slot.client.fd())
+            let NativeClientSlot { window_id: _, client } = move slot
+            NativeChordClient.close(move client)
+        } else {
+            slots.push_linear(move slot)
+        }
+    }
+}
+
+priv fn close_all_native_clients(move slots: Vec<NativeClientSlot>) needs { marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi } {
+    slots.drain_with { move slot =>
+        marrow.ribo_host.HostSys.unwatch_fd(slot.client.fd())
+        let NativeClientSlot { window_id: _, client } = move slot
+        NativeChordClient.close(move client)
+    }
+}
+
+priv fn send_native_rpc_on_client(
+    mut client: NativeChordClient,
+    mut aw: AppWindow,
+    rpc: PendingNativeRpc
+) -> bool needs { marrow.ribo_ipc.ChordSockFfi } {
+    match rpc {
+        .PingServer => {
+            (try client.send_ping()).is_ok()
+        }
+        .SendChat { text, place_id, thing_id, conversation_id, model } => {
+            match try client.send_chat_message(text, place_id, thing_id, conversation_id, model) {
+                .Ok(cid) => {
+                    if aw.app.state.native_workspace is .Some(nws) {
+                        let cur = nws.clone()
+                        cur.active_call_id = .Some(cid)
+                        aw.app.state.native_workspace = .Some(cur)
+                    }
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .SendThreadMessage { thread_id, text, mode, environment_id } => {
+            let eff_env: Option<str> = match environment_id {
+                .Some(e) if !e.is_empty() => .Some(e.clone())
+                _ => {
+                    if aw.app.state.native_workspace is .Some(nws) {
+                        nws_thread_environment_id(nws, thread_id)
+                    } else {
+                        .None
+                    }
+                }
+            }
+            match try client.send_thread_message_for_env(thread_id, text, mode, eff_env) {
+                .Ok(cid) => {
+                    if aw.app.state.native_workspace is .Some(nws) {
+                        let cur = nws.clone()
+                        cur.active_call_id = .Some(cid)
+                        aw.app.state.native_workspace = .Some(cur)
+                    }
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .AbortTurn { call_id } => {
+            if call_id is .Some(cid) {
+                return (try client.send_abort(cid)).is_ok()
+            }
+            true
+        }
+        .CreatePlace { id, name, directory } => {
+            (try client.send_create_place(id, name, directory)).is_ok()
+        }
+        .CreateChat { id, place_id, title } => {
+            (try client.send_create_chat(id, place_id, title)).is_ok()
+        }
+        .CreateThread { title, place_id, environment_id } => {
+            let ws_dir: Option<str> = if aw.app.state.native_workspace is .Some(nws) {
+                nws_place_directory(nws, place_id)
+            } else {
+                .None
+            }
+            match try client.send_thread_launch_with_workspace(title, place_id, ws_dir, environment_id) {
+                .Ok(cid) => {
+                    if aw.app.state.native_workspace is .Some(nws) {
+                        let cur = nws.clone()
+                        cur.record_thread_launch_call(cid)
+                        aw.app.state.native_workspace = .Some(cur)
+                    }
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .FetchThingHistory { thing_id, conversation_id } => {
+            (try client.send_fetch_history(thing_id, conversation_id)).is_ok()
+        }
+        .FetchThreadHistory { thread_id } => {
+            let env_opt: Option<str> = if aw.app.state.native_workspace is .Some(nws) {
+                nws_thread_environment_id(nws, thread_id)
+            } else {
+                .None
+            }
+            (try client.send_thread_read_in_env(thread_id, env_opt)).is_ok()
+        }
+        .FetchModels => {
+            (try client.send_list_models()).is_ok()
+        }
+        .SetModel { provider, model_id, thinking_level } => {
+            (try client.send_set_model(provider, model_id, thinking_level)).is_ok()
+        }
+        .UnmountWidget { .. } => true
+    }
+}
+
+priv fn drain_and_flush_native_client(
+    mut client: NativeChordClient,
+    mut aw: AppWindow,
+    dock: WidgetDockRect
+) -> bool needs { marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi } {
+    if aw.app.state.native_workspace is .Some(nws) {
+        let cur = nws.clone()
+        match try client.poll_pending(mut cur, aw.window, dock, 32u32) {
+            .Ok(n) => {
+                let auto_rpcs = std.mem.take(mut cur.pending_auto_rpcs)
+                if n > 0u32 || !auto_rpcs.is_empty() {
+                    aw.app.state.can_go_back = cur.can_nav_back()
+                    aw.app.state.can_go_forward = cur.can_nav_forward()
+                    aw.app.state.can_go_home = cur.can_nav_home()
+                    aw.app.state.native_workspace = .Some(cur)
+                    aw.scene.invalidate()
+                    aw.needs_frame = true
+                }
+                for arpc in auto_rpcs {
+                    if !send_native_rpc_on_client(mut client, mut aw, arpc) {
+                        return false
+                    }
+                }
+                true
+            }
+            .Err(_) => {
+                cur.connected = false
+                cur.status_text = "Disconnected"
+                aw.app.state.native_workspace = .Some(cur)
+                aw.scene.invalidate()
+                aw.needs_frame = true
+                false
+            }
+        }
+    } else {
+        true
+    }
+}
+
+priv fn pump_native_client_for_window(
+    mut slots: Vec<NativeClientSlot>,
+    mut aw: AppWindow
+) needs { marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi } {
+    if aw.pending_native_disconnect {
+        aw.pending_native_disconnect = false
+        close_native_client_for_window(mut slots, aw.window_id)
+    }
+    if std.mem.replace(mut aw.pending_native_connect, .None) is .Some(csock) {
+        close_native_client_for_window(mut slots, aw.window_id)
+        match try NativeChordClient.connect(csock, 2000) {
+            .Ok(client) => {
+                let _ = (try client.send_hello(NWS_DEFAULT_INCARNATION)).ok()
+                let _ = (try client.send_hold(NWS_HOLD_PLACES, "places")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_THINGS, "things")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_CHAT, "chat")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_THREADS, "threads")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_ENVIRONMENTS, "environments")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_MODELS, "models")).ok()
+                let _ = (try client.send_hold(NWS_HOLD_WIDGETS, "widgets")).ok()
+                let _ = (try client.send_list_models()).ok()
+                let _ = (try client.send_ping()).ok()
+                let nws = aw.app.state.native_workspace.clone() ?? NativeWorkspaceState.new(csock)
+                client.sync_state(mut nws)
+                aw.app.state.native_workspace = .Some(nws)
+                let _ = marrow.ribo_host.HostSys.watch_fd(client.fd(), 1u32)
+                slots.push_linear(NativeClientSlot { window_id: aw.window_id.clone(), client: move client })
+                aw.scene.invalidate()
+                aw.needs_frame = true
+            }
+            .Err(e) => {
+                let nws = aw.app.state.native_workspace.clone() ?? NativeWorkspaceState.new(csock)
+                nws.connected = false
+                nws.status_text = "Connection failed"
+                nws.error_text = .Some("Unable to connect to local Pi server: $e")
+                aw.app.state.native_workspace = .Some(nws)
+                aw.scene.invalidate()
+                aw.needs_frame = true
+            }
+        }
+    }
+
+    if !aw.is_native_mode() { return }
+    let rpcs = std.mem.take(mut aw.pending_native_rpcs)
+    let dock = compute_embedded_widget_dock_rect(aw.app.state.viewport_w, aw.app.state.viewport_h)
+    let old = std.mem.replace(mut slots, Vec.new_linear<NativeClientSlot>())
+    old.drain_with { move slot =>
+        if slot.window_id != aw.window_id {
+            slots.push_linear(move slot)
+            return
+        }
+        // Drain inbound frames first so any arrived CreateThread Result reconciles
+        // provisional thread IDs and flushes deferred sends before outbound RPCs.
+        let alive = drain_and_flush_native_client(mut slot.client, mut aw, dock)
+        if alive {
+            for rpc in rpcs {
+                if !send_native_rpc_on_client(mut slot.client, mut aw, rpc) {
+                    alive = false
+                }
+            }
+        }
+        if alive {
+            alive = drain_and_flush_native_client(mut slot.client, mut aw, dock)
+        }
+        if alive {
+            slots.push_linear(move slot)
+        } else {
+            marrow.ribo_host.HostSys.unwatch_fd(slot.client.fd())
+            let NativeClientSlot { window_id: _, client } = move slot
+            NativeChordClient.close(move client)
+        }
+    }
+}
+
+priv fn load_quit_preference(xdg: marrow.ribo_client.XdgDirs) -> marrow.ribo_core.BackgroundQuestion needs { std.sys.Fs } {
+    let path = "${xdg.config_home}/bloodpie/quit_preference"
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if raw_opt is .Some(raw) {
+        match raw.trim() {
+            "keep" => return .Answered { keep_running: true }
+            "stop" => return .Answered { keep_running: false }
+            _ => return .Ask
+        }
+    }
+    .Ask
+}
+
+priv fn save_quit_preference(xdg: marrow.ribo_client.XdgDirs, pref: marrow.ribo_core.BackgroundQuestion) needs { std.sys.Fs } {
+    let dir_path = "${xdg.config_home}/bloodpie"
+    let _ = (try std.sys.Fs.make_dir_all(dir_path)).ok()
+    let val = match pref {
+        .Ask => "ask\n"
+        .Answered { keep_running: true } => "keep\n"
+        .Answered { keep_running: false } => "stop\n"
+    }
+    let _ = (try std.sys.Fs.write("$dir_path/quit_preference", std.bytes.of_str(val))).ok()
+}
+
+priv fn bg_worker_loop(req_ch: std.sync.Channel<BgWorkReq>, done_ch: std.sync.Channel<BgWorkDone>)
+    needs { marrow.ribo_client.PosixNet, std.sys.Process, std.sys.Fs, marrow.ribo_host.HostWake }
+{
+    loop {
+        let req = match try req_ch.recv() {
+            .Ok(r) => r
+            .Err(_) => break
+        }
+        match req {
+            .Shutdown => break
+            .ReadLoginEnv { home, fallback_vars } => {
+                let env = marrow.ribo_client.read_login_environment_with_fallback(home, fallback_vars)
+                let _ = done_ch.try_send(.LoginEnvReady { env })
+                marrow.ribo_host.HostWake.wake()
+            }
+            .RefreshLocalPis { xdg, login_env } => {
+                let listed = marrow.ribo_client.discover_local_pis_with_env(xdg, login_env)
+                let _ = done_ch.try_send(.LocalPisListed { listed })
+                marrow.ribo_host.HostWake.wake()
+            }
+            .TogglePi { name, turn_on, home, login_env } => {
+                let err_msg: Option<str> = if turn_on {
+                    match try marrow.ribo_client.start_pi_with_env(name, home, login_env) {
+                        .Ok(()) => .None
+                        .Err(e) => .Some(marrow.ribo_client.format_local_pi_failure(e))
+                    }
+                } else {
+                    match try marrow.ribo_client.stop_pi_with_env(name, home, login_env) {
+                        .Ok(()) => .None
+                        .Err(e) => .Some(marrow.ribo_client.format_local_pi_failure(e))
+                    }
+                }
+                let _ = done_ch.try_send(.PiToggled { name: name.clone(), turned_on: turn_on, error: err_msg })
+                marrow.ribo_host.HostWake.wake()
+            }
+            .StopAllPis { names, home, login_env } => {
+                for name in names {
+                    let _ = (try marrow.ribo_client.stop_pi_with_env(name, home, login_env)).ok()
+                }
+                let _ = done_ch.try_send(.AllPisStopped)
+                marrow.ribo_host.HostWake.wake()
+            }
+        }
+    }
+}
+
+priv fn resolve_theme(override_mode: ThemeOverride, portal_scheme: marrow.ribo_desktop.ColorScheme) -> ui.tokens.Theme {
+    match override_mode {
+        .Dark => .Dark
+        .Light => .Light
+        .System => {
+            match portal_scheme {
+                .Light => .Light
+                _ => .Dark
+            }
+        }
+    }
+}
+
+priv fn find_fixtures_dir() -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("fixtures/host-bridge/stand-in.html")).ok() ?? false {
+        return "fixtures/host-bridge"
+    }
+    if (try std.sys.Fs.exists("/workspace/fixtures/host-bridge/stand-in.html")).ok() ?? false {
+        return "/workspace/fixtures/host-bridge"
+    }
+    "fixtures/host-bridge"
+}
+
+priv fn serve_stand_in_worker(fixtures: str, ch: std.sync.Channel<str>) needs { std.sys.Net, std.sys.Fs } {
+    let srv = match try marrow.ribo_client.StandInServer.bind(fixtures, false) {
+        .Ok(s) => s
+        .Err(_) => {
+            let _ = ch.try_send("")
+            return
+        }
+    }
+    defer srv.close()
+    let _ = ch.try_send(srv.origin())
+    loop {
+        match try srv.serve_one() {
+            .Ok(()) => continue
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn resolve_target_and_storage(
+    pi_id: marrow.ribo_core.PiId,
+    xdg: marrow.ribo_client.XdgDirs,
+    dir: marrow.ribo_client.Directory,
+    dir_override: Option<str>,
+    native_chord_override: Option<str>,
+    stand_in_origin: Option<str>,
+    default_pi_dir: str
+) -> (WindowTarget, str, str, marrow.ribo_core.PiRunState)
+    needs { marrow.ribo_client.PosixNet, std.sys.Fs }
+{
+    let pi_entry = dir.find_pi(pi_id)
+    let pi_name = if pi_entry is .Some(e) { e.name.clone() } else { pi_id.display_name() }
+    let pi_state = if pi_entry is .Some(e) { e.state } else { marrow.ribo_core.PiRunState.Unknown }
+
+    if native_chord_override is .Some(csock) {
+        let stor_dir = "${xdg.cache_home}/bloodpie/native-chord"
+        let _ = (try std.sys.Fs.make_dir_all(stor_dir)).ok()
+        let ddir = dir_override.clone() ?? default_pi_dir.clone()
+        return (.NativeChord { name: pi_name.clone(), data_dir: ddir, chord_sock: csock.clone() }, stor_dir, pi_name, .Running)
+    }
+
+    if stand_in_origin is .Some(orig) {
+        let stor_dir = "${xdg.cache_home}/bloodpie/stand-in"
+        let _ = (try std.sys.Fs.make_dir_all(stor_dir)).ok()
+        return (.StandIn { origin: orig.clone() }, stor_dir, pi_name, .Running)
+    }
+
+    match pi_id {
+        .Local { name } => {
+            let raw_dir = dir_override.clone() ?? xdg.pi_data_dir(name)
+            let real_dir = marrow.ribo_client.resolve_pi_data_dir(raw_dir)
+            let _storage_key = marrow.ribo_core.storage_key_for_local_dir(real_dir)
+            let prof = xdg.local_profile_dirs(real_dir)
+            let _ = (try std.sys.Fs.make_dir_all(prof.root)).ok()
+            if marrow.ribo_client.LocalPi.chord_sock_path(real_dir) is .Some(csock) {
+                return (.NativeChord { name: name.clone(), data_dir: real_dir, chord_sock: csock }, prof.root, pi_name, .Running)
+            }
+            (.Local { name: name.clone(), data_dir: real_dir }, prof.root, pi_name, pi_state)
+        }
+        .Radius { gateway, organization, server } => {
+            let _storage_key = marrow.ribo_core.storage_key_for_radius(gateway, organization, server)
+            let prof = xdg.radius_profile_dirs(gateway, organization, server)
+            let _ = (try std.sys.Fs.make_dir_all(prof.root)).ok()
+            (.Radius { gateway: gateway.clone(), organization: organization.clone(), server: server.clone(), default_data_dir: default_pi_dir.clone() }, prof.root, pi_name, pi_state)
+        }
+    }
+}
+
+priv fn sync_directory_to_app(
+    dir: marrow.ribo_client.Directory,
+    mut bg: marrow.ribo_core.BackgroundState,
+    mut windows: Vec<AppWindow>,
+    has_desktop: bool,
+    mut tray_model: TrayMenuModel
+) needs { marrow.ribo_desktop.DesktopHost } {
+    let local_pis = dir.pis_of_source(0u64)
+    let radius_pis = dir.pis_of_source(1u64)
+    let radius_title = dir.radius.title()
+    let radius_signed_out = dir.radius.listing is .SignedOut
+
+    for pi in local_pis {
+        bg.set_pi_switch(pi.id.key(), pi.state.is_on())
+    }
+
+    for i in 0..windows.len() {
+        windows[i].app.state.local_pis = local_pis.clone()
+        windows[i].app.state.radius_pis = radius_pis.clone()
+        windows[i].app.state.radius_title = radius_title.clone()
+        windows[i].app.state.radius_signed_out = radius_signed_out
+        if dir.find_pi(windows[i].app.state.active_pi_id) is .Some(entry) {
+            windows[i].app.state.active_pi_name = entry.name.clone()
+            windows[i].app.state.active_pi_state = entry.state
+        }
+        if windows[i].app.state.window_view.state == .Shown {
+            windows[i].app.state.active_pi_state = .Running
+            let act_key = windows[i].app.state.active_pi_id.key()
+            for j in 0..windows[i].app.state.local_pis.len() {
+                if windows[i].app.state.local_pis[j].id.key() == act_key && !windows[i].app.state.local_pis[j].state.is_on() {
+                    windows[i].app.state.local_pis[j].state = .Running
+                }
+            }
+        }
+        windows[i].scene.invalidate()
+        windows[i].needs_frame = true
+    }
+
+    tray_model = build_tray_menu(dir, bg)
+    if has_desktop {
+        let _ = (try marrow.ribo_desktop.DesktopHost.tray_set_menu(tray_model.items.view_of())).ok()
+    }
+}
+
+priv fn spawn_window_for_pi(
+    pi_id: marrow.ribo_core.PiId,
+    route: Option<str>,
+    dir_override: Option<str>,
+    activation_token: str,
+    opts: CliOptions,
+    variant_id: str,
+    theme: ui.tokens.Theme,
+    xdg: marrow.ribo_client.XdgDirs,
+    dir: marrow.ribo_client.Directory,
+    stand_in_origin: Option<str>,
+    default_pi_dir: str,
+    has_desktop: bool,
+    mut next_win_num: u64,
+    mut bg: marrow.ribo_core.BackgroundState,
+    mut windows: Vec<AppWindow>,
+    mut tray_model: TrayMenuModel
+) -> bool
+    needs {
+        std.sys.Host,
+        marrow.ribo_host.HostSys,
+        marrow.ribo_desktop.DesktopHost,
+        marrow.ribo_client.PosixNet,
+        marrow.ribo_client.CommandTransport,
+        marrow.ribo_client.ViewCookieExchange
+    }
+{
+    let (target, stor, nm, st) = resolve_target_and_storage(
+        pi_id,
+        xdg,
+        dir,
+        dir_override,
+        opts.native_chord_sock,
+        stand_in_origin,
+        default_pi_dir
+    )
+    let nw = AppWindow.open(
+        "win-$next_win_num",
+        opts.variant.display_name(),
+        variant_id,
+        target,
+        pi_id,
+        nm,
+        theme,
+        stor,
+        1100u32,
+        720u32,
+        opts.force_shm,
+        route
+    )
+    next_win_num += 1u64
+    nw.app.state.active_pi_state = st
+    if !nw.window.is_open() {
+        nw.close()
+        return false
+    }
+    nw.start()
+    if !activation_token.is_empty() {
+        nw.activate(activation_token)
+    }
+    windows.push(move nw)
+    sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+    true
+}
+
+priv fn resolve_self_exec_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(exe) && !exe.is_empty() {
+        return exe
+    }
+    std.sys.Env.var("BLOODPIE_EXEC") ?? "/usr/bin/bloodpie"
+}
+
+priv fn apply_background_effects(
+    effects: Vec<marrow.ribo_core.BackgroundEffect>,
+    opts: CliOptions,
+    variant_id: str,
+    theme: ui.tokens.Theme,
+    home: str,
+    xdg: marrow.ribo_client.XdgDirs,
+    dir: marrow.ribo_client.Directory,
+    stand_in_origin: Option<str>,
+    default_pi_dir: str,
+    has_desktop: bool,
+    login_env: Option<Vec<(str, str)>>,
+    work_ch: std.sync.Channel<BgWorkDone>,
+    mut next_win_num: u64,
+    mut bg: marrow.ribo_core.BackgroundState,
+    mut windows: Vec<AppWindow>,
+    mut tray_model: TrayMenuModel,
+    mut pending_stop_all: bool,
+    mut running: bool
+) needs {
+    std.sys.Host,
+    marrow.ribo_host.HostSys,
+    marrow.ribo_desktop.DesktopHost,
+    marrow.ribo_client.PosixNet,
+    marrow.ribo_client.CommandTransport,
+    marrow.ribo_client.ViewCookieExchange
+} {
+    let av: marrow.ribo_desktop.AutostartVariant = if opts.variant == .Dev { .Dev } else { .Release }
+    for eff in effects {
+        match eff {
+            .CloseWindows => {
+                for i in 0..windows.len() {
+                    windows[i].close()
+                }
+                windows.clear()
+            }
+            .Dock { .. } => {}
+            .Ask => {
+                if windows.is_empty() {
+                    let opened = spawn_window_for_pi(
+                        marrow.ribo_core.PiId.default_pi(), .None, .None, "", opts, variant_id, theme,
+                        xdg, dir, stand_in_origin, default_pi_dir, has_desktop,
+                        mut next_win_num, mut bg, mut windows, mut tray_model
+                    )
+                    if !opened {
+                        let _ = bg.take(.CancelAsk { has_windows: false })
+                        running = false
+                        continue
+                    }
+                }
+                let last = windows.len() - 1u64
+                windows[last].app.state.quit_dialog = .Some(QuitDialogState {})
+                windows[last].scene.invalidate()
+                windows[last].needs_frame = true
+            }
+            .LoginItem { enabled } => {
+                if enabled {
+                    let spec = marrow.ribo_desktop.AutostartSpec {
+                        variant: av
+                        exec_path: resolve_self_exec_path()
+                        args: if opts.variant == .Dev { ["--dev", "--login"] } else { ["--login"] }
+                    }
+                    if (try marrow.ribo_desktop.enable_autostart(spec)).is_err() {
+                        let _ = (try marrow.ribo_desktop.write_autostart_unit(spec)).ok()
+                    }
+                } else {
+                    if (try marrow.ribo_desktop.disable_autostart(av)).is_err() {
+                        let _ = (try marrow.ribo_desktop.remove_autostart_unit(av)).ok()
+                    }
+                }
+            }
+            .StopPis => {
+                pending_stop_all = true
+                let _ = login_env
+                let _ = work_ch
+            }
+            .Terminate => {
+                running = false
+            }
+        }
+    }
+}
+
+priv fn resolve_deep_link_target(
+    url: str,
+    scheme: str,
+    default_ch: marrow.ribo_client.CommandChannel,
+    dir: marrow.ribo_client.Directory
+) -> Option<(marrow.ribo_core.PiId, str)> needs { marrow.ribo_client.CommandTransport } {
+    match marrow.ribo_client.resolve_deep_link(default_ch, url, scheme) {
+        .Resolved { id, route } => .Some((id, route))
+        _ => {
+            if (try marrow.ribo_core.DeepLink.parse(url, scheme)) is .Ok(dl) {
+                if marrow.ribo_core.is_pi_name(dl.pi) {
+                    let cand = marrow.ribo_core.PiId.Local { name: dl.pi.clone() }
+                    if dir.find_pi(cand).is_some() || dl.pi == marrow.ribo_core.DEFAULT_PI_NAME {
+                        return .Some((cand, dl.route))
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn render_headless_with_origin(
+    opts: CliOptions,
+    out_path: str,
+    stand_in_origin: Option<str>
+) -> u8
+    needs { std.sys.Host, marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi, marrow.ribo_client.PosixNet, marrow.ribo_client.CommandTransport }
+{
+    let w_pt: u32 = 1100u32
+    let h_pt: u32 = 720u32
+    let hl = marrow.ribo_host.HostSys.headless_open(w_pt, h_pt, 1.0f32)
+    if hl == 0u64 {
+        std.sys.Stdio.eprintln("Failed to open headless Vulkan target.")
+        return 2u8
+    }
+    defer marrow.ribo_host.HostSys.headless_close(hl)
+
+    let theme = resolve_theme(opts.theme, .Dark)
+    let is_dark = !theme_is_light(theme)
+    marrow.ribo_host.HostSys.headless_set_theme(hl, if is_dark { 0u32 } else { 1u32 })
+
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg = marrow.ribo_client.XdgDirs.from_env(home)
+    let default_dir = xdg.pi_data_dir(marrow.ribo_core.DEFAULT_PI_NAME)
+    let dir = marrow.ribo_client.Directory.new(xdg, marrow.ribo_client.CommandChannel.new(default_dir))
+    dir.dispatch(.Launched)
+    let local_pis = dir.pis_of_source(0u64)
+    let radius_pis = dir.pis_of_source(1u64)
+    let radius_signed_out = dir.radius.listing is .SignedOut || dir.radius.listing is .Loading
+
+    let active_name = opts.pi_name.clone() ?? marrow.ribo_core.DEFAULT_PI_NAME
+    let state = ChromeState {
+        theme
+        is_csd: true
+        title: opts.variant.display_name()
+        active_pi_id: .Local { name: active_name.clone() }
+        active_pi_name: active_name
+        active_pi_state: .Running
+        active_is_local: true
+        can_go_back: false
+        can_go_forward: false
+        covered: true
+        window_view: marrow.ribo_core.WindowView {
+            state: .Connecting
+            recovered: false
+            reason: .None
+            slow: false
+        }
+        local_pis
+        radius_pis
+        radius_title: dir.radius.title()
+        radius_signed_out
+        viewport_w: w_pt.to_f32()
+        viewport_h: h_pt.to_f32()
+    }
+
+    match opts.headless_state {
+        .Normal => {}
+        .Switcher => {
+            state.switcher_open = true
+        }
+        .Cover => {
+            state.covered = true
+            state.active_pi_state = .Stopped
+            state.window_view = marrow.ribo_core.WindowView {
+                state: .WaitingForPi
+                recovered: false
+                reason: .None
+                slow: false
+            }
+        }
+        .Quit => {
+            state.quit_dialog = .Some(QuitDialogState { dont_ask_again: false })
+        }
+    }
+
+    if opts.native_chord_sock is .Some(csock) {
+        let nws = NativeWorkspaceState.new(csock)
+        let hl_win = marrow.ribo_host.HostWindow { handle: hl }
+        let dock = compute_embedded_widget_dock_rect(w_pt.to_f32(), h_pt.to_f32())
+        if (try NativeChordClient.connect(csock, 1000)) is .Ok(client) {
+            client.sync_state(mut nws)
+            let _ = (try client.send_hello(NWS_DEFAULT_INCARNATION)).ok()
+            let _ = (try client.send_hold(NWS_HOLD_PLACES, "places")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_THINGS, "things")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_CHAT, "chat")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_THREADS, "threads")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_ENVIRONMENTS, "environments")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_MODELS, "models")).ok()
+            let _ = (try client.send_hold(NWS_HOLD_WIDGETS, "widgets")).ok()
+            let _ = (try client.send_list_models()).ok()
+            let _ = (try client.poll_pending(mut nws, hl_win, dock, 16u32)).ok()
+            let auto_rpcs = std.mem.take(mut nws.pending_auto_rpcs)
+            for arpc in auto_rpcs {
+                match arpc {
+                    .FetchThingHistory { thing_id, conversation_id } => {
+                        let _ = (try client.send_fetch_history(thing_id, conversation_id)).ok()
+                    }
+                    .FetchThreadHistory { thread_id } => {
+                        let env_opt = nws_thread_environment_id(nws, thread_id)
+                        let _ = (try client.send_thread_read_in_env(thread_id, env_opt)).ok()
+                    }
+                    _ => {}
+                }
+            }
+            let _ = (try client.poll_pending(mut nws, hl_win, dock, 16u32)).ok()
+            NativeChordClient.close(move client)
+        }
+        state.covered = false
+        state.can_go_back = nws.can_nav_back()
+        state.can_go_forward = nws.can_nav_forward()
+        state.can_go_home = nws.can_nav_home()
+        state.native_workspace = .Some(nws)
+        for _f in 0..opts.frames {
+            let _ = render_chrome_headless(hl, state, w_pt.to_f32(), h_pt.to_f32())
+        }
+    } else if stand_in_origin is .Some(origin) && opts.headless_state != .Cover {
+        let stor_dir = "/tmp/bloodpie-headless-stor"
+        let _ = (try std.sys.Fs.make_dir_all(stor_dir)).ok()
+        let wv = marrow.ribo_host.HostWebView.open(
+            stor_dir,
+            w_pt,
+            h_pt,
+            1.0,
+            origin,
+            opts.force_shm
+        )
+        if wv.is_open() {
+            defer wv.close()
+            wv.set_dark_mode(is_dark)
+            let _ = marrow.ribo_host.HostSys.headless_attach_webview(
+                hl, wv.handle, WEBVIEW_EXTERNAL_SLOT,
+                0.0f32, 0.0f32, w_pt.to_f32(), h_pt.to_f32()
+            )
+            wv.load_uri("$origin/stand-in.html")
+
+            let msg_buf = Vec.filled<u8>(16384u64, 0u8)
+            let sent_hello = false
+            let got_ready = false
+            let frames_done: u32 = 0u32
+            for _iter in 0..400 {
+                let _ = marrow.ribo_host.HostSys.poll(20i32)
+                loop (mg: u32 = 0u32) {
+                    if mg >= 16u32 { break }
+                    let mn = marrow.ribo_host.HostSys.webview_poll_message(wv.handle, mut msg_buf.items.slice_mut(0u64, msg_buf.len()))
+                    if mn == 0u64 { break }
+                    if (try std.text.from_utf8_slice(msg_buf[0..mn])) is .Ok(msg) {
+                        if msg.contains("\"hello\"") && !sent_hello {
+                            sent_hello = true
+                            let sw_w = estimate_switcher_width(state.active_pi_name, w_pt.to_f32())
+                            let vals = measure_chrome_safe_areas(w_pt.to_f32(), h_pt.to_f32(), true, false, sw_w, .None)
+                            let hello = marrow.ribo_core.HostMessage.Hello {
+                                sequence: 1u64
+                                values: vals
+                                capabilities: marrow.ribo_core.default_app_capabilities()
+                            }
+                            wv.dispatch_event(hello.to_json())
+                        }
+                        if msg.contains("\"ready\"") {
+                            got_ready = true
+                        }
+                    }
+                    continue(mg + 1u32)
+                }
+                if marrow.ribo_host.HostSys.webview_has_frame(wv.handle) == 1u32 && got_ready {
+                    state.covered = false
+                    state.has_webview_frame = true
+                    state.window_view = marrow.ribo_core.WindowView { state: .Shown, recovered: false, reason: .None, slow: false }
+                    let _ = render_chrome_headless(hl, state, w_pt.to_f32(), h_pt.to_f32())
+                    frames_done += 1u32
+                    if frames_done >= opts.frames { break }
+                }
+            }
+        }
+    } else {
+        for _f in 0..opts.frames {
+            let _ = render_chrome_headless(hl, state, w_pt.to_f32(), h_pt.to_f32())
+        }
+    }
+
+    if (try std.path.parent(out_path)) is .Ok(dir_path) {
+        if !dir_path.is_empty() {
+            let _ = (try std.sys.Fs.make_dir_all(dir_path)).ok()
+        }
+    }
+    let saved = marrow.ribo_host.HostSys.headless_screenshot_png(hl, std.bytes.of_str(out_path).view_of())
+    if saved != 1i32 {
+        std.sys.Stdio.eprintln("Failed to save PNG to $out_path")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_headless_render(opts: CliOptions, out_path: str) -> u8
+    needs { std.sys.Host, std.tasks.Tasks, marrow.ribo_host.HostSys, marrow.ribo_ipc.ChordSockFfi, marrow.ribo_client.PosixNet, marrow.ribo_client.CommandTransport }
+{
+    if opts.stand_in && opts.headless_state != .Cover {
+        let fixtures = find_fixtures_dir()
+        let ch = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move ch)
+        return scope {
+            let srv_task = fork { serve_stand_in_worker(fixtures, ch) }
+            let origin = (try ch.recv()).ok() ?? ""
+            if origin.is_empty() {
+                std.tasks.Task.cancel(move srv_task)
+                std.sys.Stdio.eprintln("Failed to bind stand-in server.")
+                return 2u8
+            }
+            let rc = render_headless_with_origin(opts, out_path, .Some(origin))
+            std.tasks.Task.cancel(move srv_task)
+            rc
+        }
+    }
+    render_headless_with_origin(opts, out_path, .None)
+}
+
+priv fn compute_poll_timeout_ms(
+    windows: [AppWindow],
+    has_desktop: bool,
+    now_ns: u64,
+    radius_next_poll_ns: u64
+) -> i32 needs { marrow.ribo_desktop.DesktopHost } {
+    for i in 0..windows.len() {
+        if windows[i].needs_frame { return 0i32 }
+    }
+    let timeout: i32 = -1i32
+    if has_desktop {
+        let dt = marrow.ribo_desktop.DesktopHost.get_timeout_ms()
+        if dt >= 0i64 {
+            let clamped = if dt > 60_000i64 { 60_000i32 } else { dt.to_i32() }
+            timeout = clamped
+        }
+    }
+    if radius_next_poll_ns > 0u64 {
+        let rem_ms: i32 = if radius_next_poll_ns <= now_ns {
+            0i32
+        } else {
+            let ms = (radius_next_poll_ns - now_ns + 999_999u64) / 1_000_000u64
+            if ms > 60_000u64 { 60_000i32 } else { ms.to_i32() }
+        }
+        if timeout < 0i32 || rem_ms < timeout { timeout = rem_ms }
+    }
+    for i in 0..windows.len() {
+        if windows[i].next_timer_ms(now_ns) is .Some(wt) {
+            if timeout < 0i32 || wt < timeout {
+                timeout = wt
+            }
+        }
+    }
+    timeout
+}
+
+priv fn run_live_loop(
+    opts: CliOptions,
+    has_desktop: bool,
+    stand_in_origin: Option<str>
+) -> u8
+    needs {
+        std.sys.Host,
+        std.tasks.Tasks,
+        marrow.ribo_host.HostSys,
+        marrow.ribo_host.HostWake,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_desktop.DesktopHost,
+        marrow.ribo_client.PosixNet,
+        marrow.ribo_client.CommandTransport,
+        marrow.ribo_client.ViewCookieExchange
+    }
+{
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg = marrow.ribo_client.XdgDirs.from_env(home)
+    let variant_id = opts.variant.bundle_id()
+    let act_token = std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? ""
+
+    let sock_path: Option<str> = if xdg.runtime_dir is .Some(rt) {
+        (try marrow.ribo_desktop.socket_path_for(rt, variant_id)).ok()
+    } else {
+        .None
+    }
+
+    let desktop_fd: i32 = -1
+    let desktop_events: u32 = 0u32
+    let socket_fd: i32 = -1
+    let portal_scheme = marrow.ribo_desktop.ColorScheme.NoPreference
+
+    if has_desktop {
+        if sock_path is .Some(sp) {
+            match try marrow.ribo_desktop.DesktopHost.socket_listen(sp) {
+                .Ok(fd) => { socket_fd = fd }
+                .Err(.AlreadyRunning) => {
+                    let payload = opts.deep_link.clone() ?? ACTIVATE_SENTINEL
+                    let _ = (try marrow.ribo_desktop.DesktopHost.socket_send(sp, payload, act_token)).ok()
+                    return 0u8
+                }
+                .Err(_) => {}
+            }
+        }
+        if (try marrow.ribo_desktop.DesktopHost.query_color_scheme()) is .Ok(sc) {
+            portal_scheme = sc
+        }
+        let _ = (try marrow.ribo_desktop.DesktopHost.subscribe_color_scheme()).ok()
+        let _ = (try marrow.ribo_desktop.DesktopHost.tray_register(variant_id, opts.variant.display_name(), variant_id)).ok()
+        desktop_fd = marrow.ribo_desktop.DesktopHost.get_fd()
+        if desktop_fd >= 0 {
+            let evs = marrow.ribo_desktop.DesktopHost.get_events()
+            desktop_events = if evs > 0 { evs.to_u32() } else { 1u32 }
+        }
+    }
+
+    if desktop_fd >= 0 { let _ = marrow.ribo_host.HostSys.watch_fd(desktop_fd, desktop_events) }
+    if socket_fd >= 0 { let _ = marrow.ribo_host.HostSys.watch_fd(socket_fd, 1u32) }
+    defer {
+        if desktop_fd >= 0 { marrow.ribo_host.HostSys.unwatch_fd(desktop_fd) }
+        if socket_fd >= 0 { marrow.ribo_host.HostSys.unwatch_fd(socket_fd) }
+        marrow.ribo_host.HostSys.shutdown()
+    }
+
+    let theme = resolve_theme(opts.theme, portal_scheme)
+    let default_pi_dir = opts.dir_path.clone() ?? xdg.pi_data_dir(marrow.ribo_core.DEFAULT_PI_NAME)
+    let default_ch = marrow.ribo_client.CommandChannel.new(default_pi_dir)
+    let dir = marrow.ribo_client.Directory.new(xdg, default_ch)
+    let initial_env_vars = std.sys.Env.vars()
+    let login_env: Option<Vec<(str, str)>> = .Some(marrow.ribo_client.pi_roam_env(marrow.ribo_client.fallback_login_env(initial_env_vars, home), home))
+    if login_env is .Some(ref_env) {
+        dir.set_login_env(ref_env)
+    }
+    dir.dispatch(.Launched)
+
+    let local_pis_initial = dir.pis_of_source(0u64)
+    let has_local_pis = !local_pis_initial.is_empty()
+    let bg = marrow.ribo_core.BackgroundState.new(load_quit_preference(xdg))
+    let route_by_pi = Map.new<str, str>()
+    let local_refresh_in_flight = false
+    let launch_fx = bg.take(.Launched {
+        login: opts.login
+        pis_switched_on: !dir.on_here().is_empty() || (opts.login && has_local_pis)
+    })
+
+    let req_ch = std.sync.Channel.new<BgWorkReq>(16u64)
+    defer std.sync.Channel.release(move req_ch)
+    let work_ch = std.sync.Channel.new<BgWorkDone>(16u64)
+    defer std.sync.Channel.release(move work_ch)
+
+    return scope {
+        let worker_task = fork { bg_worker_loop(req_ch, work_ch) }
+        let _ = req_ch.try_send(.ReadLoginEnv { home: home.clone(), fallback_vars: initial_env_vars })
+
+        let initial_pi_id: marrow.ribo_core.PiId = .Local { name: opts.pi_name.clone() ?? marrow.ribo_core.DEFAULT_PI_NAME }
+        let initial_route: Option<str> = .None
+        if opts.deep_link is .Some(dl) {
+            if resolve_deep_link_target(dl, variant_id, default_ch, dir) is .Some((dl_id, dl_route)) {
+                initial_pi_id = dl_id
+                initial_route = .Some(dl_route)
+            }
+        }
+
+        let windows: Vec<AppWindow> = []
+        let native_clients: Vec<NativeClientSlot> = Vec.new_linear<NativeClientSlot>()
+        let next_win_num: u64 = 1u64
+        let chooser_windows = Map.new<u64, str>()
+        let next_chooser_id: u64 = 1u64
+        let tray_model = TrayMenuModel {}
+        let running = true
+        let pending_stop_all = false
+        let stopping_all = false
+        let radius_poll_until_ns: u64 = 0u64
+        let radius_next_poll_ns: u64 = 0u64
+
+        apply_background_effects(
+            launch_fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+            has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+            mut pending_stop_all, mut running
+        )
+        sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+
+        if !running {
+            close_all_native_clients(move native_clients)
+            let _ = req_ch.try_send(.Shutdown)
+            std.tasks.Task.cancel(move worker_task)
+            return 0u8
+        }
+
+        if opts.login {
+            // Login-item mode starts configured local Pis in the background without opening a window.
+            let target_name = opts.pi_name.clone() ?? marrow.ribo_core.DEFAULT_PI_NAME
+            let already_on = dir.find_pi(.Local { name: target_name.clone() }) is .Some(e) && e.state.is_on()
+            if !already_on {
+                let _ = req_ch.try_send(.TogglePi {
+                    name: target_name
+                    turn_on: true
+                    home: home.clone()
+                    login_env: login_env.clone()
+                })
+            }
+        } else {
+            let opened = spawn_window_for_pi(
+                initial_pi_id,
+                initial_route,
+                opts.dir_path,
+                "",
+                opts,
+                variant_id,
+                theme,
+                xdg,
+                dir,
+                stand_in_origin,
+                default_pi_dir,
+                has_desktop,
+                mut next_win_num,
+                mut bg,
+                mut windows,
+                mut tray_model
+            )
+            if !opened {
+                close_all_native_clients(move native_clients)
+                std.sys.Stdio.eprintln("Failed to open Wayland window.")
+                let _ = req_ch.try_send(.Shutdown)
+                std.tasks.Task.cancel(move worker_task)
+                return 2u8
+            }
+        }
+
+        loop {
+            if !running || marrow.ribo_host.signal_received() { break }
+
+            // Drain completed background worker messages (login env, async start/stop, stop-all).
+            loop (wg: u32 = 0u32) {
+                if wg >= 16u32 { break }
+                let msg = match work_ch.try_recv() {
+                    .Ok(m) => m
+                    .Err(_) => break
+                }
+                match msg {
+                    .LoginEnvReady { env } => {
+                        login_env = .Some(env.clone())
+                        dir.set_login_env(env)
+                        if !local_refresh_in_flight {
+                            local_refresh_in_flight = true
+                            let _ = req_ch.try_send(.RefreshLocalPis { xdg: xdg.clone(), login_env: login_env.clone() })
+                        }
+                    }
+                    .LocalPisListed { listed } => {
+                        local_refresh_in_flight = false
+                        dir.local.refresh_from_listed(listed, true)
+                        dir.radius.refresh()
+                        sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+                    }
+                    .PiToggled { name, turned_on, error } => {
+                        let target_key = marrow.ribo_core.PiId.Local { name: name.clone() }.key()
+                        if error is .Some(err_text) {
+                            let shown = false
+                            for i in 0..windows.len() {
+                                if windows[i].app.state.active_pi_id.key() == target_key {
+                                    windows[i].app.state.last_error = .Some(err_text.clone())
+                                    windows[i].scene.invalidate()
+                                    windows[i].needs_frame = true
+                                    shown = true
+                                }
+                            }
+                            if !shown && !windows.is_empty() {
+                                windows[0u64].app.state.last_error = .Some(err_text.clone())
+                                windows[0u64].scene.invalidate()
+                                windows[0u64].needs_frame = true
+                            }
+                        } else {
+                            bg.set_pi_switch(marrow.ribo_core.PiId.Local { name: name.clone() }.key(), turned_on)
+                            for i in 0..windows.len() {
+                                windows[i].app.state.last_error = .None
+                                if turned_on && windows[i].app.state.active_pi_id.key() == target_key {
+                                    let fx = windows[i].machine.take(.Waited)
+                                    windows[i].run_window_effects(fx)
+                                    windows[i].sync_view_state()
+                                }
+                            }
+                        }
+                        if !local_refresh_in_flight {
+                            local_refresh_in_flight = true
+                            let _ = req_ch.try_send(.RefreshLocalPis { xdg: xdg.clone(), login_env: login_env.clone() })
+                        }
+                    }
+                    .AllPisStopped => {
+                        stopping_all = false
+                        let next_fx = bg.take(.PisStopped)
+                        apply_background_effects(
+                            next_fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+                            has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+                            mut pending_stop_all, mut running
+                        )
+                    }
+                }
+                continue(wg + 1u32)
+            }
+
+            if pending_stop_all && !stopping_all {
+                pending_stop_all = false
+                stopping_all = true
+                let names: Vec<str> = []
+                for pi in dir.on_here() {
+                    if pi.id is .Local { name } { names.push(name.clone()) }
+                }
+                let _ = req_ch.try_send(.StopAllPis {
+                    names
+                    home: home.clone()
+                    login_env: login_env.clone()
+                })
+            }
+
+            let now_ns = std.sys.Clock.now()
+            if radius_next_poll_ns > 0u64 && now_ns >= radius_next_poll_ns {
+                dir.dispatch(.Asked)
+                sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+                if dir.radius.listing is .Loaded { .. } || now_ns >= radius_poll_until_ns {
+                    radius_poll_until_ns = 0u64
+                    radius_next_poll_ns = 0u64
+                } else {
+                    radius_next_poll_ns = now_ns + RADIUS_POLL_INTERVAL_NS
+                }
+            }
+
+            let wi: u64 = 0u64
+            while wi < windows.len() {
+                windows[wi].tick_timers(now_ns)
+                windows[wi].poll()
+                pump_native_client_for_window(mut native_clients, mut windows[wi])
+                windows[wi].render()
+
+                if windows[wi].needs_directory_refresh {
+                    windows[wi].needs_directory_refresh = false
+                    if !local_refresh_in_flight {
+                        local_refresh_in_flight = true
+                        let _ = req_ch.try_send(.RefreshLocalPis { xdg: xdg.clone(), login_env: login_env.clone() })
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_open_uri, .None) is .Some(uri) {
+                    if has_desktop {
+                        let _ = (try marrow.ribo_desktop.DesktopHost.open_uri(uri, "")).ok()
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_open_file, .None) is .Some(fp) {
+                    if has_desktop {
+                        let _ = (try marrow.ribo_desktop.DesktopHost.open_file(fp, "")).ok()
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_open_dir, .None) is .Some(fp) {
+                    if has_desktop {
+                        let _ = (try marrow.ribo_desktop.DesktopHost.open_directory(fp, "")).ok()
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_file_chooser, .None) is .Some(multiple) {
+                    if has_desktop {
+                        let rid = next_chooser_id
+                        next_chooser_id += 1u64
+                        chooser_windows.insert(rid, windows[wi].window_id.clone())
+                        let _ = (try marrow.ribo_desktop.DesktopHost.open_file_chooser("Select file", multiple, "Select", rid)).ok()
+                    } else if windows[wi].webview.is_open() {
+                        let _ = windows[wi].webview.answer_file_chooser(true, [])
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_switcher_select, .None) is .Some((sel_id, open_new)) {
+                    let cur_key = windows[wi].app.state.active_pi_id.key()
+                    let sel_key = sel_id.key()
+                    if windows[wi].history.current() is .Some(cur_route) {
+                        route_by_pi.insert(cur_key.clone(), cur_route)
+                    }
+                    let auto_start_name: Option<str> = if sel_id is .Local { name } {
+                        let is_on = dir.find_pi(sel_id) is .Some(e) && e.state.is_on()
+                        if !is_on { .Some(name.clone()) } else { .None }
+                    } else {
+                        .None
+                    }
+                    if auto_start_name is .Some(start_nm) {
+                        let _ = req_ch.try_send(.TogglePi {
+                            name: start_nm
+                            turn_on: true
+                            home: home.clone()
+                            login_env: login_env.clone()
+                        })
+                    }
+                    if open_new {
+                        let saved_route = route_by_pi.lookup(sel_key)
+                        let _ = spawn_window_for_pi(
+                            sel_id, saved_route, .None, "", opts, variant_id, theme,
+                            xdg, dir, stand_in_origin, default_pi_dir, has_desktop,
+                            mut next_win_num, mut bg, mut windows, mut tray_model
+                        )
+                    } else if sel_key != cur_key {
+                        let saved_route = route_by_pi.lookup(sel_key)
+                        let (t, stor, nm, st) = resolve_target_and_storage(
+                            sel_id, xdg, dir, .None, .None, stand_in_origin, default_pi_dir
+                        )
+                        windows[wi].switch_target(t, sel_id, nm, st, stor, saved_route)
+                    }
+                }
+                if std.mem.replace(mut windows[wi].pending_toggle_pi, .None) is .Some((pi_name, turn_on)) {
+                    windows[wi].app.state.last_error = .None
+                    let toggle_key = marrow.ribo_core.PiId.Local { name: pi_name.clone() }.key()
+                    if turn_on && windows[wi].app.state.active_pi_id.key() == toggle_key {
+                        windows[wi].app.state.active_pi_state = .Starting
+                        windows[wi].scene.invalidate()
+                        windows[wi].needs_frame = true
+                    }
+                    let _ = req_ch.try_send(.TogglePi {
+                        name: pi_name.clone()
+                        turn_on
+                        home: home.clone()
+                        login_env: login_env.clone()
+                    })
+                }
+                if windows[wi].pending_radius_sign_in {
+                    windows[wi].pending_radius_sign_in = false
+                    match try default_ch.radius_login_browser() {
+                        .Ok(url) => {
+                            windows[wi].app.state.last_error = .None
+                            if has_desktop {
+                                let _ = (try marrow.ribo_desktop.DesktopHost.open_uri(url, "")).ok()
+                            }
+                            radius_poll_until_ns = now_ns + RADIUS_POLL_WINDOW_NS
+                            radius_next_poll_ns = now_ns + RADIUS_POLL_INTERVAL_NS
+                        }
+                        .Err(_) => {
+                            windows[wi].app.state.last_error = .Some("Could not start Radius sign-in.")
+                            windows[wi].scene.invalidate()
+                            windows[wi].needs_frame = true
+                        }
+                    }
+                }
+                if windows[wi].pending_radius_sign_out {
+                    windows[wi].pending_radius_sign_out = false
+                    let _ = (try default_ch.radius_logout()).ok()
+                    radius_poll_until_ns = 0u64
+                    radius_next_poll_ns = 0u64
+                    dir.dispatch(.Asked)
+                    sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+                }
+                if windows[wi].wants_new_window {
+                    windows[wi].wants_new_window = false
+                    let cur_id = windows[wi].app.state.active_pi_id.clone()
+                    let _ = spawn_window_for_pi(
+                        cur_id, .None, .None, "", opts, variant_id, theme,
+                        xdg, dir, stand_in_origin, default_pi_dir, has_desktop,
+                        mut next_win_num, mut bg, mut windows, mut tray_model
+                    )
+                }
+                if windows[wi].quit_cancelled {
+                    windows[wi].quit_cancelled = false
+                    let _ = bg.take(.CancelAsk { has_windows: !windows.is_empty() })
+                }
+                if windows[wi].quit_answer is .Some((keep_running, ask_again)) {
+                    windows[wi].quit_answer = .None
+                    let fx = bg.take(.Answered { keep_running, ask_again })
+                    save_quit_preference(xdg, bg.question)
+                    if bg.phase == .Background {
+                        for k in 0..windows.len() { windows[k].close() }
+                        windows.clear()
+                    }
+                    apply_background_effects(
+                        fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+                        has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+                        mut pending_stop_all, mut running
+                    )
+                    break
+                }
+                if windows[wi].wants_quit {
+                    windows[wi].wants_quit = false
+                    let pis_on = bg.any_pi_on() || !dir.on_here().is_empty()
+                    let fx = bg.take(.QuitChosen { pis_on })
+                    apply_background_effects(
+                        fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+                        has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+                        mut pending_stop_all, mut running
+                    )
+                    break
+                }
+                if windows[wi].wants_close {
+                    windows[wi].wants_close = false
+                    if windows.len() > 1u64 {
+                        if windows.try_remove(wi) is .Some(closed_w) {
+                            close_native_client_for_window(mut native_clients, closed_w.window_id)
+                            closed_w.close()
+                        }
+                        continue
+                    }
+                    let pis_on = bg.any_pi_on() || !dir.on_here().is_empty()
+                    let fx = bg.take(.LastWindowClosed { pis_on })
+                    let asking = bg.phase is .Asking { .. }
+                    if !asking {
+                        windows[0u64].close()
+                        windows.clear()
+                    }
+                    apply_background_effects(
+                        fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+                        has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+                        mut pending_stop_all, mut running
+                    )
+                    break
+                }
+                wi += 1u64
+            }
+
+            if !running || marrow.ribo_host.signal_received() { break }
+
+            if has_desktop {
+                let _ = (try marrow.ribo_desktop.DesktopHost.process()).ok()
+                if desktop_fd >= 0 {
+                    let next_ev = marrow.ribo_desktop.DesktopHost.get_events()
+                    let masked = if next_ev > 0 { next_ev.to_u32() } else { 1u32 }
+                    if masked != desktop_events {
+                        desktop_events = masked
+                        let _ = marrow.ribo_host.HostSys.watch_fd(desktop_fd, desktop_events)
+                    }
+                }
+                loop (dg: u32 = 0u32) {
+                    if dg >= 32u32 { break }
+                    let dev = marrow.ribo_desktop.DesktopHost.poll_event() ?? break
+                    match dev {
+                        .ColorSchemeChanged { scheme } => {
+                            if opts.theme == .System {
+                                theme = resolve_theme(opts.theme, scheme)
+                                for i in 0..windows.len() {
+                                    windows[i].set_theme(theme)
+                                }
+                            }
+                        }
+                        .FileChooserResult { request_id, cancelled, paths } => {
+                            if chooser_windows.remove(request_id) is .Some(win_id) {
+                                for i in 0..windows.len() {
+                                    if windows[i].window_id == win_id && windows[i].webview.is_open() {
+                                        let _ = windows[i].webview.answer_file_chooser(cancelled, paths.view_of())
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        .DeepLinkReceived { url, activation_token } => {
+                            if url == ACTIVATE_SENTINEL {
+                                if windows.is_empty() {
+                                    let _ = bg.take(.Reopened)
+                                    let _ = spawn_window_for_pi(
+                                        marrow.ribo_core.PiId.default_pi(), .None, .None, activation_token,
+                                        opts, variant_id, theme, xdg, dir, stand_in_origin, default_pi_dir,
+                                        has_desktop, mut next_win_num, mut bg, mut windows, mut tray_model
+                                    )
+                                } else {
+                                    windows[0u64].activate(activation_token)
+                                }
+                            } else if resolve_deep_link_target(url, variant_id, default_ch, dir) is .Some((dl_id, dl_route)) {
+                                let matched = for i in 0..windows.len() {
+                                    if windows[i].app.state.active_pi_id.key() == dl_id.key() {
+                                        windows[i].navigate_to(dl_route)
+                                        windows[i].activate(activation_token)
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !matched {
+                                    if windows.is_empty() { let _ = bg.take(.WindowOpening) }
+                                    let _ = spawn_window_for_pi(
+                                        dl_id, .Some(dl_route), .None, activation_token,
+                                        opts, variant_id, theme, xdg, dir, stand_in_origin, default_pi_dir,
+                                        has_desktop, mut next_win_num, mut bg, mut windows, mut tray_model
+                                    )
+                                }
+                            }
+                        }
+                        .TrayActivated { .. } => {
+                            if windows.is_empty() {
+                                let _ = bg.take(.Reopened)
+                                let _ = spawn_window_for_pi(
+                                    marrow.ribo_core.PiId.default_pi(), .None, .None, "",
+                                    opts, variant_id, theme, xdg, dir, stand_in_origin, default_pi_dir,
+                                    has_desktop, mut next_win_num, mut bg, mut windows, mut tray_model
+                                )
+                            } else {
+                                windows[0u64].activate("")
+                            }
+                        }
+                        .TrayItemClicked { item_id } => {
+                            match tray_model.action_for(item_id) {
+                                .NewWindow => {
+                                    if windows.is_empty() { let _ = bg.take(.WindowOpening) }
+                                    let _ = spawn_window_for_pi(
+                                        marrow.ribo_core.PiId.default_pi(), .None, .None, "",
+                                        opts, variant_id, theme, xdg, dir, stand_in_origin, default_pi_dir,
+                                        has_desktop, mut next_win_num, mut bg, mut windows, mut tray_model
+                                    )
+                                }
+                                .ToggleLocalPi { name, turn_on } => {
+                                    let _ = req_ch.try_send(.TogglePi {
+                                        name: name.clone()
+                                        turn_on
+                                        home: home.clone()
+                                        login_env: login_env.clone()
+                                    })
+                                }
+                                .OpenPi { id } => {
+                                    let matched = for i in 0..windows.len() {
+                                        if windows[i].app.state.active_pi_id.key() == id.key() {
+                                            windows[i].activate("")
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if !matched {
+                                        if windows.is_empty() { let _ = bg.take(.WindowOpening) }
+                                        let _ = spawn_window_for_pi(
+                                            id, .None, .None, "", opts, variant_id, theme,
+                                            xdg, dir, stand_in_origin, default_pi_dir, has_desktop,
+                                            mut next_win_num, mut bg, mut windows, mut tray_model
+                                        )
+                                    }
+                                }
+                                .SignInRadius => {
+                                    if (try default_ch.radius_login_browser()) is .Ok(url) {
+                                        let _ = (try marrow.ribo_desktop.DesktopHost.open_uri(url, "")).ok()
+                                        radius_poll_until_ns = now_ns + RADIUS_POLL_WINDOW_NS
+                                        radius_next_poll_ns = now_ns + RADIUS_POLL_INTERVAL_NS
+                                    }
+                                }
+                                .SignOutRadius => {
+                                    let _ = (try default_ch.radius_logout()).ok()
+                                    radius_poll_until_ns = 0u64
+                                    radius_next_poll_ns = 0u64
+                                    dir.dispatch(.Asked)
+                                    sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
+                                }
+                                .Quit => {
+                                    let pis_on = bg.any_pi_on() || !dir.on_here().is_empty()
+                                    let fx = bg.take(.QuitChosen { pis_on })
+                                    apply_background_effects(
+                                        fx, opts, variant_id, theme, home, xdg, dir, stand_in_origin, default_pi_dir,
+                                        has_desktop, login_env, work_ch, mut next_win_num, mut bg, mut windows, mut tray_model,
+                                        mut pending_stop_all, mut running
+                                    )
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    continue(dg + 1u32)
+                }
+            }
+
+            if !running || marrow.ribo_host.signal_received() { break }
+            let timeout_ms = compute_poll_timeout_ms(windows.view_of(), has_desktop, std.sys.Clock.now(), radius_next_poll_ns)
+            let _ = marrow.ribo_host.HostSys.poll(timeout_ms)
+            if marrow.ribo_host.signal_received() {
+                running = false
+                break
+            }
+        }
+
+        close_all_native_clients(move native_clients)
+        for i in 0..windows.len() {
+            windows[i].close()
+        }
+        let _ = req_ch.try_send(.Shutdown)
+        std.tasks.Task.cancel(move worker_task)
+        0u8
+    }
+}
+
+priv fn run_live_app(opts: CliOptions, has_desktop: bool) -> u8
+    needs {
+        std.sys.Host,
+        std.tasks.Tasks,
+        marrow.ribo_host.HostSys,
+        marrow.ribo_host.HostWake,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_desktop.DesktopHost,
+        marrow.ribo_client.PosixNet,
+        marrow.ribo_client.CommandTransport,
+        marrow.ribo_client.ViewCookieExchange
+    }
+{
+    if opts.stand_in {
+        let fixtures = find_fixtures_dir()
+        let ch = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move ch)
+        return scope {
+            let srv_task = fork { serve_stand_in_worker(fixtures, ch) }
+            let origin = (try ch.recv()).ok() ?? ""
+            if origin.is_empty() {
+                std.tasks.Task.cancel(move srv_task)
+                std.sys.Stdio.eprintln("Failed to bind stand-in server.")
+                return 2u8
+            }
+            let rc = run_live_loop(opts, has_desktop, .Some(origin))
+            std.tasks.Task.cancel(move srv_task)
+            rc
+        }
+    }
+    run_live_loop(opts, has_desktop, .None)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_host.HostWake,
+            marrow.ribo_ipc.ChordSockFfi,
+            marrow.ribo_desktop.DesktopSys,
+            marrow.ribo_client.PosixNet,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let args = std.os.args()
+            let opts = match try parse_cli(args.view_of()) {
+                .Ok(o) => o
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(cli_error_message(e))
+                    return 2u8
+                }
+            }
+            if opts.show_version {
+                std.sys.Stdio.write_out("bloodpie ${marrow.ribo_core.VERSION}\n") ?? ()
+                return 0u8
+            }
+            if opts.show_help {
+                std.sys.Stdio.write_out(cli_help_text()) ?? ()
+                return 0u8
+            }
+            if opts.headless_render is .Some(out_path) {
+                return run_headless_render(opts, out_path)
+            }
+            let variant_id = opts.variant.bundle_id()
+            if (try marrow.ribo_desktop.Handle.open(variant_id, variant_id, true)) is .Ok(dh) {
+                defer marrow.ribo_desktop.Handle.close(dh)
+                provide { marrow.ribo_desktop.DesktopHost.Live(dh) } {
+                    return run_live_app(opts, true)
+                }
+            }
+            provide { marrow.ribo_desktop.DesktopHost.Memory } {
+                return run_live_app(opts, false)
+            }
+        }
+    }
+}

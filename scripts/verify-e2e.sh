@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end cross-binary live verification suite for the native Blood Pi stack:
-# Builds all 3 release binaries (`bloodpie`, `pi-blood`, `roamd`) and proves:
-# 1. `roamd` cold start, idle VmRSS, `port.json`, `list --json`, Web SPA `GET /`, `/health`,
+# End-to-end cross-binary live verification suite for the native Marrow stack:
+# Builds all 3 release binaries (`ribo`, `mito`, `ribod`) and proves:
+# 1. `ribod` cold start, idle VmRSS, `port.json`, `list --json`, Web SPA `GET /`, `/health`,
 #    zero-cookie single-use owner sign-in + replay rejection, `server.sock` parity
-# 2. `roamd` durable live LLM `chat.send` (via host `llama-swap` when reachable) -> `SIGKILL` ->
+# 2. `ribod` durable live LLM `chat.send` (via host `llama-swap` when reachable) -> `SIGKILL` ->
 #    clean restart recovery verifying durable `server/store.sqlite` + persisted `things`
-# 3. `pi-blood` live `--codemode` + live stdio `--mcp-config` + `--durable` SQLite WAL +
+# 3. `mito` live `--codemode` + live stdio `--mcp-config` + `--durable` SQLite WAL +
 #    JSONL v3 cross-process resume + `--mode rpc` live prompt + cold-start benchmark
-# 4. `bloodpie` release binary (`--version`, `--help` showing `--native-chord`, 0 undefined symbols)
+# 4. `ribo` release binary (`--version`, `--help` showing `--native-chord`, 0 undefined symbols)
 
 DB="${BLOOD_E2E_DB:-/tmp/k2-e2e-suite}"
-TMP="$(mktemp -d /tmp/bloodpie-e2e-XXXXXX)"
+TMP="$(mktemp -d /tmp/marrow-e2e-XXXXXX)"
 ROAMD_PID=""
 cleanup() {
     if [[ -n "$ROAMD_PID" ]]; then
@@ -24,19 +24,19 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[E2E] Building all 3 native release binaries..."
-blood --db "$DB" build bloodpie.app.main --release -o "$TMP/bloodpie"
-blood --db "$DB" build pkg/pi_cli --release -o "$TMP/pi-blood"
-blood --db "$DB" build pkg/roam_daemon --release -o "$TMP/roamd"
-ls -lh "$TMP/bloodpie" "$TMP/pi-blood" "$TMP/roamd"
+blood --db "$DB" build marrow.ribo.main --release -o "$TMP/ribo"
+blood --db "$DB" build pkg/mito --release -o "$TMP/mito"
+blood --db "$DB" build pkg/ribod --release -o "$TMP/ribod"
+ls -lh "$TMP/ribo" "$TMP/mito" "$TMP/ribod"
 
 echo "[E2E-1] Checking binary versions & CLI surfaces..."
-"$TMP/bloodpie" --version
-"$TMP/bloodpie" --help | grep -q -- "--native-chord"
-"$TMP/pi-blood" --version
-"$TMP/roamd" --version
+"$TMP/ribo" --version
+"$TMP/ribo" --help | grep -q -- "--native-chord"
+"$TMP/mito" --version
+"$TMP/ribod" --version
 
-echo "[E2E-2] Benchmarking pi-blood cold start (n=10)..."
-python3 - "$TMP/pi-blood" <<'PY'
+echo "[E2E-2] Benchmarking mito cold start (n=10)..."
+python3 - "$TMP/mito" <<'PY'
 import statistics, subprocess, sys, time
 bin_path = sys.argv[1]
 times = []
@@ -70,7 +70,7 @@ if [[ "$LLM_AVAILABLE" == "1" ]]; then
 fi
 
 T0_NS="$(date +%s%N)"
-"$TMP/roamd" "${ROAMD_ARGS[@]}" >"$TMP/roamd.log" 2>&1 &
+"$TMP/ribod" "${ROAMD_ARGS[@]}" >"$TMP/ribod.log" 2>&1 &
 ROAMD_PID=$!
 for _ in $(seq 1 100); do
     if [[ -s "$ROAM_DIR/port.json" && -S "$ROAM_DIR/server.sock" && -S "$ROAM_DIR/chord.sock" ]]; then
@@ -84,7 +84,7 @@ RSS_KB="$(awk '/VmRSS:/{print $2}' "/proc/$ROAMD_PID/status")"
 RSS_MB="$(python3 -c "print(f'{$RSS_KB/1024:.2f}')")"
 echo "roamd cold start (fresh DB): ${COLD_MS} ms | idle VmRSS: ${RSS_MB} MB"
 
-"$TMP/roamd" list --json --dir "$ROAM_DIR" | grep -q '"state":"running"'
+"$TMP/ribod" list --json --dir "$ROAM_DIR" | grep -q '"state":"running"'
 
 python3 - "$ROAM_DIR" "$LLM_AVAILABLE" <<'PY'
 import json, socket, sys, urllib.request, urllib.error
@@ -167,11 +167,11 @@ wait "$ROAMD_PID" 2>/dev/null || true
 ROAMD_PID=""
 
 T2_NS="$(date +%s%N)"
-"$TMP/roamd" "${ROAMD_ARGS[@]}" >"$TMP/roamd-restart.log" 2>&1 &
+"$TMP/ribod" "${ROAMD_ARGS[@]}" >"$TMP/ribod-restart.log" 2>&1 &
 ROAMD_PID=$!
 for _ in $(seq 1 100); do
     if [[ -s "$ROAM_DIR/port.json" && -S "$ROAM_DIR/server.sock" ]]; then
-        if "$TMP/roamd" status --dir "$ROAM_DIR" >/dev/null 2>&1; then
+        if "$TMP/ribod" status --dir "$ROAM_DIR" >/dev/null 2>&1; then
             break
         fi
     fi
@@ -195,7 +195,7 @@ if llm_ok:
     assert len(resp.get("value", [])) >= 1, "expected persisted chat Thing after SIGKILL!"
 PY
 
-"$TMP/roamd" stop --dir "$ROAM_DIR"
+"$TMP/ribod" stop --dir "$ROAM_DIR"
 wait "$ROAMD_PID" || true
 ROAMD_PID=""
 test ! -e "$ROAM_DIR/port.json"
@@ -236,7 +236,7 @@ PY
 JSON
     SESS="$TMP/e2e-session.jsonl"
     DUR_DB="$TMP/e2e-durable.sqlite"
-    OUT1="$("$TMP/pi-blood" \
+    OUT1="$("$TMP/mito" \
       --provider local --api openai-completions --base-url http://127.0.0.1:8080/v1 \
       --model muse-glimmer-1.5-30b-radiance --api-key dummy \
       --cwd "$TMP" --session "$SESS" --durable "$DUR_DB" \
@@ -249,7 +249,7 @@ JSON
     test -s "$DUR_DB"
 
     echo "[E2E-6] Cross-process JSONL v3 + durable SQLite resume..."
-    OUT2="$("$TMP/pi-blood" \
+    OUT2="$("$TMP/mito" \
       --provider local --api openai-completions --base-url http://127.0.0.1:8080/v1 \
       --model muse-glimmer-1.5-30b-radiance --api-key dummy \
       --cwd "$TMP" --session "$SESS" --durable "$DUR_DB" --tools none \
@@ -275,9 +275,9 @@ git clone -q "$REPO_A" "$REPO_B"
 git -C "$REPO_B" config user.email "e2e@bloodpie.dev"
 git -C "$REPO_B" config user.name "BloodPie E2E"
 
-"$TMP/roamd" start --dir "$DIR_A" --home "$REPO_A" --port 0 >"$TMP/roamd-a.log" 2>&1 &
+"$TMP/ribod" start --dir "$DIR_A" --home "$REPO_A" --port 0 >"$TMP/ribod-a.log" 2>&1 &
 PID_A=$!
-"$TMP/roamd" start --dir "$DIR_B" --home "$REPO_B" --port 0 >"$TMP/roamd-b.log" 2>&1 &
+"$TMP/ribod" start --dir "$DIR_B" --home "$REPO_B" --port 0 >"$TMP/ribod-b.log" 2>&1 &
 PID_B=$!
 trap 'kill -9 "$ROAMD_PID" "$PID_A" "$PID_B" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
@@ -384,8 +384,8 @@ with open(f"{repo_b}/new_widget.blood") as f:
 print("  Destination repo verified: uncommitted git diff + untracked file transferred intact!")
 PY
 
-"$TMP/roamd" stop --dir "$DIR_A" >/dev/null
-"$TMP/roamd" stop --dir "$DIR_B" >/dev/null
+"$TMP/ribod" stop --dir "$DIR_A" >/dev/null
+"$TMP/ribod" stop --dir "$DIR_B" >/dev/null
 wait "$PID_A" "$PID_B" 2>/dev/null || true
 
 echo "[E2E] ALL LIVE CROSS-BINARY E2E CHECKS PASSED!"

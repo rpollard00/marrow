@@ -1,0 +1,253 @@
+/// Process-group-aware subprocess wrapper over `std.sys.spawn_io` + `marrow.sys`.
+///
+/// Guarantees:
+/// - `opts.own_group = true` so child and all grandchildren live in an isolated process group
+/// - `/proc/<pid>/stat` + `boot_id` `ProcIdentity` captured immediately after spawn
+/// - Incremental NDJSON line reader over non-blocking piped stdout with deadlines
+/// - Linear ownership requiring explicit `finish` or `abort` (clean `kill_process_group`
+///   SIGTERM -> grace -> SIGKILL escalation so no orphan process trees ever leak)
+namespace marrow.mito_drivers
+
+priv const MAX_NDJSON_LINE_BYTES: u64 = 16_777_216u64
+priv const MAX_STDERR_TAIL_BYTES: u64 = 65_536u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+pub linear struct DriverProcess {
+    priv child: std.sys.IoChild
+    priv pgid: u32
+    priv identity: Option<marrow.sys.ProcIdentity>
+    priv stdout_buf: std.bytes.Bytes
+    priv stdout_eof: bool
+    priv stderr_tail: std.bytes.Bytes
+}
+
+pub fn DriverProcess.spawn(cmd: std.sys.Command) -> DriverProcess
+    needs { std.sys.Process, marrow.sys.PiSysFfi }
+    fails { DriverError }
+{
+    let prog = cmd.program.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c
+        .Err(e) => fail .SpawnFailed { program: prog, detail: io_error_detail(e) }
+    }
+    let pgid = child.pid()
+    let identity = (try marrow.sys.capture_proc_identity(pgid)).ok()
+    DriverProcess {
+        child,
+        pgid,
+        identity,
+        stdout_buf: std.bytes.Bytes.with_capacity(4096u64),
+        stdout_eof: false,
+        stderr_tail: std.bytes.Bytes.with_capacity(1024u64),
+    }
+}
+
+pub fn DriverProcess.pid(p: DriverProcess) -> u32 {
+    p.pgid
+}
+
+pub fn DriverProcess.proc_identity(p: DriverProcess) -> Option<marrow.sys.ProcIdentity> {
+    match p.identity {
+        .Some(id) => .Some(marrow.sys.ProcIdentity {
+            pid: id.pid,
+            start_ticks: id.start_ticks,
+            boot_id: id.boot_id.clone(),
+        })
+        .None => .None
+    }
+}
+
+pub fn DriverProcess.write_line(mut p: DriverProcess, line: str) -> () fails { DriverError } {
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte(10u8)
+    match try p.child.write_all(payload.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => fail .Io { detail: "stdin write failed: ${io_error_detail(e)}" }
+    }
+}
+
+pub fn DriverProcess.close_stdin(mut p: DriverProcess) -> () needs { std.sys.Process } {
+    p.child.close_stdin()
+}
+
+/// Reads the next newline-delimited UTF-8 line from stdout within `timeout_ms`.
+/// Returns `.None` on clean EOF once all buffered data has been yielded.
+pub fn DriverProcess.read_line_within(mut p: DriverProcess, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Clock }
+    fails { DriverError }
+{
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = timeout_ms * NS_PER_MS
+    let deadline_ns = start_ns + budget_ns
+
+    loop {
+        if take_buffered_line(mut p.stdout_buf) is .Some(line) {
+            return .Some(line)
+        }
+        if p.stdout_eof {
+            if p.stdout_buf.is_empty() {
+                return .None
+            }
+            let tail = drain_buf_as_line(mut p.stdout_buf)?
+            return .Some(tail)
+        }
+        if p.stdout_buf.len() > MAX_NDJSON_LINE_BYTES {
+            fail .Protocol { detail: "NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} bytes" }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if timeout_ms > 0u64 && now_ns >= deadline_ns {
+            fail .TimedOut { detail: "timed out waiting for driver stdout line" }
+        }
+        let rem_ns = if timeout_ms == 0u64 {
+            10_000_000u64
+        } else {
+            deadline_ns - now_ns
+        }
+
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        match try p.child.read_stdout_within(mut chunk, rem_ns) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    p.stdout_eof = true
+                } else {
+                    p.stdout_buf.push_bytes(chunk.view_of()[0..n])
+                }
+            }
+            .Err(e) => {
+                if e.kind == .TimedOut {
+                    fail .TimedOut { detail: "timed out reading driver stdout" }
+                }
+                if e.kind == .WouldBlock {
+                    continue
+                }
+                fail .Io { detail: "stdout read failed: ${io_error_detail(e)}" }
+            }
+        }
+    }
+}
+
+priv fn drain_stderr_tail(mut child: std.sys.IoChild, mut tail: std.bytes.Bytes) -> () {
+    let chunk = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0..32u64 {
+        chunk.clear()
+        match try child.read_stderr_within(mut chunk, 15_000_000u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if tail.len() < MAX_STDERR_TAIL_BYTES {
+                    let avail = MAX_STDERR_TAIL_BYTES - tail.len()
+                    let take = if n < avail { n } else { avail }
+                    tail.push_bytes(chunk.view_of()[0..take])
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn DriverProcess.finish(move p: DriverProcess) -> DriverExit
+    needs { std.sys.Process }
+    fails { DriverError }
+{
+    let DriverProcess { child, pgid, identity, stdout_buf, stdout_eof, stderr_tail } = move p
+    let _ = pgid
+    let _ = identity
+    let _ = stdout_buf
+    let _ = stdout_eof
+    drain_stderr_tail(mut child, mut stderr_tail)
+    let exit = match try child.wait() {
+        .Ok(ex) => ex
+        .Err(e) => fail .Io { detail: "wait failed: ${io_error_detail(e)}" }
+    }
+    let stderr_str = (try std.text.from_utf8_slice(stderr_tail.view_of())).ok() ?? ""
+    match exit {
+        .Code { code } => DriverExit { code: code.to_i32(), signaled: false, stderr: stderr_str }
+        .Signal { number } => DriverExit { code: 128 + number.to_i32(), signaled: true, stderr: stderr_str }
+        .Unknown => DriverExit { code: -1, signaled: false, stderr: stderr_str }
+    }
+}
+
+/// Escalating process-group termination:
+/// `killpg(pgid, SIGTERM)` -> wait `grace_ms` -> `killpg(pgid, SIGKILL)` -> reap child.
+/// Always sweeps `killpg(pgid, SIGKILL)` so grandchildren that linger after the direct
+/// child exits cannot survive in the process group.
+pub fn DriverProcess.abort(move p: DriverProcess, grace_ms: u64) -> ()
+    needs { std.sys.Process, marrow.sys.PiSysFfi }
+{
+    let DriverProcess { child, pgid, identity, stdout_buf, stdout_eof, stderr_tail } = move p
+    let _ = identity
+    let _ = stdout_buf
+    let _ = stdout_eof
+    let _ = stderr_tail
+    child.close_stdin()
+    if pgid > 0u32 {
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+        if grace_ms > 0u64 {
+            let _ = (try child.wait_within(grace_ms * NS_PER_MS)).ok()
+        }
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+    }
+    child.abort()
+}
+
+priv fn take_buffered_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let view = buf.view_of()
+    let nl_pos: Option<u64> = .None
+    for i in 0..view.len() {
+        if view[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = nl_pos else { return .None }
+    let end = if pos > 0u64 && view[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+    let line = (try std.text.from_utf8_slice(view[0..end])).ok() ?? ""
+    let rest_start = pos + 1u64
+    let rest_len = view.len() - rest_start
+    let next = std.bytes.Bytes.with_capacity(if rest_len > 256u64 { rest_len } else { 256u64 })
+    if rest_len > 0u64 {
+        next.push_bytes(view[rest_start..view.len()])
+    }
+    buf.clear()
+    if !next.is_empty() {
+        buf.push_bytes(next.view_of())
+    }
+    .Some(line)
+}
+
+priv fn drain_buf_as_line(mut buf: std.bytes.Bytes) -> str fails { DriverError } {
+    let view = buf.view_of()
+    let end = if view.len() > 0u64 && view[view.len() - 1u64] == 13u8 {
+        view.len() - 1u64
+    } else {
+        view.len()
+    }
+    let line = match try std.text.from_utf8_slice(view[0..end]) {
+        .Ok(s) => s
+        .Err(_) => fail .Protocol { detail: "driver emitted invalid UTF-8 on stdout" }
+    }
+    buf.clear()
+    line
+}
+
+priv fn io_error_detail(e: std.sys.IoError) -> str {
+    let kind_s = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .Other { code } => "errno $code"
+        .NotEmpty => "not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected eof"
+        .WouldBlock => "would block"
+        .NotPermitted => "not permitted"
+    }
+    if e.path.is_empty() { kind_s } else { "$kind_s (${e.path})" }
+}

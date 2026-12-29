@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Permanent end-to-end live binary behavioral parity verification suite for
-# `pi-blood` and `roamd`.
+# `mito` and `ribod`.
 #
 # Safety:
 # - Operates strictly inside a disposable `mktemp -d` directory with isolated
@@ -15,25 +15,25 @@ BLOOD_DB_ARGS=()
 if [[ -n "${BLOOD_PARITY_DB:-}" ]]; then
     BLOOD_DB_ARGS=(--db "$BLOOD_PARITY_DB")
 fi
-TMP="$(mktemp -d /tmp/bloodpie-parity-XXXXXX)"
+TMP="$(mktemp -d /tmp/marrow-parity-XXXXXX)"
 cleanup() {
     rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-PI_BIN="${PI_BLOOD_BIN:-}"
-ROAMD_BIN_PATH="${ROAMD_BIN:-}"
+PI_BIN="${MITO_BIN:-${PI_BLOOD_BIN:-}}"
+ROAMD_BIN_PATH="${RIBOD_BIN:-${ROAMD_BIN:-}}"
 
 if [[ -z "$PI_BIN" || ! -x "$PI_BIN" ]]; then
-    echo "[PARITY] Building pi-blood..."
-    PI_BIN="$TMP/pi-blood"
-    (cd "$ROOT" && blood "${BLOOD_DB_ARGS[@]}" build --dev pkg/pi_cli -o "$PI_BIN")
+    echo "[PARITY] Building mito..."
+    PI_BIN="$TMP/mito"
+    (cd "$ROOT" && blood "${BLOOD_DB_ARGS[@]}" build --dev pkg/mito -o "$PI_BIN")
 fi
 
 if [[ -z "$ROAMD_BIN_PATH" || ! -x "$ROAMD_BIN_PATH" ]]; then
-    echo "[PARITY] Building roamd..."
-    ROAMD_BIN_PATH="$TMP/roamd"
-    (cd "$ROOT" && blood "${BLOOD_DB_ARGS[@]}" build --dev pkg/roam_daemon -o "$ROAMD_BIN_PATH")
+    echo "[PARITY] Building ribod..."
+    ROAMD_BIN_PATH="$TMP/ribod"
+    (cd "$ROOT" && blood "${BLOOD_DB_ARGS[@]}" build --dev pkg/ribod -o "$ROAMD_BIN_PATH")
 fi
 
 python3 - "$PI_BIN" "$ROAMD_BIN_PATH" "$TMP" <<'PY'
@@ -1105,19 +1105,19 @@ def check_pi_global_settings_no_project_leak_w02_p0():
 
 
 CHECKS = [
-    ("pi-blood: P0 --no-tools blocks write", check_pi_no_tools_p0),
-    ("pi-blood: P0 --tools read partial allowlist", check_pi_partial_allowlist_p0),
-    ("pi-blood: P0 untrusted project .pi/mcp.json blocked", check_pi_untrusted_project_mcp_p0),
-    ("pi-blood: P0 --plugin none & enabled=false MCP block", check_pi_plugin_none_and_enabled_false_p0),
-    ("pi-blood: P0 W01 mcp_call_tool rejects hidden/excluded", check_pi_mcp_call_tool_policy_w01_p0),
-    ("pi-blood: P0 W02 Ctrl+T never leaks project settings", check_pi_global_settings_no_project_leak_w02_p0),
-    ("pi-blood: P1 bogus --model strictly rejected", check_pi_bogus_model_rejected),
-    ("pi-blood: P1 all 33 RPC cmds + live abort (<200ms)", check_pi_all_33_rpc_and_live_abort),
-    ("pi-blood: P1 session persistence & model/thinking restore", check_pi_session_persistence_and_restore),
-    ("pi-blood: P1 --durable WAL crash/replay recovery", check_pi_durable_crash_replay),
-    ("roamd:    P1 start/status/list/stop + umask 002 & 077", check_roamd_lifecycle_and_umasks),
-    ("roamd:    P1 Wire v6 chord.sock Place/Chat/Stream/Abort", check_roamd_chord_wire_place_chat_abort),
-    ("roamd:    P0 Embedded SPA + WebSocket /chord Wire v6", check_roamd_spa_ws_wire_v6),
+    ("mito:  P0 --no-tools blocks write", check_pi_no_tools_p0),
+    ("mito:  P0 --tools read partial allowlist", check_pi_partial_allowlist_p0),
+    ("mito:  P0 untrusted project .pi/mcp.json blocked", check_pi_untrusted_project_mcp_p0),
+    ("mito:  P0 --plugin none & enabled=false MCP block", check_pi_plugin_none_and_enabled_false_p0),
+    ("mito:  P0 W01 mcp_call_tool rejects hidden/excluded", check_pi_mcp_call_tool_policy_w01_p0),
+    ("mito:  P0 W02 Ctrl+T never leaks project settings", check_pi_global_settings_no_project_leak_w02_p0),
+    ("mito:  P1 bogus --model strictly rejected", check_pi_bogus_model_rejected),
+    ("mito:  P1 all 33 RPC cmds + live abort (<200ms)", check_pi_all_33_rpc_and_live_abort),
+    ("mito:  P1 session persistence & model/thinking restore", check_pi_session_persistence_and_restore),
+    ("mito:  P1 --durable WAL crash/replay recovery", check_pi_durable_crash_replay),
+    ("ribod: P1 start/status/list/stop + umask 002 & 077", check_roamd_lifecycle_and_umasks),
+    ("ribod: P1 Wire v6 chord.sock Place/Chat/Stream/Abort", check_roamd_chord_wire_place_chat_abort),
+    ("ribod: P0 Embedded SPA + WebSocket /chord Wire v6", check_roamd_spa_ws_wire_v6),
 ]
 
 passed = 0

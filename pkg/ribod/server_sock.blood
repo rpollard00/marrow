@@ -1,0 +1,610 @@
+/// `server.sock` JSON-line CommandChannel server and client helpers matching
+/// `pkg/ribo_client/local_socket.blood` (`status`, `sign-in-link`, `owner-link`, `places`,
+/// `things`, `radius-status`, `stop`) with strict `SO_PEERCRED` UID enforcement.
+namespace marrow.ribod
+
+pub const MAX_SERVER_SOCK_LINE_BYTES: u64 = 1_048_576u64
+
+@derive(Eq, Show)
+pub struct RadiusLiveStatus {
+    pub enabled: bool = false
+    pub server_id: Option<str> = .None
+    pub gateway_url: Option<str> = .None
+    pub connected: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ServerSockResponse {
+    pub json_line: str
+    pub should_stop: bool
+    pub broadcasts: Vec<ContractBroadcast> = []
+    pub start_chat: Option<ChatSendRequest> = .None
+}
+
+priv fn decode_json_string_cursor(c: std.json.Cursor) -> Option<str> {
+    let ds = marrow.ribo_core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn extract_command_args(cur: std.json.Cursor) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let k = (try cur.kind()).ok() ?? return out
+    if k != .Object { return out }
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? return out) is .Some(f) {
+        let key = f.key_str() ?? continue
+        if decode_json_string_cursor(f.value) is .Some(val) {
+            out.push((key, val))
+        }
+    }
+    out
+}
+
+priv fn find_arg(args: [(str, str)], key: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i].0 == key {
+            return .Some(args[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn build_owner_link_url(port: u16, wire_token: str) -> str {
+    "http://127.0.0.1:$port/_pi-roam/sign-in/owner/#$wire_token"
+}
+
+priv fn encode_places_answer(places: [marrow.ribo_things.Place]) -> str {
+    let vals: Vec<std.json.Value> = Vec.with_capacity(places.len())
+    for i in 0..places.len() {
+        vals.push(places[i].to_json())
+    }
+    let ks: Vec<str> = ["kind", "value"]
+    let vs: Vec<std.json.Value> = [
+        .Str { value: "answer" },
+        .List { items: move vals.items },
+    ]
+    let obj: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    let line = obj.encode()
+    line.push("\n")
+    line
+}
+
+priv fn encode_things_answer(things: [marrow.ribo_things.Thing]) -> str {
+    let vals: Vec<std.json.Value> = Vec.with_capacity(things.len())
+    for i in 0..things.len() {
+        vals.push(things[i].to_json())
+    }
+    let ks: Vec<str> = ["kind", "value"]
+    let vs: Vec<std.json.Value> = [
+        .Str { value: "answer" },
+        .List { items: move vals.items },
+    ]
+    let obj: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    let line = obj.encode()
+    line.push("\n")
+    line
+}
+
+/// Dispatches a single JSON-line request received on `server.sock`.
+/// Matches `marrow.ribo_client.CommandChannel` wire format byte-for-byte:
+/// - `{"kind":"status"}` -> `{"kind":"running","port":...,"pid":...,"commitSeq":...,"places":...,"things":...}`
+/// - `{"kind":"command","name":"sign-in-link"|"owner-link"}` -> real 10-min single-use owner link via `roam_auth`
+/// - `{"kind":"command","name":"places"}` -> JSON array of live Places
+/// - `{"kind":"command","name":"things","args":{"placeId":"..."}}` -> JSON array of live Things
+/// - `{"kind":"command","name":"radius-status"}` -> Radius server status
+/// - `{"kind":"command","name":"chat.send"|"conversation.prompt","args":{...}}` -> live durable agent turn
+/// - `{"kind":"command","name":"stop"}` -> acknowledges stop and requests graceful daemon shutdown
+pub fn dispatch_server_sock_command(
+    raw_line: str,
+    mut store: marrow.ribo_chord.ChordStore,
+    db_path: str,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    mut thread_orch: marrow.mito_threads.ThreadOrchestrator,
+    home_dir: str,
+    data_dir: str,
+    mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
+    mut agent_cfg: AgentRuntimeConfig,
+    port: u16,
+    pid: i32,
+    radius_status: RadiusLiveStatus,
+    now_ms: i64,
+    async_chat: bool = false
+) -> ServerSockResponse
+    needs {
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return ServerSockResponse { json_line: "{\"kind\":\"unknown\"}\n", should_stop: false }
+    }
+
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes)
+    let kind_val = (try cur.kind()).ok() ?? .Null
+    if kind_val != .Object {
+        return ServerSockResponse { json_line: "{\"kind\":\"unknown\"}\n", should_stop: false }
+    }
+
+    let iter = cur
+    let req_kind: Option<str> = .None
+    let cmd_name: Option<str> = .None
+    let cmd_args: Vec<(str, str)> = []
+    let raw_args_json: Option<str> = .None
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let key = f.key_str() ?? continue
+        if key == "kind" {
+            req_kind = decode_json_string_cursor(f.value)
+        } else if key == "name" {
+            cmd_name = decode_json_string_cursor(f.value)
+        } else if key == "args" {
+            if (try f.value.raw()).ok() is .Some(rb) {
+                raw_args_json = (try std.text.from_utf8_slice(rb)).ok()
+            }
+            cmd_args = extract_command_args(f.value)
+        }
+    }
+
+    let kind_s = req_kind ?? ""
+    let effective_cmd: str = if kind_s == "status" {
+        "status"
+    } else if kind_s == "command" {
+        cmd_name ?? ""
+    } else if kind_s == "stop"
+        || kind_s == "places"
+        || kind_s == "things"
+        || kind_s == "sign-in-link"
+        || kind_s == "owner-link"
+        || kind_s == "chat.send"
+        || kind_s == "conversation.prompt"
+        || kind_s == "models.list"
+        || kind_s == "model.set"
+        || kind_s == "models.set"
+        || is_t3_or_mcp_method(kind_s)
+    {
+        kind_s
+    } else {
+        ""
+    }
+
+    if effective_cmd == "status" {
+        let places_count = match try marrow.ribo_things.list_places(store, false) {
+            .Ok(ps) => ps.len()
+            .Err(_) => 0u64
+        }
+        let things_count = match try marrow.ribo_things.list_things(store, false) {
+            .Ok(ts) => ts.len()
+            .Err(_) => 0u64
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "running")
+            w.field_u64("port", port.to_u64())
+            w.field_i64("pid", pid.to_i64())
+            w.field_i64("commitSeq", store.last_seq)
+            w.field_u64("places", places_count)
+            w.field_u64("things", things_count)
+        }
+        let line = w.finish()
+        line.push("\n")
+        return ServerSockResponse { json_line: line, should_stop: false }
+    }
+
+    if effective_cmd == "sign-in-link" || effective_cmd == "owner-link" {
+        match try marrow.ribo_auth.mint_owner_link(store.db, "owner", "Owner", now_ms) {
+            .Ok(minted) => {
+                let url = build_owner_link_url(port, minted.wire_token)
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "answer")
+                    w.field_str("value", url)
+                    w.field_str("token", minted.wire_token)
+                    w.field_str("linkId", minted.link_id)
+                    w.field_i64("expiresAt", minted.expires_at)
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "mint_owner_link failed: $e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if effective_cmd == "places" {
+        match try marrow.ribo_things.list_places(store, false) {
+            .Ok(places) => {
+                return ServerSockResponse {
+                    json_line: encode_places_answer(places.view_of()),
+                    should_stop: false,
+                }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "list_places failed: $e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if effective_cmd == "things" {
+        let res = match find_arg(cmd_args.view_of(), "placeId") {
+            .Some(place_id) => try marrow.ribo_things.list_things_in_place(store, place_id, false)
+            .None => try marrow.ribo_things.list_things(store, false)
+        }
+        match res {
+            .Ok(things) => {
+                return ServerSockResponse {
+                    json_line: encode_things_answer(things.view_of()),
+                    should_stop: false,
+                }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "list_things failed: $e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if effective_cmd == "radius-status" {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "answer")
+            w.field_object("value") { mut w =>
+                match radius_status.server_id {
+                    .Some(sid) => w.field_str("server", sid)
+                    .None => w.field_null("server")
+                }
+                w.field_null("name")
+                w.field_bool("enabled", radius_status.enabled)
+                w.field_bool("connected", radius_status.connected)
+            }
+        }
+        let line = w.finish()
+        line.push("\n")
+        return ServerSockResponse { json_line: line, should_stop: false }
+    }
+
+    if effective_cmd == "radius-pis" {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "answer")
+            w.field_object("value") { mut w =>
+                if !radius_status.enabled {
+                    w.field_str("kind", "notEnabled")
+                } else {
+                    w.field_str("kind", "pis")
+                    w.field_str("gateway", radius_status.gateway_url ?? "")
+                    w.field_object("organization") { mut w =>
+                        w.field_str("id", "local")
+                        w.field_str("name", "Local")
+                    }
+                    w.field_array("pis") { mut w =>
+                        if radius_status.server_id is .Some(sid) && !sid.is_empty() {
+                            w.object { mut w =>
+                                w.field_str("server", sid)
+                                w.field_str("status", if radius_status.connected { "running" } else { "starting" })
+                                w.field_bool("hostBridge", true)
+                                w.field_bool("shared", false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let line = w.finish()
+        line.push("\n")
+        return ServerSockResponse { json_line: line, should_stop: false }
+    }
+
+    if effective_cmd == "models.list" {
+        let res_json = encode_models_list_json(home_dir, data_dir, agent_cfg)
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "answer")
+            if (try w.field_raw("value", res_json)).is_err() {
+                w.field_str("value", res_json)
+            }
+        }
+        let line = w.finish()
+        line.push("\n")
+        return ServerSockResponse { json_line: line, should_stop: false }
+    }
+
+    if effective_cmd == "model.set" || effective_cmd == "models.set" {
+        let args_body = raw_args_json ?? trimmed
+        let req_model = json_opt_str_field(args_body, "model") ?? (json_opt_str_field(args_body, "id") ?? "")
+        let req_provider = json_opt_str_field(args_body, "provider")
+        let req_thinking: Option<str> = match json_opt_str_field(args_body, "thinkingLevel") {
+            .Some(v) => .Some(v)
+            .None => match json_opt_str_field(args_body, "thinking_level") {
+                .Some(v) => .Some(v)
+                .None => json_opt_str_field(args_body, "thinking")
+            }
+        }
+        match try validate_and_apply_model_set(home_dir, data_dir, mut agent_cfg, req_model, req_provider, req_thinking) {
+            .Ok(chosen) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "answer")
+                    w.field_object("value") { mut w =>
+                        w.field_bool("ok", true)
+                        w.field_str("model", chosen.id)
+                        w.field_str("provider", chosen.provider)
+                        w.field_str("baseUrl", chosen.base_url)
+                        w.field_str("thinkingLevel", agent_cfg.thinking_level)
+                    }
+                }
+                let line = w.finish()
+                line.push("\n")
+                let snap_m = encode_models_list_json(home_dir, data_dir, agent_cfg)
+                return ServerSockResponse {
+                    json_line: line,
+                    should_stop: false,
+                    broadcasts: [ContractBroadcast { contract_type: "models", ops_json: snap_m }],
+                }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "$e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if effective_cmd == "chat.send" || effective_cmd == "conversation.prompt" {
+        let args_body = raw_args_json ?? trimmed
+        let chat_req = match try parse_chat_send_json(args_body, "owner") {
+            .Ok(r) => r
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "$e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+        chat_req.thing_id = sanitize_chat_thing_id(store, chat_req.thing_id)
+        if async_chat {
+            return ServerSockResponse {
+                json_line: "",
+                should_stop: false,
+                broadcasts: [],
+                start_chat: .Some(chat_req),
+            }
+        }
+        let turn_res: Result<ChatSendResult, DaemonError> = match try run_chat_with_sqlite(
+            db_path,
+            chat_req,
+            agent_cfg,
+            mut store,
+            mut coord,
+            now_ms
+        ) {
+            .Ok(inner) => inner
+            .Err(se) => .Err(.Durable { err: se })
+        }
+        match turn_res {
+            .Ok(res) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "answer")
+                    w.field_object("value") { mut w =>
+                        w.field_bool("ok", true)
+                        w.field_u64("conversationId", res.conversation_id)
+                        w.field_str("thingId", res.thing_id)
+                        w.field_u64("taskId", res.task_id)
+                        w.field_str("assistantText", res.assistant_text)
+                        w.field_u64("toolCallsRun", res.tool_calls_run)
+                        w.field_u64("turns", res.turns.to_u64())
+                        w.field_u64("commitSeq", res.commit_seq)
+                    }
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse {
+                    json_line: line,
+                    should_stop: false,
+                    broadcasts: [
+                        ContractBroadcast { contract_type: "things", ops_json: res.thing_delta_wire_json.clone() },
+                        ContractBroadcast { contract_type: "chat", ops_json: res.thing_delta_wire_json },
+                    ],
+                }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "chat.send failed: $e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if is_t3_or_mcp_method(effective_cmd) {
+        let args_body = raw_args_json ?? trimmed
+        match try dispatch_t3_or_mcp_method(
+            effective_cmd,
+            args_body,
+            store,
+            mut thread_orch,
+            home_dir,
+            mut mcp_servers
+        ) {
+            .Ok(res_json) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "answer")
+                    if (try w.field_raw("value", res_json)).is_err() {
+                        w.field_str("value", res_json)
+                    }
+                }
+                let line = w.finish()
+                line.push("\n")
+                let bcasts: Vec<ContractBroadcast> = []
+                if effective_cmd.starts_with("thread.") && effective_cmd != "thread.list" && effective_cmd != "thread.read" {
+                    let tsnap = snapshot_threads_json(thread_orch)
+                    bcasts.push(ContractBroadcast { contract_type: "threads", ops_json: tsnap })
+                } else if effective_cmd == "environment.link" || effective_cmd == "environment.unlink" {
+                    let esnap = snapshot_environments_json(thread_orch)
+                    bcasts.push(ContractBroadcast { contract_type: "environments", ops_json: esnap })
+                }
+                return ServerSockResponse { json_line: line, should_stop: false, broadcasts: bcasts }
+            }
+            .Err(e) => {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("kind", "error")
+                    w.field_str("error", "$effective_cmd failed: $e")
+                }
+                let line = w.finish()
+                line.push("\n")
+                return ServerSockResponse { json_line: line, should_stop: false }
+            }
+        }
+    }
+
+    if effective_cmd == "stop" {
+        return ServerSockResponse {
+            json_line: "{\"kind\":\"answer\",\"value\":true}\n",
+            should_stop: true,
+        }
+    }
+
+    ServerSockResponse {
+        json_line: "{\"kind\":\"unknown\"}\n",
+        should_stop: false,
+    }
+}
+
+/// Accepts one connection on `server.sock`, rejecting any peer whose `SO_PEERCRED` UID
+/// does not strictly match `expected_uid` (`DaemonError.PeerCredMismatch`).
+pub fn accept_server_sock_peercred(listen_fd: i32, expected_uid: u32) -> Option<(i32, u32, i32)>
+    needs { RoamNetFfi }
+    fails { DaemonError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let rc = RoamNetFfi.unix_accept_peercred(
+        listen_fd,
+        expected_uid,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        let code = net_errno(rc)
+        if code == ERRNO_EAGAIN { return .None }
+        if code == ERRNO_EACCES { fail .PeerCredMismatch }
+        fail .Io { msg: "server.sock accept failed (errno $code)" }
+    }
+    .Some((out_fd[0], out_uid[0], out_pid[0]))
+}
+
+/// Client helper: connects to `server.sock` verifying `SO_PEERCRED` UID == `expected_uid`,
+/// sends a JSON line, and reads the newline-terminated JSON response.
+pub fn server_sock_exchange(
+    sock_path: str,
+    request_json: str,
+    expected_uid: u32,
+    timeout_ms: i32
+) -> str
+    needs { RoamNetFfi }
+    fails { DaemonError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let rc = RoamNetFfi.unix_connect(
+        std.bytes.of_str(sock_path).view_of(),
+        expected_uid,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        let code = net_errno(rc)
+        if code == ERRNO_EACCES { fail .PeerCredMismatch }
+        fail .Io { msg: "connect $sock_path failed (errno $code)" }
+    }
+    let fd = out_fd[0]
+    defer RoamNetFfi.close(fd)
+
+    let line = request_json.clone()
+    if !line.ends_with("\n") {
+        line.push("\n")
+    }
+    match write_socket_all(fd, std.bytes.of_str(line).view_of(), timeout_ms) {
+        .Ok(()) => {}
+        .Err(code) => fail .Io { msg: "server.sock write failed (errno $code)" }
+    }
+
+    let acc = std.bytes.Bytes.with_capacity(512u64)
+    loop () {
+        match read_socket_timed(fd, 4096u64, timeout_ms) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                let found_nl = for i in 0..chunk.len() {
+                    if chunk[i] == 10u8 {
+                        break true
+                    }
+                    acc.push_byte(chunk[i])
+                    if acc.len() > MAX_SERVER_SOCK_LINE_BYTES {
+                        fail .Protocol { msg: "server.sock response exceeds max line size" }
+                    }
+                } else {
+                    false
+                }
+                if found_nl { break }
+                continue()
+            }
+            .Err(code) => fail .Io { msg: "server.sock read failed (errno $code)" }
+        }
+    }
+
+    match try acc.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .Protocol { msg: "server.sock returned invalid UTF-8" }
+    }
+}

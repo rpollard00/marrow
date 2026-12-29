@@ -1,0 +1,1448 @@
+/// Entry point for `pi-blood` (`marrow.mito.main`):
+/// Wires OpenSSL TLS (`marrow.sys.OpenSslTls`), DNS (`http.DnsLookup`),
+/// live-observed cancellable streaming HTTP transport, P0-enforced `LocalToolRunnerAdapter`
+/// + MCP (`mcp__<server>__<tool>`) + QuickJS-NG `codemode` (`tools.*`), durable SQLite WAL
+/// persistence with full replay, `SessionEngine`, external CLI drivers (`agy`/`codex`),
+/// async non-blocking `--mode rpc`, and full 1:1 `pi 1.12.0` interactive TUI.
+namespace marrow.mito
+
+/// Adapts `marrow.mito_tools.ToolExecutor` + `ExtendedToolDispatch` to `marrow.mito_core.ToolRunner`.
+pub layer LocalToolRunnerAdapter(
+    cwd: str,
+    timeout_ms: u64
+): marrow.mito_core.ToolRunner
+    needs { marrow.mito_tools.ToolExecutor, ExtendedToolDispatch }
+{
+    fn execute(name: str, args_json: str) -> marrow.mito_core.ToolDispatchResult {
+        if ExtendedToolDispatch.try_execute(name, args_json) is .Some(res) {
+            return res
+        }
+        let outcome = marrow.mito_tools.ToolExecutor.execute(name, args_json, cwd, timeout_ms)
+        marrow.mito_core.ToolDispatchResult {
+            content: outcome.content,
+            is_error: outcome.is_error,
+        }
+    }
+}
+
+/// P0-enforced `ToolRunner` adapter rejecting any tool outside `allowed_tools` before dispatch.
+pub layer GuardedLocalToolRunnerAdapter(
+    cwd: str,
+    timeout_ms: u64,
+    allowed_tools: Option<Vec<str>>
+): marrow.mito_core.ToolRunner
+    needs { marrow.mito_tools.ToolExecutor, ExtendedToolDispatch }
+{
+    fn execute(name: str, args_json: str) -> marrow.mito_core.ToolDispatchResult {
+        if !tool_name_allowed_opt(allowed_tools, name) {
+            return marrow.mito_core.ToolDispatchResult {
+                content: [.Text { text: "Tool $name not found" }],
+                is_error: true,
+            }
+        }
+        if ExtendedToolDispatch.try_execute(name, args_json) is .Some(res) {
+            return res
+        }
+        let outcome = marrow.mito_tools.ToolExecutor.execute(name, args_json, cwd, timeout_ms)
+        marrow.mito_core.ToolDispatchResult {
+            content: outcome.content,
+            is_error: outcome.is_error,
+        }
+    }
+}
+
+priv fn write_stdout_line(text: str) -> () needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    let _ = (try std.sys.Stdio.write_out_or_broken_pipe(out.view_of())).ok()
+}
+
+priv fn write_stdout_str(text: str) -> () needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let _ = (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())).ok()
+}
+
+priv fn now_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn is_fd_tty(raw_fd: i32) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(raw_fd)
+}
+
+// ============================================================================
+// Live Real-Time Streaming Observers (`-p`, `--mode json`, `--mode rpc`, `--mode tui`)
+// ============================================================================
+
+/// Tracks incremental stdout emission state during live `-p` text streaming.
+@derive(Copy)
+pub struct LiveTextState {
+    pub wrote_any: bool = false
+    pub ends_with_nl: bool = false
+}
+
+/// Streams text deltas directly to stdout with 0 ms buffering lag and forwards
+/// every event to `DurableSink`.
+pub layer LiveTextObserver(
+    state: std.sync.Shared<std.sync.Mutex<LiveTextState>>
+): marrow.mito_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        if ev is .MessageUpdate { event, .. } {
+            if event is .TextDelta { delta, .. } && !delta.is_empty() {
+                write_stdout_str(delta)
+                state.with_mutex { mut s =>
+                    s.wrote_any = true
+                    s.ends_with_nl = delta.ends_with("\n")
+                }
+            }
+        }
+    }
+}
+
+/// Immediately flushes every `SessionEvent` as a `partial`-stripped NDJSON line to stdout
+/// and forwards every event to `DurableSink` (used by `--mode json` and `--mode rpc`).
+pub layer LiveJsonObserver: marrow.mito_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        if should_emit_session_event_json(ev) {
+            write_stdout_line(encode_session_event_json(ev))
+        }
+    }
+}
+
+priv fn apply_single_session_event_to_tui(
+    mut st: marrow.mito_tui.TuiState,
+    ev: marrow.mito_core.SessionEvent
+) -> bool {
+    match ev {
+        .MessageUpdate { event, .. } => {
+            st.apply_ai_event(event)
+            true
+        }
+        .ToolExecutionStart { .. } => {
+            st.status = .RunningTool
+            true
+        }
+        .ToolExecutionEnd { tool_call_id, tool_name, result } => {
+            let parts: Vec<str> = []
+            for b in result.content {
+                if b is .Text { text, .. } { parts.push(text.clone()) }
+            }
+            let out_txt = marrow.mito_ai.join_strs(parts, "")
+            if tool_name == "edit" {
+                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
+            } else {
+                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
+            }
+            true
+        }
+        .TurnEnd { message, .. } => {
+            st.usage.input = st.usage.input + message.usage.input
+            st.usage.output = st.usage.output + message.usage.output
+            st.usage.cache_read = st.usage.cache_read + message.usage.cache_read
+            st.usage.cache_write = st.usage.cache_write + message.usage.cache_write
+            st.usage.total_tokens = st.usage.total_tokens + message.usage.total_tokens
+            st.usage.cost.total = st.usage.cost.total + message.usage.cost.total
+            true
+        }
+        .CompactionEnd { summary, .. } => {
+            st.push_notice("Compacted session: $summary", false)
+            true
+        }
+        .AgentEnd { .. } => {
+            st.status = .Idle
+            true
+        }
+        _ => false
+    }
+}
+
+/// Real-time TUI observer: applies every streaming token delta & tool card update
+/// to `TuiSession` and repaints immediately with 0 ms buffering lag.
+pub layer LiveTuiObserver(
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>
+): marrow.mito_core.SessionObserver
+    needs { std.sys.Stdio, DurableSink }
+{
+    fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+        let bytes_to_write: Vec<u8> = tui_box.with_mutex { mut sess =>
+            if apply_single_session_event_to_tui(mut sess.state, ev) {
+                let _ = sess.paint()
+                if !sess.out_buf.is_empty() {
+                    let out: Vec<u8> = []
+                    let v = sess.out_buf.view_of()
+                    for i in 0..v.len() { out.push(v[i]) }
+                    out
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+        }
+        if !bytes_to_write.is_empty() {
+            let _ = (try std.sys.Stdio.write_out(bytes_to_write[0..bytes_to_write.len()])).ok()
+        }
+    }
+}
+
+priv fn parse_model_slash_arg(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let slash_opt: Option<u64> = try trimmed.find("/")
+    match slash_opt {
+        .Some(idx) if idx > 0u64 && idx + 1u64 < trimmed.len() => {
+            (trimmed[0u64..idx].clone(), trimmed[idx + 1u64..trimmed.len()].clone())
+        }
+        _ => ("", trimmed)
+    }
+}
+
+priv fn paint_tui_box(
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>
+) -> () needs { std.sys.Stdio } {
+    let bytes: Vec<u8> = tui_box.with_mutex { mut sess =>
+        let _ = sess.paint()
+        if !sess.out_buf.is_empty() {
+            let out: Vec<u8> = []
+            let v = sess.out_buf.view_of()
+            for i in 0..v.len() { out.push(v[i]) }
+            out
+        } else {
+            []
+        }
+    }
+    if !bytes.is_empty() {
+        let _ = (try std.sys.Stdio.write_out(bytes[0..bytes.len()])).ok()
+    }
+}
+
+// ============================================================================
+// External CLI Drivers (`agy` / `codex`)
+// ============================================================================
+
+priv fn format_driver_error(err: marrow.mito_drivers.DriverError) -> str {
+    match err {
+        .SpawnFailed { program, detail } => "failed to spawn '$program': $detail"
+        .Io { detail } => "driver I/O error: $detail"
+        .Protocol { detail } => "driver protocol error: $detail"
+        .Json { detail } => "driver JSON error: $detail"
+        .ProcessExit { code, stderr } => {
+            if stderr.is_empty() { "driver exited with code $code" } else { "driver exited with code $code: $stderr" }
+        }
+        .TimedOut { detail } => "driver timed out: $detail"
+        .Aborted => "driver aborted"
+    }
+}
+
+priv fn find_saved_driver_resume_id(
+    store: marrow.mito_core.SessionStore,
+    kind: marrow.mito_drivers.DriverKind
+) -> Option<str> {
+    let idx = store.entries.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if store.entries[idx].payload is .Custom { custom_type, data_json } {
+            if custom_type == marrow.mito_drivers.DRIVER_STATE_CUSTOM_TYPE {
+                if (try marrow.mito_drivers.DriverStateRecord.from_json(data_json)) is .Ok(rec) {
+                    if rec.driver == kind && rec.remote_session_id is .Some(sid) {
+                        return .Some(sid)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn emit_driver_events(
+    events: Vec<marrow.mito_drivers.DriverEvent>,
+    mode: OutputMode
+) -> str needs { std.sys.Stdio } {
+    let text_acc = std.bytes.Bytes.new()
+    for ev in events {
+        if mode == .Json {
+            write_stdout_line(encode_driver_event_json(ev))
+        } else if ev is .TextDelta { delta } {
+            text_acc.push_str(delta)
+        }
+    }
+    let collected = (try std.text.from_utf8_slice(text_acc.view_of())).ok() ?? ""
+    if mode == .Text && !collected.is_empty() {
+        write_stdout_line(collected)
+    }
+    collected
+}
+
+pub fn run_external_driver_with_agy_captured(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: marrow.mito_core.SessionEngine,
+    prompt: str,
+    cwd: str,
+    timestamp: str,
+    mcp_specs: Vec<marrow.mito_drivers.McpServerSpec>,
+    agy_spec: Option<marrow.mito_drivers.AgyBinarySpec>,
+    suppress_stdio: bool
+) -> (u8, Option<str>)
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        marrow.sys.PiSysFfi,
+        marrow.mito_core.ToolRunner
+    }
+{
+    let _ = (try eng.store.append(timestamp, .Message {
+        message: .User {
+            msg: marrow.mito_ai.UserMessage { content: [.Text { text: prompt.clone() }] },
+        },
+    })).ok()
+
+    match args.driver {
+        .Codex => {
+            let thread_id = find_saved_driver_resume_id(eng.store, .CodexAppServer)
+            let cfg = marrow.mito_drivers.CodexConfig {
+                cwd: cwd.clone(),
+                model: args.model.clone(),
+                thread_id,
+                runtime_mode: args.runtime_mode,
+                mcp_servers: mcp_specs.clone(),
+            }
+            match try marrow.mito_drivers.CodexAppServerSession.start(cfg) {
+                .Ok(sess) => {
+                    let turn_res = try sess.start_turn(prompt)
+                    if turn_res is .Err(err) {
+                        marrow.mito_drivers.CodexAppServerSession.abort(move sess)
+                        let msg = format_driver_error(err)
+                        if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                        return (1u8, .Some(msg))
+                    }
+                    let all_events: Vec<marrow.mito_drivers.DriverEvent> = []
+                    loop {
+                        let next_res = try sess.next_events()
+                        match next_res {
+                            .Ok(.Some(batch)) => {
+                                let finished = false
+                                for ev in batch {
+                                    match ev {
+                                        .PermissionRequest { request_id, tool_kind, .. } => {
+                                            let approve = match args.runtime_mode {
+                                                .FullAccess => true
+                                                .Auto => true
+                                                .AutoAcceptEdits => {
+                                                    tool_kind == "edit"
+                                                        || tool_kind == "fileChange"
+                                                        || tool_kind == "read"
+                                                        || tool_kind == "search"
+                                                }
+                                                .ApprovalRequired => false
+                                            }
+                                            let dec: marrow.mito_drivers.CodexApprovalDecision = if approve {
+                                                .Accept
+                                            } else {
+                                                .Decline
+                                            }
+                                            let _ = (try sess.respond_approval_decision(request_id, dec)).ok()
+                                        }
+                                        .DynamicToolCall { request_id, tool, arguments_json, .. } => {
+                                            let tres = marrow.mito_core.ToolRunner.execute(tool, arguments_json)
+                                            let parts: Vec<str> = []
+                                            for b in tres.content {
+                                                if b is .Text { text, .. } { parts.push(text.clone()) }
+                                            }
+                                            let body_text = marrow.mito_ai.join_strs(parts, "\n")
+                                            let dyn_res = if tres.is_error {
+                                                marrow.mito_drivers.CodexDynamicToolResult {
+                                                    success: false,
+                                                    error_message: .Some(body_text),
+                                                }
+                                            } else {
+                                                marrow.mito_drivers.CodexDynamicToolResult {
+                                                    success: true,
+                                                    text: .Some(body_text),
+                                                }
+                                            }
+                                            let _ = (try sess.respond_dynamic_tool_call(request_id, dyn_res)).ok()
+                                        }
+                                        .ElicitationRequest { request_id, .. } => {
+                                            let _ = (try sess.respond_elicitation(request_id, .Decline, .None, .None)).ok()
+                                        }
+                                        .TurnFinished { .. } => {
+                                            finished = true
+                                        }
+                                        _ => ()
+                                    }
+                                    all_events.push(ev.clone())
+                                }
+                                if finished { break }
+                            }
+                            .Ok(.None) => break
+                            .Err(err) => {
+                                marrow.mito_drivers.CodexAppServerSession.abort(move sess)
+                                let msg = format_driver_error(err)
+                                if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                                return (1u8, .Some(msg))
+                            }
+                        }
+                    }
+                    let state_rec = sess.state_record()
+                    let _ = (try marrow.mito_drivers.CodexAppServerSession.close(move sess)).ok()
+                    let text = if suppress_stdio {
+                        collect_driver_text(all_events)
+                    } else {
+                        emit_driver_events(all_events, args.mode)
+                    }
+                    let _ = (try eng.store.append(timestamp, .Custom {
+                        custom_type: marrow.mito_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                        data_json: state_rec.to_json(),
+                    })).ok()
+                    if !text.is_empty() {
+                        let _ = (try eng.store.append(timestamp, .Message {
+                            message: .Assistant {
+                                msg: marrow.mito_ai.AssistantMessage {
+                                    content: [.Text { text }],
+                                    provider: "codex-app-server",
+                                    model: target.model.id.clone(),
+                                    stop_reason: .Stop,
+                                },
+                            },
+                        })).ok()
+                    }
+                    (0u8, .None)
+                }
+                .Err(_) => {
+                    let res = try marrow.mito_drivers.CodexDriver.run_exec_collect(cfg, prompt)
+                    match res {
+                        .Ok(run_res) => {
+                            let text = if suppress_stdio {
+                                collect_driver_text(run_res.events)
+                            } else {
+                                emit_driver_events(run_res.events, args.mode)
+                            }
+                            let _ = (try eng.store.append(timestamp, .Custom {
+                                custom_type: marrow.mito_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                                data_json: run_res.state.to_json(),
+                            })).ok()
+                            if !text.is_empty() {
+                                let _ = (try eng.store.append(timestamp, .Message {
+                                    message: .Assistant {
+                                        msg: marrow.mito_ai.AssistantMessage {
+                                            content: [.Text { text }],
+                                            provider: "codex",
+                                            model: target.model.id.clone(),
+                                            stop_reason: .Stop,
+                                        },
+                                    },
+                                })).ok()
+                            }
+                            (0u8, .None)
+                        }
+                        .Err(err) => {
+                            let msg = format_driver_error(err)
+                            if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                            (1u8, .Some(msg))
+                        }
+                    }
+                }
+            }
+        }
+        .Agy => {
+            let resume_id = find_saved_driver_resume_id(eng.store, .AgyAcp)
+            let cfg = match agy_spec {
+                .Some(spec) => marrow.mito_drivers.AgyAcpConfig.from_discovered(spec, cwd)
+                .None => marrow.mito_drivers.AgyAcpConfig { cwd: cwd.clone() }
+            }
+            cfg.resume_id = resume_id
+            cfg.model = args.model.clone()
+            cfg.runtime_mode = args.runtime_mode
+            cfg.mcp_servers = mcp_specs.clone()
+            let sess = match try marrow.mito_drivers.AgyAcpSession.start(cfg) {
+                .Ok(s) => s
+                .Err(err) => {
+                    let msg = format_driver_error(err)
+                    if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                    return (1u8, .Some(msg))
+                }
+            }
+            let send_res = try sess.send_prompt(prompt)
+            if send_res is .Err(err) {
+                marrow.mito_drivers.AgyAcpSession.abort(move sess)
+                let msg = format_driver_error(err)
+                if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                return (1u8, .Some(msg))
+            }
+            let all_events: Vec<marrow.mito_drivers.DriverEvent> = []
+            loop {
+                let next_res = try sess.next_events()
+                match next_res {
+                    .Ok(.Some(batch)) => {
+                        let finished = false
+                        for ev in batch {
+                            if ev is .PermissionRequest { request_id, .. } {
+                                let handled = (try sess.auto_handle_permission(ev.clone(), true)).ok() ?? false
+                                if !handled {
+                                    let _ = (try sess.respond_permission(request_id, .Deny {})).ok()
+                                }
+                            }
+                            if ev is .TurnFinished { .. } {
+                                finished = true
+                            }
+                            all_events.push(ev.clone())
+                        }
+                        if finished { break }
+                    }
+                    .Ok(.None) => break
+                    .Err(err) => {
+                        marrow.mito_drivers.AgyAcpSession.abort(move sess)
+                        let msg = format_driver_error(err)
+                        if !suppress_stdio { std.sys.Stdio.eprintln("pi: $msg") }
+                        return (1u8, .Some(msg))
+                    }
+                }
+            }
+            let state_rec = sess.state_record()
+            let _ = (try marrow.mito_drivers.AgyAcpSession.close(move sess)).ok()
+            let text = if suppress_stdio {
+                collect_driver_text(all_events)
+            } else {
+                emit_driver_events(all_events, args.mode)
+            }
+            let _ = (try eng.store.append(timestamp, .Custom {
+                custom_type: marrow.mito_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                data_json: state_rec.to_json(),
+            })).ok()
+            if !text.is_empty() {
+                let _ = (try eng.store.append(timestamp, .Message {
+                    message: .Assistant {
+                        msg: marrow.mito_ai.AssistantMessage {
+                            content: [.Text { text }],
+                            provider: "agy-acp",
+                            model: target.model.id.clone(),
+                            stop_reason: .Stop,
+                        },
+                    },
+                })).ok()
+            }
+            (0u8, .None)
+        }
+        .Native => (0u8, .None)
+    }
+}
+
+priv fn collect_driver_text(events: Vec<marrow.mito_drivers.DriverEvent>) -> str {
+    let out = ""
+    for ev in events {
+        if ev is .TextDelta { delta } {
+            out.push(delta)
+        }
+    }
+    out
+}
+
+pub fn run_external_driver_with_agy(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: marrow.mito_core.SessionEngine,
+    prompt: str,
+    cwd: str,
+    timestamp: str,
+    mcp_specs: Vec<marrow.mito_drivers.McpServerSpec>,
+    agy_spec: Option<marrow.mito_drivers.AgyBinarySpec>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        marrow.sys.PiSysFfi,
+        marrow.mito_core.ToolRunner
+    }
+{
+    run_external_driver_with_agy_captured(args, target, mut eng, prompt, cwd, timestamp, mcp_specs, agy_spec, false).0
+}
+
+pub fn run_external_driver_captured(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: marrow.mito_core.SessionEngine,
+    prompt: str,
+    cwd: str,
+    timestamp: str,
+    mcp_specs: Vec<marrow.mito_drivers.McpServerSpec>
+) -> (u8, Option<str>)
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        marrow.sys.PiSysFfi,
+        marrow.mito_core.ToolRunner
+    }
+{
+    let agy_spec = marrow.mito_drivers.discover_agy_acp_binary()
+    run_external_driver_with_agy_captured(args, target, mut eng, prompt, cwd, timestamp, mcp_specs, agy_spec, true)
+}
+
+pub fn run_external_driver(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: marrow.mito_core.SessionEngine,
+    prompt: str,
+    cwd: str,
+    timestamp: str,
+    mcp_specs: Vec<marrow.mito_drivers.McpServerSpec>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        marrow.sys.PiSysFfi,
+        marrow.mito_core.ToolRunner
+    }
+{
+    let agy_spec = marrow.mito_drivers.discover_agy_acp_binary()
+    run_external_driver_with_agy_captured(args, target, mut eng, prompt, cwd, timestamp, mcp_specs, agy_spec, false).0
+}
+
+// ============================================================================
+// Mode Dispatch & Startup Wiring
+// ============================================================================
+
+priv struct StartupContext {
+    pub args: CliArgs
+    pub target: ResolvedTarget
+    pub resources: marrow.mito_core.LoadedResources
+    pub extension_commands: Vec<ExtensionCommand>
+    pub cwd: str
+    pub agent_dir: str
+    pub sessions_dir: str
+    pub ts: str
+    pub effective_mode: OutputMode
+    pub effective_prompt: Option<str>
+    pub prompt_images: Vec<marrow.mito_ai.ContentBlock> = []
+    pub project_trusted: bool
+    pub mcp_specs: Vec<marrow.mito_drivers.McpServerSpec>
+    pub allowed_tools: Option<Vec<str>>
+}
+
+priv fn run_mode_dispatch(
+    ctx: StartupContext,
+    mut eng: marrow.mito_core.SessionEngine,
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
+    threads_orch: std.sync.Shared<std.sync.Mutex<marrow.mito_threads.ThreadOrchestrator>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.tasks.Tasks,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_core.ToolRunner,
+        ExtendedToolDispatch,
+        DurableSink
+    }
+{
+    match ctx.effective_mode {
+        .Rpc => {
+            let rpc_sess = RpcSession.with_runtime(
+                eng,
+                ctx.target,
+                ctx.resources,
+                ctx.extension_commands,
+                ctx.cwd,
+                ctx.sessions_dir,
+                ctx.mcp_specs,
+                RpcRuntimeOptions {
+                    no_session: ctx.args.no_session,
+                    mcp_enabled: ctx.args.mcp_plugin_enabled(),
+                    threads_enabled: ctx.args.threads_plugin_enabled(),
+                    driver: ctx.args.driver,
+                    runtime_mode: ctx.args.runtime_mode,
+                }
+            )
+            run_rpc_stdio_async(move rpc_sess, ctx.cwd, ctx.allowed_tools, ctx.args, ctx.target, ext_host)
+        }
+        .Tui => {
+            let tui_target = ResolvedTarget {
+                model: ctx.target.model.clone(),
+                has_model: ctx.target.has_model,
+                api_key: ctx.target.api_key.clone(),
+                catalog: ctx.target.catalog.clone(),
+                auth_creds: ctx.target.auth_creds.clone(),
+                registry: ctx.target.registry.clone(),
+                settings: ctx.target.settings.clone(),
+                scoped_models: ctx.target.scoped_models.clone(),
+                thinking: ctx.target.thinking,
+                warnings: ctx.target.warnings.clone(),
+            }
+            let tui_res = ctx.resources.clone()
+            let tui_opts = TuiLaunchOptions {
+                no_session: ctx.args.no_session,
+                project_trusted: ctx.project_trusted,
+                no_approve: ctx.args.no_approve,
+                mcp_enabled: ctx.args.mcp_plugin_enabled(),
+                threads_enabled: ctx.args.threads_plugin_enabled(),
+                open_resume_on_start: ctx.args.resume_session,
+                no_context_files: ctx.args.no_context_files,
+                no_skills: ctx.args.no_skills,
+                no_prompt_templates: ctx.args.no_prompt_templates,
+                no_extensions: ctx.args.no_extensions,
+                no_themes: ctx.args.no_themes,
+                driver: ctx.args.driver,
+                runtime_mode: ctx.args.runtime_mode,
+                extra_skills: ctx.args.skills.clone(),
+                extra_prompts: ctx.args.prompt_templates.clone(),
+                extra_themes: ctx.args.themes.clone(),
+                mcp_specs: ctx.mcp_specs.clone(),
+                cli_args: ctx.args.clone(),
+            }
+            run_tui_interactive_full(
+                mut eng,
+                mut tui_target,
+                mut tui_res,
+                ctx.extension_commands,
+                ctx.cwd,
+                ctx.agent_dir,
+                ctx.sessions_dir,
+                mut tui_opts,
+                mcp_hub,
+                threads_orch,
+                ext_host,
+                ctx.allowed_tools,
+                ctx.effective_prompt,
+                ctx.prompt_images,
+                ctx.args.use_theme
+            )
+        }
+        .Text | .Json => {
+            let raw_prompt = ctx.effective_prompt ?? ""
+            if raw_prompt.is_empty() && ctx.prompt_images.is_empty() {
+                // N21: Empty `--mode json` still emits the session header line!
+                if ctx.effective_mode == .Json {
+                    write_stdout_line(marrow.mito_core.encode_header_line(eng.store.header))
+                }
+                return 0u8
+            }
+
+            // N05: Execute extension command locally in print mode if matched
+            if try_exec_rpc_extension_command(raw_prompt, ext_host, ctx.cwd) is .Some(ext_res) {
+                return match ext_res {
+                    .Ok(res) => {
+                        for n in res.notifications {
+                            write_stdout_line(n.message)
+                        }
+                        if res.error is .Some(em) && !em.is_empty() {
+                            std.sys.Stdio.eprintln(em)
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    }
+                    .Err(em) => {
+                        std.sys.Stdio.eprintln(em)
+                        1u8
+                    }
+                }
+            }
+
+            // N16: Expand `/<template> args` and `/skill:<name> args` in print & JSON modes!
+            let prompt_text = expand_prompt_template_or_skill(raw_prompt, ctx.resources)
+
+            if ctx.args.driver != .Native {
+                return run_external_driver(ctx.args, ctx.target, mut eng, prompt_text, ctx.cwd, ctx.ts, ctx.mcp_specs)
+            }
+
+            if !ctx.target.has_model {
+                std.sys.Stdio.eprintln("pi: no models available. Configure credentials in auth.json, environment variables, or models.json.")
+                return 1u8
+            }
+
+            if ctx.effective_mode == .Json {
+                // Emit versioned session header first (matching upstream `--mode json`)
+                write_stdout_line(marrow.mito_core.encode_header_line(eng.store.header))
+                provide {
+                    marrow.sys.OpenSslTls,
+                    http.DnsLookup,
+                    LiveJsonObserver,
+                    marrow.mito_core.ForwardAiToSessionObserver,
+                    ImageAttachingHttpTransport(ctx.prompt_images),
+                    marrow.mito_ai.NoopAbortSignal,
+                    marrow.mito_core.NoopQueueSource,
+                    ExtensionEngineHooks(ext_host, ctx.cwd, false)
+                } {
+                    let events: Vec<marrow.mito_core.SessionEvent> = []
+                    match try eng.prompt_live_with_hooks(prompt_text, ctx.ts, mut events) {
+                        .Ok(_) => {
+                            let was_aborted = false
+                            for ev in events {
+                                if ev is .AgentEnd { aborted, .. } { was_aborted = aborted }
+                            }
+                            let ab_str = if was_aborted { "true" } else { "false" }
+                            write_stdout_line("{\"type\":\"agent_settled\",\"aborted\":$ab_str}")
+                            0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("pi: ${format_engine_error(err)}")
+                            1u8
+                        }
+                    }
+                }
+            } else {
+                let text_state = std.sync.Shared.new_mutex(LiveTextState {})
+                defer std.sync.Shared.release_mutex(move text_state)
+                provide {
+                    marrow.sys.OpenSslTls,
+                    http.DnsLookup,
+                    LiveTextObserver(text_state),
+                    marrow.mito_core.ForwardAiToSessionObserver,
+                    ImageAttachingHttpTransport(ctx.prompt_images),
+                    marrow.mito_ai.NoopAbortSignal,
+                    marrow.mito_core.NoopQueueSource,
+                    ExtensionEngineHooks(ext_host, ctx.cwd, false)
+                } {
+                    let events: Vec<marrow.mito_core.SessionEvent> = []
+                    match try eng.prompt_live_with_hooks(prompt_text, ctx.ts, mut events) {
+                        .Ok(last_opt) => {
+                            let (wrote_any, ends_with_nl) = text_state.with_mutex { s =>
+                                (s.wrote_any, s.ends_with_nl)
+                            }
+                            if wrote_any {
+                                if !ends_with_nl {
+                                    write_stdout_str("\n")
+                                }
+                            } else if last_opt is .Some(am) {
+                                let out_txt = am.text_concat()
+                                if !out_txt.is_empty() {
+                                    write_stdout_str(out_txt)
+                                    if !out_txt.ends_with("\n") {
+                                        write_stdout_str("\n")
+                                    }
+                                }
+                            }
+                            0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("pi: ${format_engine_error(err)}")
+                            1u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_with_durable_store(
+    db_path: str,
+    session_id: str,
+    ctx: StartupContext,
+    mut eng: marrow.mito_core.SessionEngine,
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
+    threads_orch: std.sync.Shared<std.sync.Mutex<marrow.mito_threads.ThreadOrchestrator>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.tasks.Tasks,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_core.ToolRunner,
+        ExtendedToolDispatch
+    }
+    fails { marrow.cyto_store.StoreError }
+{
+    let now_ms = now_epoch_ms()
+    provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let dstate_res = try DurableSessionState.open_and_recover(
+            "pi-blood-durable",
+            session_id,
+            ctx.cwd,
+            ctx.target.model.id,
+            now_ms
+        )
+        match dstate_res {
+            .Ok(ds) => {
+                // Replay persisted user/assistant turns back into eng.store on reopen / crash recovery!
+                if count_branch_messages(eng.store) == 0u64 {
+                    let _ = ds.replay_into_store(mut eng.store)
+                }
+                let durable_box = std.sync.Shared.new_mutex(ds)
+                defer {
+                    let flush_ms = now_epoch_ms()
+                    durable_box.with_mutex { mut s => s.flush(flush_ms) }
+                    std.sync.Shared.release_mutex(move durable_box)
+                }
+                provide { LiveDurableSink(durable_box) } {
+                    run_mode_dispatch(ctx, mut eng, mcp_hub, threads_orch, ext_host)
+                }
+            }
+            .Err(rerr) => {
+                std.sys.Stdio.eprintln("pi: durable runtime startup failed: $rerr")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn open_or_create_session_store(
+    args: CliArgs,
+    sessions_dir: str,
+    cwd: str,
+    ts: str
+) -> Result<(marrow.mito_core.SessionStore, bool), str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let new_id = args.session_id ?? generate_session_uuid()
+
+    if args.no_session {
+        return .Ok((marrow.mito_core.SessionStore.in_memory(new_id, cwd, ts), false))
+    }
+
+    if args.fork_target is .Some(ft) && !ft.trim().is_empty() {
+        let .Some(found_path) = marrow.mito_core.find_session(sessions_dir, ft) else {
+            return .Err("Session not found for --fork: $ft")
+        }
+        let .Ok(orig) = try marrow.mito_core.SessionStore.open_file(found_path) else {
+            return .Err("Failed to open session for --fork: $ft")
+        }
+        let next_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, new_id)
+        match try marrow.mito_core.clone_session_to_file(orig, next_path, new_id, ts) {
+            .Ok(cloned) => return .Ok((cloned, true))
+            .Err(err) => return .Err("Failed to fork session '$ft': ${format_engine_error(.Store { err })}")
+        }
+    }
+
+    if args.session_path is .Some(sp) && !sp.trim().is_empty() {
+        let trimmed = sp.trim()
+        let resolved = marrow.mito_tools.resolve_to_cwd(trimmed, cwd)
+        if (try std.sys.Fs.exists(resolved)).ok() ?? false {
+            match try marrow.mito_core.SessionStore.open_file(resolved) {
+                .Ok(s) => return .Ok((s, true))
+                .Err(err) => return .Err("Failed to open session '$trimmed': ${format_engine_error(.Store { err })}")
+            }
+        }
+        if marrow.mito_core.find_session(sessions_dir, trimmed) is .Some(found) {
+            match try marrow.mito_core.SessionStore.open_file(found) {
+                .Ok(s) => return .Ok((s, true))
+                .Err(err) => return .Err("Failed to open session '$trimmed': ${format_engine_error(.Store { err })}")
+            }
+        }
+        if trimmed.contains("/") || trimmed.ends_with(".jsonl") {
+            return .Ok((marrow.mito_core.SessionStore.with_file(resolved, new_id, cwd, ts), false))
+        }
+        return .Err("Session not found: $trimmed")
+    }
+
+    if args.continue_session {
+        let recent = marrow.mito_core.list_sessions(sessions_dir)
+        if !recent.is_empty() {
+            if (try marrow.mito_core.SessionStore.open_file(recent[0].path)) is .Ok(s) {
+                return .Ok((s, true))
+            }
+        }
+    }
+
+    // N10: Reuse existing persisted session when `--session-id <id>` already exists in sessions_dir!
+    if args.session_id is .Some(sid) && !sid.trim().is_empty() {
+        if marrow.mito_core.find_session(sessions_dir, sid.trim()) is .Some(existing_path) {
+            match try marrow.mito_core.SessionStore.open_file(existing_path) {
+                .Ok(opened) => return .Ok((opened, true))
+                .Err(err) => return .Err("Failed to reopen session '${sid.trim()}': ${format_engine_error(.Store { err })}")
+            }
+        }
+    }
+
+    let persisted_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, new_id)
+    .Ok((marrow.mito_core.SessionStore.with_file(persisted_path, new_id, cwd, ts), false))
+}
+
+priv fn run_cli(args: CliArgs) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.tasks.Tasks,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.mito_codemode.QjsFfi,
+        marrow.cyto_sqlite.SqlSys
+    }
+{
+    if args.show_version {
+        write_stdout_line(format_version())
+        return 0u8
+    }
+    if args.show_help {
+        write_stdout_line(format_help())
+        return 0u8
+    }
+
+    let cwd = match args.cwd {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => (try std.sys.Fs.resolve(".")).ok() ?? "."
+    }
+    let agent_dir = resolve_agent_dir(args)
+
+    // 1. Subcommands (`auth`, `mcp`, `list`, `config`, `install`, `remove`, `update`)
+    if args.subcommand is .Some(subcmd) {
+        return run_subcommand(subcmd, args.subcommand_args, agent_dir, cwd)
+    }
+
+    // 2. `--export <in.jsonl> [out.html]`
+    if args.export_in is .Some(exp_in) {
+        return run_export_command(exp_in, args.export_out, cwd)
+    }
+
+    // 3. `--list-models [search]`
+    if args.list_models {
+        let reg = marrow.mito_ai.ModelRegistry.load(agent_dir, args.api_key)
+        return run_list_models_command(reg, args.list_models_search)
+    }
+
+    // 4. Evaluate project trust (P0 #1: fail-closed unless trusted or `--approve`!)
+    let global_settings = (try marrow.mito_ai.load_settings_file("$agent_dir/settings.json")).ok()
+        ?? marrow.mito_ai.PiSettings.defaults()
+    let project_trusted = if args.no_approve {
+        false
+    } else if args.approve {
+        true
+    } else {
+        marrow.mito_core.is_project_trusted(agent_dir, cwd, global_settings.default_project_trust)
+    }
+
+    // 5. Resolve settings, ModelRegistry, strict `--model`/`--provider`, thinking, and auth
+    let target = match resolve_startup_target(args, agent_dir, cwd, project_trusted) {
+        .Ok(t) => t
+        .Err(err_msg) => {
+            std.sys.Stdio.eprintln("Error: $err_msg")
+            return 1u8
+        }
+    }
+    for w in target.warnings {
+        std.sys.Stdio.eprintln(w)
+    }
+
+    // 6. Expand `@file` & `@image` arguments BEFORE prompting (exits 1 if any @file is missing!)
+    let expanded_input = match expand_at_file_args_full(args.file_args, args.prompt, cwd) {
+        .Ok(exp) => exp
+        .Err(err_msg) => {
+            std.sys.Stdio.eprintln("Error: $err_msg")
+            return 1u8
+        }
+    }
+    let prompt_after_files = expanded_input.text
+    let prompt_images = expanded_input.images
+
+    // 7. Determine TTY vs pipe mode & read piped stdin if non-TTY (not RPC)
+    let stdin_is_tty = is_fd_tty(0i32)
+    let effective_mode = if args.mode == .Rpc {
+        OutputMode.Rpc
+    } else if args.mode == .Json {
+        OutputMode.Json
+    } else if args.print_mode {
+        if args.mode_explicit && args.mode == .Json { OutputMode.Json } else { OutputMode.Text }
+    } else if args.mode_explicit && args.mode == .Text {
+        // N20: On a TTY without `-p`, `--mode text <prompt>` stays in interactive conversation!
+        if stdin_is_tty { OutputMode.Tui } else { OutputMode.Text }
+    } else if args.mode_explicit && args.mode == .Tui {
+        OutputMode.Tui
+    } else if stdin_is_tty {
+        // On a TTY without `-p`, even a positional prompt opens the interactive TUI
+        OutputMode.Tui
+    } else {
+        OutputMode.Text
+    }
+
+    let effective_prompt = prompt_after_files
+    if !stdin_is_tty && effective_mode != .Rpc {
+        let stdin_bytes_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(16_777_216u64)
+        let piped = match stdin_bytes_opt {
+            .Some(b) => (try b.to_str()).ok() ?? ""
+            .None => ""
+        }
+        if !piped.is_empty() {
+            effective_prompt = match effective_prompt {
+                .Some(p) if !p.is_empty() => .Some("$piped$p")
+                _ => .Some(piped)
+            }
+        }
+    }
+
+    let ts = now_timestamp()
+    let sessions_dir = match args.session_dir {
+        .Some(sd) if !sd.trim().is_empty() => marrow.mito_tools.resolve_to_cwd(sd.trim(), cwd)
+        _ => match target.settings.session_dir {
+            .Some(sd) if !sd.trim().is_empty() => sd.clone()
+            _ => marrow.mito_core.default_sessions_dir(agent_dir, cwd)
+        }
+    }
+
+    // 8. Open or create session store (persisted by default unless `--no-session`)
+    let (store, reopened_existing) = match open_or_create_session_store(args, sessions_dir, cwd, ts) {
+        .Ok(pair) => pair
+        .Err(err_msg) => {
+            std.sys.Stdio.eprintln("Error: $err_msg")
+            return 1u8
+        }
+    }
+
+    // Restore model & thinking from reopened session unless overridden on CLI
+    if reopened_existing {
+        if args.model is .None {
+            if store.last_model_change() is .Some((mp, mid)) {
+                if (try target.registry.find_strict_model(mp, mid)) is .Ok(m) {
+                    target.model = m.clone()
+                    target.has_model = true
+                    if target.registry.resolve_api_key(m.provider) is .Some(k) {
+                        target.api_key = .Some(k)
+                    }
+                }
+            }
+        }
+        if args.thinking_explicit is .None {
+            if store.last_thinking_level() is .Some(tl) {
+                target.thinking = if target.has_model {
+                    marrow.mito_ai.clamp_thinking_for_model(target.model, tl)
+                } else {
+                    tl
+                }
+            }
+        }
+    }
+
+    // 9. Discover resources (AGENTS.md/CLAUDE.md, skills, prompt templates, packages, and real Bun extensions)
+    let resources = marrow.mito_core.load_resources_with_options(
+        cwd,
+        agent_dir,
+        !args.no_context_files,
+        !args.no_skills,
+        !args.no_prompt_templates,
+        project_trusted
+    )
+    let pkg_resources = marrow.mito_extensions.discover_package_resources(agent_dir, cwd, project_trusted)
+    let extra_skills = args.skills.clone()
+    if !args.no_skills {
+        for ps in pkg_resources.skills { extra_skills.push(ps.clone()) }
+    }
+    let extra_prompts = args.prompt_templates.clone()
+    if !args.no_prompt_templates {
+        for pp in pkg_resources.prompts { extra_prompts.push(pp.clone()) }
+    }
+    let extra_res_warnings: Vec<str> = []
+    load_extra_cli_resources(
+        mut resources,
+        extra_skills,
+        extra_prompts,
+        args.themes,
+        cwd,
+        mut extra_res_warnings
+    )
+    for w in extra_res_warnings { std.sys.Stdio.eprintln(w) }
+
+    // N05: Real Bun Extension Sidecar (lazily started ONLY when extensions exist; honors -ne while keeping explicit -e!)
+    let ext_mode_str = OutputMode.as_str(effective_mode)
+    let ext_has_ui = effective_mode == .Tui
+    let ext_cmds: Vec<ExtensionCommand> = []
+    let ext_tool_defs: Vec<marrow.mito_ai.ToolDef> = []
+    let ext_hosts_vec = match move start_extension_host_lazy(
+        agent_dir,
+        cwd,
+        args.extensions,
+        args.no_extensions,
+        project_trusted,
+        ext_has_ui,
+        ext_mode_str,
+        mut ext_cmds,
+        mut ext_tool_defs
+    ) {
+        .Ok(hosts) => move hosts
+        .Err(errs) => {
+            for em in errs {
+                std.sys.Stdio.eprintln("Error: Failed to load extension: $em")
+            }
+            return 1u8
+        }
+    }
+    let ext_host_box = std.sync.Shared.new_mutex(move ext_hosts_vec)
+    defer close_shared_ext_host(move ext_host_box)
+
+    provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+        // 10. P0 #1, #3, N03: Discover & connect MCP servers with partial project override merging,
+        // `autoEnableCodemode` parsing, and strict `project_trusted` gating!
+        let (mcp_cfgs, auto_enable_codemode): (Vec<McpServerConfig>, bool) = if args.mcp_plugin_enabled() {
+            discover_mcp_configs_trusted_with_meta(agent_dir, cwd, args.mcp_configs, project_trusted)
+        } else {
+            ([], true)
+        }
+        let mcp_specs = mcp_configs_to_driver_specs(mcp_cfgs)
+        let mcp_owned = if mcp_cfgs.is_empty() {
+            McpHub.empty()
+        } else {
+            McpHub.connect_all(mcp_cfgs)
+        }
+        // N03 + Prior #44: ONLY `exposure: "direct"` MCP tools are directly advertised/callable!
+        let mcp_direct_tools = mcp_owned.direct_tool_defs()
+        let mcp_codemode_tools = mcp_owned.codemode_tools()
+        let has_codemode_mcp = mcp_owned.has_codemode_eligible_tools()
+        let mcp_hub = std.sync.Shared.new_mutex(move mcp_owned)
+        defer close_shared_mcp_hub(move mcp_hub)
+
+        // 11. Open first-class `threads` plugin SQLite WAL orchestrator
+        let threads_db = if args.threads_plugin_enabled() {
+            resolve_threads_db_path(args, agent_dir)
+        } else {
+            ":memory:"
+        }
+        let threads_orch = match try open_shared_thread_orchestrator(threads_db, "local") {
+            .Ok(o) => o
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi: failed to open threads SQLite WAL store '$threads_db': ${format_thread_error(err)}")
+                return 1u8
+            }
+        }
+        defer close_shared_thread_orchestrator(move threads_orch)
+
+        // 12. Unified P0 Tool Allowlist & Exclusion Resolution (N01, N02, N03, Prior #8, #44):
+        // Assemble ALL candidate tools FIRST, then filter uniformly by `--no-tools`, `--no-builtin-tools`,
+        // `--tools`, `settings.defaultTools`, `settings.excludeTools`, and `--exclude-tools`!
+        let effective_plugins = PluginConfig {
+            threads: args.threads_plugin_enabled(),
+            mcp: args.mcp_plugin_enabled(),
+            codemode: args.codemode_enabled(),
+        }
+        let plugin_tools = if !args.no_tools {
+            assemble_plugin_tool_defs(effective_plugins)
+        } else {
+            []
+        }
+
+        let settings_requests_codemode = match settings_default_tools(target.settings) {
+            .Some(list) => for item in list {
+                let clean_it = if item.starts_with("+") { item[1u64..item.len()].trim() } else { item.trim() }
+                if clean_it == "codemode" || clean_it == "code_mode" { break true }
+            } else {
+                false
+            }
+            .None => false
+        }
+        let cm_candidate = !args.no_tools && (
+            args.codemode_enabled()
+                || settings_requests_codemode
+                || (auto_enable_codemode && has_codemode_mcp)
+        )
+        let codemode_candidate_tools: Vec<marrow.mito_ai.ToolDef> = []
+        if cm_candidate {
+            codemode_candidate_tools.push(codemode_tool_def())
+            if args.codemode_enabled() {
+                codemode_candidate_tools.push(code_mode_tool_def())
+            }
+        }
+
+        let (active_tools, tool_warnings) = resolve_all_active_tools_with_warnings(
+            args,
+            target.settings,
+            plugin_tools,
+            mcp_direct_tools,
+            codemode_candidate_tools,
+            ext_tool_defs
+        )
+        for tw in tool_warnings {
+            std.sys.Stdio.eprintln(tw)
+        }
+        let explicit_allowlist = is_explicit_tool_restriction(args, target.settings)
+
+        let active_tool_names: Vec<str> = []
+        let cm_enabled = false
+        for td in active_tools {
+            active_tool_names.push(td.name.clone())
+            if is_codemode_tool_name(td.name) {
+                cm_enabled = true
+            }
+        }
+        let excluded_patterns = collect_exclude_tool_patterns(args, target.settings)
+
+        let cm_runner_owned = match try CodemodeRunner.new(active_tools, mcp_codemode_tools, cm_enabled) {
+            .Ok(r) => r
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi: failed to initialize codemode BM25 index: $err")
+                return 1u8
+            }
+        }
+        let cm_runner = std.sync.Shared.new_mutex(cm_runner_owned)
+        defer std.sync.Shared.release_mutex(move cm_runner)
+
+        // 13. Build system message (always includes coding assistant preamble + global context, even in ephemeral RPC!)
+        let base_sys = match args.system_prompt {
+            .Some(sp) => resolve_prompt_text_or_file(sp, cwd)
+            .None => if reopened_existing { store.last_system_message() ?? "" } else { "" }
+        }
+        let append_parts: Vec<str> = []
+        for ap in args.append_system_prompts {
+            let resolved_ap = resolve_prompt_text_or_file(ap, cwd)
+            if !resolved_ap.is_empty() { append_parts.push(resolved_ap) }
+        }
+        let append_sys = marrow.mito_ai.join_strs(append_parts, "\n\n")
+        let system_msg = marrow.mito_core.build_system_message_with_options(
+            base_sys,
+            append_sys,
+            resources,
+            active_tool_names,
+            cwd
+        )
+
+        // 14. Record initial session metadata entries on fresh sessions (flushed lazily on first user/assistant turn)
+        if !reopened_existing {
+            if target.has_model && !target.model.id.is_empty() {
+                let _ = (try store.append(ts, .ModelChange {
+                    provider: target.model.provider.clone(),
+                    model_id: target.model.id.clone(),
+                })).ok()
+            }
+            let _ = (try store.append(ts, .ThinkingLevelChange {
+                thinking_level: target.thinking,
+            })).ok()
+            if args.session_name is .Some(sn) && !sn.trim().is_empty() {
+                let _ = (try store.append(ts, .SessionInfo { name: .Some(sn.trim()) })).ok()
+            }
+            let sys_texts: Vec<str> = []
+            for sec in system_msg.sections {
+                if !sec.text.is_empty() { sys_texts.push(sec.text.clone()) }
+            }
+            let rendered_sys = marrow.mito_ai.join_strs(sys_texts, "\n\n")
+            if !rendered_sys.is_empty() {
+                let _ = (try store.append(ts, .SystemMessage {
+                    content: rendered_sys,
+                    timestamp_ms: now_epoch_ms(),
+                })).ok()
+            }
+        } else if args.session_name is .Some(sn) && !sn.trim().is_empty() {
+            let _ = (try store.append(ts, .SessionInfo { name: .Some(sn.trim()) })).ok()
+        }
+
+        let session_id = store.header.id.clone()
+        let eng_cfg = marrow.mito_core.EngineConfig {
+            model: target.model.clone(),
+            system: system_msg,
+            tools: active_tools,
+            api_key: target.api_key.clone(),
+            thinking: target.thinking,
+            steering_mode: parse_queue_mode(target.settings.steering_mode) ?? .OneAtATime,
+            follow_up_mode: parse_queue_mode(target.settings.follow_up_mode) ?? .OneAtATime,
+            auto_compaction: target.settings.auto_compact,
+        }
+        let eng = marrow.mito_core.SessionEngine.new(eng_cfg, store)
+
+        let allowed_opt: Option<Vec<str>> = .Some(active_tool_names)
+        let ctx = StartupContext {
+            args: args.clone(),
+            target,
+            resources,
+            extension_commands: ext_cmds,
+            cwd: cwd.clone(),
+            agent_dir,
+            sessions_dir,
+            ts,
+            effective_mode,
+            effective_prompt,
+            prompt_images,
+            project_trusted,
+            mcp_specs,
+            allowed_tools: allowed_opt.clone(),
+        }
+
+        provide {
+            marrow.mito_tools.LocalToolExecutor(),
+            GuardedFullExtendedTools(
+                effective_plugins,
+                threads_orch,
+                mcp_hub,
+                cm_runner,
+                ext_host_box,
+                cwd,
+                120_000u64,
+                allowed_opt,
+                excluded_patterns,
+                explicit_allowlist
+            ),
+            GuardedLocalToolRunnerAdapter(cwd, 120_000u64, allowed_opt)
+        } {
+            match ctx.args.durable_path {
+                .Some(db_path) if !db_path.is_empty() => {
+                    match try run_with_durable_store(db_path, session_id, ctx, mut eng, mcp_hub, threads_orch, ext_host_box) {
+                        .Ok(code) => code
+                        .Err(serr) => {
+                            std.sys.Stdio.eprintln("pi: failed to open durable SQLite store '$db_path': $serr")
+                            1u8
+                        }
+                    }
+                }
+                _ => {
+                    provide { NoopDurableSink } {
+                        run_mode_dispatch(ctx, mut eng, mcp_hub, threads_orch, ext_host_box)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.mito_codemode.QjsFfi,
+        marrow.cyto_sqlite.SqlSys
+    } {
+        let raw_args = std.os.args()
+        match try parse_cli_args(raw_args) {
+            .Ok(parsed) => run_cli(parsed)
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi: ${err.format()}")
+                std.sys.Stdio.eprintln("Run 'pi --help' for usage.")
+                2u8
+            }
+        }
+    }
+}

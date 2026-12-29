@@ -1,0 +1,2475 @@
+/// Single-process native Blood `roamd` server daemon (`marrow.ribod`):
+/// - Opens unified `server/store.sqlite` WAL co-tenanting `chord_*`, `durable_*`,
+///   `roam_things_fts`, `roam_sign_ins`, and `roam_sign_in_links`
+/// - Enforces fail-closed `/etc/pi` policy check at startup before binding sockets
+/// - Ensures default `"home"` Place
+/// - Binds `server.sock` (`0600`, `SO_PEERCRED`), `chord.sock` (`0600`, `SO_PEERCRED`),
+///   and loopback HTTP/WS `127.0.0.1:<port>`
+/// - Atomically writes `port.json` (`tmp` + `fsync` + `rename`) and notifies `--ready-fd`
+/// - Runs a single nonblocking `poll()` event loop across all 3 listeners and active clients
+/// - Cleanly removes `port.json`, unlinks sockets, and closes stores on shutdown
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub struct DaemonOptions {
+    pub data_dir: str
+    pub home_dir: str
+    pub port: u16 = 0u16
+    pub policy_path: Option<str> = .None
+    pub ready_fd: Option<i32> = .None
+    pub expected_uid: Option<u32> = .None
+    pub web_dir: Option<str> = .None
+    pub radius_config: Option<marrow.ribo_radius.RadiusConfig> = .None
+    pub agent_config: AgentRuntimeConfig = AgentRuntimeConfig.default()
+    pub environment_id: str = "local"
+    pub mcp_servers: Vec<marrow.mito_drivers.McpServerSpec> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum HttpClientMode {
+    Http
+    WebSocket
+}
+
+priv struct HttpClientSlot {
+    fd: i32
+    mode: HttpClientMode
+    recv_buf: Vec<u8>
+    ws_frag_op: u8
+    ws_frag_buf: Vec<u8>
+    session: Option<ChordSession>
+}
+
+priv linear struct ChordIpcSlot {
+    conn: marrow.ribo_ipc.ChordUnixConn
+    session: ChordSession
+}
+
+priv struct RadiusStreamSlot {
+    stream_id: u64
+    session: ChordSession
+}
+
+pub linear struct RoamDaemon {
+    pub data_dir: str
+    pub home_dir: str
+    pub environment_id: str
+    pub db_path: str
+    pub server_sock_path: str
+    pub chord_sock_path: str
+    pub port_json_path: str
+    pub port: u16
+    pub pid: i32
+    pub expected_uid: u32
+    pub incarnation: str
+    pub stop_requested: bool
+    pub chord_store: marrow.ribo_chord.ChordStore
+    pub durable_store: marrow.cyto_store.SqliteDurableStore
+    pub thread_orch: marrow.mito_threads.ThreadOrchestrator
+    pub coordinator: marrow.cyto_runtime.CommitCoordinator
+    pub wake_daemon: marrow.cyto_runtime.WakeDaemon
+    pub last_recovery: marrow.cyto_runtime.RecoveryReport
+    pub admission: marrow.ribo_things.RoamAdmission
+    pub plugins: Vec<marrow.ribo_plugins.PluginMeta>
+    pub mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>
+    pub radius_config: Option<marrow.ribo_radius.RadiusConfig>
+    pub web_dir: Option<str>
+    pub agent_config: AgentRuntimeConfig
+    pub widget_registry: WidgetRegistry
+    priv http_fd: i32
+    priv server_sock_fd: i32
+    priv wake_read_fd: i32
+    priv wake_write_fd: i32
+    priv chord_listener: marrow.ribo_ipc.ChordUnixListener
+    priv http_clients: Vec<HttpClientSlot>
+    priv chord_clients: Vec<ChordIpcSlot>
+    priv radius_streams: Vec<RadiusStreamSlot>
+    priv active_chats: Vec<ActiveChatJob>
+    priv active_threads: Vec<ActiveThreadJob>
+    priv chat_job_ch: std.sync.Channel<ChatWorkerArgs>
+    priv thread_job_ch: std.sync.Channel<ThreadWorkerArgs>
+    priv radius_in_ch: std.sync.Channel<RadiusInboundEvent>
+    priv radius_out_ch: std.sync.Channel<marrow.ribo_radius.TunnelFrame>
+    priv radius_state: RadiusTunnelState
+    priv dispatched_recovery_tasks: Set<u64>
+    priv last_recovery_poll_ms: i64
+    priv last_remote_sync_ms: i64
+    priv next_link_id: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Generates a random RFC 4122 UUID v4 string using OpenSSL CSPRNG (`marrow.sys.random_bytes`).
+pub fn mint_uuid_v4() -> str
+    needs { marrow.sys.PiSysFfi }
+    fails { DaemonError }
+{
+    let raw = match try marrow.sys.random_bytes(16u64) {
+        .Ok(b) => b
+        .Err(e) => fail .Io { msg: "OpenSSL CSPRNG failed: $e" }
+    }
+    raw[6] = (raw[6] & 0x0fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        out.push_byte(hex_nibble((raw[i] >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(raw[i] & 0x0fu8))
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .Io { msg: "uuid utf-8 encoding failed" }
+    }
+}
+
+/// Loads admin policy fail-closed:
+/// - If `policy_path` is explicitly provided, it MUST exist and pass strict permission + closed-schema checks.
+/// - If `policy_path` is `.None`, loads `/etc/pi` if present (still failing closed if `/etc/pi` is invalid/insecure).
+pub fn load_startup_policy(policy_path: Option<str>) -> marrow.ribo_auth.AdminPolicy
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { DaemonError }
+{
+    match policy_path {
+        .Some(p) => {
+            let st = match try std.sys.Fs.lstat(p) {
+                .Ok(s) => s
+                .Err(e) => fail .Policy { err: .IoError { path: p.clone(), msg: "$e" } }
+            }
+            if st.kind == .Dir {
+                match try marrow.ribo_auth.load_admin_policy_dir(p) {
+                    .Ok(pol) => pol
+                    .Err(e) => fail .Policy { err: e }
+                }
+            } else {
+                match try marrow.ribo_auth.load_admin_policy_file(p) {
+                    .Ok(pol) => pol
+                    .Err(e) => fail .Policy { err: e }
+                }
+            }
+        }
+        .None => {
+            match try marrow.ribo_auth.load_admin_policy_dir("/etc/pi") {
+                .Ok(pol) => pol
+                .Err(e) => fail .Policy { err: e }
+            }
+        }
+    }
+}
+
+priv fn format_port_json(port: u16, pid: i32, server_sock: str, chord_sock: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("port", port.to_u64())
+        w.field_i64("pid", pid.to_i64())
+        w.field_str("host", "127.0.0.1")
+        w.field_str("origin", "http://127.0.0.1:$port")
+        w.field_str("serverSock", server_sock)
+        w.field_str("chordSock", chord_sock)
+    }
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+priv fn make_dir_0700(path: str) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { DaemonError }
+{
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(()) => {}
+        .Err(e) => fail .Io { msg: "mkdir $path failed: $e" }
+    }
+    let rc = RoamNetFfi.chmod(std.bytes.of_str(path).view_of(), 0o700u32)
+    if rc < 0 {
+        fail .Io { msg: "chmod 0700 $path failed (errno ${net_errno(rc)})" }
+    }
+}
+
+priv fn parse_roamd_lease_pid(owner_id: str) -> Option<u32> {
+    if !owner_id.starts_with("roamd:") { return .None }
+    let rest = owner_id[6u64..owner_id.len()]
+    let parsed: Option<u64> = try std.num.parse_u64(rest)
+    match parsed {
+        .Some(v) => if v > 0u64 && v <= 4_294_967_295u64 { .Some(v.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn run_startup_recovery(
+    db_path: str,
+    pid: i32,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey
+) -> Result<(marrow.cyto_runtime.CommitCoordinator, marrow.cyto_runtime.RecoveryReport, marrow.cyto_runtime.WakeDaemon), DaemonError>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { marrow.cyto_store.StoreError }
+{
+    provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let owner_id = "roamd:$pid"
+        let acquire_ms = now_ms
+        if marrow.cyto_store.DurableStore.current_lease()? is .Some(cur) {
+            if cur.owner_id != owner_id && cur.expires_at_ms >= now_ms {
+                // Safe fast-takeover after hard crash (e.g. SIGKILL): we ALREADY hold
+                // exclusive ownership of `server.sock` on `data_dir`. If the previous
+                // `roamd:<pid>` process is confirmed dead, advance the acquisition instant
+                // past its unexpired TTL so `fence_token` increments monotonically without
+                // blocking 30 seconds, then immediately normalize heartbeat to `now_ms`.
+                if parse_roamd_lease_pid(cur.owner_id) is .Some(old_pid) {
+                    if !marrow.sys.pid_is_alive(old_pid) {
+                        acquire_ms = cur.expires_at_ms + 1
+                    }
+                }
+            }
+        }
+        let coord = match try marrow.cyto_runtime.CommitCoordinator.open(owner_id, acquire_ms, 30_000) {
+            .Ok(c) => c
+            .Err(e) => return .Err(.Runtime { err: e })
+        }
+        if acquire_ms != now_ms {
+            let _ = (try marrow.cyto_store.DurableStore.heartbeat_lease(coord.fence_token, owner_id, now_ms, 30_000)).ok()
+        }
+        let report = match try marrow.cyto_runtime.recover_on_startup_live(mut coord, now_ms) {
+            .Ok(r) => r
+            .Err(e) => return .Err(.Runtime { err: e })
+        }
+        let post_snap = marrow.cyto_store.DurableStore.snapshot()?
+        let wdaemon = marrow.cyto_runtime.WakeDaemon.from_snapshot(post_snap, sip_key)
+        .Ok((coord, report, wdaemon))
+    }
+}
+
+priv fn poll_due_wakes_sqlite(
+    db_path: str,
+    mut wake_daemon: marrow.cyto_runtime.WakeDaemon,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { marrow.cyto_store.StoreError }
+{
+    provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let _ = (try wake_daemon.poll_due_timers(mut coord, now_ms, 32u64)).ok()
+    }
+}
+
+/// Starts a live single-process `RoamDaemon` instance.
+pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
+    needs {
+        std.sys.Fs,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        RoamNetFfi
+    }
+    fails { DaemonError }
+{
+    if options.data_dir.trim().is_empty() || !options.data_dir.starts_with("/") {
+        fail .InvalidArg { msg: "--dir must be an absolute path" }
+    }
+
+    // 1. Fail-closed `/etc/pi` policy check BEFORE touching sockets or `port.json`.
+    let policy = load_startup_policy(options.policy_path)?
+
+    if options.radius_config is .Some(rcfg) {
+        match try marrow.ribo_radius.validate_radius_config(rcfg) {
+            .Ok(()) => {}
+            .Err(e) => fail .Radius { err: e }
+        }
+    }
+
+    let data_dir = std.path.normalize(options.data_dir)
+    let home_dir = if !options.home_dir.is_empty() && options.home_dir.starts_with("/") {
+        std.path.normalize(options.home_dir)
+    } else {
+        data_dir.clone()
+    }
+    let server_dir = std.path.join(data_dir, "server")
+    let db_path = std.path.join(server_dir, "store.sqlite")
+    let server_sock_path = std.path.join(data_dir, "server.sock")
+    let chord_sock_path = std.path.join(data_dir, "chord.sock")
+    let port_json_path = std.path.join(data_dir, "port.json")
+
+    // 2. Ensure `0700` data directory layout (required by `marrow.ribo_client` `SO_PEERCRED` check)
+    //    and exclusively claim `server.sock` FIRST so no second live daemon can race on SQLite.
+    make_dir_0700(data_dir)?
+    make_dir_0700(server_dir)?
+    let server_sock_fd = unix_listen_0600(server_sock_path)?
+    errdefer {
+        RoamNetFfi.close(server_sock_fd)
+        let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+    }
+
+    let now_ms = RoamNetFfi.wall_ms()
+    let pid = RoamNetFfi.getpid()
+    let expected_uid = options.expected_uid ?? RoamNetFfi.geteuid()
+    let incarnation = mint_uuid_v4()?
+    let sip_key = match try marrow.ribo_auth.random_sip_key() {
+        .Ok(k) => k
+        .Err(e) => fail .Auth { err: e }
+    }
+
+    // 3. Open unified `server/store.sqlite` co-tenanting `chord_*`, `roam_things_fts`,
+    //    `roam_sign_ins`, `roam_sign_in_links`, and all 13 `durable_*` STRICT tables.
+    let chord_store = match try marrow.ribo_chord.ChordStore.open(db_path, true) {
+        .Ok(s) => s
+        .Err(e) => fail .Chord { err: e }
+    }
+
+    match try marrow.ribo_things.init_roam_things_store(mut chord_store) {
+        .Ok(()) => {}
+        .Err(e) => {
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+
+    match try marrow.ribo_auth.init_sign_ins_table(chord_store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Auth { err: e }
+        }
+    }
+
+    match try marrow.ribo_auth.init_sign_in_links_table(chord_store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Auth { err: e }
+        }
+    }
+
+    // Co-tenant `marrow.mito_threads` STRICT tables (`pi_threads`, `pi_thread_messages`,
+    // `pi_thread_tasks`, `pi_thread_mailbox`, `pi_environments`) inside `server/store.sqlite`.
+    match try marrow.mito_threads.init_thread_schema(chord_store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Threads { err: e }
+        }
+    }
+
+    let env_id = if options.environment_id.trim().is_empty() {
+        "local"
+    } else {
+        options.environment_id.trim().clone()
+    }
+    let thread_orch = match try marrow.mito_threads.ThreadOrchestrator.open(db_path, env_id) {
+        .Ok(o) => o
+        .Err(e) => {
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Threads { err: e }
+        }
+    }
+
+    let durable_store = match try marrow.cyto_store.SqliteDurableStore.open(db_path, "", now_ms) {
+        .Ok(ds) => ds
+        .Err(e) => {
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Durable { err: e }
+        }
+    }
+
+    // 3b. Startup Crash Recovery against `server/store.sqlite`:
+    //     acquires monotonic writer lease, reconciles interrupted tasks, discards partial
+    //     `pi.live` docs, cleans up orphaned `/proc` processes via `marrow.sys`, and
+    //     hydrates `WakeDaemon` from the reconciled snapshot.
+    let recovery_res: Result<(marrow.cyto_runtime.CommitCoordinator, marrow.cyto_runtime.RecoveryReport, marrow.cyto_runtime.WakeDaemon), DaemonError> = match try run_startup_recovery(db_path, pid, now_ms, sip_key) {
+        .Ok(inner) => inner
+        .Err(se) => .Err(.Durable { err: se })
+    }
+    let (coordinator, last_recovery, wake_daemon) = match move recovery_res {
+        .Ok(triple) => triple
+        .Err(e) => {
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    // Ensure default "home" Place exists idempotently.
+    match try marrow.ribo_things.ensure_default_home_place(mut chord_store, home_dir, now_ms) {
+        .Ok(_) => {}
+        .Err(e) => {
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+
+    // Configure RoamAdmission with policy and default local owner role.
+    let srv_cfg = marrow.ribo_things.RoamServerConfig.default_for_dir("roamd", data_dir, home_dir)
+    let admission = match try marrow.ribo_things.RoamAdmission.new(move srv_cfg, move policy) {
+        .Ok(a) => a
+        .Err(e) => {
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+    let _ = admission.set_role("owner", .Owner)
+
+    // 4. Bind `chord.sock` (0600) and loopback TCP HTTP/WS (`server.sock` already bound exclusively).
+    let chord_listener = match try marrow.ribo_ipc.ChordUnixListener.bind(chord_sock_path) {
+        .Ok(l) => l
+        .Err(e) => {
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail .Ipc { err: e }
+        }
+    }
+
+    let (http_fd, bound_port) = match try tcp_listen_loopback(options.port) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            marrow.ribo_ipc.ChordUnixListener.close(move chord_listener)
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    // 5. Write `port.json` atomically (`tmp` + `fsync` + `rename`).
+    let port_json = format_port_json(bound_port, pid, server_sock_path, chord_sock_path)
+    match try write_file_atomic(data_dir, "port.json", port_json, 0o600u32) {
+        .Ok(()) => {}
+        .Err(e) => {
+            RoamNetFfi.close(http_fd)
+            marrow.ribo_ipc.ChordUnixListener.close(move chord_listener)
+            marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+            marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+            marrow.ribo_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    // 6. Optional `--ready-fd <fd>` readiness notification.
+    if options.ready_fd is .Some(rfd) {
+        if rfd >= 0 {
+            let ready_line = "{\"port\":$bound_port,\"pid\":$pid}\n"
+            let _ = RoamNetFfi.write_fd(rfd, std.bytes.of_str(ready_line).view_of())
+        }
+    }
+
+    let web_dir_norm: Option<str> = match options.web_dir {
+        .Some(wd) => if wd.trim().is_empty() { .None } else { .Some(std.path.normalize(wd)) }
+        .None => .None
+    }
+
+    let eff_agent_cfg = options.agent_config.clone()
+    if eff_agent_cfg.mcp_servers.is_empty() && !options.mcp_servers.is_empty() {
+        eff_agent_cfg.mcp_servers = options.mcp_servers.clone()
+    }
+
+    // 7. Create nonblocking wake pipe so background worker threads wake `poll()` with 0ms lag.
+    let wake_r: Vec<i32> = [-1]
+    let wake_w: Vec<i32> = [-1]
+    let wrc = RoamNetFfi.wake_pipe(
+        mut wake_r.items.slice_mut(0u64, 1u64),
+        mut wake_w.items.slice_mut(0u64, 1u64)
+    )
+    if wrc < 0 {
+        RoamNetFfi.close(http_fd)
+        marrow.ribo_ipc.ChordUnixListener.close(move chord_listener)
+        marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+        marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+        marrow.ribo_chord.ChordStore.close(move chord_store)
+        fail .Io { msg: "failed to create wake pipe (errno ${net_errno(wrc)})" }
+    }
+
+    let chat_job_ch = std.sync.Channel.unbounded<ChatWorkerArgs>()
+    let thread_job_ch = std.sync.Channel.unbounded<ThreadWorkerArgs>()
+    let radius_in_ch = std.sync.Channel.unbounded<RadiusInboundEvent>()
+    let radius_out_ch = std.sync.Channel.unbounded<marrow.ribo_radius.TunnelFrame>()
+    let radius_state = RadiusTunnelState.new()
+
+    RoamDaemon {
+        data_dir,
+        home_dir,
+        environment_id: env_id,
+        db_path,
+        server_sock_path,
+        chord_sock_path,
+        port_json_path,
+        port: bound_port,
+        pid,
+        expected_uid,
+        incarnation,
+        stop_requested: false,
+        chord_store: move chord_store,
+        durable_store: move durable_store,
+        thread_orch: move thread_orch,
+        coordinator,
+        wake_daemon,
+        last_recovery,
+        admission,
+        plugins: builtin_plugin_metas(),
+        mcp_servers: options.mcp_servers.clone(),
+        radius_config: options.radius_config.clone(),
+        web_dir: web_dir_norm,
+        agent_config: eff_agent_cfg,
+        widget_registry: WidgetRegistry.new(),
+        http_fd,
+        server_sock_fd,
+        wake_read_fd: wake_r[0],
+        wake_write_fd: wake_w[0],
+        chord_listener: move chord_listener,
+        http_clients: [],
+        chord_clients: Vec.new_linear<ChordIpcSlot>(),
+        radius_streams: [],
+        active_chats: Vec.new_linear<ActiveChatJob>(),
+        active_threads: Vec.new_linear<ActiveThreadJob>(),
+        chat_job_ch: move chat_job_ch,
+        thread_job_ch: move thread_job_ch,
+        radius_in_ch: move radius_in_ch,
+        radius_out_ch: move radius_out_ch,
+        radius_state: move radius_state,
+        dispatched_recovery_tasks: Set.new<u64>(),
+        last_recovery_poll_ms: 0,
+        last_remote_sync_ms: 0,
+        next_link_id: 1u64,
+        sip_key,
+    }
+}
+
+priv fn read_line_with_timeout(fd: i32, timeout_ms: i32) -> Option<str> needs { RoamNetFfi } {
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    loop () {
+        match read_socket_timed(fd, 4096u64, timeout_ms) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                let done = for i in 0..chunk.len() {
+                    if chunk[i] == 10u8 {
+                        break true
+                    }
+                    acc.push_byte(chunk[i])
+                    if acc.len() > MAX_SERVER_SOCK_LINE_BYTES {
+                        return .None
+                    }
+                } else {
+                    false
+                }
+                if done { break }
+                continue()
+            }
+            .Err(_) => break
+        }
+    }
+    if acc.is_empty() { return .None }
+    (try acc.to_str()).ok()
+}
+
+priv fn trim_front_bytes(buf: Vec<u8>, n: u64) -> Vec<u8> {
+    if n >= buf.len() { return [] }
+    buf.slice(n, buf.len())
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) -> () {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv struct PendingWidgetForward {
+    sender_link_id: u64
+    widget_id: str
+    width: u32
+    height: u32
+    dup_fd: i32
+}
+
+priv struct PendingClientEffects {
+    broadcasts: Vec<(Option<u64>, ContractBroadcast)>
+    chats: Vec<(u64, bool, PendingChatLaunch)>
+    abort_calls: Vec<(u64, u64)>
+    abort_convs: Vec<u64>
+    cancel_threads: Vec<str>
+    widget_forwards: Vec<PendingWidgetForward>
+}
+
+priv fn PendingClientEffects.new() -> PendingClientEffects {
+    PendingClientEffects {
+        broadcasts: [],
+        chats: [],
+        abort_calls: [],
+        abort_convs: [],
+        cancel_threads: [],
+        widget_forwards: [],
+    }
+}
+
+priv fn record_dispatch_effects(
+    mut fx: PendingClientEffects,
+    link_id: u64,
+    is_ws: bool,
+    dispatch: ChordDispatchOutput
+) -> () {
+    for bi in 0..dispatch.broadcasts.len() {
+        fx.broadcasts.push((.Some(link_id), dispatch.broadcasts[bi].clone()))
+    }
+    if dispatch.start_chat is .Some(launch) {
+        fx.chats.push((link_id, is_ws, launch.clone()))
+    }
+    if dispatch.abort_call_id is .Some(cid) {
+        fx.abort_calls.push((link_id, cid))
+    }
+    if dispatch.abort_conversation_id is .Some(conv_id) {
+        fx.abort_convs.push(conv_id)
+    }
+    for ti in 0..dispatch.cancel_thread_ids.len() {
+        fx.cancel_threads.push(dispatch.cancel_thread_ids[ti].clone())
+    }
+}
+
+priv fn handle_ws_buffer(
+    mut client: HttpClientSlot,
+    incarnation: str,
+    mut chord_store: marrow.ribo_chord.ChordStore,
+    db_path: str,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    mut wake_daemon: marrow.cyto_runtime.WakeDaemon,
+    mut thread_orch: marrow.mito_threads.ThreadOrchestrator,
+    home_dir: str,
+    data_dir: str,
+    mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
+    mut agent_cfg: AgentRuntimeConfig,
+    mut widget_reg: WidgetRegistry,
+    mut admission: marrow.ribo_things.RoamAdmission,
+    mut fx: PendingClientEffects,
+    now_ms: i64
+) -> bool
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    loop () {
+        if client.recv_buf.is_empty() { return true }
+        let dec = decode_ws_frame(
+            client.recv_buf.view_of(),
+            true,
+            marrow.ribo_chord.DEFAULT_MAX_PART_BYTES
+        )
+        match move dec {
+            .Incomplete => return true
+            .Error { msg: _ } => {
+                let close_payload: Vec<u8> = [0x03u8, 0xeau8] // 1002 protocol error
+                let frame = encode_ws_server_frame(WS_OP_CLOSE, close_payload.view_of())
+                let _ = write_socket_all(client.fd, frame.view_of(), 1000)
+                return false
+            }
+            .Frame { frame, consumed } => {
+                client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
+                if frame.opcode == WS_OP_CLOSE {
+                    let reply = encode_ws_server_frame(WS_OP_CLOSE, frame.payload.view_of())
+                    let _ = write_socket_all(client.fd, reply.view_of(), 1000)
+                    return false
+                }
+                if frame.opcode == WS_OP_PING {
+                    let reply = encode_ws_server_frame(WS_OP_PONG, frame.payload.view_of())
+                    if write_socket_all(client.fd, reply.view_of(), 2000).is_err() {
+                        return false
+                    }
+                    continue()
+                }
+                if frame.opcode == WS_OP_PONG {
+                    continue()
+                }
+
+                // Handle binary/text/continuation frames
+                let complete_op: u8 = if frame.opcode == WS_OP_CONT {
+                    append_bytes(mut client.ws_frag_buf, frame.payload.view_of())
+                    if !frame.fin { continue() }
+                    let op = client.ws_frag_op
+                    client.ws_frag_op = 0u8
+                    op
+                } else if !frame.fin {
+                    client.ws_frag_op = frame.opcode
+                    client.ws_frag_buf.clear()
+                    append_bytes(mut client.ws_frag_buf, frame.payload.view_of())
+                    continue()
+                } else {
+                    client.ws_frag_buf = move frame.payload
+                    frame.opcode
+                }
+
+                let msg_bytes = std.mem.replace(mut client.ws_frag_buf, [])
+                if complete_op == WS_OP_BINARY {
+                    if (try marrow.ribo_chord.decode_wire_envelope(msg_bytes.view_of())) is .Ok(env) {
+                        let sess_opt = std.mem.replace(mut client.session, .None)
+                        if sess_opt is .Some(sess) {
+                            let lid = sess.link_id
+                            let dispatch = handle_chord_wire_envelope(
+                                mut sess,
+                                env,
+                                incarnation,
+                                mut chord_store,
+                                db_path,
+                                mut coord,
+                                mut wake_daemon,
+                                mut thread_orch,
+                                home_dir,
+                                data_dir,
+                                mut mcp_servers,
+                                mut agent_cfg,
+                                mut widget_reg,
+                                mut admission,
+                                now_ms
+                            )
+                            client.session = .Some(move sess)
+                            for ri in 0..dispatch.replies.len() {
+                                if (try marrow.ribo_chord.encode_wire_envelope(dispatch.replies[ri])) is .Ok(raw) {
+                                    let ws_out = encode_ws_server_frame(WS_OP_BINARY, raw.view_of())
+                                    if write_socket_all(client.fd, ws_out.view_of(), 2000).is_err() {
+                                        return false
+                                    }
+                                }
+                            }
+                            record_dispatch_effects(mut fx, lid, true, dispatch)
+                        }
+                    } else {
+                        let close_payload: Vec<u8> = [0x03u8, 0xeau8]
+                        let cf = encode_ws_server_frame(WS_OP_CLOSE, close_payload.view_of())
+                        let _ = write_socket_all(client.fd, cf.view_of(), 1000)
+                        return false
+                    }
+                }
+                continue()
+            }
+        }
+    }
+}
+
+priv fn handle_http_client_event(
+    mut client: HttpClientSlot,
+    d_port: u16,
+    d_plugins: u64,
+    d_web_dir: Option<str>,
+    d_incarnation: str,
+    d_sip_key: std.crypto.SipKey,
+    mut next_link_id: u64,
+    mut chord_store: marrow.ribo_chord.ChordStore,
+    db_path: str,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    mut wake_daemon: marrow.cyto_runtime.WakeDaemon,
+    mut thread_orch: marrow.mito_threads.ThreadOrchestrator,
+    home_dir: str,
+    data_dir: str,
+    mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
+    mut agent_cfg: AgentRuntimeConfig,
+    mut widget_reg: WidgetRegistry,
+    mut admission: marrow.ribo_things.RoamAdmission,
+    mut fx: PendingClientEffects,
+    now_ms: i64
+) -> bool
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    match read_socket_nonblocking(client.fd, 65_536u64) {
+        .Ok(.Some(chunk)) => {
+            if chunk.is_empty() { return false }
+            append_bytes(mut client.recv_buf, chunk.view_of())
+        }
+        .Ok(.None) => return true
+        .Err(_) => return false
+    }
+
+    if client.mode == .WebSocket {
+        return handle_ws_buffer(
+            mut client,
+            d_incarnation,
+            mut chord_store,
+            db_path,
+            mut coord,
+            mut wake_daemon,
+            mut thread_orch,
+            home_dir,
+            data_dir,
+            mut mcp_servers,
+            mut agent_cfg,
+            mut widget_reg,
+            mut admission,
+            mut fx,
+            now_ms
+        )
+    }
+
+    let parsed = parse_http_request(client.recv_buf.view_of(), d_sip_key)
+    match move parsed {
+        .Incomplete => true
+        .Malformed { reason } => {
+            let resp = build_http_response(400u16, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"$reason\"}")
+            let _ = write_socket_all(client.fd, resp.view_of(), 1000)
+            false
+        }
+        .Ready { req, consumed } => {
+            let req_path = req.path.clone()
+            let outcome = dispatch_http_request(
+                req,
+                chord_store,
+                mut thread_orch,
+                home_dir,
+                mut mcp_servers,
+                d_port,
+                d_plugins,
+                d_web_dir,
+                now_ms
+            )
+            match move outcome {
+                .ReplyAndClose { response_bytes } => {
+                    if req_path.starts_with("/_pi-roam/threads/") {
+                        fx.broadcasts.push((.None, ContractBroadcast {
+                            contract_type: "threads",
+                            ops_json: snapshot_threads_json(thread_orch),
+                        }))
+                    } else if req_path == "/_pi-roam/environments/link" {
+                        fx.broadcasts.push((.None, ContractBroadcast {
+                            contract_type: "environments",
+                            ops_json: snapshot_environments_json(thread_orch),
+                        }))
+                    }
+                    let _ = write_socket_all(client.fd, response_bytes.view_of(), 2000)
+                    false
+                }
+                .UpgradeWebSocket { response_bytes, auth } => {
+                    if write_socket_all(client.fd, response_bytes.view_of(), 2000).is_err() {
+                        return false
+                    }
+                    let lid = next_link_id
+                    next_link_id += 1u64
+                    let sess = match try ChordSession.new(lid, auth.principal.person, .LocalLoopback) {
+                        .Ok(s) => s
+                        .Err(_) => return false
+                    }
+                    client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
+                    client.mode = .WebSocket
+                    client.session = .Some(move sess)
+                    handle_ws_buffer(
+                        mut client,
+                        d_incarnation,
+                        mut chord_store,
+                        db_path,
+                        mut coord,
+                        mut wake_daemon,
+                        mut thread_orch,
+                        home_dir,
+                        data_dir,
+                        mut mcp_servers,
+                        mut agent_cfg,
+                        mut widget_reg,
+                        mut admission,
+                        mut fx,
+                        now_ms
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_chord_ipc_slot_readable(
+    mut slot: ChordIpcSlot,
+    incarnation: str,
+    mut chord_store: marrow.ribo_chord.ChordStore,
+    db_path: str,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    mut wake_daemon: marrow.cyto_runtime.WakeDaemon,
+    mut thread_orch: marrow.mito_threads.ThreadOrchestrator,
+    home_dir: str,
+    data_dir: str,
+    mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
+    mut agent_cfg: AgentRuntimeConfig,
+    mut widget_reg: WidgetRegistry,
+    mut admission: marrow.ribo_things.RoamAdmission,
+    mut fx: PendingClientEffects,
+    now_ms: i64
+) -> bool
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    loop () {
+        let msg = slot.conn.recv(0) catch {
+            marrow.ribo_ipc.IpcError.TimedOut => return true
+            marrow.ribo_ipc.IpcError.Closed
+                | marrow.ribo_ipc.IpcError.PeerCredMismatch
+                | marrow.ribo_ipc.IpcError.AddressInUse
+                | marrow.ribo_ipc.IpcError.FrameTooLarge
+                | marrow.ribo_ipc.IpcError.Protocol { .. }
+                | marrow.ribo_ipc.IpcError.InvalidFd
+                | marrow.ribo_ipc.IpcError.MissingFd
+                | marrow.ribo_ipc.IpcError.UnexpectedFd
+                | marrow.ribo_ipc.IpcError.ChordCodec { .. }
+                | marrow.ribo_ipc.IpcError.Errno { .. } => return false
+        }
+        match msg {
+            .Hello { caps } => {
+                let agreed = caps & marrow.ribo_ipc.DEFAULT_CAPS
+                if (try slot.conn.send(.Hello { caps: agreed })).is_err() { return false }
+            }
+            .Ping { seq } => {
+                if (try slot.conn.send(.Pong { seq })).is_err() { return false }
+            }
+            .Pong { seq: _ } => {}
+            .ChordFrame { frame } => {
+                let env = marrow.ribo_chord.WireEnvelope.plain(frame.clone())
+                let lid = slot.session.link_id
+                let dispatch = handle_chord_wire_envelope(
+                    mut slot.session,
+                    env,
+                    incarnation,
+                    mut chord_store,
+                    db_path,
+                    mut coord,
+                    mut wake_daemon,
+                    mut thread_orch,
+                    home_dir,
+                    data_dir,
+                    mut mcp_servers,
+                    mut agent_cfg,
+                    mut widget_reg,
+                    mut admission,
+                    now_ms
+                )
+                for i in 0..dispatch.replies.len() {
+                    let rframe = dispatch.replies[i].frame.clone()
+                    if (try slot.conn.send(.ChordFrame { frame: move rframe })).is_err() { return false }
+                }
+                if dispatch.replay_widgets_to_holder {
+                    for wi in 0..widget_reg.surfaces.len() {
+                        let s = widget_reg.surfaces[wi]
+                        if s.dup_fd >= 0 {
+                            let _ = (try slot.conn.send(.WidgetAttach {
+                                widget_id: s.widget_id.clone(),
+                                width: s.width,
+                                height: s.height,
+                                memfd_fd: s.dup_fd,
+                            })).ok()
+                        }
+                    }
+                }
+                record_dispatch_effects(mut fx, lid, false, dispatch)
+            }
+            .WidgetAttach { widget_id, width, height, memfd_fd } => {
+                let wid = widget_id.clone()
+                let mapped: Option<marrow.ribo_widgets.WidgetMemfdReader> = try marrow.ribo_ipc.map_attached_widget(memfd_fd)
+                match move mapped {
+                    .Some(reader) => {
+                        let seq = reader.read_seq()
+                        marrow.ribo_widgets.WidgetMemfdReader.close(move reader)
+                        let stored_dup = RoamNetFfi.dup_cloexec(memfd_fd)
+                        let fwd_dup = RoamNetFfi.dup_cloexec(memfd_fd)
+                        marrow.ribo_ipc.close_fd(memfd_fd)
+                        widget_reg.record_surface(wid.clone(), width, height, seq, stored_dup)
+                        if fwd_dup >= 0 {
+                            fx.widget_forwards.push(PendingWidgetForward {
+                                sender_link_id: slot.session.link_id,
+                                widget_id: wid.clone(),
+                                width,
+                                height,
+                                dup_fd: fwd_dup,
+                            })
+                        }
+                        fx.broadcasts.push((.Some(slot.session.link_id), ContractBroadcast {
+                            contract_type: "widgets",
+                            ops_json: widget_reg.snapshot_json_live(),
+                        }))
+                        if (try slot.conn.send(.WidgetReady { widget_id: wid, seq })).is_err() { return false }
+                    }
+                    .None => {
+                        marrow.ribo_ipc.close_fd(memfd_fd)
+                    }
+                }
+            }
+            .WidgetReady { widget_id: _, seq: _ } => {}
+        }
+        continue()
+    }
+}
+
+priv fn send_envelope_to_link(
+    mut d: RoamDaemon,
+    link_id: u64,
+    env: marrow.ribo_chord.WireEnvelope
+) -> ()
+    needs { RoamNetFfi, marrow.ribo_ipc.ChordSockFfi }
+{
+    for i in 0..d.http_clients.len() {
+        if d.http_clients[i].mode == .WebSocket {
+            if d.http_clients[i].session is .Some(sess) {
+                if sess.link_id == link_id {
+                    if (try marrow.ribo_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                        let ws_out = encode_ws_server_frame(WS_OP_BINARY, raw.view_of())
+                        let _ = write_socket_all(d.http_clients[i].fd, ws_out.view_of(), 2000)
+                    }
+                    return
+                }
+            }
+        }
+    }
+    for j in 0..d.chord_clients.len() {
+        if d.chord_clients[j].session.link_id == link_id {
+            let _ = (try d.chord_clients[j].conn.send(.ChordFrame { frame: env.frame.clone() })).ok()
+            return
+        }
+    }
+    for k in 0..d.radius_streams.len() {
+        if d.radius_streams[k].session.link_id == link_id {
+            if (try marrow.ribo_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                let b64 = marrow.mito_threads.base64_encode(raw.view_of())
+                let _ = d.radius_out_ch.try_send(.Data {
+                    stream_id: d.radius_streams[k].stream_id,
+                    payload_base64: b64,
+                })
+            }
+            return
+        }
+    }
+}
+
+/// Broadcasts a `State` frame for `contract_type` to EVERY matching WebSocket AND `chord.sock`
+/// subscriber holding that contract (optionally excluding `exclude_link_id` when the caller
+/// already received its own `State` reply).
+priv fn broadcast_contract_update(
+    mut d: RoamDaemon,
+    contract_type: str,
+    ops_json: str,
+    exclude_link_id: Option<u64>
+) -> ()
+    needs { RoamNetFfi, marrow.ribo_ipc.ChordSockFfi }
+{
+    // 1. Broadcast to matching WebSocket holders
+    for i in 0..d.http_clients.len() {
+        if d.http_clients[i].mode != .WebSocket { continue }
+        if d.http_clients[i].session is .Some(sess) {
+            if exclude_link_id == .Some(sess.link_id) { continue }
+            for hi in 0..sess.holds.len() {
+                if contract_matches(sess.holds[hi].contract_type, contract_type) {
+                    let st = marrow.ribo_chord.StateEntry {
+                        hold: sess.holds[hi].hold_id,
+                        members: [
+                            marrow.ribo_chord.MemberOps {
+                                member: 0u64,
+                                ops: marrow.ribo_chord.Part.from_str(ops_json, true),
+                            },
+                        ],
+                        failed: [],
+                        retired: [],
+                        fresh: [],
+                    }
+                    let env = marrow.ribo_chord.WireEnvelope.plain(.State { holds: [st] })
+                    if (try marrow.ribo_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                        let ws_out = encode_ws_server_frame(WS_OP_BINARY, raw.view_of())
+                        let _ = write_socket_all(d.http_clients[i].fd, ws_out.view_of(), 2000)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Broadcast to matching `chord.sock` IPC holders
+    for j in 0..d.chord_clients.len() {
+        if exclude_link_id == .Some(d.chord_clients[j].session.link_id) { continue }
+        let holds_len = d.chord_clients[j].session.holds.len()
+        for hi in 0..holds_len {
+            if contract_matches(d.chord_clients[j].session.holds[hi].contract_type, contract_type) {
+                let st = marrow.ribo_chord.StateEntry {
+                    hold: d.chord_clients[j].session.holds[hi].hold_id,
+                    members: [
+                        marrow.ribo_chord.MemberOps {
+                            member: 0u64,
+                            ops: marrow.ribo_chord.Part.from_str(ops_json, true),
+                        },
+                    ],
+                    failed: [],
+                    retired: [],
+                    fresh: [],
+                }
+                let _ = (try d.chord_clients[j].conn.send(.ChordFrame { frame: .State { holds: [st] } })).ok()
+            }
+        }
+    }
+
+    // 3. Broadcast to matching Radius relay virtual streams
+    for k in 0..d.radius_streams.len() {
+        if exclude_link_id == .Some(d.radius_streams[k].session.link_id) { continue }
+        let holds_len = d.radius_streams[k].session.holds.len()
+        for hi in 0..holds_len {
+            if contract_matches(d.radius_streams[k].session.holds[hi].contract_type, contract_type) {
+                let st = marrow.ribo_chord.StateEntry {
+                    hold: d.radius_streams[k].session.holds[hi].hold_id,
+                    members: [
+                        marrow.ribo_chord.MemberOps {
+                            member: 0u64,
+                            ops: marrow.ribo_chord.Part.from_str(ops_json, true),
+                        },
+                    ],
+                    failed: [],
+                    retired: [],
+                    fresh: [],
+                }
+                let env = marrow.ribo_chord.WireEnvelope.plain(.State { holds: [st] })
+                if (try marrow.ribo_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                    let b64 = marrow.mito_threads.base64_encode(raw.view_of())
+                    let _ = d.radius_out_ch.try_send(.Data {
+                        stream_id: d.radius_streams[k].stream_id,
+                        payload_base64: b64,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn forward_widget_attach_to_observers(
+    mut d: RoamDaemon,
+    fwd: PendingWidgetForward
+) -> ()
+    needs { RoamNetFfi, marrow.ribo_ipc.ChordSockFfi }
+{
+    if fwd.dup_fd < 0 { return }
+    for j in 0..d.chord_clients.len() {
+        if d.chord_clients[j].session.link_id == fwd.sender_link_id { continue }
+        let holds_widgets = for hi in 0..d.chord_clients[j].session.holds.len() {
+            if contract_matches(d.chord_clients[j].session.holds[hi].contract_type, "widgets") {
+                break true
+            }
+        } else {
+            false
+        }
+        if holds_widgets {
+            let _ = (try d.chord_clients[j].conn.send(.WidgetAttach {
+                widget_id: fwd.widget_id.clone(),
+                width: fwd.width,
+                height: fwd.height,
+                memfd_fd: fwd.dup_fd,
+            })).ok()
+        }
+    }
+    RoamNetFfi.close(fwd.dup_fd)
+}
+
+priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys
+    }
+{
+    for bi in 0..fx.broadcasts.len() {
+        let pair = fx.broadcasts[bi].clone()
+        broadcast_contract_update(mut d, pair.1.contract_type, pair.1.ops_json, pair.0)
+    }
+
+    for wi in 0..fx.widget_forwards.len() {
+        forward_widget_attach_to_observers(mut d, fx.widget_forwards[wi].clone())
+    }
+
+    for ci in 0..fx.chats.len() {
+        let (lid, is_ws, launch) = fx.chats[ci].clone()
+        let cwd = resolve_chat_cwd(d.chord_store, launch.req.place_id)
+        let eff_cfg = d.agent_config.clone()
+        if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+            eff_cfg.mcp_servers = d.mcp_servers.clone()
+        }
+        match try enqueue_chat_job(
+            d.chat_job_ch,
+            launch.call_id,
+            launch.hold_id,
+            launch.origin,
+            lid,
+            is_ws,
+            launch.req,
+            eff_cfg,
+            cwd,
+            d.db_path,
+            d.coordinator,
+            now_ms,
+            d.wake_write_fd
+        ) {
+            .Ok(job) => d.active_chats.push_linear(move job)
+            .Err(e) => {
+                send_envelope_to_link(
+                    mut d,
+                    lid,
+                    wrap_envelope(launch.origin, .Error { call_id: launch.call_id, error_json: make_error_json("spawn_failed", "$e") })
+                )
+            }
+        }
+    }
+
+    // Immediate nonblocking Abort on active chat jobs
+    for ai in 0..fx.abort_calls.len() {
+        let (lid, target_call_id) = fx.abort_calls[ai]
+        for ji in 0..d.active_chats.len() {
+            if d.active_chats[ji].link_id == lid && d.active_chats[ji].call_id == target_call_id {
+                d.active_chats[ji].request_abort()
+                if !d.active_chats[ji].aborted_notified {
+                    d.active_chats[ji].aborted_notified = true
+                    let orig = d.active_chats[ji].origin
+                    send_envelope_to_link(
+                        mut d,
+                        lid,
+                        wrap_envelope(orig, .Error { call_id: target_call_id, error_json: make_error_json("aborted", "turn aborted") })
+                    )
+                }
+            }
+        }
+    }
+    for aci in 0..fx.abort_convs.len() {
+        let target_conv = fx.abort_convs[aci]
+        for ji in 0..d.active_chats.len() {
+            if d.active_chats[ji].req.conversation_id == .Some(target_conv) {
+                d.active_chats[ji].request_abort()
+                if !d.active_chats[ji].aborted_notified {
+                    d.active_chats[ji].aborted_notified = true
+                    let lid = d.active_chats[ji].link_id
+                    let cid = d.active_chats[ji].call_id
+                    let orig = d.active_chats[ji].origin
+                    send_envelope_to_link(
+                        mut d,
+                        lid,
+                        wrap_envelope(orig, .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") })
+                    )
+                }
+            }
+        }
+    }
+
+    // Abort any active local thread mailbox workers for cancelled thread IDs
+    for cti in 0..fx.cancel_threads.len() {
+        let ctid = fx.cancel_threads[cti]
+        for ti in 0..d.active_threads.len() {
+            if d.active_threads[ti].thread_id == ctid {
+                d.active_threads[ti].request_abort()
+            }
+        }
+    }
+}
+
+priv fn format_server_sock_chat_answer(res: ChatSendResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("kind", "answer")
+        w.field_object("value") { mut w =>
+            w.field_bool("ok", true)
+            w.field_u64("conversationId", res.conversation_id)
+            w.field_str("thingId", res.thing_id)
+            w.field_u64("taskId", res.task_id)
+            w.field_str("assistantText", res.assistant_text)
+            w.field_u64("toolCallsRun", res.tool_calls_run)
+            w.field_u64("turns", res.turns.to_u64())
+            w.field_u64("commitSeq", res.commit_seq)
+        }
+    }
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+priv fn format_server_sock_chat_error(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("kind", "error")
+        w.field_str("error", "chat.send failed: $msg")
+    }
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi
+    }
+{
+    if d.active_chats.is_empty() { return }
+    let old_jobs = std.mem.replace(mut d.active_chats, Vec.new_linear<ActiveChatJob>())
+    old_jobs.drain_with { move job =>
+        let finished = false
+        loop () {
+            match job.event_ch.try_recv() {
+                .Ok(ev) => {
+                    match ev {
+                        .Delta { event } => {
+                            if !job.aborted_notified {
+                                let live_json = encode_live_delta_json(event)
+                                if job.server_sock_fd < 0 && job.link_id > 0u64 {
+                                    let live_st = marrow.ribo_chord.StateEntry {
+                                        hold: job.hold_id,
+                                        members: [
+                                            marrow.ribo_chord.MemberOps {
+                                                member: 0u64,
+                                                ops: marrow.ribo_chord.Part.from_str(live_json.clone(), true),
+                                            },
+                                        ],
+                                        failed: [],
+                                        retired: [],
+                                        fresh: [],
+                                    }
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .State { holds: [live_st] })
+                                    )
+                                    broadcast_contract_update(mut d, "chat", live_json, .Some(job.link_id))
+                                } else {
+                                    broadcast_contract_update(mut d, "chat", live_json, .None)
+                                }
+                            }
+                            continue()
+                        }
+                        .Completed { result } => {
+                            finished = true
+                            if !job.aborted_notified {
+                                let (actual_tid, thing_delta_json) = match try upsert_conversation_thing(
+                                    mut d.chord_store,
+                                    job.req.place_id,
+                                    job.req.principal,
+                                    job.req.prompt,
+                                    result.conversation_id,
+                                    result.thing_id,
+                                    result.assistant_text,
+                                    now_ms
+                                ) {
+                                    .Ok(pair) => pair
+                                    .Err(_) => (result.thing_id.clone(), "[]")
+                                }
+                                let final_res = ChatSendResult {
+                                    conversation_id: result.conversation_id,
+                                    thing_id: actual_tid,
+                                    task_id: result.task_id,
+                                    assistant_text: result.assistant_text.clone(),
+                                    tool_calls_run: result.tool_calls_run,
+                                    turns: result.turns,
+                                    commit_seq: result.commit_seq,
+                                    thing_delta_wire_json: thing_delta_json.clone(),
+                                    live_deltas: result.live_deltas.clone(),
+                                }
+                                if job.server_sock_fd >= 0 {
+                                    let ans_line = format_server_sock_chat_answer(final_res)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                } else if job.link_id > 0u64 {
+                                    let thing_st = marrow.ribo_chord.StateEntry {
+                                        hold: job.hold_id,
+                                        members: [
+                                            marrow.ribo_chord.MemberOps {
+                                                member: 0u64,
+                                                ops: marrow.ribo_chord.Part.from_str(thing_delta_json.clone(), true),
+                                            },
+                                        ],
+                                        failed: [],
+                                        retired: [],
+                                        fresh: [],
+                                    }
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .State { holds: [thing_st] })
+                                    )
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id))
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id))
+                                    let res_json = encode_chat_send_result_json(final_res)
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(
+                                            job.origin,
+                                            .Result {
+                                                call_id: job.call_id,
+                                                payload: .Some(marrow.ribo_chord.Payload {
+                                                    body: marrow.ribo_chord.Part.from_str(res_json, true),
+                                                    segments: [],
+                                                }),
+                                            }
+                                        )
+                                    )
+                                } else {
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                }
+                            }
+                            break
+                        }
+                        .Aborted { reason } => {
+                            finished = true
+                            if !job.aborted_notified {
+                                job.aborted_notified = true
+                                if job.server_sock_fd >= 0 {
+                                    let err_line = format_server_sock_chat_error(reason)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                } else if job.link_id > 0u64 {
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("aborted", reason) })
+                                    )
+                                }
+                            }
+                            break
+                        }
+                        .Failed { error } => {
+                            finished = true
+                            if !job.aborted_notified {
+                                if job.server_sock_fd >= 0 {
+                                    let err_line = format_server_sock_chat_error(error)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                } else if job.link_id > 0u64 {
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("provider_error", error) })
+                                    )
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    finished = true
+                    break
+                }
+            }
+        }
+        if finished {
+            ActiveChatJob.finish(move job)
+        } else {
+            d.active_chats.push_linear(move job)
+        }
+    }
+}
+
+priv fn drain_active_threads(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys
+    }
+{
+    if d.active_threads.is_empty() { return }
+    let changed = false
+    let old_jobs = std.mem.replace(mut d.active_threads, Vec.new_linear<ActiveThreadJob>())
+    old_jobs.drain_with { move job =>
+        match job.result_ch.try_recv() {
+            .Ok(res) => {
+                changed = true
+                let tid = marrow.mito_threads.ThreadId.new(res.thread_id.clone())
+                let is_still_cancelled = match try d.thread_orch.store.get_thread(tid.clone()) {
+                    .Ok(.Some(tr)) => tr.status == .Cancelled || tr.status == .HandedOff
+                    _ => false
+                }
+                if !is_still_cancelled {
+                    if res.ok {
+                        let _ = (try d.thread_orch.store.append_message(
+                            tid.clone(),
+                            "assistant",
+                            "message",
+                            res.response_text.clone(),
+                            .None,
+                            .None,
+                            now_ms
+                        )).ok()
+                        // If this thread is a delegated child task, complete the task & update parent!
+                        if (try d.thread_orch.store.find_task_by_child_thread(tid.clone())).ok() is .Some(.Some(task)) {
+                            let _ = (try d.thread_orch.store.update_task_result(
+                                task.task_id,
+                                .Completed,
+                                .ResultAvailable,
+                                .Some(truncate_preview(res.response_text, 240u64)),
+                                now_ms
+                            )).ok()
+                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Completed, .ResultAvailable, now_ms)).ok()
+                            let _ = (try d.thread_orch.store.recompute_parent_work_state(task.parent_thread_id, now_ms)).ok()
+                        } else {
+                            let pending_children = (try d.thread_orch.store.pending_child_count(tid.clone())).ok() ?? 0u64
+                            if pending_children > 0u64 {
+                                let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .WaitingForChildren, .WaitingForChildren, now_ms)).ok()
+                            } else {
+                                let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Idle, .ResultAvailable, now_ms)).ok()
+                            }
+                        }
+                    } else if res.aborted {
+                        let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Cancelled, .Cancelled, now_ms)).ok()
+                    } else {
+                        let _ = (try d.thread_orch.store.append_message(
+                            tid.clone(),
+                            "activity",
+                            "activity",
+                            "error: ${res.error_msg}",
+                            .None,
+                            .None,
+                            now_ms
+                        )).ok()
+                        if (try d.thread_orch.store.find_task_by_child_thread(tid.clone())).ok() is .Some(.Some(task)) {
+                            let _ = (try d.thread_orch.store.update_task_result(
+                                task.task_id,
+                                .Failed,
+                                .ResultAvailable,
+                                .Some("Failed: ${res.error_msg}"),
+                                now_ms
+                            )).ok()
+                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Failed, .ResultAvailable, now_ms)).ok()
+                            let _ = (try d.thread_orch.store.recompute_parent_work_state(task.parent_thread_id, now_ms)).ok()
+                        } else {
+                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Failed, .ResultAvailable, now_ms)).ok()
+                        }
+                    }
+                }
+                ActiveThreadJob.finish(move job)
+            }
+            .Err(.Empty) => {
+                d.active_threads.push_linear(move job)
+            }
+            .Err(.Closed) => {
+                ActiveThreadJob.finish(move job)
+            }
+        }
+    }
+    if changed {
+        let tsnap = snapshot_threads_json(d.thread_orch)
+        broadcast_contract_update(mut d, "threads", tsnap, .None)
+    }
+}
+
+priv fn has_active_thread_worker(jobs: [ActiveThreadJob], thread_id: str) -> bool {
+    for i in 0..jobs.len() {
+        if jobs[i].thread_id == thread_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pump_queued_thread_mailbox(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys
+    }
+{
+    let threads = match try d.thread_orch.list_threads(.None, 100u64) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    let spawned_any = false
+    for i in 0..threads.len() {
+        let tr = threads[i]
+        // Only execute local threads that are not terminal and not already running a worker
+        if tr.environment_id.is_some() { continue }
+        if tr.status.is_terminal() { continue }
+        if has_active_thread_worker(d.active_threads.view_of(), tr.id.raw) { continue }
+
+        let pending = match try d.thread_orch.store.pending_mailbox(tr.id.clone()) {
+            .Ok(m) => m
+            .Err(_) => continue
+        }
+        if pending.is_empty() { continue }
+
+        // Drain the first queued mailbox prompt for this thread and mark it delivered
+        let msg = pending[0].clone()
+        let _ = (try d.thread_orch.store.mark_mailbox_delivered(msg.id)).ok()
+        let _ = (try d.thread_orch.store.update_thread_state(tr.id.clone(), .Running, .Working, now_ms)).ok()
+
+        // Reconstruct full chronological conversation history from persisted `pi_thread_messages`
+        // so follow-up turns preserve all prior user & assistant turns!
+        let history: Vec<marrow.mito_ai.Message> = []
+        let last_user_text = ""
+        let last_was_user = false
+        if (try d.thread_orch.store.read_messages(tr.id.clone(), .Messages, .None, .None, 500u64)) is .Ok(persisted) {
+            for mi in 0..persisted.len() {
+                let pm = persisted[mi]
+                if pm.role == "user" {
+                    history.push(.User {
+                        msg: marrow.mito_ai.UserMessage { content: [.Text { text: pm.content.clone() }] },
+                    })
+                    last_user_text = pm.content.clone()
+                    last_was_user = true
+                } else if pm.role == "assistant" {
+                    let asst_model = match tr.target.model {
+                        .Some(m) => m.clone()
+                        .None => d.agent_config.model_id.clone()
+                    }
+                    history.push(.Assistant {
+                        msg: marrow.mito_ai.AssistantMessage {
+                            content: [.Text { text: pm.content.clone(), text_signature: .None }],
+                            api: d.agent_config.api,
+                            provider: d.agent_config.provider.clone(),
+                            model: asst_model,
+                            stop_reason: .Stop,
+                        },
+                    })
+                    last_was_user = false
+                }
+            }
+        }
+        if !last_was_user || last_user_text != msg.content {
+            history.push(.User {
+                msg: marrow.mito_ai.UserMessage { content: [.Text { text: msg.content.clone() }] },
+            })
+        }
+
+        let eff_cfg = d.agent_config.clone()
+        if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+            eff_cfg.mcp_servers = d.mcp_servers.clone()
+        }
+        if (try enqueue_thread_job(
+            d.thread_job_ch,
+            tr.id.raw.clone(),
+            tr.workspace_dir.clone(),
+            tr.target.driver_kind.clone(),
+            tr.target.model.clone(),
+            msg.content.clone(),
+            history,
+            eff_cfg,
+            d.mcp_servers.clone(),
+            d.wake_write_fd
+        )) is .Ok(job) {
+            d.active_threads.push_linear(move job)
+            spawned_any = true
+        }
+    }
+    if spawned_any {
+        let tsnap = snapshot_threads_json(d.thread_orch)
+        broadcast_contract_update(mut d, "threads", tsnap, .None)
+    }
+}
+
+priv fn pump_remote_thread_mirrors(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    if d.last_remote_sync_ms > 0 && now_ms - d.last_remote_sync_ms < 200 {
+        return
+    }
+    d.last_remote_sync_ms = now_ms
+    let threads = match try d.thread_orch.list_threads(.None, 100u64) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    let any_changed = false
+    for i in 0..threads.len() {
+        let tr = threads[i]
+        if tr.environment_id is .Some(rem_env) && !rem_env.raw.is_empty() && rem_env.raw != d.environment_id {
+            if !tr.status.is_terminal() && (tr.status != .Idle || tr.work_state == .Working) {
+                if (try d.thread_orch.sync_remote_thread_mirror(tr.id.clone())).ok() == .Some(true) {
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if any_changed {
+        let tsnap = snapshot_threads_json(d.thread_orch)
+        broadcast_contract_update(mut d, "threads", tsnap, .None)
+    }
+}
+
+priv fn extract_meta_str_field(meta_json: str, field: str) -> Option<str> {
+    if meta_json.trim().is_empty() { return .None }
+    let bytes = std.bytes.of_str(meta_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    if ds.text.trim().is_empty() { return .None }
+    .Some(ds.text)
+}
+
+/// Actively re-dispatches any crash-recovered `Pending` durable `Generation` tasks onto the
+/// background chat worker pool so interrupted turns retry and complete after `roamd` restart.
+priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi
+    }
+{
+    if d.last_recovery_poll_ms > 0 && now_ms - d.last_recovery_poll_ms < 300 {
+        return
+    }
+    d.last_recovery_poll_ms = now_ms
+
+    let pending_reqs: Vec<(u64, ChatSendRequest)> = []
+    let snap_res = try {
+        provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
+            marrow.cyto_store.DurableStore.snapshot()?
+        }
+    }
+    let .Ok(snap) = snap_res else { return }
+
+    snap.tasks.for_each { _, t =>
+        if t.state == .Pending && !d.dispatched_recovery_tasks.contains(t.id.raw) {
+            if t.kind is .Generation { model_id, .. } {
+                let place_id = marrow.ribo_things.DEFAULT_HOME_PLACE_ID
+                let thing_id = "conv-${t.conversation_id.raw}"
+                if snap.conversations.lookup(t.conversation_id) is .Some(conv) {
+                    if extract_meta_str_field(conv.meta_json, "placeId") is .Some(pid) {
+                        place_id = pid
+                    }
+                    if extract_meta_str_field(conv.meta_json, "thingId") is .Some(tid) {
+                        thing_id = tid
+                    }
+                }
+                let last_prompt = ""
+                let best_entry_id: u64 = 0u64
+                snap.entries.for_each { _, ent =>
+                    if ent.conversation_id == t.conversation_id && ent.kind == "user_message" && ent.id.raw >= best_entry_id {
+                        if extract_meta_str_field(ent.payload_json, "text") is .Some(txt) {
+                            last_prompt = txt
+                            best_entry_id = ent.id.raw
+                        }
+                    }
+                }
+                if last_prompt.is_empty() {
+                    last_prompt = "Continue"
+                }
+                let safe_tid = sanitize_chat_thing_id(d.chord_store, .Some(thing_id))
+                let model_opt: Option<str> = if model_id.trim().is_empty() { .None } else { .Some(model_id.clone()) }
+                pending_reqs.push((
+                    t.id.raw,
+                    ChatSendRequest {
+                        conversation_id: .Some(t.conversation_id.raw),
+                        thing_id: safe_tid,
+                        place_id,
+                        prompt: last_prompt,
+                        model: model_opt,
+                        principal: "owner",
+                        resume_task_id: .Some(t.id.raw),
+                        resume_attempt: t.attempt,
+                    }
+                ))
+            }
+        }
+    }
+
+    for i in 0..pending_reqs.len() {
+        let (task_raw, req) = pending_reqs[i].clone()
+        let cwd = resolve_chat_cwd(d.chord_store, req.place_id)
+        let eff_cfg = d.agent_config.clone()
+        if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+            eff_cfg.mcp_servers = d.mcp_servers.clone()
+        }
+        if (try enqueue_chat_job(
+            d.chat_job_ch,
+            0u64,
+            0u64,
+            .None,
+            0u64,
+            false,
+            req,
+            eff_cfg,
+            cwd,
+            d.db_path,
+            d.coordinator,
+            now_ms,
+            d.wake_write_fd,
+            -1
+        )) is .Ok(job) {
+            let _ = d.dispatched_recovery_tasks.insert(task_raw)
+            d.active_chats.push_linear(move job)
+        }
+    }
+}
+
+priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    loop () {
+        let ev = match d.radius_in_ch.try_recv() {
+            .Ok(e) => e
+            .Err(_) => return
+        }
+        let RadiusInboundEvent { kind, reply_sink } = move ev
+        let out_frames: Vec<marrow.ribo_radius.TunnelFrame> = []
+
+        match kind {
+            .OpenStream { stream_id, principal_user_id, role } => {
+                // Evict any stale slot with the same stream_id first.
+                let old_streams = std.mem.replace(mut d.radius_streams, [])
+                old_streams.drain_with { move slot =>
+                    if slot.stream_id == stream_id {
+                        for hi in 0..slot.session.holds.len() {
+                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
+                        }
+                    } else {
+                        d.radius_streams.push(move slot)
+                    }
+                }
+
+                let eff_principal = if principal_user_id.trim().is_empty() { "owner" } else { principal_user_id.trim().clone() }
+                let low_role = ascii_lower_str(role.trim())
+                if low_role == "owner" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Owner)
+                } else if low_role == "member" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Member)
+                } else if low_role == "viewer" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Viewer)
+                }
+
+                let relay_origin = match d.radius_config {
+                    .Some(rcfg) => rcfg.gateway_url.clone()
+                    .None => "https://radius.local"
+                }
+                let lid = d.next_link_id
+                d.next_link_id += 1u64
+                if (try ChordSession.new(lid, eff_principal.clone(), .RadiusEdge { relay_origin, provider: "radius", subject: eff_principal })) is .Ok(sess) {
+                    d.radius_streams.push(RadiusStreamSlot { stream_id, session: move sess })
+                }
+            }
+            .Data { stream_id, wire_bytes } => {
+                if (try marrow.ribo_chord.decode_wire_envelope(wire_bytes.view_of())) is .Ok(wire_env) {
+                    for i in 0..d.radius_streams.len() {
+                        if d.radius_streams[i].stream_id == stream_id {
+                            let lid = d.radius_streams[i].session.link_id
+                            let dispatch = handle_chord_wire_envelope(
+                                mut d.radius_streams[i].session,
+                                wire_env,
+                                d.incarnation,
+                                mut d.chord_store,
+                                d.db_path,
+                                mut d.coordinator,
+                                mut d.wake_daemon,
+                                mut d.thread_orch,
+                                d.home_dir,
+                                d.data_dir,
+                                mut d.mcp_servers,
+                                mut d.agent_config,
+                                mut d.widget_registry,
+                                mut d.admission,
+                                now_ms
+                            )
+                            for ri in 0..dispatch.replies.len() {
+                                if (try marrow.ribo_chord.encode_wire_envelope(dispatch.replies[ri])) is .Ok(raw) {
+                                    let b64 = marrow.mito_threads.base64_encode(raw.view_of())
+                                    out_frames.push(.Data { stream_id, payload_base64: b64 })
+                                }
+                            }
+                            record_dispatch_effects(mut fx, lid, false, dispatch)
+                            break
+                        }
+                    }
+                }
+            }
+            .CloseStream { stream_id, reason: _ } => {
+                let old_streams = std.mem.replace(mut d.radius_streams, [])
+                old_streams.drain_with { move slot =>
+                    if slot.stream_id == stream_id {
+                        for hi in 0..slot.session.holds.len() {
+                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
+                        }
+                    } else {
+                        d.radius_streams.push(move slot)
+                    }
+                }
+            }
+            .Disconnected => {
+                for i in 0..d.radius_streams.len() {
+                    for hi in 0..d.radius_streams[i].session.holds.len() {
+                        d.admission.evaluator.arena.remove(d.radius_streams[i].session.holds[hi].sub_id)
+                    }
+                }
+                d.radius_streams.clear()
+            }
+        }
+
+        match move reply_sink {
+            .Some(sink) => {
+                let _ = sink.send(move out_frames)
+                std.sync.Sink.release(move sink)
+            }
+            .None => {}
+        }
+        continue()
+    }
+}
+
+priv fn current_radius_live_status(d: RoamDaemon) -> RadiusLiveStatus {
+    match d.radius_config {
+        .Some(cfg) if cfg.enabled => {
+            RadiusLiveStatus {
+                enabled: true,
+                server_id: .Some(cfg.server_id.clone()),
+                gateway_url: .Some(cfg.gateway_url.clone()),
+                connected: d.radius_state.is_connected(),
+            }
+        }
+        _ => RadiusLiveStatus {}
+    }
+}
+
+/// Runs a single nonblocking `poll()` iteration over HTTP/WS, `server.sock`, `chord.sock`,
+/// background worker wake pipe, and all active client connections.
+/// Returns `true` if the daemon should keep running.
+pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    if d.stop_requested || RoamNetFfi.stop_requested() != 0 {
+        d.stop_requested = true
+        return false
+    }
+
+    let now_tick = RoamNetFfi.wall_ms()
+    if d.wake_daemon.next_wake_ms() is .Some(next_ms) && next_ms <= now_tick {
+        let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.wake_daemon, mut d.coordinator, now_tick)).ok()
+    }
+
+    // Drain any already-queued background chat/thread/radius events, launch pending thread
+    // mailbox work, re-dispatch crash-recovered durable generations, and sync remote mirrors.
+    let pre_fx = PendingClientEffects.new()
+    drain_radius_inbound(mut d, mut pre_fx, now_tick)
+    apply_client_effects(mut d, pre_fx, now_tick)
+    drain_active_chats(mut d, now_tick)
+    drain_active_threads(mut d, now_tick)
+    pump_queued_thread_mailbox(mut d, now_tick)
+    pump_pending_durable_generations(mut d, now_tick)
+    pump_remote_thread_mirrors(mut d, now_tick)
+
+    let http_count = d.http_clients.len()
+    let chord_count = d.chord_clients.len()
+    let total_fds = 4u64 + http_count + chord_count
+    let fds: Vec<i32> = Vec.with_capacity(total_fds)
+    fds.push(d.http_fd)
+    fds.push(d.server_sock_fd)
+    fds.push(d.chord_listener.fd())
+    fds.push(d.wake_read_fd)
+    for i in 0..http_count {
+        fds.push(d.http_clients[i].fd)
+    }
+    for j in 0..chord_count {
+        fds.push(d.chord_clients[j].conn.fd())
+    }
+
+    let revents: Vec<u32> = Vec.filled(total_fds, 0u32)
+    let rc = RoamNetFfi.poll_fds(
+        fds.view_of(),
+        mut revents.items.slice_mut(0u64, total_fds),
+        timeout_ms
+    )
+    if rc <= 0 {
+        if RoamNetFfi.stop_requested() != 0 {
+            d.stop_requested = true
+            return false
+        }
+        return !d.stop_requested
+    }
+
+    let now_ms = RoamNetFfi.wall_ms()
+
+    // 0. Drain background worker wake pipe and flush ready chat/thread/radius events immediately
+    if (revents[3] & POLL_EVENT_READ) != 0u32 {
+        RoamNetFfi.wake_drain(d.wake_read_fd)
+        let wake_fx = PendingClientEffects.new()
+        drain_radius_inbound(mut d, mut wake_fx, now_ms)
+        apply_client_effects(mut d, wake_fx, now_ms)
+        drain_active_chats(mut d, now_ms)
+        drain_active_threads(mut d, now_ms)
+    }
+
+    // 1. Accept new HTTP/WS connections
+    if (revents[0] & POLL_EVENT_READ) != 0u32 {
+        loop () {
+            let out_fd: Vec<i32> = [-1]
+            let arc = RoamNetFfi.tcp_accept(d.http_fd, mut out_fd.items.slice_mut(0u64, 1u64))
+            if arc < 0 { break }
+            d.http_clients.push(HttpClientSlot {
+                fd: out_fd[0],
+                mode: .Http,
+                recv_buf: [],
+                ws_frag_op: 0u8,
+                ws_frag_buf: [],
+                session: .None,
+            })
+            continue()
+        }
+    }
+
+    // 2. Accept and serve `server.sock` commands (with strict `SO_PEERCRED` UID enforcement)
+    if (revents[1] & POLL_EVENT_READ) != 0u32 {
+        let radius_live = current_radius_live_status(d)
+        loop () {
+            let accepted = try accept_server_sock_peercred(d.server_sock_fd, d.expected_uid)
+            match accepted {
+                .Ok(.Some((cfd, _, _))) => {
+                    if read_line_with_timeout(cfd, 1000) is .Some(line) {
+                        let resp = dispatch_server_sock_command(
+                            line,
+                            mut d.chord_store,
+                            d.db_path,
+                            mut d.coordinator,
+                            mut d.thread_orch,
+                            d.home_dir,
+                            d.data_dir,
+                            mut d.mcp_servers,
+                            mut d.agent_config,
+                            d.port,
+                            d.pid,
+                            radius_live,
+                            now_ms,
+                            true
+                        )
+                        if resp.start_chat is .Some(chat_req) {
+                            let cwd = resolve_chat_cwd(d.chord_store, chat_req.place_id)
+                            let eff_cfg = d.agent_config.clone()
+                            if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+                                eff_cfg.mcp_servers = d.mcp_servers.clone()
+                            }
+                            match try enqueue_chat_job(
+                                d.chat_job_ch,
+                                0u64,
+                                0u64,
+                                .None,
+                                0u64,
+                                false,
+                                chat_req,
+                                eff_cfg,
+                                cwd,
+                                d.db_path,
+                                d.coordinator,
+                                now_ms,
+                                d.wake_write_fd,
+                                cfd
+                            ) {
+                                .Ok(job) => {
+                                    d.active_chats.push_linear(move job)
+                                    // `cfd` is now owned by `job.server_sock_fd` until turn completes!
+                                    continue()
+                                }
+                                .Err(e) => {
+                                    let err_line = format_server_sock_chat_error("$e")
+                                    let _ = write_socket_all(cfd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(cfd)
+                                    continue()
+                                }
+                            }
+                        }
+                        let _ = write_socket_all(cfd, std.bytes.of_str(resp.json_line).view_of(), 2000)
+                        for bi in 0..resp.broadcasts.len() {
+                            broadcast_contract_update(
+                                mut d,
+                                resp.broadcasts[bi].contract_type,
+                                resp.broadcasts[bi].ops_json,
+                                .None
+                            )
+                        }
+                        if resp.should_stop {
+                            d.stop_requested = true
+                        }
+                    }
+                    RoamNetFfi.close(cfd)
+                    continue()
+                }
+                .Ok(.None) => break
+                .Err(.PeerCredMismatch) => continue()
+                .Err(_) => break
+            }
+        }
+    }
+
+    // 3. Accept new `chord.sock` local IPC connections (with `SO_PEERCRED` UID enforcement)
+    if (revents[2] & POLL_EVENT_READ) != 0u32 {
+        match try d.chord_listener.accept_expecting_uid(0, d.expected_uid) {
+            .Ok(conn) => {
+                let lid = d.next_link_id
+                d.next_link_id += 1u64
+                match try ChordSession.new(lid, "owner", .LocalUnix) {
+                    .Ok(sess) => {
+                        d.chord_clients.push_linear(ChordIpcSlot { conn: move conn, session: move sess })
+                    }
+                    .Err(_) => marrow.ribo_ipc.ChordUnixConn.close(move conn)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let fx = PendingClientEffects.new()
+
+    // 4. Service existing HTTP/WS clients
+    if http_count > 0u64 {
+        let old_clients = std.mem.replace(mut d.http_clients, [])
+        let plugins_len = d.plugins.len()
+        let h_idx: u64 = 0u64
+        old_clients.drain_with { move slot =>
+            let ev = if h_idx < http_count { revents[4u64 + h_idx] } else { 0u32 }
+            h_idx += 1u64
+            if ev == 0u32 {
+                d.http_clients.push(move slot)
+            } else if (ev & POLL_EVENT_READ) != 0u32 {
+                let alive = handle_http_client_event(
+                    mut slot,
+                    d.port,
+                    plugins_len,
+                    d.web_dir,
+                    d.incarnation,
+                    d.sip_key,
+                    mut d.next_link_id,
+                    mut d.chord_store,
+                    d.db_path,
+                    mut d.coordinator,
+                    mut d.wake_daemon,
+                    mut d.thread_orch,
+                    d.home_dir,
+                    d.data_dir,
+                    mut d.mcp_servers,
+                    mut d.agent_config,
+                    mut d.widget_registry,
+                    mut d.admission,
+                    mut fx,
+                    now_ms
+                )
+                if alive {
+                    d.http_clients.push(move slot)
+                } else {
+                    RoamNetFfi.close(slot.fd)
+                }
+            } else {
+                RoamNetFfi.close(slot.fd)
+            }
+        }
+    }
+
+    // 5. Service existing `chord.sock` IPC clients (linear Vec drain_with)
+    if chord_count > 0u64 {
+        let old_ipc = std.mem.replace(mut d.chord_clients, Vec.new_linear<ChordIpcSlot>())
+        let idx: u64 = 0u64
+        old_ipc.drain_with { move slot =>
+            let ev = if idx < chord_count { revents[4u64 + http_count + idx] } else { 0u32 }
+            idx += 1u64
+            if ev == 0u32 {
+                d.chord_clients.push_linear(move slot)
+            } else if (ev & POLL_EVENT_READ) != 0u32 {
+                let alive = handle_chord_ipc_slot_readable(
+                    mut slot,
+                    d.incarnation,
+                    mut d.chord_store,
+                    d.db_path,
+                    mut d.coordinator,
+                    mut d.wake_daemon,
+                    mut d.thread_orch,
+                    d.home_dir,
+                    d.data_dir,
+                    mut d.mcp_servers,
+                    mut d.agent_config,
+                    mut d.widget_registry,
+                    mut d.admission,
+                    mut fx,
+                    now_ms
+                )
+                if alive {
+                    d.chord_clients.push_linear(move slot)
+                } else {
+                    let ChordIpcSlot { conn, session: _ } = move slot
+                    marrow.ribo_ipc.ChordUnixConn.close(move conn)
+                }
+            } else {
+                let ChordIpcSlot { conn, session: _ } = move slot
+                marrow.ribo_ipc.ChordUnixConn.close(move conn)
+            }
+        }
+    }
+
+    // 6. Apply all collected broadcasts, async chat launches, aborts, and widget surface forwards
+    apply_client_effects(mut d, fx, now_ms)
+    pump_queued_thread_mailbox(mut d, now_ms)
+
+    !d.stop_requested && RoamNetFfi.stop_requested() == 0
+}
+
+/// Runs the daemon event loop with concurrent background chat, thread mailbox, and Radius
+/// tunnel worker tasks until `stop` is received on `server.sock` or `SIGTERM`/`SIGINT` arrives.
+pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
+    needs {
+        std.tasks.Tasks,
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.WidgetBuildRunner,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_tools.ToolExecutor,
+        marrow.mito_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    let radius_cfg_opt = d.radius_config.clone()
+    let chat_ch = d.chat_job_ch
+    let thread_ch = d.thread_job_ch
+    let r_in_ch = d.radius_in_ch
+    let r_out_ch = d.radius_out_ch
+    let r_wake_fd = d.wake_write_fd
+    let r_stop = std.sync.Shared.share(d.radius_state.stop_flag)
+    let r_conn = std.sync.Shared.share(d.radius_state.connected_flag)
+    let r_att = std.sync.Shared.share(d.radius_state.attempts)
+    let r_cancel = std.tasks.CancelSource.share(d.radius_state.cancel_source)
+
+    scope {
+        let cw1 = fork { run_chat_worker_loop(chat_ch) }
+        let cw2 = fork { run_chat_worker_loop(chat_ch) }
+        let tw1 = fork { run_thread_worker_loop(thread_ch) }
+        let tw2 = fork { run_thread_worker_loop(thread_ch) }
+        let rw = fork {
+            if radius_cfg_opt is .Some(rcfg) && rcfg.enabled {
+                run_radius_tunnel_loop(rcfg, r_stop, r_conn, r_att, r_cancel, r_in_ch, r_out_ch, r_wake_fd)
+            }
+        }
+
+        while d.step(50) {}
+
+        // Signal all background workers to stop and join cleanly before returning.
+        d.radius_state.request_stop()
+        std.sync.Channel.close(d.radius_in_ch)
+        loop () {
+            match d.radius_in_ch.try_recv() {
+                .Ok(ev) => RadiusInboundEvent.discard(move ev)
+                .Err(_) => break
+            }
+            continue()
+        }
+        for ci in 0..d.active_chats.len() {
+            d.active_chats[ci].request_abort()
+        }
+        for ti in 0..d.active_threads.len() {
+            d.active_threads[ti].request_abort()
+        }
+        std.sync.Channel.close(d.chat_job_ch)
+        std.sync.Channel.close(d.thread_job_ch)
+
+        let _ = std.tasks.Task.join_ok(move cw1)
+        let _ = std.tasks.Task.join_ok(move cw2)
+        let _ = std.tasks.Task.join_ok(move tw1)
+        let _ = std.tasks.Task.join_ok(move tw2)
+        let _ = std.tasks.Task.join_ok(move rw)
+    }
+
+    std.sync.Shared.release_atomic(move r_stop)
+    std.sync.Shared.release_atomic(move r_conn)
+    std.sync.Shared.release_atomic(move r_att)
+    std.tasks.CancelSource.close(move r_cancel)
+}
+
+/// Gracefully shuts down `RoamDaemon`, stopping background workers, removing `port.json`,
+/// unlinking sockets, and closing all connections and SQLite stores cleanly.
+pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
+    needs {
+        RoamNetFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.cyto_sqlite.SqlSys
+    }
+{
+    let RoamDaemon {
+        data_dir: _,
+        home_dir: _,
+        environment_id: _,
+        db_path: _,
+        server_sock_path,
+        chord_sock_path: _,
+        port_json_path,
+        port: _,
+        pid: _,
+        expected_uid: _,
+        incarnation: _,
+        stop_requested: _,
+        chord_store,
+        durable_store,
+        thread_orch,
+        coordinator: _,
+        wake_daemon: _,
+        last_recovery: _,
+        admission: _,
+        plugins: _,
+        mcp_servers: _,
+        radius_config: _,
+        web_dir: _,
+        agent_config: _,
+        widget_registry,
+        http_fd,
+        server_sock_fd,
+        wake_read_fd,
+        wake_write_fd,
+        chord_listener,
+        http_clients,
+        chord_clients,
+        radius_streams: _,
+        active_chats,
+        active_threads,
+        chat_job_ch,
+        thread_job_ch,
+        radius_in_ch,
+        radius_out_ch,
+        radius_state,
+        dispatched_recovery_tasks: _,
+        last_recovery_poll_ms: _,
+        last_remote_sync_ms: _,
+        next_link_id: _,
+        sip_key: _,
+    } = move d
+
+    // Remove `port.json` first so observers immediately see shutdown.
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(port_json_path).view_of())
+
+    radius_state.request_stop()
+    RadiusTunnelState.close(move radius_state)
+    std.sync.Channel.close_drain(move radius_in_ch) { move item =>
+        RadiusInboundEvent.discard(move item)
+    }
+    std.sync.Channel.release(move radius_out_ch)
+    std.sync.Channel.close_drain(move chat_job_ch) { move item =>
+        ChatWorkerArgs.discard(move item)
+    }
+    std.sync.Channel.close_drain(move thread_job_ch) { move item =>
+        ThreadWorkerArgs.discard(move item)
+    }
+    active_chats.drain_with { move job =>
+        job.request_abort()
+        ActiveChatJob.finish(move job)
+    }
+    active_threads.drain_with { move job =>
+        job.request_abort()
+        ActiveThreadJob.finish(move job)
+    }
+
+    widget_registry.close_fds()
+
+    for i in 0..http_clients.len() {
+        RoamNetFfi.close(http_clients[i].fd)
+    }
+    chord_clients.drain_with { move slot =>
+        let ChordIpcSlot { conn, session: _ } = move slot
+        marrow.ribo_ipc.ChordUnixConn.close(move conn)
+    }
+
+    RoamNetFfi.close(wake_read_fd)
+    RoamNetFfi.close(wake_write_fd)
+    RoamNetFfi.close(http_fd)
+    RoamNetFfi.close(server_sock_fd)
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+    marrow.ribo_ipc.ChordUnixListener.close(move chord_listener)
+
+    marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+    marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+    marrow.ribo_chord.ChordStore.close(move chord_store)
+}

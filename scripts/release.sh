@@ -214,7 +214,7 @@ else
     }
 
     if [ "$IN_CONTAINER" -eq 0 ] && ! has_native_build_env; then
-        if command -v docker >/dev/null 2>&1 && docker image inspect "${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}" >/dev/null 2>&1; then
+        if command -v docker >/dev/null 2>&1 && docker image inspect "${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}" >/dev/null 2>&1; then
             REL_BIN_STAGE="${BIN_STAGE#"$ROOT"/}"
             if [ "$REL_BIN_STAGE" = "$BIN_STAGE" ]; then
                 echo "release.sh: --out-dir must be inside workspace when building via scripts/dev-shell.sh" >&2

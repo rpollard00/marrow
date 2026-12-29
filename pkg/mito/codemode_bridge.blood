@@ -1,0 +1,396 @@
+/// QuickJS-NG `code_mode` tool wiring (`marrow.mito_codemode.CodemodeEngine` + BM25 `api()`)
+/// and unified `ExtendedToolDispatch` layers connecting MCP tools + `code_mode` right inside
+/// `LocalToolRunnerAdapter`.
+namespace marrow.mito
+
+pub const CODE_MODE_TOOL_NAME: str = "code_mode"
+pub const CODEMODE_UPSTREAM_NAME: str = "codemode"
+
+pub fn is_codemode_tool_name(name: str) -> bool {
+    name == CODE_MODE_TOOL_NAME || name == CODEMODE_UPSTREAM_NAME
+}
+
+/// Returns the upstream-named `codemode` `ToolDef` exposing sandboxed QuickJS-NG execution
+/// with `tools.read`, `tools.write`, `tools.edit`, `tools.bash`, `tools.grep`, `tools.find`,
+/// `tools.ls`, and `tools.mcp__<server>__<tool>` bindings.
+pub fn codemode_tool_def() -> marrow.mito_ai.ToolDef {
+    marrow.mito_ai.ToolDef {
+        name: CODEMODE_UPSTREAM_NAME,
+        description: "Execute JavaScript in a sandboxed QuickJS-NG runtime with tools.* (read, write, edit, bash, grep, find, ls, mcp__<server>__<tool>), api(query), describeNamespace(ns), and hostCall(ns, fn, args).",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute in the sandbox. May call tools.<name>(args), tools.mcp__<server>__<tool>(args), api(query), describeNamespace(ns), and hostCall(ns, fn, args).\"},\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Optional execution timeout in milliseconds (default 5000)\"}},\"required\":[\"code\"]}",
+    }
+}
+
+/// Returns the LLM `ToolDef` exposing sandboxed QuickJS-NG `code_mode` execution.
+pub fn code_mode_tool_def() -> marrow.mito_ai.ToolDef {
+    marrow.mito_ai.ToolDef {
+        name: CODE_MODE_TOOL_NAME,
+        description: "Execute JavaScript in a sandboxed QuickJS-NG runtime with tools.*, BM25 api(query), describeNamespace(ns), and hostCall(ns, fn, args) access to workspace and MCP tools.",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript code to execute in the sandbox. May call tools.<name>(args), api(query), describeNamespace(ns), and hostCall(ns, fn, args).\"},\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Optional execution timeout in milliseconds (default 5000)\"}},\"required\":[\"code\"]}",
+    }
+}
+
+/// Builds a BM25 `ApiCatalog` from active built-in workspace tools, first-class
+/// `threads` + `mcp` plugins (`marrow.mito_threads.register_plugins_in_codemode`),
+/// and discovered MCP server tools.
+pub fn build_codemode_catalog(
+    local_tools: Vec<marrow.mito_ai.ToolDef>,
+    mcp_tools: Vec<marrow.mito_mcp.McpTool>
+) -> marrow.mito_codemode.ApiCatalog {
+    let cat = marrow.mito_codemode.ApiCatalog.new()
+    cat.add_namespace(
+        "tools",
+        "Built-in workspace file, search, and shell tools.",
+        "Invoke via hostCall('tools', '<name>', argsObj).",
+        ["local", "pi", "workspace"]
+    )
+    for td in local_tools {
+        if is_codemode_tool_name(td.name)
+            || td.name.starts_with("mcp__")
+            || is_threads_plugin_tool(td.name)
+            || is_mcp_plugin_tool(td.name)
+        {
+            continue
+        }
+        cat.add_function("tools", td.name, td.description, [], "json")
+    }
+
+    marrow.mito_threads.register_plugins_in_codemode(mut cat)
+
+    let seen_servers: Vec<str> = []
+    for mt in mcp_tools {
+        let already = for s in seen_servers {
+            if s == mt.server_name { break true }
+        } else {
+            false
+        }
+        if !already {
+            seen_servers.push(mt.server_name.clone())
+            cat.add_namespace(
+                mt.server_name,
+                "MCP server '${mt.server_name}' tools.",
+                "Invoke via hostCall('${mt.server_name}', '<tool>', argsObj).",
+                ["mcp__${mt.server_name}"]
+            )
+        }
+        cat.add_function(mt.server_name, mt.name, mt.description, [], "json")
+    }
+    cat
+}
+
+/// Holds a ready-to-run `CodemodeEngine` (BM25 index + replay journal).
+pub struct CodemodeRunner {
+    pub engine: marrow.mito_codemode.CodemodeEngine
+    pub enabled: bool
+}
+
+pub fn CodemodeRunner.new(
+    local_tools: Vec<marrow.mito_ai.ToolDef>,
+    mcp_tools: Vec<marrow.mito_mcp.McpTool>,
+    enabled: bool
+) -> CodemodeRunner needs { std.sys.Random } fails { marrow.mito_codemode.CodemodeError } {
+    let cat = build_codemode_catalog(local_tools, mcp_tools)
+    let index = marrow.mito_codemode.Bm25Index.build(cat)?
+    let engine = marrow.mito_codemode.CodemodeEngine.new(marrow.mito_codemode.CodemodeConfig.default(), move index)
+    CodemodeRunner { engine, enabled }
+}
+
+priv fn dispatch_result_to_host_response(
+    res: marrow.mito_core.ToolDispatchResult
+) -> marrow.mito_codemode.HostCallResponse {
+    let parts: Vec<str> = []
+    for b in res.content {
+        if b is .Text { text, .. } { parts.push(text.clone()) }
+    }
+    let text = marrow.mito_ai.join_strs(parts, "\n")
+    if res.is_error {
+        return marrow.mito_codemode.HostCallResponse.err(text)
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("text", text)
+        w.field_bool("isError", false)
+    }
+    marrow.mito_codemode.HostCallResponse.ok(w.finish())
+}
+
+priv fn decode_json_string_or_raw(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "undefined" {
+        return ""
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if c_kind(cur) == .Str {
+        return c_str(cur) ?? trimmed
+    }
+    trimmed
+}
+
+priv fn format_codemode_outcome_for_tool(
+    tool_name: str,
+    outcome: marrow.mito_codemode.CodemodeOutcome
+) -> marrow.mito_core.ToolDispatchResult {
+    // Upstream `codemode` returns clean unwrapped script output (Prior #44).
+    if tool_name == CODEMODE_UPSTREAM_NAME {
+        if !outcome.is_ok() {
+            let err_txt = if !outcome.error_text.trim().is_empty() {
+                outcome.error_text.clone()
+            } else {
+                match outcome.status {
+                    .Timeout => "Codemode execution timed out"
+                    .Oom => "Codemode execution ran out of memory"
+                    _ => "Codemode execution failed"
+                }
+            }
+            return marrow.mito_core.ToolDispatchResult {
+                content: [.Text { text: err_txt }],
+                is_error: true,
+            }
+        }
+        let val_str = decode_json_string_or_raw(outcome.result_json)
+        let console_str = outcome.console_output.trim()
+        let out_txt = if !console_str.is_empty() && !val_str.is_empty() && val_str != "null" {
+            "$console_str\n$val_str"
+        } else if !val_str.is_empty() && val_str != "null" {
+            val_str
+        } else if !console_str.is_empty() {
+            console_str
+        } else if outcome.result_json.trim() == "null" {
+            "null"
+        } else {
+            "undefined"
+        }
+        return marrow.mito_core.ToolDispatchResult {
+            content: [.Text { text: out_txt }],
+            is_error: false,
+        }
+    }
+
+    // Legacy `code_mode` structured JSON envelope for internal tooling / replay tests.
+    let status_str = match outcome.status {
+        .Ok => "ok"
+        .Timeout => "timeout"
+        .Oom => "oom"
+        .Exception => "exception"
+        .HostCallNeeded => "host_call_needed"
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("status", status_str)
+        if outcome.is_ok() {
+            write_raw_json_or(mut w, "result", outcome.result_json, "null")
+        } else {
+            w.field_str("error", outcome.error_text)
+        }
+        if !outcome.console_output.is_empty() {
+            w.field_str("console", outcome.console_output)
+        }
+        w.field_u64("liveCalls", outcome.live_calls)
+        w.field_u64("replayedCalls", outcome.replayed_calls)
+    }
+    marrow.mito_core.ToolDispatchResult {
+        content: [.Text { text: w.finish() }],
+        is_error: !outcome.is_ok(),
+    }
+}
+
+/// Prepends a local callable+namespace `tools` Proxy shadowing QuickJS-NG's namespace-only
+/// global so `await tools.read({...})`, `await tools.mcp__demo__echo({...})`, AND
+/// `await tools.demo.echo({...})` all work 1:1 with upstream `pi`.
+priv fn wrap_codemode_tools_shim(code: str) -> str {
+    let shim = "const tools = new Proxy(Object.create(null), { get(_t, prop) { if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') return undefined; const fn = function (args) { if (prop.startsWith('mcp__')) { const rest = prop.slice(5); const sep = rest.indexOf('__'); if (sep > 0 && sep + 2 < rest.length) return hostCall(rest.slice(0, sep), rest.slice(sep + 2), args === undefined ? '{}' : args); } return hostCall('tools', prop, args === undefined ? '{}' : args); }; return new Proxy(fn, { get(_f, sub) { if (typeof sub !== 'string' || sub === 'then' || sub === 'toJSON') return undefined; return function (args) { return hostCall(prop, sub, args === undefined ? '{}' : args); }; } }); } });\n"
+    "$shim$code"
+}
+
+priv fn run_codemode_args_named(
+    tool_name: str,
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    args_json: str
+) -> marrow.mito_core.ToolDispatchResult
+    needs { marrow.mito_codemode.QjsFfi, std.sys.Random, marrow.mito_codemode.HostToolHandler }
+{
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if c_kind(cur) != .Object {
+        return marrow.mito_core.ToolDispatchResult {
+            content: [.Text { text: "code_mode arguments must be a JSON object with a 'code' string" }],
+            is_error: true,
+        }
+    }
+    let code = c_fstr(cur, "code") ?? ""
+    if code.trim().is_empty() {
+        return marrow.mito_core.ToolDispatchResult {
+            content: [.Text { text: "code_mode requires non-empty 'code' parameter" }],
+            is_error: true,
+        }
+    }
+    let timeout_override = c_fu64(cur, "timeoutMs")
+    let wrapped_code = wrap_codemode_tools_shim(code)
+
+    let outcome_res: Result<marrow.mito_codemode.CodemodeOutcome, str> = runner.with_mutex { mut r =>
+        if !r.enabled {
+            return Result<marrow.mito_codemode.CodemodeOutcome, str>.Err("code_mode is not enabled")
+        }
+        let prev_timeout = r.engine.config.timeout_ms
+        if timeout_override is .Some(ms) && ms > 0u64 {
+            r.engine.config.timeout_ms = ms
+        }
+        let res = try r.engine.execute(wrapped_code)
+        r.engine.config.timeout_ms = prev_timeout
+        match res {
+            .Ok(o) => Result<marrow.mito_codemode.CodemodeOutcome, str>.Ok(o)
+            .Err(err) => Result<marrow.mito_codemode.CodemodeOutcome, str>.Err("code_mode error: $err")
+        }
+    }
+
+    match outcome_res {
+        .Ok(outcome) => format_codemode_outcome_for_tool(tool_name, outcome)
+        .Err(msg) => marrow.mito_core.ToolDispatchResult {
+            content: [.Text { text: msg }],
+            is_error: true,
+        }
+    }
+}
+
+priv fn run_codemode_args(
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    args_json: str
+) -> marrow.mito_core.ToolDispatchResult
+    needs { marrow.mito_codemode.QjsFfi, std.sys.Random, marrow.mito_codemode.HostToolHandler }
+{
+    run_codemode_args_named(CODE_MODE_TOOL_NAME, runner, args_json)
+}
+
+/// Host call handler dispatching `hostCall('tools', fn, args)` to local `ToolExecutor`.
+priv layer LocalCodemodeHostHandler(cwd: str, timeout_ms: u64): marrow.mito_codemode.HostToolHandler
+    needs { marrow.mito_tools.ToolExecutor }
+{
+    fn invoke(req: marrow.mito_codemode.HostCallRequest) -> marrow.mito_codemode.HostCallResponse {
+        if req.ns == "tools" || req.ns == "local" || req.ns == "pi" || req.ns == "workspace" {
+            let out = marrow.mito_tools.ToolExecutor.execute(req.fn_name, req.args_json, cwd, timeout_ms)
+            return dispatch_result_to_host_response(marrow.mito_core.ToolDispatchResult {
+                content: out.content,
+                is_error: out.is_error,
+            })
+        }
+        marrow.mito_codemode.HostCallResponse.err("Unknown code_mode host namespace '${req.ns}'")
+    }
+}
+
+/// Host call handler dispatching `hostCall` to local `ToolExecutor` and connected stdio MCP servers.
+priv layer FullCodemodeHostHandler(
+    cwd: str,
+    timeout_ms: u64,
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>
+): marrow.mito_codemode.HostToolHandler
+    needs {
+        marrow.mito_tools.ToolExecutor,
+        std.sys.Clock
+    }
+{
+    fn invoke(req: marrow.mito_codemode.HostCallRequest) -> marrow.mito_codemode.HostCallResponse {
+        if req.ns == "tools" || req.ns == "local" || req.ns == "pi" || req.ns == "workspace" {
+            let out = marrow.mito_tools.ToolExecutor.execute(req.fn_name, req.args_json, cwd, timeout_ms)
+            return dispatch_result_to_host_response(marrow.mito_core.ToolDispatchResult {
+                content: out.content,
+                is_error: out.is_error,
+            })
+        }
+        let server_name = if req.ns.starts_with("mcp__") {
+            req.ns[5u64..req.ns.len()].clone()
+        } else {
+            req.ns.clone()
+        }
+        let mcp_res = mcp_hub.with_mutex { mut h =>
+            h.call_stdio_tool(server_name, req.fn_name, req.args_json)
+        }
+        match mcp_res {
+            .Some(res) => dispatch_result_to_host_response(res)
+            .None => marrow.mito_codemode.HostCallResponse.err("Unknown code_mode host target '${req.ns}.${req.fn_name}'")
+        }
+    }
+}
+
+/// Extension dispatch service queried by `LocalToolRunnerAdapter` before built-in tools,
+/// enabling MCP (`mcp__<server>__<tool>`) and `codemode` / `code_mode` tools cleanly.
+pub shareable service ExtendedToolDispatch {
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult>
+}
+
+/// Default no-op `ExtendedToolDispatch` (built-in local tools only).
+pub layer NoopExtendedTools: ExtendedToolDispatch {
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+        let _ = name
+        let _ = args_json
+        .None
+    }
+}
+
+/// `ExtendedToolDispatch` for stdio MCP servers only (used in unit tests without network/TLS).
+pub layer StdioMcpExtendedTools(mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>): ExtendedToolDispatch
+    needs { std.sys.Clock }
+{
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+        if parse_mcp_tool_name(name) is .Some((server, tool)) {
+            return mcp_hub.with_mutex { mut h =>
+                h.call_stdio_tool(server, tool, args_json)
+            }
+        }
+        .None
+    }
+}
+
+/// `ExtendedToolDispatch` for `code_mode` + local tools (used in unit tests without network/TLS).
+pub layer CodemodeExtendedTools(
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    cwd: str,
+    timeout_ms: u64
+): ExtendedToolDispatch
+    needs { marrow.mito_codemode.QjsFfi, std.sys.Random, marrow.mito_tools.ToolExecutor }
+{
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+        if is_codemode_tool_name(name) {
+            provide { LocalCodemodeHostHandler(cwd, timeout_ms) } {
+                return .Some(run_codemode_args_named(name, runner, args_json))
+            }
+        }
+        .None
+    }
+}
+
+/// Production `ExtendedToolDispatch` combining all connected MCP servers (stdio + HTTP)
+/// and QuickJS-NG `codemode` / `code_mode` sandbox execution.
+pub layer FullExtendedTools(
+    mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
+    runner: std.sync.Shared<std.sync.Mutex<CodemodeRunner>>,
+    cwd: str,
+    timeout_ms: u64
+): ExtendedToolDispatch
+    needs {
+        marrow.mito_codemode.QjsFfi,
+        marrow.sys.OpenSslTlsFfi,
+        std.sys.Random,
+        marrow.mito_tools.ToolExecutor,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll
+    }
+{
+    fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
+        if is_codemode_tool_name(name) {
+            provide { FullCodemodeHostHandler(cwd, timeout_ms, mcp_hub) } {
+                return .Some(run_codemode_args_named(name, runner, args_json))
+            }
+        }
+        if parse_mcp_tool_name(name) is .Some((server, tool)) {
+            provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+                return mcp_hub.with_mutex { mut h =>
+                    h.call_any_tool(server, tool, args_json)
+                }
+            }
+        }
+        .None
+    }
+}

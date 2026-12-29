@@ -4,9 +4,9 @@ set -euo pipefail
 # P0 live verification harness:
 # 1. Builds fixtures/p0-cdylib-plugin into /tmp/libpi_plug_spike.so (--emit cdylib --rt-prefix)
 # 2. Generates a temporary self-signed TLS 1.3 cert for localhost and starts a hermetic HTTPS SSE server
-# 3. Runs `blood test pkg/pi_sys pkg/sqlite_wal` with P0_REQUIRE_LIVE_SPIKES=1 so all 4 spikes execute live
+# 3. Runs `blood test pkg/marrow_sys pkg/cyto_sqlite` with P0_REQUIRE_LIVE_SPIKES=1 so all 4 spikes execute live
 
-TMPDIR_P0="$(mktemp -d /tmp/bloodpie-p0-XXXXXX)"
+TMPDIR_P0="$(mktemp -d /tmp/marrow-p0-XXXXXX)"
 cleanup() {
     if [[ -n "${SSE_PID:-}" ]]; then
         kill "$SSE_PID" 2>/dev/null || true
@@ -84,5 +84,5 @@ export SSL_CERT_FILE="$TMPDIR_P0/cert.pem"
 export P0_HTTPS_SSE_URL="https://localhost:$PORT/sse"
 export P0_REQUIRE_LIVE_SPIKES=1
 
-blood test pkg/pi_sys pkg/sqlite_wal
+blood test pkg/marrow_sys pkg/cyto_sqlite
 echo "[P0] All 4 P0 live spikes PASSED."

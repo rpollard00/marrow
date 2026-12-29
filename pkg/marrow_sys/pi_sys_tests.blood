@@ -1,0 +1,152 @@
+/// P0 Spikes 1, 2, 3 verification:
+/// - Spike 1: Production OpenSSL TLS (`OpenSslTls` -> `http.HttpStream` + `http.SseParser`) streaming HTTPS SSE
+/// - Spike 2: `std.sys.spawn_io` + `SPAWN_SETPGROUP` + `kill_process_group` + `/proc/<pid>/stat` PID-reuse guard
+/// - Spike 3: `dlopen` + Blood `--emit cdylib --rt-prefix` trap firewall + OpenSSL `libcrypto` primitives
+namespace marrow.sys
+
+test "P0 spike 2: spawn_io process group kills child and grandchild + /proc start_ticks guard" {
+    provide { std.sys.Host, PiSysFfi } {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 60 & echo $!; wait")
+        let opts = std.sys.SpawnOptions.piped()
+        opts.own_group = true
+
+        let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { assert false; return }
+        let pgid = child.pid()
+        assert pgid > 0u32
+
+        // Read grandchild PID line from stdout
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        let .Ok(n) = try child.read_stdout_within(mut buf, 3_000_000_000u64) else {
+            child.abort()
+            assert false
+            return
+        }
+        assert n > 0u64
+        let raw_line = (try std.text.from_utf8_slice(buf.view_of()[0..n])).ok() ?? ""
+        let grand_pid_opt: Option<u64> = try std.num.parse_u64(raw_line.trim())
+        let .Some(grand_pid_u64) = grand_pid_opt else {
+            child.abort()
+            assert false
+            return
+        }
+        let grand_pid = grand_pid_u64.to_u32()
+        assert grand_pid > 0u32
+
+        // Capture /proc/<pid>/stat identity for grandchild
+        let .Ok(ident) = try capture_proc_identity(grand_pid) else {
+            child.abort()
+            assert false
+            return
+        }
+        assert ident.start_ticks > 0u64
+        assert !ident.boot_id.is_empty()
+        assert proc_matches_identity(ident)
+
+        // Kill entire process group via killpg(pgid, SIGKILL)
+        assert (try kill_process_group(pgid, SIGKILL)).is_ok()
+        let _ = (try child.wait()).ok()
+
+        // Wait briefly for kernel to reap grandchild and verify BOTH are gone
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while pid_is_alive(grand_pid) && std.sys.Clock.now() < deadline {
+            let _ = std.sys.Clock.now()
+        }
+        assert !pid_is_alive(grand_pid)
+        assert !proc_matches_identity(ident)
+    }
+}
+
+test "P0 spike 3: OpenSSL libcrypto SHA-256/CSPRNG + cdylib trap firewall survives plugin panic" {
+    provide { std.sys.Host, PiSysFfi } {
+        // 1. OpenSSL SHA-256("abc") NIST vector: ba7816bf 8f01cfea ...
+        let .Ok(digest) = try sha256_bytes(std.bytes.of_str("abc").view_of()) else { assert false; return }
+        assert digest.len() == 32u64
+        assert digest[0] == 0xBAu8 && digest[1] == 0x78u8 && digest[2] == 0x16u8 && digest[3] == 0xBFu8
+        assert ct_eq(digest.view_of(), digest.view_of())
+
+        let .Ok(r1) = try random_bytes(32u64) else { assert false; return }
+        let .Ok(r2) = try random_bytes(32u64) else { assert false; return }
+        assert !ct_eq(r1.view_of(), r2.view_of())
+
+        // 2. Load compiled cdylib plugin if present (built in P0 test command into /tmp/libpi_plug_spike.so)
+        let require_live = (std.sys.Env.var("P0_REQUIRE_LIVE_SPIKES") ?? "") == "1"
+        let so_path = "/tmp/libpi_plug_spike.so"
+        let so_exists = (try std.sys.Fs.exists(so_path)).ok() ?? false
+        if require_live { assert so_exists }
+        if so_exists {
+            let .Ok(lib) = try PluginLib.open(so_path, "pi_plug_spike") else { assert false; return }
+            defer PluginLib.close(move lib)
+
+            // Normal call succeeds
+            let .Ok(res1) = try lib.call_bytes("pi_plug_echo", std.bytes.of_str("hello").view_of(), 256u64) else {
+                assert false
+                return
+            }
+            let txt1 = (try std.text.from_utf8_slice(res1.view_of())).ok() ?? ""
+            assert txt1 == "ok:hello"
+
+            // Trapping call (`assert false` inside plugin) is caught by trap firewall!
+            let trapped = try lib.call_bytes("pi_plug_trap", std.bytes.of_str("boom").view_of(), 256u64)
+            assert trapped is .Err(.PluginTrapped { .. })
+
+            // Host process survived intact and subsequent plugin call still succeeds!
+            let .Ok(res2) = try lib.call_bytes("pi_plug_echo", std.bytes.of_str("survived").view_of(), 256u64) else {
+                assert false
+                return
+            }
+            let txt2 = (try std.text.from_utf8_slice(res2.view_of())).ok() ?? ""
+            assert txt2 == "ok:survived"
+        }
+    }
+}
+
+test "P0 spike 1: OpenSSL TLS 1.3 HTTPS + http.HttpStream + http.SseParser streaming" {
+    provide { std.sys.Host, OpenSslTlsFfi, OpenSslTls, http.DnsLookup } {
+        // Test runs when our test harness starts a local loopback HTTPS SSE server and exports
+        // P0_HTTPS_SSE_URL (and SSL_CERT_FILE pointing to the test CA cert).
+        let require_live = (std.sys.Env.var("P0_REQUIRE_LIVE_SPIKES") ?? "") == "1"
+        let url_opt = std.sys.Env.var("P0_HTTPS_SSE_URL")
+        if url_opt is .Some(url) && !url.is_empty() {
+            let req = http.ClientRequest.get(url)
+            let cfg = http.StreamConfig {
+                allow_http: false
+                allow_private_ips: true
+            }
+            let .Ok(stream) = try http.HttpStream.open(req, cfg) else { assert false; return }
+            defer http.HttpStream.close(move stream)
+            assert stream.status() == 200u16
+
+            let parser = http.SseParser.new()
+            let events: Vec<str> = []
+            loop {
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else { assert false; return }
+                match ev_opt {
+                    .Some(ev) => events.push(ev.data.clone())
+                    .None => break
+                }
+            }
+            assert events.len() == 3u64
+            assert events[0] == "{\"delta\":\"blood\"}"
+            assert events[1] == "{\"delta\":\"pie\"}"
+            assert events[2] == "[DONE]"
+        } else {
+            assert !require_live
+            // Offline check: OpenSslTls rejects an invalid socket fd cleanly with a TLS ClientError.
+            let bad = try http.Tls.connect(
+                0x7FFFFFFFu64,
+                http.TlsConnectConfig { server_name: "localhost", alpn_h2: false, timeout_ms: 500u64 }
+            )
+            match move bad {
+                .Ok(opened) => {
+                    http.Tls.close(move opened.stream)
+                    assert false
+                }
+                .Err(e) => {
+                    assert e is http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. }
+                }
+            }
+        }
+    }
+}

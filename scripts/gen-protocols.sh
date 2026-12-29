@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="$ROOT/pkg/host/protocols"
+OUT="$ROOT/pkg/ribo_host/protocols"
 mkdir -p "$OUT"
 
 PROTO_DIR="${WAYLAND_PROTOCOLS_DIR:-/usr/share/wayland-protocols}"

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}"
+IMAGE="${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}"
 
 DOCKER_ARGS=(
     --rm
@@ -40,8 +40,9 @@ if command -v bun >/dev/null 2>&1; then
 fi
 
 # Allow mounting scratch reference dir when set
-if [ -n "${BLOODPIE_SCRATCH:-}" ] && [ -d "$BLOODPIE_SCRATCH" ]; then
-    DOCKER_ARGS+=(-v "$BLOODPIE_SCRATCH:/scratch:ro")
+SCRATCH_DIR="${MARROW_SCRATCH:-${BLOODPIE_SCRATCH:-}}"
+if [ -n "$SCRATCH_DIR" ] && [ -d "$SCRATCH_DIR" ]; then
+    DOCKER_ARGS+=(-v "$SCRATCH_DIR:/scratch:ro")
 fi
 
 if [ "$#" -eq 0 ]; then

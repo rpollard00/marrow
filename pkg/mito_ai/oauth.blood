@@ -1,0 +1,1365 @@
+/// Native OAuth 2.0 PKCE (RFC 7636), RFC 8628 Device-Code Flow, local loopback
+/// HTTP callback server, provider registry, and OAuth token exchange/refresh.
+///
+/// Designed as a clean, reusable foundation in `marrow.mito_ai` for `pi-blood`,
+/// `roamd`, and `bloodpie`. Intentionally omits Anthropic per project policy.
+namespace marrow.mito_ai
+
+/// Default refresh safety margin (5 minutes) before token expiry.
+pub const DEFAULT_OAUTH_REFRESH_MARGIN_MS: i64 = 300_000
+/// Default minimum remaining lifetime for `auth print-bearer-token` (30 minutes).
+pub const DEFAULT_BEARER_MIN_EXPIRY_MS: i64 = 1_800_000
+/// Permanent / non-expiring credential sentinel (used by OpenRouter key exchange).
+pub const OAUTH_PERMANENT_EXPIRY_MS: i64 = 9_000_000_000_000
+
+priv const ASCII_HYPHEN: u8 = 45u8
+priv const ASCII_DOT: u8 = 46u8
+priv const ASCII_UNDERSCORE: u8 = 95u8
+priv const ASCII_TILDE: u8 = 126u8
+priv const ASCII_PERCENT: u8 = 37u8
+priv const ASCII_PLUS: u8 = 43u8
+
+@derive(Eq, Show)
+pub struct PkcePair {
+    pub verifier: str
+    pub challenge: str
+    pub method: str = "S256"
+}
+
+@derive(Eq, Show, Copy)
+pub enum OAuthFlowKind {
+    PkceBrowser
+    DeviceCode
+    PkceOrDeviceCode
+}
+
+pub fn OAuthFlowKind.as_str(k: OAuthFlowKind) -> str {
+    match k {
+        .PkceBrowser => "pkce_browser"
+        .DeviceCode => "device_code"
+        .PkceOrDeviceCode => "pkce_or_device_code"
+    }
+}
+
+@derive(Eq, Show)
+pub struct OAuthProviderInfo {
+    pub id: str
+    pub name: str
+    pub login_label: str
+    pub flow: OAuthFlowKind
+    pub is_subscription: bool = true
+    pub client_id: str = ""
+    pub authorize_url: str = ""
+    pub token_url: str = ""
+    pub device_code_url: str = ""
+    pub device_token_url: str = ""
+    pub device_verification_uri: str = ""
+    pub copilot_token_url: str = ""
+    pub callback_host: str = "127.0.0.1"
+    pub callback_port: u16 = 0u16
+    pub callback_path: str = "/auth/callback"
+    pub redirect_host: str = "127.0.0.1"
+    pub scopes: str = ""
+    pub supports_refresh: bool = true
+}
+
+@derive(Eq, Show)
+pub struct OAuthCallbackPayload {
+    pub code: str
+    pub state: Option<str> = .None
+    pub client_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum OAuthCallbackError {
+    Cancelled
+    TimedOut
+    StateMismatch
+    MissingCode
+    ProviderError { error: str, description: Option<str> = .None }
+    BindFailed { detail: str }
+    Io { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct DeviceCodeGrant {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: Option<str> = .None
+    pub interval_secs: u64 = 5u64
+    pub expires_in_secs: u64 = 900u64
+}
+
+@derive(Eq, Show)
+pub enum DevicePollStep {
+    Pending
+    SlowDown { interval_secs: Option<u64> = .None }
+    Complete { cred: AuthCredential }
+    Denied { detail: str }
+    Expired { detail: str }
+    Failed { detail: str }
+}
+
+/// Encodes raw bytes as unpadded base64url (RFC 4648 Section 5).
+pub fn base64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+/// Computes the RFC 7636 `S256` code challenge (`BASE64URL(SHA256(ASCII(verifier)))`).
+pub fn compute_pkce_challenge(verifier: str) -> str {
+    let raw = std.bytes.of_str(verifier)
+    let digest = std.crypto.sha256(raw.view_of())
+    let dvec = Vec.with_capacity<u8>(32u64)
+    for i in 0..32 {
+        dvec.push(digest[i])
+    }
+    base64url_encode(dvec.view_of())
+}
+
+/// Generates a cryptographically random RFC 7636 `S256` PKCE verifier + challenge pair.
+pub fn generate_pkce() -> PkcePair needs { std.sys.Random } fails { AiError } {
+    let .Ok(rnd) = try std.sys.Random.bytes(32u64) else {
+        fail .Config { detail: "failed to generate random bytes for PKCE verifier" }
+    }
+    let verifier = base64url_encode(rnd.view_of())
+    let challenge = compute_pkce_challenge(verifier)
+    PkcePair { verifier, challenge, method: "S256" }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn from_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Generates a cryptographically random lowercase hex state nonce (`byte_len * 2` hex chars).
+pub fn generate_oauth_state(byte_len: u64 = 16u64) -> str needs { std.sys.Random } fails { AiError } {
+    let .Ok(rnd) = try std.sys.Random.bytes(byte_len) else {
+        fail .Config { detail: "failed to generate random bytes for OAuth state" }
+    }
+    let out = std.bytes.Bytes.with_capacity(byte_len * 2u64)
+    for b in rnd {
+        out.push_byte(hex_nibble((b >> 4u8) & 15u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == ASCII_HYPHEN
+        || b == ASCII_DOT
+        || b == ASCII_UNDERSCORE
+        || b == ASCII_TILDE
+}
+
+priv fn upper_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Percent-encodes a single URL query or form-urlencoded component (RFC 3986).
+pub fn url_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(ASCII_PERCENT)
+            out.push_byte(upper_hex_nibble((b >> 4u8) & 15u8))
+            out.push_byte(upper_hex_nibble(b & 15u8))
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+/// Decodes a percent-encoded / `application/x-www-form-urlencoded` component (`+` -> space).
+pub fn url_decode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == ASCII_PLUS {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == ASCII_PERCENT && i + 2u64 < n {
+            if from_hex_digit(s.byte(i + 1u64)) is .Some(hi) && from_hex_digit(s.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 3u64
+            } else {
+                out.push_byte(b)
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded`.
+pub fn encode_form_body(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for p in pairs {
+        parts.push("${url_encode_component(p.0)}=${url_encode_component(p.1)}")
+    }
+    join_strs(parts, "&")
+}
+
+/// Parses a URL query string (`a=1&b=2`, with or without leading `?`) into decoded `(key, value)` pairs.
+pub fn parse_query_params(query: str) -> Vec<(str, str)> {
+    let q = if query.starts_with("?") { query[1u64..query.len()].clone() } else { query.clone() }
+    if q.is_empty() { return [] }
+    let out: Vec<(str, str)> = []
+    for seg in q.split("&") {
+        if seg.is_empty() { continue }
+        match try seg.find("=") {
+            .Ok(eq) => {
+                let k = url_decode_component(seg[0u64..eq].clone())
+                let v = url_decode_component(seg[eq + 1u64..seg.len()].clone())
+                out.push((k, v))
+            }
+            .Err(_) => {
+                out.push((url_decode_component(seg), ""))
+            }
+        }
+    }
+    out
+}
+
+priv fn query_get(params: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in params {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// Parses a manually pasted redirect URL, `code#state`, query string, or raw authorization code.
+/// Validates `expected_state` (when provided) and surfaces OAuth `error`/`error_description`.
+pub fn parse_oauth_redirect_input(
+    input: str,
+    expected_state: Option<str> = .None
+) -> std.Result<OAuthCallbackPayload, str> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return .Err("Missing authorization code")
+    }
+    let has_scheme = trimmed.contains("://")
+    if has_scheme || trimmed.contains("code=") || trimmed.contains("error=") {
+        let query_part = match try trimmed.find("?") {
+            .Ok(qi) => trimmed[qi + 1u64..trimmed.len()].clone()
+            .Err(_) => trimmed.clone()
+        }
+        let clean_query = match try query_part.find("#") {
+            .Ok(hi) => query_part[0u64..hi].clone()
+            .Err(_) => query_part
+        }
+        let params = parse_query_params(clean_query)
+        if query_get(params, "error") is .Some(err_code) && !err_code.is_empty() {
+            let desc = query_get(params, "error_description") ?? err_code.clone()
+            return .Err("OAuth authorization failed: $desc")
+        }
+        let state_opt = query_get(params, "state")
+        if expected_state is .Some(exp) && !exp.is_empty() {
+            if state_opt != .Some(exp.clone()) {
+                return .Err("State mismatch")
+            }
+        }
+        let .Some(code) = query_get(params, "code") else {
+            return .Err("Missing authorization code")
+        }
+        if code.is_empty() {
+            return .Err("Missing authorization code")
+        }
+        return .Ok(OAuthCallbackPayload {
+            code,
+            state: state_opt,
+            client_id: query_get(params, "client_id"),
+        })
+    }
+
+    if (try trimmed.find("#")) is .Ok(hi) {
+        let code = trimmed[0u64..hi].clone()
+        let st = trimmed[hi + 1u64..trimmed.len()].clone()
+        if expected_state is .Some(exp) && !exp.is_empty() && st != exp {
+            return .Err("State mismatch")
+        }
+        if code.is_empty() { return .Err("Missing authorization code") }
+        return .Ok(OAuthCallbackPayload { code, state: .Some(st) })
+    }
+
+    .Ok(OAuthCallbackPayload { code: trimmed, state: .None })
+}
+
+/// Returns all supported upstream non-Anthropic OAuth account login providers.
+/// Used by `pi-blood` (`/login` & `pi auth login`), `roamd`, and `bloodpie`.
+pub fn list_oauth_providers() -> Vec<OAuthProviderInfo> {
+    [
+        OAuthProviderInfo {
+            id: "openai-codex",
+            name: "OpenAI (ChatGPT Plus/Pro)",
+            login_label: "Sign in with OpenAI Codex (ChatGPT Plus/Pro)",
+            flow: .PkceOrDeviceCode,
+            is_subscription: true,
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+            authorize_url: "https://auth.openai.com/oauth/authorize",
+            token_url: "https://auth.openai.com/oauth/token",
+            device_code_url: "https://auth.openai.com/api/accounts/deviceauth/usercode",
+            device_token_url: "https://auth.openai.com/api/accounts/deviceauth/token",
+            device_verification_uri: "https://auth.openai.com/codex/device",
+            callback_host: "127.0.0.1",
+            callback_port: 1455u16,
+            callback_path: "/auth/callback",
+            redirect_host: "localhost",
+            scopes: "openid profile email offline_access",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "openai",
+            name: "OpenAI (ChatGPT subscription)",
+            login_label: "Sign in with ChatGPT",
+            flow: .PkceBrowser,
+            is_subscription: true,
+            client_id: "dynamic_agent_client",
+            authorize_url: "https://auth.openai.com/api/accounts/authorize",
+            token_url: "https://auth.openai.com/api/accounts/oauth/token",
+            callback_host: "127.0.0.1",
+            callback_port: 1455u16,
+            callback_path: "/auth/callback",
+            redirect_host: "127.0.0.1",
+            scopes: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "github-copilot",
+            name: "GitHub Copilot",
+            login_label: "Sign in with GitHub Copilot",
+            flow: .DeviceCode,
+            is_subscription: true,
+            client_id: "Iv1.b507a08c87ecfe98",
+            device_code_url: "https://github.com/login/device/code",
+            device_token_url: "https://github.com/login/oauth/access_token",
+            device_verification_uri: "https://github.com/login/device",
+            copilot_token_url: "https://api.github.com/copilot_internal/v2/token",
+            scopes: "read:user",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "openrouter",
+            name: "OpenRouter OAuth",
+            login_label: "Sign in with OpenRouter",
+            flow: .PkceBrowser,
+            is_subscription: false,
+            authorize_url: "https://openrouter.ai/auth",
+            token_url: "https://openrouter.ai/api/v1/auth/keys",
+            callback_host: "127.0.0.1",
+            callback_port: 0u16,
+            callback_path: "/oauth/callback",
+            redirect_host: "127.0.0.1",
+            supports_refresh: false,
+        },
+        OAuthProviderInfo {
+            id: "google-ai-ultra",
+            name: "Google AI Ultra plan",
+            login_label: "Sign in with Google (AI Ultra)",
+            flow: .PkceBrowser,
+            is_subscription: true,
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url: "https://oauth2.googleapis.com/token",
+            callback_host: "127.0.0.1",
+            callback_port: 0u16,
+            callback_path: "/oauth2callback",
+            redirect_host: "127.0.0.1",
+            scopes: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "google-gemini-cli",
+            name: "Google Gemini CLI",
+            login_label: "Sign in with Google (Gemini CLI)",
+            flow: .PkceBrowser,
+            is_subscription: true,
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url: "https://oauth2.googleapis.com/token",
+            callback_host: "127.0.0.1",
+            callback_port: 0u16,
+            callback_path: "/oauth2callback",
+            redirect_host: "127.0.0.1",
+            scopes: "openid email profile https://www.googleapis.com/auth/cloud-platform",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "kimi-coding",
+            name: "Kimi Code (subscription)",
+            login_label: "Sign in with Kimi Code",
+            flow: .DeviceCode,
+            is_subscription: true,
+            client_id: "17e5f671-d194-4dfb-9706-5516cb48c098",
+            token_url: "https://auth.kimi.com/api/oauth/token",
+            device_code_url: "https://auth.kimi.com/api/oauth/device_authorization",
+            device_token_url: "https://auth.kimi.com/api/oauth/token",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "xai",
+            name: "xAI (Grok/X subscription)",
+            login_label: "Sign in with SuperGrok or X Premium",
+            flow: .DeviceCode,
+            is_subscription: true,
+            client_id: "b1a00492-073a-47ea-816f-4c329264a828",
+            token_url: "https://auth.x.ai/oauth2/token",
+            device_code_url: "https://auth.x.ai/oauth2/device/code",
+            device_token_url: "https://auth.x.ai/oauth2/token",
+            scopes: "openid profile email offline_access grok-cli:access api:access",
+            supports_refresh: true,
+        },
+        OAuthProviderInfo {
+            id: "radius",
+            name: "Radius Gateway",
+            login_label: "Sign in with Radius",
+            flow: .PkceOrDeviceCode,
+            is_subscription: false,
+            client_id: "pi-gateway",
+            callback_host: "127.0.0.1",
+            callback_port: 1456u16,
+            callback_path: "/oauth/callback",
+            redirect_host: "127.0.0.1",
+            scopes: "gateway offline_access",
+            supports_refresh: true,
+        },
+    ]
+}
+
+priv fn oauth_ascii_lower(s: str) -> str {
+    let out = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    (try std.text.from_utf8_slice(out[0..out.len()])).ok() ?? s.clone()
+}
+
+/// Looks up an upstream non-Anthropic OAuth provider by ID (supports `"google-ai"` alias).
+pub fn find_oauth_provider(provider_id: str) -> Option<OAuthProviderInfo> {
+    let needle = oauth_ascii_lower(provider_id.trim())
+    let mapped = if needle == "google-ai" { "google-ai-ultra" } else { needle }
+    for p in list_oauth_providers() {
+        if p.id == mapped {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Builds the browser authorization URL with PKCE S256 parameters for `info`.
+pub fn build_oauth_authorize_url(
+    info: OAuthProviderInfo,
+    pkce: PkcePair,
+    state: str,
+    redirect_uri: str,
+    extra_params: Vec<(str, str)> = []
+) -> str {
+    let params: Vec<(str, str)> = []
+    if info.id == "openrouter" {
+        params.push(("callback_url", redirect_uri.clone()))
+        params.push(("code_challenge", pkce.challenge.clone()))
+        params.push(("code_challenge_method", pkce.method.clone()))
+    } else {
+        params.push(("response_type", "code"))
+        if !info.client_id.is_empty() {
+            params.push(("client_id", info.client_id.clone()))
+        }
+        params.push(("redirect_uri", redirect_uri.clone()))
+        if !info.scopes.is_empty() {
+            params.push(("scope", info.scopes.clone()))
+        }
+        params.push(("code_challenge", pkce.challenge.clone()))
+        params.push(("code_challenge_method", pkce.method.clone()))
+        if !state.is_empty() {
+            params.push(("state", state.clone()))
+        }
+        if info.id == "openai-codex" {
+            params.push(("id_token_add_organizations", "true"))
+            params.push(("codex_cli_simplified_flow", "true"))
+            params.push(("originator", "pi"))
+        }
+    }
+    for ep in extra_params {
+        params.push((ep.0.clone(), ep.1.clone()))
+    }
+    let sep = if info.authorize_url.contains("?") { "&" } else { "?" }
+    "${info.authorize_url}$sep${encode_form_body(params)}"
+}
+
+priv fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+/// Renders the browser HTML success page sent by the local loopback OAuth callback server.
+pub fn oauth_success_html(message: str) -> str {
+    let escaped = html_escape(message)
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in Complete</title><style>body{font-family:system-ui,sans-serif;max-width:520px;margin:4rem auto;padding:0 1.5rem;color:#111}h1{font-size:1.3rem}</style></head><body><h1>Sign-in Complete</h1><p>$escaped</p></body></html>"
+}
+
+/// Renders the browser HTML error page sent by the local loopback OAuth callback server.
+pub fn oauth_error_html(title: str, detail: Option<str> = .None) -> str {
+    let esc_title = html_escape(title)
+    let detail_html = match detail {
+        .Some(d) if !d.is_empty() => "<p>${html_escape(d)}</p>"
+        _ => ""
+    }
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in Failed</title><style>body{font-family:system-ui,sans-serif;max-width:520px;margin:4rem auto;padding:0 1.5rem;color:#7f1d1d}h1{font-size:1.3rem}</style></head><body><h1>$esc_title</h1>$detail_html</body></html>"
+}
+
+priv fn send_http_html_response(fd: std.os.Fd, status: u16, reason: str, html: str) -> () needs { std.sys.Net } {
+    let body_bytes = std.bytes.of_str(html)
+    let hdr = "HTTP/1.1 $status $reason\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n"
+    let resp = std.bytes.Bytes.with_capacity(hdr.len() + body_bytes.len())
+    resp.push_str(hdr)
+    resp.push_bytes(body_bytes.view_of())
+    let _ = (try std.sys.Net.send(fd, resp.view_of())).ok()
+}
+
+priv fn read_http_request_line(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let attempts: u64 = 0u64
+    while attempts < 200u64 {
+        let chunk = std.bytes.Bytes.with_capacity(2048u64)
+        match try std.sys.Net.recv(fd, mut chunk) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                buf.push_bytes(chunk.view_of())
+                let txt = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+                if txt.contains("\r\n") || txt.contains("\n") || buf.len() >= 8192u64 {
+                    break
+                }
+            }
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+        attempts = attempts + 1u64
+    }
+    let full = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+    if full.is_empty() { return .None }
+    match try full.find("\r\n") {
+        .Ok(idx) => .Some(full[0u64..idx].clone())
+        .Err(_) => match try full.find("\n") {
+            .Ok(idx) => .Some(full[0u64..idx].clone())
+            .Err(_) => .Some(full)
+        }
+    }
+}
+
+/// Linear loopback HTTP server listening on `127.0.0.1:<port>` for a browser OAuth redirect.
+/// Always consume with `OAuthCallbackListener.close(move srv)`.
+pub linear struct OAuthCallbackListener {
+    priv fd: std.os.Fd
+    pub port: u16
+    pub host: str
+    pub redirect_host: str
+    pub path: str
+    pub provider_name: str
+}
+
+/// Binds a non-blocking TCP listener on `host:port` (`port == 0` picks an ephemeral port).
+pub fn OAuthCallbackListener.bind(
+    provider_name: str,
+    host: str = "127.0.0.1",
+    port: u16 = 0u16,
+    path: str = "/auth/callback",
+    redirect_host: str = ""
+) -> OAuthCallbackListener needs { std.sys.Net } fails { OAuthCallbackError } {
+    let ip = (try std.sys.Ipv4Addr.parse(host)).ok() ?? std.sys.Ipv4Addr.LOCALHOST
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true }
+    let .Ok(fd) = try std.sys.Net.listen(addr, opts) else {
+        fail .BindFailed { detail: "failed to bind OAuth callback server on $host:$port" }
+    }
+    let .Ok(bound_port) = try std.sys.Net.local_port(fd) else {
+        std.sys.Net.close_quiet(move fd)
+        fail .BindFailed { detail: "failed to read bound OAuth callback port" }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail .BindFailed { detail: "failed to set OAuth callback listener non-blocking" }
+    }
+    let eff_redir_host = if redirect_host.is_empty() { host.clone() } else { redirect_host.clone() }
+    OAuthCallbackListener {
+        fd,
+        port: bound_port,
+        host: host.clone(),
+        redirect_host: eff_redir_host,
+        path: path.clone(),
+        provider_name: provider_name.clone(),
+    }
+}
+
+/// Returns the full loopback redirect URI (e.g. `http://127.0.0.1:41234/auth/callback`).
+pub fn OAuthCallbackListener.redirect_uri(s: OAuthCallbackListener) -> str {
+    "http://${s.redirect_host}:${s.port}${s.path}"
+}
+
+/// Waits for a valid `GET <path>?code=...` callback on the loopback server, serving an HTML
+/// success or error page to the browser. Honors `timeout_ms` and cooperative `AbortSignal`.
+pub fn OAuthCallbackListener.wait_for_callback(
+    s: OAuthCallbackListener,
+    expected_state: Option<str> = .None,
+    timeout_ms: u64 = 300_000u64
+) -> OAuthCallbackPayload needs { std.sys.Net, std.sys.Clock, AbortSignal } fails { OAuthCallbackError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if AbortSignal.is_aborted() {
+            fail .Cancelled
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail .TimedOut
+        }
+        match try std.sys.Net.accept(s.fd) {
+            .Ok(client_fd) => {
+                let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
+                let req_line_opt = read_http_request_line(client_fd)
+                let .Some(req_line) = req_line_opt else {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let parts = req_line.split(" ")
+                if parts.len() < 2u64 {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let method = parts[0]
+                let target = parts[1]
+                let (req_path, req_query): (str, str) = match try target.find("?") {
+                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
+                    .Err(_) => (target.clone(), "")
+                }
+                if method != "GET" || req_path != s.path {
+                    send_http_html_response(client_fd, 404u16, "Not Found", oauth_error_html("Callback route not found."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let params = parse_query_params(req_query)
+                let state_opt = query_get(params, "state")
+                if expected_state is .Some(exp) && !exp.is_empty() && state_opt != .Some(exp.clone()) {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                if query_get(params, "error") is .Some(err_code) && !err_code.is_empty() {
+                    let desc = query_get(params, "error_description")
+                    send_http_html_response(
+                        client_fd,
+                        400u16,
+                        "Bad Request",
+                        oauth_error_html("${s.provider_name} authorization failed.", desc)
+                    )
+                    std.sys.Net.close_quiet(move client_fd)
+                    fail .ProviderError { error: err_code, description: desc }
+                }
+                let code_opt = query_get(params, "code")
+                let .Some(code) = code_opt else {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                if code.is_empty() {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                send_http_html_response(
+                    client_fd,
+                    200u16,
+                    "OK",
+                    oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
+                )
+                std.sys.Net.close_quiet(move client_fd)
+                return OAuthCallbackPayload {
+                    code,
+                    state: state_opt,
+                    client_id: query_get(params, "client_id"),
+                }
+            }
+            .Err(_) => {
+                std.time.sleep(std.time.millis(10))
+            }
+        }
+    }
+}
+
+/// Closes the loopback OAuth callback listener socket.
+pub fn OAuthCallbackListener.close(move s: OAuthCallbackListener) -> () needs { std.sys.Net } {
+    let OAuthCallbackListener { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn oa_kind(c: std.json.Cursor) -> std.json.Kind {
+    (try c.kind()).ok() ?? .Null
+}
+
+priv fn oa_str(c: std.json.Cursor) -> Option<str> {
+    let ds = marrow.ribo_core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn oa_i64(c: std.json.Cursor) -> Option<i64> {
+    if oa_kind(c) == .Number {
+        return (try c.as_i64()).ok()
+    }
+    if oa_kind(c) == .Str {
+        if oa_str(c) is .Some(s) {
+            let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn oa_u64(c: std.json.Cursor) -> Option<u64> {
+    if oa_kind(c) == .Number {
+        return (try c.as_u64()).ok()
+    }
+    if oa_kind(c) == .Str {
+        if oa_str(c) is .Some(s) {
+            let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn oa_is_loopback_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+}
+
+/// Executes an HTTP/HTTPS POST request and returns `(status, response_body)`.
+priv fn oauth_http_post(
+    url: str,
+    content_type: str,
+    body: str,
+    headers: Vec<(str, str)> = [],
+    allow_http: bool = false,
+    allow_private_ips: bool = false
+) -> (u16, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let hreq = http.ClientRequest.post(url).with_text_body(body)
+    hreq = (try hreq.with_header("Content-Type", content_type)).ok()
+        ?? fail .Protocol { detail: "invalid Content-Type header" }
+    hreq = (try hreq.with_header("Accept", "application/json")).ok()
+        ?? fail .Protocol { detail: "invalid Accept header" }
+    for h in headers {
+        hreq = (try hreq.with_header(h.0, h.1)).ok()
+            ?? fail .Protocol { detail: "invalid header: ${h.0}" }
+    }
+    let cfg = http.StreamConfig {
+        allow_http: allow_http || url.starts_with("http://")
+        allow_private_ips: allow_private_ips || oa_is_loopback_url(url)
+    }
+    let .Ok(stream) = try http.HttpStream.open(hreq, cfg) else {
+        fail .Network { detail: "OAuth POST failed to connect to $url" }
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let text = (try stream.read_all_text()).ok() ?? ""
+    (status, text)
+}
+
+/// Executes an HTTP/HTTPS GET request and returns `(status, response_body, etag, last_modified)`.
+priv fn oauth_http_get(
+    url: str,
+    headers: Vec<(str, str)> = [],
+    allow_http: bool = false,
+    allow_private_ips: bool = false
+) -> (u16, str, Option<str>, Option<str>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let hreq = http.ClientRequest.get(url)
+    hreq = (try hreq.with_header("Accept", "application/json")).ok()
+        ?? fail .Protocol { detail: "invalid Accept header" }
+    for h in headers {
+        hreq = (try hreq.with_header(h.0, h.1)).ok()
+            ?? fail .Protocol { detail: "invalid header: ${h.0}" }
+    }
+    let cfg = http.StreamConfig {
+        allow_http: allow_http || url.starts_with("http://")
+        allow_private_ips: allow_private_ips || oa_is_loopback_url(url)
+    }
+    let .Ok(stream) = try http.HttpStream.open(hreq, cfg) else {
+        fail .Network { detail: "HTTP GET failed to connect to $url" }
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let etag = stream.header("etag")
+    let last_mod = stream.header("last-modified")
+    let text = (try stream.read_all_text()).ok() ?? ""
+    (status, text, etag, last_mod)
+}
+
+priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+/// Attempts to decode OpenAI Codex `chatgpt_account_id` from a JWT access token payload.
+pub fn extract_jwt_account_id(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() != 3u64 { return .None }
+    let payload_b64 = parts[1]
+    let .Ok(decoded) = try std.enc.base64_decode_vec(std.bytes.of_str(payload_b64).view_of(), .UrlNoPad) else {
+        return .None
+    }
+    let cur = std.json.Cursor.new(decoded)
+    if oa_kind(cur) != .Object { return .None }
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "https://api.openai.com/auth" && oa_kind(f.value) == .Object {
+            let aiter = f.value
+            while ((try aiter.next_field()).ok() ?? .None) is .Some(af) {
+                if (af.key_str() ?? "") == "chatgpt_account_id" {
+                    if oa_str(af.value) is .Some(aid) && !aid.is_empty() {
+                        return .Some(aid)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_oauth_token_json(
+    provider: str,
+    raw: str,
+    prev_refresh: Option<str> = .None,
+    client_id: Option<str> = .None,
+    gateway_url: Option<str> = .None
+) -> AuthCredential needs { std.sys.Clock } fails { AiError } {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    if oa_kind(cur) != .Object {
+        fail .Protocol { detail: "OAuth token response for '$provider' is not a JSON object" }
+    }
+    let access = ""
+    let refresh: Option<str> = prev_refresh.clone()
+    let expires_in: i64 = 3600
+    let has_openrouter_key = false
+    let err_code = ""
+    let err_desc = ""
+
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "access_token" {
+            if oa_str(f.value) is .Some(s) { access = s }
+        } else if k == "key" {
+            if oa_str(f.value) is .Some(s) && !s.is_empty() {
+                access = s
+                has_openrouter_key = true
+            }
+        } else if k == "refresh_token" {
+            if oa_str(f.value) is .Some(s) && !s.is_empty() { refresh = .Some(s) }
+        } else if k == "expires_in" {
+            if oa_i64(f.value) is .Some(n) && n > 0 { expires_in = n }
+        } else if k == "error" {
+            if oa_str(f.value) is .Some(s) { err_code = s }
+        } else if k == "error_description" {
+            if oa_str(f.value) is .Some(s) { err_desc = s }
+        }
+    }
+    if access.is_empty() {
+        let detail = if !err_code.is_empty() {
+            if !err_desc.is_empty() { "$err_code: $err_desc" } else { err_code }
+        } else {
+            "missing access_token in OAuth token response"
+        }
+        fail .Protocol { detail }
+    }
+    let expires_at_ms = if has_openrouter_key {
+        OAUTH_PERMANENT_EXPIRY_MS
+    } else {
+        now_epoch_ms() + expires_in * 1000
+    }
+    let account_id = extract_jwt_account_id(access)
+    AuthCredential {
+        provider: provider.clone(),
+        kind: "oauth",
+        key: access,
+        refresh_token: refresh,
+        expires_at_ms,
+        account_id,
+        client_id: client_id.clone(),
+        gateway_url: gateway_url.clone(),
+    }
+}
+
+/// Parameters for exchanging a PKCE authorization code for an `AuthCredential`.
+@derive(Eq, Show)
+pub struct OAuthCodeExchangeRequest {
+    pub provider: str
+    pub token_url: str
+    pub client_id: str = ""
+    pub code: str
+    pub code_verifier: str
+    pub redirect_uri: str
+    pub extra_params: Vec<(str, str)> = []
+    pub use_json_body: bool = false
+}
+
+/// Exchanges a PKCE authorization `code` for an `AuthCredential` (`type: "oauth"`).
+/// Supports standard `application/x-www-form-urlencoded` token endpoints as well as
+/// JSON key-exchange endpoints (e.g. OpenRouter `POST /api/v1/auth/keys`).
+pub fn exchange_oauth_code(req: OAuthCodeExchangeRequest) -> AuthCredential
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let (ctype, body): (str, str) = if req.use_json_body {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("code", req.code)
+            w.field_str("code_verifier", req.code_verifier)
+            w.field_str("code_challenge_method", "S256")
+            if !req.client_id.is_empty() { w.field_str("client_id", req.client_id) }
+            if !req.redirect_uri.is_empty() { w.field_str("redirect_uri", req.redirect_uri) }
+            for ep in req.extra_params { w.field_str(ep.0, ep.1) }
+        }
+        ("application/json", w.finish())
+    } else {
+        let form: Vec<(str, str)> = [
+            ("grant_type", "authorization_code"),
+            ("code", req.code.clone()),
+            ("code_verifier", req.code_verifier.clone()),
+            ("redirect_uri", req.redirect_uri.clone()),
+        ]
+        if !req.client_id.is_empty() { form.push(("client_id", req.client_id.clone())) }
+        for ep in req.extra_params { form.push((ep.0.clone(), ep.1.clone())) }
+        ("application/x-www-form-urlencoded", encode_form_body(form))
+    }
+
+    let (status, resp_body) = oauth_http_post(req.token_url, ctype, body)?
+    if status < 200u16 || status >= 300u16 {
+        fail .HttpStatus { status, body: resp_body }
+    }
+    let cid_opt: Option<str> = if req.client_id.is_empty() { .None } else { .Some(req.client_id.clone()) }
+    parse_oauth_token_json(req.provider, resp_body, .None, cid_opt)?
+}
+
+/// Convenience wrapper exchanging a PKCE authorization `code` for an upstream `OAuthProviderInfo`.
+pub fn complete_oauth_pkce_exchange(
+    info: OAuthProviderInfo,
+    pkce: PkcePair,
+    code: str,
+    redirect_uri: str,
+    client_id_override: Option<str> = .None
+) -> AuthCredential
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let eff_client_id = match client_id_override {
+        .Some(cid) if !cid.is_empty() => cid.clone()
+        _ => info.client_id.clone()
+    }
+    let extra: Vec<(str, str)> = if info.id == "openai" {
+        [("resource", "https://api.openai.com/v1")]
+    } else {
+        []
+    }
+    exchange_oauth_code(OAuthCodeExchangeRequest {
+        provider: info.id.clone(),
+        token_url: info.token_url.clone(),
+        client_id: eff_client_id,
+        code: code.clone(),
+        code_verifier: pkce.verifier.clone(),
+        redirect_uri: redirect_uri.clone(),
+        extra_params: extra,
+        use_json_body: info.id == "openrouter",
+    })?
+}
+
+/// Initiates an RFC 8628 device authorization grant (`POST device_code_url`).
+pub fn request_device_code(
+    device_code_url: str,
+    client_id: str,
+    scope: str = "",
+    extra_params: Vec<(str, str)> = [],
+    use_json: bool = false
+) -> DeviceCodeGrant
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let (ctype, body): (str, str) = if use_json {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("client_id", client_id)
+            if !scope.is_empty() { w.field_str("scope", scope) }
+            for ep in extra_params { w.field_str(ep.0, ep.1) }
+        }
+        ("application/json", w.finish())
+    } else {
+        let form: Vec<(str, str)> = [("client_id", client_id.clone())]
+        if !scope.is_empty() { form.push(("scope", scope.clone())) }
+        for ep in extra_params { form.push((ep.0.clone(), ep.1.clone())) }
+        ("application/x-www-form-urlencoded", encode_form_body(form))
+    }
+
+    let hdrs: Vec<(str, str)> = [("User-Agent", "GitHubCopilotChat/0.35.0")]
+    let (status, resp_body) = oauth_http_post(device_code_url, ctype, body, hdrs)?
+    if status < 200u16 || status >= 300u16 {
+        fail .HttpStatus { status, body: resp_body }
+    }
+
+    let bytes = std.bytes.of_str(resp_body)
+    let cur = std.json.Cursor.new(bytes)
+    if oa_kind(cur) != .Object {
+        fail .Protocol { detail: "device code response is not a JSON object" }
+    }
+    let device_code = ""
+    let user_code = ""
+    let verification_uri = ""
+    let verification_uri_complete: Option<str> = .None
+    let interval_secs: u64 = 5u64
+    let expires_in_secs: u64 = 900u64
+
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "device_code" || k == "device_auth_id" {
+            if oa_str(f.value) is .Some(s) { device_code = s }
+        } else if k == "user_code" {
+            if oa_str(f.value) is .Some(s) { user_code = s }
+        } else if k == "verification_uri" {
+            if oa_str(f.value) is .Some(s) { verification_uri = s }
+        } else if k == "verification_uri_complete" {
+            verification_uri_complete = oa_str(f.value)
+        } else if k == "interval" {
+            if oa_u64(f.value) is .Some(n) && n > 0u64 { interval_secs = n }
+        } else if k == "expires_in" {
+            if oa_u64(f.value) is .Some(n) && n > 0u64 { expires_in_secs = n }
+        }
+    }
+    if device_code.is_empty() || user_code.is_empty() {
+        fail .Protocol { detail: "device code response missing device_code or user_code" }
+    }
+    DeviceCodeGrant {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        interval_secs,
+        expires_in_secs,
+    }
+}
+
+/// Parameters for a single RFC 8628 device token poll request.
+@derive(Eq, Show)
+pub struct DevicePollRequest {
+    pub provider: str
+    pub token_url: str
+    pub client_id: str
+    pub device_code: str
+    pub extra_params: Vec<(str, str)> = []
+    pub use_json: bool = false
+}
+
+/// Executes a single RFC 8628 device token poll step (`authorization_pending`, `slow_down`,
+/// `expired_token`, `access_denied`, or `Complete`).
+pub fn poll_device_token_once(req: DevicePollRequest) -> DevicePollStep
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let (ctype, body): (str, str) = if req.use_json {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+            w.field_str("client_id", req.client_id)
+            w.field_str("device_code", req.device_code)
+            for ep in req.extra_params { w.field_str(ep.0, ep.1) }
+        }
+        ("application/json", w.finish())
+    } else {
+        let form: Vec<(str, str)> = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", req.client_id.clone()),
+            ("device_code", req.device_code.clone()),
+        ]
+        for ep in req.extra_params { form.push((ep.0.clone(), ep.1.clone())) }
+        ("application/x-www-form-urlencoded", encode_form_body(form))
+    }
+
+    let hdrs: Vec<(str, str)> = [("User-Agent", "GitHubCopilotChat/0.35.0")]
+    let .Ok((status, resp_body)) = try oauth_http_post(req.token_url, ctype, body, hdrs) else {
+        return .Failed { detail: "device token poll request failed to connect" }
+    }
+
+    let bytes = std.bytes.of_str(resp_body)
+    let cur = std.json.Cursor.new(bytes)
+    if oa_kind(cur) != .Object {
+        return .Failed { detail: "device token response (HTTP $status) is not valid JSON" }
+    }
+
+    let err_code = ""
+    let err_desc = ""
+    let has_access = false
+    let new_interval: Option<u64> = .None
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "access_token" {
+            if oa_str(f.value) is .Some(s) && !s.is_empty() { has_access = true }
+        } else if k == "error" {
+            if oa_str(f.value) is .Some(s) { err_code = s }
+        } else if k == "error_description" {
+            if oa_str(f.value) is .Some(s) { err_desc = s }
+        } else if k == "interval" {
+            if oa_u64(f.value) is .Some(n) && n > 0u64 { new_interval = .Some(n) }
+        }
+    }
+
+    if status >= 200u16 && status < 300u16 && has_access {
+        match try parse_oauth_token_json(req.provider, resp_body) {
+            .Ok(cred) => return .Complete { cred }
+            .Err(_) => return .Failed { detail: "failed to parse device token response" }
+        }
+    }
+
+    if err_code == "authorization_pending" || err_code == "deviceauth_authorization_pending" {
+        return .Pending
+    }
+    if err_code == "slow_down" {
+        return .SlowDown { interval_secs: new_interval }
+    }
+    if err_code == "expired_token" {
+        let msg = if !err_desc.is_empty() { err_desc } else { "Device authorization expired" }
+        return .Expired { detail: msg }
+    }
+    if err_code == "access_denied" || err_code == "authorization_denied" {
+        let msg = if !err_desc.is_empty() { err_desc } else { "Device authorization was denied" }
+        return .Denied { detail: msg }
+    }
+    let detail = if !err_code.is_empty() {
+        if !err_desc.is_empty() { "$err_code: $err_desc" } else { err_code }
+    } else {
+        "Device token poll failed (HTTP $status)"
+    }
+    .Failed { detail }
+}
+
+/// Polls an RFC 8628 device token endpoint until complete, denied, expired, cancelled, or timed out.
+/// Automatically backs off by +5s (or server-provided `interval`) on `slow_down`.
+pub fn poll_device_token(
+    provider: str,
+    token_url: str,
+    client_id: str,
+    grant: DeviceCodeGrant,
+    poll_interval_override_ms: Option<u64> = .None,
+    timeout_override_ms: Option<u64> = .None,
+    wait_before_first_poll: bool = false
+) -> AuthCredential
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AbortSignal }
+    fails { AiError }
+{
+    let interval_ms: u64 = match poll_interval_override_ms {
+        .Some(ms) => ms
+        .None => if grant.interval_secs > 0u64 { grant.interval_secs * 1000u64 } else { 5_000u64 }
+    }
+    let timeout_ms: u64 = match timeout_override_ms {
+        .Some(ms) => ms
+        .None => if grant.expires_in_secs > 0u64 { grant.expires_in_secs * 1000u64 } else { 900_000u64 }
+    }
+    let timer = std.time.Timer.start()
+    if wait_before_first_poll && interval_ms > 0u64 {
+        if AbortSignal.is_aborted() { fail .Cancelled }
+        std.time.sleep(std.time.millis(interval_ms.to_i64()))
+    }
+
+    loop {
+        if AbortSignal.is_aborted() { fail .Cancelled }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail .Protocol { detail: "Device flow timed out" }
+        }
+        let step = poll_device_token_once(DevicePollRequest {
+            provider: provider.clone(),
+            token_url: token_url.clone(),
+            client_id: client_id.clone(),
+            device_code: grant.device_code.clone(),
+        })
+        match step {
+            .Complete { cred } => return cred
+            .Pending => ()
+            .SlowDown { interval_secs } => {
+                if poll_interval_override_ms.is_none() {
+                    match interval_secs {
+                        .Some(s) if s > 0u64 => interval_ms = s * 1000u64
+                        _ => interval_ms = interval_ms + 5_000u64
+                    }
+                } else {
+                    interval_ms = interval_ms + 20u64
+                }
+            }
+            .Denied { detail } => fail .Protocol { detail }
+            .Expired { detail } => fail .Protocol { detail }
+            .Failed { detail } => fail .Protocol { detail }
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout_ms {
+            fail .Protocol { detail: "Device flow timed out" }
+        }
+        let rem = timeout_ms - elapsed
+        let sleep_ms = if interval_ms < rem { interval_ms } else { rem }
+        if sleep_ms > 0u64 {
+            std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+    }
+}
+
+/// Exchanges a GitHub OAuth access token for a short-lived GitHub Copilot inference token.
+pub fn exchange_github_copilot_token(
+    github_access_token: str,
+    copilot_token_url: str = "https://api.github.com/copilot_internal/v2/token",
+    enterprise_url: Option<str> = .None
+) -> AuthCredential
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer $github_access_token"),
+        ("User-Agent", "GitHubCopilotChat/0.35.0"),
+        ("Editor-Version", "vscode/1.107.0"),
+        ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
+        ("Copilot-Integration-Id", "vscode-chat"),
+    ]
+    let (status, resp_body, _, _) = oauth_http_get(copilot_token_url, hdrs)?
+    if status < 200u16 || status >= 300u16 {
+        fail .HttpStatus { status, body: resp_body }
+    }
+    let bytes = std.bytes.of_str(resp_body)
+    let cur = std.json.Cursor.new(bytes)
+    if oa_kind(cur) != .Object {
+        fail .Protocol { detail: "Invalid GitHub Copilot token response" }
+    }
+    let token = ""
+    let expires_at_sec: i64 = 0
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "token" { if oa_str(f.value) is .Some(s) { token = s } }
+        else if k == "expires_at" { if oa_i64(f.value) is .Some(n) { expires_at_sec = n } }
+    }
+    if token.is_empty() {
+        fail .Protocol { detail: "GitHub Copilot token response missing token field" }
+    }
+    let expires_at_ms = if expires_at_sec > 0 {
+        expires_at_sec * 1000 - DEFAULT_OAUTH_REFRESH_MARGIN_MS
+    } else {
+        now_epoch_ms() + 1_500_000
+    }
+    AuthCredential {
+        provider: "github-copilot",
+        kind: "oauth",
+        key: token,
+        refresh_token: .Some(github_access_token.clone()),
+        expires_at_ms,
+        enterprise_url: enterprise_url.clone(),
+    }
+}
+
+/// Refreshes an expired `AuthCredential` (`type: "oauth"`) using its `refresh_token`.
+/// Pass `token_url_override` in tests to target a local mock HTTP server.
+pub fn refresh_oauth_credential(
+    cred: AuthCredential,
+    token_url_override: Option<str> = .None
+) -> AuthCredential
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    if cred.kind != "oauth" {
+        fail .Config { detail: "credential for '${cred.provider}' is not an OAuth credential" }
+    }
+    if cred.provider == "openrouter" {
+        return cred.clone()
+    }
+    let .Some(refresh_tok) = cred.refresh_token else {
+        fail .Config { detail: "OAuth credential for '${cred.provider}' has no refresh token" }
+    }
+    if refresh_tok.is_empty() {
+        fail .Config { detail: "OAuth credential for '${cred.provider}' has an empty refresh token" }
+    }
+
+    if cred.provider == "github-copilot" {
+        let url = match token_url_override {
+            .Some(u) if !u.is_empty() => u
+            _ => match cred.enterprise_url {
+                .Some(dom) if !dom.is_empty() => "https://api.$dom/copilot_internal/v2/token"
+                _ => "https://api.github.com/copilot_internal/v2/token"
+            }
+        }
+        return exchange_github_copilot_token(refresh_tok, url, cred.enterprise_url)?
+    }
+
+    let info_opt = find_oauth_provider(cred.provider)
+    let token_url = match token_url_override {
+        .Some(u) if !u.is_empty() => u.clone()
+        _ => match info_opt {
+            .Some(info) if !info.token_url.is_empty() => info.token_url.clone()
+            _ => match cred.gateway_url {
+                .Some(gw) if !gw.is_empty() => "$gw/v1/oauth/token"
+                _ => fail .Config { detail: "no OAuth token refresh URL configured for '${cred.provider}'" }
+            }
+        }
+    }
+    let client_id = match cred.client_id {
+        .Some(cid) if !cid.is_empty() => cid.clone()
+        _ => match info_opt {
+            .Some(info) => info.client_id.clone()
+            .None => ""
+        }
+    }
+
+    let form: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_tok.clone()),
+    ]
+    if !client_id.is_empty() {
+        form.push(("client_id", client_id.clone()))
+    }
+    if cred.provider == "openai" {
+        form.push(("resource", "https://api.openai.com/v1"))
+    }
+    let (status, resp_body) = oauth_http_post(
+        token_url,
+        "application/x-www-form-urlencoded",
+        encode_form_body(form)
+    )?
+    if status < 200u16 || status >= 300u16 {
+        fail .HttpStatus { status, body: resp_body }
+    }
+    let cid_opt: Option<str> = if client_id.is_empty() { cred.client_id.clone() } else { .Some(client_id.clone()) }
+    parse_oauth_token_json(cred.provider, resp_body, .Some(refresh_tok.clone()), cid_opt, cred.gateway_url)?
+}

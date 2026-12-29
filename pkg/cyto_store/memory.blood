@@ -1,0 +1,559 @@
+/// Pure-Blood in-memory `DurableStore` implementation for deterministic VM
+/// execution and fast unit/chaos testing. Faithful to all 13 logical tables,
+/// monotonic lease fencing, mechanical wake/signal derivation, and outbox ack.
+namespace marrow.cyto_store
+
+pub struct MemoryStoreState {
+    priv memo_key: std.crypto.SipKey
+    priv seq: marrow.cyto_core.CommitSeq
+    priv next_id: u64
+    priv record_ids: Map<u64, str>
+    priv conversations: Map<marrow.cyto_core.ConversationId, marrow.cyto_core.ConversationRecord>
+    priv entries: Map<marrow.cyto_core.RecordId, marrow.cyto_core.EntryRecord>
+    priv tasks: Map<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord>
+    priv submissions: Map<marrow.cyto_core.SubmissionId, marrow.cyto_core.SubmissionRecord>
+    priv documents: Map<marrow.cyto_core.DocumentId, marrow.cyto_core.DocumentRecord>
+    priv document_revisions: Vec<marrow.cyto_core.DocumentRevision>
+    priv memos: std.SecureMap<str, str>
+    priv lease: Option<marrow.cyto_core.LeaseInfo>
+    priv wakes: Map<marrow.cyto_core.TaskId, marrow.cyto_core.WakeEntry>
+    priv signal_waits: Map<marrow.cyto_core.TaskId, marrow.cyto_core.SignalWaitEntry>
+    priv outbox: Map<marrow.cyto_core.OutboxId, marrow.cyto_core.OutboxEvent>
+}
+
+pub linear struct MemoryStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>
+}
+
+pub fn MemoryStoreState.new(seed: u64) -> MemoryStoreState {
+    let key = sip_key_from_seed(seed)
+    MemoryStoreState {
+        memo_key: key
+        seq: marrow.cyto_core.CommitSeq.zero()
+        next_id: 2u64
+        record_ids: Map.new()
+        conversations: Map.new()
+        entries: Map.new()
+        tasks: Map.new()
+        submissions: Map.new()
+        documents: Map.new()
+        document_revisions: []
+        memos: std.SecureMap.with_key(key)
+        lease: .None
+        wakes: Map.new()
+        signal_waits: Map.new()
+        outbox: Map.new()
+    }
+}
+
+pub fn MemoryStore.new(seed: u64) -> MemoryStore {
+    MemoryStore { inner: std.sync.Shared.new_mutex(MemoryStoreState.new(seed)) }
+}
+
+/// Returns a cloned shared handle for passing into `MemoryStoreLayer`.
+pub fn MemoryStore.handle(store: MemoryStore) -> std.sync.Shared<std.sync.Mutex<MemoryStoreState>> {
+    store.inner.share()
+}
+
+pub fn MemoryStore.close(move store: MemoryStore) -> () {
+    let MemoryStore { inner } = move store
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn release_memory_handle(move h: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>) -> () {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn clone_memos(src: std.SecureMap<str, str>, key: std.crypto.SipKey) -> std.SecureMap<str, str> {
+    let dst: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    src.for_each { k, v =>
+        dst.insert(k.clone(), v.clone())
+    }
+    dst
+}
+
+priv fn verify_mem_fence(
+    mut st: MemoryStoreState,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    let .Some(cur) = st.lease else {
+        fail .Fenced { expected: fence }
+    }
+    if cur.fence_token != fence || cur.owner_id != owner_id {
+        fail .Fenced { expected: fence }
+    }
+    st.lease = .Some(marrow.cyto_core.LeaseInfo {
+        fence_token: cur.fence_token
+        owner_id: cur.owner_id.clone()
+        acquired_at_ms: cur.acquired_at_ms
+        heartbeat_at_ms: now_ms
+        expires_at_ms: now_ms + ttl_ms
+    })
+}
+
+priv fn cmp_wake(a: marrow.cyto_core.WakeEntry, b: marrow.cyto_core.WakeEntry) -> Ordering {
+    if a.wake_at_ms < b.wake_at_ms { return .Less }
+    if a.wake_at_ms > b.wake_at_ms { return .Greater }
+    if a.task_id.raw < b.task_id.raw { return .Less }
+    if a.task_id.raw > b.task_id.raw { return .Greater }
+    .Equal
+}
+
+priv fn cmp_outbox(a: marrow.cyto_core.OutboxEvent, b: marrow.cyto_core.OutboxEvent) -> Ordering {
+    if a.id.raw < b.id.raw { return .Less }
+    if a.id.raw > b.id.raw { return .Greater }
+    .Equal
+}
+
+pub fn MemoryStoreState.acquire_lease(
+    mut st: MemoryStoreState,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> marrow.cyto_core.FenceToken fails { StoreError } {
+    match st.lease {
+        .None => {
+            let tok = marrow.cyto_core.FenceToken.new(1u64)
+            st.lease = .Some(marrow.cyto_core.LeaseInfo {
+                fence_token: tok
+                owner_id: owner_id.clone()
+                acquired_at_ms: now_ms
+                heartbeat_at_ms: now_ms
+                expires_at_ms: now_ms + ttl_ms
+            })
+            tok
+        }
+        .Some(cur) => {
+            if cur.expires_at_ms > now_ms && cur.owner_id != owner_id {
+                fail .LockedByOtherWriter { owner_id: cur.owner_id.clone(), expires_at_ms: cur.expires_at_ms }
+            }
+            let next_tok = cur.fence_token.next()
+            st.lease = .Some(marrow.cyto_core.LeaseInfo {
+                fence_token: next_tok
+                owner_id: owner_id.clone()
+                acquired_at_ms: now_ms
+                heartbeat_at_ms: now_ms
+                expires_at_ms: now_ms + ttl_ms
+            })
+            next_tok
+        }
+    }
+}
+
+pub fn MemoryStoreState.heartbeat_lease(
+    mut st: MemoryStoreState,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    verify_mem_fence(mut st, fence, owner_id, now_ms, ttl_ms)?
+}
+
+pub fn MemoryStoreState.current_lease(st: MemoryStoreState) -> Option<marrow.cyto_core.LeaseInfo> {
+    st.lease.clone()
+}
+
+pub fn MemoryStoreState.snapshot(st: MemoryStoreState) -> marrow.cyto_core.SnapshotView {
+    marrow.cyto_core.SnapshotView {
+        seq: st.seq
+        next_record_id: st.next_id
+        conversations: st.conversations.clone()
+        entries: st.entries.clone()
+        tasks: st.tasks.clone()
+        submissions: st.submissions.clone()
+        documents: st.documents.clone()
+        memos: clone_memos(st.memos, st.memo_key)
+    }
+}
+
+pub fn MemoryStoreState.allocate_id(mut st: MemoryStoreState, record_type: str) -> u64 {
+    let id = st.next_id
+    st.next_id += 1u64
+    st.record_ids.insert(id, record_type.clone())
+    id
+}
+
+pub fn MemoryStoreState.commit_batch(mut st: MemoryStoreState, req: BatchCommitRequest) -> BatchCommitResult fails { StoreError } {
+    verify_mem_fence(mut st, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms)?
+
+    let new_seq = st.seq.next()
+    st.seq = new_seq
+    let delta = marrow.cyto_core.CommitDelta.empty(new_seq, req.fence_token)
+
+    for p_idx in 0..req.plans.len() {
+        let plan = req.plans[p_idx].clone()
+        for o_idx in 0..plan.ops.len() {
+            match plan.ops[o_idx].clone() {
+                .PutConversation { conv } => {
+                    let cid = conv.id
+                    if cid.raw >= st.next_id { st.next_id = cid.raw + 1u64 }
+                    st.record_ids.insert(cid.raw, "conversation")
+                    st.conversations.insert(cid, move conv)
+                    delta.conversations_changed.push(cid)
+                }
+                .AppendEntry { entry } => {
+                    let eid = entry.id
+                    if eid.raw >= st.next_id { st.next_id = eid.raw + 1u64 }
+                    st.record_ids.insert(eid.raw, "entry")
+                    let rec = marrow.cyto_core.EntryRecord {
+                        id: eid
+                        conversation_id: entry.conversation_id
+                        parent_id: entry.parent_id
+                        is_head: entry.is_head
+                        commit_seq: new_seq
+                        kind: entry.kind
+                        payload_json: entry.payload_json
+                    }
+                    st.entries.insert(eid, move rec)
+                    delta.entries_appended.push(eid)
+                }
+                .PutTask { task } => {
+                    let tid = task.id
+                    let cid = task.conversation_id
+                    if tid.raw >= st.next_id { st.next_id = tid.raw + 1u64 }
+                    st.record_ids.insert(tid.raw, "task")
+
+                    let had_wake = st.wakes.contains(tid)
+                    let had_sig = st.signal_waits.contains(tid)
+                    match task.state.wake_at_ms() {
+                        .Some(wake_at_ms) => {
+                            let we = marrow.cyto_core.WakeEntry { wake_at_ms, task_id: tid, conversation_id: cid }
+                            st.wakes.insert(tid, we)
+                            delta.wakes_added.push(we)
+                        }
+                        .None => {
+                            if had_wake {
+                                let _ = st.wakes.remove(tid)
+                                delta.wakes_removed.push(tid)
+                            }
+                        }
+                    }
+                    match task.state.signal_key() {
+                        .Some(signal_key) => {
+                            let se = marrow.cyto_core.SignalWaitEntry { signal_key, task_id: tid, conversation_id: cid }
+                            st.signal_waits.insert(tid, se.clone())
+                            delta.signal_waits_added.push(move se)
+                        }
+                        .None => {
+                            if had_sig {
+                                let _ = st.signal_waits.remove(tid)
+                                delta.signal_waits_removed.push(tid)
+                            }
+                        }
+                    }
+
+                    st.tasks.insert(tid, move task)
+                    delta.tasks_changed.push(tid)
+                }
+                .PutSubmission { sub } => {
+                    let sid = sub.id
+                    if sid.raw >= st.next_id { st.next_id = sid.raw + 1u64 }
+                    st.record_ids.insert(sid.raw, "submission")
+                    st.submissions.insert(sid, move sub)
+                    delta.submissions_changed.push(sid)
+                }
+                .PutDocument { doc, is_delta, content_json } => {
+                    let did = doc.id
+                    let ver = doc.version
+                    if did.raw >= st.next_id { st.next_id = did.raw + 1u64 }
+                    st.record_ids.insert(did.raw, "document")
+                    st.documents.insert(did, move doc)
+                    st.document_revisions.push(marrow.cyto_core.DocumentRevision {
+                        document_id: did
+                        seq: new_seq
+                        is_delta
+                        version: ver
+                        content_json
+                    })
+                    delta.documents_changed.push(did)
+                }
+                .RetireDocument { id } => {
+                    if st.documents.lookup(id) is .Some(existing) {
+                        let retired = marrow.cyto_core.DocumentRecord {
+                            id: existing.id
+                            kind: existing.kind
+                            family: existing.family
+                            key: existing.key
+                            scope: existing.scope
+                            version: existing.version
+                            created_at: existing.created_at
+                            retired_at: .Some(new_seq)
+                            value_json: existing.value_json
+                        }
+                        st.documents.insert(id, move retired)
+                        delta.documents_changed.push(id)
+                    }
+                }
+                .PutMemo { full_key, value_json } => {
+                    st.memos.insert(move full_key, move value_json)
+                }
+                .EnqueueOutbox { event } => {
+                    let oid = event.id
+                    if oid.raw >= st.next_id { st.next_id = oid.raw + 1u64 }
+                    st.outbox.insert(oid, move event)
+                    delta.outbox_enqueued.push(oid)
+                }
+                .EmitSignal { signal_key, payload_json: _ } => {
+                    delta.signals_emitted.push(move signal_key)
+                }
+            }
+        }
+    }
+
+    BatchCommitResult { delta, new_seq }
+}
+
+pub fn MemoryStoreState.due_wakes(st: MemoryStoreState, now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry> {
+    let matched: Vec<marrow.cyto_core.WakeEntry> = []
+    st.wakes.for_each { _, w =>
+        if w.wake_at_ms <= now_ms {
+            matched.push(w)
+        }
+    }
+    matched.sort_by { a, b => cmp_wake(a, b) }
+    if matched.len() > limit {
+        matched.slice(0u64, limit)
+    } else {
+        matched
+    }
+}
+
+pub fn MemoryStoreState.next_wake_ms(st: MemoryStoreState) -> Option<i64> {
+    let best: Option<i64> = .None
+    st.wakes.for_each { _, w =>
+        match best {
+            .None => best = .Some(w.wake_at_ms)
+            .Some(cur) => if w.wake_at_ms < cur { best = .Some(w.wake_at_ms) }
+        }
+    }
+    best
+}
+
+pub fn MemoryStoreState.signal_waiters(st: MemoryStoreState, signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry> {
+    let out: Vec<marrow.cyto_core.SignalWaitEntry> = []
+    st.signal_waits.for_each { _, sw =>
+        if sw.signal_key == signal_key {
+            out.push(sw.clone())
+        }
+    }
+    out
+}
+
+pub fn MemoryStoreState.pending_outbox(st: MemoryStoreState, limit: u64) -> Vec<marrow.cyto_core.OutboxEvent> {
+    let out: Vec<marrow.cyto_core.OutboxEvent> = []
+    st.outbox.for_each { _, ev =>
+        if ev.delivered_at_ms is .None {
+            out.push(ev.clone())
+        }
+    }
+    out.sort_by { a, b => cmp_outbox(a, b) }
+    if out.len() > limit {
+        out.slice(0u64, limit)
+    } else {
+        out
+    }
+}
+
+pub fn MemoryStoreState.ack_outbox(
+    mut st: MemoryStoreState,
+    ids: Vec<marrow.cyto_core.OutboxId>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    verify_mem_fence(mut st, fence, owner_id, now_ms, ttl_ms)?
+    for i in 0..ids.len() {
+        let oid = ids[i]
+        if st.outbox.lookup(oid) is .Some(ev) {
+            let updated = marrow.cyto_core.OutboxEvent {
+                id: ev.id
+                kind: ev.kind
+                conversation_id: ev.conversation_id
+                payload_json: ev.payload_json
+                created_at_ms: ev.created_at_ms
+                delivered_at_ms: .Some(now_ms)
+            }
+            st.outbox.insert(oid, move updated)
+        }
+    }
+}
+
+priv fn mem_acquire_lease(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> marrow.cyto_core.FenceToken fails { StoreError } {
+    std.sync.Shared.with_mutex(inner) { mut st => st.acquire_lease(owner_id, now_ms, ttl_ms)? }
+}
+
+priv fn mem_heartbeat_lease(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    std.sync.Shared.with_mutex(inner) { mut st => st.heartbeat_lease(fence, owner_id, now_ms, ttl_ms)? }
+}
+
+priv fn mem_current_lease(inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>) -> Option<marrow.cyto_core.LeaseInfo> {
+    std.sync.Shared.with_mutex(inner) { mut st => st.current_lease() }
+}
+
+priv fn mem_snapshot(inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>) -> marrow.cyto_core.SnapshotView {
+    std.sync.Shared.with_mutex(inner) { mut st => st.snapshot() }
+}
+
+priv fn mem_allocate_id(inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>, record_type: str) -> u64 {
+    std.sync.Shared.with_mutex(inner) { mut st => st.allocate_id(record_type) }
+}
+
+priv fn mem_commit_batch(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    req: BatchCommitRequest
+) -> BatchCommitResult fails { StoreError } {
+    std.sync.Shared.with_mutex(inner) { mut st => st.commit_batch(req)? }
+}
+
+priv fn mem_due_wakes(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    now_ms: i64,
+    limit: u64
+) -> Vec<marrow.cyto_core.WakeEntry> {
+    std.sync.Shared.with_mutex(inner) { mut st => st.due_wakes(now_ms, limit) }
+}
+
+priv fn mem_next_wake_ms(inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>) -> Option<i64> {
+    std.sync.Shared.with_mutex(inner) { mut st => st.next_wake_ms() }
+}
+
+priv fn mem_signal_waiters(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    signal_key: str
+) -> Vec<marrow.cyto_core.SignalWaitEntry> {
+    std.sync.Shared.with_mutex(inner) { mut st => st.signal_waiters(signal_key) }
+}
+
+priv fn mem_pending_outbox(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    limit: u64
+) -> Vec<marrow.cyto_core.OutboxEvent> {
+    std.sync.Shared.with_mutex(inner) { mut st => st.pending_outbox(limit) }
+}
+
+priv fn mem_ack_outbox(
+    inner: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+    ids: Vec<marrow.cyto_core.OutboxId>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    std.sync.Shared.with_mutex(inner) { mut st => st.ack_outbox(ids, fence, owner_id, now_ms, ttl_ms)? }
+}
+
+pub fn MemoryStore.acquire_lease(store: MemoryStore, owner_id: str, now_ms: i64, ttl_ms: i64) -> marrow.cyto_core.FenceToken fails { StoreError } {
+    mem_acquire_lease(store.inner, owner_id, now_ms, ttl_ms)?
+}
+
+pub fn MemoryStore.heartbeat_lease(store: MemoryStore, fence: marrow.cyto_core.FenceToken, owner_id: str, now_ms: i64, ttl_ms: i64) -> () fails { StoreError } {
+    mem_heartbeat_lease(store.inner, fence, owner_id, now_ms, ttl_ms)?
+}
+
+pub fn MemoryStore.current_lease(store: MemoryStore) -> Option<marrow.cyto_core.LeaseInfo> {
+    mem_current_lease(store.inner)
+}
+
+pub fn MemoryStore.snapshot(store: MemoryStore) -> marrow.cyto_core.SnapshotView {
+    mem_snapshot(store.inner)
+}
+
+pub fn MemoryStore.allocate_id(store: MemoryStore, record_type: str) -> u64 {
+    mem_allocate_id(store.inner, record_type)
+}
+
+pub fn MemoryStore.commit_batch(store: MemoryStore, req: BatchCommitRequest) -> BatchCommitResult fails { StoreError } {
+    mem_commit_batch(store.inner, req)?
+}
+
+pub fn MemoryStore.due_wakes(store: MemoryStore, now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry> {
+    mem_due_wakes(store.inner, now_ms, limit)
+}
+
+pub fn MemoryStore.next_wake_ms(store: MemoryStore) -> Option<i64> {
+    mem_next_wake_ms(store.inner)
+}
+
+pub fn MemoryStore.signal_waiters(store: MemoryStore, signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry> {
+    mem_signal_waiters(store.inner, signal_key)
+}
+
+pub fn MemoryStore.pending_outbox(store: MemoryStore, limit: u64) -> Vec<marrow.cyto_core.OutboxEvent> {
+    mem_pending_outbox(store.inner, limit)
+}
+
+pub fn MemoryStore.ack_outbox(
+    store: MemoryStore,
+    ids: Vec<marrow.cyto_core.OutboxId>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> () fails { StoreError } {
+    mem_ack_outbox(store.inner, ids, fence, owner_id, now_ms, ttl_ms)?
+}
+
+pub fn MemoryStore.revision_count(store: MemoryStore) -> u64 {
+    std.sync.Shared.with_mutex(store.inner) { mut st => st.document_revisions.len() }
+}
+
+/// Provides `DurableStore` backed by a shared `MemoryStore` handle (`mem.handle()`).
+pub layer MemoryStoreLayer(move state: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>): DurableStore {
+    defer release_memory_handle(move state)
+
+    fn acquire_lease(owner_id: str, now_ms: i64, ttl_ms: i64) -> marrow.cyto_core.FenceToken fails { StoreError } {
+        mem_acquire_lease(state, owner_id, now_ms, ttl_ms)?
+    }
+    fn heartbeat_lease(fence: marrow.cyto_core.FenceToken, owner_id: str, now_ms: i64, ttl_ms: i64) -> () fails { StoreError } {
+        mem_heartbeat_lease(state, fence, owner_id, now_ms, ttl_ms)?
+    }
+    fn current_lease() -> Option<marrow.cyto_core.LeaseInfo> fails { StoreError } {
+        mem_current_lease(state)
+    }
+    fn snapshot() -> marrow.cyto_core.SnapshotView fails { StoreError } {
+        mem_snapshot(state)
+    }
+    fn allocate_id(record_type: str) -> u64 fails { StoreError } {
+        mem_allocate_id(state, record_type)
+    }
+    fn commit_batch(req: BatchCommitRequest) -> BatchCommitResult fails { StoreError } {
+        mem_commit_batch(state, req)?
+    }
+    fn due_wakes(now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry> fails { StoreError } {
+        mem_due_wakes(state, now_ms, limit)
+    }
+    fn next_wake_ms() -> Option<i64> fails { StoreError } {
+        mem_next_wake_ms(state)
+    }
+    fn signal_waiters(signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry> fails { StoreError } {
+        mem_signal_waiters(state, signal_key)
+    }
+    fn pending_outbox(limit: u64) -> Vec<marrow.cyto_core.OutboxEvent> fails { StoreError } {
+        mem_pending_outbox(state, limit)
+    }
+    fn ack_outbox(
+        ids: Vec<marrow.cyto_core.OutboxId>,
+        fence: marrow.cyto_core.FenceToken,
+        owner_id: str,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> () fails { StoreError } {
+        mem_ack_outbox(state, ids, fence, owner_id, now_ms, ttl_ms)?
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast local CI gate for the bloodpie monorepo.
+# Fast local CI gate for the Marrow monorepo.
 #
 # Uses Blood's persistent incremental K2 database + verdict cache and computes the
 # reverse-dependency closure of changed packages so everyday pushes complete in
@@ -7,9 +7,9 @@
 #
 # Usage:
 #   ./scripts/ci.sh                 # Smart incremental gate (changed pkgs + dependents)
-#   ./scripts/ci.sh --all           # Full 22-package check + lint + test
+#   ./scripts/ci.sh --all           # Full 29-package check + lint + test
 #   ./scripts/ci.sh --parity        # Also run live binary parity suite (scripts/verify-parity.sh)
-#   ./scripts/ci.sh --no-gpu        # Skip GPU/WPE/D-Bus packages (pkg/host, pkg/app, pkg/desktop)
+#   ./scripts/ci.sh --no-gpu        # Skip GPU/WPE/D-Bus packages (pkg/ribo_host, pkg/ribo, pkg/ribo_desktop)
 #   ./scripts/ci.sh --base <ref>    # Diff against <ref> instead of origin/main
 set -euo pipefail
 
@@ -48,7 +48,7 @@ has_native_libs() {
 }
 
 if [ "$IN_CONTAINER" -eq 0 ] && ! has_native_libs; then
-    if command -v docker >/dev/null 2>&1 && docker image inspect "${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}" >/dev/null 2>&1; then
+    if command -v docker >/dev/null 2>&1 && docker image inspect "${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}" >/dev/null 2>&1; then
         ARGS=(--in-container --base "$BASE_REF")
         [ "$MODE" = "all" ] && ARGS+=(--all)
         [ "$RUN_PARITY" -eq 1 ] && ARGS+=(--parity)
@@ -65,13 +65,13 @@ fi
 
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/blood"
 mkdir -p "$CACHE_DIR"
-DB_PATH="${BLOODPIE_CI_DB:-$CACHE_DIR/bloodpie-ci.k2}"
+DB_PATH="${MARROW_CI_DB:-${BLOODPIE_CI_DB:-$CACHE_DIR/marrow-ci.k2}}"
 
 mapfile -t TARGET_PKGS < <(python3 - "$ROOT" "$MODE" "$BASE_REF" "$NO_GPU" <<'PY'
 import os, re, subprocess, sys
 
 root, mode, base_ref, no_gpu = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
-gpu_pkgs = {"pkg/host", "pkg/app", "pkg/desktop"}
+gpu_pkgs = {"pkg/ribo_host", "pkg/ribo", "pkg/ribo_desktop"}
 
 all_pkgs = sorted(
     f"pkg/{d}" for d in os.listdir(os.path.join(root, "pkg"))
@@ -104,20 +104,23 @@ if any(f in ("workspace.blood", "scripts/compile-shaders.sh") for f in changed):
     sys.exit(0)
 
 name_to_dir = {}
-deps_of = {}
+pkg_texts = {}
 for p in all_pkgs:
     text = open(os.path.join(root, p, "package.blood"), encoding="utf-8").read()
+    pkg_texts[p] = text
     m = re.search(r'name:\s*"([^"]+)"', text)
     if m:
         name_to_dir[m.group(1)] = p
     name_to_dir[p.split("/", 1)[1]] = p
-    deps_of[p] = set(re.findall(r'path:\s*"\.\./([^"]+)"', text))
 
 rev = {p: set() for p in all_pkgs}
-for p, ds in deps_of.items():
-    for d in ds:
-        dep_dir = f"pkg/{d}"
-        if dep_dir in rev:
+for p, text in pkg_texts.items():
+    dep_dirs = {f"pkg/{d}" for d in re.findall(r'path:\s*"\.\./([^"]+)"', text)}
+    for dep_name in re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', text):
+        if dep_name in name_to_dir:
+            dep_dirs.add(name_to_dir[dep_name])
+    for dep_dir in dep_dirs:
+        if dep_dir in rev and dep_dir != p:
             rev[dep_dir].add(p)
 
 seeds = set()
@@ -155,7 +158,7 @@ else
     NEED_DBUS=0
     for p in "${TARGET_PKGS[@]}"; do
         case "$p" in
-            pkg/host|pkg/app|pkg/desktop) NEED_DBUS=1 ;;
+            pkg/ribo_host|pkg/ribo|pkg/ribo_desktop) NEED_DBUS=1 ;;
         esac
     done
 

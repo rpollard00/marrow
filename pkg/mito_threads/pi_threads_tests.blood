@@ -1,0 +1,697 @@
+/// End-to-end native verification suite for `marrow.mito_threads`:
+/// 1. Local `delegate_task` + `WaitingForChildren` -> `ResultAvailable` -> `read_thread` marks delivered + `client_request_id` idempotency
+/// 2. Peer-to-peer `send_message` (`Auto`/`Queue`/`Steer`/`Restart`) + `WakeDaemon` `"thread:<id>"` + 3-level cascading `cancel_task`
+/// 3. Real `git init` + `create_worktree` + `worktree_handoff` + `capture_git_patch` -> `handoff_export` -> `handoff_import` + SHA-256 tamper & `..` traversal rejection
+/// 4. `EnvironmentRegistry` link + live loopback HTTP probe + authenticated `remote_handoff_export` & federation RPCs
+/// 5. `threads` + `mcp` plugin `ToolDef` + Code Mode BM25 `api("handoff thread")` discovery & JSON `dispatch_threads_tool`
+namespace marrow.mito_threads
+
+priv fn run_git_test(cwd: str, args: Vec<str>) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn init_test_git_repo(dir: str) -> ()
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = run_git_test(dir, ["init", "-b", "main"])?
+    let _ = run_git_test(dir, ["config", "user.email", "test@bloodpie.dev"])?
+    let _ = run_git_test(dir, ["config", "user.name", "BloodPie Test"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "hello bloodpie\nline 2\n")?
+    let _ = run_git_test(dir, ["add", "README.md"])?
+    let _ = run_git_test(dir, ["commit", "-m", "initial commit"])?
+}
+
+test "1: local delegate_task lifecycle, WaitingForChildren -> ResultAvailable -> delivered, idempotency & pagination" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t1_")?
+        defer {
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        // Launch parent thread with client_request_id idempotency.
+        let launch_req = LaunchThreadRequest {
+            title: "Parent Root",
+            workspace_dir: tmp.path(),
+            access_level: .Auto,
+            initial_prompt: .Some("Coordinate subagents"),
+            client_request_id: .Some("req-launch-1"),
+        }
+        let .Ok(parent1) = try orch.launch_thread(launch_req.clone()) else { assert false; return }
+        let .Ok(parent2) = try orch.launch_thread(launch_req) else { assert false; return }
+        assert parent1.id == parent2.id
+
+        // Access-level escalation check: Auto parent cannot delegate FullAccess child.
+        let esc = try orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: parent1.id.clone(),
+            prompt: "Escalate privileges",
+            access_level: .Some(.FullAccess),
+        })
+        assert esc is .Err(.AccessDenied { .. })
+
+        // Delegate child task with idempotent client_request_id.
+        let del_req = DelegateTaskRequest {
+            parent_thread_id: parent1.id.clone(),
+            title: "Worker Child",
+            prompt: "Analyze parser module",
+            client_request_id: .Some("req-delegate-1"),
+        }
+        let .Ok(task1) = try orch.delegate_task(del_req.clone()) else { assert false; return }
+        let .Ok(task2) = try orch.delegate_task(del_req) else { assert false; return }
+        assert task1.task_id == task2.task_id
+        assert task1.child_thread_id == task2.child_thread_id
+        assert !task1.delivered
+
+        // Parent must transition to WaitingForChildren while child is active.
+        let .Ok(p_wait_opt) = try orch.store.get_thread(parent1.id.clone()) else { assert false; return }
+        let .Some(p_wait) = p_wait_opt else { assert false; return }
+        assert p_wait.status == .WaitingForChildren
+        assert p_wait.work_state == .WaitingForChildren
+        let .Ok(pending) = try orch.store.pending_child_count(parent1.id.clone()) else { assert false; return }
+        assert pending == 1u64
+
+        // Tree queries: children_of and ancestors_of.
+        let .Ok(kids) = try orch.store.children_of(parent1.id.clone()) else { assert false; return }
+        assert kids.len() == 1u64
+        assert kids[0].id == task1.child_thread_id
+        let .Ok(ancs) = try orch.store.ancestors_of(task1.child_thread_id.clone()) else { assert false; return }
+        assert ancs.len() == 1u64
+        assert ancs[0].id == parent1.id
+
+        // Complete child task -> parent transitions to ResultAvailable and emits parent wake signal.
+        let .Ok(done_task) = try orch.complete_child_task(task1.child_thread_id.clone(), "Parser analysis complete: 0 bugs") else {
+            assert false
+            return
+        }
+        assert done_task.status == .Completed
+        assert done_task.work_state == .ResultAvailable
+        assert !done_task.delivered
+
+        let .Ok(p_avail_opt) = try orch.store.get_thread(parent1.id.clone()) else { assert false; return }
+        let .Some(p_avail) = p_avail_opt else { assert false; return }
+        assert p_avail.work_state == .ResultAvailable
+
+        // Reading child thread marks its final result delivered!
+        let .Ok(page) = try orch.read_thread(ReadThreadRequest {
+            thread_id: task1.child_thread_id.clone(),
+            view: .Messages,
+            after_position: .Some(-1),
+            limit: 10u64,
+        }) else { assert false; return }
+        assert page.messages.len() == 2u64
+        assert page.messages[1].content == "Parser analysis complete: 0 bugs"
+        assert page.delivered_task_id == .Some(task1.task_id.raw.clone())
+
+        let .Ok(after_read_task) = try orch.task_status(task1.task_id.clone()) else { assert false; return }
+        assert after_read_task.delivered
+
+        // Pagination check with before_position.
+        let .Ok(page_before) = try orch.read_thread(ReadThreadRequest {
+            thread_id: task1.child_thread_id.clone(),
+            view: .Messages,
+            before_position: .Some(1),
+            limit: 10u64,
+        }) else { assert false; return }
+        assert page_before.messages.len() == 1u64
+        assert page_before.messages[0].position == 0
+    }
+}
+
+test "2: peer send_message modes (Queue/Steer/Restart) + WakeDaemon signal + 3-level cascading cancel_task" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t2_")?
+        defer {
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        // Build 3-level tree: root -> child -> grandchild
+        let .Ok(root) = try orch.launch_thread(LaunchThreadRequest {
+            title: "Root",
+            workspace_dir: tmp.path(),
+            access_level: .FullAccess,
+            initial_prompt: .Some("Start tree"),
+        }) else { assert false; return }
+
+        let .Ok(child_task) = try orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: root.id.clone(),
+            title: "Child",
+            prompt: "Spawn grandchild",
+        }) else { assert false; return }
+
+        let .Ok(grand_task) = try orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: child_task.child_thread_id.clone(),
+            title: "Grandchild",
+            prompt: "Deep worker",
+        }) else { assert false; return }
+
+        // Peer-to-peer send_message in Queue, Steer, and Restart modes + idempotency.
+        let .Ok(s_queue) = try orch.send_message(SendMessageRequest {
+            target_thread_id: grand_task.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Queue,
+            message: "Queued follow-up",
+            client_request_id: .Some("msg-q-1"),
+        }) else { assert false; return }
+        let .Ok(s_queue_dup) = try orch.send_message(SendMessageRequest {
+            target_thread_id: grand_task.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Queue,
+            message: "Queued follow-up",
+            client_request_id: .Some("msg-q-1"),
+        }) else { assert false; return }
+        assert s_queue.mailbox_id == s_queue_dup.mailbox_id
+        assert s_queue.effective_mode == "queue"
+        assert s_queue.wake_signal_key == "thread:${grand_task.child_thread_id.raw}"
+
+        let .Ok(s_steer) = try orch.send_message(SendMessageRequest {
+            target_thread_id: grand_task.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Steer,
+            message: "Steer mid-turn",
+        }) else { assert false; return }
+        assert s_steer.effective_mode == "steer"
+
+        let .Ok(s_restart) = try orch.send_message(SendMessageRequest {
+            target_thread_id: grand_task.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Restart,
+            message: "Restart cleanly",
+        }) else { assert false; return }
+        assert s_restart.effective_mode == "restart"
+        assert s_restart.thread_status == "running"
+
+        // Verify activity view captured the turn_restarted entry.
+        let .Ok(act_page) = try orch.read_thread(ReadThreadRequest {
+            thread_id: grand_task.child_thread_id.clone(),
+            view: .Activity,
+            limit: 20u64,
+        }) else { assert false; return }
+        let saw_restart = false
+        for i in 0..act_page.messages.len() {
+            if act_page.messages[i].content.contains("turn_restarted") {
+                saw_restart = true
+            }
+        }
+        assert saw_restart
+
+        // Verify WakeDaemon real O(1) signal delivery for "thread:<id>".
+        let mem = marrow.cyto_store.MemoryStore.new(42u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+        let mem_h = mem.handle()
+        provide { marrow.cyto_store.MemoryStoreLayer(move mem_h) } {
+            let .Ok(coord) = try marrow.cyto_runtime.CommitCoordinator.open("pi_threads_test", 100, 60_000) else {
+                assert false
+                return
+            }
+            let conv_id = marrow.cyto_core.ConversationId.new(10u64)
+            let d_task_id = marrow.cyto_core.TaskId.new(20u64)
+            let sig_key = thread_signal_key(grand_task.child_thread_id.clone())
+            let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(marrow.cyto_core.TaskRecord {
+                    id: d_task_id,
+                    conversation_id: conv_id,
+                    parent_task_id: .None,
+                    kind: .Generation { model_id: "gpt-5", turn_index: 0u32, phase: .Preparing },
+                    state: .WaitingSignal { signal_key: sig_key.clone() },
+                    abort_requested: false,
+                    background: false,
+                    attempt: 0u32,
+                    max_attempts: 3u32,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(res_opt) = try coord.commit_one(plan, 100) else { assert false; return }
+            if res_opt is .Some(res) {
+                orch.wake_daemon.apply_delta(res.delta)
+            }
+            assert orch.wake_daemon.sleeping_signal_count() == 1u64
+
+            let .Ok(woken) = try orch.deliver_thread_signal_to_daemon(
+                mut coord,
+                grand_task.child_thread_id.clone(),
+                "{\"event\":\"peer_msg\"}",
+                200
+            ) else { assert false; return }
+            assert woken.len() == 1u64
+            assert woken[0] == d_task_id
+            assert orch.wake_daemon.sleeping_signal_count() == 0u64
+        }
+
+        // Cancel child_task -> MUST cascade to grandchild thread AND grandchild task!
+        let .Ok(cancel_res) = try orch.cancel_task(child_task.task_id.clone(), "abort subtree") else {
+            assert false
+            return
+        }
+        assert cancel_res.cancelled_task_ids.len() == 2u64
+        assert cancel_res.cancelled_thread_ids.len() == 2u64
+
+        let .Ok(gt_after) = try orch.task_status(grand_task.task_id.clone()) else { assert false; return }
+        assert gt_after.status == .Cancelled
+        assert gt_after.work_state == .Cancelled
+        let .Ok(gthr_opt) = try orch.store.get_thread(grand_task.child_thread_id.clone()) else { assert false; return }
+        let .Some(gthr) = gthr_opt else { assert false; return }
+        assert gthr.status == .Cancelled
+    }
+}
+
+test "3: real git worktree isolation, worktree_handoff, handoff_export/import patch + SHA-256 tamper & traversal guard" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t3_")?
+        defer {
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+
+        let repo_a = std.path.join(tmp.path(), "repo_a")
+        let repo_b = std.path.join(tmp.path(), "repo_b")
+        init_test_git_repo(repo_a)?
+        // Clone repo_a into repo_b so both share the same base commit.
+        let clone_cmd = std.sys.command("git")
+        std.sys.arg(mut clone_cmd, "clone")
+        std.sys.arg(mut clone_cmd, repo_a)
+        std.sys.arg(mut clone_cmd, repo_b)
+        let _ = std.sys.Process.run(clone_cmd)?
+
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_alpha") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        // 1. Launch thread directly with WorkspaceIsolation.Worktree
+        let wt1_dir = std.path.join(tmp.path(), "wt_initial")
+        let .Ok(t_wt) = try orch.launch_thread(LaunchThreadRequest {
+            title: "Worktree Feature",
+            workspace_dir: repo_a.clone(),
+            worktree_dest_dir: .Some(wt1_dir.clone()),
+            isolation: .Worktree { branch: "feat/iso-wt", base_ref: .Some("main") },
+            initial_prompt: .Some("Implement feature in isolated worktree"),
+        }) else { assert false; return }
+        assert t_wt.workspace_dir == wt1_dir
+        assert (try std.sys.Fs.exists(std.path.join(wt1_dir, "README.md"))).ok() ?? false
+
+        // Make uncommitted tracked modification + untracked nested file inside wt1_dir.
+        std.sys.write_text(std.path.join(wt1_dir, "README.md"), "hello bloodpie\nmodified in wt1\n")?
+        std.sys.Fs.make_dir_all(std.path.join(wt1_dir, "src"))?
+        std.sys.write_text(std.path.join(wt1_dir, "src/new_mod.txt"), "untracked payload 42\n")?
+
+        // 2. worktree_handoff moves t_wt into a second fresh git worktree & branch carrying uncommitted edits!
+        let wt2_dir = std.path.join(tmp.path(), "wt_handed")
+        let .Ok(t_moved) = try worktree_handoff(
+            orch.store,
+            t_wt.id.clone(),
+            "feat/moved-wt",
+            .Some("main"),
+            wt2_dir.clone(),
+            "Continue in wt2"
+        ) else { assert false; return }
+        assert t_moved.workspace_dir == wt2_dir
+        let wt2_readme = std.sys.Fs.read_text(std.path.join(wt2_dir, "README.md"))?
+        assert wt2_readme.contains("modified in wt1")
+        let wt2_new = std.sys.Fs.read_text(std.path.join(wt2_dir, "src/new_mod.txt"))?
+        assert wt2_new == "untracked payload 42\n"
+
+        // 3. handoff_export signs bundle with OpenSSL SHA-256 and marks source .HandedOff
+        let .Ok(bundle) = try orch.handoff_export(
+            t_wt.id.clone(),
+            .Some("env_beta"),
+            "Resume on beta machine",
+            "{\"turn\":3}"
+        ) else { assert false; return }
+        assert bundle.sha256_digest_hex.len() == 64u64
+        assert !bundle.git_diff_binary_b64.is_empty()
+        assert bundle.untracked_files.len() == 1u64
+
+        let .Ok(src_after_opt) = try orch.store.get_thread(t_wt.id.clone()) else { assert false; return }
+        let .Some(src_after) = src_after_opt else { assert false; return }
+        assert src_after.status == .HandedOff
+
+        // 4. OpenSSL SHA-256 tamper rejection!
+        let tampered = HandoffBundle {
+            bundle_version: bundle.bundle_version,
+            handoff_id: bundle.handoff_id.clone(),
+            source_thread_id: bundle.source_thread_id.clone(),
+            source_environment_id: bundle.source_environment_id.clone(),
+            target_environment_id: bundle.target_environment_id.clone(),
+            title: bundle.title.clone(),
+            target: bundle.target.clone(),
+            access_level: bundle.access_level,
+            branch: bundle.branch.clone(),
+            base_head: bundle.base_head.clone(),
+            transcript_jsonl: bundle.transcript_jsonl.clone(),
+            git_diff_binary_b64: bundle.git_diff_binary_b64.clone(),
+            untracked_files: bundle.untracked_files.clone(),
+            driver_state_json: bundle.driver_state_json.clone(),
+            continuation_prompt: "TAMPERED PROMPT",
+            created_at_ms: bundle.created_at_ms,
+            sha256_digest_hex: bundle.sha256_digest_hex.clone(),
+        }
+        let tamper_res = try orch.handoff_import(tampered, repo_b.clone())
+        assert tamper_res is .Err(.IntegrityMismatch { .. })
+
+        // 5. Path traversal `..` rejection in apply_git_patch!
+        let evil_patch = GitPatch {
+            base_head: "",
+            branch: "main",
+            diff_binary_b64: "",
+            untracked_files: [UntrackedFile { rel_path: "../escaped.txt", content_b64: base64_encode(std.bytes.of_str("pwn").view_of()) }],
+        }
+        let trav_res = try apply_git_patch(repo_b.clone(), evil_patch)
+        assert trav_res is .Err(.PathTraversal { .. })
+
+        // 6. Legitimate handoff_import into repo_b applies modified + untracked files intact & enqueues continuation_prompt!
+        let .Ok(imported) = try orch.handoff_import(bundle, repo_b.clone()) else { assert false; return }
+        assert imported.workspace_dir == repo_b
+        assert imported.status == .Running
+
+        let b_readme = std.sys.Fs.read_text(std.path.join(repo_b, "README.md"))?
+        assert b_readme.contains("modified in wt1")
+        let b_untracked = std.sys.Fs.read_text(std.path.join(repo_b, "src/new_mod.txt"))?
+        assert b_untracked == "untracked payload 42\n"
+
+        let .Ok(imp_msgs) = try orch.store.read_messages(imported.id.clone(), .Messages, .None, .None, 20u64) else {
+            assert false
+            return
+        }
+        assert imp_msgs.len() >= 2u64
+        assert imp_msgs[imp_msgs.len() - 1u64].content == "Resume on beta machine"
+
+        // Clean up worktrees via remove_worktree.
+        assert (try remove_worktree(repo_a.clone(), wt1_dir)).is_ok()
+        assert (try remove_worktree(repo_a, wt2_dir)).is_ok()
+    }
+}
+
+test "4: EnvironmentRegistry link, URL policy, live loopback HTTP /health probe & remote_handoff_export" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t4_")?
+        defer {
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+        let db_path = std.path.join(tmp.path(), "env.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_sender") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        // Reject cleartext http:// for non-loopback host!
+        let bad_url = try link_environment(
+            orch.store,
+            "bad-peer",
+            "insecure",
+            "http://remote.example.com:8080",
+            "secret-tok",
+            .Auto
+        )
+        assert bad_url is .Err(.AccessDenied { .. })
+
+        // Spawn a real loopback HTTP receiver on an ephemeral port using python3.
+        let srv_py = "import http.server, json, sys\nEXPECTED = 'Bearer top-secret-peer-token'\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def do_GET(self):\n        if self.path == '/health':\n            self.send_response(200)\n            self.send_header('Content-Type', 'application/json')\n            self.end_headers()\n            self.wfile.write(b'{\"ok\":true}')\n            return\n        self.send_response(404); self.end_headers()\n    def do_POST(self):\n        auth = self.headers.get('Authorization', '')\n        if auth != EXPECTED:\n            self.send_response(401); self.end_headers(); self.wfile.write(b'unauthorized'); return\n        ln = int(self.headers.get('Content-Length', '0'))\n        body = self.rfile.read(ln).decode('utf-8')\n        data = json.loads(body)\n        if self.path == '/_pi-roam/threads/handoff/import':\n            resp = {'accepted': True, 'handoff_id': data.get('handoff_id',''), 'digest_len': len(data.get('sha256_digest_hex',''))}\n        elif self.path == '/_pi-roam/threads/delegate':\n            resp = {'thread_id': 'rem_thr_99', 'prompt': data.get('prompt','')}\n        elif self.path == '/_pi-roam/threads/send':\n            resp = {'delivered': True, 'mode': data.get('mode',''), 'thread_id': data.get('thread_id','')}\n        elif self.path == '/_pi-roam/threads/read':\n            resp = {'thread_id': data.get('thread_id',''), 'view': data.get('view',''), 'messages': []}\n        else:\n            self.send_response(404); self.end_headers(); return\n        out = json.dumps(resp).encode('utf-8')\n        self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(out)\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nprint(srv.server_address[1], flush=True)\nsrv.serve_forever()\n"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, srv_py)
+        let opts = std.sys.SpawnOptions.piped()
+        opts.own_group = true
+        let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { assert false; return }
+        let pgid = child.pid()
+        defer {
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+            let _ = (try child.wait()).ok()
+        }
+
+        let port_buf = std.bytes.Bytes.with_capacity(64u64)
+        let .Ok(pn) = try child.read_stdout_within(mut port_buf, 5_000_000_000u64) else { assert false; return }
+        let port_str = ((try std.text.from_utf8_slice(port_buf.view_of()[0..pn])).ok() ?? "").trim()
+        assert !port_str.is_empty()
+        let peer_url = "http://127.0.0.1:$port_str"
+
+        // Link environment -> SHA-256 fingerprint stored, summary hides raw token.
+        let .Ok(env) = try link_environment(
+            orch.store,
+            "gpu-box",
+            "local loopback peer",
+            peer_url,
+            "top-secret-peer-token",
+            .FullAccess
+        ) else { assert false; return }
+        assert env.token_sha256_hex.len() == 64u64
+        let summary_json = std.json.encode(env.to_summary())
+        assert !summary_json.contains("top-secret-peer-token")
+        assert summary_json.contains(env.token_sha256_hex)
+
+        // Probe live GET /health over http.HttpStream.
+        let .Ok(ok_health) = try probe_environment_health(orch.store, env.clone()) else { assert false; return }
+        assert ok_health
+        let .Ok(envs) = try list_environments(orch.store) else { assert false; return }
+        assert envs.len() == 1u64
+        assert envs[0].healthy
+
+        // Launch thread, test remote delegate/send/read federation, then handoff_export + remote_handoff_export!
+        let .Ok(thr) = try orch.launch_thread(LaunchThreadRequest {
+            title: "Move Me",
+            workspace_dir: tmp.path(),
+            access_level: .FullAccess,
+            initial_prompt: .Some("Working on remote handoff"),
+        }) else { assert false; return }
+
+        let .Ok(rem_task) = try orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: thr.id.clone(),
+            prompt: "Run GPU benchmark",
+            target: ThreadTarget { environment_id: .Some(env.id.raw.clone()), driver_kind: "codex" },
+        }) else { assert false; return }
+        assert rem_task.remote_environment_id == .Some(env.id.clone())
+        assert rem_task.remote_thread_id == .Some("rem_thr_99")
+
+        let .Ok(rem_send) = try orch.send_message(SendMessageRequest {
+            target_thread_id: ThreadId.new("rem_thr_99"),
+            target_environment_id: .Some(env.id.raw.clone()),
+            mode: .Steer,
+            message: "Adjust batch size",
+        }) else { assert false; return }
+        assert (rem_send.remote_response ?? "").contains("rem_thr_99")
+
+        let .Ok(rem_read) = try orch.read_thread(ReadThreadRequest {
+            thread_id: ThreadId.new("rem_thr_99"),
+            environment_id: .Some(env.id.raw.clone()),
+            view: .Messages,
+        }) else { assert false; return }
+        assert (rem_read.remote_response ?? "").contains("rem_thr_99")
+
+        let .Ok(bundle) = try orch.handoff_export(thr.id.clone(), .Some(env.id.raw.clone()), "Continue on gpu-box") else {
+            assert false
+            return
+        }
+        let .Ok(remote_resp) = try remote_handoff_export(env, bundle.clone()) else { assert false; return }
+        assert remote_resp.contains("\"accepted\": true") || remote_resp.contains("\"accepted\":true")
+        assert remote_resp.contains(bundle.handoff_id)
+        assert remote_resp.contains("64")
+    }
+}
+
+test "5: threads + mcp plugin ToolDefs, Code Mode BM25 api() discovery, and JSON dispatch_threads_tool" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        // 1. Validate all 12 threads ToolDefs and 5 mcp ToolDefs have valid JSON Schema objects.
+        let t_defs = threads_plugin_tool_defs()
+        assert t_defs.len() == 12u64
+        for i in 0..t_defs.len() {
+            let b = std.bytes.of_str(t_defs[i].parameters_schema_json)
+            let c = std.json.Cursor.new(b)
+            assert ((try c.kind()).ok() ?? .Null) == .Object
+        }
+
+        let m_defs = mcp_plugin_tool_defs()
+        assert m_defs.len() == 5u64
+        for i in 0..m_defs.len() {
+            let b = std.bytes.of_str(m_defs[i].parameters_schema_json)
+            let c = std.json.Cursor.new(b)
+            assert ((try c.kind()).ok() ?? .Null) == .Object
+        }
+
+        // 2. Register in QuickJS-NG Code Mode ApiCatalog and verify BM25 api() discovery!
+        let cat = marrow.mito_codemode.ApiCatalog.new()
+        register_plugins_in_codemode(mut cat)
+        let .Ok(idx) = try marrow.mito_codemode.Bm25Index.build(cat) else { assert false; return }
+        assert idx.namespace_count() == 2u64
+        assert idx.function_count() == 17u64
+
+        let .Ok(handoff_hits) = try idx.api("handoff thread") else { assert false; return }
+        assert handoff_hits.contains("t3_thread_handoff")
+        assert handoff_hits.contains("t3_worktree_handoff")
+
+        let .Ok(delegate_hits) = try idx.api("delegate thread") else { assert false; return }
+        assert delegate_hits.contains("delegate_task")
+
+        let .Ok(mcp_hits) = try idx.api("mcp") else { assert false; return }
+        assert mcp_hits.contains("mcp_list_servers")
+        assert mcp_hits.contains("mcp_call_tool")
+
+        // 3. Direct JSON tool dispatch across threads tools.
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t5_")?
+        defer {
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+        let db_path = std.path.join(tmp.path(), "dispatch.sqlite")
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_dispatch") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        let launch_args = "{\"title\":\"Dispatched Root\",\"workspace_dir\":\"${tmp.path()}\",\"initial_prompt\":\"hello\"}"
+        let .Ok(launch_out) = try dispatch_threads_tool(mut orch, "t3_thread_launch", launch_args) else {
+            assert false
+            return
+        }
+        let .Ok(launched) = try std.json.decode<ThreadRecord>(launch_out) else { assert false; return }
+        assert launched.title == "Dispatched Root"
+
+        let del_args = "{\"parent_thread_id\":\"${launched.id.raw}\",\"prompt\":\"subtask via json\"}"
+        let .Ok(del_out) = try dispatch_threads_tool(mut orch, "delegate_task", del_args) else {
+            assert false
+            return
+        }
+        let .Ok(delegated) = try std.json.decode<DelegatedTaskRecord>(del_out) else { assert false; return }
+        assert delegated.parent_thread_id == launched.id
+
+        let send_args = "{\"thread_id\":\"${delegated.child_thread_id.raw}\",\"mode\":\"steer\",\"message\":\"json steer\"}"
+        let .Ok(send_out) = try dispatch_threads_tool(mut orch, "t3_thread_send", send_args) else {
+            assert false
+            return
+        }
+        assert send_out.contains("\"effective_mode\":\"steer\"")
+
+        let read_args = "{\"thread_id\":\"${delegated.child_thread_id.raw}\",\"view\":\"messages\"}"
+        let .Ok(read_out) = try dispatch_threads_tool(mut orch, "t3_thread_read", read_args) else {
+            assert false
+            return
+        }
+        assert read_out.contains("json steer")
+
+        let link_args = "{\"name\":\"peer1\",\"url\":\"https://peer1.example.com\",\"token\":\"tok-123\"}"
+        let .Ok(link_out) = try dispatch_threads_tool(mut orch, "t3_environment_link", link_args) else {
+            assert false
+            return
+        }
+        assert !link_out.contains("tok-123")
+        let .Ok(env_sum) = try std.json.decode<EnvironmentSummary>(link_out) else { assert false; return }
+
+        let .Ok(links_out) = try dispatch_threads_tool(mut orch, "t3_environment_links", "{}") else {
+            assert false
+            return
+        }
+        assert links_out.contains("peer1")
+
+        let .Ok(unlink_out) = try dispatch_threads_tool(mut orch, "t3_environment_unlink", "{\"environment_id\":\"${env_sum.id}\"}") else {
+            assert false
+            return
+        }
+        assert unlink_out.contains("\"removed\":true")
+
+        let .Ok(list_out) = try dispatch_threads_tool(mut orch, "t3_thread_list", "{}") else { assert false; return }
+        assert list_out.contains("Dispatched Root")
+
+        let .Ok(st_out) = try dispatch_threads_tool(mut orch, "task_status", "{\"task_id\":\"${delegated.task_id.raw}\"}") else {
+            assert false
+            return
+        }
+        assert st_out.contains(delegated.task_id.raw)
+
+        let .Ok(cancel_out) = try dispatch_threads_tool(mut orch, "task_cancel", "{\"task_id\":\"${delegated.task_id.raw}\",\"reason\":\"done\"}") else {
+            assert false
+            return
+        }
+        assert cancel_out.contains(delegated.task_id.raw)
+
+        let .Ok(hoff_out) = try dispatch_threads_tool(mut orch, "t3_thread_handoff", "{\"thread_id\":\"${launched.id.raw}\",\"continuation_prompt\":\"resume via tool\"}") else {
+            assert false
+            return
+        }
+        assert hoff_out.contains("resume via tool")
+        assert hoff_out.contains("sha256_digest_hex")
+    }
+}
+
+test "6: launch_thread without active worker reports Queued/Idle instead of falsely reporting Running/Working" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pi_threads_t6_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "queued.sqlite")
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+
+        let .Ok(t_prompted) = try orch.launch_thread(LaunchThreadRequest {
+            title: "Queued Thread",
+            workspace_dir: tmp.path(),
+            initial_prompt: .Some("Do work when worker picks up"),
+        }) else { assert false; return }
+        assert t_prompted.status == .Queued
+        assert t_prompted.work_state == .Queued
+
+        let .Ok(t_empty) = try orch.launch_thread(LaunchThreadRequest {
+            title: "Idle Thread",
+            workspace_dir: tmp.path(),
+            initial_prompt: .None,
+        }) else { assert false; return }
+        assert t_empty.status == .Idle
+        assert t_empty.work_state == .Idle
+    }
+}

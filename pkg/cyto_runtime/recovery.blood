@@ -1,0 +1,410 @@
+/// Crash recovery reconciler & transactional outbox dispatcher:
+/// - Discards partial `pi.live` documents so stale pre-crash tokens never leak
+/// - Requeues `Generation` tasks within retry budget (or fails if exhausted)
+/// - NEVER re-executes post-intent `ReplayPolicy.Unsafe` tools (emits `.Interrupted`
+///   + synthetic `tool_result` entry); re-queues `ReplayPolicy.Safe` tools cleanly
+/// - Verifies `ExternalTurn` `/proc` `ProcessIdentity` (`start_ticks` + `boot_id`)
+///   so PID reuse never kills unrelated processes, cleans up true orphans safely,
+///   and resumes checkpointed external turns or marks uncheckpointed ones `.Interrupted`
+/// - Drains `durable_outbox` at-least-once with fenced acknowledgement.
+namespace marrow.cyto_runtime
+
+@derive(Eq, Show)
+pub struct RecoveryReport {
+    pub live_docs_discarded: u64
+    pub generations_requeued: u64
+    pub generations_failed: u64
+    pub safe_tools_requeued: u64
+    pub unsafe_tools_interrupted: u64
+    pub external_orphans_killed: u64
+    pub external_pid_reuse_skipped: u64
+    pub external_turns_resumed: u64
+    pub external_turns_interrupted: u64
+    pub codemode_replaying: u64
+    pub compactions_requeued: u64
+}
+
+pub fn RecoveryReport.zero() -> RecoveryReport {
+    RecoveryReport {
+        live_docs_discarded: 0u64
+        generations_requeued: 0u64
+        generations_failed: 0u64
+        safe_tools_requeued: 0u64
+        unsafe_tools_interrupted: 0u64
+        external_orphans_killed: 0u64
+        external_pid_reuse_skipped: 0u64
+        external_turns_resumed: 0u64
+        external_turns_interrupted: 0u64
+        codemode_replaying: 0u64
+        compactions_requeued: 0u64
+    }
+}
+
+/// Pure reconciliation planner: inspects `snap`, reconciles every active `pi.live` doc
+/// and every non-terminal task, invokes `verify_and_kill_orphan` for `ExternalTurn`
+/// process identities, and returns `(RecoveryReport, Option<CommitPlan>)`.
+pub fn plan_crash_recovery(
+    move snap: marrow.cyto_core.SnapshotView,
+    now_ms: i64,
+    matches_identity: (marrow.cyto_core.ProcessIdentity) -> bool,
+    kill_orphan: (u32) -> ()
+) -> (RecoveryReport, Option<marrow.cyto_core.CommitPlan>) {
+    let report = RecoveryReport.zero()
+    let next_id = snap.next_record_id
+
+    let active_live_docs: Vec<marrow.cyto_core.DocumentId> = []
+    snap.documents.for_each { _, doc =>
+        if doc.kind == "pi.live" && doc.retired_at is .None {
+            active_live_docs.push(doc.id)
+        }
+    }
+
+    let tasks_snapshot: Vec<marrow.cyto_core.TaskRecord> = []
+    snap.tasks.for_each { _, t =>
+        if !t.state.is_terminal() {
+            tasks_snapshot.push(t.clone())
+        }
+    }
+
+    // Verify & terminate true ExternalTurn orphan processes BEFORE planning writes.
+    for i in 0..tasks_snapshot.len() {
+        let t = tasks_snapshot[i].clone()
+        if t.kind is .ExternalTurn { checkpoint, .. } {
+            if checkpoint.process is .Some(ident) {
+                if matches_identity(ident.clone()) {
+                    kill_orphan(ident.pid)
+                    report.external_orphans_killed += 1u64
+                } else {
+                    report.external_pid_reuse_skipped += 1u64
+                }
+            }
+        }
+    }
+
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+
+        // 1. Discard all partial `pi.live` docs from before crash.
+        for i in 0..active_live_docs.len() {
+            wtx.retire_document(active_live_docs[i])
+            report.live_docs_discarded += 1u64
+        }
+
+        // 2. Reconcile all non-terminal tasks.
+        for i in 0..tasks_snapshot.len() {
+            let t = tasks_snapshot[i].clone()
+            match t.kind.clone() {
+                .Generation { model_id, turn_index, phase: _ } => {
+                    if t.state is .Running || t.state is .Cancelling {
+                        if t.attempt < t.max_attempts {
+                            report.generations_requeued += 1u64
+                            wtx.put_task(marrow.cyto_core.TaskRecord {
+                                id: t.id
+                                conversation_id: t.conversation_id
+                                parent_task_id: t.parent_task_id
+                                kind: .Generation { model_id, turn_index, phase: .Preparing }
+                                state: .Pending
+                                abort_requested: false
+                                background: t.background
+                                attempt: t.attempt + 1u32
+                                max_attempts: t.max_attempts
+                                created_at_ms: t.created_at_ms
+                                updated_at_ms: now_ms
+                            })
+                        } else {
+                            report.generations_failed += 1u64
+                            wtx.put_task(marrow.cyto_core.TaskRecord {
+                                id: t.id
+                                conversation_id: t.conversation_id
+                                parent_task_id: t.parent_task_id
+                                kind: .Generation { model_id, turn_index, phase: .Finalizing }
+                                state: .Terminal { outcome: .Failed { error: "generation retry budget exhausted after crash" } }
+                                abort_requested: t.abort_requested
+                                background: t.background
+                                attempt: t.attempt
+                                max_attempts: t.max_attempts
+                                created_at_ms: t.created_at_ms
+                                updated_at_ms: now_ms
+                            })
+                        }
+                    }
+                }
+                .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase } => {
+                    let post_intent = !(phase is .PendingIntent)
+                    if replay == .Unsafe && post_intent {
+                        // NEVER re-execute post-intent Unsafe tools! Emit Interrupted + synthetic tool result.
+                        report.unsafe_tools_interrupted += 1u64
+                        let synth_json = "{\"call_id\":\"$call_id\",\"tool\":\"$tool_name\",\"status\":\"interrupted\",\"error\":\"process crashed after tool intent was committed; not replayed\"}"
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .ToolCall { call_id: call_id.clone(), tool_name: tool_name.clone(), replay, cancel_grace_ms, phase }
+                            state: .Terminal {
+                                outcome: .Interrupted {
+                                    reason: "unsafe tool interrupted by crash"
+                                    synthetic_result_json: .Some(synth_json.clone())
+                                }
+                            }
+                            abort_requested: t.abort_requested
+                            background: t.background
+                            attempt: t.attempt
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                        let synth_id = marrow.cyto_core.RecordId.new(next_id)
+                        next_id += 1u64
+                        wtx.append_entry(marrow.cyto_core.EntryDraft {
+                            id: synth_id
+                            conversation_id: t.conversation_id
+                            parent_id: .None
+                            is_head: true
+                            kind: "tool_result_synthetic"
+                            payload_json: synth_json
+                        })
+                    } else if t.state is .Running || t.state is .Cancelling {
+                        // Safe (or pre-intent) tool can re-execute cleanly.
+                        report.safe_tools_requeued += 1u64
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .PendingIntent }
+                            state: .Pending
+                            abort_requested: false
+                            background: t.background
+                            attempt: t.attempt + 1u32
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                    }
+                }
+                .ExternalTurn { checkpoint, phase: _ } => {
+                    let cleared_ckpt = marrow.cyto_core.ExternalTurnCheckpoint {
+                        driver: checkpoint.driver
+                        resume_cap: checkpoint.resume_cap
+                        replay: checkpoint.replay
+                        remote_session_id: checkpoint.remote_session_id.clone()
+                        remote_turn_id: checkpoint.remote_turn_id.clone()
+                        last_event_seq: checkpoint.last_event_seq
+                        process: .None
+                        cancel_grace_ms: checkpoint.cancel_grace_ms
+                        kill_grace_ms: checkpoint.kill_grace_ms
+                    }
+                    let can_resume = !(checkpoint.resume_cap is .None) && (checkpoint.remote_session_id is .Some(_))
+                    if can_resume {
+                        report.external_turns_resumed += 1u64
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .ExternalTurn { checkpoint: cleared_ckpt, phase: .Reconciling }
+                            state: .Pending
+                            abort_requested: false
+                            background: t.background
+                            attempt: t.attempt + 1u32
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                    } else {
+                        report.external_turns_interrupted += 1u64
+                        let synth_json = "{\"status\":\"interrupted\",\"error\":\"external turn crashed without remote resume checkpoint\"}"
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .ExternalTurn { checkpoint: cleared_ckpt, phase: .Reconciling }
+                            state: .Terminal {
+                                outcome: .Interrupted {
+                                    reason: "external turn interrupted without remote checkpoint"
+                                    synthetic_result_json: .Some(synth_json.clone())
+                                }
+                            }
+                            abort_requested: t.abort_requested
+                            background: t.background
+                            attempt: t.attempt
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                        let synth_id = marrow.cyto_core.RecordId.new(next_id)
+                        next_id += 1u64
+                        wtx.append_entry(marrow.cyto_core.EntryDraft {
+                            id: synth_id
+                            conversation_id: t.conversation_id
+                            parent_id: .None
+                            is_head: true
+                            kind: "external_turn_interrupted"
+                            payload_json: synth_json
+                        })
+                    }
+                }
+                .Codemode { module_version, deadline_task, phase: _ } => {
+                    if t.state is .Running || t.state is .Cancelling {
+                        report.codemode_replaying += 1u64
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .Codemode { module_version, deadline_task, phase: .Replaying }
+                            state: .Pending
+                            abort_requested: false
+                            background: t.background
+                            attempt: t.attempt + 1u32
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                    }
+                }
+                .CodemodeDeadline { .. } => {
+                    // Sleeping timer deadlines stay intact in durable_wakes.
+                }
+                .Compaction { target_entry_id, background } => {
+                    if t.state is .Running || t.state is .Cancelling {
+                        report.compactions_requeued += 1u64
+                        wtx.put_task(marrow.cyto_core.TaskRecord {
+                            id: t.id
+                            conversation_id: t.conversation_id
+                            parent_task_id: t.parent_task_id
+                            kind: .Compaction { target_entry_id, background }
+                            state: .Pending
+                            abort_requested: false
+                            background: t.background
+                            attempt: t.attempt + 1u32
+                            max_attempts: t.max_attempts
+                            created_at_ms: t.created_at_ms
+                            updated_at_ms: now_ms
+                        })
+                    }
+                }
+            }
+        }
+
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+
+    if plan.is_empty() {
+        (report, .None)
+    } else {
+        (report, .Some(plan))
+    }
+}
+
+/// Live startup crash reconciler verifying `/proc/<pid>/stat` `start_ticks` + `boot_id`
+/// via `marrow.sys` before killing any orphaned external process group.
+pub fn recover_on_startup_live(
+    mut coord: CommitCoordinator,
+    now_ms: i64
+) -> RecoveryReport
+    needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi }
+    fails { RuntimeError }
+{
+    let snap = match try marrow.cyto_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail map_store_err(e)
+    }
+    let (report, plan_opt) = plan_crash_recovery(
+        move snap,
+        now_ms,
+        { ident =>
+            let sys_id = marrow.sys.ProcIdentity {
+                pid: ident.pid
+                start_ticks: ident.start_ticks
+                boot_id: ident.host_boot_id.clone()
+            }
+            marrow.sys.proc_matches_identity(sys_id)
+        },
+        { pid =>
+            let _ = (try marrow.sys.kill_process_group(pid, marrow.sys.SIGTERM)).ok()
+            if marrow.sys.pid_is_alive(pid) {
+                let _ = (try marrow.sys.kill_process_group(pid, marrow.sys.SIGKILL)).ok()
+            }
+        }
+    )
+    if plan_opt is .Some(plan) {
+        let _ = coord.commit_one(plan, now_ms)?
+    }
+    report
+}
+
+/// Drains undelivered `durable_outbox` rows at-least-once and acknowledges delivered rows under fence.
+pub fn drain_outbox(
+    mut coord: CommitCoordinator,
+    now_ms: i64,
+    limit: u64,
+    deliver: (marrow.cyto_core.OutboxEvent) -> bool
+) -> u64
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if coord.fenced {
+        fail .Fenced { expected: coord.fence_token }
+    }
+    let pending = match try marrow.cyto_store.DurableStore.pending_outbox(limit) {
+        .Ok(list) => list
+        .Err(e) => fail map_store_err(e)
+    }
+    if pending.is_empty() { return 0u64 }
+
+    let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
+    for i in 0..pending.len() {
+        let ev = pending[i].clone()
+        if deliver(ev.clone()) {
+            ack_ids.push(ev.id)
+        }
+    }
+    if !ack_ids.is_empty() {
+        match try marrow.cyto_store.DurableStore.ack_outbox(
+            ack_ids,
+            coord.fence_token,
+            coord.owner_id,
+            now_ms,
+            coord.lease_ttl_ms
+        ) {
+            .Ok(()) => ()
+            .Err(.Fenced { expected }) => {
+                coord.fenced = true
+                fail .Fenced { expected }
+            }
+            .Err(other) => fail .Store { err: other }
+        }
+    }
+    ack_ids.len()
+}
+
+/// VM-safe outbox drain directly against `MemoryStoreState` for chaos sweeps.
+pub fn drain_outbox_vm(
+    mut coord: CommitCoordinator,
+    mut store: marrow.cyto_store.MemoryStoreState,
+    now_ms: i64,
+    limit: u64,
+    deliver: (marrow.cyto_core.OutboxEvent) -> bool
+) -> u64 fails { RuntimeError } {
+    if coord.fenced {
+        fail .Fenced { expected: coord.fence_token }
+    }
+    let pending = store.pending_outbox(limit)
+    if pending.is_empty() { return 0u64 }
+    let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
+    for i in 0..pending.len() {
+        let ev = pending[i].clone()
+        if deliver(ev.clone()) {
+            ack_ids.push(ev.id)
+        }
+    }
+    if !ack_ids.is_empty() {
+        match try store.ack_outbox(ack_ids, coord.fence_token, coord.owner_id, now_ms, coord.lease_ttl_ms) {
+            .Ok(()) => ()
+            .Err(.Fenced { expected }) => {
+                coord.fenced = true
+                fail .Fenced { expected }
+            }
+            .Err(other) => fail .Store { err: other }
+        }
+    }
+    ack_ids.len()
+}
