@@ -258,4 +258,134 @@ JSON
     echo "$OUT2" | grep -q "142"
 fi
 
+echo "[E2E-7] Live TWO-roamd cross-machine delegation, peer messaging, and SHA-256 binary git-patch thread.handoff..."
+DIR_A="$TMP/roam-laptop"
+DIR_B="$TMP/roam-server"
+REPO_A="$TMP/repo-laptop"
+REPO_B="$TMP/repo-server"
+mkdir -p "$DIR_A" "$DIR_B" "$REPO_A" "$REPO_B"
+
+git -C "$REPO_A" init -q
+git -C "$REPO_A" config user.email "e2e@bloodpie.dev"
+git -C "$REPO_A" config user.name "BloodPie E2E"
+printf "line1\nline2\n" > "$REPO_A/app.txt"
+git -C "$REPO_A" add app.txt
+git -C "$REPO_A" commit -q -m "init"
+git clone -q "$REPO_A" "$REPO_B"
+git -C "$REPO_B" config user.email "e2e@bloodpie.dev"
+git -C "$REPO_B" config user.name "BloodPie E2E"
+
+"$TMP/roamd" start --dir "$DIR_A" --home "$REPO_A" --port 0 >"$TMP/roamd-a.log" 2>&1 &
+PID_A=$!
+"$TMP/roamd" start --dir "$DIR_B" --home "$REPO_B" --port 0 >"$TMP/roamd-b.log" 2>&1 &
+PID_B=$!
+trap 'kill -9 "$ROAMD_PID" "$PID_A" "$PID_B" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+for _ in $(seq 1 100); do
+    if [[ -s "$DIR_A/port.json" && -S "$DIR_A/server.sock" && -s "$DIR_B/port.json" && -S "$DIR_B/server.sock" ]]; then
+        break
+    fi
+    sleep 0.01
+done
+
+python3 - "$DIR_A" "$DIR_B" "$REPO_A" "$REPO_B" <<'PY'
+import json, os, socket, urllib.request, sys
+
+dir_a, dir_b, repo_a, repo_b = sys.argv[1:5]
+with open(f"{dir_b}/port.json") as f:
+    port_b = json.load(f)["port"]
+
+def sock_cmd(d, name, args=None):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30.0)
+    s.connect(f"{d}/server.sock")
+    req = {"kind": "command", "name": name}
+    if args:
+        req["args"] = args
+    s.sendall((json.dumps(req) + "\n").encode())
+    chunks = []
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        chunks.append(b)
+        if b"\n" in b:
+            break
+    s.close()
+    return json.loads(b"".join(chunks).decode().strip())
+
+# 1. Mint owner session token on roamd-server (B)
+link_b = sock_cmd(dir_b, "sign-in-link")
+req_red = urllib.request.Request(f"http://127.0.0.1:{port_b}/_pi-roam/signed-in",
+                                 headers={"Authorization": f"Bearer {link_b['token']}"})
+with urllib.request.urlopen(req_red) as r:
+    tok_b = json.loads(r.read().decode())["token"]
+
+# 2. Link roamd-server (B) into roamd-laptop (A)
+linked = sock_cmd(dir_a, "environment.link", {
+    "id": "server",
+    "name": "Headless Server",
+    "hint": "server",
+    "url": f"http://127.0.0.1:{port_b}",
+    "token": tok_b,
+    "accessLevel": "auto",
+})
+assert linked.get("kind") == "answer", linked
+print("  Linked roamd-laptop -> roamd-server:", linked["value"].get("id"))
+
+# 3. Delegate a child thread from roamd-laptop onto roamd-server
+parent = sock_cmd(dir_a, "thread.launch", {"title": "Laptop Feature", "workspaceDir": repo_a, "driverKind": "codex"})
+parent_id = parent["value"].get("thread_id") or parent["value"].get("id")
+deleg = sock_cmd(dir_a, "thread.delegate", {
+    "parentThreadId": parent_id,
+    "title": "Remote Builder",
+    "prompt": "Verify remote build on server",
+    "environmentId": "server",
+    "driverKind": "agy",
+})
+assert deleg.get("kind") == "answer", deleg
+remote_tid = deleg["value"].get("remote_thread_id") or deleg["value"].get("child_thread_id") or deleg["value"].get("thread_id")
+assert remote_tid, deleg
+print("  Cross-machine delegate_task -> remote thread:", remote_tid)
+
+# 4. Peer message from roamd-laptop -> remote thread on roamd-server + read back
+sent = sock_cmd(dir_a, "thread.send", {
+    "environmentId": "server",
+    "threadId": remote_tid,
+    "message": "ping from laptop over federation",
+    "mode": "queue",
+})
+assert sent.get("kind") == "answer", sent
+read_back = sock_cmd(dir_a, "thread.read", {
+    "environmentId": "server",
+    "threadId": remote_tid,
+})
+assert "ping from laptop over federation" in json.dumps(read_back), read_back
+print("  Cross-machine peer thread.send + thread.read: OK")
+
+# 5. Make uncommitted edit + untracked file in repo_a, then thread.handoff to roamd-server!
+with open(f"{repo_a}/app.txt", "w") as f:
+    f.write("line1\nline2-edited-on-laptop\n")
+with open(f"{repo_a}/new_widget.blood", "w") as f:
+    f.write("// transferred untracked widget\n")
+
+handoff = sock_cmd(dir_a, "thread.handoff", {
+    "threadId": parent_id,
+    "environmentId": "server",
+    "continuationPrompt": "Finish building new_widget.blood on the server",
+})
+assert handoff.get("kind") == "answer", handoff
+print("  Cross-machine thread.handoff:", json.dumps(handoff["value"])[:220])
+
+with open(f"{repo_b}/app.txt") as f:
+    assert "line2-edited-on-laptop" in f.read(), "git patch not applied on destination!"
+with open(f"{repo_b}/new_widget.blood") as f:
+    assert "transferred untracked widget" in f.read(), "untracked file not transferred!"
+print("  Destination repo verified: uncommitted git diff + untracked file transferred intact!")
+PY
+
+"$TMP/roamd" stop --dir "$DIR_A" >/dev/null
+"$TMP/roamd" stop --dir "$DIR_B" >/dev/null
+wait "$PID_A" "$PID_B" 2>/dev/null || true
+
 echo "[E2E] ALL LIVE CROSS-BINARY E2E CHECKS PASSED!"
