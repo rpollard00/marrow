@@ -894,8 +894,10 @@ priv fn compute_poll_timeout_ms(
 priv fn run_live_loop(
     opts: CliOptions,
     has_desktop: bool,
-    stand_in_origin: Option<str>
-) -> u8
+    stand_in_origin: Option<str>,
+    upd_req_ch: std.sync.Channel<UpdateWorkReq>,
+    upd_done_ch: std.sync.Channel<UpdateWorkDone>
+) -> (u8, Option<str>)
     needs {
         std.sys.Host,
         std.tasks.Tasks,
@@ -931,7 +933,7 @@ priv fn run_live_loop(
                 .Err(.AlreadyRunning) => {
                     let payload = opts.deep_link.clone() ?? ACTIVATE_SENTINEL
                     let _ = (try marrow.ribo_desktop.DesktopHost.socket_send(sp, payload, act_token)).ok()
-                    return 0u8
+                    return (0u8, .None)
                 }
                 .Err(_) => {}
             }
@@ -940,7 +942,7 @@ priv fn run_live_loop(
             portal_scheme = sc
         }
         let _ = (try marrow.ribo_desktop.DesktopHost.subscribe_color_scheme()).ok()
-        let _ = (try marrow.ribo_desktop.DesktopHost.tray_register(variant_id, opts.variant.display_name(), variant_id)).ok()
+        let _ = (try marrow.ribo_desktop.DesktopHost.tray_register(variant_id, tray_tooltip(opts.variant), variant_id)).ok()
         desktop_fd = marrow.ribo_desktop.DesktopHost.get_fd()
         if desktop_fd >= 0 {
             let evs = marrow.ribo_desktop.DesktopHost.get_events()
@@ -982,9 +984,23 @@ priv fn run_live_loop(
     let work_ch = std.sync.Channel.new<BgWorkDone>(16u64)
     defer std.sync.Channel.release(move work_ch)
 
+    let update_cfg = UpdateConfig {
+        current_version: marrow.ribo_core.VERSION
+        channel: if opts.variant == .Dev { .Nightly } else { .Stable }
+        manifest_url: opts.update_url.clone()
+        no_update_check: opts.no_update_check
+        stand_in: opts.stand_in
+    }
+    let current_update_state: UpdateState = .Idle
+    let pending_restart_bin: Option<str> = .None
+
     return scope {
         let worker_task = fork { bg_worker_loop(req_ch, work_ch) }
         let _ = req_ch.try_send(.ReadLoginEnv { home: home.clone(), fallback_vars: initial_env_vars })
+        if should_check_updates_on_startup(update_cfg) {
+            current_update_state = .Checking
+            let _ = upd_req_ch.try_send(.Check { config: update_cfg.clone() })
+        }
 
         let initial_pi_id: marrow.ribo_core.PiId = .Local { name: opts.pi_name.clone() ?? marrow.ribo_core.DEFAULT_PI_NAME }
         let initial_route: Option<str> = .None
@@ -1018,7 +1034,7 @@ priv fn run_live_loop(
             close_all_native_clients(move native_clients)
             let _ = req_ch.try_send(.Shutdown)
             std.tasks.Task.cancel(move worker_task)
-            return 0u8
+            return (0u8, .None)
         }
 
         if opts.login {
@@ -1057,12 +1073,41 @@ priv fn run_live_loop(
                 std.sys.Stdio.eprintln("Failed to open Wayland window.")
                 let _ = req_ch.try_send(.Shutdown)
                 std.tasks.Task.cancel(move worker_task)
-                return 2u8
+                return (2u8, .None)
+            }
+            if !windows.is_empty() {
+                windows[windows.len() - 1u64].set_update_state(current_update_state)
             }
         }
 
         loop {
             if !running || marrow.ribo_host.signal_received() { break }
+
+            // Drain non-blocking self-updater worker completions off the UI thread.
+            loop (ug: u32 = 0u32) {
+                if ug >= 8u32 { break }
+                let umsg = match upd_done_ch.try_recv() {
+                    .Ok(m) => m
+                    .Err(_) => break
+                }
+                match umsg {
+                    .Checked { state } => {
+                        if current_update_state is .Idle || current_update_state is .Checking {
+                            current_update_state = state
+                            for i in 0..windows.len() {
+                                windows[i].set_update_state(current_update_state)
+                            }
+                        }
+                    }
+                    .Applied { state } => {
+                        current_update_state = state
+                        for i in 0..windows.len() {
+                            windows[i].set_update_state(current_update_state)
+                        }
+                    }
+                }
+                continue(ug + 1u32)
+            }
 
             // Drain completed background worker messages (login env, async start/stop, stop-all).
             loop (wg: u32 = 0u32) {
@@ -1273,14 +1318,34 @@ priv fn run_live_loop(
                     dir.dispatch(.Asked)
                     sync_directory_to_app(dir, mut bg, mut windows, has_desktop, mut tray_model)
                 }
+                if windows[wi].pending_update_click {
+                    windows[wi].pending_update_click = false
+                    let upd_act = ribo_handle_update_pill_click(mut current_update_state)
+                    for k in 0..windows.len() {
+                        windows[k].set_update_state(current_update_state)
+                    }
+                    match upd_act {
+                        .StartDownload { manifest } => {
+                            let _ = upd_req_ch.try_send(.Apply { manifest })
+                        }
+                        .Restart { restart_bin } => {
+                            pending_restart_bin = .Some(restart_bin)
+                            running = false
+                            break
+                        }
+                        .None => {}
+                    }
+                }
                 if windows[wi].wants_new_window {
                     windows[wi].wants_new_window = false
                     let cur_id = windows[wi].app.state.active_pi_id.clone()
-                    let _ = spawn_window_for_pi(
+                    if spawn_window_for_pi(
                         cur_id, .None, .None, "", opts, variant_id, theme,
                         xdg, dir, stand_in_origin, default_pi_dir, has_desktop,
                         mut next_win_num, mut bg, mut windows, mut tray_model
-                    )
+                    ) && !windows.is_empty() {
+                        windows[windows.len() - 1u64].set_update_state(current_update_state)
+                    }
                 }
                 if windows[wi].quit_cancelled {
                     windows[wi].quit_cancelled = false
@@ -1498,11 +1563,16 @@ priv fn run_live_loop(
         }
         let _ = req_ch.try_send(.Shutdown)
         std.tasks.Task.cancel(move worker_task)
-        0u8
+        (0u8, pending_restart_bin)
     }
 }
 
-priv fn run_live_app(opts: CliOptions, has_desktop: bool) -> u8
+priv fn run_live_app(
+    opts: CliOptions,
+    has_desktop: bool,
+    upd_req_ch: std.sync.Channel<UpdateWorkReq>,
+    upd_done_ch: std.sync.Channel<UpdateWorkDone>
+) -> (u8, Option<str>)
     needs {
         std.sys.Host,
         std.tasks.Tasks,
@@ -1525,56 +1595,106 @@ priv fn run_live_app(opts: CliOptions, has_desktop: bool) -> u8
             if origin.is_empty() {
                 std.tasks.Task.cancel(move srv_task)
                 std.sys.Stdio.eprintln("Failed to bind stand-in server.")
-                return 2u8
+                return (2u8, .None)
             }
-            let rc = run_live_loop(opts, has_desktop, .Some(origin))
+            let res = run_live_loop(opts, has_desktop, .Some(origin), upd_req_ch, upd_done_ch)
             std.tasks.Task.cancel(move srv_task)
-            rc
+            res
         }
     }
-    run_live_loop(opts, has_desktop, .None)
+    run_live_loop(opts, has_desktop, .None, upd_req_ch, upd_done_ch)
+}
+
+priv fn ribo_update_worker_live(
+    env_snapshot: Map<str, str>,
+    req_ch: std.sync.Channel<UpdateWorkReq>,
+    done_ch: std.sync.Channel<UpdateWorkDone>
+)
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        std.sys.Process,
+        std.sys.Dns,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.ribo_host.HostWake
+    }
+{
+    provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+        ribo_update_worker_loop(env_snapshot, req_ch, done_ch)
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide {
-            marrow.ribo_host.HostSys,
-            marrow.ribo_host.HostWake,
-            marrow.ribo_ipc.ChordSockFfi,
-            marrow.ribo_desktop.DesktopSys,
-            marrow.ribo_client.PosixNet,
-            marrow.ribo_client.CommandTransport.Live,
-            marrow.ribo_client.ViewCookieExchange.Live
-        } {
-            let args = std.os.args()
-            let opts = match try parse_cli(args.view_of()) {
-                .Ok(o) => o
-                .Err(e) => {
-                    std.sys.Stdio.eprintln(cli_error_message(e))
-                    return 2u8
-                }
-            }
-            if opts.show_version {
-                std.sys.Stdio.write_out("bloodpie ${marrow.ribo_core.VERSION}\n") ?? ()
-                return 0u8
-            }
-            if opts.show_help {
-                std.sys.Stdio.write_out(cli_help_text()) ?? ()
-                return 0u8
-            }
-            if opts.headless_render is .Some(out_path) {
-                return run_headless_render(opts, out_path)
-            }
-            let variant_id = opts.variant.bundle_id()
-            if (try marrow.ribo_desktop.Handle.open(variant_id, variant_id, true)) is .Ok(dh) {
-                defer marrow.ribo_desktop.Handle.close(dh)
-                provide { marrow.ribo_desktop.DesktopHost.Live(dh) } {
-                    return run_live_app(opts, true)
-                }
-            }
-            provide { marrow.ribo_desktop.DesktopHost.Memory } {
-                return run_live_app(opts, false)
+        let args = std.os.args()
+        let opts = match try parse_cli(args.view_of()) {
+            .Ok(o) => o
+            .Err(e) => {
+                std.sys.Stdio.eprintln(cli_error_message(e))
+                return 2u8
             }
         }
+        if opts.show_version {
+            std.sys.Stdio.write_out("ribo ${marrow.ribo_core.VERSION}\n") ?? ()
+            return 0u8
+        }
+        if opts.show_help {
+            std.sys.Stdio.write_out(cli_help_text()) ?? ()
+            return 0u8
+        }
+        if opts.headless_render is .Some(out_path) {
+            provide {
+                marrow.ribo_host.HostSys,
+                marrow.ribo_ipc.ChordSockFfi,
+                marrow.ribo_client.PosixNet,
+                marrow.ribo_client.CommandTransport.Live
+            } {
+                return run_headless_render(opts, out_path)
+            }
+        }
+        let upd_req_ch = std.sync.Channel.new<UpdateWorkReq>(8u64)
+        defer std.sync.Channel.release(move upd_req_ch)
+        let upd_done_ch = std.sync.Channel.new<UpdateWorkDone>(8u64)
+        defer std.sync.Channel.release(move upd_done_ch)
+        let upd_env = snapshot_update_env()
+
+        let variant_id = opts.variant.bundle_id()
+        let (rc, restart_bin_opt): (u8, Option<str>) = provide {
+            marrow.sys.OpenSslTlsFfi,
+            marrow.ribo_host.HostWake
+        } {
+            scope {
+                let upd_worker_task = fork { ribo_update_worker_live(upd_env.clone(), upd_req_ch, upd_done_ch) }
+                let res: (u8, Option<str>) = provide {
+                    marrow.ribo_host.HostSys,
+                    marrow.ribo_ipc.ChordSockFfi,
+                    marrow.ribo_desktop.DesktopSys,
+                    marrow.ribo_client.PosixNet,
+                    marrow.ribo_client.CommandTransport.Live,
+                    marrow.ribo_client.ViewCookieExchange.Live
+                } {
+                    if (try marrow.ribo_desktop.Handle.open(variant_id, variant_id, true)) is .Ok(dh) {
+                        let inner = provide { marrow.ribo_desktop.DesktopHost.Live(dh) } {
+                            run_live_app(opts, true, upd_req_ch, upd_done_ch)
+                        }
+                        marrow.ribo_desktop.Handle.close(dh)
+                        inner
+                    } else {
+                        provide { marrow.ribo_desktop.DesktopHost.Memory } {
+                            run_live_app(opts, false, upd_req_ch, upd_done_ch)
+                        }
+                    }
+                }
+                let _ = upd_req_ch.try_send(.Shutdown)
+                std.tasks.Task.cancel(move upd_worker_task)
+                res
+            }
+        }
+        if restart_bin_opt is .Some(rbin) {
+            let _ = ribo_spawn_restarted_binary(rbin, args.view_of())
+        }
+        rc
     }
 }
