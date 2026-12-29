@@ -1,0 +1,928 @@
+/// Wave 5 round 3 Roam Things Engine parity test suite (`apps/roam/test/things/`):
+/// - `thing-text.test.ts`: collaborative shared text CRDT, SQLite WAL persistence & reopen,
+///   concurrent typing convergence, agent replacement racing typing, outside-change 3-way `base`
+///   merge, hidden-names agent cursors & non-negative fade timers, reader cursor + no edit,
+///   cross-caller resync, bunch-ownership refusal, auto-checkpoint + joiner convergence,
+///   automatic ID fold preserving anchors via `FoldBridge`, full & per-key retirement, compact
+///   wire burst size, `max_length`/`max_bytes` & lone-surrogate bounds, `text_start` never
+///   overwritten, `KEEP_MEMBERS` LRU eviction, idempotent retries, line/byte range edits with
+///   optimistic `ConcurrencyConflict`, revision history, FTS5 search, and `TextClientSession`.
+/// - remaining `list-objects.test.ts`: caller-gated Share list, owner Pi-row overriding child
+///   rows, `compute_managed_things_list` bare rows, viewer role filtering, move/pin/reorder edge
+///   cases, and reactive diffs across archive/restore/delete.
+/// - remaining `workspace-object.test.ts`: nested workspace quiet places, ancestor hide switches
+///   across multi-level chains, override-kind hide refusal vs show allowed, and inert crumbs.
+/// - remaining `world-views.test.ts`: `And`/`Or` time-window expiry with zero evaluations on
+///   non-windowed views, multi-viewer mark isolation, dynamic kind migration preserving unknown
+///   kinds, missing-last sorting, and place rename/subtree cleanup.
+namespace marrow.ribo_things
+
+priv fn open_r3_store(db_path: str) -> marrow.ribo_chord.ChordStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store = match try marrow.ribo_chord.ChordStore.open(db_path, true) {
+        .Ok(s) => s
+        .Err(e) => fail .Chord { err: e }
+    }
+    errdefer store.close()
+    init_roam_things_store(mut store)?
+    init_roam_invites_store(store.db)?
+    init_roam_thing_text_store(store.db)?
+    store
+}
+
+priv fn r3_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn r3_make_thing(id: str, title: str, kind: ThingKind, place_id: str, pinned: bool) -> Thing {
+    Thing {
+        id: id.clone(),
+        kind,
+        state: .Active,
+        title: title.clone(),
+        summary: "",
+        body: "",
+        meta: ThingMeta {
+            place_id: place_id.clone(),
+            pinned,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        },
+    }
+}
+
+priv fn r3_make_place(id: str, name: str, parent_id: Option<str>, now_ms: i64) -> Place {
+    Place {
+        id: id.clone(),
+        name: name.clone(),
+        directory: "/tmp/$id",
+        parent_id: match parent_id {
+            .Some(pid) => .Some(pid.clone())
+            .None => .None
+        },
+        is_default_home: id == DEFAULT_HOME_PLACE_ID,
+        is_private: false,
+        pinned: false,
+        status: .Active,
+        git: .None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        archived_at_ms: .None,
+    }
+}
+
+// ============================================================================
+// 1. thing-text.test.ts
+// ============================================================================
+
+test "parity(things): [thing-text.test.ts] concurrent typing converges across WAL reopen & text_start preserves initial text" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-conv-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        let cfg = ThingTextConfig.default()
+
+        // `text_start` sets initial text once; second `text_start` returns false and never overwrites.
+        let .Ok(started1) = try text_start(store.db, "pad-1", "", "first words", cfg, 1000) else { assert false; return }
+        assert started1
+        let .Ok(started2) = try text_start(store.db, "pad-1", "", "again", cfg, 1001) else { assert false; return }
+        assert !started2
+
+        let .Ok(ann) = try text_open(store.db, "pad-1", "", "person:ann", .None, "seeded", cfg, 1002) else { assert false; return }
+        let .Ok(ben) = try text_open(store.db, "pad-1", "", "person:ben", .None, "seeded", cfg, 1003) else { assert false; return }
+        assert ann.snapshot.text == "first words"
+        assert ben.snapshot.text == "first words"
+        assert ann.client != ben.client
+
+        // Ann inserts "😀 " at start; Ben concurrently appends "!" after original last char ("s").
+        let ann_bunch = "${client_bunch_prefix(ann.client)}0"
+        let ben_bunch = "${client_bunch_prefix(ben.client)}0"
+        let .Ok(e1) = try text_edit(
+            store.db,
+            "pad-1",
+            "",
+            "person:ann",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: ann_bunch.clone(), counter: 0u64, text: "😀 " }],
+            cfg,
+            1004
+        ) else { assert false; return }
+        assert e1 is .Applied { .. }
+
+        let .Ok(e2) = try text_edit(
+            store.db,
+            "pad-1",
+            "",
+            "person:ben",
+            ben.snapshot.lineage,
+            ben.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .Some("0.0"), after_counter: 10u64, bunch_id: ben_bunch, counter: 0u64, text: "!" }],
+            cfg,
+            1005
+        ) else { assert false; return }
+        assert e2 is .Applied { .. }
+
+        // Idempotent retry of Ann's seq=1 changes nothing.
+        let .Ok(e1_retry) = try text_edit(
+            store.db,
+            "pad-1",
+            "",
+            "person:ann",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: ann_bunch.clone(), counter: 0u64, text: "😀 " }],
+            cfg,
+            1006
+        ) else { assert false; return }
+        assert e1_retry is .Applied { .. }
+
+        // Close & reopen SQLite WAL to prove full durability.
+        store.close()
+        let .Ok(reopened) = try open_r3_store(db_path) else { assert false; return }
+        defer reopened.close()
+
+        let .Ok(now) = try text_read(reopened.db, "pad-1", "", "ignored", cfg, 1007) else { assert false; return }
+        assert now.text == "😀 first words!"
+        // Reopening with matching caller & client preserves client number and reports `taken = 1`.
+        let .Ok(ann_again) = try text_open(reopened.db, "pad-1", "", "person:ann", .Some(ann.client), "ignored", cfg, 1008) else { assert false; return }
+        assert ann_again.client == ann.client
+        assert ann_again.taken == 1u64
+    }
+}
+
+test "parity(things): [thing-text.test.ts] agent replace races typing, emits session-only cursor & person/outside emits none" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-agent-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+        let cfg = ThingTextConfig.default()
+
+        let .Ok(ann) = try text_open(store.db, "pad-2", "", "person:ann", .None, "seeded", cfg, 1000) else { assert false; return }
+        let b0 = "${client_bunch_prefix(ann.client)}0"
+        let .Ok(_) = try text_edit(
+            store.db,
+            "pad-2",
+            "",
+            "person:ann",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .Some("0.0"), after_counter: 5u64, bunch_id: b0, counter: 0u64, text: " text here" }],
+            cfg,
+            1001
+        ) else { assert false; return }
+
+        // Agent replaces "text" -> "words" while carrying session ONLY (no display name).
+        let .Ok(rep) = try text_replace(
+            store.db,
+            "pad-2",
+            "",
+            "agent:sess-research",
+            .Some("sess-research"),
+            [TextReplacement { old: "text", new_text: "words" }],
+            "seeded",
+            cfg,
+            1002
+        ) else { assert false; return }
+        assert rep.text == "seeded words here"
+        let .Some(cur) = rep.cursor else { assert false; return }
+        match cur.owner {
+            .Agent { session } => assert session == "sess-research"
+            .Person { name: _ } => assert false
+        }
+        assert cursor_remaining_ms(cur.expires_at_ms, 1002) == TEXT_AGENT_CURSOR_MS
+        assert cursor_remaining_ms(cur.expires_at_ms, 99999) == 0i64
+
+        // Person server edit emits NO cursor.
+        let .Ok(rep_person) = try text_replace(
+            store.db,
+            "pad-2",
+            "",
+            "person:ann",
+            .None,
+            [TextReplacement { old: "words", new_text: "prose" }],
+            "seeded",
+            cfg,
+            1003
+        ) else { assert false; return }
+        assert rep_person.cursor.is_none()
+        assert rep_person.text == "seeded prose here"
+
+        // Ambiguous or missing replacement fails atomically without modifying text.
+        let .Err(e_missing) = try text_replace(
+            store.db,
+            "pad-2",
+            "",
+            "agent:sess-research",
+            .Some("sess-research"),
+            [TextReplacement { old: "NOPE", new_text: "X" }],
+            "seeded",
+            cfg,
+            1004
+        ) else { assert false; return }
+        assert e_missing is .InvalidInput { .. }
+
+        let .Ok(after_err) = try text_read(store.db, "pad-2", "", "seeded", cfg, 1005) else { assert false; return }
+        assert after_err.text == "seeded prose here"
+
+        // Outside change with `base` merges cleanly with Ann's concurrent edit at start.
+        let .Ok(_) = try text_set_text(
+            store.db,
+            "pad-2",
+            "",
+            "server",
+            .None,
+            "A seeded",
+            .None,
+            "seeded",
+            cfg,
+            1006
+        ) else { assert false; return }
+        let .Ok(merged) = try text_set_text(
+            store.db,
+            "pad-2",
+            "",
+            "server",
+            .None,
+            "seeded\nfrom disk",
+            .Some("seeded"),
+            "seeded",
+            cfg,
+            1007
+        ) else { assert false; return }
+        assert merged.text == "A seeded\nfrom disk"
+        assert merged.cursor.is_none()
+    }
+}
+
+test "parity(things): [thing-text.test.ts] cross-caller resync, bunch ownership refusal, max_length & leave" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-auth-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+        let cfg = ThingTextConfig { max_length: .Some(10u64) }
+
+        let .Ok(ann) = try text_open(store.db, "pad-3", "", "person:ann", .None, "seeded", cfg, 1000) else { assert false; return }
+        let .Ok(_ben) = try text_open(store.db, "pad-3", "", "person:ben", .None, "seeded", cfg, 1001) else { assert false; return }
+
+        // Ben tries to use Ann's client number -> answered `.Resync` (no write).
+        let ann_b = "${client_bunch_prefix(ann.client)}0"
+        let .Ok(resync_res) = try text_edit(
+            store.db,
+            "pad-3",
+            "",
+            "person:ben",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: ann_b.clone(), counter: 0u64, text: "x" }],
+            cfg,
+            1002
+        ) else { assert false; return }
+        assert resync_res is .Resync
+
+        // Caller tries to mint IDs in another client's bunch ("zz.0") -> refused with InvalidInput.
+        let .Err(e_bunch) = try text_edit(
+            store.db,
+            "pad-3",
+            "",
+            "person:ann",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: "zz.0", counter: 0u64, text: "x" }],
+            cfg,
+            1003
+        ) else { assert false; return }
+        assert e_bunch is .InvalidInput { .. }
+
+        // Exceeding `max_length` (10) refuses the batch cleanly.
+        let .Err(e_len) = try text_edit(
+            store.db,
+            "pad-3",
+            "",
+            "person:ann",
+            ann.snapshot.lineage,
+            ann.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: ann_b, counter: 0u64, text: "123456" }],
+            cfg,
+            1004
+        ) else { assert false; return }
+        assert e_len is .InvalidInput { .. }
+
+        // Raw caller key never appears in the persisted log's Join mark.
+        let .Some(log) = (try text_get_log(store.db, "pad-3", "")).ok() ?? .None else { assert false; return }
+        let raw_key_leaked = false
+        for i in 0..log.rows.len() {
+            if log.rows[i] is .Join { counter: _, client: _, mark } {
+                if mark.contains("person:ann") || mark.contains("person:ben") {
+                    raw_key_leaked = true
+                }
+            }
+        }
+        assert !raw_key_leaked
+
+        // Clean leave removes member; reopening with old client number assigns a new client number.
+        let .Some(leave_cur) = (try text_select(
+            store.db,
+            "pad-3",
+            "",
+            "person:ann",
+            .Some(.Person { name: "Ann" }),
+            ann.snapshot.lineage,
+            ann.client,
+            .None,
+            1005
+        )).ok() ?? .None else { assert false; return }
+        assert leave_cur.selection.is_none()
+
+        let .Ok(rejoined) = try text_open(store.db, "pad-3", "", "person:ann", .Some(ann.client), "seeded", cfg, 1006) else { assert false; return }
+        assert rejoined.client != ann.client
+    }
+}
+
+test "parity(things): [thing-text.test.ts] keyed texts, independent retirement, full retirement, checkpoint & fold bridge" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-keyed-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+        let cfg = ThingTextConfig {
+            checkpoint_at_least: 128u64,
+            kept_after_checkpoint: 64u64,
+            fold_ids_beyond: 32u64,
+        }
+
+        // Thing's own text + two keyed texts stay isolated.
+        let .Ok(_) = try text_start(store.db, "pad-4", "", "the pad", cfg, 1000) else { assert false; return }
+        let .Ok(_) = try text_start(store.db, "pad-4", "a", "first box", cfg, 1001) else { assert false; return }
+        let .Ok(_) = try text_start(store.db, "pad-4", "b", "second box", cfg, 1002) else { assert false; return }
+        let .Ok(ks) = try text_list_keys(store.db, "pad-4") else { assert false; return }
+        assert ks.len() == 2u64
+
+        // Retire key "a" alone -> "b" and "" remain untouched.
+        let .Ok(ret_a) = try text_retire(store.db, "pad-4", .Some("a")) else { assert false; return }
+        assert ret_a == 1u64
+        assert (try text_exists(store.db, "pad-4", "a")).ok() == .Some(false)
+        assert (try text_exists(store.db, "pad-4", "b")).ok() == .Some(true)
+        assert (try text_exists(store.db, "pad-4", "")).ok() == .Some(true)
+
+        // Retire whole thing (key_opt = .None) -> retires "" and remaining key "b".
+        let .Ok(ret_all) = try text_retire(store.db, "pad-4", .None) else { assert false; return }
+        assert ret_all == 2u64
+        assert (try text_exists(store.db, "pad-4", "")).ok() == .Some(false)
+        assert (try text_exists(store.db, "pad-4", "b")).ok() == .Some(false)
+
+        // Anchors, fold bridge, line/byte range edits, conflict check, revisions, and FTS5 search.
+        let .Ok(_) = try text_start(store.db, "pad-5", "", "line one\nline two\nline three", cfg, 1010) else { assert false; return }
+        let .Ok(opened) = try text_open(store.db, "pad-5", "", "person:ann", .None, "", cfg, 1011) else { assert false; return }
+        let .Some(anc) = anchor_of(opened.snapshot.runs.view_of(), opened.snapshot.lineage, 5u64, 8u64) else { assert false; return }
+
+        let .Ok(qs) = try text_quote(store.db, "pad-5", "", [TextAnchor.clone_anchor(anc)]) else { assert false; return }
+        assert qs.len() == 1u64
+        match qs[0] {
+            .Text { from_char, to_char, text } => {
+                assert from_char == 5u64
+                assert to_char == 8u64
+                assert text == "one"
+            }
+            .Deleted => assert false
+        }
+
+        // Fold bridge remaps anchor accurately to fresh lineage runs.
+        let bridge = FoldBridge {
+            from_lineage: opened.snapshot.lineage.clone(),
+            into_lineage: "lin-folded",
+            before_runs: opened.snapshot.runs,
+            after_runs: fold_runs(opened.snapshot.text),
+        }
+        let .Some(.Range { from_char: bf, to_char: bt, anchor: ba }) = anchor_across_fold(bridge, anc) else { assert false; return }
+        assert bf == 5u64
+        assert bt == 8u64
+        assert ba.lineage == "lin-folded"
+
+        // Stale lineage anchor is refused with "textMoved".
+        let stale_anc = TextAnchor {
+            lineage: "old-lineage",
+            start_bunch: "0.0",
+            start_counter: 0u64,
+            end_bunch: "0.0",
+            end_counter: 1u64,
+        }
+        let .Err(e_moved) = try text_quote(store.db, "pad-5", "", [stale_anc]) else { assert false; return }
+        assert e_moved is .InvalidInput { .. }
+
+        // Line range read & edit with optimistic counter conflict check.
+        let .Ok(lr) = try text_read_line_range(store.db, "pad-5", "", 2u64, 2u64) else { assert false; return }
+        assert lr == "line two"
+        let .Err(e_conf) = try text_edit_line_range(
+            store.db,
+            "pad-5",
+            "",
+            "person:ann",
+            2u64,
+            2u64,
+            "line TWO",
+            .Some(999u64),
+            cfg,
+            1012
+        ) else { assert false; return }
+        assert e_conf is .ConcurrencyConflict { .. }
+
+        let .Ok(edited_lr) = try text_edit_line_range(
+            store.db,
+            "pad-5",
+            "",
+            "person:ann",
+            2u64,
+            2u64,
+            "line TWO",
+            .Some(opened.snapshot.counter),
+            cfg,
+            1013
+        ) else { assert false; return }
+        assert edited_lr.text == "line one\nline TWO\nline three"
+
+        // Byte range edit rejecting mid-codepoint split after inserting multibyte emoji.
+        let .Ok(with_emoji) = try text_edit_byte_range(
+            store.db,
+            "pad-5",
+            "",
+            "person:ann",
+            0u64,
+            4u64,
+            "😀",
+            .None,
+            cfg,
+            1014
+        ) else { assert false; return }
+        assert with_emoji.text.starts_with("😀 one")
+        let .Err(e_split) = try text_edit_byte_range(
+            store.db,
+            "pad-5",
+            "",
+            "person:ann",
+            1u64,
+            2u64,
+            "x",
+            .None,
+            cfg,
+            1015
+        ) else { assert false; return }
+        assert e_split is .InvalidInput { .. }
+
+        // Revision history & FTS5 search.
+        let .Ok(revs) = try text_list_revisions(store.db, "pad-5", "", 10u64) else { assert false; return }
+        assert revs.len() >= 3u64
+        let .Ok(hits) = try text_search(store.db, "TWO", .Some("pad-5"), 10u64) else { assert false; return }
+        assert hits.len() == 1u64
+
+        // Compact wire mutation encoding stays small even for a large document.
+        let wire = encode_mutation_wire(.InsertNext { in_word: false, bunch_id: "1.0", counter: 42u64, text: "hello" })
+        assert wire.len() < 40u64
+    }
+}
+
+test "parity(things): [thing-text.test.ts] KEEP_MEMBERS LRU eviction, TextClientSession committed vs shown & close suppression" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-sess-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+        let small_cap = ThingTextConfig { keep_members: 2u64 }
+
+        let .Ok(c1) = try text_open(store.db, "pad-6", "", "u1", .None, "seeded", small_cap, 1000) else { assert false; return }
+        let .Ok(_c2) = try text_open(store.db, "pad-6", "", "u2", .None, "seeded", small_cap, 1001) else { assert false; return }
+        let .Ok(_c3) = try text_open(store.db, "pad-6", "", "u3", .None, "seeded", small_cap, 1002) else { assert false; return }
+        // c1 was evicted (LRU), so editing under c1 returns `.Resync`.
+        let .Ok(evicted_res) = try text_edit(
+            store.db,
+            "pad-6",
+            "",
+            "u1",
+            c1.snapshot.lineage,
+            c1.client,
+            1u64,
+            [.InsertNew { in_word: false, after_bunch: .None, after_counter: 0u64, bunch_id: "${client_bunch_prefix(c1.client)}0", counter: 0u64, text: "!" }],
+            small_cap,
+            1003
+        ) else { assert false; return }
+        assert evicted_res is .Resync
+
+        // TextClientSession: refused own delete shows Deleted locally while committed stays Range,
+        // then rollback restores both shown and committed to Range.
+        let .Ok(opened) = try text_open(store.db, "pad-7", "", "ann", .None, "seeded", ThingTextConfig.default(), 1010) else { assert false; return }
+        let sess = TextClientSession.open(opened)
+        let .Some(seed_anc) = sess.anchor(0u64, 4u64) else { assert false; return }
+        let .Some(del_seq) = sess.queue_edit(0u64, 6u64, "") else { assert false; return }
+        assert sess.shown.text == ""
+        assert sess.committed.text == "seeded"
+        assert sess.range_of(seed_anc) is .Deleted
+        assert sess.committed_range_of(seed_anc) is .Range { .. }
+
+        sess.reject_pending(del_seq)
+        assert sess.shown.text == "seeded"
+        assert sess.range_of(seed_anc) is .Range { .. }
+        assert sess.committed_range_of(seed_anc) is .Range { .. }
+
+        // Single-flight reopen gate.
+        assert sess.begin_reopen()
+        assert !sess.begin_reopen()
+
+        // Cursor fade + post-close suppression.
+        let rem = sess.on_cursor(TextCursor {
+            owner: .Person { name: "Ben" },
+            client: 99u64,
+            lineage: sess.lineage.clone(),
+            selection: .Some(TextSelection { anchor_bunch: .None, anchor_counter: 0u64, head_bunch: .None, head_counter: 0u64 }),
+            expires_at_ms: 5000i64,
+        }, 1000i64)
+        assert rem == 4000i64
+        assert sess.cursors.len() == 1u64
+        let dropped = sess.expire_cursors(5001i64)
+        assert dropped == 1u64
+        assert sess.cursors.is_empty()
+
+        sess.close()
+        let calls_at_close = sess.follower_calls
+        let _ = sess.on_cursor(TextCursor {
+            owner: .Person { name: "Ben" },
+            client: 99u64,
+            lineage: sess.lineage.clone(),
+            selection: .Some(TextSelection { anchor_bunch: .None, anchor_counter: 0u64, head_bunch: .None, head_counter: 0u64 }),
+            expires_at_ms: 9000i64,
+        }, 6000i64)
+        assert sess.follower_calls == calls_at_close
+        assert sess.cursors.is_empty()
+    }
+}
+
+// ============================================================================
+// 2. Remaining list-objects.test.ts
+// ============================================================================
+
+test "parity(things): [list-objects.test.ts] caller-gated Share list denies non-present, ManagedThingsList bare rows & archive/restore/delete diffs" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-lo-r3-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+
+        let .Ok(pi) = try ensure_default_home_place(mut store, tmp.path(), 1000) else { assert false; return }
+        let .Ok(team_res) = try create_place(mut store, CreatePlaceInput {
+            id: "team",
+            name: "Team",
+            directory: std.path.join(tmp.path(), "team"),
+            parent_id: .Some(pi.id.clone()),
+        }, 1000) else { assert false; return }
+        let team = team_res.place
+
+        let cfg_r = RoamServerConfig.default_for_dir("roam-r3", tmp.path(), tmp.path())
+        let .Ok(pol_r) = try marrow.ribo_auth.AdminPolicy.empty() else { assert false; return }
+        let .Ok(adm) = try RoamAdmission.new(move cfg_r, move pol_r) else { assert false; return }
+        let _ = adm.set_place_role("ann", team.id, .Member)
+
+        assert (try create_invite_person(store.db, "owner-1", "Olga", .Plugin { plugin_id: "pi.core" }, true, 1000)).is_ok()
+        assert (try create_invite_person(store.db, "ann", "Ann", .Plugin { plugin_id: "pi.core" }, false, 1000)).is_ok()
+        assert (try set_invite_role_row(store.db, team.id, .Person { person_id: "ann" }, .Member, .Plugin { plugin_id: "pi.core" }, .Plugin { plugin_id: "pi.core" })).is_ok()
+        // Owner given lower role below still appears ONLY by her Pi Admin row.
+        assert (try set_invite_role_row(store.db, team.id, .Person { person_id: "owner-1" }, .Viewer, .Plugin { plugin_id: "pi.core" }, .Plugin { plugin_id: "pi.core" })).is_ok()
+
+        let places: Vec<Place> = [Place.clone_place(pi), Place.clone_place(team)]
+        let .Ok(ann_share) = try compute_share_list_for_caller(
+            store,
+            adm,
+            places.view_of(),
+            "ann",
+            team.id,
+            .None,
+            [],
+            false
+        ) else { assert false; return }
+        assert ann_share.len() == 2u64
+        assert ann_share[0].is_owner_pi_row
+        assert ann_share[0].role == .Owner
+
+        // Outsider ("bob") is denied the Share list.
+        let .Err(bob_err) = try compute_share_list_for_caller(
+            store,
+            adm,
+            places.view_of(),
+            "bob",
+            team.id,
+            .None,
+            [],
+            false
+        ) else { assert false; return }
+        assert bob_err is .Forbidden { .. }
+
+        // ManagedThingsList: Member sees bare row for denied local thing; Viewer does not.
+        let col = OrderedThingCollection.new()
+        col.insert_thing(r3_make_thing("t-open", "Open", .Note, team.id, false), false)
+        col.insert_thing(r3_make_thing("t-secret", "Secret", .Note, team.id, false), false)
+        col.insert_thing(r3_make_thing("t-above", "Above", .Note, pi.id, false), false)
+        col.set_thing_role_denied("ann", "t-secret", true)
+        col.set_hidden_at(team.id, "t-above", true)
+
+        let viewer_rows = col.compute_managed_things_list(places.view_of(), team.id, .Some("ann"), .Viewer, false)
+        assert viewer_rows.len() == 1u64
+        assert viewer_rows[0].thing_id == "t-open"
+
+        let member_rows = col.compute_managed_things_list(places.view_of(), team.id, .Some("ann"), .Member, false)
+        assert member_rows.len() == 3u64
+
+        // Reactive diffs across archive -> restore -> delete.
+        let (sub_id, _init_rows) = col.subscribe(
+            ThingListQuery { place_id: .Some(team.id.clone()), from_filter: .Here, include_archived: false },
+            places.view_of(),
+            .None,
+            .Owner
+        )
+        assert (try col.archive_thing("t-open", 2000)).is_ok()
+        let d_arch = col.notify_change([team.id.clone()], places.view_of())
+        assert d_arch.len() == 1u64
+        assert d_arch[0].subscription_id == sub_id
+
+        assert (try col.unarchive_thing("t-open", 2001)).is_ok()
+        let d_rest = col.notify_change([team.id.clone()], places.view_of())
+        assert d_rest.len() == 1u64
+
+        assert col.delete_thing("t-open")
+        let d_del = col.notify_change([team.id.clone()], places.view_of())
+        assert d_del.len() == 1u64
+    }
+}
+
+// ============================================================================
+// 3. Remaining workspace-object.test.ts
+// ============================================================================
+
+test "parity(things): [workspace-object.test.ts] quiet place chain, override-kind hide refusal vs show allowed & 3-level inert crumbs" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-ws-r3-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+
+        let .Ok(pi) = try ensure_default_home_place(mut store, tmp.path(), 1000) else { assert false; return }
+        let .Ok(mid_res) = try create_place(mut store, CreatePlaceInput {
+            id: "mid",
+            name: "Mid",
+            directory: std.path.join(tmp.path(), "mid"),
+            parent_id: .Some(pi.id.clone()),
+        }, 1000) else { assert false; return }
+        let mid = mid_res.place
+        let .Ok(leaf_res) = try create_place(mut store, CreatePlaceInput {
+            id: "leaf",
+            name: "Leaf",
+            directory: std.path.join(tmp.path(), "leaf"),
+            parent_id: .Some(mid.id.clone()),
+        }, 1000) else { assert false; return }
+        let leaf = leaf_res.place
+
+        let .Ok(t_note) = try create_thing(mut store, CreateThingInput {
+            id: "t-note",
+            kind: .Note,
+            title: "Root note",
+            place_id: pi.id.clone(),
+        }, 1001) else { assert false; return }
+        let .Ok(t_ov) = try create_thing(mut store, CreateThingInput {
+            id: "t-ov",
+            kind: .Widget,
+            title: "Override widget",
+            place_id: pi.id.clone(),
+        }, 1002) else { assert false; return }
+
+        let mgr = WorkspaceObjectManager.new()
+        mgr.register_override_kind(.Widget)
+        let places: Vec<Place> = [Place.clone_place(pi), Place.clone_place(mid), Place.clone_place(leaf)]
+
+        // Override kind cannot be hidden from above; showing it IS allowed.
+        let .Err(e_ov) = try mgr.hide_thing_from_above_checked(store, mid.id, t_ov.thing.id, false) else { assert false; return }
+        assert e_ov is .InvalidInput { .. }
+        let .Ok(_) = try mgr.hide_thing_from_above_checked(store, mid.id, t_ov.thing.id, true) else { assert false; return }
+
+        // Quiet place at `mid` hides `t-note` for `leaf` along the ancestor chain.
+        assert !mgr.is_thing_hidden_in_chain(places.view_of(), pi.id, leaf.id, t_note.thing.id)
+        let .Ok(_) = try mgr.set_shows_things(store, mid.id, false) else { assert false; return }
+        assert mgr.is_thing_hidden_in_chain(places.view_of(), pi.id, leaf.id, t_note.thing.id)
+
+        // 3-level inert crumb visibility: viewer only in `leaf` sees `mid` as inert crumb, not present.
+        let cfg_ws = RoamServerConfig.default_for_dir("roam-ws-r3", tmp.path(), tmp.path())
+        let .Ok(pol_ws) = try marrow.ribo_auth.AdminPolicy.empty() else { assert false; return }
+        let .Ok(adm) = try RoamAdmission.new(move cfg_ws, move pol_ws) else { assert false; return }
+        let _ = adm.set_place_role("kim", leaf.id, .Viewer)
+        let .Ok(pi_kids) = try list_workspace_children(store, adm, "kim", pi.id, false) else { assert false; return }
+        assert pi_kids.len() == 1u64
+        assert pi_kids[0].place_id == "mid"
+        assert !pi_kids[0].access.present
+        assert pi_kids[0].access.inert
+    }
+}
+
+// ============================================================================
+// 4. Remaining world-views.test.ts
+// ============================================================================
+
+test "parity(things): [world-views.test.ts] And/Or time-window expiry, non-windowed zero evals, mark isolation & kind migration" {
+    let eng = WorldEngine.new()
+    eng.upsert_place(r3_make_place(DEFAULT_HOME_PLACE_ID, "Home", .None, 1000))
+    eng.upsert_place(r3_make_place("p1", "Project 1", .Some(DEFAULT_HOME_PLACE_ID), 1000))
+
+    let _ = eng.registry.register_kind(DynamicKindDef {
+        kind_name: "note",
+        version: 1,
+        fields: [KindFieldDef { name: "score", field_type: .Int }],
+        summary_fields: ["score"],
+    })
+    let .Ok(_) = try eng.upsert_record(DynamicThingRecord {
+        thing: r3_make_thing("s1", "Alpha", .Note, "p1", false),
+        dynamic_kind: "note",
+        touched_at_ms: 900,
+    }, 1000) else { assert false; return }
+    let .Ok(_) = try eng.upsert_record(DynamicThingRecord {
+        thing: r3_make_thing("s2", "Beta", .Note, "p1", false),
+        dynamic_kind: "note",
+        touched_at_ms: 900,
+    }, 1000) else { assert false; return }
+    let .Ok(_) = try eng.upsert_record(DynamicThingRecord {
+        thing: r3_make_thing("u1", "Legacy", .Artifact, "p1", false),
+        dynamic_kind: "plugin.unknown",
+        touched_at_ms: 950,
+    }, 1000) else { assert false; return }
+
+    // Mark s1 as pinned for ann only (not ben).
+    let _ = eng.set_mark("ann", "s1", "pinned", .Bool { value: true }, 1000)
+
+    // Open windowed AND, windowed OR, and non-windowed view.
+    let .Ok(_) = try eng.open_view(WorldViewSpec {
+        view_id: "v-and",
+        viewer: "ann",
+        under_place_id: "p1",
+        depth: .Here,
+        kinds: ["note"],
+        where_cond: .Some(.And { conditions: [.Within { window_ms: 300 }, .MarkEquals { mark: "pinned", value: .Bool { value: true } }] }),
+    }, 1000) else { assert false; return }
+    let .Ok(_) = try eng.open_view(WorldViewSpec {
+        view_id: "v-or",
+        viewer: "ann",
+        under_place_id: "p1",
+        depth: .Here,
+        kinds: ["note"],
+        where_cond: .Some(.Or { conditions: [.Within { window_ms: 300 }, .MarkEquals { mark: "pinned", value: .Bool { value: true } }] }),
+    }, 1000) else { assert false; return }
+    let .Ok(_) = try eng.open_view(WorldViewSpec {
+        view_id: "v-static",
+        viewer: "ben",
+        under_place_id: "p1",
+        depth: .Here,
+        kinds: ["note"],
+        where_cond: .None,
+    }, 1000) else { assert false; return }
+
+    let (static_before, _) = eng.view_stats("v-static")
+    // Advance past s1/s2 300ms window (900 + 300 = 1200).
+    let _ = eng.advance_time(1250)
+    let (static_after, _) = eng.view_stats("v-static")
+    assert static_after == static_before
+
+    let .Some(and_rows) = eng.view_rows("v-and") else { assert false; return }
+    let .Some(or_rows) = eng.view_rows("v-or") else { assert false; return }
+    assert and_rows.is_empty()
+    assert or_rows.len() == 1u64
+    assert or_rows[0].thing_id == "s1"
+
+    // Ben's view never evaluates when Ann sets a mark.
+    let _ = eng.set_mark("ann", "s2", "pinned", .Bool { value: true }, 1251)
+    let (static_after_mark, _) = eng.view_stats("v-static")
+    assert static_after_mark == static_before
+
+    // Dynamic kind migration rebuilds matching views & leaves unknown-kind record intact.
+    let _ = eng.on_kind_updated(DynamicKindDef {
+        kind_name: "note",
+        version: 2,
+        fields: [KindFieldDef { name: "score", field_type: .Int }],
+        summary_fields: ["score"],
+    }, 1252)
+    let .Some(legacy) = eng.get_record("u1") else { assert false; return }
+    assert legacy.dynamic_kind == "plugin.unknown"
+}
+
+test "parity(things): [thing-text.test.ts] auto-checkpoint trims log window & auto-fold rotates lineage on tombstone growth" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("roam-tt-fold-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let db_path = std.path.join(tmp.path(), "roam.sqlite")
+        let .Ok(store) = try open_r3_store(db_path) else { assert false; return }
+        defer store.close()
+        let cfg = ThingTextConfig {
+            checkpoint_at_least: 120u64,
+            kept_after_checkpoint: 60u64,
+            fold_ids_beyond: 120u64,
+        }
+
+        let .Ok(opened) = try text_open(store.db, "pad-fold", "", "person:ann", .None, "abcdef", cfg, 1000) else { assert false; return }
+        let start_lin = opened.snapshot.lineage.clone()
+
+        // Delete middle characters so deleted runs stay below present runs (3 present, 2 deleted -> no fold yet).
+        let .Ok(del_res) = try text_edit(
+            store.db,
+            "pad-fold",
+            "",
+            "person:ann",
+            start_lin,
+            opened.client,
+            1u64,
+            [
+                .Delete { start_bunch: "0.0", start_counter: 1u64, end_bunch: "0.0", end_counter: 1u64, length: 1u64 },
+                .Delete { start_bunch: "0.0", start_counter: 3u64, end_bunch: "0.0", end_counter: 3u64, length: 1u64 },
+            ],
+            cfg,
+            1001
+        ) else { assert false; return }
+        assert del_res is .Applied { counter: _, folded: false, checkpointed: _ }
+
+        // Trigger checkpoint by pushing past `checkpoint_at_least` (120 bytes) with a 200-byte chunk.
+        let chunk = r3_repeat("x", 200u64)
+        let .Ok(cp_res) = try text_edit(
+            store.db,
+            "pad-fold",
+            "",
+            "person:ann",
+            start_lin,
+            opened.client,
+            2u64,
+            [.InsertNew { in_word: false, after_bunch: .Some("0.0"), after_counter: 5u64, bunch_id: "${client_bunch_prefix(opened.client)}0", counter: 0u64, text: chunk }],
+            cfg,
+            1002
+        ) else { assert false; return }
+        match cp_res {
+            .Applied { counter: _, folded: _, checkpointed } => assert checkpointed
+            .Resync => assert false
+        }
+        let .Some(log_after_cp) = (try text_get_log(store.db, "pad-fold", "")).ok() ?? .None else { assert false; return }
+        assert log_after_cp.first > 0u64
+
+        // A late joiner reads the checkpointed snapshot and sees the exact converged text.
+        let .Ok(joiner) = try text_open(store.db, "pad-fold", "", "person:ben", .None, "ignored", cfg, 1003) else { assert false; return }
+        assert joiner.snapshot.text == "acef${r3_repeat("x", 200u64)}"
+
+        // Delete two more non-adjacent chars inside the inserted chunk so deleted runs outnumber
+        // present runs (4 deleted > 3 present) -> triggers automatic fold & lineage rotation!
+        let jb = "${client_bunch_prefix(opened.client)}0"
+        let .Ok(fold_res) = try text_edit(
+            store.db,
+            "pad-fold",
+            "",
+            "person:ann",
+            start_lin,
+            opened.client,
+            3u64,
+            [
+                .Delete { start_bunch: jb.clone(), start_counter: 10u64, end_bunch: jb.clone(), end_counter: 10u64, length: 1u64 },
+                .Delete { start_bunch: jb.clone(), start_counter: 20u64, end_bunch: jb.clone(), end_counter: 20u64, length: 1u64 },
+                .Delete { start_bunch: jb.clone(), start_counter: 30u64, end_bunch: jb.clone(), end_counter: 30u64, length: 1u64 },
+            ],
+            cfg,
+            1004
+        ) else { assert false; return }
+        match fold_res {
+            .Applied { counter: _, folded, checkpointed } => {
+                assert folded
+                assert checkpointed
+            }
+            .Resync => assert false
+        }
+        let .Ok(after_fold) = try text_read(store.db, "pad-fold", "", "ignored", cfg, 1005) else { assert false; return }
+        assert after_fold.lineage != start_lin
+        assert after_fold.text.len() == 201u64
+    }
+}

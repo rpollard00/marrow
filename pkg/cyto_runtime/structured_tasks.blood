@@ -237,16 +237,17 @@ priv fn owns_task_transitively(
 }
 
 /// Detects whether adding wait edges `waiter_tid -> proposed_on` closes a cycle through
-/// BOTH explicit `waiting_on` edges AND completing-owner hold edges (`harness-structured.test.ts`).
+/// BOTH explicit `waiting_on` edges AND live foreground owned-work edges (`harness-structured.test.ts`).
+/// Per upstream spec §5.1:
+/// - Terminal tasks carry no edges
+/// - An abort-marked task ignores stale `waiting_on` edges (it waits only for owned work)
+/// - Live foreground owned work edges are followed for any non-terminal task.
 priv fn would_create_wait_cycle(
     snap: marrow.cyto_core.SnapshotView,
     graph: TaskGraphView,
     waiter_tid: marrow.cyto_core.TaskId,
     proposed_on: Vec<marrow.cyto_core.TaskId>
 ) -> bool {
-    // DFS from each proposed dependency following:
-    //   1. active waiting_on edges (if dep is waiting)
-    //   2. owned live foreground work edges (if dep is completing/held)
     let visited: Map<marrow.cyto_core.TaskId, bool> = Map.new()
     let stack: Vec<marrow.cyto_core.TaskId> = []
     for i in 0..proposed_on.len() {
@@ -258,16 +259,19 @@ priv fn would_create_wait_cycle(
         if visited.contains(cur) { continue }
         visited.insert(cur, true)
 
-        if get_task_wait(snap, cur) is .Some((_, wdoc)) {
-            for i in 0..wdoc.waiting_on.len() {
-                stack.push(wdoc.waiting_on[i])
+        let .Some(cur_task) = snap.tasks.lookup(cur) else { continue }
+        if cur_task.state.is_terminal() { continue }
+
+        if !cur_task.abort_requested {
+            if get_task_wait(snap, cur) is .Some((_, wdoc)) {
+                for i in 0..wdoc.waiting_on.len() {
+                    stack.push(wdoc.waiting_on[i])
+                }
             }
         }
-        if is_task_completing(snap, cur) {
-            let held_children = collect_live_owned_tasks(snap, graph, cur)
-            for i in 0..held_children.len() {
-                stack.push(held_children[i])
-            }
+        let owned_live = collect_live_owned_tasks(snap, graph, cur)
+        for i in 0..owned_live.len() {
+            stack.push(owned_live[i])
         }
     }
     false
@@ -341,6 +345,151 @@ pub fn DurableHarness.spawn_owned_task(
         harness.wakes.apply_delta(res.delta)
     }
     .Ok(child)
+}
+
+/// Durably marks a live task with `abort_requested = true` without finalizing it yet
+/// (`harness-tasks.test.ts`, `harness-structured.test.ts`).
+/// Returns `Ok(true)` if newly marked, `Ok(false)` if already terminal or already marked.
+pub fn DurableHarness.mark_task_abort_requested(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> Result<bool, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .Err("task ${task_id.raw} does not exist")
+    }
+    if task.state.is_terminal() || task.abort_requested {
+        return .Ok(false)
+    }
+    let marked = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind
+        state: task.state
+        abort_requested: true
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(marked.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Ok(true)
+}
+
+@derive(Eq, Show)
+pub enum TaskPhaseRunOutcome {
+    Progressed { checkpoint_json: str }
+    Faulted { error: str }
+    AlreadyTerminalPreserved { outcome: marrow.cyto_core.TaskOutcome, late_error: Option<str> }
+    Rejected { reason: str }
+}
+
+/// Runs a single task phase with fault recording (`harness-tasks.test.ts`):
+/// - If the phase returns `.Err(msg)` while the task is still live, faults the task and stamps `ended_at_ms`
+/// - If the phase committed a terminal outcome before returning `.Err(msg)`, preserves the committed terminal outcome
+/// - If the phase returns `.Ok(checkpoint_json)`, delegates to `commit_task_progress` (which faults on equal checkpoint).
+pub fn DurableHarness.run_task_phase_isolated(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    phase_fn: () -> Result<str, str>,
+    now_ms: i64
+) -> TaskPhaseRunOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap0 = session_snapshot()?
+    let .Some(task0) = snap0.tasks.lookup(task_id) else {
+        return .Rejected { reason: "task ${task_id.raw} does not exist" }
+    }
+    if task0.state is .Terminal { outcome } {
+        return .AlreadyTerminalPreserved { outcome, late_error: .None }
+    }
+    if task0.abort_requested {
+        return .Rejected { reason: "Task ${task_id.raw} is abort-marked" }
+    }
+
+    match phase_fn() {
+        .Ok(next_cp) => match harness.commit_task_progress(task_id, next_cp, now_ms)? {
+            .Updated { checkpoint_json } => .Progressed { checkpoint_json }
+            .FaultedNoProgress { reason } => .Faulted { error: reason }
+            .Rejected { reason } => .Rejected { reason }
+        }
+        .Err(err_msg) => {
+            let snap = session_snapshot()?
+            let .Some(task) = snap.tasks.lookup(task_id) else {
+                return .Rejected { reason: "task ${task_id.raw} does not exist" }
+            }
+            if task.state is .Terminal { outcome } {
+                return .AlreadyTerminalPreserved { outcome, late_error: .Some(err_msg) }
+            }
+            let (doc_id, ver, created_at, meta) = match get_task_meta(snap, task_id) {
+                .Some((d, m)) => (d.id, d.version + 1u32, d.created_at, m)
+                .None => (
+                    marrow.cyto_core.DocumentId.new(session_alloc_id("document")?),
+                    1u32,
+                    snap.seq.next(),
+                    TaskMetaDoc {
+                        task_id
+                        started_at_ms: .Some(now_ms)
+                        ended_at_ms: .None
+                        checkpoint_json: ""
+                        memos: Map.new()
+                    }
+                )
+            }
+            meta.ended_at_ms = .Some(now_ms)
+            let meta_json = std.json.encode(meta)
+            let doc_rec = marrow.cyto_core.DocumentRecord {
+                id: doc_id
+                kind: TASK_META_DOC_KIND
+                family: false
+                key: ""
+                scope: .Task { task_id }
+                version: ver
+                created_at
+                retired_at: .None
+                value_json: meta_json.clone()
+            }
+            let faulted = marrow.cyto_core.TaskRecord {
+                id: task.id
+                conversation_id: task.conversation_id
+                parent_task_id: task.parent_task_id
+                kind: task.kind
+                state: .Terminal { outcome: .Failed { error: err_msg.clone() } }
+                abort_requested: task.abort_requested
+                background: task.background
+                attempt: task.attempt
+                max_attempts: task.max_attempts
+                created_at_ms: task.created_at_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(faulted.clone())
+                wtx.put_document(doc_rec.clone(), false, meta_json.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+                harness.wakes.apply_delta(res.delta)
+            }
+            .Faulted { error: err_msg }
+        }
+    }
 }
 
 /// Checks whether a task is currently held in completing state.

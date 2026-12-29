@@ -1,0 +1,3071 @@
+/// Collaborative shared text engine per Roam `Thing` backed by SQLite WAL + FTS5.
+///
+/// Mirrors upstream `apps/roam/src/things/{thing-text,text-source,text-log,text-fold,text-mutations,text-anchor}.ts`
+/// and `apps/roam/test/things/thing-text.test.ts`:
+/// - Run-length RGA element ID list (`IdRun`, `ElementId`, `TextState`) with idempotent resend
+///   detection, `in_word` guard, `TEXT_DELETE_SLACK` (10) concurrent-edit safety, and UTF-8
+///   char-boundary + lone-surrogate checks (`textSplitsCharacter`).
+/// - Compact tuple-style wire mutations (`InsertNext`, `InsertNew`, `Delete`), bunch-ownership
+///   enforcement (`<client_base36>.*`), and small burst wire size independent of doc length.
+/// - Append-only log window (`TextLog`, `Edit`/`Join`/`Fold`/`Leave` rows), member tracking
+///   bounded at `TEXT_KEEP_MEMBERS` (1024, LRU eviction by `seen`), and hashed caller marks
+///   (128-bit SHA-256 prefix via `marrow.ribo_auth.sha256_hex`) so caller keys never leak onto logs.
+/// - Automatic checkpointing (`TEXT_CHECKPOINT_AT_LEAST = 64 KiB`, keeping `TEXT_KEPT_AFTER_CHECKPOINT = 16 KiB`
+///   of newest rows) and automatic ID folds (`TEXT_FOLD_IDS_BEYOND = 16 KiB`, `TEXT_MEASURE_EVERY = 256`).
+/// - Server edits (`replace` with unique-occurrence enforcement, `set_text` with optional 3-way
+///   `base` merge), anchors/quotes (`textMoved` on stale lineage, `across_fold` bridge), and
+///   hidden-names agent cursors (carrying `session` only, never a name) with non-negative fade timers.
+/// - Keyed texts per thing (`""` for the thing's own text, `<thing>/<key>` for keyed texts),
+///   independent key retirement, full retirement on thing deletion, line/byte range edits with
+///   optimistic `counter` conflict checks, revision history, and FTS5 search.
+/// - Local client session state machine (`TextClientSession`) modeling pending edits, flush/close
+///   draining, `committed_range_of` vs `range_of`, rollback on server refusal, single-flight reopen
+///   on checkpoint gap, and post-close callback suppression.
+namespace marrow.ribo_things
+
+pub const TEXT_CHECKPOINT_AT_LEAST: u64 = 65536u64
+pub const TEXT_KEPT_AFTER_CHECKPOINT: u64 = 16384u64
+pub const TEXT_FOLD_IDS_BEYOND: u64 = 16384u64
+pub const TEXT_KEEP_MEMBERS: u64 = 1024u64
+pub const TEXT_DELETE_SLACK: u64 = 10u64
+pub const TEXT_MEASURE_EVERY: u64 = 256u64
+pub const TEXT_KEY_MAX_LEN: u64 = 200u64
+pub const TEXT_BUNCH_MAX_LEN: u64 = 32u64
+pub const TEXT_AGENT_CURSOR_MS: i64 = 4000i64
+pub const TEXT_CURSOR_GONE_MS: i64 = 30000i64
+pub const TEXT_DRAIN_TIMEOUT_MS: i64 = 10000i64
+pub const TEXT_LEAVE_TIMEOUT_MS: i64 = 120000i64
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ThingTextConfig {
+    pub max_length: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+    pub checkpoint_at_least: u64 = TEXT_CHECKPOINT_AT_LEAST
+    pub kept_after_checkpoint: u64 = TEXT_KEPT_AFTER_CHECKPOINT
+    pub fold_ids_beyond: u64 = TEXT_FOLD_IDS_BEYOND
+    pub keep_members: u64 = TEXT_KEEP_MEMBERS
+    pub measure_every: u64 = TEXT_MEASURE_EVERY
+}
+
+pub fn ThingTextConfig.default() -> ThingTextConfig {
+    ThingTextConfig {}
+}
+
+// ============================================================================
+// Character / UTF-8 / base-36 helpers
+// ============================================================================
+
+/// Counts Unicode scalar values in `s`.
+pub fn text_char_len(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+/// Returns the UTF-8 byte offset of scalar index `char_idx` (`0..=text_char_len(s)`).
+/// Clamps to `s.len()` if `char_idx` exceeds the scalar count.
+pub fn char_to_byte(s: str, char_idx: u64) -> u64 {
+    if char_idx == 0u64 { return 0u64 }
+    let seen = 0u64
+    let pos = 0u64
+    let n = s.len()
+    while pos < n {
+        if seen == char_idx { return pos }
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        seen += 1u64
+    }
+    n
+}
+
+/// Returns the scalar index of UTF-8 byte offset `byte_idx`, or `.None` if out of bounds
+/// or splitting a multi-byte UTF-8 sequence.
+pub fn byte_to_char(s: str, byte_idx: u64) -> Option<u64> {
+    if byte_idx > s.len() { return .None }
+    if !s.is_char_boundary(byte_idx) { return .None }
+    let seen = 0u64
+    let pos = 0u64
+    while pos < byte_idx {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        seen += 1u64
+    }
+    .Some(seen)
+}
+
+/// Slices `s` by Unicode scalar range `[from_char, to_char)`.
+pub fn slice_chars(s: str, from_char: u64, to_char: u64) -> str {
+    if to_char <= from_char { return "" }
+    let b0 = char_to_byte(s, from_char)
+    let b1 = char_to_byte(s, to_char)
+    if b1 <= b0 { return "" }
+    s[b0..b1].clone()
+}
+
+/// Returns `true` if `code` is a UTF-16 surrogate code point (`0xD800..=0xDFFF`).
+pub fn is_surrogate_code(code: u32) -> bool {
+    code >= 0xD800u32 && code <= 0xDFFFu32
+}
+
+/// Returns `true` if a raw sequence of code points contains no lone surrogates.
+pub fn is_well_formed_codepoints(codes: [u32]) -> bool {
+    for i in 0..codes.len() {
+        if is_surrogate_code(codes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` contains no lone surrogate scalar values and is valid UTF-8.
+pub fn is_well_formed_text(s: str) -> bool {
+    if (try std.bytes.validate_utf8(std.bytes.of_str(s).view_of())).is_err() {
+        return false
+    }
+    for c in s.chars() {
+        if is_surrogate_code(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats `n` in lowercase base-36 (matching JS `Number.prototype.toString(36)`).
+pub fn base36_encode(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev = std.bytes.Bytes.new()
+    let v = n
+    while v > 0u64 {
+        let d = v % 36u64
+        rev.push_byte(alphabet.byte(d))
+        v = v / 36u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let rv = rev.view_of()
+    let i = rv.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rv[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+/// Returns the bunch prefix `"<client_base36>."` owned by `client`.
+pub fn client_bunch_prefix(client: u64) -> str {
+    "${base36_encode(client)}."
+}
+
+/// Computes the common scalar `(head, tail)` shared by `a` and `b` without overlap.
+pub fn common_stretch_chars(a: str, b: str) -> (u64, u64) {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let min_b = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let head_b = 0u64
+    while head_b < min_b && ab[head_b] == bb[head_b] {
+        head_b += 1u64
+    }
+    let head_boundary = a.floor_char_boundary(head_b)
+    let head_boundary_b = b.floor_char_boundary(head_b)
+    let safe_head = if head_boundary < head_boundary_b { head_boundary } else { head_boundary_b }
+
+    let rem_a = ab.len() - safe_head
+    let rem_b = bb.len() - safe_head
+    let min_tail = if rem_a < rem_b { rem_a } else { rem_b }
+    let tail_b = 0u64
+    while tail_b < min_tail && ab[ab.len() - 1u64 - tail_b] == bb[bb.len() - 1u64 - tail_b] {
+        tail_b += 1u64
+    }
+    let tail_start_a = ab.len() - tail_b
+    let tail_start_b = bb.len() - tail_b
+    while tail_start_a < ab.len() && (!a.is_char_boundary(tail_start_a) || !b.is_char_boundary(tail_start_b)) {
+        tail_start_a += 1u64
+        tail_start_b += 1u64
+    }
+    let head_chars = byte_to_char(a, safe_head) ?? 0u64
+    let total_a = text_char_len(a)
+    let tail_start_char = byte_to_char(a, tail_start_a) ?? total_a
+    let tail_chars = if tail_start_char <= total_a { total_a - tail_start_char } else { 0u64 }
+    (head_chars, tail_chars)
+}
+
+/// Computes the storage key for a thing's text: `thing_id` for `key == ""`, else `"<thing_id>/<key>"`.
+pub fn text_stored_as(thing_id: str, key: str) -> str {
+    if key.is_empty() { thing_id.clone() } else { "$thing_id/$key" }
+}
+
+/// Derives a 128-bit SHA-256 hex digest mark of `caller_key` so raw caller IDs never appear on logs.
+pub fn text_mark_of(caller_key: str) -> str
+    needs { marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let full = match try marrow.ribo_auth.sha256_hex(caller_key) {
+        .Ok(h) => h
+        .Err(e) => fail map_auth_err(move e)
+    }
+    if full.len() >= 32u64 { full[0..32u64].clone() } else { full }
+}
+
+/// Computes the safe, non-negative remaining delay in ms until `deadline_ms`.
+/// Never returns a negative value (preventing negative-timer warnings).
+pub fn cursor_remaining_ms(deadline_ms: i64, now_ms: i64) -> i64 {
+    let diff = deadline_ms - now_ms
+    if diff > 0i64 { diff } else { 0i64 }
+}
+
+// ============================================================================
+// Element IDs, Run-Length IdList, and TextState
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ElementId {
+    pub bunch_id: str
+    pub counter: u64
+}
+
+pub fn ElementId.clone_id(id: ElementId) -> ElementId {
+    ElementId { bunch_id: id.bunch_id.clone(), counter: id.counter }
+}
+
+@derive(Eq, Show)
+pub struct IdRun {
+    pub bunch_id: str
+    pub start_counter: u64
+    pub count: u64
+    pub deleted: bool
+}
+
+pub fn IdRun.clone_run(r: IdRun) -> IdRun {
+    IdRun {
+        bunch_id: r.bunch_id.clone(),
+        start_counter: r.start_counter,
+        count: r.count,
+        deleted: r.deleted,
+    }
+}
+
+priv fn clone_runs(runs: [IdRun]) -> Vec<IdRun> {
+    let out: Vec<IdRun> = Vec.with_capacity(runs.len())
+    for i in 0..runs.len() {
+        out.push(IdRun.clone_run(runs[i]))
+    }
+    out
+}
+
+priv fn push_coalesced_run(mut out: Vec<IdRun>, run: IdRun) -> () {
+    if run.count == 0u64 { return }
+    let n = out.len()
+    if n > 0u64 {
+        let last = out[n - 1u64]
+        if last.deleted == run.deleted
+            && last.bunch_id == run.bunch_id
+            && last.start_counter + last.count == run.start_counter
+        {
+            out[n - 1u64].count = last.count + run.count
+            return
+        }
+    }
+    out.push(IdRun.clone_run(run))
+}
+
+/// Returns `true` if `id` is known (present or tombstoned) in `runs`.
+pub fn id_list_is_known(runs: [IdRun], id: ElementId) -> bool {
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch_id == id.bunch_id
+            && id.counter >= r.start_counter
+            && id.counter < r.start_counter + r.count
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `id` is currently present (not deleted) in `runs`.
+pub fn id_list_has_present(runs: [IdRun], id: ElementId) -> bool {
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch_id == id.bunch_id
+            && id.counter >= r.start_counter
+            && id.counter < r.start_counter + r.count
+        {
+            return !r.deleted
+        }
+    }
+    false
+}
+
+/// Counts present chars strictly before `id`. Returns `.None` if `id` is unknown.
+pub fn id_list_present_before(runs: [IdRun], id: ElementId) -> Option<u64> {
+    let acc = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch_id == id.bunch_id
+            && id.counter >= r.start_counter
+            && id.counter < r.start_counter + r.count
+        {
+            if !r.deleted {
+                acc += id.counter - r.start_counter
+            }
+            return .Some(acc)
+        }
+        if !r.deleted {
+            acc += r.count
+        }
+    }
+    .None
+}
+
+/// Counts present chars up to and including `id`. Returns `.None` if `id` is unknown.
+pub fn id_list_present_through(runs: [IdRun], id: ElementId) -> Option<u64> {
+    let acc = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch_id == id.bunch_id
+            && id.counter >= r.start_counter
+            && id.counter < r.start_counter + r.count
+        {
+            if !r.deleted {
+                acc += (id.counter - r.start_counter) + 1u64
+            }
+            return .Some(acc)
+        }
+        if !r.deleted {
+            acc += r.count
+        }
+    }
+    .None
+}
+
+/// Returns the `ElementId` of the `char_idx`-th present character.
+pub fn id_list_at(runs: [IdRun], char_idx: u64) -> Option<ElementId> {
+    let acc = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.deleted { continue }
+        if char_idx < acc + r.count {
+            return .Some(ElementId {
+                bunch_id: r.bunch_id.clone(),
+                counter: r.start_counter + (char_idx - acc),
+            })
+        }
+        acc += r.count
+    }
+    .None
+}
+
+priv fn id_list_range_overlaps(runs: [IdRun], bunch_id: str, start_counter: u64, count: u64) -> bool {
+    let end_excl = start_counter + count
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch_id != bunch_id { continue }
+        let r_end = r.start_counter + r.count
+        if start_counter < r_end && r.start_counter < end_excl {
+            return true
+        }
+    }
+    false
+}
+
+priv fn id_list_insert_after(
+    runs: [IdRun],
+    after_opt: Option<ElementId>,
+    new_id: ElementId,
+    count: u64
+) -> Option<(Vec<IdRun>, u64)> {
+    if count == 0u64 { return .None }
+    if id_list_range_overlaps(runs, new_id.bunch_id, new_id.counter, count) {
+        return .None
+    }
+    let out: Vec<IdRun> = Vec.with_capacity(runs.len() + 2u64)
+    let new_run = IdRun {
+        bunch_id: new_id.bunch_id.clone(),
+        start_counter: new_id.counter,
+        count,
+        deleted: false,
+    }
+    match after_opt {
+        .None => {
+            push_coalesced_run(mut out, new_run)
+            for i in 0..runs.len() {
+                push_coalesced_run(mut out, IdRun.clone_run(runs[i]))
+            }
+            .Some((out, 0u64))
+        }
+        .Some(after) => {
+            let inserted = false
+            let char_pos = 0u64
+            let found_pos = 0u64
+            for i in 0..runs.len() {
+                let r = runs[i]
+                if !inserted
+                    && r.bunch_id == after.bunch_id
+                    && after.counter >= r.start_counter
+                    && after.counter < r.start_counter + r.count
+                {
+                    let left_count = (after.counter - r.start_counter) + 1u64
+                    let right_count = r.count - left_count
+                    push_coalesced_run(mut out, IdRun {
+                        bunch_id: r.bunch_id.clone(),
+                        start_counter: r.start_counter,
+                        count: left_count,
+                        deleted: r.deleted,
+                    })
+                    if !r.deleted {
+                        char_pos += left_count
+                    }
+                    found_pos = char_pos
+                    push_coalesced_run(mut out, IdRun.clone_run(new_run))
+                    if right_count > 0u64 {
+                        push_coalesced_run(mut out, IdRun {
+                            bunch_id: r.bunch_id.clone(),
+                            start_counter: after.counter + 1u64,
+                            count: right_count,
+                            deleted: r.deleted,
+                        })
+                        if !r.deleted {
+                            char_pos += right_count
+                        }
+                    }
+                    inserted = true
+                } else {
+                    push_coalesced_run(mut out, IdRun.clone_run(r))
+                    if !r.deleted {
+                        char_pos += r.count
+                    }
+                }
+            }
+            if !inserted { return .None }
+            .Some((out, found_pos))
+        }
+    }
+}
+
+priv fn id_list_delete_present_range(runs: [IdRun], from_char: u64, to_char: u64) -> Vec<IdRun> {
+    if to_char <= from_char { return clone_runs(runs) }
+    let out: Vec<IdRun> = Vec.with_capacity(runs.len() + 2u64)
+    let cur = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.deleted {
+            push_coalesced_run(mut out, IdRun.clone_run(r))
+            continue
+        }
+        let r_start = cur
+        let r_end = cur + r.count
+        cur = r_end
+        if r_end <= from_char || r_start >= to_char {
+            push_coalesced_run(mut out, IdRun.clone_run(r))
+            continue
+        }
+        let overlap_start = if from_char > r_start { from_char } else { r_start }
+        let overlap_end = if to_char < r_end { to_char } else { r_end }
+        let left_len = overlap_start - r_start
+        let mid_len = overlap_end - overlap_start
+        let right_len = r_end - overlap_end
+        if left_len > 0u64 {
+            push_coalesced_run(mut out, IdRun {
+                bunch_id: r.bunch_id.clone(),
+                start_counter: r.start_counter,
+                count: left_len,
+                deleted: false,
+            })
+        }
+        if mid_len > 0u64 {
+            push_coalesced_run(mut out, IdRun {
+                bunch_id: r.bunch_id.clone(),
+                start_counter: r.start_counter + left_len,
+                count: mid_len,
+                deleted: true,
+            })
+        }
+        if right_len > 0u64 {
+            push_coalesced_run(mut out, IdRun {
+                bunch_id: r.bunch_id.clone(),
+                start_counter: r.start_counter + left_len + mid_len,
+                count: right_len,
+                deleted: false,
+            })
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TextCrState {
+    pub runs: Vec<IdRun>
+    pub text: str
+}
+
+pub fn TextCrState.empty() -> TextCrState {
+    TextCrState { runs: [], text: "" }
+}
+
+pub fn TextCrState.of(text: str, bunch_id: str) -> TextCrState {
+    if text.is_empty() { return TextCrState.empty() }
+    let clen = text_char_len(text)
+    TextCrState {
+        runs: [IdRun { bunch_id: bunch_id.clone(), start_counter: 0u64, count: clen, deleted: false }],
+        text: text.clone(),
+    }
+}
+
+pub fn TextCrState.clone_state(st: TextCrState) -> TextCrState {
+    TextCrState { runs: clone_runs(st.runs.view_of()), text: st.text.clone() }
+}
+
+pub fn TextCrState.char_len(st: TextCrState) -> u64 {
+    text_char_len(st.text)
+}
+
+// ============================================================================
+// Mutations & Application
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TextMutation {
+    InsertNext { in_word: bool, bunch_id: str, counter: u64, text: str }
+    InsertNew {
+        in_word: bool,
+        after_bunch: Option<str>,
+        after_counter: u64,
+        bunch_id: str,
+        counter: u64,
+        text: str,
+    }
+    Delete {
+        start_bunch: str,
+        start_counter: u64,
+        end_bunch: str,
+        end_counter: u64,
+        length: u64,
+    }
+}
+
+pub fn TextMutation.clone_mut(m: TextMutation) -> TextMutation {
+    match m {
+        .InsertNext { in_word, bunch_id, counter, text } => .InsertNext {
+            in_word,
+            bunch_id: bunch_id.clone(),
+            counter,
+            text: text.clone(),
+        }
+        .InsertNew { in_word, after_bunch, after_counter, bunch_id, counter, text } => .InsertNew {
+            in_word,
+            after_bunch: match after_bunch {
+                .Some(b) => .Some(b.clone())
+                .None => .None
+            },
+            after_counter,
+            bunch_id: bunch_id.clone(),
+            counter,
+            text: text.clone(),
+        }
+        .Delete { start_bunch, start_counter, end_bunch, end_counter, length } => .Delete {
+            start_bunch: start_bunch.clone(),
+            start_counter,
+            end_bunch: end_bunch.clone(),
+            end_counter,
+            length,
+        }
+    }
+}
+
+/// Checks whether a mutation only mints IDs inside bunches starting with `prefix`.
+pub fn mutation_owns_ids(m: TextMutation, prefix: str) -> bool {
+    match m {
+        .InsertNext { in_word: _, bunch_id, counter: _, text: _ } => bunch_id.starts_with(prefix)
+        .InsertNew { in_word: _, after_bunch: _, after_counter: _, bunch_id, counter: _, text: _ } => {
+            bunch_id.starts_with(prefix)
+        }
+        .Delete { start_bunch: _, start_counter: _, end_bunch: _, end_counter: _, length: _ } => true
+    }
+}
+
+pub fn mutation_inserted_text(m: TextMutation) -> str {
+    match m {
+        .InsertNext { in_word: _, bunch_id: _, counter: _, text } => text.clone()
+        .InsertNew { in_word: _, after_bunch: _, after_counter: _, bunch_id: _, counter: _, text } => text.clone()
+        .Delete { start_bunch: _, start_counter: _, end_bunch: _, end_counter: _, length: _ } => ""
+    }
+}
+
+pub fn mutation_to_json(m: TextMutation) -> std.json.Value {
+    match m {
+        .InsertNext { in_word, bunch_id, counter, text } => {
+            let tag = if in_word { 1i64 } else { 0i64 }
+            let js_items: Vec<std.json.Value> = [
+                json_from_i64(tag),
+                .Str { value: bunch_id.clone() },
+                json_from_i64(counter.to_i64()),
+                .Str { value: text.clone() },
+            ]
+            .List { items: move js_items.items }
+        }
+        .InsertNew { in_word, after_bunch, after_counter, bunch_id, counter, text } => {
+            let tag = if in_word { 3i64 } else { 2i64 }
+            let ab: std.json.Value = match after_bunch {
+                .Some(b) => .Str { value: b.clone() }
+                .None => .Null
+            }
+            let js_items: Vec<std.json.Value> = [
+                json_from_i64(tag),
+                ab,
+                json_from_i64(after_counter.to_i64()),
+                .Str { value: bunch_id.clone() },
+                json_from_i64(counter.to_i64()),
+                .Str { value: text.clone() },
+            ]
+            .List { items: move js_items.items }
+        }
+        .Delete { start_bunch, start_counter, end_bunch, end_counter, length } => {
+            let js_items: Vec<std.json.Value> = [
+                json_from_i64(4i64),
+                .Str { value: start_bunch.clone() },
+                json_from_i64(start_counter.to_i64()),
+                .Str { value: end_bunch.clone() },
+                json_from_i64(end_counter.to_i64()),
+                json_from_i64(length.to_i64()),
+            ]
+            .List { items: move js_items.items }
+        }
+    }
+}
+
+priv fn json_item_i64(v: std.json.Value, label: str) -> i64 fails { ThingsError } {
+    let .Number { value } = v else {
+        fail .InvalidJson { msg: "$label must be integer" }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(value.text)
+    let .Some(n) = parsed else {
+        fail .InvalidJson { msg: "$label is not valid i64" }
+    }
+    n
+}
+
+priv fn json_item_str(v: std.json.Value, label: str) -> str fails { ThingsError } {
+    let .Str { value } = v else {
+        fail .InvalidJson { msg: "$label must be string" }
+    }
+    value.clone()
+}
+
+pub fn mutation_from_json(v: std.json.Value) -> TextMutation fails { ThingsError } {
+    let .List { items } = v else {
+        fail .InvalidJson { msg: "TextMutation must be JSON array" }
+    }
+    if items.len() == 0u64 {
+        fail .InvalidJson { msg: "TextMutation array must not be empty" }
+    }
+    let tag = json_item_i64(items[0], "mutation[0]")?
+    if tag == 0i64 || tag == 1i64 {
+        if items.len() != 4u64 {
+            fail .InvalidJson { msg: "InsertNext expects 4 elements" }
+        }
+        let bunch_id = json_item_str(items[1], "mutation[1]")?
+        let counter = json_item_i64(items[2], "mutation[2]")?.to_u64()
+        let text = json_item_str(items[3], "mutation[3]")?
+        return .InsertNext { in_word: tag == 1i64, bunch_id, counter, text }
+    }
+    if tag == 2i64 || tag == 3i64 {
+        if items.len() != 6u64 {
+            fail .InvalidJson { msg: "InsertNew expects 6 elements" }
+        }
+        let after_bunch: Option<str> = match items[1] {
+            .Null => .None
+            .Str { value } => .Some(value.clone())
+            _ => fail .InvalidJson { msg: "mutation[1] must be string or null" }
+        }
+        let after_counter = json_item_i64(items[2], "mutation[2]")?.to_u64()
+        let bunch_id = json_item_str(items[3], "mutation[3]")?
+        let counter = json_item_i64(items[4], "mutation[4]")?.to_u64()
+        let text = json_item_str(items[5], "mutation[5]")?
+        return .InsertNew { in_word: tag == 3i64, after_bunch, after_counter, bunch_id, counter, text }
+    }
+    if tag == 4i64 {
+        if items.len() != 6u64 {
+            fail .InvalidJson { msg: "Delete expects 6 elements" }
+        }
+        let start_bunch = json_item_str(items[1], "mutation[1]")?
+        let start_counter = json_item_i64(items[2], "mutation[2]")?.to_u64()
+        let end_bunch = json_item_str(items[3], "mutation[3]")?
+        let end_counter = json_item_i64(items[4], "mutation[4]")?.to_u64()
+        let length = json_item_i64(items[5], "mutation[5]")?.to_u64()
+        return .Delete { start_bunch, start_counter, end_bunch, end_counter, length }
+    }
+    fail .InvalidJson { msg: "unknown TextMutation tag: $tag" }
+}
+
+/// Encodes a mutation in compact tuple JSON wire format.
+pub fn encode_mutation_wire(m: TextMutation) -> str {
+    mutation_to_json(m).encode()
+}
+
+@derive(Eq, Show)
+pub enum ApplyMutationOutcome {
+    Applied { state: TextCrState, from_char: u64, to_char: u64, inserted: str }
+    Dropped
+}
+
+priv fn apply_insert(
+    st: TextCrState,
+    after_opt: Option<ElementId>,
+    new_id: ElementId,
+    content: str,
+    in_word: bool
+) -> ApplyMutationOutcome {
+    if content.is_empty() { return .Dropped }
+    if !is_well_formed_text(content) { return .Dropped }
+    if after_opt is .Some(after) {
+        if !id_list_is_known(st.runs.view_of(), after) { return .Dropped }
+        if in_word && !id_list_has_present(st.runs.view_of(), after) { return .Dropped }
+    }
+    let clen = text_char_len(content)
+    let .Some((next_runs, char_at)) = id_list_insert_after(st.runs.view_of(), after_opt, new_id, clen) else {
+        return .Dropped
+    }
+    let byte_at = char_to_byte(st.text, char_at)
+    let next_text = st.text[0..byte_at].clone()
+    next_text.push(content)
+    next_text.push(st.text[byte_at..st.text.len()].clone())
+    .Applied {
+        state: TextCrState { runs: move next_runs, text: next_text },
+        from_char: char_at,
+        to_char: char_at,
+        inserted: content.clone(),
+    }
+}
+
+priv fn apply_delete(
+    st: TextCrState,
+    start: ElementId,
+    end: ElementId,
+    expected_len: u64
+) -> ApplyMutationOutcome {
+    let .Some(from_c) = id_list_present_before(st.runs.view_of(), start) else { return .Dropped }
+    let .Some(to_c) = id_list_present_through(st.runs.view_of(), end) else { return .Dropped }
+    if to_c <= from_c { return .Dropped }
+    if (to_c - from_c) > expected_len + TEXT_DELETE_SLACK { return .Dropped }
+    let next_runs = id_list_delete_present_range(st.runs.view_of(), from_c, to_c)
+    let b0 = char_to_byte(st.text, from_c)
+    let b1 = char_to_byte(st.text, to_c)
+    let next_text = st.text[0..b0].clone()
+    next_text.push(st.text[b1..st.text.len()].clone())
+    .Applied {
+        state: TextCrState { runs: move next_runs, text: next_text },
+        from_char: from_c,
+        to_char: to_c,
+        inserted: "",
+    }
+}
+
+/// Applies one mutation to `st`. Unanchorable, resent, lone-surrogate, or slack-exceeding
+/// mutations return `.Dropped` cleanly.
+pub fn apply_text_mutation(st: TextCrState, m: TextMutation) -> ApplyMutationOutcome {
+    match m {
+        .InsertNext { in_word, bunch_id, counter, text } => apply_insert(
+            st,
+            .Some(ElementId { bunch_id: bunch_id.clone(), counter }),
+            ElementId { bunch_id: bunch_id.clone(), counter: counter + 1u64 },
+            text,
+            in_word
+        )
+        .InsertNew { in_word, after_bunch, after_counter, bunch_id, counter, text } => {
+            let after_opt: Option<ElementId> = match after_bunch {
+                .Some(b) => .Some(ElementId { bunch_id: b.clone(), counter: after_counter })
+                .None => .None
+            }
+            apply_insert(
+                st,
+                after_opt,
+                ElementId { bunch_id: bunch_id.clone(), counter },
+                text,
+                in_word
+            )
+        }
+        .Delete { start_bunch, start_counter, end_bunch, end_counter, length } => apply_delete(
+            st,
+            ElementId { bunch_id: start_bunch.clone(), counter: start_counter },
+            ElementId { bunch_id: end_bunch.clone(), counter: end_counter },
+            length
+        )
+    }
+}
+
+/// Builds a `Delete` mutation covering present chars `[from_char, to_char)`.
+pub fn delete_mutation_of(runs: [IdRun], from_char: u64, to_char: u64) -> Option<TextMutation> {
+    if to_char <= from_char { return .None }
+    let .Some(s) = id_list_at(runs, from_char) else { return .None }
+    let .Some(e) = id_list_at(runs, to_char - 1u64) else { return .None }
+    .Some(.Delete {
+        start_bunch: s.bunch_id,
+        start_counter: s.counter,
+        end_bunch: e.bunch_id,
+        end_counter: e.counter,
+        length: to_char - from_char,
+    })
+}
+
+// ============================================================================
+// Anchors, Quotes & Fold Bridge
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TextAnchor {
+    pub lineage: str
+    pub start_bunch: str
+    pub start_counter: u64
+    pub end_bunch: str
+    pub end_counter: u64
+}
+
+pub fn TextAnchor.clone_anchor(a: TextAnchor) -> TextAnchor {
+    TextAnchor {
+        lineage: a.lineage.clone(),
+        start_bunch: a.start_bunch.clone(),
+        start_counter: a.start_counter,
+        end_bunch: a.end_bunch.clone(),
+        end_counter: a.end_counter,
+    }
+}
+
+@derive(Eq, Show)
+pub enum TextQuote {
+    Text { from_char: u64, to_char: u64, text: str }
+    Deleted
+}
+
+@derive(Eq, Show)
+pub enum AnchorRange {
+    Range { from_char: u64, to_char: u64, anchor: TextAnchor }
+    Deleted
+    Lost
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnchorPlace {
+    Range { from_char: u64, to_char: u64 }
+    Deleted
+    Lost
+}
+
+/// Creates a `TextAnchor` naming scalar range `[from_char, to_char)` on `lineage`.
+pub fn anchor_of(runs: [IdRun], lineage: str, from_char: u64, to_char: u64) -> Option<TextAnchor> {
+    if to_char <= from_char { return .None }
+    let .Some(s) = id_list_at(runs, from_char) else { return .None }
+    let .Some(e) = id_list_at(runs, to_char - 1u64) else { return .None }
+    .Some(TextAnchor {
+        lineage: lineage.clone(),
+        start_bunch: s.bunch_id,
+        start_counter: s.counter,
+        end_bunch: e.bunch_id,
+        end_counter: e.counter,
+    })
+}
+
+/// Resolves `anchor` inside `runs` (must be of the same lineage).
+pub fn place_of_anchor(runs: [IdRun], anchor: TextAnchor) -> AnchorPlace {
+    let s = ElementId { bunch_id: anchor.start_bunch.clone(), counter: anchor.start_counter }
+    let e = ElementId { bunch_id: anchor.end_bunch.clone(), counter: anchor.end_counter }
+    let .Some(from_c) = id_list_present_before(runs, s) else { return .Lost }
+    let .Some(to_c) = id_list_present_through(runs, e) else { return .Lost }
+    if to_c <= from_c { .Deleted } else { .Range { from_char: from_c, to_char: to_c } }
+}
+
+/// Remaps an anchor from a pre-fold lineage to a post-fold lineage by exact character position.
+@derive(Eq, Show)
+pub struct FoldBridge {
+    pub from_lineage: str
+    pub into_lineage: str
+    pub before_runs: Vec<IdRun>
+    pub after_runs: Vec<IdRun>
+}
+
+pub fn anchor_across_fold(bridge: FoldBridge, anchor: TextAnchor) -> Option<AnchorRange> {
+    if anchor.lineage != bridge.from_lineage { return .None }
+    match place_of_anchor(bridge.before_runs.view_of(), anchor) {
+        .Lost => .Some(.Lost)
+        .Deleted => .Some(.Deleted)
+        .Range { from_char, to_char } => {
+            let .Some(reanchored) = anchor_of(bridge.after_runs.view_of(), bridge.into_lineage, from_char, to_char) else {
+                return .Some(.Lost)
+            }
+            .Some(.Range { from_char, to_char, anchor: reanchored })
+        }
+    }
+}
+
+// ============================================================================
+// Log Rows, Members, Snapshot, Fold Metrics
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TextRow {
+    Edit { counter: u64, client: u64, seq: u64, mutations: Vec<TextMutation> }
+    Join { counter: u64, client: u64, mark: str }
+    Fold { counter: u64, lineage: str }
+    Leave { counter: u64, client: u64 }
+}
+
+pub fn TextRow.counter(row: TextRow) -> u64 {
+    match row {
+        .Edit { counter, client: _, seq: _, mutations: _ } => counter
+        .Join { counter, client: _, mark: _ } => counter
+        .Fold { counter, lineage: _ } => counter
+        .Leave { counter, client: _ } => counter
+    }
+}
+
+pub fn TextRow.clone_row(row: TextRow) -> TextRow {
+    match row {
+        .Edit { counter, client, seq, mutations } => {
+            let ms: Vec<TextMutation> = Vec.with_capacity(mutations.len())
+            for i in 0..mutations.len() {
+                ms.push(TextMutation.clone_mut(mutations[i]))
+            }
+            .Edit { counter, client, seq, mutations: move ms }
+        }
+        .Join { counter, client, mark } => .Join { counter, client, mark: mark.clone() }
+        .Fold { counter, lineage } => .Fold { counter, lineage: lineage.clone() }
+        .Leave { counter, client } => .Leave { counter, client }
+    }
+}
+
+pub fn row_weight(row: TextRow) -> u64 {
+    match row {
+        .Edit { counter: _, client: _, seq: _, mutations } => {
+            let w = 16u64
+            for i in 0..mutations.len() {
+                w += 24u64 + mutation_inserted_text(mutations[i]).len()
+            }
+            w
+        }
+        .Join { counter: _, client: _, mark } => 16u64 + mark.len()
+        .Fold { counter: _, lineage: _ } => 16u64
+        .Leave { counter: _, client: _ } => 16u64
+    }
+}
+
+pub fn row_to_json(row: TextRow) -> std.json.Value {
+    match row {
+        .Edit { counter, client, seq, mutations } => {
+            let ms: Vec<std.json.Value> = Vec.with_capacity(mutations.len())
+            for i in 0..mutations.len() {
+                ms.push(mutation_to_json(mutations[i]))
+            }
+            let row_items: Vec<std.json.Value> = [
+                json_from_i64(0i64),
+                json_from_i64(counter.to_i64()),
+                json_from_i64(client.to_i64()),
+                json_from_i64(seq.to_i64()),
+                .List { items: move ms.items },
+            ]
+            .List { items: move row_items.items }
+        }
+        .Join { counter, client, mark } => {
+            let row_items: Vec<std.json.Value> = [
+                json_from_i64(1i64),
+                json_from_i64(counter.to_i64()),
+                json_from_i64(client.to_i64()),
+                .Str { value: mark.clone() },
+            ]
+            .List { items: move row_items.items }
+        }
+        .Fold { counter, lineage } => {
+            let row_items: Vec<std.json.Value> = [
+                json_from_i64(2i64),
+                json_from_i64(counter.to_i64()),
+                .Str { value: lineage.clone() },
+            ]
+            .List { items: move row_items.items }
+        }
+        .Leave { counter, client } => {
+            let row_items: Vec<std.json.Value> = [
+                json_from_i64(3i64),
+                json_from_i64(counter.to_i64()),
+                json_from_i64(client.to_i64()),
+            ]
+            .List { items: move row_items.items }
+        }
+    }
+}
+
+pub fn row_from_json(v: std.json.Value) -> TextRow fails { ThingsError } {
+    let .List { items } = v else {
+        fail .InvalidJson { msg: "TextRow must be JSON array" }
+    }
+    if items.len() == 0u64 {
+        fail .InvalidJson { msg: "TextRow must not be empty" }
+    }
+    let tag = json_item_i64(items[0], "row[0]")?
+    if tag == 0i64 {
+        let counter = json_item_i64(items[1], "row[1]")?.to_u64()
+        let client = json_item_i64(items[2], "row[2]")?.to_u64()
+        let seq = json_item_i64(items[3], "row[3]")?.to_u64()
+        let .List { items: m_items } = items[4] else {
+            fail .InvalidJson { msg: "EditRow mutations must be array" }
+        }
+        let mutations: Vec<TextMutation> = Vec.with_capacity(m_items.len())
+        for i in 0..m_items.len() {
+            mutations.push(mutation_from_json(m_items[i])?)
+        }
+        return .Edit { counter, client, seq, mutations }
+    }
+    if tag == 1i64 {
+        let counter = json_item_i64(items[1], "row[1]")?.to_u64()
+        let client = json_item_i64(items[2], "row[2]")?.to_u64()
+        let mark = json_item_str(items[3], "row[3]")?
+        return .Join { counter, client, mark }
+    }
+    if tag == 2i64 {
+        let counter = json_item_i64(items[1], "row[1]")?.to_u64()
+        let lineage = json_item_str(items[2], "row[2]")?
+        return .Fold { counter, lineage }
+    }
+    if tag == 3i64 {
+        let counter = json_item_i64(items[1], "row[1]")?.to_u64()
+        let client = json_item_i64(items[2], "row[2]")?.to_u64()
+        return .Leave { counter, client }
+    }
+    fail .InvalidJson { msg: "unknown TextRow tag: $tag" }
+}
+
+@derive(Eq, Show)
+pub struct TextMember {
+    pub client: u64
+    pub mark: str
+    pub seq: u64
+    pub seen: u64
+}
+
+pub fn TextMember.clone_member(m: TextMember) -> TextMember {
+    TextMember { client: m.client, mark: m.mark.clone(), seq: m.seq, seen: m.seen }
+}
+
+@derive(Eq, Show)
+pub struct TextLog {
+    pub lineage: str
+    pub first: u64
+    pub rows: Vec<TextRow>
+}
+
+@derive(Eq, Show)
+pub struct TextSnapshot {
+    pub lineage: str
+    pub counter: u64
+    pub clients: u64
+    pub text: str
+    pub runs: Vec<IdRun>
+}
+
+@derive(Eq, Show)
+pub struct TextOpened {
+    pub snapshot: TextSnapshot
+    pub client: u64
+    pub taken: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextEdited {
+    Applied { counter: u64, folded: bool, checkpointed: bool }
+    Resync
+}
+
+@derive(Eq, Show)
+pub struct TextReplacement {
+    pub old: str
+    pub new_text: str
+}
+
+@derive(Eq, Show)
+pub struct TextWritten {
+    pub counter: u64
+    pub text: str
+    pub lineage: str
+    pub folded: bool
+    pub checkpointed: bool
+    pub cursor: Option<TextCursor>
+}
+
+@derive(Eq, Show)
+pub struct TextRevision {
+    pub rev_counter: u64
+    pub author_mark: str
+    pub summary: str
+    pub byte_len: u64
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct TextSearchHit {
+    pub store_key: str
+    pub thing_id: str
+    pub text_key: str
+    pub body: str
+}
+
+// ============================================================================
+// Cursors (Hidden-Names Rule for Agents)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TextSelection {
+    pub anchor_bunch: Option<str>
+    pub anchor_counter: u64
+    pub head_bunch: Option<str>
+    pub head_counter: u64
+}
+
+pub fn TextSelection.clone_sel(s: TextSelection) -> TextSelection {
+    TextSelection {
+        anchor_bunch: match s.anchor_bunch {
+            .Some(b) => .Some(b.clone())
+            .None => .None
+        },
+        anchor_counter: s.anchor_counter,
+        head_bunch: match s.head_bunch {
+            .Some(b) => .Some(b.clone())
+            .None => .None
+        },
+        head_counter: s.head_counter,
+    }
+}
+
+@derive(Eq, Show)
+pub enum CursorOwner {
+    Person { name: str }
+    /// Agent cursor carries its `session` ONLY — never a display name (hidden-names rule).
+    Agent { session: str }
+}
+
+@derive(Eq, Show)
+pub struct TextCursor {
+    pub owner: CursorOwner
+    pub client: u64
+    pub lineage: str
+    pub selection: Option<TextSelection>
+    pub expires_at_ms: i64
+}
+
+priv fn last_written_selection(mutations: [TextMutation]) -> Option<TextSelection> {
+    if mutations.is_empty() { return .None }
+    let last = mutations[mutations.len() - 1u64]
+    match last {
+        .InsertNext { in_word: _, bunch_id, counter, text } => {
+            let clen = text_char_len(text)
+            .Some(TextSelection {
+                anchor_bunch: .Some(bunch_id.clone()),
+                anchor_counter: counter,
+                head_bunch: .Some(bunch_id.clone()),
+                head_counter: counter + clen,
+            })
+        }
+        .InsertNew { in_word: _, after_bunch, after_counter, bunch_id, counter, text } => {
+            let clen = text_char_len(text)
+            let head_c = if clen > 0u64 { counter + clen - 1u64 } else { counter }
+            .Some(TextSelection {
+                anchor_bunch: match after_bunch {
+                    .Some(b) => .Some(b.clone())
+                    .None => .None
+                },
+                anchor_counter: after_counter,
+                head_bunch: .Some(bunch_id.clone()),
+                head_counter: head_c,
+            })
+        }
+        .Delete { start_bunch, start_counter, end_bunch: _, end_counter: _, length: _ } => .Some(TextSelection {
+            anchor_bunch: .Some(start_bunch.clone()),
+            anchor_counter: start_counter,
+            head_bunch: .Some(start_bunch.clone()),
+            head_counter: start_counter,
+        })
+    }
+}
+
+// ============================================================================
+// Fold measurement & trigger
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct IdsMeasure {
+    pub present_runs: u64
+    pub deleted_runs: u64
+    pub saved_bytes: u64
+}
+
+pub fn measure_id_runs(runs: [IdRun]) -> IdsMeasure {
+    let present = 0u64
+    let deleted = 0u64
+    let bytes = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.deleted { deleted += 1u64 } else { present += 1u64 }
+        // Approximate compact JSON run cost: bunch id + start counter + count + delimiters.
+        bytes += r.bunch_id.len() + 12u64
+    }
+    IdsMeasure { present_runs: present, deleted_runs: deleted, saved_bytes: bytes }
+}
+
+pub fn is_fold_due(runs: [IdRun], text_len_chars: u64, fold_ids_beyond: u64) -> bool {
+    let m = measure_id_runs(runs)
+    m.deleted_runs > m.present_runs || m.saved_bytes > (text_len_chars / 4u64) + fold_ids_beyond
+}
+
+pub fn fold_runs(text: str) -> Vec<IdRun> {
+    if text.is_empty() { return [] }
+    [IdRun { bunch_id: "0.0", start_counter: 0u64, count: text_char_len(text), deleted: false }]
+}
+
+// ============================================================================
+// JSON serialization for SQLite WAL storage
+// ============================================================================
+
+priv fn encode_runs_json(runs: [IdRun]) -> str {
+    let items: Vec<std.json.Value> = Vec.with_capacity(runs.len())
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let ri: Vec<std.json.Value> = [
+            .Str { value: r.bunch_id.clone() },
+            json_from_i64(r.start_counter.to_i64()),
+            json_from_i64(r.count.to_i64()),
+            .Bool { value: r.deleted },
+        ]
+        items.push(.List { items: move ri.items })
+    }
+    let root: std.json.Value = .List { items: move items.items }
+    root.encode()
+}
+
+priv fn decode_runs_json(raw: str) -> Vec<IdRun> fails { ThingsError } {
+    if raw.trim().is_empty() { return [] }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "invalid runs JSON: $e" }
+    }
+    let .List { items } = parsed else {
+        fail .InvalidJson { msg: "runs JSON must be array" }
+    }
+    let out: Vec<IdRun> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .List { items: ri } = items[i] else {
+            fail .InvalidJson { msg: "IdRun must be array" }
+        }
+        if ri.len() != 4u64 {
+            fail .InvalidJson { msg: "IdRun must have 4 elements" }
+        }
+        let bunch_id = json_item_str(ri[0], "run.bunch")?
+        let start_counter = json_item_i64(ri[1], "run.start")?.to_u64()
+        let count = json_item_i64(ri[2], "run.count")?.to_u64()
+        let .Bool { value: deleted } = ri[3] else {
+            fail .InvalidJson { msg: "run.deleted must be bool" }
+        }
+        out.push(IdRun { bunch_id, start_counter, count, deleted })
+    }
+    out
+}
+
+priv fn encode_members_json(members: [TextMember]) -> str {
+    let items: Vec<std.json.Value> = Vec.with_capacity(members.len())
+    for i in 0..members.len() {
+        let m = members[i]
+        let mi: Vec<std.json.Value> = [
+            json_from_i64(m.client.to_i64()),
+            .Str { value: m.mark.clone() },
+            json_from_i64(m.seq.to_i64()),
+            json_from_i64(m.seen.to_i64()),
+        ]
+        items.push(.List { items: move mi.items })
+    }
+    let root: std.json.Value = .List { items: move items.items }
+    root.encode()
+}
+
+priv fn decode_members_json(raw: str) -> Vec<TextMember> fails { ThingsError } {
+    if raw.trim().is_empty() { return [] }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "invalid members JSON: $e" }
+    }
+    let .List { items } = parsed else {
+        fail .InvalidJson { msg: "members JSON must be array" }
+    }
+    let out: Vec<TextMember> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let .List { items: mi } = items[i] else {
+            fail .InvalidJson { msg: "TextMember must be array" }
+        }
+        if mi.len() != 4u64 {
+            fail .InvalidJson { msg: "TextMember must have 4 elements" }
+        }
+        out.push(TextMember {
+            client: json_item_i64(mi[0], "member.client")?.to_u64(),
+            mark: json_item_str(mi[1], "member.mark")?,
+            seq: json_item_i64(mi[2], "member.seq")?.to_u64(),
+            seen: json_item_i64(mi[3], "member.seen")?.to_u64(),
+        })
+    }
+    out
+}
+
+priv fn encode_rows_json(rows: [TextRow]) -> str {
+    let items: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        items.push(row_to_json(rows[i]))
+    }
+    let root: std.json.Value = .List { items: move items.items }
+    root.encode()
+}
+
+priv fn decode_rows_json(raw: str) -> Vec<TextRow> fails { ThingsError } {
+    if raw.trim().is_empty() { return [] }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "invalid rows JSON: $e" }
+    }
+    let .List { items } = parsed else {
+        fail .InvalidJson { msg: "rows JSON must be array" }
+    }
+    let out: Vec<TextRow> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(row_from_json(items[i])?)
+    }
+    out
+}
+
+// ============================================================================
+// Internal Owner State (rebuilt from SQLite WAL Snapshot + Log rows)
+// ============================================================================
+
+priv struct LoadedTextState {
+    pub lineage: str
+    pub counter: u64
+    pub clients: u64
+    pub text: str
+    pub runs: Vec<IdRun>
+    pub members: Vec<TextMember>
+    pub first: u64
+    pub rows: Vec<TextRow>
+    pub weight_bytes: u64
+    pub exists: bool
+    pub next_lineage_seq: u64
+}
+
+priv fn admit_member(mut members: Vec<TextMember>, client: u64, mark: str, seen: u64, max_members: u64) -> () {
+    if mark.is_empty() { return }
+    let found = for i in 0..members.len() {
+        if members[i].client == client {
+            members[i].mark = mark.clone()
+            members[i].seq = 0u64
+            members[i].seen = seen
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        members.push(TextMember { client, mark: mark.clone(), seq: 0u64, seen })
+    }
+    while members.len() > max_members {
+        let oldest_idx = 0u64
+        let oldest_seen = members[0].seen
+        for i in 1..members.len() {
+            if members[i].seen < oldest_seen {
+                oldest_seen = members[i].seen
+                oldest_idx = i
+            }
+        }
+        let next: Vec<TextMember> = Vec.with_capacity(members.len() - 1u64)
+        for i in 0..members.len() {
+            if i != oldest_idx {
+                next.push(TextMember.clone_member(members[i]))
+            }
+        }
+        members = move next
+    }
+}
+
+priv fn find_member_idx(members: [TextMember], client: u64) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].client == client { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_member(mut members: Vec<TextMember>, client: u64) -> bool {
+    let .Some(idx) = find_member_idx(members.view_of(), client) else { return false }
+    let next: Vec<TextMember> = Vec.with_capacity(members.len() - 1u64)
+    for i in 0..members.len() {
+        if i != idx {
+            next.push(TextMember.clone_member(members[i]))
+        }
+    }
+    members = move next
+    true
+}
+
+priv fn mint_lineage(store_key: str, seq: u64, now_ms: i64) -> str {
+    "lin-${base36_encode(now_ms.to_u64())}-${base36_encode(seq)}-${store_key.len()}"
+}
+
+// ============================================================================
+// SQLite WAL Schema & Persistence
+// ============================================================================
+
+/// Initializes the SQLite WAL tables and FTS5 index for Thing shared texts.
+pub fn init_roam_thing_text_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS roam_thing_text_snapshots (
+            store_key TEXT PRIMARY KEY,
+            lineage TEXT NOT NULL,
+            counter INTEGER NOT NULL,
+            clients INTEGER NOT NULL,
+            text_body TEXT NOT NULL,
+            runs_json TEXT NOT NULL,
+            members_json TEXT NOT NULL,
+            weight_bytes INTEGER NOT NULL,
+            next_lineage_seq INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_thing_text_logs (
+            store_key TEXT PRIMARY KEY,
+            lineage TEXT NOT NULL,
+            first_counter INTEGER NOT NULL,
+            rows_json TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_thing_text_keys (
+            thing_id TEXT NOT NULL,
+            key_name TEXT NOT NULL,
+            PRIMARY KEY (thing_id, key_name)
+        );
+        CREATE TABLE IF NOT EXISTS roam_thing_text_revisions (
+            store_key TEXT NOT NULL,
+            rev_counter INTEGER NOT NULL,
+            author_mark TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            byte_len INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (store_key, rev_counter)
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS roam_thing_text_fts USING fts5(
+            store_key UNINDEXED,
+            thing_id UNINDEXED,
+            text_key UNINDEXED,
+            body
+        );
+    "
+    match try db.exec(ddl) {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn validate_text_key(key: str) -> () fails { ThingsError } {
+    if key.len() > TEXT_KEY_MAX_LEN {
+        fail .InvalidInput { msg: "text key exceeds $TEXT_KEY_MAX_LEN bytes" }
+    }
+    if key.contains("\0") || key.contains("\n") || key.contains("\r") {
+        fail .InvalidInput { msg: "text key contains control characters" }
+    }
+}
+
+priv fn validate_text_bounds(
+    new_text: str,
+    old_char_len: u64,
+    cfg: ThingTextConfig
+) -> () fails { ThingsError } {
+    if !is_well_formed_text(new_text) {
+        fail .InvalidInput { msg: "textSplitsCharacter: text is not well-formed UTF-8 or contains surrogate" }
+    }
+    let new_chars = text_char_len(new_text)
+    if cfg.max_length is .Some(max_len) {
+        if new_chars > max_len && new_chars > old_char_len {
+            fail .InvalidInput { msg: "textTooLong: text length $new_chars exceeds max $max_len" }
+        }
+    }
+    if cfg.max_bytes is .Some(max_b) {
+        if new_text.len() > max_b {
+            fail .InvalidInput { msg: "textTooLong: text byte length ${new_text.len()} exceeds max $max_b" }
+        }
+    }
+}
+
+priv fn load_text_state(
+    db: marrow.cyto_sqlite.Db,
+    store_key: str
+) -> LoadedTextState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<LoadedTextState, ThingsError> = try {
+        let snap_found = false
+        let lineage = ""
+        let counter = 0u64
+        let clients = 0u64
+        let text = ""
+        let runs_json = ""
+        let members_json = ""
+        let weight_bytes = 0u64
+        let next_lin_seq = 1u64
+
+        let st_r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare(
+                "SELECT lineage, counter, clients, text_body, runs_json, members_json, weight_bytes, next_lineage_seq
+                 FROM roam_thing_text_snapshots WHERE store_key = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, store_key)?
+            if st.step()? == .Row {
+                snap_found = true
+                lineage = st.col_text(0)?
+                counter = st.col_i64(1).to_u64()
+                clients = st.col_i64(2).to_u64()
+                text = st.col_text(3)?
+                runs_json = st.col_text(4)?
+                members_json = st.col_text(5)?
+                weight_bytes = st.col_i64(6).to_u64()
+                next_lin_seq = st.col_i64(7).to_u64()
+            }
+        }
+        if st_r is .Err(e) { fail map_sql_err(e) }
+
+        if !snap_found {
+            LoadedTextState {
+                lineage: "",
+                counter: 0u64,
+                clients: 0u64,
+                text: "",
+                runs: [],
+                members: [],
+                first: 0u64,
+                rows: [],
+                weight_bytes: 0u64,
+                exists: false,
+                next_lineage_seq: 1u64,
+            }
+        } else {
+
+        let log_first = 0u64
+        let rows_json = ""
+        let log_r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare(
+                "SELECT first_counter, rows_json FROM roam_thing_text_logs WHERE store_key = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, store_key)?
+            if st.step()? == .Row {
+                log_first = st.col_i64(0).to_u64()
+                rows_json = st.col_text(1)?
+            }
+        }
+        if log_r is .Err(e) { fail map_sql_err(e) }
+
+        let runs = decode_runs_json(runs_json)?
+        let members = decode_members_json(members_json)?
+        let rows = decode_rows_json(rows_json)?
+
+        // Replay any log rows strictly after the snapshot counter (exact WAL recovery).
+        let snap_counter = counter
+        let cr = TextCrState { runs: move runs, text: move text }
+        for i in 0..rows.len() {
+            let r = rows[i]
+            if r.counter() <= snap_counter { continue }
+            match r {
+                .Edit { counter: rc, client, seq, mutations } => {
+                    for j in 0..mutations.len() {
+                        match apply_text_mutation(cr, mutations[j]) {
+                            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => { cr = move ns }
+                            .Dropped => {}
+                        }
+                    }
+                    if find_member_idx(members.view_of(), client) is .Some(mi) {
+                        members[mi].seq = seq
+                        members[mi].seen = rc
+                    }
+                    counter = rc
+                }
+                .Join { counter: rc, client, mark } => {
+                    admit_member(mut members, client, mark, rc, TEXT_KEEP_MEMBERS)
+                    if client > clients { clients = client }
+                    counter = rc
+                }
+                .Fold { counter: rc, lineage: new_lin } => {
+                    cr = TextCrState { runs: fold_runs(cr.text), text: cr.text.clone() }
+                    lineage = new_lin.clone()
+                    counter = rc
+                }
+                .Leave { counter: rc, client } => {
+                    let _ = remove_member(mut members, client)
+                    counter = rc
+                }
+            }
+        }
+
+        LoadedTextState {
+            lineage,
+            counter,
+            clients,
+            text: cr.text,
+            runs: cr.runs,
+            members,
+            first: log_first,
+            rows,
+            weight_bytes,
+            exists: true,
+            next_lineage_seq: next_lin_seq,
+        }
+        }
+    }
+    match res {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+priv fn save_text_state(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    st: LoadedTextState,
+    persist_snapshot: bool,
+    rev_entry: Option<(u64, str, str)>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let runs_json = if persist_snapshot { encode_runs_json(st.runs.view_of()) } else { "" }
+    let members_json = if persist_snapshot { encode_members_json(st.members.view_of()) } else { "" }
+    let rows_json = encode_rows_json(st.rows.view_of())
+
+    let sql_res = try {
+        db.begin_immediate()?
+        if !text_key.is_empty() {
+            let tk = db.prepare(
+                "INSERT OR IGNORE INTO roam_thing_text_keys (thing_id, key_name) VALUES (?1, ?2);"
+            )?
+            defer tk.finalize()
+            tk.bind_text(1, thing_id)?
+            tk.bind_text(2, text_key)?
+            let _ = tk.step()?
+        }
+        if persist_snapshot {
+            let sn = db.prepare(
+                "INSERT INTO roam_thing_text_snapshots
+                    (store_key, lineage, counter, clients, text_body, runs_json, members_json, weight_bytes, next_lineage_seq, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(store_key) DO UPDATE SET
+                    lineage = excluded.lineage,
+                    counter = excluded.counter,
+                    clients = excluded.clients,
+                    text_body = excluded.text_body,
+                    runs_json = excluded.runs_json,
+                    members_json = excluded.members_json,
+                    weight_bytes = excluded.weight_bytes,
+                    next_lineage_seq = excluded.next_lineage_seq,
+                    updated_at_ms = excluded.updated_at_ms;"
+            )?
+            defer sn.finalize()
+            sn.bind_text(1, store_key)?
+            sn.bind_text(2, st.lineage)?
+            sn.bind_i64(3, st.counter.to_i64())?
+            sn.bind_i64(4, st.clients.to_i64())?
+            sn.bind_text(5, st.text)?
+            sn.bind_text(6, runs_json)?
+            sn.bind_text(7, members_json)?
+            sn.bind_i64(8, st.weight_bytes.to_i64())?
+            sn.bind_i64(9, st.next_lineage_seq.to_i64())?
+            sn.bind_i64(10, now_ms)?
+            let _ = sn.step()?
+        } else {
+            let uw = db.prepare(
+                "UPDATE roam_thing_text_snapshots SET weight_bytes = ?1, next_lineage_seq = ?2, updated_at_ms = ?3
+                 WHERE store_key = ?4;"
+            )?
+            defer uw.finalize()
+            uw.bind_i64(1, st.weight_bytes.to_i64())?
+            uw.bind_i64(2, st.next_lineage_seq.to_i64())?
+            uw.bind_i64(3, now_ms)?
+            uw.bind_text(4, store_key)?
+            let _ = uw.step()?
+        }
+
+        let lg = db.prepare(
+            "INSERT INTO roam_thing_text_logs (store_key, lineage, first_counter, rows_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(store_key) DO UPDATE SET
+                lineage = excluded.lineage,
+                first_counter = excluded.first_counter,
+                rows_json = excluded.rows_json,
+                updated_at_ms = excluded.updated_at_ms;"
+        )?
+        defer lg.finalize()
+        lg.bind_text(1, store_key)?
+        lg.bind_text(2, st.lineage)?
+        lg.bind_i64(3, st.first.to_i64())?
+        lg.bind_text(4, rows_json)?
+        lg.bind_i64(5, now_ms)?
+        let _ = lg.step()?
+
+        if rev_entry is .Some((rc, author_mark, summary)) {
+            let rv = db.prepare(
+                "INSERT OR REPLACE INTO roam_thing_text_revisions
+                    (store_key, rev_counter, author_mark, summary, byte_len, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+            )?
+            defer rv.finalize()
+            rv.bind_text(1, store_key)?
+            rv.bind_i64(2, rc.to_i64())?
+            rv.bind_text(3, author_mark)?
+            rv.bind_text(4, summary)?
+            rv.bind_i64(5, st.text.len().to_i64())?
+            rv.bind_i64(6, now_ms)?
+            let _ = rv.step()?
+
+            let fd = db.prepare("DELETE FROM roam_thing_text_fts WHERE store_key = ?1;")?
+            defer fd.finalize()
+            fd.bind_text(1, store_key)?
+            let _ = fd.step()?
+
+            let fi = db.prepare(
+                "INSERT INTO roam_thing_text_fts (store_key, thing_id, text_key, body)
+                 VALUES (?1, ?2, ?3, ?4);"
+            )?
+            defer fi.finalize()
+            fi.bind_text(1, store_key)?
+            fi.bind_text(2, thing_id)?
+            fi.bind_text(3, text_key)?
+            fi.bind_text(4, st.text)?
+            let _ = fi.step()?
+        }
+
+        db.commit()?
+    }
+    match sql_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            db.rollback()
+            fail map_sql_err(e)
+        }
+    }
+}
+
+priv fn trim_rows_for_checkpoint(mut st: LoadedTextState, kept_limit: u64) -> () {
+    let keep = st.rows.len()
+    let kept_w = 0u64
+    while keep > 0u64 {
+        let rw = row_weight(st.rows[keep - 1u64])
+        if kept_w + rw > kept_limit { break }
+        kept_w += rw
+        keep -= 1u64
+    }
+    if keep > 0u64 {
+        let next_rows: Vec<TextRow> = Vec.with_capacity(st.rows.len() - keep)
+        for i in keep..st.rows.len() {
+            next_rows.push(TextRow.clone_row(st.rows[i]))
+        }
+        st.first += keep
+        st.rows = move next_rows
+    }
+    st.weight_bytes = kept_w
+}
+
+priv fn init_fresh_state(store_key: str, text: str, now_ms: i64) -> LoadedTextState {
+    let lin = mint_lineage(store_key, 1u64, now_ms)
+    let cr = TextCrState.of(text, "0.0")
+    LoadedTextState {
+        lineage: lin,
+        counter: 0u64,
+        clients: 0u64,
+        text: cr.text,
+        runs: cr.runs,
+        members: [],
+        first: 0u64,
+        rows: [],
+        weight_bytes: 0u64,
+        exists: true,
+        next_lineage_seq: 2u64,
+    }
+}
+
+// ============================================================================
+// Public SQLite WAL API
+// ============================================================================
+
+/// Gives a thing's text its initial content before any read/seed if nothing is stored yet.
+/// Returns `true` if initialized now, `false` if already stored (existing text is preserved).
+pub fn text_start(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    initial_text: str,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    validate_identifier("thing_id", thing_id)?
+    validate_text_key(text_key)?
+    validate_text_bounds(initial_text, 0u64, config)?
+    let store_key = text_stored_as(thing_id, text_key)
+    let existing = load_text_state(db, store_key)?
+    if existing.exists {
+        return false
+    }
+    let st = init_fresh_state(store_key, initial_text, now_ms)
+    save_text_state(db, thing_id, text_key, st, true, .Some((0u64, "server", "start")), now_ms)?
+    true
+}
+
+/// Opens a thing's text for `caller_key`, returning a snapshot, client number, and last
+/// committed `seq` (`taken`). Reopening with a matching `(requested_client, mark)` keeps the
+/// client number without appending a new `Join` row.
+pub fn text_open(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    requested_client: Option<u64>,
+    seed_text: str,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextOpened
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    validate_identifier("thing_id", thing_id)?
+    validate_text_key(text_key)?
+    let store_key = text_stored_as(thing_id, text_key)
+    let mark = text_mark_of(caller_key)?
+    let st = load_text_state(db, store_key)?
+    let was_new = !st.exists
+    if was_new {
+        validate_text_bounds(seed_text, 0u64, config)?
+        st = init_fresh_state(store_key, seed_text, now_ms)
+    }
+
+    if requested_client is .Some(rc) {
+        if find_member_idx(st.members.view_of(), rc) is .Some(mi) {
+            if st.members[mi].mark == mark {
+                let taken = st.members[mi].seq
+                if was_new {
+                    save_text_state(db, thing_id, text_key, st, true, .Some((0u64, "server", "seed")), now_ms)?
+                }
+                return TextOpened {
+                    snapshot: TextSnapshot {
+                        lineage: st.lineage,
+                        counter: st.counter,
+                        clients: st.clients,
+                        text: st.text,
+                        runs: st.runs,
+                    },
+                    client: rc,
+                    taken,
+                }
+            }
+        }
+    }
+
+    st.clients += 1u64
+    let new_client = st.clients
+    st.counter += 1u64
+    let join_counter = st.counter
+    admit_member(mut st.members, new_client, mark, join_counter, config.keep_members)
+    let row: TextRow = .Join { counter: join_counter, client: new_client, mark: mark.clone() }
+    st.weight_bytes += row_weight(row)
+    st.rows.push(move row)
+
+    let rev_opt: Option<(u64, str, str)> = if was_new {
+        .Some((0u64, "server", "seed"))
+    } else {
+        .None
+    }
+    // Persist snapshot on join so member list & client counter survive WAL reopen even before checkpoint.
+    save_text_state(db, thing_id, text_key, st, true, rev_opt, now_ms)?
+
+    TextOpened {
+        snapshot: TextSnapshot {
+            lineage: st.lineage,
+            counter: st.counter,
+            clients: st.clients,
+            text: st.text,
+            runs: st.runs,
+        },
+        client: new_client,
+        taken: 0u64,
+    }
+}
+
+/// Applies a client mutation batch in order, enforcing bunch ownership, caller mark binding,
+/// lineage match, idempotent retry (`seq <= member.seq`), `max_length` bounds, auto-checkpoint,
+/// and auto-fold.
+pub fn text_edit(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    lineage: str,
+    client: u64,
+    seq: u64,
+    mutations: [TextMutation],
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextEdited
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let cfg = config
+    if mutations.is_empty() {
+        fail .InvalidInput { msg: "text_edit requires at least one mutation" }
+    }
+    if seq == 0u64 {
+        fail .InvalidInput { msg: "text_edit seq must be >= 1" }
+    }
+    let prefix = client_bunch_prefix(client)
+    for i in 0..mutations.len() {
+        if !mutation_owns_ids(mutations[i], prefix) {
+            fail .InvalidInput { msg: "mutation makes ids outside client $client's bunches ($prefix)" }
+        }
+    }
+
+    let store_key = text_stored_as(thing_id, text_key)
+    let mark = text_mark_of(caller_key)?
+    let st = load_text_state(db, store_key)?
+    if !st.exists || st.lineage != lineage {
+        return .Resync
+    }
+    let .Some(mi) = find_member_idx(st.members.view_of(), client) else {
+        return .Resync
+    }
+    if st.members[mi].mark != mark {
+        return .Resync
+    }
+    if seq <= st.members[mi].seq {
+        return .Applied { counter: st.counter, folded: false, checkpointed: false }
+    }
+
+    let old_char_len = text_char_len(st.text)
+    let cr = TextCrState { runs: move st.runs, text: move st.text }
+    let applied_muts: Vec<TextMutation> = []
+    for i in 0..mutations.len() {
+        match apply_text_mutation(cr, mutations[i]) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cr = move ns
+                applied_muts.push(TextMutation.clone_mut(mutations[i]))
+            }
+            .Dropped => {}
+        }
+    }
+    validate_text_bounds(cr.text, old_char_len, cfg)?
+
+    st.runs = cr.runs
+    st.text = cr.text
+    st.counter += 1u64
+    let edit_counter = st.counter
+    st.members[mi].seq = seq
+    st.members[mi].seen = edit_counter
+
+    let row: TextRow = .Edit { counter: edit_counter, client, seq, mutations: move applied_muts }
+    st.weight_bytes += row_weight(row)
+    st.rows.push(move row)
+
+    let did_fold = is_fold_due(st.runs.view_of(), text_char_len(st.text), cfg.fold_ids_beyond)
+    let did_checkpoint = false
+    if did_fold {
+        let new_lin = mint_lineage(store_key, st.next_lineage_seq, now_ms)
+        st.next_lineage_seq += 1u64
+        st.counter += 1u64
+        let fold_row: TextRow = .Fold { counter: st.counter, lineage: new_lin.clone() }
+        st.lineage = new_lin
+        st.runs = fold_runs(st.text)
+        st.rows.push(move fold_row)
+        trim_rows_for_checkpoint(mut st, cfg.kept_after_checkpoint)
+        did_checkpoint = true
+    } else if st.weight_bytes >= (if cfg.checkpoint_at_least > st.text.len() { cfg.checkpoint_at_least } else { st.text.len() }) {
+        trim_rows_for_checkpoint(mut st, cfg.kept_after_checkpoint)
+        did_checkpoint = true
+    }
+
+    // Persist snapshot when checkpointed/folded or when members/text updated for fast reopen.
+    save_text_state(
+        db,
+        thing_id,
+        text_key,
+        st,
+        true,
+        .Some((edit_counter, mark, "edit seq=$seq")),
+        now_ms
+    )?
+    .Applied { counter: edit_counter, folded: did_fold, checkpointed: did_checkpoint }
+}
+
+priv fn stretch_to_mutations(
+    move cr: TextCrState,
+    from_char: u64,
+    to_char: u64,
+    insert_text: str,
+    bunch_id: str
+) -> (TextCrState, Vec<TextMutation>) fails { ThingsError } {
+    let made: Vec<TextMutation> = []
+    let cur = TextCrState.clone_state(cr)
+    if to_char > from_char {
+        let .Some(del_m) = delete_mutation_of(cur.runs.view_of(), from_char, to_char) else {
+            fail .InvalidInput { msg: "text: failed to build delete mutation" }
+        }
+        match apply_text_mutation(cur, del_m) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cur = move ns
+                made.push(move del_m)
+            }
+            .Dropped => fail .InvalidInput { msg: "text: delete mutation dropped" }
+        }
+    }
+    if !insert_text.is_empty() {
+        let after_opt: Option<ElementId> = if from_char == 0u64 {
+            .None
+        } else {
+            id_list_at(cur.runs.view_of(), from_char - 1u64)
+        }
+        let ins_m: TextMutation = .InsertNew {
+            in_word: false,
+            after_bunch: match after_opt {
+                .Some(a) => .Some(a.bunch_id.clone())
+                .None => .None
+            },
+            after_counter: match after_opt {
+                .Some(a) => a.counter
+                .None => 0u64
+            },
+            bunch_id: bunch_id.clone(),
+            counter: 0u64,
+            text: insert_text.clone(),
+        }
+        match apply_text_mutation(cur, ins_m) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cur = move ns
+                made.push(move ins_m)
+            }
+            .Dropped => fail .InvalidInput { msg: "text: insert mutation dropped" }
+        }
+    }
+    (cur, made)
+}
+
+priv fn commit_server_mutations(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    agent_session: Option<str>,
+    mut st: LoadedTextState,
+    move cr: TextCrState,
+    move made: Vec<TextMutation>,
+    old_char_len: u64,
+    summary: str,
+    cfg: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    validate_text_bounds(cr.text, old_char_len, cfg)?
+    let store_key = text_stored_as(thing_id, text_key)
+    let mark = text_mark_of(caller_key)?
+
+    // Server edits allocate a client number (no retry member entry).
+    st.clients += 1u64
+    let server_client = st.clients
+    st.counter += 1u64
+    let join_counter = st.counter
+    let join_row: TextRow = .Join { counter: join_counter, client: server_client, mark: "" }
+    st.weight_bytes += row_weight(join_row)
+    st.rows.push(move join_row)
+
+    let sel_opt = last_written_selection(made.view_of())
+    st.counter += 1u64
+    let edit_counter = st.counter
+    st.runs = cr.runs
+    st.text = cr.text
+    let edit_row: TextRow = .Edit { counter: edit_counter, client: server_client, seq: 1u64, mutations: move made }
+    st.weight_bytes += row_weight(edit_row)
+    st.rows.push(move edit_row)
+
+    let cursor_opt: Option<TextCursor> = match agent_session {
+        .Some(sess) => match sel_opt {
+            .Some(sel) => .Some(TextCursor {
+                owner: .Agent { session: sess.clone() },
+                client: server_client,
+                lineage: st.lineage.clone(),
+                selection: .Some(sel),
+                expires_at_ms: now_ms + TEXT_AGENT_CURSOR_MS,
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let did_fold = is_fold_due(st.runs.view_of(), text_char_len(st.text), cfg.fold_ids_beyond)
+    let did_checkpoint = false
+    if did_fold {
+        let new_lin = mint_lineage(store_key, st.next_lineage_seq, now_ms)
+        st.next_lineage_seq += 1u64
+        st.counter += 1u64
+        let fold_row: TextRow = .Fold { counter: st.counter, lineage: new_lin.clone() }
+        st.lineage = new_lin
+        st.runs = fold_runs(st.text)
+        st.rows.push(move fold_row)
+        trim_rows_for_checkpoint(mut st, cfg.kept_after_checkpoint)
+        did_checkpoint = true
+    } else if st.weight_bytes >= (if cfg.checkpoint_at_least > st.text.len() { cfg.checkpoint_at_least } else { st.text.len() }) {
+        trim_rows_for_checkpoint(mut st, cfg.kept_after_checkpoint)
+        did_checkpoint = true
+    }
+
+    save_text_state(db, thing_id, text_key, st, true, .Some((edit_counter, mark, summary.clone())), now_ms)?
+    TextWritten {
+        counter: edit_counter,
+        text: st.text.clone(),
+        lineage: st.lineage.clone(),
+        folded: did_fold,
+        checkpointed: did_checkpoint,
+        cursor: cursor_opt,
+    }
+}
+
+/// Applies exact unique-match replacements sequentially (as an agent/server edit).
+/// Fails atomically without writing anything on `textNotFound`, `textNotUnique`,
+/// `textSplitsCharacter`, or `textTooLong`. Emits an `Agent` cursor only when
+/// `agent_session` is `.Some(...)`.
+pub fn text_replace(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    agent_session: Option<str>,
+    edits: [TextReplacement],
+    seed_text: str,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let cfg = config
+    validate_identifier("thing_id", thing_id)?
+    validate_text_key(text_key)?
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        st = init_fresh_state(store_key, seed_text, now_ms)
+    }
+    let old_char_len = text_char_len(st.text)
+    let cr = TextCrState { runs: clone_runs(st.runs.view_of()), text: st.text.clone() }
+    let made: Vec<TextMutation> = []
+    let next_client = st.clients + 1u64
+    let bunch_idx = 0u64
+
+    for i in 0..edits.len() {
+        let ed = edits[i]
+        if ed.old.is_empty() {
+            fail .InvalidInput { msg: "textNotFound: replacement old text must not be empty" }
+        }
+        if !is_well_formed_text(ed.new_text) {
+            fail .InvalidInput { msg: "textSplitsCharacter: replacement new text is invalid" }
+        }
+        let .Ok(pos) = try cr.text.find(ed.old) else {
+            fail .InvalidInput { msg: "textNotFound: replacement old text not found" }
+        }
+        if (try cr.text.find_from(ed.old, pos + 1u64)).is_ok() {
+            fail .InvalidInput { msg: "textNotUnique: replacement old text occurs more than once" }
+        }
+        let .Some(from_c) = byte_to_char(cr.text, pos) else {
+            fail .InvalidInput { msg: "textSplitsCharacter: replacement start splits character" }
+        }
+        let .Some(to_c) = byte_to_char(cr.text, pos + ed.old.len()) else {
+            fail .InvalidInput { msg: "textSplitsCharacter: replacement end splits character" }
+        }
+        let b_id = "${base36_encode(next_client)}.${base36_encode(bunch_idx)}"
+        bunch_idx += 1u64
+        let (next_cr, step_muts) = stretch_to_mutations(move cr, from_c, to_c, ed.new_text, b_id)?
+        cr = move next_cr
+        for j in 0..step_muts.len() {
+            made.push(TextMutation.clone_mut(step_muts[j]))
+        }
+    }
+
+    commit_server_mutations(
+        db,
+        thing_id,
+        text_key,
+        caller_key,
+        agent_session,
+        mut st,
+        move cr,
+        move made,
+        old_char_len,
+        "replace (${edits.len()} edits)",
+        cfg,
+        now_ms
+    )?
+}
+
+/// Replaces the document text. Without `base_opt`, replaces only the single differing stretch.
+/// With `base_opt` (an outside change computed against `base`), maps the `base -> next_text`
+/// diff onto the current text so concurrent typing is preserved!
+pub fn text_set_text(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    agent_session: Option<str>,
+    next_text: str,
+    base_opt: Option<str>,
+    seed_text: str,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let cfg = config
+    validate_identifier("thing_id", thing_id)?
+    validate_text_key(text_key)?
+    if !is_well_formed_text(next_text) {
+        fail .InvalidInput { msg: "textSplitsCharacter: next_text is invalid" }
+    }
+    if base_opt is .Some(b) {
+        if !is_well_formed_text(b) {
+            fail .InvalidInput { msg: "textSplitsCharacter: base text is invalid" }
+        }
+    }
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        st = init_fresh_state(store_key, seed_text, now_ms)
+    }
+    let old_char_len = text_char_len(st.text)
+    let cr = TextCrState { runs: clone_runs(st.runs.view_of()), text: st.text.clone() }
+    let next_client = st.clients + 1u64
+    let b_id = "${base36_encode(next_client)}.0"
+
+    let (from_c, to_c, ins_text): (u64, u64, str) = match base_opt {
+        .None => {
+            let (hc, tc) = common_stretch_chars(cr.text, next_text)
+            let cl_a = text_char_len(cr.text)
+            let cl_b = text_char_len(next_text)
+            let end_a = if tc <= cl_a { cl_a - tc } else { hc }
+            let end_b = if tc <= cl_b { cl_b - tc } else { hc }
+            (hc, end_a, slice_chars(next_text, hc, end_b))
+        }
+        .Some(base) => {
+            // 3-way merge of (base -> next_text) over (base -> current):
+            let (w_head, w_tail) = common_stretch_chars(base, next_text)
+            let base_len = text_char_len(base)
+            let next_len = text_char_len(next_text)
+            let w_from = w_head
+            let w_to = if w_tail <= base_len { base_len - w_tail } else { w_head }
+            let w_ins = slice_chars(next_text, w_head, if w_tail <= next_len { next_len - w_tail } else { w_head })
+
+            let (c_head, c_tail) = common_stretch_chars(base, cr.text)
+            let cur_len = text_char_len(cr.text)
+            let c_from = c_head
+            let c_to = if c_tail <= base_len { base_len - c_tail } else { c_head }
+            let c_delta = (cur_len.to_i64() - base_len.to_i64())
+
+            // Map wanted stretch [w_from, w_to) through current change [c_from, c_to):
+            let map_pos_start = if w_from <= c_from {
+                w_from
+            } else if w_from >= c_to {
+                let shifted = w_from.to_i64() + c_delta
+                if shifted < 0i64 { 0u64 } else { shifted.to_u64() }
+            } else {
+                c_from + (cur_len - c_tail - c_head)
+            }
+            let map_pos_end = if w_to <= c_from {
+                w_to
+            } else if w_to >= c_to {
+                let shifted = w_to.to_i64() + c_delta
+                if shifted < 0i64 { 0u64 } else { shifted.to_u64() }
+            } else {
+                c_from + (cur_len - c_tail - c_head)
+            }
+            let safe_end = if map_pos_end < map_pos_start { map_pos_start } else { map_pos_end }
+            (map_pos_start, safe_end, w_ins)
+        }
+    }
+
+    let (next_cr, made) = stretch_to_mutations(move cr, from_c, to_c, ins_text, b_id)?
+    commit_server_mutations(
+        db,
+        thing_id,
+        text_key,
+        caller_key,
+        agent_session,
+        mut st,
+        move next_cr,
+        move made,
+        old_char_len,
+        "set_text",
+        cfg,
+        now_ms
+    )?
+}
+
+/// Reads the current text and counter, initializing from `seed_text` if never stored.
+pub fn text_read(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    seed_text: str,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cfg = config
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        validate_text_bounds(seed_text, 0u64, cfg)?
+        let fresh = init_fresh_state(store_key, seed_text, now_ms)
+        save_text_state(db, thing_id, text_key, fresh, true, .Some((0u64, "server", "seed")), now_ms)?
+        return TextWritten {
+            counter: fresh.counter,
+            text: fresh.text,
+            lineage: fresh.lineage,
+            folded: false,
+            checkpointed: false,
+            cursor: .None,
+        }
+    }
+    TextWritten {
+        counter: st.counter,
+        text: st.text,
+        lineage: st.lineage,
+        folded: false,
+        checkpointed: false,
+        cursor: .None,
+    }
+}
+
+priv fn clone_cursor_owner(co: CursorOwner) -> CursorOwner {
+    match co {
+        .Person { name } => .Person { name: name.clone() }
+        .Agent { session } => .Agent { session: session.clone() }
+    }
+}
+
+/// Updates a client's cursor selection or leaves cleanly when `selection` is `.None`.
+/// Returns the cursor event to broadcast (or `.None` if caller doesn't own the client
+/// or lineage has moved).
+pub fn text_select(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    owner: Option<CursorOwner>,
+    lineage: str,
+    client: u64,
+    selection: Option<TextSelection>,
+    now_ms: i64
+) -> Option<TextCursor>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let mark = text_mark_of(caller_key)?
+    let st = load_text_state(db, store_key)?
+    if !st.exists { return .None }
+    let .Some(mi) = find_member_idx(st.members.view_of(), client) else { return .None }
+    if st.members[mi].mark != mark { return .None }
+
+    match selection {
+        .Some(sel) => {
+            if st.lineage != lineage { return .None }
+            match owner {
+                .Some(co) => .Some(TextCursor {
+                    owner: clone_cursor_owner(co),
+                    client,
+                    lineage: lineage.clone(),
+                    selection: .Some(TextSelection.clone_sel(sel)),
+                    expires_at_ms: now_ms + TEXT_CURSOR_GONE_MS,
+                })
+                .None => .None
+            }
+        }
+        .None => {
+            let _ = remove_member(mut st.members, client)
+            st.counter += 1u64
+            let leave_row: TextRow = .Leave { counter: st.counter, client }
+            st.weight_bytes += row_weight(leave_row)
+            st.rows.push(move leave_row)
+            save_text_state(db, thing_id, text_key, st, true, .None, now_ms)?
+            match owner {
+                .Some(co) => .Some(TextCursor {
+                    owner: clone_cursor_owner(co),
+                    client,
+                    lineage: lineage.clone(),
+                    selection: .None,
+                    expires_at_ms: now_ms,
+                })
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Quotes each anchor against the current text. Fails with `"textMoved"` when an anchor
+/// comes from a lineage the text has already folded away from.
+pub fn text_quote(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    anchors: [TextAnchor]
+) -> Vec<TextQuote>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        fail .NotFound { entity: "thing_text", id: store_key }
+    }
+    let out: Vec<TextQuote> = Vec.with_capacity(anchors.len())
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        if a.lineage != st.lineage {
+            fail .InvalidInput { msg: "textMoved: anchor lineage ${a.lineage} != current ${st.lineage}" }
+        }
+        match place_of_anchor(st.runs.view_of(), a) {
+            .Lost => fail .InvalidInput { msg: "anchor names ids the text does not have" }
+            .Deleted => out.push(.Deleted)
+            .Range { from_char, to_char } => out.push(.Text {
+                from_char,
+                to_char,
+                text: slice_chars(st.text, from_char, to_char),
+            })
+        }
+    }
+    out
+}
+
+/// Reads 1-indexed inclusive line range `[start_line, end_line]` from the stored text.
+pub fn text_read_line_range(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    start_line: u64,
+    end_line: u64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if start_line == 0u64 || end_line < start_line {
+        fail .InvalidInput { msg: "invalid line range $start_line..=$end_line" }
+    }
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        fail .NotFound { entity: "thing_text", id: store_key }
+    }
+    let lines = st.text.split("\n")
+    let out: Vec<str> = []
+    for i in (start_line - 1u64)..end_line {
+        if i >= lines.len() { break }
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Replaces 1-indexed inclusive line range `[start_line, end_line]` with optimistic `expected_counter`.
+pub fn text_edit_line_range(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    start_line: u64,
+    end_line: u64,
+    replacement: str,
+    expected_counter: Option<u64>,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let cfg = config
+    if start_line == 0u64 || end_line < start_line {
+        fail .InvalidInput { msg: "invalid line range $start_line..=$end_line" }
+    }
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        fail .NotFound { entity: "thing_text", id: store_key }
+    }
+    if expected_counter is .Some(ec) {
+        if st.counter != ec {
+            fail .ConcurrencyConflict { entity: "thing_text", id: store_key }
+        }
+    }
+    let lines = st.text.split("\n")
+    if start_line > lines.len() {
+        fail .InvalidInput { msg: "start_line $start_line out of bounds (lines=${lines.len()})" }
+    }
+    let clamped_end = if end_line > lines.len() { lines.len() } else { end_line }
+    let next_lines: Vec<str> = []
+    for i in 0..(start_line - 1u64) {
+        next_lines.push(lines[i].clone())
+    }
+    next_lines.push(replacement.clone())
+    for i in clamped_end..lines.len() {
+        next_lines.push(lines[i].clone())
+    }
+    let next_text = std.text.join(next_lines, "\n")
+    text_set_text(db, thing_id, text_key, caller_key, .None, next_text, .None, "", cfg, now_ms)?
+}
+
+/// Replaces byte range `[start_byte, end_byte)` with optimistic `expected_counter`, rejecting
+/// mid-character UTF-8 splits.
+pub fn text_edit_byte_range(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    caller_key: str,
+    start_byte: u64,
+    end_byte: u64,
+    replacement: str,
+    expected_counter: Option<u64>,
+    config: ThingTextConfig,
+    now_ms: i64
+) -> TextWritten
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let cfg = config
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists {
+        fail .NotFound { entity: "thing_text", id: store_key }
+    }
+    if expected_counter is .Some(ec) {
+        if st.counter != ec {
+            fail .ConcurrencyConflict { entity: "thing_text", id: store_key }
+        }
+    }
+    if end_byte < start_byte || end_byte > st.text.len() {
+        fail .InvalidInput { msg: "byte range $start_byte..$end_byte out of bounds (len=${st.text.len()})" }
+    }
+    if !st.text.is_char_boundary(start_byte) || !st.text.is_char_boundary(end_byte) {
+        fail .InvalidInput { msg: "textSplitsCharacter: byte range splits UTF-8 codepoint" }
+    }
+    let next_text = st.text[0..start_byte].clone()
+    next_text.push(replacement)
+    next_text.push(st.text[end_byte..st.text.len()].clone())
+    text_set_text(db, thing_id, text_key, caller_key, .None, next_text, .None, "", cfg, now_ms)?
+}
+
+/// Returns the current persisted `TextLog` window (`lineage`, `first`, `rows`).
+pub fn text_get_log(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str
+) -> Option<TextLog>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let st = load_text_state(db, store_key)?
+    if !st.exists { return .None }
+    .Some(TextLog { lineage: st.lineage, first: st.first, rows: st.rows })
+}
+
+/// Returns `true` if a snapshot currently exists in SQLite WAL for `(thing_id, text_key)`.
+pub fn text_exists(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let res: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT 1 FROM roam_thing_text_snapshots WHERE store_key = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, store_key)?
+        st.step()? == .Row
+    }
+    match res {
+        .Ok(b) => b
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Lists all tracked keyed text keys for `thing_id` (excluding `""`).
+pub fn text_list_keys(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT key_name FROM roam_thing_text_keys WHERE thing_id = ?1 ORDER BY key_name ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        let out: Vec<str> = []
+        while st.step()? == .Row {
+            out.push(st.col_text(0)?)
+        }
+        out
+    }
+    match res {
+        .Ok(ks) => ks
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Lists revision history entries newest-first (`rev_counter DESC`).
+pub fn text_list_revisions(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    text_key: str,
+    limit: u64
+) -> Vec<TextRevision>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let store_key = text_stored_as(thing_id, text_key)
+    let res: Result<Vec<TextRevision>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT rev_counter, author_mark, summary, byte_len, created_at_ms
+             FROM roam_thing_text_revisions
+             WHERE store_key = ?1
+             ORDER BY rev_counter DESC
+             LIMIT ?2;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, store_key)?
+        st.bind_i64(2, limit.to_i64())?
+        let out: Vec<TextRevision> = []
+        while st.step()? == .Row {
+            out.push(TextRevision {
+                rev_counter: st.col_i64(0).to_u64(),
+                author_mark: st.col_text(1)?,
+                summary: st.col_text(2)?,
+                byte_len: st.col_i64(3).to_u64(),
+                created_at_ms: st.col_i64(4),
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(revs) => revs
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Full-text searches stored thing texts (and keyed texts) via SQLite FTS5.
+pub fn text_search(
+    db: marrow.cyto_sqlite.Db,
+    raw_query: str,
+    thing_id_filter: Option<str>,
+    limit: u64
+) -> Vec<TextSearchHit>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let expr = build_fts5_match_expr(raw_query)
+    if expr.is_empty() { return [] }
+    let res: Result<Vec<TextSearchHit>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT store_key, thing_id, text_key, body
+             FROM roam_thing_text_fts
+             WHERE roam_thing_text_fts MATCH ?1
+             ORDER BY rank
+             LIMIT ?2;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, expr)?
+        st.bind_i64(2, limit.to_i64())?
+        let out: Vec<TextSearchHit> = []
+        while st.step()? == .Row {
+            let tid = st.col_text(1)?
+            if thing_id_filter is .Some(want) {
+                if tid != want { continue }
+            }
+            out.push(TextSearchHit {
+                store_key: st.col_text(0)?,
+                thing_id: tid,
+                text_key: st.col_text(2)?,
+                body: st.col_text(3)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(hits) => hits
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Retires either one keyed text (`key_opt = .Some(k)`) or the thing's own text AND every
+/// tracked keyed text (`key_opt = .None`). Safe to repeat (idempotent).
+pub fn text_retire(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    key_opt: Option<str>
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let targets: Vec<str> = match key_opt {
+        .Some(k) => [k.clone()]
+        .None => {
+            let ks = text_list_keys(db, thing_id)?
+            let all: Vec<str> = [""]
+            for i in 0..ks.len() {
+                all.push(ks[i].clone())
+            }
+            all
+        }
+    }
+
+    let sql_res = try {
+        db.begin_immediate()?
+        for i in 0..targets.len() {
+            let sk = text_stored_as(thing_id, targets[i])
+            let d1 = db.prepare("DELETE FROM roam_thing_text_snapshots WHERE store_key = ?1;")?
+            defer d1.finalize()
+            d1.bind_text(1, sk)?
+            let _ = d1.step()?
+
+            let d2 = db.prepare("DELETE FROM roam_thing_text_logs WHERE store_key = ?1;")?
+            defer d2.finalize()
+            d2.bind_text(1, sk)?
+            let _ = d2.step()?
+
+            let d3 = db.prepare("DELETE FROM roam_thing_text_revisions WHERE store_key = ?1;")?
+            defer d3.finalize()
+            d3.bind_text(1, sk)?
+            let _ = d3.step()?
+
+            let d4 = db.prepare("DELETE FROM roam_thing_text_fts WHERE store_key = ?1;")?
+            defer d4.finalize()
+            d4.bind_text(1, sk)?
+            let _ = d4.step()?
+        }
+        match key_opt {
+            .None => {
+                let dk = db.prepare("DELETE FROM roam_thing_text_keys WHERE thing_id = ?1;")?
+                defer dk.finalize()
+                dk.bind_text(1, thing_id)?
+                let _ = dk.step()?
+            }
+            .Some(k) => {
+                let dk = db.prepare("DELETE FROM roam_thing_text_keys WHERE thing_id = ?1 AND key_name = ?2;")?
+                defer dk.finalize()
+                dk.bind_text(1, thing_id)?
+                dk.bind_text(2, k)?
+                let _ = dk.step()?
+            }
+        }
+        db.commit()?
+    }
+    match sql_res {
+        .Ok(_) => targets.len()
+        .Err(e) => {
+            db.rollback()
+            fail map_sql_err(e)
+        }
+    }
+}
+
+// ============================================================================
+// Pure Client Session State Machine (committed vs shown, pending, close, cursors)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TextPendingBatch {
+    pub seq: u64
+    pub mutations: Vec<TextMutation>
+}
+
+@derive(Eq, Show)
+pub struct TextClientSession {
+    pub lineage: str
+    pub client: u64
+    pub next_seq: u64
+    pub next_bunch: u64
+    pub committed: TextCrState
+    pub shown: TextCrState
+    pub pending: Vec<TextPendingBatch>
+    pub cursors: Vec<TextCursor>
+    pub reopen_in_flight: bool
+    pub closed: bool
+    pub follower_calls: u64
+}
+
+pub fn TextClientSession.open(opened: TextOpened) -> TextClientSession {
+    let cr = TextCrState {
+        runs: clone_runs(opened.snapshot.runs.view_of()),
+        text: opened.snapshot.text.clone(),
+    }
+    TextClientSession {
+        lineage: opened.snapshot.lineage.clone(),
+        client: opened.client,
+        next_seq: opened.taken + 1u64,
+        next_bunch: 0u64,
+        committed: TextCrState.clone_state(cr),
+        shown: cr,
+        pending: [],
+        cursors: [],
+        reopen_in_flight: false,
+        closed: false,
+        follower_calls: 0u64,
+    }
+}
+
+pub fn TextClientSession.has_pending(s: TextClientSession) -> bool {
+    !s.pending.is_empty()
+}
+
+pub fn TextClientSession.anchor(s: TextClientSession, from_char: u64, to_char: u64) -> Option<TextAnchor> {
+    anchor_of(s.shown.runs.view_of(), s.lineage, from_char, to_char)
+}
+
+pub fn TextClientSession.range_of(s: TextClientSession, anchor: TextAnchor) -> AnchorRange {
+    if anchor.lineage != s.lineage { return .Lost }
+    match place_of_anchor(s.shown.runs.view_of(), anchor) {
+        .Lost => .Lost
+        .Deleted => .Deleted
+        .Range { from_char, to_char } => .Range {
+            from_char,
+            to_char,
+            anchor: TextAnchor.clone_anchor(anchor),
+        }
+    }
+}
+
+pub fn TextClientSession.committed_range_of(s: TextClientSession, anchor: TextAnchor) -> AnchorRange {
+    if anchor.lineage != s.lineage { return .Lost }
+    match place_of_anchor(s.committed.runs.view_of(), anchor) {
+        .Lost => .Lost
+        .Deleted => .Deleted
+        .Range { from_char, to_char } => .Range {
+            from_char,
+            to_char,
+            anchor: TextAnchor.clone_anchor(anchor),
+        }
+    }
+}
+
+/// Applies a local edit optimistically to `shown` while leaving `committed` untouched until
+/// the owner acknowledges the row.
+pub fn TextClientSession.queue_edit(mut s: TextClientSession, from_char: u64, to_char: u64, insert_text: str) -> Option<u64> {
+    if s.closed { return .None }
+    let b_id = "${base36_encode(s.client)}.${base36_encode(s.next_bunch)}"
+    s.next_bunch += 1u64
+    let muts: Vec<TextMutation> = []
+    let cur = TextCrState.clone_state(s.shown)
+    if to_char > from_char {
+        let .Some(del_m) = delete_mutation_of(cur.runs.view_of(), from_char, to_char) else { return .None }
+        match apply_text_mutation(cur, del_m) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cur = move ns
+                muts.push(move del_m)
+            }
+            .Dropped => return .None
+        }
+    }
+    if !insert_text.is_empty() {
+        let after_opt: Option<ElementId> = if from_char == 0u64 {
+            .None
+        } else {
+            id_list_at(cur.runs.view_of(), from_char - 1u64)
+        }
+        let ins_m: TextMutation = .InsertNew {
+            in_word: false,
+            after_bunch: match after_opt {
+                .Some(a) => .Some(a.bunch_id.clone())
+                .None => .None
+            },
+            after_counter: match after_opt {
+                .Some(a) => a.counter
+                .None => 0u64
+            },
+            bunch_id: b_id,
+            counter: 0u64,
+            text: insert_text.clone(),
+        }
+        match apply_text_mutation(cur, ins_m) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cur = move ns
+                muts.push(move ins_m)
+            }
+            .Dropped => return .None
+        }
+    }
+    if muts.is_empty() { return .None }
+    let seq = s.next_seq
+    s.next_seq += 1u64
+    s.shown = cur
+    s.pending.push(TextPendingBatch { seq, mutations: move muts })
+    s.follower_calls += 1u64
+    .Some(seq)
+}
+
+/// Rolls back a rejected pending batch, restoring `shown` from `committed` + remaining pending.
+pub fn TextClientSession.reject_pending(mut s: TextClientSession, seq: u64) -> () {
+    if s.closed { return }
+    let kept: Vec<TextPendingBatch> = []
+    for i in 0..s.pending.len() {
+        if s.pending[i].seq != seq {
+            let ms: Vec<TextMutation> = []
+            for j in 0..s.pending[i].mutations.len() {
+                ms.push(TextMutation.clone_mut(s.pending[i].mutations[j]))
+            }
+            kept.push(TextPendingBatch { seq: s.pending[i].seq, mutations: move ms })
+        }
+    }
+    s.pending = move kept
+    let next_shown = TextCrState.clone_state(s.committed)
+    for i in 0..s.pending.len() {
+        for j in 0..s.pending[i].mutations.len() {
+            match apply_text_mutation(next_shown, s.pending[i].mutations[j]) {
+                .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => { next_shown = move ns }
+                .Dropped => {}
+            }
+        }
+    }
+    s.shown = next_shown
+    s.follower_calls += 1u64
+}
+
+/// Acknowledges a snapshot/row from the owner, updating `committed` and replaying pending edits.
+pub fn TextClientSession.apply_snapshot(mut s: TextClientSession, snap: TextSnapshot) -> () {
+    if s.closed { return }
+    s.lineage = snap.lineage.clone()
+    s.committed = TextCrState { runs: clone_runs(snap.runs.view_of()), text: snap.text.clone() }
+    let next_shown = TextCrState.clone_state(s.committed)
+    for i in 0..s.pending.len() {
+        for j in 0..s.pending[i].mutations.len() {
+            match apply_text_mutation(next_shown, s.pending[i].mutations[j]) {
+                .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => { next_shown = move ns }
+                .Dropped => {}
+            }
+        }
+    }
+    s.shown = next_shown
+    s.reopen_in_flight = false
+    s.follower_calls += 1u64
+}
+
+/// Acknowledges an own batch committed on the owner and clears it from `pending`.
+pub fn TextClientSession.ack_pending(mut s: TextClientSession, seq: u64, snap: TextSnapshot) -> () {
+    if s.closed { return }
+    let kept: Vec<TextPendingBatch> = []
+    for i in 0..s.pending.len() {
+        if s.pending[i].seq > seq {
+            let ms: Vec<TextMutation> = []
+            for j in 0..s.pending[i].mutations.len() {
+                ms.push(TextMutation.clone_mut(s.pending[i].mutations[j]))
+            }
+            kept.push(TextPendingBatch { seq: s.pending[i].seq, mutations: move ms })
+        }
+    }
+    s.pending = move kept
+    s.apply_snapshot(snap)
+}
+
+/// Begins a single-flight reopen (returns `false` if one is already in flight or session closed).
+pub fn TextClientSession.begin_reopen(mut s: TextClientSession) -> bool {
+    if s.closed || s.reopen_in_flight { return false }
+    s.reopen_in_flight = true
+    true
+}
+
+priv fn clone_cursor(c: TextCursor) -> TextCursor {
+    TextCursor {
+        owner: match c.owner {
+            .Person { name } => .Person { name: name.clone() }
+            .Agent { session } => .Agent { session: session.clone() }
+        },
+        client: c.client,
+        lineage: c.lineage.clone(),
+        selection: match c.selection {
+            .Some(sel) => .Some(TextSelection.clone_sel(sel))
+            .None => .None
+        },
+        expires_at_ms: c.expires_at_ms,
+    }
+}
+
+/// Records an incoming cursor, pruning any already-expired cursors using `now_ms`.
+/// No-ops once closed (zero callbacks after close).
+pub fn TextClientSession.on_cursor(mut s: TextClientSession, cursor: TextCursor, now_ms: i64) -> i64 {
+    if s.closed { return 0i64 }
+    let kept: Vec<TextCursor> = []
+    for i in 0..s.cursors.len() {
+        let c = s.cursors[i]
+        if c.client == cursor.client { continue }
+        if c.expires_at_ms > now_ms {
+            kept.push(clone_cursor(c))
+        }
+    }
+    if cursor.selection.is_some() && cursor.expires_at_ms > now_ms {
+        kept.push(clone_cursor(cursor))
+    }
+    s.cursors = move kept
+    s.follower_calls += 1u64
+    // Return earliest non-negative remaining fade delay (never negative!).
+    if s.cursors.is_empty() { return 0i64 }
+    let min_rem = cursor_remaining_ms(s.cursors[0].expires_at_ms, now_ms)
+    for i in 1..s.cursors.len() {
+        let rem = cursor_remaining_ms(s.cursors[i].expires_at_ms, now_ms)
+        if rem < min_rem { min_rem = rem }
+    }
+    min_rem
+}
+
+/// Drops expired cursors at `now_ms`.
+pub fn TextClientSession.expire_cursors(mut s: TextClientSession, now_ms: i64) -> u64 {
+    if s.closed { return 0u64 }
+    let kept: Vec<TextCursor> = []
+    let dropped = 0u64
+    for i in 0..s.cursors.len() {
+        if s.cursors[i].expires_at_ms > now_ms {
+            kept.push(clone_cursor(s.cursors[i]))
+        } else {
+            dropped += 1u64
+        }
+    }
+    s.cursors = move kept
+    if dropped > 0u64 {
+        s.follower_calls += 1u64
+    }
+    dropped
+}
+
+/// Closes the session, suppressing all subsequent cursor/follower notifications and clearing state.
+pub fn TextClientSession.close(mut s: TextClientSession) -> () {
+    s.closed = true
+    s.reopen_in_flight = false
+    s.cursors = []
+    s.pending = []
+}

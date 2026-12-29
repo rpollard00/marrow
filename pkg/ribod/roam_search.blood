@@ -1,0 +1,586 @@
+/// Pure-Blood port of `apps/roam/plugins/search/` (`message-query.ts`, `history-query.ts`,
+/// `database.ts`, `session-search.test.ts`): CJK tokenization & gap tokens, safe FTS5
+/// query builders, snippet highlighting, scope filtering, authorization-before-limit ranking,
+/// and cursor/generation-fenced index semantics.
+namespace marrow.ribod
+
+pub const SEARCH_TOKEN_BREAK: str = "\u{001f}"
+pub const SEARCH_GAP_TOKEN: str = "\u{e000}gap\u{e000}"
+
+@derive(Eq, Show)
+pub struct SearchBookmark {
+    pub generation: u64
+    pub through: u64
+}
+
+@derive(Eq, Show)
+pub struct IndexedMessageRecord {
+    pub entry: u64
+    pub role: str
+    pub message_at: i64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct SearchBatch {
+    pub session: str
+    pub conversation: u64
+    pub generation: u64
+    pub after: u64
+    pub through: u64
+    pub messages: Vec<IndexedMessageRecord>
+}
+
+@derive(Eq, Show)
+pub enum SearchScope {
+    All
+    Session { session: str }
+    Conversation { session: str, conversation: u64 }
+    Role { role: str }
+}
+
+@derive(Eq, Show)
+pub struct SearchHighlightSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub session: str
+    pub conversation: u64
+    pub entry: u64
+    pub role: str
+    pub message_at: i64
+    pub snippet: str
+    pub highlights: Vec<SearchHighlightSpan>
+    pub score: i64
+}
+
+@derive(Eq, Show)
+pub enum SearchIndexError {
+    OutOfRange { message: str }
+    InvalidTrim { message: str }
+}
+
+pub fn is_cjk_char(c: u32) -> bool {
+    // Han, Hiragana, Katakana, Hangul, CJK Unified Extensions, and long vowel marks.
+    if (c >= 0x4E00u32 && c <= 0x9FFFu32) || (c >= 0x3400u32 && c <= 0x4DBFu32) {
+        return true
+    }
+    if (c >= 0x3040u32 && c <= 0x309Fu32) || (c >= 0x30A0u32 && c <= 0x30FFu32) {
+        return true
+    }
+    if c >= 0xAC00u32 && c <= 0xD7AFu32 {
+        return true
+    }
+    c == 0x30FCu32 || c == 0xFF70u32
+}
+
+fn is_search_letter_or_num(c: u32) -> bool {
+    if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) {
+        return true
+    }
+    if c >= 192u32 && c <= 687u32 {
+        return true
+    }
+    is_cjk_char(c)
+}
+
+fn is_search_history_word_char(c: u32) -> bool {
+    if is_search_letter_or_num(c) || c == 95u32 {
+        return true
+    }
+    // Combining marks and private-use chars (for GAP_TOKEN).
+    if (c >= 0x0300u32 && c <= 0x036Fu32) || (c >= 0xE000u32 && c <= 0xF8FFu32) {
+        return true
+    }
+    false
+}
+
+/// Inserts FTS5 token breaks beside CJK characters and `SEARCH_GAP_TOKEN` at real punctuation gaps between CJK chars.
+pub fn split_cjk(text: str) -> str {
+    let chars: Vec<u32> = []
+    let has_cjk = false
+    let it = text.chars()
+    for c in it {
+        let cu = c + 0u32
+        if is_cjk_char(cu) {
+            has_cjk = true
+        }
+        chars.push(cu)
+    }
+    if !has_cjk {
+        return text.clone()
+    }
+    let out = ""
+    let n = chars.len()
+    for i in 0..n {
+        let c = chars[i]
+        out.push_char(std.text.Char(c))
+        if i + 1u64 >= n {
+            continue
+        }
+        let next = chars[i + 1u64]
+        let cur_cjk = is_cjk_char(c)
+        let next_cjk = is_cjk_char(next)
+        if cur_cjk && !is_search_letter_or_num(next) {
+            // Look ahead to check if another CJK char follows across non-word gap.
+            let j = i + 1u64
+            let saw_cjk_after_gap = false
+            while j < n && !is_search_letter_or_num(chars[j]) {
+                j += 1u64
+            }
+            if j < n && is_cjk_char(chars[j]) {
+                saw_cjk_after_gap = true
+            }
+            if saw_cjk_after_gap {
+                out.push(SEARCH_TOKEN_BREAK)
+                out.push(SEARCH_GAP_TOKEN)
+            }
+        } else if (cur_cjk && is_search_letter_or_num(next)) || (is_search_letter_or_num(c) && next_cjk) {
+            out.push(SEARCH_TOKEN_BREAK)
+        }
+    }
+    out
+}
+
+/// Replaces NUL with space and splits query into non-whitespace terms (UTF-8 safe).
+pub fn message_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let cur = ""
+    let it = query.chars()
+    for c in it {
+        let cu = c + 0u32
+        if cu == 0u32 || cu == 32u32 || cu == 9u32 || cu == 10u32 || cu == 13u32 {
+            if !cur.is_empty() {
+                terms.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push_char(c)
+        }
+    }
+    if !cur.is_empty() {
+        terms.push(cur)
+    }
+    terms
+}
+
+/// Builds a safe FTS5 MATCH expression requiring every term as a quoted phrase.
+pub fn message_match(query: str) -> Option<str> {
+    let terms = message_terms(query)
+    if terms.is_empty() {
+        return .None
+    }
+    let out = ""
+    for i in 0..terms.len() {
+        if i > 0u64 {
+            out.push(" AND ")
+        }
+        let split = split_cjk(terms[i]).replace("\"", "\"\"")
+        out.push("\"$split\"")
+    }
+    .Some(out)
+}
+
+fn extract_history_words(raw: str) -> Vec<str> {
+    let split = split_cjk(raw)
+    let words: Vec<str> = []
+    let cur = ""
+    let it = split.chars()
+    for c in it {
+        if is_search_history_word_char(c) {
+            cur.push_char(c)
+        } else if !cur.is_empty() {
+            words.push(cur.clone())
+            cur = ""
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur)
+    }
+    words
+}
+
+/// Converts history keywords into safe FTS5 phrases (supports `"quoted phrase"` and unquoted trailing `*`).
+pub fn history_match(query: str) -> Option<str> {
+    let terms: Vec<str> = []
+    let i = 0u64
+    let n = query.len()
+    while i < n {
+        while i < n {
+            let b = query.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let quoted = false
+        let raw = ""
+        if query.byte(i) == 34u8 {
+            let start = i + 1u64
+            let close_pos: Option<u64> = .None
+            let j = start
+            while j < n {
+                if query.byte(j) == 34u8 {
+                    close_pos = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if close_pos is .Some(end) {
+                quoted = true
+                raw = query[start..end]
+                i = end + 1u64
+            } else {
+                // Unclosed quote: treat rest as a bare token starting after quote.
+                let start2 = i
+                while i < n {
+                    let b = query.byte(i)
+                    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                        break
+                    }
+                    i += 1u64
+                }
+                raw = query[start2..i]
+            }
+        } else {
+            let start = i
+            while i < n {
+                let b = query.byte(i)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    break
+                }
+                i += 1u64
+            }
+            raw = query[start..i]
+        }
+        let is_prefix = !quoted && raw.ends_with("*")
+        let body = if is_prefix { raw[0u64..raw.len() - 1u64] } else { raw }
+        let words = extract_history_words(body)
+        if !words.is_empty() {
+            let joined = std.text.join(words, " ")
+            let suffix = if is_prefix { "*" } else { "" }
+            terms.push("\"$joined\"$suffix")
+        }
+    }
+    if terms.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(terms, " AND "))
+}
+
+fn find_folded_span(haystack: str, needle: str, from: u64) -> Option<SearchHighlightSpan> {
+    if needle.is_empty() || from >= haystack.len() {
+        return .None
+    }
+    let h_low = fold_mention_name(haystack)
+    let n_low = fold_mention_name(needle)
+    if from >= h_low.len() || n_low.is_empty() {
+        return .None
+    }
+    let pos = h_low.find_from(n_low, from) catch { NotFound => return .None }
+    .Some(SearchHighlightSpan { start: pos, end: pos + n_low.len() })
+}
+
+/// Builds a bounded snippet around the first match along with highlight spans for matched query terms.
+pub fn highlight_search_snippet(text: str, query: str, max_len: u64) -> (str, Vec<SearchHighlightSpan>) {
+    let terms = message_terms(query)
+    if terms.is_empty() {
+        let clip = if max_len > 0u64 && text.len() > max_len {
+            let safe = text.floor_char_boundary(max_len)
+            text[0u64..safe].clone()
+        } else {
+            text.clone()
+        }
+        return (clip, [])
+    }
+    let first_match: Option<u64> = .None
+    for i in 0..terms.len() {
+        if find_folded_span(text, terms[i], 0u64) is .Some(sp) {
+            if first_match is .Some(cur) {
+                if sp.start < cur {
+                    first_match = .Some(sp.start)
+                }
+            } else {
+                first_match = .Some(sp.start)
+            }
+        }
+    }
+    let snippet = text.clone()
+    if max_len > 0u64 && text.len() > max_len {
+        let anchor = first_match ?? 0u64
+        let half = max_len / 2u64
+        let raw_start = if anchor > half { anchor - half } else { 0u64 }
+        let start = text.floor_char_boundary(raw_start)
+        let raw_end = if start + max_len < text.len() { start + max_len } else { text.len() }
+        let end = text.floor_char_boundary(raw_end)
+        snippet = text[start..end].clone()
+    }
+    let spans: Vec<SearchHighlightSpan> = []
+    for i in 0..terms.len() {
+        let clean = terms[i].replace("\"", "")
+        if clean.is_empty() {
+            continue
+        }
+        let cursor = 0u64
+        while cursor < snippet.len() {
+            let .Some(sp) = find_folded_span(snippet, clean, cursor) else { break }
+            spans.push(sp.clone())
+            cursor = if sp.end > cursor { sp.end } else { cursor + 1u64 }
+        }
+    }
+    (snippet, spans)
+}
+
+fn score_message_text(text: str, query: str) -> i64 {
+    let terms = message_terms(query)
+    if terms.is_empty() {
+        return 0
+    }
+    let low = fold_mention_name(text)
+    let total: i64 = 0
+    for i in 0..terms.len() {
+        let term = fold_mention_name(terms[i].replace("\"", ""))
+        if term.is_empty() {
+            continue
+        }
+        let count: i64 = 0
+        let cursor = 0u64
+        while cursor < low.len() {
+            let pos = low.find_from(term, cursor) catch { NotFound => break }
+            count += 1
+            cursor = pos + term.len()
+        }
+        if count == 0 {
+            return 0
+        }
+        total += 10 + count
+    }
+    total
+}
+
+fn scope_allows(scope: SearchScope, session: str, conversation: u64, role: str) -> bool {
+    match scope {
+        .All => true
+        .Session { session: s } => session == s
+        .Conversation { session: s, conversation: c } => session == s && conversation == c
+        .Role { role: r } => role == r
+    }
+}
+
+struct StoredSearchRow {
+    session: str
+    conversation: u64
+    entry: u64
+    role: str
+    message_at: i64
+    text: str
+}
+
+/// Pure in-memory model matching `SearchDatabase` cursor/generation/authorization semantics.
+pub struct SearchIndexModel {
+    pub default_generation: u64
+    pub next_generation: u64
+    pub repaired_generations: Map<str, u64>
+    pub cursors: Map<str, u64>
+    pub deleted_sessions: Set<str>
+    pub messages: Vec<StoredSearchRow>
+}
+
+pub fn SearchIndexModel.new() -> SearchIndexModel {
+    SearchIndexModel {
+        default_generation: 1u64,
+        next_generation: 2u64,
+        repaired_generations: Map.new(),
+        cursors: Map.new(),
+        deleted_sessions: Set.new(),
+        messages: [],
+    }
+}
+
+fn cursor_key(session: str, conversation: u64) -> str {
+    "$session:$conversation"
+}
+
+pub fn SearchIndexModel.bookmark(
+    idx: SearchIndexModel,
+    session: str,
+    conversation: u64,
+) -> Option<SearchBookmark> {
+    if idx.deleted_sessions.contains(session) {
+        return .None
+    }
+    let ck = cursor_key(session, conversation)
+    let gen = idx.repaired_generations.get_cloned(ck) ?? idx.default_generation
+    let through = idx.cursors.get_cloned(ck) ?? 0u64
+    .Some(SearchBookmark { generation: gen, through })
+}
+
+pub fn SearchIndexModel.index(
+    mut idx: SearchIndexModel,
+    batch: SearchBatch,
+) -> Result<Option<SearchBookmark>, SearchIndexError> {
+    let .Some(current) = idx.bookmark(batch.session, batch.conversation) else {
+        return .Ok(.None)
+    }
+    if batch.generation != current.generation {
+        return .Ok(.None)
+    }
+    if batch.through < batch.after {
+        return .Err(.OutOfRange { message: "search: through must be >= after" })
+    }
+    for i in 0..batch.messages.len() {
+        let eid = batch.messages[i].entry
+        if eid <= batch.after || eid > batch.through {
+            return .Err(.OutOfRange { message: "search: messages must be within the indexed range" })
+        }
+    }
+    if batch.after > current.through || batch.through <= current.through {
+        return .Ok(.Some(current))
+    }
+    for i in 0..batch.messages.len() {
+        let m = batch.messages[i]
+        if m.entry > current.through {
+            idx.messages.push(StoredSearchRow {
+                session: batch.session.clone(),
+                conversation: batch.conversation,
+                entry: m.entry,
+                role: m.role.clone(),
+                message_at: m.message_at,
+                text: m.text.clone(),
+            })
+        }
+    }
+    let ck = cursor_key(batch.session, batch.conversation)
+    idx.cursors.insert(ck, batch.through)
+    .Ok(.Some(SearchBookmark { generation: current.generation, through: batch.through }))
+}
+
+pub fn SearchIndexModel.trim(
+    mut idx: SearchIndexModel,
+    session: str,
+    conversation: u64,
+    bookmark: SearchBookmark,
+    through: u64,
+) -> Result<Option<SearchBookmark>, SearchIndexError> {
+    let .Some(current) = idx.bookmark(session, conversation) else {
+        return .Ok(.None)
+    }
+    if current.generation != bookmark.generation || current.through != bookmark.through {
+        return .Ok(.None)
+    }
+    if through >= current.through {
+        return .Err(.InvalidTrim { message: "search: the trim must move the bookmark back" })
+    }
+    let kept: Vec<StoredSearchRow> = []
+    for i in 0..idx.messages.len() {
+        let m = idx.messages[i]
+        if m.session == session && m.conversation == conversation && m.entry > through {
+            continue
+        }
+        kept.push(m.clone())
+    }
+    idx.messages = kept
+    let ck = cursor_key(session, conversation)
+    idx.cursors.insert(ck.clone(), through)
+    let new_gen = idx.next_generation
+    idx.next_generation += 1u64
+    idx.repaired_generations.insert(ck, new_gen)
+    .Ok(.Some(SearchBookmark { generation: new_gen, through }))
+}
+
+pub fn SearchIndexModel.delete_session(mut idx: SearchIndexModel, session: str) {
+    let _ = idx.deleted_sessions.insert(session.clone())
+    let kept: Vec<StoredSearchRow> = []
+    for i in 0..idx.messages.len() {
+        if idx.messages[i].session != session {
+            kept.push(idx.messages[i].clone())
+        }
+    }
+    idx.messages = kept
+}
+
+fn compare_search_hit(a: SearchHit, b: SearchHit) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.message_at > b.message_at {
+        return .Less
+    }
+    if a.message_at < b.message_at {
+        return .Greater
+    }
+    if a.entry > b.entry {
+        return .Less
+    }
+    if a.entry < b.entry {
+        return .Greater
+    }
+    .Equal
+}
+
+pub fn SearchIndexModel.matching_sessions(idx: SearchIndexModel, query: str) -> Vec<str> {
+    if message_match(query).is_none() {
+        return []
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..idx.messages.len() {
+        let m = idx.messages[i]
+        if score_message_text(m.text, query) > 0 && seen.insert(m.session.clone()) {
+            out.push(m.session.clone())
+        }
+    }
+    out
+}
+
+/// Filters hits by `allowed_sessions` and `scope` BEFORE applying `limit`, so hidden hits never hide visible ones.
+pub fn SearchIndexModel.visible_matches(
+    idx: SearchIndexModel,
+    query: str,
+    allowed_sessions: Set<str>,
+    scope: SearchScope,
+    limit: u64,
+) -> Vec<SearchHit> {
+    if message_match(query).is_none() || allowed_sessions.len() == 0u64 || limit == 0u64 {
+        return []
+    }
+    let hits: Vec<SearchHit> = []
+    for i in 0..idx.messages.len() {
+        let m = idx.messages[i]
+        if !allowed_sessions.contains(m.session) {
+            continue
+        }
+        if !scope_allows(scope, m.session, m.conversation, m.role) {
+            continue
+        }
+        let score = score_message_text(m.text, query)
+        if score > 0 {
+            let (snippet, highlights) = highlight_search_snippet(m.text, query, 160u64)
+            hits.push(SearchHit {
+                session: m.session.clone(),
+                conversation: m.conversation,
+                entry: m.entry,
+                role: m.role.clone(),
+                message_at: m.message_at,
+                snippet,
+                highlights,
+                score,
+            })
+        }
+    }
+    hits.sort_by { a, b => compare_search_hit(a, b) }
+    if hits.len() <= limit {
+        return hits
+    }
+    hits.slice(0u64, limit)
+}
