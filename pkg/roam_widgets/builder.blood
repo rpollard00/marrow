@@ -1,0 +1,706 @@
+/// Agent self-repair widget build controller & zero-flicker hot-swap state machine:
+/// - Runs `blood check --json` and parses structured Blood 0.0.25 diagnostics for agent self-repair
+/// - Runs `blood build --dev` to produce widget worker binaries
+/// - Manages zero-flicker hot-swap keeping the current widget frame active until the new worker
+///   publishes `seq >= 1` (and cleanly rolling back if the new worker fails beforehand)
+namespace bloodpie.roam_widgets
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticSeverity {
+    Error
+    Warning
+    Note
+}
+
+@derive(Eq, Show)
+pub struct BuildDiagnostic {
+    pub severity: DiagnosticSeverity
+    pub stage: str
+    pub code: str
+    pub message: str
+    pub symbol: Option<str>
+    pub file: Option<str>
+    pub line: u32
+    pub column: u32
+    pub snippet: str
+    pub raw: str
+}
+
+@derive(Eq, Show)
+pub struct CheckReport {
+    pub ok: bool
+    pub stage: str
+    pub error: Option<str>
+    pub diagnostics: Vec<BuildDiagnostic>
+}
+
+// ---------------------------------------------------------------------------
+// Blood `0.0.25` `blood check --json` Diagnostic Parser
+// ---------------------------------------------------------------------------
+
+priv fn cursor_field(obj: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    (try obj.field(name)).ok()
+}
+
+priv fn cursor_str(c: std.json.Cursor) -> Option<str> {
+    let ds = bloodpie.core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn cursor_bool(c: std.json.Cursor) -> Option<bool> {
+    (try c.as_bool()).ok()
+}
+
+priv fn cursor_u64(c: std.json.Cursor) -> Option<u64> {
+    (try c.as_u64()).ok()
+}
+
+priv fn parse_u32_decimal(s: str) -> u32 {
+    let t = s.trim()
+    if t.is_empty() { return 0u32 }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    match parsed {
+        .Some(v) => v.to_u32()
+        .None => 0u32
+    }
+}
+
+priv fn parse_file_line_col(loc: str) -> (Option<str>, u32, u32) {
+    // Expected forms: "lib.blood:2:23", "pkg/w/widget.blood:14:9 (expr 0)"
+    let clean = match try loc.find(" ") {
+        .Ok(sp) => loc[0..sp].clone()
+        .Err(_) => loc.clone()
+    }
+    let parts = clean.split(":")
+    if parts.len() >= 3u64 {
+        let col = parse_u32_decimal(parts[parts.len() - 1u64])
+        let line = parse_u32_decimal(parts[parts.len() - 2u64])
+        let file_parts: Vec<str> = []
+        for i in 0..(parts.len() - 2u64) {
+            file_parts.push(parts[i].clone())
+        }
+        let file = std.text.join(file_parts, ":")
+        return (if file.is_empty() { .None } else { .Some(file) }, line, col)
+    }
+    if parts.len() == 2u64 {
+        let line = parse_u32_decimal(parts[1])
+        let file = parts[0].trim()
+        return (if file.is_empty() { .None } else { .Some(file) }, line, 0u32)
+    }
+    (.None, 0u32, 0u32)
+}
+
+/// Parses a Blood `0.0.25` string diagnostic such as:
+/// `"[check] rejected type_mismatch: expected `u64`, found `str` (tmp_err.bad) at lib.blood:2:23 (expr 0)\n --> lib.blood:2:23\n  |\n2 | pub fn bad() -> u64 { \"nope\" }"`
+pub fn parse_diagnostic_text(raw: str) -> BuildDiagnostic {
+    let lines = raw.lines()
+    let header = if lines.is_empty() { raw.clone() } else { lines[0].clone() }
+
+    let stage = "check"
+    let rest = header.trim()
+    if rest.starts_with("[") {
+        if (try rest.find("]")) is .Ok(end_br) {
+            stage = rest[1..end_br].clone()
+            rest = rest[(end_br + 1u64)..rest.len()].clone().trim()
+        }
+    }
+
+    let severity = if rest.starts_with("warning") {
+        DiagnosticSeverity.Warning
+    } else if rest.starts_with("note") {
+        DiagnosticSeverity.Note
+    } else {
+        DiagnosticSeverity.Error
+    }
+
+    if rest.starts_with("rejected ") {
+        rest = rest[9..rest.len()].clone().trim()
+    }
+
+    let code = "diagnostic"
+    let msg_body = rest.clone()
+    if (try rest.find(": ")) is .Ok(colon_idx) {
+        let cand = rest[0..colon_idx].clone().trim()
+        if !cand.is_empty() && !cand.contains(" ") {
+            code = cand
+            msg_body = rest[(colon_idx + 2u64)..rest.len()].clone().trim()
+        }
+    }
+
+    let file: Option<str> = .None
+    let line_num: u32 = 0u32
+    let col_num: u32 = 0u32
+    let symbol: Option<str> = .None
+    let message = msg_body.clone()
+
+    if (try msg_body.find(" at ")) is .Ok(at_idx) {
+        let before_at = msg_body[0..at_idx].clone().trim()
+        let after_at = msg_body[(at_idx + 4u64)..msg_body.len()].clone().trim()
+        let (f, l, c) = parse_file_line_col(after_at)
+        file = f
+        line_num = l
+        col_num = c
+        message = before_at.clone()
+
+        // Extract trailing `(pkg.sym)` if present
+        if before_at.ends_with(")") {
+            let open_pos: Option<u64> = .None
+            for i in 0..before_at.len() {
+                if before_at.byte(i) == '(' {
+                    open_pos = .Some(i)
+                }
+            }
+            if open_pos is .Some(lp) && lp + 1u64 < before_at.len() - 1u64 {
+                symbol = .Some(before_at[(lp + 1u64)..(before_at.len() - 1u64)].clone())
+                message = before_at[0..lp].clone().trim()
+            }
+        }
+    }
+
+    // Fallback location from ` --> file:line:col` line and capture source snippet
+    let snippet = ""
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        let trimmed = ln.trim()
+        if trimmed.starts_with("--> ") {
+            if file is .None {
+                let (f, l, c) = parse_file_line_col(trimmed[4..trimmed.len()].clone())
+                file = f
+                line_num = l
+                col_num = c
+            }
+        } else if trimmed.contains("| ") && !trimmed.starts_with("|") {
+            snippet = trimmed
+        }
+    }
+
+    BuildDiagnostic {
+        severity
+        stage
+        code
+        message
+        symbol
+        file
+        line: line_num
+        column: col_num
+        snippet
+        raw: raw.clone()
+    }
+}
+
+priv fn parse_diagnostic_item(item: std.json.Cursor) -> Option<BuildDiagnostic> {
+    if cursor_str(item) is .Some(text) {
+        return .Some(parse_diagnostic_text(text))
+    }
+    // Also support structured JSON diagnostic objects `{ code, message, file, line, column, severity }`
+    let msg = match cursor_field(item, "message") {
+        .Some(c) => cursor_str(c) ?? ""
+        .None => return .None
+    }
+    let code = match cursor_field(item, "code") {
+        .Some(c) => cursor_str(c) ?? "diagnostic"
+        .None => "diagnostic"
+    }
+    let stage = match cursor_field(item, "stage") {
+        .Some(c) => cursor_str(c) ?? "check"
+        .None => "check"
+    }
+    let file: Option<str> = match cursor_field(item, "file") {
+        .Some(c) => cursor_str(c)
+        .None => .None
+    }
+    let symbol: Option<str> = match cursor_field(item, "symbol") {
+        .Some(c) => cursor_str(c)
+        .None => .None
+    }
+    let line = match cursor_field(item, "line") {
+        .Some(c) => (cursor_u64(c) ?? 0u64).to_u32()
+        .None => 0u32
+    }
+    let column = match cursor_field(item, "column") {
+        .Some(c) => (cursor_u64(c) ?? 0u64).to_u32()
+        .None => 0u32
+    }
+    let sev_str = match cursor_field(item, "severity") {
+        .Some(c) => cursor_str(c) ?? "error"
+        .None => "error"
+    }
+    let severity = if sev_str == "warning" {
+        DiagnosticSeverity.Warning
+    } else if sev_str == "note" {
+        DiagnosticSeverity.Note
+    } else {
+        DiagnosticSeverity.Error
+    }
+    .Some(BuildDiagnostic {
+        severity
+        stage
+        code
+        message: msg.clone()
+        symbol
+        file
+        line
+        column
+        snippet: ""
+        raw: msg
+    })
+}
+
+/// Parses `blood check --json` stdout/stderr payload into a structured `CheckReport`.
+pub fn parse_check_json(raw_json: str) -> CheckReport {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return CheckReport {
+            ok: false
+            stage: "check"
+            error: .Some("empty blood check --json output")
+            diagnostics: []
+        }
+    }
+    // Locate first JSON object line in case non-JSON warnings precede it
+    let json_slice = match try trimmed.find("{") {
+        .Ok(pos) => trimmed[pos..trimmed.len()].clone()
+        .Err(_) => {
+            return CheckReport {
+                ok: false
+                stage: "check"
+                error: .Some(trimmed)
+                diagnostics: []
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(json_slice)
+    let root = std.json.Cursor.new(bytes)
+
+    let ok = match cursor_field(root, "ok") {
+        .Some(c) => cursor_bool(c) ?? false
+        .None => false
+    }
+    let stage = match cursor_field(root, "stage") {
+        .Some(c) => cursor_str(c) ?? "check"
+        .None => "check"
+    }
+    let top_err: Option<str> = match cursor_field(root, "error") {
+        .Some(c) => cursor_str(c)
+        .None => .None
+    }
+
+    let diags: Vec<BuildDiagnostic> = []
+    if cursor_field(root, "diagnostics") is .Some(arr) {
+        let iter = arr
+        loop {
+            let next_res = try iter.next_elem()
+            match next_res {
+                .Ok(.Some(item)) => {
+                    if parse_diagnostic_item(item) is .Some(d) {
+                        diags.push(d)
+                    }
+                }
+                _ => break
+            }
+        }
+    }
+
+    CheckReport { ok, stage, error: top_err, diagnostics: diags }
+}
+
+/// Formats structured diagnostics into a deterministic, concise agent self-repair prompt.
+pub fn format_repair_prompt(report: CheckReport) -> str {
+    if report.ok {
+        return "blood check passed with 0 diagnostics."
+    }
+    let out = "Widget `blood check` failed; repair the following diagnostics:\n"
+    if report.error is .Some(err) {
+        out.push("- [error] $err\n")
+    }
+    for i in 0..report.diagnostics.len() {
+        let d = report.diagnostics[i]
+        let loc = match d.file {
+            .Some(f) => "$f:${d.line}:${d.column}"
+            .None => "<unknown>"
+        }
+        let sym = match d.symbol {
+            .Some(s) => " ($s)"
+            .None => ""
+        }
+        out.push("${i + 1u64}. [${d.code}] ${d.message}$sym at $loc\n")
+        if !d.snippet.is_empty() {
+            out.push("   source: ${d.snippet}\n")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Flicker Hot-Swap State Machine
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct WorkerSlot {
+    pub id: u64
+    pub build_gen: u64
+    pub binary_path: str
+    pub published_seq: u64
+}
+
+@derive(Eq, Show)
+pub enum SwapPhase {
+    Empty
+    StartingInitial { pending: WorkerSlot }
+    Active { current: WorkerSlot }
+    Swapping { current: WorkerSlot, pending: WorkerSlot }
+}
+
+@derive(Eq, Show)
+pub enum SwapAction {
+    WaitingInitial { pending_id: u64 }
+    ActivateInitial { new_active_id: u64 }
+    InitialFailed { failed_id: u64, reason: str }
+    KeepCurrent { active_id: u64 }
+    CommitSwap { new_active_id: u64, retire_old_id: u64 }
+    RollbackPending { keep_active_id: u64, kill_pending_id: u64, reason: str }
+}
+
+pub struct HotSwapController {
+    pub phase: SwapPhase
+    pub retired_workers: Vec<u64>
+    pub swap_count: u64
+    pub rollback_count: u64
+}
+
+pub fn HotSwapController.new() -> HotSwapController {
+    HotSwapController {
+        phase: .Empty
+        retired_workers: []
+        swap_count: 0u64
+        rollback_count: 0u64
+    }
+}
+
+/// Returns the currently visible worker id whose `memfd` frame the host should composite.
+/// Never switches to a pending worker until that pending worker publishes `seq >= 1`.
+pub fn HotSwapController.visible_worker_id(ctrl: HotSwapController) -> Option<u64> {
+    match ctrl.phase {
+        .Empty => .None
+        .StartingInitial { .. } => .None
+        .Active { current } => .Some(current.id)
+        .Swapping { current, .. } => .Some(current.id)
+    }
+}
+
+pub fn HotSwapController.begin_swap(mut ctrl: HotSwapController, new_worker: WorkerSlot) -> SwapAction {
+    let prev = std.mem.replace(mut ctrl.phase, .Empty)
+    match move prev {
+        .Empty => {
+            if new_worker.published_seq >= 1u64 {
+                let nid = new_worker.id
+                ctrl.phase = .Active { current: new_worker.clone() }
+                .ActivateInitial { new_active_id: nid }
+            } else {
+                let pid = new_worker.id
+                ctrl.phase = .StartingInitial { pending: new_worker.clone() }
+                .WaitingInitial { pending_id: pid }
+            }
+        }
+        .StartingInitial { pending } => {
+            ctrl.retired_workers.push(pending.id)
+            if new_worker.published_seq >= 1u64 {
+                let nid = new_worker.id
+                ctrl.phase = .Active { current: new_worker.clone() }
+                .ActivateInitial { new_active_id: nid }
+            } else {
+                let pid = new_worker.id
+                ctrl.phase = .StartingInitial { pending: new_worker.clone() }
+                .WaitingInitial { pending_id: pid }
+            }
+        }
+        .Active { current } => {
+            if new_worker.published_seq >= 1u64 {
+                let old_id = current.id
+                let new_id = new_worker.id
+                ctrl.retired_workers.push(old_id)
+                ctrl.swap_count += 1u64
+                ctrl.phase = .Active { current: new_worker.clone() }
+                .CommitSwap { new_active_id: new_id, retire_old_id: old_id }
+            } else {
+                let cur_id = current.id
+                ctrl.phase = .Swapping { current, pending: new_worker.clone() }
+                .KeepCurrent { active_id: cur_id }
+            }
+        }
+        .Swapping { current, pending } => {
+            // Supersede previous unready pending worker while keeping `current` continuously visible
+            ctrl.retired_workers.push(pending.id)
+            if new_worker.published_seq >= 1u64 {
+                let old_id = current.id
+                let new_id = new_worker.id
+                ctrl.retired_workers.push(old_id)
+                ctrl.swap_count += 1u64
+                ctrl.phase = .Active { current: new_worker.clone() }
+                .CommitSwap { new_active_id: new_id, retire_old_id: old_id }
+            } else {
+                let cur_id = current.id
+                ctrl.phase = .Swapping { current, pending: new_worker.clone() }
+                .KeepCurrent { active_id: cur_id }
+            }
+        }
+    }
+}
+
+pub fn HotSwapController.observe_seq(mut ctrl: HotSwapController, worker_id: u64, seq: u64) -> SwapAction {
+    let prev = std.mem.replace(mut ctrl.phase, .Empty)
+    match move prev {
+        .Empty => .WaitingInitial { pending_id: worker_id }
+        .StartingInitial { pending } => {
+            if pending.id == worker_id && seq >= 1u64 {
+                let nid = pending.id
+                let ready = WorkerSlot {
+                    id: pending.id
+                    build_gen: pending.build_gen
+                    binary_path: pending.binary_path
+                    published_seq: seq
+                }
+                ctrl.phase = .Active { current: ready }
+                .ActivateInitial { new_active_id: nid }
+            } else {
+                let pid = pending.id
+                ctrl.phase = .StartingInitial { pending }
+                .WaitingInitial { pending_id: pid }
+            }
+        }
+        .Active { current } => {
+            let cur_id = current.id
+            if current.id == worker_id && seq > current.published_seq {
+                ctrl.phase = .Active {
+                    current: WorkerSlot {
+                        id: current.id
+                        build_gen: current.build_gen
+                        binary_path: current.binary_path
+                        published_seq: seq
+                    }
+                }
+            } else {
+                ctrl.phase = .Active { current }
+            }
+            .KeepCurrent { active_id: cur_id }
+        }
+        .Swapping { current, pending } => {
+            if pending.id == worker_id && seq >= 1u64 {
+                let old_id = current.id
+                let new_id = pending.id
+                let ready = WorkerSlot {
+                    id: pending.id
+                    build_gen: pending.build_gen
+                    binary_path: pending.binary_path
+                    published_seq: seq
+                }
+                ctrl.retired_workers.push(old_id)
+                ctrl.swap_count += 1u64
+                ctrl.phase = .Active { current: ready }
+                .CommitSwap { new_active_id: new_id, retire_old_id: old_id }
+            } else {
+                let cur_id = current.id
+                if current.id == worker_id && seq > current.published_seq {
+                    ctrl.phase = .Swapping {
+                        current: WorkerSlot {
+                            id: current.id
+                            build_gen: current.build_gen
+                            binary_path: current.binary_path
+                            published_seq: seq
+                        }
+                        pending
+                    }
+                } else {
+                    ctrl.phase = .Swapping { current, pending }
+                }
+                .KeepCurrent { active_id: cur_id }
+            }
+        }
+    }
+}
+
+pub fn HotSwapController.report_pending_failure(mut ctrl: HotSwapController, worker_id: u64, reason: str) -> SwapAction {
+    let prev = std.mem.replace(mut ctrl.phase, .Empty)
+    match move prev {
+        .Empty => .InitialFailed { failed_id: worker_id, reason: reason.clone() }
+        .StartingInitial { pending } => {
+            if pending.id == worker_id {
+                let pid = pending.id
+                ctrl.retired_workers.push(pid)
+                ctrl.rollback_count += 1u64
+                ctrl.phase = .Empty
+                .InitialFailed { failed_id: pid, reason: reason.clone() }
+            } else {
+                let pid = pending.id
+                ctrl.phase = .StartingInitial { pending }
+                .WaitingInitial { pending_id: pid }
+            }
+        }
+        .Active { current } => {
+            let cur_id = current.id
+            ctrl.phase = .Active { current }
+            .KeepCurrent { active_id: cur_id }
+        }
+        .Swapping { current, pending } => {
+            if pending.id == worker_id {
+                let keep_id = current.id
+                let kill_id = pending.id
+                ctrl.retired_workers.push(kill_id)
+                ctrl.rollback_count += 1u64
+                ctrl.phase = .Active { current }
+                .RollbackPending { keep_active_id: keep_id, kill_pending_id: kill_id, reason: reason.clone() }
+            } else {
+                let cur_id = current.id
+                ctrl.phase = .Swapping { current, pending }
+                .KeepCurrent { active_id: cur_id }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent Self-Repair Build Loop (`blood check --json` + `blood build --dev`)
+// ---------------------------------------------------------------------------
+
+pub shareable service WidgetBuildRunner {
+    fn run_check_json(widget_dir: str, db_dir: Option<str>) -> str fails { WidgetError }
+    fn run_build_dev(widget_dir: str, out_bin: str, db_dir: Option<str>) -> () fails { WidgetError }
+}
+
+pub layer ProcessBuildRunner: WidgetBuildRunner needs { std.sys.Process } {
+    fn run_check_json(widget_dir: str, db_dir: Option<str>) -> str fails { WidgetError } {
+        let cmd = std.sys.command("blood")
+        if db_dir is .Some(db) {
+            std.sys.arg(mut cmd, "--db")
+            std.sys.arg(mut cmd, db)
+        }
+        std.sys.arg(mut cmd, "check")
+        std.sys.arg(mut cmd, "--json")
+        std.sys.in_dir(mut cmd, widget_dir)
+        std.sys.timeout(mut cmd, 30_000_000_000u64)
+        try {
+            let out = std.sys.Process.run(cmd)?
+            out.stdout
+        } catch {
+            std.sys.Nonzero { output } => {
+                if !output.stdout.trim().is_empty() { return output.stdout }
+                output.stderr
+            }
+            std.sys.IoError { kind, .. } => {
+                fail .BuildFailed { message: "failed to spawn blood check: $kind" }
+            }
+        }
+    }
+
+    fn run_build_dev(widget_dir: str, out_bin: str, db_dir: Option<str>) -> () fails { WidgetError } {
+        let cmd = std.sys.command("blood")
+        if db_dir is .Some(db) {
+            std.sys.arg(mut cmd, "--db")
+            std.sys.arg(mut cmd, db)
+        }
+        std.sys.arg(mut cmd, "build")
+        std.sys.arg(mut cmd, "--dev")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, out_bin)
+        std.sys.in_dir(mut cmd, widget_dir)
+        std.sys.timeout(mut cmd, 60_000_000_000u64)
+        try {
+            let _ = std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                fail .BuildFailed { message: "blood build --dev failed: ${output.stderr}" }
+            }
+            std.sys.IoError { kind, .. } => {
+                fail .BuildFailed { message: "failed to spawn blood build --dev: $kind" }
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum BuildOutcome {
+    Ready { build_gen: u64, worker_id: u64, binary_path: str, swap_action: SwapAction }
+    NeedsRepair { attempt: u32, report: CheckReport, repair_prompt: str }
+    RepairExhausted { attempts: u32, last_report: CheckReport }
+}
+
+pub struct WidgetBuildLoop {
+    pub widget_dir: str
+    pub out_dir: str
+    pub db_dir: Option<str>
+    pub max_repair_attempts: u32
+    pub repair_attempts: u32
+    pub build_gen: u64
+    pub next_worker_id: u64
+    pub swap: HotSwapController
+}
+
+pub fn WidgetBuildLoop.new(
+    widget_dir: str,
+    out_dir: str,
+    db_dir: Option<str>,
+    max_repair_attempts: u32
+) -> WidgetBuildLoop {
+    WidgetBuildLoop {
+        widget_dir: widget_dir.clone()
+        out_dir: out_dir.clone()
+        db_dir: db_dir.clone()
+        max_repair_attempts
+        repair_attempts: 0u32
+        build_gen: 0u64
+        next_worker_id: 1u64
+        swap: HotSwapController.new()
+    }
+}
+
+/// Runs one self-repair build iteration:
+/// 1. `blood check --json` -> parses structured diagnostics.
+/// 2. On failure, increments repair counter and returns `NeedsRepair` (with formatted agent prompt)
+///    or `RepairExhausted` once `max_repair_attempts` is reached.
+/// 3. On success, resets repair counter, runs `blood build --dev`, allocates a `WorkerSlot` at
+///    `published_seq = 0`, and registers it into `HotSwapController` (keeping the previous worker
+///    visible until the new worker publishes `seq >= 1`).
+pub fn WidgetBuildLoop.step(mut loop_state: WidgetBuildLoop) -> BuildOutcome
+    needs { WidgetBuildRunner }
+    fails { WidgetError }
+{
+    let raw_json = WidgetBuildRunner.run_check_json(loop_state.widget_dir, loop_state.db_dir)?
+    let report = parse_check_json(raw_json)
+    if !report.ok {
+        loop_state.repair_attempts += 1u32
+        if loop_state.repair_attempts > loop_state.max_repair_attempts {
+            return .RepairExhausted {
+                attempts: loop_state.repair_attempts
+                last_report: report
+            }
+        }
+        let prompt = format_repair_prompt(report)
+        return .NeedsRepair {
+            attempt: loop_state.repair_attempts
+            report
+            repair_prompt: prompt
+        }
+    }
+
+    loop_state.repair_attempts = 0u32
+    loop_state.build_gen += 1u64
+    let gen = loop_state.build_gen
+    let bin_path = "${loop_state.out_dir}/widget_gen_$gen"
+    WidgetBuildRunner.run_build_dev(loop_state.widget_dir, bin_path, loop_state.db_dir)?
+
+    let wid = loop_state.next_worker_id
+    loop_state.next_worker_id += 1u64
+    let slot = WorkerSlot {
+        id: wid
+        build_gen: gen
+        binary_path: bin_path.clone()
+        published_seq: 0u64
+    }
+    let action = loop_state.swap.begin_swap(slot)
+    .Ready {
+        build_gen: gen
+        worker_id: wid
+        binary_path: bin_path
+        swap_action: action
+    }
+}
