@@ -1,0 +1,200 @@
+/// Unit tests for `bloodpie.pi_ai`: message hygiene, overflow classifier, cost math,
+/// JSONC models.json + auth.json locking, and all 4 flagship SSE streaming codecs.
+namespace bloodpie.pi_ai
+
+priv fn test_model(provider: str, api: KnownApi, id: str) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        provider: provider.clone(),
+        base_url: "https://example.invalid/v1",
+        reasoning: true,
+        supports_images: true,
+        context_window: 100_000u64,
+        max_tokens: 4096u64,
+        cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+    }
+}
+
+test "transform_messages drops aborted/error, strips foreign thinking, remaps IDs, synthesizes missing tool results" {
+    let target = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let msgs: Vec<Message> = [
+        .User { msg: UserMessage { content: [.Text { text: "hi" }] } },
+        // Error assistant should be dropped
+        .Assistant { msg: AssistantMessage {
+            content: [.Text { text: "boom" }],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: "gpt-5",
+            stop_reason: .Error,
+        } },
+        // Cross-provider assistant with thinking + foreign pipe-delimited toolCall IDs (2 calls, only 1 result)
+        .Assistant { msg: AssistantMessage {
+            content: [
+                .Thinking { thinking: "plan step", thinking_signature: .Some("sig_foreign") },
+                .ToolCall { id: "call|1:abc", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+                .ToolCall { id: "call|2:def", name: "ls", arguments_json: "{}" },
+            ],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: "gpt-5",
+            stop_reason: .ToolUse,
+        } },
+        .ToolResult { msg: ToolResultMessage {
+            tool_call_id: "call|1:abc",
+            tool_name: "read",
+            content: [
+                .Text { text: "err" },
+                .Image { data_base64: "AAAA", mime_type: "image/png" },
+            ],
+            is_error: true,
+        } },
+        .User { msg: UserMessage { content: [.Text { text: "next" }] } },
+    ]
+
+    let out = transform_messages(msgs, target)
+    // Expected: User("hi"), Assistant(Text("plan step"), ToolCall("call_1_abc"), ToolCall("call_2_def")),
+    // ToolResult("call_1_abc", image stripped), synthetic ToolResult("call_2_def"), User("next")
+    assert out.len() == 5u64
+    if out[1] is .Assistant { msg } {
+        assert msg.content.len() == 3u64
+        assert msg.content[0] is .Text { text: "plan step", text_signature: .None }
+        assert msg.content[1] is .ToolCall { id: "call_1_abc", name: "read", .. }
+        assert msg.content[2] is .ToolCall { id: "call_2_def", name: "ls", .. }
+    } else { assert false }
+
+    if out[2] is .ToolResult { msg } {
+        assert msg.tool_call_id == "call_1_abc"
+        assert msg.content.len() == 1u64
+        assert msg.content[0] is .Text { text: "err", .. }
+    } else { assert false }
+
+    if out[3] is .ToolResult { msg } {
+        assert msg.tool_call_id == "call_2_def"
+        assert msg.is_error
+    } else { assert false }
+}
+
+test "overflow classifier and tiered cost calculation" {
+    let m = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let u = Usage { input: 1_000_000u64, output: 100_000u64, cache_read: 500_000u64, cache_write: 0u64 }
+    let c = calculate_cost(m, u)
+    assert c.input > 2.99 && c.input < 3.01
+    assert c.output > 1.49 && c.output < 1.51
+    assert c.cache_read > 0.14 && c.cache_read < 0.16
+
+    let err_overflow = AssistantMessage {
+        stop_reason: .Error,
+        error_message: .Some("prompt is too long: 213462 tokens > 200000 maximum"),
+    }
+    assert is_context_overflow(err_overflow, 200_000u64)
+
+    let rate_lim = AssistantMessage {
+        stop_reason: .Error,
+        error_message: .Some("Throttling error: Too many tokens, please wait"),
+    }
+    assert !is_context_overflow(rate_lim, 200_000u64)
+
+    let rec_len = AssistantMessage {
+        stop_reason: .Length,
+        usage: Usage { input: 10_000u64, output: 4096u64 },
+    }
+    assert !is_context_overflow(rec_len, 100_000u64)
+    assert is_recoverable_length(rec_len, 100_000u64)
+}
+
+test "JSONC models.json parsing and locked auth.json roundtrip" {
+    let raw = """
+    {
+      // Local llama-swap config
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:8080/v1",
+          "api": "openai-completions",
+          "apiKey": "dummy",
+          "models": [
+            { "id": "muse-glimmer-1.5-30b-radiance", "reasoning": true, "contextWindow": 262144, "maxTokens": 16384, },
+          ],
+        },
+      },
+    }
+    """
+    let .Ok(cat) = try parse_models_json(raw) else { assert false; return }
+    let .Some((pcfg, mdl)) = cat.find("local", "muse-glimmer-1.5-30b-radiance") else { assert false; return }
+    assert pcfg.base_url == "http://127.0.0.1:8080/v1"
+    assert mdl.reasoning
+    assert mdl.context_window == 262144u64
+
+    provide { std.sys.Host } {
+        let p = "/tmp/bloodpie-pi-ai-auth-test.json"
+        let _ = (try std.sys.Fs.remove(p)).ok()
+        let _ = (try std.sys.Fs.remove("$p.lock")).ok()
+        assert (try upsert_auth_credential(p, AuthCredential {
+            provider: "anthropic",
+            kind: "api_key",
+            key: "sk-test-123",
+        })).is_ok()
+        assert (try upsert_auth_credential(p, AuthCredential {
+            provider: "openai",
+            kind: "oauth",
+            key: "acc-1",
+            refresh_token: .Some("ref-1"),
+            expires_at_ms: 999_999,
+        })).is_ok()
+        let .Ok(loaded) = try load_auth_file(p) else { assert false; return }
+        assert loaded.len() == 2u64
+        assert loaded[0].provider == "anthropic" && loaded[0].key == "sk-test-123"
+        assert loaded[1].provider == "openai" && loaded[1].refresh_token == .Some("ref-1")
+        let _ = (try std.sys.Fs.remove(p)).ok()
+        let _ = (try std.sys.Fs.remove("$p.lock")).ok()
+    }
+}
+
+test "SSE codecs parse OpenAI Completions, Anthropic Messages, OpenAI Responses, and Google GenAI frames" {
+    // 1. OpenAI Completions (reasoning + text + streamed tool call + usage)
+    let m1 = test_model("local", .OpenAiCompletions, "muse")
+    let acc1 = OpenAiCompletionsAcc.new(m1)
+    let ev1: Vec<AiEvent> = []
+    acc1.feed("{\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"content\":\"world\"}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", m1, mut ev1)
+    acc1.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\".\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}", m1, mut ev1)
+    let msg1 = acc1.finish(mut ev1)
+    assert msg1.stop_reason == .ToolUse
+    assert msg1.text_concat() == "hello world"
+    assert msg1.usage.input == 10u64 && msg1.usage.output == 5u64
+    assert msg1.content.len() == 3u64
+    assert msg1.content[2] is .ToolCall { id: "call_1", name: "ls", arguments_json: "{\"path\":\".\"}", .. }
+
+    // 2. Anthropic Messages
+    let m2 = test_model("anthropic", .AnthropicMessages, "claude-sonnet-4")
+    let acc2 = AnthropicAcc.new(m2)
+    let ev2: Vec<AiEvent> = []
+    acc2.feed("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":42}}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi!\"}}", m2, mut ev2)
+    acc2.feed("{\"type\":\"content_block_stop\",\"index\":0}", m2, mut ev2)
+    acc2.feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}", m2, mut ev2)
+    assert acc2.msg.text_concat() == "hi!"
+    assert acc2.msg.usage.input == 42u64 && acc2.msg.usage.output == 7u64
+    assert acc2.msg.stop_reason == .Stop
+
+    // 3. OpenAI Responses
+    let m3 = test_model("openai", .OpenAiResponses, "gpt-5")
+    let acc3 = OpenAiResponsesAcc.new(m3)
+    let ev3: Vec<AiEvent> = []
+    acc3.feed("{\"type\":\"response.output_text.delta\",\"delta\":\"yo\"}", m3, mut ev3)
+    acc3.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}", m3, mut ev3)
+    assert acc3.msg.text_concat() == "yo"
+    assert acc3.msg.usage.input == 12u64
+
+    // 4. Google Generative AI
+    let m4 = test_model("google", .GoogleGenerativeAi, "gemini-2.5-pro")
+    let acc4 = GoogleGenAiAcc.new(m4)
+    let ev4: Vec<AiEvent> = []
+    acc4.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}", m4, mut ev4)
+    assert acc4.msg.text_concat() == "gem"
+    assert acc4.msg.usage.input == 9u64 && acc4.msg.usage.output == 2u64
+}
