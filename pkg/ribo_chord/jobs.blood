@@ -1,0 +1,797 @@
+/// Durable/Chord job queue runtime modeling upstream `jobs/job.test.ts`:
+/// - Argument validation, dedup keys (including in-tx & finish-chain semantics)
+/// - Concurrency limits (`Running` + `Finishing` count, `Blocked` excluded)
+/// - Atomic transactional `start` / rollback on `initial()` failure
+/// - Isolated per-run state docs, abort-vs-commit ordering, recursive `start`
+/// - `finish` retry backoff (1s doubling via `Backoff`), block after 5 consecutive failures
+/// - Keep-alive & linger timers across active and chained runs
+/// - Object end / `host.close` abort drain & full GC
+/// - Worker lease claim, renew, expiry reclaim & stale-worker fencing
+namespace marrow.ribo_chord
+
+pub const MAX_FINISH_RETRIES: u64 = 5u64
+
+@derive(Copy, Eq, Show)
+pub enum JobPhase {
+    Running
+    Finishing
+    Blocked
+    Done
+    Failed
+    Aborted
+    Dropped
+}
+
+@derive(Eq, Show)
+pub struct JobDef {
+    pub name: str
+    pub version: u64
+    pub concurrency: u64
+    pub has_finish: bool
+    pub required_arg_key: Option<str>
+    pub initial_state_error: Option<str>
+}
+
+pub fn JobDef.clone_def(d: JobDef) -> JobDef {
+    JobDef {
+        name: d.name.clone(),
+        version: d.version,
+        concurrency: d.concurrency,
+        has_finish: d.has_finish,
+        required_arg_key: clone_opt_str_j(d.required_arg_key),
+        initial_state_error: clone_opt_str_j(d.initial_state_error),
+    }
+}
+
+priv fn clone_opt_str_j(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_opt_json_j(o: Option<std.json.Value>) -> Option<std.json.Value> {
+    match o {
+        .Some(v) => .Some(clone_json(v))
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct JobOutcome {
+    pub kind: str
+    pub result: Option<std.json.Value>
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+    pub final_state: Option<std.json.Value>
+}
+
+priv fn clone_outcome(o: JobOutcome) -> JobOutcome {
+    JobOutcome {
+        kind: o.kind.clone(),
+        result: clone_opt_json_j(o.result),
+        error_code: clone_opt_str_j(o.error_code),
+        error_message: clone_opt_str_j(o.error_message),
+        final_state: clone_opt_json_j(o.final_state),
+    }
+}
+
+@derive(Eq, Show)
+pub struct JobRunningEntry {
+    pub id: u64
+    pub job_name: str
+    pub version: u64
+    pub phase: JobPhase
+    pub reason: Option<str>
+    pub key: Option<str>
+    pub state: Option<std.json.Value>
+}
+
+@derive(Eq, Show)
+pub struct JobErrorReport {
+    pub kind: str
+    pub job_name: str
+    pub run_id: u64
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct JobRun {
+    pub id: u64
+    pub job_name: str
+    pub version: u64
+    pub key: Option<str>
+    pub args: std.json.Value
+    pub state: Option<std.json.Value>
+    pub phase: JobPhase
+    pub reason: Option<str>
+    pub abort_requested: bool
+    pub abort_signal_fired: bool
+    pub started_after_commit: bool
+    pub outcome: Option<JobOutcome>
+    pub finish_failures: u64
+    pub finish_next_at_ms: Option<u64>
+    pub lease_worker: Option<str>
+    pub lease_epoch: u64
+    pub lease_expires_at_ms: Option<u64>
+    pub attempt_count: u64
+}
+
+priv fn clone_run(r: JobRun) -> JobRun {
+    JobRun {
+        id: r.id,
+        job_name: r.job_name.clone(),
+        version: r.version,
+        key: clone_opt_str_j(r.key),
+        args: clone_json(r.args),
+        state: clone_opt_json_j(r.state),
+        phase: r.phase,
+        reason: clone_opt_str_j(r.reason),
+        abort_requested: r.abort_requested,
+        abort_signal_fired: r.abort_signal_fired,
+        started_after_commit: r.started_after_commit,
+        outcome: match r.outcome {
+            .Some(o) => .Some(clone_outcome(o))
+            .None => .None
+        },
+        finish_failures: r.finish_failures,
+        finish_next_at_ms: r.finish_next_at_ms,
+        lease_worker: clone_opt_str_j(r.lease_worker),
+        lease_epoch: r.lease_epoch,
+        lease_expires_at_ms: r.lease_expires_at_ms,
+        attempt_count: r.attempt_count,
+    }
+}
+
+pub struct JobTx {
+    pub tx_id: u64
+    pub write_keys: Vec<str>
+    pub write_values: Vec<std.json.Value>
+    pub staged_runs: Vec<u64>
+    pub committed: bool
+    pub rolled_back: bool
+}
+
+pub fn JobTx.new(tx_id: u64) -> JobTx {
+    JobTx { tx_id, write_keys: [], write_values: [], staged_runs: [], committed: false, rolled_back: false }
+}
+
+pub fn JobTx.write(mut tx: JobTx, key: str, value: std.json.Value) -> () {
+    tx.write_keys.push(key.clone())
+    tx.write_values.push(clone_json(value))
+}
+
+/// Chord job queue bound to one host object lifetime.
+pub struct JobQueue {
+    pub object_name: str
+    pub object_live: bool
+    pub object_ended: bool
+    pub holders: u64
+    pub linger_ms: u64
+    pub linger_until_ms: Option<u64>
+    pub defs: Vec<JobDef>
+    pub runs: Vec<JobRun>
+    pub settled_ids: Vec<u64>
+    pub settled_outcomes: Vec<JobOutcome>
+    pub doc_keys: Vec<str>
+    pub doc_values: Vec<std.json.Value>
+    pub reports: Vec<JobErrorReport>
+    pub backoff: Backoff
+    pub next_run_id: u64
+    pub next_tx_id: u64
+    pub single_entry_updates: u64
+}
+
+pub fn JobQueue.new(object_name: str, linger_ms: u64) -> JobQueue {
+    JobQueue {
+        object_name: object_name.clone(),
+        object_live: true,
+        object_ended: false,
+        holders: 1u64,
+        linger_ms,
+        linger_until_ms: .None,
+        defs: [],
+        runs: [],
+        settled_ids: [],
+        settled_outcomes: [],
+        doc_keys: [],
+        doc_values: [],
+        reports: [],
+        backoff: Backoff.new(),
+        next_run_id: 1u64,
+        next_tx_id: 1u64,
+        single_entry_updates: 0u64,
+    }
+}
+
+pub fn JobQueue.get_doc(q: JobQueue, key: str) -> Option<std.json.Value> {
+    for i in 0..q.doc_keys.len() {
+        if q.doc_keys[i] == key { return .Some(clone_json(q.doc_values[i])) }
+    }
+    .None
+}
+
+priv fn JobQueue.set_doc(mut q: JobQueue, key: str, value: std.json.Value) -> () {
+    for i in 0..q.doc_keys.len() {
+        if q.doc_keys[i] == key {
+            q.doc_values[i] = clone_json(value)
+            return
+        }
+    }
+    q.doc_keys.push(key.clone())
+    q.doc_values.push(clone_json(value))
+}
+
+priv fn JobQueue.record_settled(mut q: JobQueue, run_id: u64, o: JobOutcome) -> () {
+    for i in 0..q.settled_ids.len() {
+        if q.settled_ids[i] == run_id {
+            q.settled_outcomes[i] = clone_outcome(o)
+            return
+        }
+    }
+    q.settled_ids.push(run_id)
+    q.settled_outcomes.push(clone_outcome(o))
+}
+
+pub fn JobQueue.declare(mut q: JobQueue, def: JobDef) -> () fails { ChordError } {
+    for i in 0..q.defs.len() {
+        if q.defs[i].name == def.name {
+            fail .InvalidOp { msg: "job '${def.name}' already declared" }
+        }
+    }
+    q.defs.push(JobDef.clone_def(def))
+}
+
+priv fn find_job_def(q: JobQueue, name: str) -> Option<JobDef> {
+    for i in 0..q.defs.len() {
+        if q.defs[i].name == name { return .Some(JobDef.clone_def(q.defs[i])) }
+    }
+    .None
+}
+
+priv fn find_run_idx(q: JobQueue, run_id: u64) -> Option<u64> {
+    for i in 0..q.runs.len() {
+        if q.runs[i].id == run_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_unsettled(phase: JobPhase) -> bool {
+    phase == .Running || phase == .Finishing || phase == .Blocked
+}
+
+priv fn count_active_for_job(q: JobQueue, job_name: str, exclude_run_id: Option<u64>) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..q.runs.len() {
+        let r = q.runs[i]
+        if r.job_name != job_name { continue }
+        if exclude_run_id == .Some(r.id) { continue }
+        if r.phase == .Running || r.phase == .Finishing {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn find_dedup_run(q: JobQueue, job_name: str, key: str, exclude_run_id: Option<u64>) -> Option<u64> {
+    for i in 0..q.runs.len() {
+        let r = q.runs[i]
+        if r.job_name != job_name { continue }
+        if exclude_run_id == .Some(r.id) { continue }
+        if !is_unsettled(r.phase) { continue }
+        if r.key is .Some(rk) {
+            if rk == key {
+                return .Some(r.id)
+            }
+        }
+    }
+    .None
+}
+
+pub fn JobQueue.begin_tx(mut q: JobQueue) -> JobTx {
+    let id = q.next_tx_id
+    q.next_tx_id += 1u64
+    JobTx.new(id)
+}
+
+/// Validates args, enforces dedup key & concurrency, and creates a run.
+/// - `exclude_finishing_id`: set when called from inside `finish` so the finishing run
+///   neither counts toward concurrency nor collides with its own dedup key.
+/// - Returns `(run_id, created_new)`.
+pub fn JobQueue.start_in_tx(
+    mut q: JobQueue,
+    mut tx: JobTx,
+    job_name: str,
+    args: std.json.Value,
+    key: Option<str>,
+    caller_aborted: bool,
+    exclude_finishing_id: Option<u64>
+) -> (u64, bool) fails { ChordError } {
+    if !q.object_live || q.object_ended {
+        fail .InvalidOp { msg: "released: object is not live" }
+    }
+    if caller_aborted {
+        fail .InvalidOp { msg: "aborted: caller aborted before commit" }
+    }
+    let .Some(def) = find_job_def(q, job_name) else {
+        fail .NotFound { msg: "job '$job_name' not declared" }
+    }
+    if def.required_arg_key is .Some(req) {
+        let has_req = match args {
+            .Object { keys, values: _ } => {
+                let ok = false
+                for i in 0..keys.len() {
+                    if keys[i] == req { ok = true }
+                }
+                ok
+            }
+            _ => false
+        }
+        if !has_req {
+            fail .InvalidJson { msg: "invalid/args: missing required arg '$req'" }
+        }
+    }
+    if key is .Some(k) {
+        if find_dedup_run(q, job_name, k, exclude_finishing_id) is .Some(existing_id) {
+            return (existing_id, false)
+        }
+    }
+    if def.concurrency > 0u64 {
+        let active = count_active_for_job(q, job_name, exclude_finishing_id)
+        if active >= def.concurrency {
+            fail .InvalidOp { msg: "unavailable/busy: concurrency limit ${def.concurrency} reached" }
+        }
+    }
+    if def.initial_state_error is .Some(init_err) {
+        tx.rolled_back = true
+        tx.write_keys.clear()
+        tx.write_values.clear()
+        for i in 0..tx.staged_runs.len() {
+            q.remove_run_by_id(tx.staged_runs[i])
+        }
+        tx.staged_runs.clear()
+        fail .InvalidOp { msg: "initial_failed: ${def.name}: $init_err" }
+    }
+
+    let id = q.next_run_id
+    q.next_run_id += 1u64
+    let empty_keys: Vec<str> = []
+    let empty_vals: Vec<std.json.Value> = []
+    q.runs.push(JobRun {
+        id,
+        job_name: job_name.clone(),
+        version: def.version,
+        key: clone_opt_str_j(key),
+        args: clone_json(args),
+        state: .Some(.Object { keys: move empty_keys.items, values: move empty_vals.items }),
+        phase: .Running,
+        reason: .None,
+        abort_requested: false,
+        abort_signal_fired: false,
+        started_after_commit: false,
+        outcome: .None,
+        finish_failures: 0u64,
+        finish_next_at_ms: .None,
+        lease_worker: .None,
+        lease_epoch: 0u64,
+        lease_expires_at_ms: .None,
+        attempt_count: 1u64,
+    })
+    tx.staged_runs.push(id)
+    q.linger_until_ms = .None
+    (id, true)
+}
+
+pub fn JobQueue.commit_tx(mut q: JobQueue, mut tx: JobTx) -> () fails { ChordError } {
+    if tx.rolled_back || tx.committed {
+        fail .InvalidOp { msg: "released: job tx already settled" }
+    }
+    for i in 0..tx.write_keys.len() {
+        q.set_doc(tx.write_keys[i], tx.write_values[i])
+    }
+    tx.committed = true
+    for i in 0..tx.staged_runs.len() {
+        if find_run_idx(q, tx.staged_runs[i]) is .Some(idx) {
+            q.runs[idx].started_after_commit = true
+            if q.runs[idx].abort_requested {
+                q.runs[idx].abort_signal_fired = true
+            }
+        }
+    }
+}
+
+pub fn JobQueue.start_job(
+    mut q: JobQueue,
+    job_name: str,
+    args: std.json.Value,
+    key: Option<str>
+) -> (u64, bool) fails { ChordError } {
+    let tx = q.begin_tx()
+    let res = q.start_in_tx(mut tx, job_name, args, key, false, .None)?
+    q.commit_tx(mut tx)?
+    res
+}
+
+/// Updates one run's isolated state document without touching the object's own documents
+/// or walking other runs.
+pub fn JobQueue.update_state(mut q: JobQueue, run_id: u64, next_state: std.json.Value) -> () fails { ChordError } {
+    if q.object_ended {
+        fail .InvalidOp { msg: "released: object ended" }
+    }
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .InvalidOp { msg: "released: run already settled" }
+    }
+    if !is_unsettled(q.runs[idx].phase) {
+        fail .InvalidOp { msg: "released: run already settled" }
+    }
+    q.runs[idx].state = .Some(clone_json(next_state))
+    q.single_entry_updates += 1u64
+}
+
+/// Requests abort on a run:
+/// - In `Running`, marks abort and fires signal (or defers until start if before commit).
+/// - In `Finishing`, ignores abort (finish completes its work).
+/// - In `Blocked`, immediately drops the run and emits `job_dropped`.
+pub fn JobQueue.abort_run(mut q: JobQueue, run_id: u64) -> bool {
+    let .Some(idx) = find_run_idx(q, run_id) else { return false }
+    match q.runs[idx].phase {
+        .Running => {
+            q.runs[idx].abort_requested = true
+            if q.runs[idx].started_after_commit {
+                q.runs[idx].abort_signal_fired = true
+            }
+            true
+        }
+        .Finishing => false
+        .Blocked => {
+            let jname = q.runs[idx].job_name.clone()
+            let final_st = clone_opt_json_j(q.runs[idx].state)
+            let out = JobOutcome {
+                kind: "aborted",
+                result: .None,
+                error_code: .Some("aborted"),
+                error_message: .Some("blocked run dropped by abort"),
+                final_state: final_st,
+            }
+            q.record_settled(run_id, out)
+            q.reports.push(JobErrorReport {
+                kind: "job_dropped",
+                job_name: jname,
+                run_id,
+                message: "dropped blocked run",
+            })
+            q.remove_run_by_id(run_id)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Settles `run` with either a returned result or a thrown error:
+/// - If a result is returned even after abort, the outcome stays `done`.
+/// - If an error is thrown after abort was requested, the outcome becomes `aborted` (not `failed`).
+/// - Plain errors normalize to `internal` and emit `job_failed`.
+/// - If `has_finish` is false, cleans up the run immediately; otherwise enters `Finishing`.
+pub fn JobQueue.complete_run(
+    mut q: JobQueue,
+    run_id: u64,
+    result: Option<std.json.Value>,
+    thrown_error: Option<str>
+) -> JobOutcome fails { ChordError } {
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .NotFound { msg: "gone: run $run_id not found" }
+    }
+    if q.runs[idx].phase != .Running {
+        fail .InvalidOp { msg: "run $run_id is not running" }
+    }
+    let st_copy = clone_opt_json_j(q.runs[idx].state)
+    let outcome = match (result, thrown_error) {
+        (.Some(res), _) => JobOutcome {
+            kind: "done",
+            result: .Some(clone_json(res)),
+            error_code: .None,
+            error_message: .None,
+            final_state: st_copy,
+        }
+        (.None, .Some(err)) => {
+            if q.runs[idx].abort_requested {
+                JobOutcome {
+                    kind: "aborted",
+                    result: .None,
+                    error_code: .Some("aborted"),
+                    error_message: .Some(err.clone()),
+                    final_state: st_copy,
+                }
+            } else {
+                q.reports.push(JobErrorReport {
+                    kind: "job_failed",
+                    job_name: q.runs[idx].job_name.clone(),
+                    run_id,
+                    message: err.clone(),
+                })
+                JobOutcome {
+                    kind: "failed",
+                    result: .None,
+                    error_code: .Some("internal"),
+                    error_message: .Some(err.clone()),
+                    final_state: st_copy,
+                }
+            }
+        }
+        (.None, .None) => JobOutcome {
+            kind: "done",
+            result: .None,
+            error_code: .None,
+            error_message: .None,
+            final_state: st_copy,
+        }
+    }
+    let jname = q.runs[idx].job_name.clone()
+    let has_finish = match find_job_def(q, jname) {
+        .Some(d) => d.has_finish
+        .None => false
+    }
+    let out_ret = clone_outcome(outcome)
+    q.runs[idx].outcome = .Some(outcome)
+    if !has_finish {
+        q.record_settled(run_id, clone_outcome(out_ret))
+        q.remove_run_by_id(run_id)
+    } else {
+        q.runs[idx].phase = .Finishing
+    }
+    out_ret
+}
+
+/// Attempts `finish` atomically with `finish_writes`:
+/// - On success: writes commit and run record + key + state doc are removed atomically.
+/// - On failure: retries with exponential backoff (1s doubling: 1s, 2s, 4s, 8s...).
+/// - After `MAX_FINISH_RETRIES` (5) consecutive failures: transitions to `Blocked`
+///   (`reason: "finish_failed"`), keeping outcome/state/key, no longer counting toward concurrency.
+pub fn JobQueue.run_finish_attempt(
+    mut q: JobQueue,
+    run_id: u64,
+    finish_error: Option<str>,
+    finish_keys: [str],
+    finish_values: [std.json.Value],
+    now_ms: u64
+) -> JobPhase fails { ChordError } {
+    if q.object_ended {
+        fail .InvalidOp { msg: "released: object ended while finishing" }
+    }
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .NotFound { msg: "gone: run $run_id not found" }
+    }
+    if q.runs[idx].phase != .Finishing {
+        fail .InvalidOp { msg: "run $run_id is not in finishing phase" }
+    }
+    match finish_error {
+        .None => {
+            for i in 0..finish_keys.len() {
+                q.set_doc(finish_keys[i], finish_values[i])
+            }
+            if q.runs[idx].outcome is .Some(o) {
+                q.record_settled(run_id, clone_outcome(o))
+            }
+            q.backoff.delete("finish:$run_id")
+            q.remove_run_by_id(run_id)
+            .Done
+        }
+        .Some(err) => {
+            q.runs[idx].finish_failures += 1u64
+            let jname = q.runs[idx].job_name.clone()
+            q.reports.push(JobErrorReport {
+                kind: "job_finish_failed",
+                job_name: jname,
+                run_id,
+                message: err.clone(),
+            })
+            if q.runs[idx].finish_failures >= MAX_FINISH_RETRIES {
+                q.runs[idx].phase = .Blocked
+                q.runs[idx].reason = .Some("finish_failed")
+                q.runs[idx].finish_next_at_ms = .None
+                q.backoff.delete("finish:$run_id")
+                .Blocked
+            } else {
+                let delay = q.backoff.failed("finish:$run_id", now_ms)
+                q.runs[idx].finish_next_at_ms = .Some(now_ms + delay)
+                .Finishing
+            }
+        }
+    }
+}
+
+/// Waits for an unsettled run by ID (rejects `gone` for unknown or already-settled IDs).
+pub fn JobQueue.wait_by_id(q: JobQueue, run_id: u64) -> () fails { ChordError } {
+    if find_run_idx(q, run_id) is .Some(idx) {
+        if is_unsettled(q.runs[idx].phase) {
+            return ()
+        }
+    }
+    fail .NotFound { msg: "gone: run $run_id is settled or unknown" }
+}
+
+/// Reads the outcome of a handle regardless of how late the caller asks.
+pub fn JobQueue.handle_outcome(q: JobQueue, run_id: u64) -> JobOutcome fails { ChordError } {
+    for i in 0..q.settled_ids.len() {
+        if q.settled_ids[i] == run_id {
+            return clone_outcome(q.settled_outcomes[i])
+        }
+    }
+    fail .InvalidOp { msg: "run $run_id not yet settled" }
+}
+
+/// Returns all unsettled entries in start order, tagged by phase and optional key.
+pub fn JobQueue.running_entries(q: JobQueue) -> Vec<JobRunningEntry> {
+    let out: Vec<JobRunningEntry> = []
+    for i in 0..q.runs.len() {
+        let r = q.runs[i]
+        if is_unsettled(r.phase) {
+            out.push(JobRunningEntry {
+                id: r.id,
+                job_name: r.job_name.clone(),
+                version: r.version,
+                phase: r.phase,
+                reason: clone_opt_str_j(r.reason),
+                key: clone_opt_str_j(r.key),
+                state: clone_opt_json_j(r.state),
+            })
+        }
+    }
+    out
+}
+
+/// Keep-alive & linger check:
+/// - Keeps object alive while holders > 0 or any `Running`/`Finishing` run exists.
+/// - Once holders == 0 and no active runs remain, starts `linger_ms` timer.
+/// - When linger expires, drops blocked runs (reporting `job_dropped`) and ends object.
+pub fn JobQueue.poll_keep_alive(mut q: JobQueue, now_ms: u64) -> bool {
+    if q.object_ended { return false }
+    if q.holders > 0u64 {
+        q.linger_until_ms = .None
+        return true
+    }
+    let has_active = for i in 0..q.runs.len() {
+        if q.runs[i].phase == .Running || q.runs[i].phase == .Finishing {
+            break true
+        }
+    } else { false }
+    if has_active {
+        q.linger_until_ms = .None
+        return true
+    }
+    match q.linger_until_ms {
+        .None => {
+            if q.linger_ms == 0u64 {
+                q.end_object()
+                return false
+            }
+            q.linger_until_ms = .Some(now_ms + q.linger_ms)
+            true
+        }
+        .Some(until) => {
+            if now_ms >= until {
+                q.end_object()
+                return false
+            }
+            true
+        }
+    }
+}
+
+/// Ends the object / closes host: fires abort signals, drops blocked runs with `job_dropped`,
+/// clears all runs, backoff timers, and pending linger state (no `finish` runs).
+pub fn JobQueue.end_object(mut q: JobQueue) -> () {
+    if q.object_ended { return }
+    for i in 0..q.runs.len() {
+        if q.runs[i].phase == .Running {
+            q.runs[i].abort_requested = true
+            q.runs[i].abort_signal_fired = true
+        } else if q.runs[i].phase == .Blocked {
+            q.reports.push(JobErrorReport {
+                kind: "job_dropped",
+                job_name: q.runs[i].job_name.clone(),
+                run_id: q.runs[i].id,
+                message: "object ended with blocked run",
+            })
+        }
+    }
+    q.runs.clear()
+    q.backoff.clear()
+    q.linger_until_ms = .None
+    q.object_live = false
+    q.object_ended = true
+}
+
+/// Claims a lease on a running job for `worker_id`, returning the fencing `lease_epoch`.
+pub fn JobQueue.claim_lease(
+    mut q: JobQueue,
+    run_id: u64,
+    worker_id: str,
+    now_ms: u64,
+    lease_duration_ms: u64
+) -> u64 fails { ChordError } {
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .NotFound { msg: "run $run_id not found" }
+    }
+    if q.runs[idx].phase != .Running {
+        fail .InvalidOp { msg: "cannot lease non-running job" }
+    }
+    if q.runs[idx].lease_expires_at_ms is .Some(exp) {
+        if now_ms < exp {
+            fail .InvalidOp { msg: "lease still held by another worker" }
+        }
+    }
+    q.runs[idx].lease_epoch += 1u64
+    q.runs[idx].lease_worker = .Some(worker_id.clone())
+    q.runs[idx].lease_expires_at_ms = .Some(now_ms + lease_duration_ms)
+    q.runs[idx].lease_epoch
+}
+
+pub fn JobQueue.renew_lease(
+    mut q: JobQueue,
+    run_id: u64,
+    worker_id: str,
+    epoch: u64,
+    now_ms: u64,
+    lease_duration_ms: u64
+) -> () fails { ChordError } {
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .NotFound { msg: "run $run_id not found" }
+    }
+    let worker_match = match q.runs[idx].lease_worker {
+        .Some(w) => w == worker_id
+        .None => false
+    }
+    if q.runs[idx].lease_epoch != epoch || !worker_match {
+        fail .InvalidOp { msg: "stale lease epoch or wrong worker" }
+    }
+    q.runs[idx].lease_expires_at_ms = .Some(now_ms + lease_duration_ms)
+}
+
+/// Completes a leased run only if `(worker_id, epoch)` matches the current lease (fences stale workers).
+pub fn JobQueue.complete_leased(
+    mut q: JobQueue,
+    run_id: u64,
+    worker_id: str,
+    epoch: u64,
+    result: std.json.Value
+) -> JobOutcome fails { ChordError } {
+    let .Some(idx) = find_run_idx(q, run_id) else {
+        fail .NotFound { msg: "run $run_id not found" }
+    }
+    let worker_match = match q.runs[idx].lease_worker {
+        .Some(w) => w == worker_id
+        .None => false
+    }
+    if q.runs[idx].lease_epoch != epoch || !worker_match {
+        fail .InvalidOp { msg: "stale worker completion rejected" }
+    }
+    q.complete_run(run_id, .Some(clone_json(result)), .None)?
+}
+
+/// Reclaims all expired worker leases, incrementing `attempt_count` and returning reclaimed run IDs.
+pub fn JobQueue.reclaim_expired_leases(mut q: JobQueue, now_ms: u64) -> Vec<u64> {
+    let reclaimed: Vec<u64> = []
+    for i in 0..q.runs.len() {
+        if q.runs[i].phase != .Running { continue }
+        if q.runs[i].lease_expires_at_ms is .Some(exp) {
+            if now_ms >= exp {
+                q.runs[i].lease_worker = .None
+                q.runs[i].lease_expires_at_ms = .None
+                q.runs[i].attempt_count += 1u64
+                reclaimed.push(q.runs[i].id)
+            }
+        }
+    }
+    reclaimed
+}
+
+priv fn JobQueue.remove_run_by_id(mut q: JobQueue, run_id: u64) -> () {
+    let kept: Vec<JobRun> = []
+    for i in 0..q.runs.len() {
+        if q.runs[i].id != run_id {
+            kept.push(clone_run(q.runs[i]))
+        }
+    }
+    q.runs = move kept
+}

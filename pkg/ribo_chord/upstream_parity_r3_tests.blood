@@ -1,0 +1,744 @@
+/// Wave 4 Upstream Parity Suite (Round 3) for `marrow.ribo_chord`:
+/// - `host/host.test.ts`: lifecycle, start barrier, routing, deadlines, tx/calls, reload, close, store
+/// - `host/admission.test.ts`: denial messages, decision normalization, grant-set GC, seal fencing, reload rehearsal
+/// - `host/ordered-source.test.ts`: ascending_splices, demand lifecycle, pre-attach coalescing, changing input (ERNDL-1399)
+/// - `host/adapted.test.ts`: older consumer mapping, keyed members, rollback, events, grantable ticks, GC
+/// - `jobs/job.test.ts`: dedup, concurrency, tx rollback, finish backoff/block, keep-alive/linger, leases & reclaim
+namespace marrow.ribo_chord
+
+priv fn jp(s: str) -> std.json.Value {
+    let .Ok(v) = try std.json.Value.parse(s) else {
+        assert false
+        return .Null
+    }
+    v
+}
+
+priv fn mk_svc(
+    type_name: str,
+    version: u64,
+    move locality: ObjectLocality,
+    empty_params: bool,
+    move deps: Vec<str>,
+    open_error: Option<str>,
+    hangs_open: bool
+) -> HostServiceSpec {
+    HostServiceSpec {
+        type_name: type_name.clone(),
+        contract_version: version,
+        locality,
+        empty_params,
+        depends_on: move deps,
+        open_error: match open_error {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        },
+        hangs_open,
+    }
+}
+
+priv fn mk_plugin(
+    name: str,
+    version: u64,
+    move serves: Vec<HostServiceSpec>,
+    setup_error: Option<str>
+) -> HostPluginSpec {
+    HostPluginSpec {
+        name: name.clone(),
+        version,
+        serves: move serves,
+        registry_items: [],
+        setup_error: match setup_error {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        },
+    }
+}
+
+priv fn mk_srow(id: str, sort_key: i64) -> ListRow {
+    ListRow {
+        id: id.clone(),
+        sort_key,
+        tie_key: "",
+        value: jp("{\"id\":\"$id\",\"k\":$sort_key}"),
+    }
+}
+
+// ============================================================================
+// 1. Host Lifecycle (`host/host.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/host.test.ts] load rejects invalid name cleanly, dedupes plugins/serves & guards pre-load calls" {
+    let host = ChordHost.new(.Some("srv-1"), .Some("host-p"), 5000u64)
+
+    // Pre-load guards throw not_ready
+    assert (try host.get_object("app.doc", "{}", .None, .None, 0u64, 1000u64)).is_err()
+    assert (try host.read_registry_wait(1u64)).is_err()
+    assert (try host.reload([], .None)).is_err()
+    assert host.route_hold("app.doc", .None, false) is .Rejected { code: "not_ready", .. }
+
+    // Invalid plugin name fails before mutating anything; valid load succeeds afterwards
+    let bad = mk_plugin("Bad Name!", 1u64, [], .None)
+    assert (try host.load([bad], 0u64)).is_err()
+    assert host.phase == .Unloaded
+    assert host.plugins.is_empty()
+
+    let p1 = mk_plugin("alpha", 1u64, [
+        mk_svc("app.local", 1u64, .Local, true, [], .None, false),
+        mk_svc("app.remote", 1u64, .Remote, true, [], .None, false),
+    ], .None)
+    let p1_dup = mk_plugin("alpha", 2u64, [mk_svc("app.extra", 1u64, .Local, true, [], .None, false)], .None)
+    let p2_double = mk_plugin("beta", 1u64, [
+        mk_svc("app.local", 2u64, .Local, true, [], .None, false),
+        mk_svc("app.beta", 1u64, .Local, false, [], .None, false),
+    ], .None)
+    assert host.load([p1, p1_dup, p2_double], 0u64)?
+    assert host.phase == .Ready
+    // Second load refused
+    assert (try host.load([], 0u64)).is_err()
+    // Empty-param LOCAL activated; remote empty-param NOT activated by load
+    assert host.objects.len() == 1u64
+    assert host.objects[0].type_name == "app.local"
+    assert host.objects[0].outcome == .Live
+    // Duplicate plugin and double serve reported
+    let dup_p = 0u64
+    let dup_s = 0u64
+    for i in 0..host.reports.len() {
+        if host.reports[i].kind == "duplicate_plugin" { dup_p += 1u64 }
+        if host.reports[i].kind == "duplicate_serve" { dup_s += 1u64 }
+    }
+    assert dup_p == 1u64 && dup_s == 1u64
+}
+
+test "parity(chord): [host/host.test.ts] start barrier handles blocker order, failure, remote wait & readyTimeout" {
+    let host = ChordHost.new(.Some("srv-1"), .Some("host-p"), 1000u64)
+    // Declare dependent BEFORE dependency; barrier still resolves in dependency order.
+    let p = mk_plugin("core", 1u64, [
+        mk_svc("app.child", 1u64, .Local, true, ["app.base"], .None, false),
+        mk_svc("app.base", 1u64, .Local, true, [], .None, false),
+        mk_svc("app.broken", 1u64, .Local, true, [], .Some("boom"), false),
+        mk_svc("app.parked_fail", 1u64, .Local, true, ["app.broken"], .None, false),
+        mk_svc("app.parked_remote", 1u64, .Local, true, ["remote.ext"], .None, false),
+        mk_svc("app.hang", 1u64, .Local, true, [], .None, true),
+    ], .None)
+    let settled = host.load([p], 0u64)?
+    assert !settled
+
+    // Verify outcomes before readyTimeout
+    let found_child = false
+    let found_pf = false
+    let found_pr = false
+    for i in 0..host.objects.len() {
+        let o = host.objects[i]
+        if o.type_name == "app.child" {
+            assert o.outcome == .Live
+            found_child = true
+        }
+        if o.type_name == "app.parked_fail" {
+            assert o.outcome == .Waiting
+            found_pf = true
+        }
+        if o.type_name == "app.parked_remote" {
+            assert o.outcome == .RemoteWait
+            found_pr = true
+        }
+        if o.type_name == "app.hang" {
+            assert o.outcome == .Pending
+        }
+    }
+    assert found_child && found_pf && found_pr
+
+    // Advance clock to readyTimeout: hanging open abandoned, barrier resolves
+    assert host.resolve_start_barrier(1000u64)
+    for i in 0..host.objects.len() {
+        if host.objects[i].type_name == "app.hang" {
+            assert host.objects[i].outcome == .Failed
+        }
+    }
+}
+
+test "parity(chord): [host/host.test.ts] hold routing, principal identity, L1 params & per-getter deadlines" {
+    // Host without address cannot serve remote types
+    let client = ChordHost.new(.None, .Some("alice"), 5000u64)
+    let cp = mk_plugin("c", 1u64, [mk_svc("r.doc", 1u64, .Remote, false, [], .None, false)], .None)
+    let _ = client.load([cp], 0u64)?
+    assert client.reports.len() == 1u64
+    assert client.reports[0].kind == "remote_type_unserved"
+
+    // Server host with parent link
+    let host = ChordHost.new(.Some("edge"), .Some("edge-p"), 5000u64)
+    let sp = mk_plugin("s", 1u64, [
+        mk_svc("s.local", 1u64, .Local, false, [], .None, false),
+        mk_svc("s.doc", 2u64, .Remote, false, [], .None, false),
+    ], .None)
+    let _ = host.load([sp], 0u64)?
+    // No parent link: unknown hold refused unavailable
+    assert host.route_hold("other.type", .Some("core"), false) is .Rejected { code: "unavailable", .. }
+    host.connect_parent()?
+    // Connecting again while open throws
+    assert (try host.connect_parent()).is_err()
+    // Local type never crosses parent link
+    assert host.route_hold("s.local", .Some("edge"), true) is .Rejected { reason: "local_only", .. }
+    // Relay never echoes parent hold back to parent (race 8)
+    assert host.route_hold("other.type", .Some("core"), true) is .Rejected { reason: "no_loopback", .. }
+    // Route by named host_address even if type is served locally
+    assert host.route_hold("s.doc", .Some("core"), false) is .ForwardParent { host_address: "core", .. }
+    assert host.route_hold("s.doc", .Some("edge"), false) is .Local { type_name: "s.doc" }
+
+    // L1 params check rejects non-object JSON
+    assert (try host.get_object("s.doc", "123", .None, .None, 0u64, 1000u64)).is_err()
+    // Equal principal keys share one object; distinct principals get distinct objects
+    let (id1, _) = host.get_object("s.doc", "{\"id\":\"a\"}", .Some("alice"), .None, 0u64, 1000u64)?
+    let (id2, _) = host.get_object("s.doc", "{\"id\":\"a\"}", .Some("alice"), .None, 0u64, 1000u64)?
+    let (id3, _) = host.get_object("s.doc", "{\"id\":\"a\"}", .Some("bob"), .None, 0u64, 1000u64)?
+    assert id1 == id2 && id1 != id3
+
+    // Per-getter deadlines: first expires without killing second
+    let (_, g_short) = host.get_object("s.doc", "{\"id\":\"b\"}", .Some("alice"), .Some(99u64), 0u64, 50u64)?
+    let (_, g_long) = host.get_object("s.doc", "{\"id\":\"b\"}", .Some("alice"), .Some(99u64), 0u64, 500u64)?
+    let .Some(gs) = g_short else { assert false; return }
+    let .Some(gl) = g_long else { assert false; return }
+    let exp = host.poll_getter_deadlines(100u64)
+    assert exp.len() == 1u64 && exp[0].0 == gs && exp[0].1 == "contract_mismatch"
+    host.cancel_getter(gl)
+    let exp2 = host.poll_getter_deadlines(1000u64)
+    assert exp2.is_empty()
+}
+
+test "parity(chord): [host/host.test.ts] tx commit/rollback, call serialization, reload, close order & store ownership" {
+    let open_stores: Set<str> = Set.new()
+    let h1 = ChordHost.new(.Some("h1"), .Some("p1"), 1000u64)
+    let h2 = ChordHost.new(.Some("h2"), .Some("p2"), 1000u64)
+    h1.attach_store("store-main", mut open_stores)?
+    // Rule 7: second host cannot open same store
+    assert (try h2.attach_store("store-main", mut open_stores)).is_err()
+
+    let p_base = mk_plugin("base", 1u64, [mk_svc("app.base", 1u64, .Local, true, [], .None, false)], .None)
+    let p_app = mk_plugin("app", 1u64, [mk_svc("app.top", 1u64, .Local, true, ["app.base"], .None, false)], .None)
+    assert h1.load([HostPluginSpec.clone_plugin(p_base), p_app], 0u64)?
+
+    // Transactional rollback vs commit
+    let tx_rb = h1.begin_tx()?
+    tx_rb.put("k", jp("1"))?
+    ChordHost.rollback_tx(mut tx_rb)
+    assert h1.kv_get("k").is_none()
+    let tx_ok = h1.begin_tx()?
+    tx_ok.put("k", jp("42"))?
+    h1.commit_tx(mut tx_ok)?
+    assert h1.kv_get("k") == .Some(jp("42"))
+
+    // Serialized call queue
+    assert h1.enter_call(1u64)?
+    assert !(h1.enter_call(2u64)?)
+    assert !(h1.enter_call(3u64)?)
+    assert h1.finish_call(1u64) == .Some(2u64)
+    assert h1.finish_call(2u64) == .Some(3u64)
+    assert h1.finish_call(3u64).is_none()
+
+    // Reload: abort before commit changes nothing
+    assert (try h1.reload([p_base], .BeforeCommit)).is_err()
+    assert h1.plugins.len() == 2u64
+    // Reload: changed + added + failed plugin retains old code
+    let p_app_v2 = mk_plugin("app", 2u64, [mk_svc("app.top", 2u64, .Local, true, ["app.base"], .None, false)], .None)
+    let p_base_fail = mk_plugin("base", 2u64, [], .Some("setup boom"))
+    let p_new = mk_plugin("extra", 1u64, [mk_svc("app.extra", 1u64, .Local, false, [], .None, false)], .None)
+    let diff = h1.reload([p_base_fail, p_app_v2, p_new], .AfterCommit)?
+    assert diff.committed
+    assert diff.added_plugins == ["extra"]
+    assert diff.changed_plugins == ["app"]
+    assert diff.failed_plugins == ["base"]
+    assert diff.added_types == ["app.extra"]
+
+    // Error mapping
+    assert chord_error_to_wire(.VersionMismatch { expected: 2u64, got: 1u64 }) is .Chord { code: "contract_mismatch", .. }
+    assert chord_error_to_wire(.Storage { msg: "io" }) is .Chord { code: "storage_failed", .. }
+
+    // Close: dependent closes before dependency, single pass, onError contained, storage_failed reported once
+    h1.on_error_throw_on_close = true
+    let _ = h1.backoff.failed("retry-x", 0u64)
+    h1.read_registry_wait(7u64)?
+    h1.on_storage_failure("disk full")
+    h1.on_storage_failure("disk full again")
+    h1.close()
+    assert h1.phase == .Closed
+    assert h1.close_pass_count == 1u64
+    assert h1.links_closed
+    assert h1.registry_waiters.is_empty()
+    assert h1.backoff.active_timer_count(0u64) == 0u64
+    assert h1.close_order == ["app.top", "app.base"]
+    let sf_count = 0u64
+    for i in 0..h1.reports.len() {
+        if h1.reports[i].kind == "storage_failed" { sf_count += 1u64 }
+    }
+    assert sf_count == 1u64
+    // Post-close reload rejected
+    assert (try h1.reload([], .None)).is_err()
+}
+
+// ============================================================================
+// 2. Admission Policy & Seal Fencing (`host/admission.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/admission.test.ts] decision normalization, denial message disambiguation & grant-set GC" {
+    // Empty grant equals omitted; reordered/duplicate ticks equal; -0 equals 0
+    let a1 = AdmissionDecision.Allow { granted: ["b", "a", "b"], data: .Some(jp("{\"x\":-0}")) }
+    let a2 = AdmissionDecision.Allow { granted: ["a", "b"], data: .Some(jp("{\"x\":0}")) }
+    assert admission_decisions_equal(a1, a2)
+
+    // Sol 3: reason ending like JSON is distinct from structured DenialMessage
+    let msg = DenialMessage { namespace_name: "docs", key: "noShare", params: ["server"] }
+    let d1 = AdmissionDecision.Deny { reason: "no access {\"key\":\"noShare\",\"namespace\":\"docs\",\"params\":[\"server\"]}", message: .None }
+    let d2 = AdmissionDecision.Deny { reason: "no access", message: .Some(msg) }
+    assert !admission_decisions_equal(d1, d2)
+
+    // Grant-set table supports >60 ticks and GCs unused sets when released
+    let table = GrantSetTable.new()
+    let big1: Vec<str> = []
+    let big2: Vec<str> = []
+    for i in 0u64..65u64 {
+        big1.push("tick_$i")
+        big2.push("tick_${64u64 - i}")
+    }
+    let id1 = table.intern(big1.view_of())
+    let id2 = table.intern(big2.view_of())
+    assert id1 == id2
+    assert table.active_set_count() == 1u64
+    assert table.contains_tick(id1, "tick_64")
+    table.release(id1)
+    assert table.active_set_count() == 1u64
+    table.release(id2)
+    assert table.active_set_count() == 0u64
+}
+
+test "parity(chord): [host/admission.test.ts] watch table sealing, committed-past-fence survival, reload rehearsal & revoke" {
+    let grants = GrantSetTable.new()
+    let sess = AdmittedObjectSession.new("alice", "fp-v1")
+    let allow_rw = AdmissionDecision.Allow { granted: ["read", "write"], data: .None }
+    assert sess.apply_decision(allow_rw, mut grants)
+    assert sess.holder_state == .Bound && sess.presence_listed
+    assert sess.can_see_member(grants, .Some("write"))
+    assert !sess.can_see_member(grants, .Some("admin"))
+
+    // Equal decision does NOT rebuild or seal running call
+    sess.start_call(1u64, false)
+    assert !sess.apply_decision(AdmissionDecision.Allow { granted: ["write", "read"], data: .None }, mut grants)
+    assert sess.factory_runs == 1u64
+    assert sess.calls[0].error_code.is_none()
+
+    // Reload with matching fingerprint and equal grant rehearses
+    assert sess.reload_admitted("fp-v1", AdmissionDecision.Allow { granted: ["read", "write"], data: .None }, mut grants)
+    assert sess.factory_runs == 2u64
+
+    // Mark call 1 committed past seal fence; call 2 still uncommitted; call 3 queued in call window
+    sess.mark_call_committed(1u64)
+    sess.start_call(2u64, false)
+    sess.start_call(3u64, true)
+
+    // Another allowed value seals uncommitted calls as unavailable; call 1 survives
+    let allow_r = AdmissionDecision.Allow { granted: ["read"], data: .None }
+    assert sess.apply_decision(allow_r, mut grants)
+    assert sess.calls[0].error_code.is_none()
+    assert sess.calls[1].error_code == .Some("unavailable")
+    assert sess.calls[2].error_code == .Some("unavailable")
+    assert !sess.can_see_member(grants, .Some("write"))
+
+    // Reload with different fingerprint does NOT rehearse
+    assert !sess.reload_admitted("fp-v2", AdmissionDecision.Allow { granted: ["read"], data: .None }, mut grants)
+
+    // Denial with message seals uncommitted calls forbidden/revoked with DenialMessage
+    sess.start_call(4u64, false)
+    sess.start_call(5u64, true)
+    let dm = DenialMessage { namespace_name: "docs", key: "revoked", params: ["server"] }
+    assert sess.apply_decision(.Deny { reason: "no access", message: .Some(dm) }, mut grants)
+    assert sess.holder_state == .FailedDenied
+    assert !sess.presence_listed && !sess.reports_parked_long
+    assert !sess.retry()
+    assert sess.calls[3].error_code == .Some("forbidden")
+    assert sess.calls[3].error_reason == .Some("revoked")
+    assert sess.calls[4].error_code == .Some("forbidden")
+    assert sess.calls[3].denial_message is .Some(DenialMessage { key: "revoked", .. })
+
+    // Invalid denial message breaks attempt
+    let bad_dm = DenialMessage { namespace_name: "", key: "", params: [] }
+    assert sess.apply_decision(.Deny { reason: "bad", message: .Some(bad_dm) }, mut grants)
+    assert sess.holder_state == .FailedBroken
+
+    // Source error sets FailedWaiting where retry() returns true
+    sess.on_source_error()
+    assert sess.holder_state == .FailedWaiting
+    assert sess.retry()
+
+    // host.revoke releases grant set completely
+    sess.host_revoke(mut grants)
+    assert sess.revoked && grants.active_set_count() == 0u64
+}
+
+// ============================================================================
+// 3. Ordered Source (`host/ordered-source.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/ordered-source.test.ts] ascending_splices merges touching, drops no-ops & rejects non-splice" {
+    let ops_rm: Vec<OrderedSourceOp> = []
+    for _ in 0..5 {
+        ops_rm.push(.Splice { at: 2u64, removed: 1u64, inserted: [] })
+    }
+    let .Some(merged_rm) = ascending_splices(ops_rm.view_of()) else { assert false; return }
+    assert merged_rm.len() == 1u64
+    assert merged_rm[0].at == 2u64 && merged_rm[0].removed == 5u64 && merged_rm[0].inserted.is_empty()
+
+    // Drops no-op splices
+    let noops: Vec<OrderedSourceOp> = [
+        .Splice { at: 1u64, removed: 0u64, inserted: [] },
+        .Splice { at: 3u64, removed: 0u64, inserted: [] },
+    ]
+    let .Some(empty_res) = ascending_splices(noops.view_of()) else { assert false; return }
+    assert empty_res.is_empty()
+
+    // Touching inserts + trailing removal merge into one splice; gap stays separate
+    let ins_ops: Vec<OrderedSourceOp> = [
+        .Splice { at: 1u64, removed: 0u64, inserted: [mk_srow("c0", 1)] },
+        .Splice { at: 2u64, removed: 0u64, inserted: [mk_srow("c1", 2)] },
+        .Splice { at: 3u64, removed: 1u64, inserted: [] },
+        .Splice { at: 5u64, removed: 0u64, inserted: [mk_srow("z", 9)] },
+    ]
+    let .Some(two) = ascending_splices(ins_ops.view_of()) else { assert false; return }
+    assert two.len() == 2u64
+    assert two[0].at == 1u64 && two[0].removed == 1u64 && two[0].inserted.len() == 2u64
+    assert two[1].at == 5u64 && two[1].inserted.len() == 1u64
+
+    // Non-ascending and non-splice ops return None
+    assert ascending_splices([
+        .Splice { at: 3u64, removed: 0u64, inserted: [] },
+        .Splice { at: 1u64, removed: 0u64, inserted: [mk_srow("a", 0)] },
+    ]).is_none()
+    assert ascending_splices([.Other]).is_none()
+}
+
+test "parity(chord): [host/ordered-source.test.ts] demand, pre-attach coalescing, backoff & changing input (ERNDL-1399)" {
+    let src = OrderedSource.new("q1")
+
+    // Open + close before flush skips attach completely
+    assert src.open_window()
+    src.close_window()
+    src.flush_demand()
+    assert src.attach_count == 0u64 && src.phase == .Idle
+
+    // Open attaches; second window shares it
+    assert src.open_window()
+    src.flush_demand()
+    let tok1 = src.active_token
+    assert src.attach_count == 1u64 && src.phase == .Attaching
+    assert src.open_window()
+    src.flush_demand()
+    assert src.attach_count == 1u64
+
+    // Pre-attach keeps only last call
+    assert src.on_call_rows(tok1, [mk_srow("old", 1)])
+    assert src.on_call_rows(tok1, [mk_srow("new", 2)])
+    assert src.resolve_attach(tok1, [mk_srow("init", 0)])
+    assert src.phase == .Attached
+    if src.rows is .Some(rs) {
+        assert rs.len() == 1u64 && rs[0].id == "new"
+    } else { assert false }
+
+    // Failure episode reported once per episode; next value heals
+    assert src.on_call_error(tok1, "boom 1")
+    assert src.on_call_error(tok1, "boom 2")
+    assert src.error_reports.len() == 1u64
+    assert src.on_call_rows(tok1, [mk_srow("healed", 3)])
+    assert src.last_error.is_none()
+
+    // Changing input: A -> B -> A in one batch is a no-op
+    src.set_input("q2")
+    src.set_input("q1")
+    src.commit_input_batch()
+    assert src.window_restarts == 0u64 && src.phase == .Attached
+
+    // Changing input A -> B detaches old, ignores calls in transition batch, attaches B
+    src.set_input("q2")
+    assert !src.on_call_rows(tok1, [mk_srow("stale", 9)])
+    src.commit_input_batch()
+    let tok2 = src.active_token
+    assert src.input_id == "q2" && src.window_restarts == 1u64 && src.rows.is_none()
+    // Late resolve of overtaken tok1 is detached once and ignored
+    assert !src.resolve_attach(tok1, [mk_srow("late", 9)])
+
+    // Reject schedules exponential backoff; changing input attaches immediately & resets backoff
+    let d1 = src.reject_attach(tok2, "net err", 100u64)
+    assert d1 == .Some(1000u64) && src.phase == .BackingOff
+    src.set_input("q3")
+    src.commit_input_batch()
+    assert src.phase == .Attaching && src.backoff.active_timer_count(100u64) == 0u64
+
+    // Retire detaches and refuses new windows
+    src.retire()
+    assert src.phase == .Retired
+    assert !src.open_window()
+}
+
+// ============================================================================
+// 4. Contract-Version Adapted Views (`host/adapted.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/adapted.test.ts] older consumer mapping, keyed members, rollback, events, grantables & GC" {
+    let reg = VersionAdapterRegistry.new(2u64)
+    reg.register_mapping(VersionMapping {
+        consumer_version: 1u64,
+        provider_version: 2u64,
+        refused_members: [],
+        member_maps: [
+            AdaptedMemberMap {
+                member_name: "amount_cents",
+                source_field: "amount_dollars",
+                rename_to: .Some("amount"),
+                removed_default: .None,
+                refused: false,
+                replacement_method: .None,
+                grantable: false,
+                required_tick: .None,
+                scale_factor: 100,
+            },
+            AdaptedMemberMap {
+                member_name: "legacy_flag",
+                source_field: "legacy_flag",
+                rename_to: .None,
+                removed_default: .Some(jp("false")),
+                refused: false,
+                replacement_method: .None,
+                grantable: false,
+                required_tick: .None,
+                scale_factor: 1,
+            },
+            AdaptedMemberMap {
+                member_name: "secret",
+                source_field: "secret",
+                rename_to: .None,
+                removed_default: .None,
+                refused: false,
+                replacement_method: .None,
+                grantable: true,
+                required_tick: .Some("admin"),
+                scale_factor: 1,
+            },
+            AdaptedMemberMap {
+                member_name: "old_write",
+                source_field: "old_write",
+                rename_to: .None,
+                removed_default: .None,
+                refused: false,
+                replacement_method: .Some("new_write"),
+                grantable: true,
+                required_tick: .Some("write"),
+                scale_factor: 1,
+            },
+            AdaptedMemberMap {
+                member_name: "metric_a",
+                source_field: "metric_a",
+                rename_to: .None,
+                removed_default: .None,
+                refused: false,
+                replacement_method: .None,
+                grantable: false,
+                required_tick: .None,
+                scale_factor: 10,
+            },
+            AdaptedMemberMap {
+                member_name: "metric_b",
+                source_field: "metric_b",
+                rename_to: .None,
+                removed_default: .None,
+                refused: false,
+                replacement_method: .None,
+                grantable: false,
+                required_tick: .None,
+                scale_factor: 1000,
+            },
+        ],
+        removed_events: ["deprecated_evt"],
+        event_mapping_error: .None,
+    })
+
+    // Consumer with "write" but not "admin"
+    let c1 = reg.bind_consumer(1u64, ["write"])?
+    let c_no_write = reg.bind_consumer(1u64, [])?
+    let c2 = reg.bind_consumer(2u64, ["admin"])?
+    assert reg.adapted_instance_count == 2u64
+
+    let st = reg.read_state(c1, jp("{\"amount_dollars\":5,\"secret\":\"top\"}"))?
+    assert st.encode() == "{\"amount\":500,\"legacy_flag\":false}"
+
+    // Grantable method checked BEFORE replacement runs
+    assert reg.resolve_method_call(c1, "old_write")? == "new_write"
+    assert (try reg.resolve_method_call(c_no_write, "old_write")).is_err()
+
+    // Two keyed members over one document use independent mappings
+    assert reg.read_keyed(c1, "metric_a", "k1", jp("3"))? == jp("30")
+    assert reg.read_keyed(c1, "metric_b", "k1", jp("3"))? == jp("3000")
+
+    // Last mapped value retained while provider removed/parked (never raw shape)
+    reg.provider_available = false
+    assert reg.read_state(c1, jp("{\"amount_dollars\":999}"))? == st
+    assert reg.read_keyed(c1, "metric_a", "k1", jp("999"))? == jp("30")
+
+    // Rollback v2 -> v1 -> v2 preserves both handles
+    reg.set_provider_version(1u64)
+    assert reg.read_state(c1, jp("{\"amount\":7}"))? == jp("{\"amount\":7}")
+    reg.set_provider_version(2u64)
+    assert reg.read_state(c1, jp("{\"amount_dollars\":8}"))? == jp("{\"amount\":800,\"legacy_flag\":false}")
+
+    // Events: removed event dropped for older consumer, delivered to current
+    reg.emit_event("deprecated_evt", "x")
+    reg.emit_event("live_evt", "y")
+    assert reg.consumers[0].received_events == ["live_evt:v1:y"]
+    assert reg.consumers[2].received_events == ["deprecated_evt:x", "live_evt:y"]
+
+    // Release GC (only c1 and c_no_write were adapted v1 consumers; c2 is current v2)
+    reg.release_consumer(c1)
+    reg.release_consumer(c_no_write)
+    assert reg.adapted_instance_count == 0u64
+    let _ = c2
+}
+
+// ============================================================================
+// 5. Durable/Chord Job Queue (`jobs/job.test.ts`)
+// ============================================================================
+
+test "parity(chord): [jobs/job.test.ts] arg validation, dedup, concurrency & tx rollback on initial failure" {
+    let q = JobQueue.new("app.store", 1000u64)
+    q.declare(JobDef {
+        name: "app.work",
+        version: 1u64,
+        concurrency: 1u64,
+        has_finish: true,
+        required_arg_key: .Some("cmd"),
+        initial_state_error: .None,
+    })?
+    q.declare(JobDef {
+        name: "app.bad_init",
+        version: 1u64,
+        concurrency: 2u64,
+        has_finish: false,
+        required_arg_key: .None,
+        initial_state_error: .Some("bad state"),
+    })?
+
+    // Invalid args rejected before recording
+    assert (try q.start_job("app.work", jp("{}"), .None)).is_err()
+    assert q.runs.is_empty()
+
+    // Dedup returns same unsettled run regardless of args (same tx & across tx)
+    let tx1 = q.begin_tx()
+    let (r1, c1) = q.start_in_tx(mut tx1, "app.work", jp("{\"cmd\":\"a\"}"), .Some("k1"), false, .None)?
+    let (r1_dup, c1_dup) = q.start_in_tx(mut tx1, "app.work", jp("{\"cmd\":\"b\"}"), .Some("k1"), false, .None)?
+    assert c1 && !c1_dup && r1 == r1_dup
+    q.commit_tx(mut tx1)?
+
+    // Concurrency limit rejects unavailable/busy
+    assert (try q.start_job("app.work", jp("{\"cmd\":\"c\"}"), .Some("k2"))).is_err()
+
+    // initial() failure rolls back tx writes too
+    let tx_rb = q.begin_tx()
+    tx_rb.write("doc", jp("99"))
+    assert (try q.start_in_tx(mut tx_rb, "app.bad_init", jp("{}"), .None, false, .None)).is_err()
+    assert q.get_doc("doc").is_none()
+
+    // Move r1 to Finishing; finish can chain same job with same key at concurrency 1
+    q.update_state(r1, jp("{\"out\":\"ok\"}"))?
+    assert q.single_entry_updates == 1u64
+    let _ = q.complete_run(r1, .Some(jp("{\"exit\":0}")), .None)?
+    let tx_ch = q.begin_tx()
+    let (r2, c2) = q.start_in_tx(mut tx_ch, "app.work", jp("{\"cmd\":\"chain\"}"), .Some("k1"), false, .Some(r1))?
+    assert c2 && r2 != r1
+    q.commit_tx(mut tx_ch)?
+    assert q.run_finish_attempt(r1, .None, ["log"], [jp("1")], 0u64)? == .Done
+    assert q.get_doc("log") == .Some(jp("1"))
+    assert q.handle_outcome(r1)?.kind == "done"
+    assert (try q.wait_by_id(r1)).is_err()
+    q.wait_by_id(r2)?
+}
+
+test "parity(chord): [jobs/job.test.ts] abort semantics, finish 1s doubling backoff, block after 5 failures & keep-alive" {
+    let q = JobQueue.new("app.store", 500u64)
+    q.declare(JobDef {
+        name: "app.shell",
+        version: 1u64,
+        concurrency: 1u64,
+        has_finish: true,
+        required_arg_key: .None,
+        initial_state_error: .None,
+    })?
+
+    // Abort then throw -> aborted (not failed)
+    let (ra, _) = q.start_job("app.shell", jp("{}"), .Some("a"))?
+    assert q.abort_run(ra)
+    let oa = q.complete_run(ra, .None, .Some("stopped"))?
+    assert oa.kind == "aborted"
+    assert q.run_finish_attempt(ra, .None, [], [], 0u64)? == .Done
+
+    // Fail finish 5 times: 1s, 2s, 4s, 8s backoff then Blocked
+    let (rb, _) = q.start_job("app.shell", jp("{}"), .Some("k"))?
+    let _ = q.complete_run(rb, .Some(jp("{\"exit\":0}")), .None)?
+    assert q.run_finish_attempt(rb, .Some("f1"), [], [], 0u64)? == .Finishing
+    assert q.runs[0].finish_next_at_ms == .Some(1000u64)
+    assert q.run_finish_attempt(rb, .Some("f2"), [], [], 1000u64)? == .Finishing
+    assert q.runs[0].finish_next_at_ms == .Some(3000u64)
+    assert q.run_finish_attempt(rb, .Some("f3"), [], [], 3000u64)? == .Finishing
+    assert q.runs[0].finish_next_at_ms == .Some(7000u64)
+    assert q.run_finish_attempt(rb, .Some("f4"), [], [], 7000u64)? == .Finishing
+    assert q.run_finish_attempt(rb, .Some("f5"), [], [], 15000u64)? == .Blocked
+
+    // Blocked run does not count toward concurrency, but dedup returns it
+    let (rb_dup, rb_new) = q.start_job("app.shell", jp("{}"), .Some("k"))?
+    assert !rb_new && rb_dup == rb
+    let (rc, rc_new) = q.start_job("app.shell", jp("{}"), .Some("other"))?
+    assert rc_new && rc != rb
+
+    // Keep-alive keeps object alive while holders == 0 and rc runs
+    q.holders = 0u64
+    assert q.poll_keep_alive(20000u64)
+    assert !q.object_ended
+    // Abort drops blocked run and reports job_dropped
+    assert q.abort_run(rb)
+    let dropped_cnt = 0u64
+    for i in 0..q.reports.len() {
+        if q.reports[i].kind == "job_dropped" { dropped_cnt += 1u64 }
+    }
+    assert dropped_cnt == 1u64
+
+    // Complete rc, wait past linger -> object ends and GC leaves nothing
+    let _ = q.complete_run(rc, .Some(jp("1")), .None)?
+    assert q.run_finish_attempt(rc, .None, [], [], 20000u64)? == .Done
+    assert q.poll_keep_alive(20000u64)
+    assert !q.poll_keep_alive(20600u64)
+    assert q.object_ended && q.running_entries().is_empty()
+}
+
+test "parity(chord): [jobs/job.test.ts] worker lease claim, renew, expiry reclaim & stale worker fencing" {
+    let q = JobQueue.new("app.worker", 100u64)
+    q.declare(JobDef {
+        name: "app.task",
+        version: 1u64,
+        concurrency: 4u64,
+        has_finish: false,
+        required_arg_key: .None,
+        initial_state_error: .None,
+    })?
+    let (rid, _) = q.start_job("app.task", jp("{}"), .None)?
+    let e1 = q.claim_lease(rid, "w1", 0u64, 5000u64)?
+    // Second worker rejected while lease valid
+    assert (try q.claim_lease(rid, "w2", 1000u64, 5000u64)).is_err()
+    // Owner renews
+    q.renew_lease(rid, "w1", e1, 4000u64, 5000u64)?
+    assert q.reclaim_expired_leases(8000u64).is_empty()
+    // Expires at 9000 -> reclaimed, attempt_count incremented
+    let reclaimed = q.reclaim_expired_leases(9000u64)
+    assert reclaimed == [rid]
+    assert q.runs[0].attempt_count == 2u64
+    // w2 claims with higher epoch; stale w1 completion fenced
+    let e2 = q.claim_lease(rid, "w2", 9001u64, 5000u64)?
+    assert e2 > e1
+    assert (try q.complete_leased(rid, "w1", e1, jp("999"))).is_err()
+    let out = q.complete_leased(rid, "w2", e2, jp("42"))?
+    assert out.kind == "done" && out.result == .Some(jp("42"))
+    assert q.runs.is_empty()
+}

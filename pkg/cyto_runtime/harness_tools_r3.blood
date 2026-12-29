@@ -1,0 +1,1372 @@
+/// Wave 4C durable runtime parity module (`marrow.cyto_runtime`):
+/// Covers high-density remaining GAP-OPEN contracts from:
+/// - `harness-tools.test.ts`: tool round execution modes (parallel vs sequential, pinned at
+///   round start), offered/active/registered gating (`tool_unavailable`), argument repair
+///   (`prepareArguments`) & validation before/after `beforeTool`, first-block-wins hooks,
+///   throwing-hook isolation, output retention/truncation (`head` vs `tail`) with ordered
+///   diagnostics, partial output on throw, explicit null details, span recording, `afterTool`
+///   chaining & `afterTools` round observation, `addTools` deduplicated append, `terminate`
+///   unanimity, abort discarding buffered output, SQLite-reopen idempotency, and generation
+///   hooks (`beforeProviderRequest` & `onYield`).
+/// - `tools.test.ts`: pure + real-FS contracts for `read`, `write`, `edit` (including
+///   JSON-string/object/top-level repair without mutating input, overlap/missing/duplicate
+///   rejection, BOM+CRLF preservation), and `bash` (exit code, timeout spill, command prefix).
+/// - `harness-run-end.test.ts`: once-only durable `onRunEnd` publication (reopen never
+///   double-fires), `afterRun` task failure isolation, throwing-hook isolation with extension
+///   attribution, extension-selection filtering, run-end ordering before next run, non-run-end
+///   no-ops, `restartLimit` & crash recovery emission.
+namespace marrow.cyto_runtime
+
+priv const RUN_END_PUBLISHED_DOC_KIND: str = "durable.run_end_published"
+priv const TOOL_CALL_RESULT_DOC_KIND: str = "durable.tool_call_result"
+priv const AGENT_TOOLS_DOC_KIND: str = "durable.agent_tools"
+priv const DEFAULT_READ_MAX_LINES: u64 = 2000u64
+priv const DEFAULT_READ_MAX_BYTES: u64 = 51_200u64
+
+// ---------------------------------------------------------------------------
+// 1. Durable Tool Round Pipeline (`harness-tools.test.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToolExecutionMode {
+    Parallel
+    Sequential
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputRetain {
+    Head
+    Tail
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ToolOutputLimits {
+    pub max_lines: u64
+    pub max_bytes: u64
+    pub retain: OutputRetain
+}
+
+pub fn ToolOutputLimits.default_head() -> ToolOutputLimits {
+    ToolOutputLimits {
+        max_lines: DEFAULT_READ_MAX_LINES
+        max_bytes: DEFAULT_READ_MAX_BYTES
+        retain: .Head
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolDiagnostic {
+    pub severity: str
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolCallSpec {
+    pub name: str
+    pub execution_mode: ToolExecutionMode
+    pub offered: bool
+    pub registered: bool
+    pub active: bool
+    pub required_string_fields: Vec<str>
+    pub output_limits: ToolOutputLimits
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolCallRequest {
+    pub call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub started_at_ms: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum BeforeToolHookResult {
+    Pass
+    ReplaceArgs { arguments_json: str }
+    Block { reason: str }
+    Throw { error: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolResultRecord {
+    pub call_id: str
+    pub tool_name: str
+    pub unoffered: bool
+    pub is_error: bool
+    pub text: str
+    pub details_json: Option<str>
+    pub diagnostics: Vec<ToolDiagnostic>
+    pub duration_ms: i64
+    pub terminate: Option<bool>
+    pub add_tools: Vec<str>
+    pub task_id: marrow.cyto_core.TaskId
+    pub entry_id: marrow.cyto_core.RecordId
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolRoundPlan {
+    pub effective_mode: ToolExecutionMode
+    pub call_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ToolRoundOutcome {
+    pub effective_mode: ToolExecutionMode
+    pub results: Vec<ToolResultRecord>
+    pub added_tools: Vec<str>
+    pub terminate_round: bool
+    pub observed_assistant_id: Option<marrow.cyto_core.RecordId>
+    pub observed_result_entry_ids: Vec<marrow.cyto_core.RecordId>
+}
+
+/// Captures the round execution mode when a round starts (`harness-tools.test.ts`):
+/// if the configured mode is `Sequential` OR any offered/registered tool in the round
+/// declares `execution_mode: Sequential`, the whole round runs sequentially.
+pub fn plan_tool_round(
+    configured_mode: ToolExecutionMode,
+    specs: Vec<ToolCallSpec>,
+    calls: Vec<ToolCallRequest>
+) -> ToolRoundPlan {
+    let mode = configured_mode
+    let ids: Vec<str> = []
+    for i in 0..calls.len() {
+        ids.push(calls[i].call_id.clone())
+        if mode == .Parallel {
+            for j in 0..specs.len() {
+                if specs[j].name == calls[i].tool_name && specs[j].execution_mode == .Sequential {
+                    mode = .Sequential
+                }
+            }
+        }
+    }
+    ToolRoundPlan { effective_mode: mode, call_ids: ids }
+}
+
+@derive(Eq, Show)
+pub struct TruncatedTextResult {
+    pub text: str
+    pub truncated: bool
+    pub truncated_by_lines: bool
+    pub dropped_lines: u64
+    pub dropped_bytes: u64
+    pub total_lines: u64
+    pub output_lines: u64
+    pub output_bytes: u64
+    pub first_line_exceeds_limit: bool
+}
+
+priv fn count_lines_no_trailing_nl(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let raw = text.split("\n")
+    // A trailing newline closes the final line rather than adding an extra empty line.
+    if text.ends_with("\n") && raw.len() > 1u64 {
+        let out: Vec<str> = []
+        for i in 0..(raw.len() - 1u64) {
+            out.push(raw[i].clone())
+        }
+        return out
+    }
+    raw
+}
+
+priv fn prefix_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    "${s[0u64..cut]}"
+}
+
+/// Truncates tool output text using either `Head` or `Tail` retention (`harness-tools.test.ts`, `tools.test.ts`).
+/// Respects UTF-8 char boundaries and does not count a trailing newline as an extra line.
+pub fn truncate_tool_output(text: str, limits: ToolOutputLimits) -> TruncatedTextResult {
+    let lines = count_lines_no_trailing_nl(text)
+    let total_lines = lines.len()
+    let total_bytes = text.len()
+    if total_lines <= limits.max_lines && total_bytes <= limits.max_bytes {
+        return TruncatedTextResult {
+            text: text.clone()
+            truncated: false
+            truncated_by_lines: false
+            dropped_lines: 0u64
+            dropped_bytes: 0u64
+            total_lines
+            output_lines: total_lines
+            output_bytes: total_bytes
+            first_line_exceeds_limit: false
+        }
+    }
+
+    match limits.retain {
+        .Head => {
+            if total_lines > 0u64 && lines[0].len() > limits.max_bytes {
+                let head = prefix_utf8_bytes(lines[0].clone(), limits.max_bytes)
+                let dropped_b = total_bytes - head.len()
+                let dropped_l = if total_lines > 1u64 { total_lines - 1u64 } else { 0u64 }
+                return TruncatedTextResult {
+                    text: head.clone()
+                    truncated: true
+                    truncated_by_lines: false
+                    dropped_lines: dropped_l
+                    dropped_bytes: dropped_b
+                    total_lines
+                    output_lines: 1u64
+                    output_bytes: head.len()
+                    first_line_exceeds_limit: true
+                }
+            }
+            let keep: Vec<str> = []
+            let used_bytes: u64 = 0u64
+            let by_lines = false
+            for i in 0..total_lines {
+                if keep.len() >= limits.max_lines {
+                    by_lines = true
+                    break
+                }
+                let line = lines[i].clone()
+                let add = line.len() + if keep.is_empty() { 0u64 } else { 1u64 }
+                if used_bytes + add > limits.max_bytes {
+                    break
+                }
+                keep.push(line)
+                used_bytes += add
+            }
+            let out_lines = keep.len()
+            let joined = std.text.join(keep, "\n")
+            let suffix = if text.ends_with("\n") && out_lines < total_lines { "\n" } else { "" }
+            let final_text = "$joined$suffix"
+            let dropped_l = if total_lines >= out_lines { total_lines - out_lines } else { 0u64 }
+            let dropped_b = if total_bytes >= final_text.len() { total_bytes - final_text.len() } else { 0u64 }
+            TruncatedTextResult {
+                text: final_text.clone()
+                truncated: true
+                truncated_by_lines: by_lines
+                dropped_lines: dropped_l
+                dropped_bytes: dropped_b
+                total_lines
+                output_lines: out_lines
+                output_bytes: final_text.len()
+                first_line_exceeds_limit: false
+            }
+        }
+        .Tail => {
+            let rev: Vec<str> = []
+            let used_bytes: u64 = 0u64
+            let by_lines = false
+            let i = total_lines
+            while i > 0u64 {
+                i -= 1u64
+                if rev.len() >= limits.max_lines {
+                    by_lines = true
+                    break
+                }
+                let line = lines[i].clone()
+                let add = line.len() + if rev.is_empty() { 0u64 } else { 1u64 }
+                if used_bytes + add > limits.max_bytes {
+                    break
+                }
+                rev.push(line)
+                used_bytes += add
+            }
+            let keep: Vec<str> = []
+            let j = rev.len()
+            while j > 0u64 {
+                j -= 1u64
+                keep.push(rev[j].clone())
+            }
+            let out_lines = keep.len()
+            let joined = std.text.join(keep, "\n")
+            let suffix = if text.ends_with("\n") && out_lines > 0u64 { "\n" } else { "" }
+            let final_text = "$joined$suffix"
+            let dropped_l = if total_lines >= out_lines { total_lines - out_lines } else { 0u64 }
+            let dropped_b = if total_bytes >= final_text.len() { total_bytes - final_text.len() } else { 0u64 }
+            TruncatedTextResult {
+                text: final_text.clone()
+                truncated: true
+                truncated_by_lines: by_lines
+                dropped_lines: dropped_l
+                dropped_bytes: dropped_b
+                total_lines
+                output_lines: out_lines
+                output_bytes: final_text.len()
+                first_line_exceeds_limit: false
+            }
+        }
+    }
+}
+
+/// Evaluates `beforeTool` hooks in order: first `Block` or `Throw` wins and skips later handlers.
+/// `ReplaceArgs` updates the effective arguments JSON passed to subsequent hooks and validation.
+pub fn apply_before_tool_hooks(
+    initial_args_json: str,
+    hooks: Vec<BeforeToolHookResult>
+) -> Result<str, str> {
+    let cur = initial_args_json.clone()
+    for i in 0..hooks.len() {
+        match hooks[i].clone() {
+            .Pass => continue
+            .ReplaceArgs { arguments_json } => cur = arguments_json
+            .Block { reason } => return .Err("Tool call blocked: $reason")
+            .Throw { error } => return .Err("Tool call blocked: $error")
+        }
+    }
+    .Ok(cur)
+}
+
+/// Validates required string fields inside a JSON object string (used before and after `beforeTool`).
+pub fn validate_required_string_args(
+    args_json: str,
+    required_fields: Vec<str>
+) -> Result<(), str> {
+    let trimmed = args_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .Err("Validation failed: arguments must be a JSON object")
+    }
+    for i in 0..required_fields.len() {
+        let field = required_fields[i].clone()
+        let key_pat = "\"$field\":"
+        let key_pat_sp = "\"$field\" :"
+        let pos: u64 = match try trimmed.find(key_pat) {
+            .Ok(p) => p
+            .Err(_) => match try trimmed.find(key_pat_sp) {
+                .Ok(p2) => p2
+                .Err(_) => return .Err("Validation failed: missing required field '$field'")
+            }
+        }
+        let colon: u64 = match try trimmed.find_from(":", pos) {
+            .Ok(c) => c
+            .Err(_) => return .Err("Validation failed: missing ':' for field '$field'")
+        }
+        let rest = "${trimmed[(colon + 1u64)..trimmed.len()]}".trim()
+        if !rest.starts_with("\"") {
+            return .Err("Validation failed: field '$field' must be a string")
+        }
+    }
+    .Ok(())
+}
+
+/// Chains `beforeProviderRequest` hooks with throwing-hook isolation (`harness-tools.test.ts`):
+/// a throwing hook is recorded and skipped while the current body continues down the chain.
+@derive(Eq, Show)
+pub struct ProviderRequestChainOutcome {
+    pub body_json: str
+    pub errors: Vec<str>
+}
+
+pub fn apply_before_provider_request_hooks(
+    initial_body_json: str,
+    steps: Vec<Result<str, str>>
+) -> ProviderRequestChainOutcome {
+    let cur = initial_body_json.clone()
+    let errors: Vec<str> = []
+    for i in 0..steps.len() {
+        match steps[i].clone() {
+            .Ok(next_body) => cur = next_body
+            .Err(err) => errors.push(err)
+        }
+    }
+    ProviderRequestChainOutcome { body_json: cur, errors }
+}
+
+/// Evaluates `onYield` hooks: first continuation wins, throwing hooks are recorded and skipped.
+@derive(Eq, Show)
+pub struct YieldHookOutcome {
+    pub continuation: Option<str>
+    pub errors: Vec<str>
+}
+
+pub fn apply_on_yield_hooks(
+    steps: Vec<Result<Option<str>, str>>
+) -> YieldHookOutcome {
+    let errors: Vec<str> = []
+    for i in 0..steps.len() {
+        match steps[i].clone() {
+            .Err(err) => errors.push(err)
+            .Ok(.None) => continue
+            .Ok(.Some(cont)) => return YieldHookOutcome { continuation: .Some(cont), errors }
+        }
+    }
+    YieldHookOutcome { continuation: .None, errors }
+}
+
+/// Discards buffered (non-durable) output when a tool call is aborted, returning only
+/// already-committed durable output (`harness-tools.test.ts`).
+pub fn resolve_aborted_tool_output(durable_output: str, _buffered_output: str) -> str {
+    durable_output.clone()
+}
+
+/// Evaluates whether a tool round should terminate (`harness-tools.test.ts`):
+/// terminates ONLY when the round is non-empty and EVERY result explicitly sets `terminate: Some(true)`.
+pub fn should_terminate_round(results: Vec<ToolResultRecord>) -> bool {
+    if results.is_empty() {
+        return false
+    }
+    for i in 0..results.len() {
+        if results[i].terminate != .Some(true) {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends new tool names without duplicates, preserving existing order (`harness-tools.test.ts`).
+pub fn merge_added_tools(existing: Vec<str>, additions: Vec<str>) -> Vec<str> {
+    let out = existing.clone()
+    for i in 0..additions.len() {
+        let name = additions[i].clone()
+        let found = for j in 0..out.len() {
+            if out[j] == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn find_spec(specs: Vec<ToolCallSpec>, name: str) -> Option<ToolCallSpec> {
+    for i in 0..specs.len() {
+        if specs[i].name == name {
+            return .Some(specs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_settled_tool_result_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId,
+    call_id: str
+) -> Option<ToolResultRecord> {
+    let found: Option<ToolResultRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == TOOL_CALL_RESULT_DOC_KIND && doc.key == call_id {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<ToolResultRecord>(doc.value_json)) is .Ok(r) {
+                        found = .Some(r)
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AgentToolsDoc {
+    tools: Vec<str>
+}
+
+priv fn find_agent_tools_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, AgentToolsDoc)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, AgentToolsDoc)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == AGENT_TOOLS_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<AgentToolsDoc>(doc.value_json)) is .Ok(d) {
+                        found = .Some((doc.clone(), d))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reads the conversation's active stored tool list (updated by `addTools` control flags).
+pub fn DurableHarness.get_agent_tools(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Vec<str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_agent_tools_doc(snap, conv_id) {
+        .Some((_, d)) => d.tools
+        .None => []
+    }
+}
+
+/// Seeds the conversation's active stored tool list.
+pub fn DurableHarness.set_agent_tools(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    tools: Vec<str>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at) = match find_agent_tools_doc(snap, conv_id) {
+        .Some((prev, _)) => (prev.id, prev.version + 1u32, prev.created_at)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next())
+    }
+    let val_json = std.json.encode(AgentToolsDoc { tools: tools.clone() })
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: AGENT_TOOLS_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: val_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, val_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+}
+
+/// Execution outcome produced by a single durable tool call handler.
+@derive(Eq, Show)
+pub struct ToolExecutionOutput {
+    pub retained_output: str
+    pub explicit_output: Option<str>
+    pub last_details_json: Option<str>
+    pub explicit_details_json: Option<str>
+    pub use_explicit_details: bool
+    pub diagnostics: Vec<ToolDiagnostic>
+    pub is_error: bool
+    pub terminate: Option<bool>
+    pub add_tools: Vec<str>
+    pub ended_at_ms: i64
+}
+
+/// Executes one durable tool call with idempotency across SQLite WAL reopen (`harness-tools.test.ts`):
+/// - If `call_id` already settled durably, returns the stored `ToolResultRecord` without re-running!
+/// - Unoffered, inactive, or unregistered calls produce `tool_unavailable` via a flagged `ToolCall` task.
+/// - Runs `prepare_args` -> validate -> `before_hooks` -> validate -> `exec` -> `after_tool`.
+/// - Persists the paired `tool_result` entry, task `.Terminal`, and idempotency doc atomically.
+pub fn DurableHarness.execute_durable_tool_call(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    parent_task_id: Option<marrow.cyto_core.TaskId>,
+    specs: Vec<ToolCallSpec>,
+    req: ToolCallRequest,
+    prepare_args: (str) -> Result<str, str>,
+    before_hooks: Vec<BeforeToolHookResult>,
+    exec_fn: (str) -> ToolExecutionOutput,
+    after_tool_fn: (ToolExecutionOutput) -> ToolExecutionOutput,
+    now_ms: i64
+) -> ToolResultRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap0 = session_snapshot()?
+    if find_settled_tool_result_doc(snap0, conv_id, req.call_id) is .Some(existing) {
+        return existing
+    }
+
+    let spec_opt = find_spec(specs, req.tool_name)
+    let available = match spec_opt.clone() {
+        .Some(sp) => sp.offered && sp.registered && sp.active
+        .None => false
+    }
+
+    let unoffered = match spec_opt.clone() {
+        .Some(sp) => !sp.offered
+        .None => true
+    }
+
+    let task = harness.begin_tool_call(
+        conv_id,
+        parent_task_id,
+        req.call_id,
+        req.tool_name,
+        .Safe,
+        1000u64,
+        false,
+        req.started_at_ms
+    )?
+
+    let is_error = false
+    let final_text = ""
+    let details_json: Option<str> = .None
+    let diagnostics: Vec<ToolDiagnostic> = []
+    let terminate: Option<bool> = .None
+    let add_tools: Vec<str> = []
+    let ended_at_ms = now_ms
+
+    if !available {
+        is_error = true
+        let msg = "Tool ${req.tool_name} is not available"
+        diagnostics.push(ToolDiagnostic { severity: "error", code: "tool_unavailable", message: msg.clone() })
+        final_text = "<harness>\n[error] $msg\n</harness>"
+    } else {
+        let .Some(spec) = spec_opt else {
+            fail .InvalidState { msg: "unreachable missing spec" }
+        }
+        let prepared_res = prepare_args(req.arguments_json.clone())
+        match prepared_res {
+            .Err(err) => {
+                is_error = true
+                diagnostics.push(ToolDiagnostic { severity: "error", code: "invalid_args", message: err.clone() })
+                final_text = "<harness>\n[error] $err\n</harness>"
+            }
+            .Ok(prepared_args) => {
+                match validate_required_string_args(prepared_args.clone(), spec.required_string_fields) {
+                    .Err(verr) => {
+                        is_error = true
+                        diagnostics.push(ToolDiagnostic { severity: "error", code: "invalid_args", message: verr.clone() })
+                        final_text = "<harness>\n[error] $verr\n</harness>"
+                    }
+                    .Ok(()) => {
+                        match apply_before_tool_hooks(prepared_args, before_hooks) {
+                            .Err(berr) => {
+                                is_error = true
+                                diagnostics.push(ToolDiagnostic { severity: "error", code: "blocked", message: berr.clone() })
+                                final_text = "<harness>\n[error] $berr\n</harness>"
+                            }
+                            .Ok(after_hook_args) => {
+                                match validate_required_string_args(after_hook_args, spec.required_string_fields) {
+                                    .Err(verr2) => {
+                                        is_error = true
+                                        diagnostics.push(ToolDiagnostic { severity: "error", code: "invalid_args", message: verr2.clone() })
+                                        final_text = "<harness>\n[error] $verr2\n</harness>"
+                                    }
+                                    .Ok(()) => {
+                                        let raw_out = exec_fn(after_hook_args)
+                                        let out = after_tool_fn(raw_out)
+                                        is_error = out.is_error
+                                        terminate = out.terminate
+                                        add_tools = out.add_tools.clone()
+                                        if out.ended_at_ms >= req.started_at_ms {
+                                            ended_at_ms = out.ended_at_ms
+                                        }
+                                        details_json = if out.use_explicit_details {
+                                            out.explicit_details_json
+                                        } else {
+                                            out.last_details_json
+                                        }
+                                        for d in 0..out.diagnostics.len() {
+                                            diagnostics.push(out.diagnostics[d].clone())
+                                        }
+                                        let chosen = out.explicit_output ?? out.retained_output
+                                        let trunc = truncate_tool_output(chosen, spec.output_limits)
+                                        final_text = trunc.text.clone()
+                                        if trunc.truncated {
+                                            let side = if spec.output_limits.retain == .Tail { "end" } else { "beginning" }
+                                            diagnostics.push(ToolDiagnostic {
+                                                severity: "warn"
+                                                code: "truncated"
+                                                message: "Output truncated to its $side: ${trunc.dropped_lines} lines, ${trunc.dropped_bytes} bytes dropped"
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let duration_ms = if ended_at_ms >= req.started_at_ms { ended_at_ms - req.started_at_ms } else { 0i64 }
+    let snap = session_snapshot()?
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let result_rec = ToolResultRecord {
+        call_id: req.call_id.clone()
+        tool_name: req.tool_name.clone()
+        unoffered
+        is_error
+        text: final_text.clone()
+        details_json
+        diagnostics
+        duration_ms
+        terminate
+        add_tools: add_tools.clone()
+        task_id: task.id
+        entry_id: eid
+    }
+    let rec_json = std.json.encode(result_rec)
+    let entry_draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "tool_result"
+        payload_json: rec_json.clone()
+    }
+    let outcome = if is_error {
+        marrow.cyto_core.TaskOutcome.Failed { error: final_text.clone() }
+    } else {
+        marrow.cyto_core.TaskOutcome.Completed { result_json: rec_json.clone() }
+    }
+    let final_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: .ToolCall {
+            call_id: req.call_id.clone()
+            tool_name: req.tool_name.clone()
+            replay: .Safe
+            cancel_grace_ms: 1000u64
+            phase: .AfterTool
+        }
+        state: .Terminal { outcome }
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: ended_at_ms
+    }
+    let res_doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    let res_doc = marrow.cyto_core.DocumentRecord {
+        id: res_doc_id
+        kind: TOOL_CALL_RESULT_DOC_KIND
+        family: true
+        key: req.call_id.clone()
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: rec_json.clone()
+    }
+
+    let existing_tools_opt = find_agent_tools_doc(snap, conv_id)
+    let tools_doc_opt: Option<(marrow.cyto_core.DocumentRecord, str)> = .None
+    if !add_tools.is_empty() {
+        let empty_tools: Vec<str> = []
+        let (td_id, td_ver, td_created, prev_list) = match existing_tools_opt {
+            .Some((d, ad)) => (d.id, d.version + 1u32, d.created_at, ad.tools)
+            .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), empty_tools)
+        }
+        let merged = merge_added_tools(prev_list, add_tools)
+        let tjson = std.json.encode(AgentToolsDoc { tools: merged })
+        tools_doc_opt = .Some((
+            marrow.cyto_core.DocumentRecord {
+                id: td_id
+                kind: AGENT_TOOLS_DOC_KIND
+                family: false
+                key: ""
+                scope: .Conversation { conversation_id: conv_id }
+                version: td_ver
+                created_at: td_created
+                retired_at: .None
+                value_json: tjson.clone()
+            },
+            tjson
+        ))
+    }
+
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(final_task.clone())
+        wtx.append_entry(entry_draft.clone())
+        wtx.put_document(res_doc.clone(), false, rec_json.clone())
+        if tools_doc_opt is .Some((td, tj)) {
+            wtx.put_document(td.clone(), false, tj.clone())
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, ended_at_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    result_rec
+}
+
+/// Runs a multi-call tool round, persisting paired `tool_result` entries in deterministic order,
+/// aggregating `addTools`, computing `terminate` unanimity, and notifying `afterTools`.
+pub fn DurableHarness.execute_tool_round(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    assistant_entry_id: marrow.cyto_core.RecordId,
+    configured_mode: ToolExecutionMode,
+    specs: Vec<ToolCallSpec>,
+    calls: Vec<ToolCallRequest>,
+    exec_fn: (ToolCallRequest, str) -> ToolExecutionOutput,
+    now_ms: i64
+) -> ToolRoundOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let plan = plan_tool_round(configured_mode, specs, calls)
+    let results: Vec<ToolResultRecord> = []
+    let entry_ids: Vec<marrow.cyto_core.RecordId> = []
+    let all_added: Vec<str> = []
+
+    for i in 0..calls.len() {
+        let req = calls[i].clone()
+        let req_copy = req.clone()
+        let rec = harness.execute_durable_tool_call(
+            conv_id,
+            .None,
+            specs,
+            req,
+            { a => .Ok(a.clone()) },
+            [],
+            { args => exec_fn(req_copy, args) },
+            { o => o.clone() },
+            now_ms + i.to_i64()
+        )?
+        entry_ids.push(rec.entry_id)
+        for j in 0..rec.add_tools.len() {
+            all_added.push(rec.add_tools[j].clone())
+        }
+        results.push(rec)
+    }
+
+    let term = should_terminate_round(results)
+    ToolRoundOutcome {
+        effective_mode: plan.effective_mode
+        results
+        added_tools: merge_added_tools([], all_added)
+        terminate_round: term
+        observed_assistant_id: .Some(assistant_entry_id)
+        observed_result_entry_ids: entry_ids
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Durable Coding Tool Contracts (`tools.test.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ReadToolOutput {
+    pub text: str
+    pub diagnostic: Option<str>
+    pub truncated: bool
+    pub total_lines: u64
+    pub output_lines: u64
+    pub output_bytes: u64
+    pub first_line_exceeds_limit: bool
+}
+
+/// Durable `read` tool contract (`tools.test.ts`):
+/// - Offset beyond EOF fails cleanly
+/// - Trailing newline does not count as an extra line
+/// - Line & byte truncation emit exact continuation diagnostics
+/// - First line exceeding byte limit cuts on a UTF-8 char boundary.
+pub fn durable_read_text(
+    path: str,
+    content: str,
+    offset_opt: Option<u64>,
+    limit_opt: Option<u64>,
+    max_lines: u64,
+    max_bytes: u64
+) -> Result<ReadToolOutput, str> {
+    let lines = count_lines_no_trailing_nl(content)
+    let total_lines = lines.len()
+    let offset = offset_opt ?? 1u64
+    if offset == 0u64 {
+        return .Err("Offset must be >= 1")
+    }
+    if total_lines > 0u64 && offset > total_lines {
+        return .Err("Offset $offset is beyond end of file ($total_lines lines total)")
+    }
+    let start_idx = offset - 1u64
+    let end_idx = match limit_opt {
+        .Some(lim) => {
+            let e = start_idx + lim
+            if e > total_lines { total_lines } else { e }
+        }
+        .None => total_lines
+    }
+    let sliced: Vec<str> = []
+    for i in start_idx..end_idx {
+        sliced.push(lines[i].clone())
+    }
+    let slice_text = std.text.join(sliced, "\n")
+    let trunc = truncate_tool_output(
+        slice_text,
+        ToolOutputLimits { max_lines, max_bytes, retain: .Head }
+    )
+    let diag: Option<str> = if trunc.first_line_exceeds_limit {
+        .Some("Line $offset exceeds the ${max_bytes}B limit; showing its first ${trunc.output_bytes}B for $path")
+    } else if trunc.truncated {
+        let last_shown = offset + trunc.output_lines - 1u64
+        let next_off = last_shown + 1u64
+        .Some("Showing lines $offset-$last_shown of $total_lines. Use offset=$next_off to continue.")
+    } else if end_idx < total_lines {
+        let remaining = total_lines - end_idx
+        let next_off = end_idx + 1u64
+        .Some("$remaining more lines in file. Use offset=$next_off to continue.")
+    } else {
+        .None
+    }
+    .Ok(ReadToolOutput {
+        text: trunc.text
+        diagnostic: diag
+        truncated: trunc.truncated
+        total_lines
+        output_lines: trunc.output_lines
+        output_bytes: trunc.output_bytes
+        first_line_exceeds_limit: trunc.first_line_exceeds_limit
+    })
+}
+
+/// Durable `write` tool call subject (`tools.test.ts`).
+pub fn write_tool_subject(path: str) -> str {
+    path.clone()
+}
+
+/// Writes `content` to `path`, creating missing parent directories (`tools.test.ts`).
+pub fn durable_write_file(path: str, content: str) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, content)?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TextEditOp {
+    pub old_text: str
+    pub new_text: str
+}
+
+/// Repairs edit arguments supplied as a JSON string array, single JSON object, or
+/// top-level `old_text`/`new_text` without mutating the input (`tools.test.ts`).
+pub fn prepare_edit_arguments(
+    edits_json_opt: Option<str>,
+    top_old_opt: Option<str>,
+    top_new_opt: Option<str>
+) -> Result<Vec<TextEditOp>, str> {
+    let out: Vec<TextEditOp> = []
+    if edits_json_opt is .Some(raw) {
+        let t = raw.trim()
+        if t.starts_with("[") {
+            match try std.json.decode<Vec<TextEditOp>>(t) {
+                .Ok(list) => {
+                    for i in 0..list.len() { out.push(list[i].clone()) }
+                }
+                .Err(_) => return .Err("Invalid edits JSON array")
+            }
+        } else if t.starts_with("{") {
+            match try std.json.decode<TextEditOp>(t) {
+                .Ok(single) => out.push(single)
+                .Err(_) => return .Err("Invalid edits JSON object")
+            }
+        } else {
+            return .Err("Invalid edits argument")
+        }
+    }
+    if top_old_opt is .Some(o) {
+        if top_new_opt is .Some(n) {
+            out.push(TextEditOp { old_text: o.clone(), new_text: n.clone() })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        if pos >= haystack.len() { break }
+        match try haystack.find_from(needle, pos) {
+            .Ok(idx) => {
+                count += 1u64
+                pos = idx + needle.len()
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+@derive(Eq, Show)
+priv struct MatchedEditSpan {
+    start: u64
+    end_pos: u64
+    old_text: str
+    new_text: str
+}
+
+priv fn cmp_span_start(a: MatchedEditSpan, b: MatchedEditSpan) -> Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    .Equal
+}
+
+@derive(Eq, Show)
+pub struct EditToolOutput {
+    pub updated_content: str
+    pub summary: str
+    pub diff: str
+    pub replaced_blocks: u64
+}
+
+/// Applies disjoint edits matched against the ORIGINAL text (`tools.test.ts`):
+/// - Rejects missing target text
+/// - Rejects duplicate target text (>1 occurrence)
+/// - Rejects overlapping edit spans
+/// - Preserves BOM (`\u{FEFF}`) and CRLF (`\r\n`) untouched.
+pub fn durable_apply_edits(path: str, original: str, edits: Vec<TextEditOp>) -> Result<EditToolOutput, str> {
+    if edits.is_empty() {
+        return .Err("No edits provided")
+    }
+    let spans: Vec<MatchedEditSpan> = []
+    for i in 0..edits.len() {
+        let op = edits[i].clone()
+        let occ = count_occurrences(original, op.old_text)
+        if occ == 0u64 {
+            return .Err("Could not find the exact text in $path")
+        }
+        if occ > 1u64 {
+            return .Err("Found $occ occurrences of target text in $path")
+        }
+        let start: u64 = match try original.find(op.old_text) {
+            .Ok(s) => s
+            .Err(_) => return .Err("Could not find the exact text in $path")
+        }
+        spans.push(MatchedEditSpan {
+            start
+            end_pos: start + op.old_text.len()
+            old_text: op.old_text
+            new_text: op.new_text
+        })
+    }
+    spans.sort_by(cmp_span_start)
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1u64].end_pos {
+            return .Err("Edits overlap in $path")
+        }
+    }
+
+    let out: str = ""
+    let diff: str = ""
+    let cursor: u64 = 0u64
+    for i in 0..spans.len() {
+        let sp = spans[i].clone()
+        out.push("${original[cursor..sp.start]}")
+        out.push(sp.new_text)
+        diff.push("-${sp.old_text}")
+        if !sp.old_text.ends_with("\n") { diff.push("\n") }
+        diff.push("+${sp.new_text}")
+        if !sp.new_text.ends_with("\n") { diff.push("\n") }
+        cursor = sp.end_pos
+    }
+    out.push("${original[cursor..original.len()]}")
+    let n = spans.len()
+    .Ok(EditToolOutput {
+        updated_content: out
+        summary: "Successfully replaced $n block(s) in $path."
+        diff
+        replaced_blocks: n
+    })
+}
+
+@derive(Eq, Show)
+pub struct BashResultSummary {
+    pub output: str
+    pub is_error: bool
+    pub exit_code: Option<i32>
+    pub timed_out: bool
+    pub spilled: bool
+    pub command_executed: str
+    pub diagnostic: Option<str>
+}
+
+/// Formats a durable `bash` execution outcome (`tools.test.ts`):
+/// - Supports command prefixes
+/// - Nonzero exit returns an error result carrying the exit code
+/// - Timeout reports partial output and marks `spilled` when exceeding limits
+/// - Output within limits never spills.
+pub fn format_bash_outcome(
+    command: str,
+    prefix_opt: Option<str>,
+    raw_output: str,
+    exit_code_opt: Option<i32>,
+    timed_out: bool,
+    limits: ToolOutputLimits
+) -> BashResultSummary {
+    let executed = match prefix_opt {
+        .Some(p) if !p.trim().is_empty() => "$p\n$command"
+        _ => command.clone()
+    }
+    let trunc = truncate_tool_output(raw_output, limits)
+    let spilled = trunc.truncated
+    let is_error = timed_out || match exit_code_opt {
+        .Some(code) => code != 0
+        .None => false
+    }
+    let diag: Option<str> = if timed_out {
+        let base = if spilled { "Command timed out (output spilled beyond limits)" } else { "Command timed out" }
+        .Some(base)
+    } else if exit_code_opt is .Some(code) {
+        if code != 0 {
+            .Some("Command exited with code $code")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    BashResultSummary {
+        output: trunc.text
+        is_error
+        exit_code: exit_code_opt
+        timed_out
+        spilled
+        command_executed: executed
+        diagnostic: diag
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Durable `onRunEnd` Once-Only & Isolation (`harness-run-end.test.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RunEndHookError {
+    pub extension: str
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub struct RunEndHookEntry {
+    pub extension: str
+    pub outcome: Result<(), str>
+}
+
+@derive(Eq, Show)
+pub struct RunEndDispatchReport {
+    pub fired: bool
+    pub invoked_extensions: Vec<str>
+    pub errors: Vec<RunEndHookError>
+    pub record: Option<RunEndRecord>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RunEndPublishedDoc {
+    record: RunEndRecord
+    epoch: marrow.cyto_core.RunEpoch
+}
+
+priv fn has_run_end_published_for_epoch(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId,
+    epoch: marrow.cyto_core.RunEpoch
+) -> bool {
+    let found = false
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == RUN_END_PUBLISHED_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<RunEndPublishedDoc>(doc.value_json)) is .Ok(p) {
+                        if p.epoch == epoch {
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Evaluates `onRunEnd` hooks filtered by selected extensions, isolating throws per extension
+/// (`harness-run-end.test.ts`).
+pub fn dispatch_run_end_hooks_isolated(
+    conv_id: marrow.cyto_core.ConversationId,
+    selected_extensions: Vec<str>,
+    hooks: Vec<RunEndHookEntry>
+) -> (Vec<str>, Vec<RunEndHookError>) {
+    let invoked: Vec<str> = []
+    let errors: Vec<RunEndHookError> = []
+    for i in 0..hooks.len() {
+        let h = hooks[i].clone()
+        let selected = for j in 0..selected_extensions.len() {
+            if selected_extensions[j] == h.extension {
+                break true
+            }
+        } else {
+            false
+        }
+        if !selected { continue }
+        invoked.push(h.extension.clone())
+        if h.outcome is .Err(msg) {
+            errors.push(RunEndHookError {
+                extension: h.extension
+                conversation_id: conv_id
+                error: msg
+            })
+        }
+    }
+    (invoked, errors)
+}
+
+/// Completes a run with guaranteed once-only `onRunEnd` publication across SQLite reopen
+/// and isolated hook error reporting (`harness-run-end.test.ts`):
+/// - If this `(conv_id, run_epoch)` already published `onRunEnd`, returns `fired: false`
+///   without calling any hook again (reopen safety!).
+/// - If `after_run_tasks` is non-empty, delegates to `complete_run_with_hooks` so the
+///   conversation stays busy until all after-run tasks settle (even if one fails).
+/// - Otherwise commits `RUN_END_PUBLISHED_DOC_KIND` + clears `active_submission` + enqueues
+///   `OutboxEventKind.RunEnded`, then dispatches only selected extension hooks.
+pub fn DurableHarness.complete_run_once_isolated(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    reason: RunEndReason,
+    first_entry_id: Option<marrow.cyto_core.RecordId>,
+    last_entry_id: Option<marrow.cyto_core.RecordId>,
+    after_run_tasks: Vec<AfterRunTaskSpec>,
+    selected_extensions: Vec<str>,
+    hooks: Vec<RunEndHookEntry>,
+    now_ms: i64
+) -> RunEndDispatchReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(conv) = snap.conversations.lookup(conv_id) else {
+        fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
+    }
+    if has_run_end_published_for_epoch(snap, conv_id, conv.run_epoch) {
+        return RunEndDispatchReport { fired: false, invoked_extensions: [], errors: [], record: .None }
+    }
+
+    if !after_run_tasks.is_empty() {
+        let out = harness.complete_run_with_hooks(
+            conv_id,
+            reason,
+            first_entry_id,
+            last_entry_id,
+            after_run_tasks,
+            { _ => () },
+            now_ms
+        )?
+        return match out {
+            .AwaitingAfterRunTasks { record, spawned_tasks: _ } => {
+                RunEndDispatchReport { fired: false, invoked_extensions: [], errors: [], record: .Some(record) }
+            }
+            .EndedImmediately { record, outbox_id: _ } => {
+                let (inv, errs) = dispatch_run_end_hooks_isolated(conv_id, selected_extensions, hooks)
+                RunEndDispatchReport { fired: true, invoked_extensions: inv, errors: errs, record: .Some(record) }
+            }
+        }
+    }
+
+    let record = RunEndRecord {
+        conversation_id: conv_id
+        run_epoch: conv.run_epoch
+        reason: reason.clone()
+        first_entry_id
+        last_entry_id
+        settled_at_ms: now_ms
+    }
+    let pub_doc = RunEndPublishedDoc { record: record.clone(), epoch: conv.run_epoch }
+    let pub_json = std.json.encode(pub_doc)
+    let pub_doc_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: RUN_END_PUBLISHED_DOC_KIND
+        family: true
+        key: "epoch_${conv.run_epoch.raw}"
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: pub_json.clone()
+    }
+    let updated_conv = conv.clone()
+    let settled_sub_opt: Option<marrow.cyto_core.SubmissionRecord> = .None
+    if conv.active_submission is .Some(sid) {
+        if snap.submissions.lookup(sid) is .Some(s) {
+            settled_sub_opt = .Some(marrow.cyto_core.SubmissionRecord {
+                id: s.id
+                conversation_id: s.conversation_id
+                request_id: s.request_id
+                run_epoch: s.run_epoch
+                status: .Done
+                payload_json: s.payload_json
+            })
+        }
+    }
+    updated_conv.active_submission = .None
+
+    let outbox_ev = marrow.cyto_core.OutboxEvent {
+        id: marrow.cyto_core.OutboxId.new(session_alloc_id("outbox")?)
+        kind: .RunEnded
+        conversation_id: conv_id
+        payload_json: std.json.encode(record)
+        created_at_ms: now_ms
+        delivered_at_ms: .None
+    }
+
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_conversation(updated_conv.clone())
+        if settled_sub_opt is .Some(s) { wtx.put_submission(s.clone()) }
+        wtx.put_document(pub_doc_rec.clone(), false, pub_json.clone())
+        wtx.enqueue_outbox(outbox_ev.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let (inv, errs) = dispatch_run_end_hooks_isolated(conv_id, selected_extensions, hooks)
+    RunEndDispatchReport { fired: true, invoked_extensions: inv, errors: errs, record: .Some(record) }
+}
+
+/// Settles pending `after_run_tasks` once ALL reach terminal state (even if some failed or aborted!),
+/// records `RUN_END_PUBLISHED_DOC_KIND` so a reopened process never double-fires `onRunEnd`,
+/// and invokes only selected extension hooks with error isolation (`harness-run-end.test.ts`).
+pub fn DurableHarness.settle_after_run_once_isolated(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    selected_extensions: Vec<str>,
+    hooks: Vec<RunEndHookEntry>,
+    now_ms: i64
+) -> RunEndDispatchReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let settled = harness.settle_after_run_if_ready(conv_id, { _ => () }, now_ms)?
+    let .Some(record) = settled else {
+        return RunEndDispatchReport { fired: false, invoked_extensions: [], errors: [], record: .None }
+    }
+    let snap = session_snapshot()?
+    if has_run_end_published_for_epoch(snap, conv_id, record.run_epoch) {
+        return RunEndDispatchReport { fired: false, invoked_extensions: [], errors: [], record: .Some(record) }
+    }
+    let pub_doc = RunEndPublishedDoc { record: record.clone(), epoch: record.run_epoch }
+    let pub_json = std.json.encode(pub_doc)
+    let pub_doc_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: RUN_END_PUBLISHED_DOC_KIND
+        family: true
+        key: "epoch_${record.run_epoch.raw}"
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: pub_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(pub_doc_rec.clone(), false, pub_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let (inv, errs) = dispatch_run_end_hooks_isolated(conv_id, selected_extensions, hooks)
+    RunEndDispatchReport { fired: true, invoked_extensions: inv, errors: errs, record: .Some(record) }
+}

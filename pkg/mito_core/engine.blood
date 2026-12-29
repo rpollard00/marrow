@@ -13,6 +13,7 @@ pub enum QueueMode {
 pub struct ToolDispatchResult {
     pub content: Vec<marrow.mito_ai.ContentBlock>
     pub is_error: bool = false
+    pub terminate: bool = false
 }
 
 /// Pluggable tool execution capability (`pi_tools.LocalToolExecutor` in production,
@@ -80,12 +81,15 @@ pub struct BeforeAgentStartOutcome {
 pub struct ToolCallHookOutcome {
     pub block: bool = false
     pub reason: str = ""
+    pub mutated_args_json: Option<str> = .None
+    pub terminate: bool = false
 }
 
 @derive(Eq, Show)
 pub struct ToolResultHookOutcome {
     pub content_override: Option<Vec<marrow.mito_ai.ContentBlock>> = .None
     pub is_error_override: Option<bool> = .None
+    pub terminate: bool = false
 }
 
 /// Optional extension lifecycle hooks invoked by `SessionEngine` without depending on `pi_extensions`.
@@ -853,6 +857,41 @@ pub fn SessionEngine.prompt_live_with_hooks(
         run_messages.push(im)
     }
 
+    let (final_turns, final_last, final_aborted) = eng.run_turn_loop(
+        timestamp,
+        effective_system,
+        mut events,
+        mut run_messages
+    )?
+    emit_session_event_live(mut events, .AgentEnd {
+        turns: final_turns,
+        last_message: final_last.clone(),
+        messages: run_messages,
+        system_message: run_system_msg,
+        system_timestamp_ms: run_system_ts,
+        aborted: final_aborted,
+    })
+    final_last
+}
+
+priv fn SessionEngine.run_turn_loop(
+    mut eng: SessionEngine,
+    timestamp: str,
+    effective_system: marrow.mito_ai.SystemMessage,
+    mut events: Vec<SessionEvent>,
+    mut run_messages: Vec<marrow.mito_ai.Message>
+) -> (u32, Option<marrow.mito_ai.AssistantMessage>, bool)
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+    fails { EngineError }
+{
     let turn_index: u32 = 0u32
     let last_assistant: Option<marrow.mito_ai.AssistantMessage> = .None
     let compacted_once = false
@@ -1011,47 +1050,65 @@ pub fn SessionEngine.prompt_live_with_hooks(
 
         // Execute tool calls BEFORE emitting TurnEnd, attaching all tool_results to TurnEnd (N21 parity).
         let turn_tool_results: Vec<marrow.mito_ai.Message> = []
+        let all_calls_terminated = true
         if !tool_calls.is_empty() {
             for tc in tool_calls {
-                if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
-                    run_aborted = true
-                    break
-                }
                 emit_session_event_live(mut events, .ToolExecutionStart {
                     tool_call_id: tc.0.clone(),
                     tool_name: tc.1.clone(),
                     args_json: tc.2.clone(),
                 })
-                // P0 SECURITY ALLOWLIST + optional extension before_tool_call hook
-                let res = if !is_tool_allowed(eng.config.tools, tc.1) {
-                    ToolDispatchResult {
+                let (res, call_terminated) = if run_aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
+                    // #9986: answer every remaining tool call after mid-batch abort without invoking hooks or tool runner.
+                    run_aborted = true
+                    (ToolDispatchResult {
+                        content: [.Text { text: "Operation aborted" }],
+                        is_error: true,
+                    }, false)
+                } else if !is_tool_allowed(eng.config.tools, tc.1) {
+                    // P0 SECURITY ALLOWLIST
+                    (ToolDispatchResult {
                         content: [.Text { text: "Tool ${tc.1} not found" }],
                         is_error: true,
-                    }
+                    }, false)
                 } else {
                     let tc_hook = EngineHooks.before_tool_call(tc.0, tc.1, tc.2)
-                    if tc_hook.block {
+                    if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
+                        run_aborted = true
+                        (ToolDispatchResult {
+                            content: [.Text { text: "Operation aborted" }],
+                            is_error: true,
+                        }, false)
+                    } else if tc_hook.block {
                         let reason = if tc_hook.reason.trim().is_empty() {
                             "Tool execution was blocked"
                         } else {
                             tc_hook.reason.clone()
                         }
-                        ToolDispatchResult {
+                        (ToolDispatchResult {
                             content: [.Text { text: reason }],
                             is_error: true,
-                        }
+                            terminate: tc_hook.terminate,
+                        }, tc_hook.terminate)
                     } else {
-                        let raw_res = ToolRunner.execute(tc.1, tc.2)
+                        let eff_args = tc_hook.mutated_args_json ?? tc.2
+                        let raw_res = ToolRunner.execute(tc.1, eff_args)
                         let normalized = ToolDispatchResult {
                             content: normalize_tool_content(raw_res.content),
                             is_error: raw_res.is_error,
+                            terminate: raw_res.terminate,
                         }
-                        let tr_hook = EngineHooks.after_tool_result(tc.0, tc.1, tc.2, normalized)
-                        ToolDispatchResult {
+                        let tr_hook = EngineHooks.after_tool_result(tc.0, tc.1, eff_args, normalized)
+                        let term = normalized.terminate || tr_hook.terminate
+                        (ToolDispatchResult {
                             content: tr_hook.content_override ?? normalized.content,
                             is_error: tr_hook.is_error_override ?? normalized.is_error,
-                        }
+                            terminate: term,
+                        }, term)
                     }
+                }
+                if !call_terminated {
+                    all_calls_terminated = false
                 }
                 emit_session_event_live(mut events, .ToolExecutionEnd {
                     tool_call_id: tc.0.clone(),
@@ -1089,6 +1146,10 @@ pub fn SessionEngine.prompt_live_with_hooks(
             break
         }
 
+        if !tool_calls.is_empty() && all_calls_terminated {
+            break
+        }
+
         // Check queued steering messages after EVERY turn (both tool turns and plain turns — N12 parity!).
         let steered = drain_live_steering(mut eng)
         if !steered.is_empty() {
@@ -1110,15 +1171,49 @@ pub fn SessionEngine.prompt_live_with_hooks(
         break
     }
 
+    (turn_index, last_assistant, run_aborted)
+}
+
+/// Continues the agent loop from existing session context without appending or emitting
+/// a new user message (`agentLoopContinue` parity). Fails when context has no messages.
+pub fn SessionEngine.continue_live_with_hooks(
+    mut eng: SessionEngine,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Option<marrow.mito_ai.AssistantMessage>
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+    fails { EngineError }
+{
+    if eng.store.build_context_messages(.None).is_empty() {
+        fail .Ai { err: .Config { detail: "Cannot continue: no messages in context" } }
+    }
+    emit_session_event_live(mut events, .AgentStart)
+    emit_session_event_live(mut events, .TurnStart { turn_index: 0u32 })
+
+    let run_messages: Vec<marrow.mito_ai.Message> = []
+    let (final_turns, final_last, final_aborted) = eng.run_turn_loop(
+        timestamp,
+        eng.config.system.clone(),
+        mut events,
+        mut run_messages
+    )?
     emit_session_event_live(mut events, .AgentEnd {
-        turns: turn_index,
-        last_message: last_assistant.clone(),
+        turns: final_turns,
+        last_message: final_last.clone(),
         messages: run_messages,
-        system_message: run_system_msg,
-        system_timestamp_ms: run_system_ts,
-        aborted: run_aborted,
+        system_message: .None,
+        system_timestamp_ms: 0,
+        aborted: final_aborted,
     })
-    last_assistant
+    final_last
 }
 
 /// Backward-compatible prompt loop (uses `NoopObserver` internally).

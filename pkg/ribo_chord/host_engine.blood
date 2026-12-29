@@ -1,0 +1,2206 @@
+/// Host lifecycle engine, reactive admission decisions & watch-table sealing,
+/// ordered key-range splice sources, and contract-version adaptation views
+/// modeling upstream Chord test suites:
+/// - `host/host.test.ts`
+/// - `host/admission.test.ts`
+/// - `host/ordered-source.test.ts`
+/// - `host/adapted.test.ts`
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Host Lifecycle Engine (`host/host.test.ts`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HostPhase {
+    Unloaded
+    Ready
+    Closing
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectLocality {
+    Local
+    Remote
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectOutcome {
+    Pending
+    Live
+    Failed
+    Waiting
+    RemoteWait
+    Ended
+}
+
+@derive(Eq, Show)
+pub struct HostServiceSpec {
+    pub type_name: str
+    pub contract_version: u64
+    pub locality: ObjectLocality
+    pub empty_params: bool
+    pub depends_on: Vec<str>
+    pub open_error: Option<str>
+    pub hangs_open: bool
+}
+
+pub fn HostServiceSpec.clone_spec(s: HostServiceSpec) -> HostServiceSpec {
+    let deps: Vec<str> = Vec.with_capacity(s.depends_on.len())
+    for i in 0..s.depends_on.len() {
+        deps.push(s.depends_on[i].clone())
+    }
+    HostServiceSpec {
+        type_name: s.type_name.clone(),
+        contract_version: s.contract_version,
+        locality: s.locality,
+        empty_params: s.empty_params,
+        depends_on: move deps,
+        open_error: match s.open_error {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        },
+        hangs_open: s.hangs_open,
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostPluginSpec {
+    pub name: str
+    pub version: u64
+    pub serves: Vec<HostServiceSpec>
+    pub registry_items: Vec<str>
+    pub setup_error: Option<str>
+}
+
+pub fn HostPluginSpec.clone_plugin(p: HostPluginSpec) -> HostPluginSpec {
+    let serves: Vec<HostServiceSpec> = Vec.with_capacity(p.serves.len())
+    for i in 0..p.serves.len() {
+        serves.push(HostServiceSpec.clone_spec(p.serves[i]))
+    }
+    let reg: Vec<str> = Vec.with_capacity(p.registry_items.len())
+    for i in 0..p.registry_items.len() {
+        reg.push(p.registry_items[i].clone())
+    }
+    HostPluginSpec {
+        name: p.name.clone(),
+        version: p.version,
+        serves: move serves,
+        registry_items: move reg,
+        setup_error: match p.setup_error {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostReport {
+    pub kind: str
+    pub subject: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum HoldRoute {
+    Local { type_name: str }
+    ForwardParent { host_address: str, type_name: str }
+    Rejected { code: str, reason: str, message: str }
+}
+
+@derive(Eq, Show)
+pub struct HostGetterWaiter {
+    pub getter_id: u64
+    pub type_name: str
+    pub params_json: str
+    pub principal_key: str
+    pub deadline_ms: u64
+    pub cancelled: bool
+    pub settled_error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct HostObjectEntry {
+    pub identity: str
+    pub type_name: str
+    pub params_json: str
+    pub principal_key: str
+    pub plugin_name: str
+    pub contract_version: u64
+    pub locality: ObjectLocality
+    pub outcome: ObjectOutcome
+    pub depends_on: Vec<str>
+    pub live_seq: u64
+    pub last_error: Option<str>
+    pub open_deadline_ms: Option<u64>
+    pub holders: u64
+    pub closed: bool
+}
+
+@derive(Eq, Show)
+pub struct ReloadDiff {
+    pub added_plugins: Vec<str>
+    pub changed_plugins: Vec<str>
+    pub removed_plugins: Vec<str>
+    pub added_types: Vec<str>
+    pub removed_types: Vec<str>
+    pub failed_plugins: Vec<str>
+    pub committed: bool
+}
+
+pub struct HostTx {
+    pub tx_id: u64
+    pub committed: bool
+    pub rolled_back: bool
+    pub pending_keys: Vec<str>
+    pub pending_values: Vec<std.json.Value>
+}
+
+pub fn HostTx.new(tx_id: u64) -> HostTx {
+    HostTx { tx_id, committed: false, rolled_back: false, pending_keys: [], pending_values: [] }
+}
+
+pub fn HostTx.put(mut tx: HostTx, key: str, value: std.json.Value) -> () fails { ChordError } {
+    if tx.committed || tx.rolled_back {
+        fail .InvalidOp { msg: "released: transaction already settled" }
+    }
+    tx.pending_keys.push(key.clone())
+    tx.pending_values.push(clone_json(value))
+}
+
+/// Validates a Chord plugin name (non-empty lowercase ASCII alphanumeric + `-`, `_`, `.`).
+pub fn is_valid_plugin_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0u64)
+    let first_ok = (b0 >= 97u8 && b0 <= 122u8) || (b0 >= 48u8 && b0 <= 57u8)
+    if !first_ok { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8
+            || c == 95u8
+            || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Maps a `ChordError` onto the canonical Chord wire error envelope.
+pub fn chord_error_to_wire(err: ChordError) -> WireErrorEnvelope {
+    match err {
+        .UnsafePath { segment } => wire_error_from_chord("invalid", .Some("unsafe_path"), "unsafe path segment: $segment")
+        .PathError { msg } => wire_error_from_chord("invalid", .Some("path"), msg)
+        .InvalidOp { msg } => wire_error_from_chord("invalid", .Some("op"), msg)
+        .Protocol { msg } => wire_error_from_chord("protocol", .None, msg)
+        .TooLarge { kind, size, limit } => wire_error_from_chord("invalid", .Some("too_large"), "$kind size $size exceeds limit $limit")
+        .DecompressFailed { msg } => wire_error_from_chord("protocol", .Some("decompress"), msg)
+        .InvalidUtf8 => wire_error_from_chord("invalid", .Some("utf8"), "invalid utf-8")
+        .InvalidJson { msg } => wire_error_from_chord("invalid", .Some("json"), msg)
+        .VersionMismatch { expected, got } => wire_error_from_chord("contract_mismatch", .None, "expected version $expected, got $got")
+        .FlowOverflow { origin } => wire_error_from_chord("unavailable", .Some("flow_overflow"), "flow overflow for origin $origin")
+        .Storage { msg } => wire_error_from_chord("storage_failed", .None, msg)
+        .ConcurrencyConflict { document_id } => wire_error_from_chord("conflict", .None, "concurrency conflict on doc $document_id")
+        .NotFound { msg } => wire_error_from_chord("gone", .None, msg)
+        .Crypto { msg } => wire_error_from_chord("internal", .Some("crypto"), msg)
+    }
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn clone_opt_json(o: Option<std.json.Value>) -> Option<std.json.Value> {
+    match o {
+        .Some(v) => .Some(clone_json(v))
+        .None => .None
+    }
+}
+
+/// Native Chord host lifecycle coordinator:
+/// - `load` validation, duplicate plugin / double-serve rejection, empty-param local activation
+/// - Start barrier with dependency parking & `readyTimeout`
+/// - Principal-keyed object identity & hold routing table
+/// - Transactional KV commit/rollback + serialized call queue
+/// - Serialized `reload` with abort-before/after-commit semantics
+/// - Dependency-ordered `close`, single closing pass, `onError` containment, backoff clearing
+/// - Exclusive store ownership (`store_id`) and fatal `storage_failed` shutdown
+pub struct ChordHost {
+    pub host_address: Option<str>
+    pub principal_key: Option<str>
+    pub parent_link_open: bool
+    pub parent_link_closing: bool
+    pub phase: HostPhase
+    pub ready_timeout_ms: u64
+    pub store_id: Option<str>
+    pub store_claimed: bool
+    pub plugins: Vec<HostPluginSpec>
+    pub served_by: Vec<(str, str)>
+    pub objects: Vec<HostObjectEntry>
+    pub reports: Vec<HostReport>
+    pub close_order: Vec<str>
+    pub waiters: Vec<HostGetterWaiter>
+    pub registry_waiters: Vec<u64>
+    pub backoff: Backoff
+    pub kv_keys: Vec<str>
+    pub kv_values: Vec<std.json.Value>
+    pub reload_seq: u64
+    pub next_live_seq: u64
+    pub next_getter_id: u64
+    pub next_tx_id: u64
+    pub call_lock_holder: Option<u64>
+    pub call_queue: Vec<u64>
+    pub close_pass_count: u64
+    pub on_error_throw_on_close: bool
+    pub links_closed: bool
+}
+
+pub fn ChordHost.new(
+    host_address: Option<str>,
+    principal_key: Option<str>,
+    ready_timeout_ms: u64
+) -> ChordHost {
+    ChordHost {
+        host_address: clone_opt_str(host_address),
+        principal_key: clone_opt_str(principal_key),
+        parent_link_open: false,
+        parent_link_closing: false,
+        phase: .Unloaded,
+        ready_timeout_ms,
+        store_id: .None,
+        store_claimed: false,
+        plugins: [],
+        served_by: [],
+        objects: [],
+        reports: [],
+        close_order: [],
+        waiters: [],
+        registry_waiters: [],
+        backoff: Backoff.new(),
+        kv_keys: [],
+        kv_values: [],
+        reload_seq: 0u64,
+        next_live_seq: 1u64,
+        next_getter_id: 1u64,
+        next_tx_id: 1u64,
+        call_lock_holder: .None,
+        call_queue: [],
+        close_pass_count: 0u64,
+        on_error_throw_on_close: false,
+        links_closed: false,
+    }
+}
+
+pub fn ChordHost.kv_get(h: ChordHost, key: str) -> Option<std.json.Value> {
+    for i in 0..h.kv_keys.len() {
+        if h.kv_keys[i] == key { return .Some(clone_json(h.kv_values[i])) }
+    }
+    .None
+}
+
+priv fn ChordHost.kv_set(mut h: ChordHost, key: str, value: std.json.Value) -> () {
+    for i in 0..h.kv_keys.len() {
+        if h.kv_keys[i] == key {
+            h.kv_values[i] = clone_json(value)
+            return
+        }
+    }
+    h.kv_keys.push(key.clone())
+    h.kv_values.push(clone_json(value))
+}
+
+priv fn host_identity(type_name: str, params_json: str, principal_key: str) -> str {
+    "$type_name|$params_json|$principal_key"
+}
+
+priv fn find_served_plugin(h: ChordHost, type_name: str) -> Option<str> {
+    for i in 0..h.served_by.len() {
+        if h.served_by[i].0 == type_name { return .Some(h.served_by[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn find_object_idx(h: ChordHost, identity: str) -> Option<u64> {
+    for i in 0..h.objects.len() {
+        if h.objects[i].identity == identity { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_plugin_idx(h: ChordHost, name: str) -> Option<u64> {
+    for i in 0..h.plugins.len() {
+        if h.plugins[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_service_spec(h: ChordHost, type_name: str) -> Option<(str, HostServiceSpec)> {
+    let .Some(pname) = find_served_plugin(h, type_name) else { return .None }
+    let .Some(pidx) = find_plugin_idx(h, pname) else { return .None }
+    for i in 0..h.plugins[pidx].serves.len() {
+        if h.plugins[pidx].serves[i].type_name == type_name {
+            return .Some((pname, HostServiceSpec.clone_spec(h.plugins[pidx].serves[i])))
+        }
+    }
+    .None
+}
+
+pub fn ChordHost.attach_store(mut h: ChordHost, store_id: str, mut already_open_stores: Set<str>) -> () fails { ChordError } {
+    if already_open_stores.contains(store_id) {
+        fail .Storage { msg: "store '$store_id' already belongs to an open host" }
+    }
+    let _ = already_open_stores.insert(store_id.clone())
+    h.store_id = .Some(store_id.clone())
+    h.store_claimed = true
+}
+
+pub fn ChordHost.on_storage_failure(mut h: ChordHost, msg: str) -> () {
+    let already = false
+    for i in 0..h.reports.len() {
+        if h.reports[i].kind == "storage_failed" { already = true }
+    }
+    if !already {
+        h.reports.push(HostReport {
+            kind: "storage_failed",
+            subject: match h.store_id {
+                .Some(s) => s.clone()
+                .None => "store"
+            },
+            message: msg.clone(),
+        })
+    }
+    h.close()
+}
+
+pub fn ChordHost.connect_parent(mut h: ChordHost) -> () fails { ChordError } {
+    if h.parent_link_open || h.parent_link_closing {
+        fail .InvalidOp { msg: "previous parent link is still open or closing" }
+    }
+    h.parent_link_open = true
+    h.links_closed = false
+}
+
+pub fn ChordHost.drop_parent_link(mut h: ChordHost, still_closing: bool) -> () {
+    h.parent_link_open = false
+    h.parent_link_closing = still_closing
+}
+
+pub fn ChordHost.finish_parent_link_close(mut h: ChordHost) -> () {
+    h.parent_link_open = false
+    h.parent_link_closing = false
+}
+
+priv fn can_serve_remote(h: ChordHost) -> bool {
+    h.principal_key.is_some() && h.host_address.is_some()
+}
+
+/// Validates all plugin names *before* mutating anything, leaves out duplicate plugin names
+/// and double serves (keeping the earlier), runs setups, activates empty-param local types,
+/// and transitions the host to `Ready`.
+pub fn ChordHost.load(mut h: ChordHost, specs: [HostPluginSpec], now_ms: u64) -> bool fails { ChordError } {
+    if h.phase != .Unloaded {
+        fail .InvalidOp { msg: "host.load can only be called once" }
+    }
+    for i in 0..specs.len() {
+        if !is_valid_plugin_name(specs[i].name) {
+            fail .InvalidOp { msg: "invalid plugin name: '${specs[i].name}'" }
+        }
+    }
+
+    let seen_plugins: Set<str> = Set.new()
+    for i in 0..specs.len() {
+        let p = specs[i]
+        if seen_plugins.contains(p.name) {
+            h.reports.push(HostReport {
+                kind: "duplicate_plugin",
+                subject: p.name.clone(),
+                message: "duplicate plugin name ignored",
+            })
+            continue
+        }
+        if p.setup_error is .Some(err) {
+            h.reports.push(HostReport {
+                kind: "plugin_setup_failed",
+                subject: p.name.clone(),
+                message: err.clone(),
+            })
+            let _ = seen_plugins.insert(p.name.clone())
+            continue
+        }
+        let _ = seen_plugins.insert(p.name.clone())
+        let accepted_serves: Vec<HostServiceSpec> = []
+        for j in 0..p.serves.len() {
+            let svc = p.serves[j]
+            if find_served_plugin(h, svc.type_name).is_some() {
+                h.reports.push(HostReport {
+                    kind: "duplicate_serve",
+                    subject: svc.type_name.clone(),
+                    message: "double serve by '${p.name}' ignored",
+                })
+                continue
+            }
+            if svc.locality == .Remote && !can_serve_remote(h) {
+                h.reports.push(HostReport {
+                    kind: "remote_type_unserved",
+                    subject: svc.type_name.clone(),
+                    message: "host lacks principal or address for remote type",
+                })
+                continue
+            }
+            h.served_by.push((svc.type_name.clone(), p.name.clone()))
+            accepted_serves.push(HostServiceSpec.clone_spec(svc))
+        }
+        let reg = clone_str_vec(p.registry_items.view_of())
+        h.plugins.push(HostPluginSpec {
+            name: p.name.clone(),
+            version: p.version,
+            serves: move accepted_serves,
+            registry_items: move reg,
+            setup_error: .None,
+        })
+    }
+
+    h.phase = .Ready
+    let to_activate: Vec<(str, HostServiceSpec)> = []
+    for i in 0..h.plugins.len() {
+        let pname = h.plugins[i].name.clone()
+        for j in 0..h.plugins[i].serves.len() {
+            let svc = h.plugins[i].serves[j]
+            if svc.locality == .Local && svc.empty_params {
+                to_activate.push((pname.clone(), HostServiceSpec.clone_spec(svc)))
+            }
+        }
+    }
+    let pk = match h.principal_key {
+        .Some(k) => k.clone()
+        .None => "host"
+    }
+    for i in 0..to_activate.len() {
+        let (pname, svc) = to_activate[i]
+        let ident = host_identity(svc.type_name, "{}", pk)
+        let deps = clone_str_vec(svc.depends_on.view_of())
+        h.objects.push(HostObjectEntry {
+            identity: ident,
+            type_name: svc.type_name.clone(),
+            params_json: "{}",
+            principal_key: pk.clone(),
+            plugin_name: pname.clone(),
+            contract_version: svc.contract_version,
+            locality: .Local,
+            outcome: .Pending,
+            depends_on: move deps,
+            live_seq: 0u64,
+            last_error: .None,
+            open_deadline_ms: if svc.hangs_open { .Some(now_ms + h.ready_timeout_ms) } else { .None },
+            holders: 1u64,
+            closed: false,
+        })
+    }
+    h.resolve_start_barrier(now_ms)
+}
+
+/// Evaluates the start barrier across all pending cohort objects regardless of declaration order.
+/// Returns `true` when every object has reached its first outcome (Live, Failed, Waiting, RemoteWait, Ended).
+pub fn ChordHost.resolve_start_barrier(mut h: ChordHost, now_ms: u64) -> bool {
+    if h.phase != .Ready {
+        for i in 0..h.objects.len() {
+            if h.objects[i].outcome == .Pending {
+                h.objects[i].outcome = .Ended
+            }
+        }
+        return true
+    }
+
+    loop {
+        let progressed = false
+        for i in 0..h.objects.len() {
+            if h.objects[i].outcome != .Pending { continue }
+            if h.objects[i].open_deadline_ms is .Some(dl) {
+                if now_ms >= dl {
+                    h.objects[i].outcome = .Failed
+                    h.objects[i].last_error = .Some("unavailable: ready_timeout")
+                    h.reports.push(HostReport {
+                        kind: "object_timeout",
+                        subject: h.objects[i].type_name.clone(),
+                        message: "open abandoned at readyTimeout",
+                    })
+                    progressed = true
+                    continue
+                }
+            }
+            let blocked_by_pending = false
+            let blocked_by_failed = false
+            let blocked_by_remote = false
+            for j in 0..h.objects[i].depends_on.len() {
+                let dep_type = h.objects[i].depends_on[j]
+                let found_local = false
+                for k in 0..h.objects.len() {
+                    if h.objects[k].type_name == dep_type && !h.objects[k].closed {
+                        found_local = true
+                        match h.objects[k].outcome {
+                            .Pending => blocked_by_pending = true
+                            .Failed => blocked_by_failed = true
+                            .Waiting => blocked_by_failed = true
+                            .RemoteWait => blocked_by_remote = true
+                            .Ended => blocked_by_failed = true
+                            .Live => {}
+                        }
+                    }
+                }
+                if !found_local {
+                    blocked_by_remote = true
+                }
+            }
+            if blocked_by_failed {
+                h.objects[i].outcome = .Waiting
+                h.objects[i].last_error = .Some("waiting: blocker failed")
+                progressed = true
+                continue
+            }
+            if blocked_by_remote && !blocked_by_pending {
+                h.objects[i].outcome = .RemoteWait
+                h.objects[i].last_error = .Some("waiting: remote blocker")
+                progressed = true
+                continue
+            }
+            if blocked_by_pending { continue }
+            if h.objects[i].open_deadline_ms.is_some() { continue }
+            let open_err: Option<str> = match find_service_spec(h, h.objects[i].type_name) {
+                .Some((_, spec)) => spec.open_error
+                .None => .None
+            }
+            match open_err {
+                .Some(e) => {
+                    h.objects[i].outcome = .Failed
+                    h.objects[i].last_error = .Some(e.clone())
+                    let _ = h.backoff.failed(h.objects[i].identity, now_ms)
+                    h.reports.push(HostReport {
+                        kind: "object_failed",
+                        subject: h.objects[i].type_name.clone(),
+                        message: e,
+                    })
+                }
+                .None => {
+                    h.objects[i].outcome = .Live
+                    h.objects[i].live_seq = h.next_live_seq
+                    h.next_live_seq += 1u64
+                }
+            }
+            progressed = true
+        }
+        if !progressed { break }
+    }
+
+    for i in 0..h.objects.len() {
+        if h.objects[i].outcome == .Pending {
+            if h.objects[i].open_deadline_ms.is_some() { return false }
+        }
+    }
+    true
+}
+
+/// Routes a hold request by the host address it names (never by served type name alone).
+pub fn ChordHost.route_hold(
+    h: ChordHost,
+    type_name: str,
+    named_address: Option<str>,
+    from_parent: bool
+) -> HoldRoute {
+    if h.phase == .Unloaded {
+        return .Rejected { code: "not_ready", reason: "unloaded", message: "host not loaded" }
+    }
+    if h.phase == .Closing || h.phase == .Closed {
+        return .Rejected { code: "released", reason: "closed", message: "host closed" }
+    }
+    let targets_self = match named_address {
+        .None => find_served_plugin(h, type_name).is_some()
+        .Some(addr) => match h.host_address {
+            .Some(self_addr) => addr == self_addr
+            .None => false
+        }
+    }
+    if targets_self {
+        if find_service_spec(h, type_name) is .Some((_, spec)) {
+            if from_parent && spec.locality == .Local {
+                return .Rejected { code: "unavailable", reason: "local_only", message: "local type never crosses a link" }
+            }
+            return .Local { type_name: type_name.clone() }
+        }
+        if named_address.is_some() {
+            return .Rejected { code: "invalid", reason: "host_address", message: "host cannot serve named type here" }
+        }
+    }
+    if from_parent {
+        return .Rejected { code: "unavailable", reason: "no_loopback", message: "never route parent hold back to parent" }
+    }
+    if h.parent_link_open {
+        let addr = match named_address {
+            .Some(a) => a.clone()
+            .None => "parent"
+        }
+        return .ForwardParent { host_address: addr, type_name: type_name.clone() }
+    }
+    .Rejected { code: "unavailable", reason: "no_route", message: "no parent link to forward hold" }
+}
+
+/// Starts a `get` acquisition with per-getter deadline and L1 params validation.
+/// Returns `(Some(identity), None)` if immediately live, or `(None, Some(getter_id))` if waiting.
+pub fn ChordHost.get_object(
+    mut h: ChordHost,
+    type_name: str,
+    params_json: str,
+    principal_key: Option<str>,
+    expected_version: Option<u64>,
+    now_ms: u64,
+    deadline_ms: u64
+) -> (Option<str>, Option<u64>) fails { ChordError } {
+    if h.phase == .Unloaded {
+        fail .InvalidOp { msg: "not_ready: host has not loaded" }
+    }
+    if h.phase == .Closing || h.phase == .Closed {
+        fail .InvalidOp { msg: "released: host is closed" }
+    }
+    match try std.json.Value.parse(params_json) {
+        .Ok(v) => {
+            if !(v is .Object { .. }) {
+                fail .InvalidJson { msg: "invalid/params: params must be a JSON object" }
+            }
+        }
+        .Err(_) => fail .InvalidJson { msg: "invalid/params: malformed JSON" }
+    }
+    let pk = match principal_key {
+        .Some(k) => k.clone()
+        .None => match h.principal_key {
+            .Some(hk) => hk.clone()
+            .None => "anon"
+        }
+    }
+    let ident = host_identity(type_name, params_json, pk)
+    let matched_service = find_service_spec(h, type_name)
+    let version_ok = match (matched_service, expected_version) {
+        (.Some((_, spec)), .Some(ev)) => spec.contract_version == ev
+        (.Some(_), .None) => true
+        (.None, _) => false
+    }
+    if !version_ok {
+        let gid = h.next_getter_id
+        h.next_getter_id += 1u64
+        h.waiters.push(HostGetterWaiter {
+            getter_id: gid,
+            type_name: type_name.clone(),
+            params_json: params_json.clone(),
+            principal_key: pk,
+            deadline_ms,
+            cancelled: false,
+            settled_error: .None,
+        })
+        return (.None, .Some(gid))
+    }
+    if find_object_idx(h, ident) is .Some(idx) {
+        if h.objects[idx].outcome == .Live && !h.objects[idx].closed {
+            h.objects[idx].holders += 1u64
+            return (.Some(ident), .None)
+        }
+        let gid = h.next_getter_id
+        h.next_getter_id += 1u64
+        h.waiters.push(HostGetterWaiter {
+            getter_id: gid,
+            type_name: type_name.clone(),
+            params_json: params_json.clone(),
+            principal_key: pk,
+            deadline_ms,
+            cancelled: false,
+            settled_error: .None,
+        })
+        return (.None, .Some(gid))
+    }
+    let .Some((pname, spec)) = find_service_spec(h, type_name) else {
+        fail .NotFound { msg: "unserved type: $type_name" }
+    }
+    let deps = clone_str_vec(spec.depends_on.view_of())
+    let live_now = spec.open_error.is_none() && !spec.hangs_open
+    let seq: u64 = if live_now {
+        let s = h.next_live_seq
+        h.next_live_seq += 1u64
+        s
+    } else {
+        0u64
+    }
+    h.objects.push(HostObjectEntry {
+        identity: ident.clone(),
+        type_name: type_name.clone(),
+        params_json: params_json.clone(),
+        principal_key: pk.clone(),
+        plugin_name: pname,
+        contract_version: spec.contract_version,
+        locality: spec.locality,
+        outcome: if live_now { .Live } else if spec.open_error.is_some() { .Failed } else { .Pending },
+        depends_on: move deps,
+        live_seq: seq,
+        last_error: clone_opt_str(spec.open_error),
+        open_deadline_ms: if spec.hangs_open { .Some(now_ms + h.ready_timeout_ms) } else { .None },
+        holders: 1u64,
+        closed: false,
+    })
+    if live_now {
+        (.Some(ident), .None)
+    } else {
+        let gid = h.next_getter_id
+        h.next_getter_id += 1u64
+        h.waiters.push(HostGetterWaiter {
+            getter_id: gid,
+            type_name: type_name.clone(),
+            params_json: params_json.clone(),
+            principal_key: pk,
+            deadline_ms,
+            cancelled: false,
+            settled_error: .None,
+        })
+        (.None, .Some(gid))
+    }
+}
+
+pub fn ChordHost.cancel_getter(mut h: ChordHost, getter_id: u64) -> () {
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].getter_id == getter_id && h.waiters[i].settled_error.is_none() {
+            h.waiters[i].cancelled = true
+            h.waiters[i].settled_error = .Some("aborted")
+        }
+    }
+}
+
+/// Polls per-getter deadlines: expires only the waiters whose deadline passed,
+/// leaving other waiters and the underlying object attempt alive.
+pub fn ChordHost.poll_getter_deadlines(mut h: ChordHost, now_ms: u64) -> Vec<(u64, str)> {
+    let expired: Vec<(u64, str)> = []
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].cancelled || h.waiters[i].settled_error.is_some() { continue }
+        if now_ms >= h.waiters[i].deadline_ms {
+            let reason = match find_service_spec(h, h.waiters[i].type_name) {
+                .Some(_) => "contract_mismatch"
+                .None => "unavailable"
+            }
+            h.waiters[i].settled_error = .Some(reason.clone())
+            expired.push((h.waiters[i].getter_id, reason))
+        }
+    }
+    expired
+}
+
+pub fn ChordHost.read_registry_wait(mut h: ChordHost, waiter_id: u64) -> () fails { ChordError } {
+    if h.phase == .Unloaded {
+        fail .InvalidOp { msg: "not_ready: host not loaded" }
+    }
+    if h.phase == .Closing || h.phase == .Closed {
+        fail .InvalidOp { msg: "released: host closed" }
+    }
+    h.registry_waiters.push(waiter_id)
+}
+
+pub fn ChordHost.begin_tx(mut h: ChordHost) -> HostTx fails { ChordError } {
+    if h.phase != .Ready {
+        fail .InvalidOp { msg: "released: host not ready" }
+    }
+    let id = h.next_tx_id
+    h.next_tx_id += 1u64
+    HostTx.new(id)
+}
+
+pub fn ChordHost.commit_tx(mut h: ChordHost, mut tx: HostTx) -> () fails { ChordError } {
+    if h.phase != .Ready {
+        tx.rolled_back = true
+        fail .InvalidOp { msg: "released: host closed before commit" }
+    }
+    if tx.committed || tx.rolled_back {
+        fail .InvalidOp { msg: "released: transaction already settled" }
+    }
+    for i in 0..tx.pending_keys.len() {
+        h.kv_set(tx.pending_keys[i], tx.pending_values[i])
+    }
+    tx.committed = true
+}
+
+pub fn ChordHost.rollback_tx(mut tx: HostTx) -> () {
+    if !tx.committed {
+        tx.rolled_back = true
+        tx.pending_keys.clear()
+        tx.pending_values.clear()
+    }
+}
+
+/// Acquires the host's serialized call lane; returns `true` if acquired immediately,
+/// `false` if queued behind an active call.
+pub fn ChordHost.enter_call(mut h: ChordHost, call_id: u64) -> bool fails { ChordError } {
+    if h.phase != .Ready {
+        fail .InvalidOp { msg: "released: host not ready for calls" }
+    }
+    match h.call_lock_holder {
+        .None => {
+            h.call_lock_holder = .Some(call_id)
+            true
+        }
+        .Some(_) => {
+            h.call_queue.push(call_id)
+            false
+        }
+    }
+}
+
+/// Finishes the active call and hands the serialized lane to the next queued call, if any.
+pub fn ChordHost.finish_call(mut h: ChordHost, call_id: u64) -> Option<u64> {
+    if h.call_lock_holder != .Some(call_id) { return .None }
+    if h.call_queue.is_empty() {
+        h.call_lock_holder = .None
+        return .None
+    }
+    let next_id = h.call_queue[0]
+    let rest: Vec<u64> = []
+    for i in 1..h.call_queue.len() {
+        rest.push(h.call_queue[i])
+    }
+    h.call_queue = move rest
+    h.call_lock_holder = .Some(next_id)
+    .Some(next_id)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReloadAbortMode {
+    None
+    BeforeCommit
+    AfterCommit
+}
+
+/// Performs a serialized reload of plugin specs:
+/// - Rejects before `load` (`not_ready`) and after `close` (`released`).
+/// - `BeforeCommit` abort changes nothing and returns error.
+/// - Reports added, changed, removed plugins & types; failed plugin stays on old code.
+/// - `AfterCommit` abort lets committed changes stand and records a report.
+pub fn ChordHost.reload(
+    mut h: ChordHost,
+    next_specs: [HostPluginSpec],
+    abort_mode: ReloadAbortMode
+) -> ReloadDiff fails { ChordError } {
+    if h.phase == .Unloaded {
+        fail .InvalidOp { msg: "not_ready: reload before load" }
+    }
+    if h.phase == .Closing || h.phase == .Closed {
+        fail .InvalidOp { msg: "released: reload after close" }
+    }
+    if abort_mode == .BeforeCommit {
+        fail .InvalidOp { msg: "aborted: reload aborted before commit" }
+    }
+
+    let added_p: Vec<str> = []
+    let changed_p: Vec<str> = []
+    let removed_p: Vec<str> = []
+    let failed_p: Vec<str> = []
+    let added_t: Vec<str> = []
+    let removed_t: Vec<str> = []
+
+    let old_types: Set<str> = Set.new()
+    for i in 0..h.served_by.len() {
+        let _ = old_types.insert(h.served_by[i].0.clone())
+    }
+    let next_plugins: Vec<HostPluginSpec> = []
+    let next_names: Set<str> = Set.new()
+
+    for i in 0..next_specs.len() {
+        let p = next_specs[i]
+        let _ = next_names.insert(p.name.clone())
+        if p.setup_error is .Some(err) {
+            failed_p.push(p.name.clone())
+            h.reports.push(HostReport {
+                kind: "reload_plugin_failed",
+                subject: p.name.clone(),
+                message: err.clone(),
+            })
+            if find_plugin_idx(h, p.name) is .Some(old_idx) {
+                next_plugins.push(HostPluginSpec.clone_plugin(h.plugins[old_idx]))
+            }
+            continue
+        }
+        match find_plugin_idx(h, p.name) {
+            .None => added_p.push(p.name.clone())
+            .Some(old_idx) => {
+                if h.plugins[old_idx].version != p.version {
+                    changed_p.push(p.name.clone())
+                }
+            }
+        }
+        next_plugins.push(HostPluginSpec.clone_plugin(p))
+    }
+
+    for i in 0..h.plugins.len() {
+        if !next_names.contains(h.plugins[i].name) {
+            removed_p.push(h.plugins[i].name.clone())
+        }
+    }
+
+    let next_served: Vec<(str, str)> = []
+    let new_types: Set<str> = Set.new()
+    for i in 0..next_plugins.len() {
+        for j in 0..next_plugins[i].serves.len() {
+            let tn = next_plugins[i].serves[j].type_name.clone()
+            if !new_types.contains(tn) {
+                let _ = new_types.insert(tn.clone())
+                next_served.push((tn.clone(), next_plugins[i].name.clone()))
+                if !old_types.contains(tn) {
+                    added_t.push(tn)
+                }
+            }
+        }
+    }
+    for i in 0..h.served_by.len() {
+        if !new_types.contains(h.served_by[i].0) {
+            removed_t.push(h.served_by[i].0.clone())
+        }
+    }
+
+    h.plugins = move next_plugins
+    h.served_by = move next_served
+    h.reload_seq += 1u64
+
+    if abort_mode == .AfterCommit {
+        h.reports.push(HostReport {
+            kind: "reload_aborted_after_commit",
+            subject: "reload:${h.reload_seq}",
+            message: "commit applied and stands",
+        })
+    }
+
+    ReloadDiff {
+        added_plugins: move added_p,
+        changed_plugins: move changed_p,
+        removed_plugins: move removed_p,
+        added_types: move added_t,
+        removed_types: move removed_t,
+        failed_plugins: move failed_p,
+        committed: true,
+    }
+}
+
+/// Closes the host idempotently:
+/// - All subsequent `close()` calls share the single closing pass.
+/// - Closes links first, fails all queued calls & waiting registry/getters as `released/closed`.
+/// - Closes objects in dependency-safe order (dependents before dependencies, latest live first).
+/// - Clears all backoff timers and releases store ownership.
+/// - Contained `onError` failure does not halt teardown.
+pub fn ChordHost.close(mut h: ChordHost) -> () {
+    if h.phase == .Closed || h.phase == .Closing { return }
+    h.phase = .Closing
+    h.close_pass_count += 1u64
+
+    h.parent_link_open = false
+    h.parent_link_closing = false
+    h.links_closed = true
+
+    h.call_lock_holder = .None
+    h.call_queue.clear()
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].settled_error.is_none() {
+            h.waiters[i].settled_error = .Some("released/closed")
+        }
+    }
+    h.registry_waiters.clear()
+
+    for i in 0..h.objects.len() {
+        if h.objects[i].outcome == .Pending {
+            h.objects[i].outcome = .Ended
+        }
+    }
+
+    let remaining = h.objects.len()
+    loop (left: u64 = remaining) {
+        if left == 0u64 { break }
+        let pick: Option<u64> = .None
+        for i in 0..h.objects.len() {
+            if h.objects[i].closed { continue }
+            let has_open_dependent = false
+            for j in 0..h.objects.len() {
+                if h.objects[j].closed || i == j { continue }
+                for k in 0..h.objects[j].depends_on.len() {
+                    if h.objects[j].depends_on[k] == h.objects[i].type_name {
+                        has_open_dependent = true
+                    }
+                }
+            }
+            if has_open_dependent { continue }
+            match pick {
+                .None => pick = .Some(i)
+                .Some(p) => {
+                    if h.objects[i].live_seq > h.objects[p].live_seq {
+                        pick = .Some(i)
+                    }
+                }
+            }
+        }
+        let chosen: u64 = match pick {
+            .Some(idx) => idx
+            .None => {
+                let fb: u64 = 0u64
+                for i in 0..h.objects.len() {
+                    if !h.objects[i].closed {
+                        fb = i
+                        break
+                    }
+                }
+                fb
+            }
+        }
+        h.objects[chosen].closed = true
+        h.objects[chosen].outcome = .Ended
+        h.close_order.push(h.objects[chosen].type_name.clone())
+        if h.on_error_throw_on_close {
+            h.reports.push(HostReport {
+                kind: "on_error_contained",
+                subject: h.objects[chosen].type_name.clone(),
+                message: "onError threw during close; teardown continued",
+            })
+        }
+        continue(left - 1u64)
+    }
+
+    h.backoff.clear()
+    h.store_claimed = false
+    h.phase = .Closed
+}
+
+// ============================================================================
+// 2. Admission Policy, Denial Messages & Seal Fencing (`host/admission.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DenialMessage {
+    pub namespace_name: str
+    pub key: str
+    pub params: Vec<str>
+}
+
+pub fn DenialMessage.clone_msg(m: DenialMessage) -> DenialMessage {
+    DenialMessage {
+        namespace_name: m.namespace_name.clone(),
+        key: m.key.clone(),
+        params: clone_str_vec(m.params.view_of()),
+    }
+}
+
+/// Validates a denial message as plain data (matches upstream `MessageSchema`).
+pub fn is_valid_denial_message(m: DenialMessage) -> bool {
+    !m.namespace_name.is_empty() && !m.key.is_empty()
+}
+
+@derive(Eq, Show)
+pub enum AdmissionDecision {
+    Allow { granted: Vec<str>, data: Option<std.json.Value> }
+    Deny { reason: str, message: Option<DenialMessage> }
+}
+
+pub fn AdmissionDecision.clone_decision(d: AdmissionDecision) -> AdmissionDecision {
+    match d {
+        .Allow { granted, data } => .Allow {
+            granted: clone_str_vec(granted.view_of()),
+            data: clone_opt_json(data),
+        }
+        .Deny { reason, message } => .Deny {
+            reason: reason.clone(),
+            message: match message {
+                .Some(m) => .Some(DenialMessage.clone_msg(m))
+                .None => .None
+            },
+        }
+    }
+}
+
+/// Normalizes a tick list to sorted unique names (deduplicates & orders canonically).
+pub fn normalize_granted_ticks(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let dup = for j in 0..out.len() {
+            if out[j] == raw[i] { break true }
+        } else { false }
+        if !dup {
+            out.push(raw[i].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Normalizes `-0.0` numbers in JSON to `0` so `-0` and `0` produce equal decisions.
+priv fn normalize_decision_json(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value } => {
+            if value.text == "-0" || value.text == "-0.0" {
+                .Number { value: std.json.Number { text: "0" } }
+            } else {
+                .Number { value: std.json.Number { text: value.text.clone() } }
+            }
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(normalize_decision_json(items[i]))
+            }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec.with_capacity(keys.len())
+            let vs: Vec<std.json.Value> = Vec.with_capacity(values.len())
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(normalize_decision_json(values[i]))
+            }
+            .Object { keys: move ks.items, values: move vs.items }
+        }
+        other => clone_json(other)
+    }
+}
+
+/// Compares two admission decisions semantically:
+/// - Empty grant list equals omitted grant.
+/// - Reordered / duplicate tick names compare equal.
+/// - `-0` equals `0` inside decision data.
+/// - Denial `reason` and `message` are distinct fields (never concatenated ambiguously).
+pub fn admission_decisions_equal(a: AdmissionDecision, b: AdmissionDecision) -> bool {
+    match (a, b) {
+        (.Allow { granted: ga, data: da }, .Allow { granted: gb, data: db }) => {
+            let na = normalize_granted_ticks(ga.view_of())
+            let nb = normalize_granted_ticks(gb.view_of())
+            if na != nb { return false }
+            match (da, db) {
+                (.None, .None) => true
+                (.Some(va), .Some(vb)) => normalize_decision_json(va) == normalize_decision_json(vb)
+                _ => false
+            }
+        }
+        (.Deny { reason: ra, message: ma }, .Deny { reason: rb, message: mb }) => {
+            if ra != rb { return false }
+            ma == mb
+        }
+        _ => false
+    }
+}
+
+/// Interned table of sorted unique granted tick sets, supporting >60 ticks with refcounted GC.
+pub struct GrantSetTable {
+    pub sets: Vec<(u64, Vec<str>, u64)>
+    pub next_id: u64
+}
+
+pub fn GrantSetTable.new() -> GrantSetTable {
+    GrantSetTable { sets: [], next_id: 1u64 }
+}
+
+pub fn GrantSetTable.intern(mut t: GrantSetTable, ticks: [str]) -> u64 {
+    let norm = normalize_granted_ticks(ticks)
+    for i in 0..t.sets.len() {
+        if t.sets[i].1 == norm {
+            t.sets[i].2 += 1u64
+            return t.sets[i].0
+        }
+    }
+    let id = t.next_id
+    t.next_id += 1u64
+    t.sets.push((id, move norm, 1u64))
+    id
+}
+
+pub fn GrantSetTable.release(mut t: GrantSetTable, set_id: u64) -> () {
+    let kept: Vec<(u64, Vec<str>, u64)> = []
+    for i in 0..t.sets.len() {
+        if t.sets[i].0 == set_id {
+            if t.sets[i].2 > 1u64 {
+                kept.push((t.sets[i].0, clone_str_vec(t.sets[i].1.view_of()), t.sets[i].2 - 1u64))
+            }
+        } else {
+            kept.push((t.sets[i].0, clone_str_vec(t.sets[i].1.view_of()), t.sets[i].2))
+        }
+    }
+    t.sets = move kept
+}
+
+pub fn GrantSetTable.contains_tick(t: GrantSetTable, set_id: u64, tick: str) -> bool {
+    for i in 0..t.sets.len() {
+        if t.sets[i].0 == set_id {
+            for j in 0..t.sets[i].1.len() {
+                if t.sets[i].1[j] == tick { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn GrantSetTable.active_set_count(t: GrantSetTable) -> u64 {
+    t.sets.len()
+}
+
+@derive(Copy, Eq, Show)
+pub enum HolderViewState {
+    Loading
+    Bound
+    FailedDenied
+    FailedWaiting
+    FailedBroken
+}
+
+@derive(Eq, Show)
+pub struct InFlightCallOutcome {
+    pub call_id: u64
+    pub committed_before_seal: bool
+    pub queued_for_window: bool
+    pub error_code: Option<str>
+    pub error_reason: Option<str>
+    pub denial_message: Option<DenialMessage>
+}
+
+@derive(Eq, Show)
+pub struct AdmittedObjectSession {
+    pub principal: str
+    pub attempt_gen: u64
+    pub fingerprint: str
+    pub decision: Option<AdmissionDecision>
+    pub grant_set_id: Option<u64>
+    pub holder_state: HolderViewState
+    pub presence_listed: bool
+    pub reports_parked_long: bool
+    pub factory_runs: u64
+    pub last_denial: Option<DenialMessage>
+    pub calls: Vec<InFlightCallOutcome>
+    pub revoked: bool
+}
+
+pub fn AdmittedObjectSession.new(principal: str, fingerprint: str) -> AdmittedObjectSession {
+    AdmittedObjectSession {
+        principal: principal.clone(),
+        attempt_gen: 0u64,
+        fingerprint: fingerprint.clone(),
+        decision: .None,
+        grant_set_id: .None,
+        holder_state: .Loading,
+        presence_listed: false,
+        reports_parked_long: false,
+        factory_runs: 0u64,
+        last_denial: .None,
+        calls: [],
+        revoked: false,
+    }
+}
+
+pub fn AdmittedObjectSession.start_call(mut s: AdmittedObjectSession, call_id: u64, queued_for_window: bool) -> () {
+    s.calls.push(InFlightCallOutcome {
+        call_id,
+        committed_before_seal: false,
+        queued_for_window,
+        error_code: .None,
+        error_reason: .None,
+        denial_message: .None,
+    })
+}
+
+pub fn AdmittedObjectSession.mark_call_committed(mut s: AdmittedObjectSession, call_id: u64) -> () {
+    for i in 0..s.calls.len() {
+        if s.calls[i].call_id == call_id {
+            s.calls[i].committed_before_seal = true
+        }
+    }
+}
+
+/// Viewer-scoped member visibility check against the object's currently granted tick closure.
+pub fn AdmittedObjectSession.can_see_member(
+    s: AdmittedObjectSession,
+    grants: GrantSetTable,
+    required_tick: Option<str>
+) -> bool {
+    if s.holder_state != .Bound { return false }
+    match required_tick {
+        .None => true
+        .Some(t) => match s.grant_set_id {
+            .Some(gid) => grants.contains_tick(gid, t)
+            .None => false
+        }
+    }
+}
+
+/// Applies a new admission decision to an active session, handling watch-table sealing:
+/// - Equal decision -> zero rebuild, running calls untouched.
+/// - Different allowed decision -> seals attempt (`unavailable` for uncommitted calls), reloads grant.
+/// - Denial -> seals attempt (`forbidden`/`revoked` + `DenialMessage`), holders see `FailedDenied`
+///   immediately, unlists presence, suppresses `parked_long`.
+/// - Calls committed past the seal fence always keep their result.
+pub fn AdmittedObjectSession.apply_decision(
+    mut s: AdmittedObjectSession,
+    next: AdmissionDecision,
+    mut grants: GrantSetTable
+) -> bool {
+    if next is .Deny { reason: _, message: .Some(m) } {
+        if !is_valid_denial_message(m) {
+            s.holder_state = .FailedBroken
+            s.presence_listed = false
+            s.reports_parked_long = false
+            return true
+        }
+    }
+    if s.decision is .Some(prev) {
+        if admission_decisions_equal(prev, next) {
+            return false
+        }
+    }
+    if s.grant_set_id is .Some(old_id) {
+        grants.release(old_id)
+        s.grant_set_id = .None
+    }
+    match next {
+        .Allow { granted, data } => {
+            if s.holder_state == .Bound {
+                for i in 0..s.calls.len() {
+                    if !s.calls[i].committed_before_seal && s.calls[i].error_code.is_none() {
+                        s.calls[i].error_code = .Some("unavailable")
+                        s.calls[i].error_reason = .Some("readmitted")
+                    }
+                }
+            }
+            let gid = grants.intern(granted.view_of())
+            s.grant_set_id = .Some(gid)
+            s.attempt_gen += 1u64
+            s.factory_runs += 1u64
+            s.holder_state = .Bound
+            s.presence_listed = true
+            s.reports_parked_long = false
+            s.last_denial = .None
+            s.decision = .Some(.Allow { granted: clone_str_vec(granted.view_of()), data: clone_opt_json(data) })
+            true
+        }
+        .Deny { reason, message } => {
+            let msg_copy: Option<DenialMessage> = match message {
+                .Some(m) => .Some(DenialMessage.clone_msg(m))
+                .None => .None
+            }
+            for i in 0..s.calls.len() {
+                if !s.calls[i].committed_before_seal && s.calls[i].error_code.is_none() {
+                    s.calls[i].error_code = .Some("forbidden")
+                    s.calls[i].error_reason = .Some("revoked")
+                    s.calls[i].denial_message = match msg_copy {
+                        .Some(m) => .Some(DenialMessage.clone_msg(m))
+                        .None => .None
+                    }
+                }
+            }
+            s.attempt_gen += 1u64
+            s.holder_state = .FailedDenied
+            s.presence_listed = false
+            s.reports_parked_long = false
+            s.last_denial = match msg_copy {
+                .Some(m) => .Some(DenialMessage.clone_msg(m))
+                .None => .None
+            }
+            s.decision = .Some(.Deny { reason: reason.clone(), message: msg_copy })
+            true
+        }
+    }
+}
+
+/// Decision evaluation threw: seals readers as `unavailable` and parks holders `FailedWaiting`.
+pub fn AdmittedObjectSession.on_source_error(mut s: AdmittedObjectSession) -> () {
+    for i in 0..s.calls.len() {
+        if !s.calls[i].committed_before_seal && s.calls[i].error_code.is_none() {
+            s.calls[i].error_code = .Some("unavailable")
+            s.calls[i].error_reason = .Some("source_failed")
+        }
+    }
+    s.holder_state = .FailedWaiting
+    s.presence_listed = false
+}
+
+/// `retry()` on a denied object is a no-op; on a `FailedWaiting` source it returns `true`.
+pub fn AdmittedObjectSession.retry(s: AdmittedObjectSession) -> bool {
+    s.holder_state == .FailedWaiting
+}
+
+/// Rehearses a reloaded factory only when the admission fingerprint AND granted ticks match.
+/// Returns `true` if rehearsed, `false` if skipped (denied / fingerprint changed / tick changed).
+pub fn AdmittedObjectSession.reload_admitted(
+    mut s: AdmittedObjectSession,
+    new_fingerprint: str,
+    new_decision: AdmissionDecision,
+    mut grants: GrantSetTable
+) -> bool {
+    if new_decision is .Deny { .. } {
+        let _ = s.apply_decision(new_decision, mut grants)
+        return false
+    }
+    let same_fp = s.fingerprint == new_fingerprint
+    let same_dec = match s.decision {
+        .Some(prev) => admission_decisions_equal(prev, new_decision)
+        .None => false
+    }
+    s.fingerprint = new_fingerprint.clone()
+    if same_fp && same_dec && s.holder_state == .Bound {
+        s.factory_runs += 1u64
+        return true
+    }
+    let _ = s.apply_decision(new_decision, mut grants)
+    false
+}
+
+/// Explicitly revokes and tears down a principal's object, releasing its grant set.
+pub fn AdmittedObjectSession.host_revoke(mut s: AdmittedObjectSession, mut grants: GrantSetTable) -> () {
+    if s.grant_set_id is .Some(old_id) {
+        grants.release(old_id)
+        s.grant_set_id = .None
+    }
+    s.revoked = true
+    s.presence_listed = false
+    s.holder_state = .FailedDenied
+}
+
+// ============================================================================
+// 3. Ordered Splice Source (`host/ordered-source.test.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub enum OrderedSourceOp {
+    Splice { at: u64, removed: u64, inserted: Vec<ListRow> }
+    Other
+}
+
+@derive(Eq)
+pub struct RowSplice {
+    pub at: u64
+    pub removed: u64
+    pub inserted: Vec<ListRow>
+}
+
+priv fn clone_list_rows(src: [ListRow]) -> Vec<ListRow> {
+    let out: Vec<ListRow> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(ListRow.clone_row(src[i]))
+    }
+    out
+}
+
+/// Reads an op batch as canonical ascending `RowSplice`s:
+/// - Merges touching splices (e.g. a run of single-row removals becomes one splice).
+/// - Drops no-op splices (`removed == 0 && inserted.is_empty()`).
+/// - Keeps splices with an unchanged row between them apart.
+/// - Returns `.None` immediately on non-ascending positions or any non-splice op.
+pub fn ascending_splices(ops: [OrderedSourceOp]) -> Option<Vec<RowSplice>> {
+    let out: Vec<RowSplice> = []
+    let cursor_at: u64 = 0u64
+    let has_prev = false
+
+    for i in 0..ops.len() {
+        let .Splice { at, removed, inserted } = ops[i] else { return .None }
+        if has_prev && at < cursor_at {
+            return .None
+        }
+        if removed == 0u64 && inserted.is_empty() {
+            cursor_at = at
+            has_prev = true
+            continue
+        }
+        let cloned_ins = clone_list_rows(inserted.view_of())
+        if has_prev && at == cursor_at && !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            out[last_idx].removed += removed
+            for j in 0..cloned_ins.len() {
+                out[last_idx].inserted.push(ListRow.clone_row(cloned_ins[j]))
+            }
+            cursor_at = out[last_idx].at + out[last_idx].inserted.len()
+        } else {
+            let ins_len = cloned_ins.len()
+            out.push(RowSplice { at, removed, inserted: move cloned_ins })
+            cursor_at = at + ins_len
+            has_prev = true
+        }
+    }
+    .Some(out)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceAttachPhase {
+    Idle
+    Attaching
+    Attached
+    BackingOff
+    Retired
+}
+
+/// Demand-driven ordered source supporting:
+/// - Lazy attach/detach across windows (close+open in one turn keeps attachment; open+close skips attach)
+/// - Pre-attach call coalescing (keeps only last call; failed pre-attach persists until next value heals)
+/// - Failure episodes (reported once per episode) with `Backoff` retries
+/// - Changing input (ERNDL-1399): detach-before-attach, overtaken attach suppression, A->B->A no-op
+/// - Attempt-end retirement of all windows
+pub struct OrderedSource {
+    pub input_id: str
+    pub pending_input_id: Option<str>
+    pub phase: SourceAttachPhase
+    pub active_token: u64
+    pub next_token: u64
+    pub window_count: u64
+    pub attach_count: u64
+    pub detach_count: u64
+    pub rows: Option<Vec<ListRow>>
+    pub last_error: Option<str>
+    pub episode_reported: bool
+    pub error_reports: Vec<str>
+    pub pre_attach_rows: Option<Vec<ListRow>>
+    pub pre_attach_error: Option<str>
+    pub pre_attach_call_count: u64
+    pub backoff: Backoff
+    pub window_restarts: u64
+    pub retired: bool
+    pub batch_input_changed: bool
+}
+
+pub fn OrderedSource.new(input_id: str) -> OrderedSource {
+    OrderedSource {
+        input_id: input_id.clone(),
+        pending_input_id: .None,
+        phase: .Idle,
+        active_token: 0u64,
+        next_token: 1u64,
+        window_count: 0u64,
+        attach_count: 0u64,
+        detach_count: 0u64,
+        rows: .None,
+        last_error: .None,
+        episode_reported: false,
+        error_reports: [],
+        pre_attach_rows: .None,
+        pre_attach_error: .None,
+        pre_attach_call_count: 0u64,
+        backoff: Backoff.new(),
+        window_restarts: 0u64,
+        retired: false,
+        batch_input_changed: false,
+    }
+}
+
+pub fn OrderedSource.open_window(mut s: OrderedSource) -> bool {
+    if s.retired { return false }
+    s.window_count += 1u64
+    true
+}
+
+pub fn OrderedSource.close_window(mut s: OrderedSource) -> () {
+    if s.window_count > 0u64 {
+        s.window_count -= 1u64
+    }
+}
+
+/// Flushes demand transitions at end of microtask/turn.
+pub fn OrderedSource.flush_demand(mut s: OrderedSource) -> () {
+    s.batch_input_changed = false
+    if s.retired { return }
+    if s.window_count == 0u64 {
+        if s.phase == .Attached || s.phase == .Attaching {
+            s.detach_count += 1u64
+            s.active_token = 0u64
+            s.phase = .Idle
+        } else if s.phase == .BackingOff {
+            s.backoff.clear()
+            s.phase = .Idle
+        }
+        s.rows = .None
+        s.pre_attach_rows = .None
+        s.pre_attach_error = .None
+        return
+    }
+    if s.phase == .Idle {
+        s.attach_count += 1u64
+        s.active_token = s.next_token
+        s.next_token += 1u64
+        s.phase = .Attaching
+    }
+}
+
+/// Delivers rows from observer `token`. Ignored for stale/detached tokens or during input change batch.
+pub fn OrderedSource.on_call_rows(mut s: OrderedSource, token: u64, rows: [ListRow]) -> bool {
+    if s.retired || s.batch_input_changed || token != s.active_token {
+        return false
+    }
+    if s.phase == .Attaching {
+        s.pre_attach_rows = .Some(clone_list_rows(rows))
+        s.pre_attach_error = .None
+        s.pre_attach_call_count += 1u64
+        return true
+    }
+    if s.phase == .Attached {
+        s.rows = .Some(clone_list_rows(rows))
+        s.last_error = .None
+        s.episode_reported = false
+        return true
+    }
+    false
+}
+
+pub fn OrderedSource.on_call_error(mut s: OrderedSource, token: u64, error: str) -> bool {
+    if s.retired || s.batch_input_changed || token != s.active_token {
+        return false
+    }
+    if s.phase == .Attaching {
+        s.pre_attach_rows = .None
+        s.pre_attach_error = .Some(error.clone())
+        s.pre_attach_call_count += 1u64
+        return true
+    }
+    if s.phase == .Attached {
+        s.last_error = .Some(error.clone())
+        if !s.episode_reported {
+            s.episode_reported = true
+            s.error_reports.push(error.clone())
+        }
+        return true
+    }
+    false
+}
+
+/// Resolves an in-flight attachment. Late/overtaken tokens are detached once and return `false`.
+pub fn OrderedSource.resolve_attach(mut s: OrderedSource, token: u64, initial_rows: [ListRow]) -> bool {
+    if s.retired || token != s.active_token || s.phase != .Attaching {
+        s.detach_count += 1u64
+        return false
+    }
+    s.phase = .Attached
+    s.backoff.delete(s.input_id)
+    let pre_err = clone_opt_str(s.pre_attach_error)
+    s.pre_attach_error = .None
+    if pre_err is .Some(err) {
+        s.last_error = .Some(err.clone())
+        if !s.episode_reported {
+            s.episode_reported = true
+            s.error_reports.push(err)
+        }
+        s.pre_attach_rows = .None
+        return true
+    }
+    match s.pre_attach_rows {
+        .Some(buffered) => {
+            s.rows = .Some(clone_list_rows(buffered.view_of()))
+            s.pre_attach_rows = .None
+        }
+        .None => {
+            s.rows = .Some(clone_list_rows(initial_rows))
+        }
+    }
+    s.last_error = .None
+    s.episode_reported = false
+    true
+}
+
+/// Fails an in-flight attachment, reporting once per episode and scheduling backoff retry.
+pub fn OrderedSource.reject_attach(mut s: OrderedSource, token: u64, error: str, now_ms: u64) -> Option<u64> {
+    if s.retired || token != s.active_token || s.phase != .Attaching {
+        s.pre_attach_rows = .None
+        s.pre_attach_error = .None
+        return .None
+    }
+    s.pre_attach_rows = .None
+    s.pre_attach_error = .None
+    s.last_error = .Some(error.clone())
+    if !s.episode_reported {
+        s.episode_reported = true
+        s.error_reports.push(error.clone())
+    }
+    if s.window_count == 0u64 {
+        s.phase = .Idle
+        return .None
+    }
+    let delay = s.backoff.failed(s.input_id, now_ms)
+    s.phase = .BackingOff
+    .Some(delay)
+}
+
+/// Begins a changing-input update (ERNDL-1399).
+pub fn OrderedSource.set_input(mut s: OrderedSource, next_input: str) -> () {
+    if s.retired { return }
+    s.pending_input_id = .Some(next_input.clone())
+    s.batch_input_changed = true
+}
+
+/// Commits the changing-input batch:
+/// - `A -> B -> A` in one batch is a complete no-op.
+/// - Changing input detaches old before attaching new, drops stale state, resets backoff immediately.
+pub fn OrderedSource.commit_input_batch(mut s: OrderedSource) -> () {
+    s.batch_input_changed = false
+    let target_opt = clone_opt_str(s.pending_input_id)
+    s.pending_input_id = .None
+    let .Some(target) = target_opt else { return }
+    if target == s.input_id {
+        return
+    }
+    let old_id = s.input_id.clone()
+    s.input_id = target
+    s.rows = .None
+    s.last_error = .None
+    s.pre_attach_rows = .None
+    s.pre_attach_error = .None
+    s.episode_reported = false
+    s.backoff.delete(old_id)
+    s.backoff.delete(s.input_id)
+
+    if s.phase == .Attached || s.phase == .Attaching {
+        s.detach_count += 1u64
+        s.active_token = 0u64
+    }
+    s.window_restarts += 1u64
+    if s.window_count > 0u64 {
+        s.attach_count += 1u64
+        s.active_token = s.next_token
+        s.next_token += 1u64
+        s.phase = .Attaching
+    } else {
+        s.phase = .Idle
+    }
+}
+
+pub fn OrderedSource.retire(mut s: OrderedSource) -> () {
+    if s.retired { return }
+    if s.phase == .Attached || s.phase == .Attaching {
+        s.detach_count += 1u64
+    }
+    s.active_token = 0u64
+    s.phase = .Retired
+    s.retired = true
+    s.backoff.clear()
+    s.pre_attach_rows = .None
+    s.pre_attach_error = .None
+}
+
+// ============================================================================
+// 4. Contract-Version Adapted Views (`host/adapted.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AdaptedMemberMap {
+    pub member_name: str
+    pub source_field: str
+    pub rename_to: Option<str>
+    pub removed_default: Option<std.json.Value>
+    pub refused: bool
+    pub replacement_method: Option<str>
+    pub grantable: bool
+    pub required_tick: Option<str>
+    pub scale_factor: i64
+}
+
+@derive(Eq, Show)
+pub struct VersionMapping {
+    pub consumer_version: u64
+    pub provider_version: u64
+    pub refused_members: Vec<str>
+    pub member_maps: Vec<AdaptedMemberMap>
+    pub removed_events: Vec<str>
+    pub event_mapping_error: Option<str>
+}
+
+pub fn VersionMapping.clone_mapping(m: VersionMapping) -> VersionMapping {
+    let ref_m = clone_str_vec(m.refused_members.view_of())
+    let maps: Vec<AdaptedMemberMap> = Vec.with_capacity(m.member_maps.len())
+    for i in 0..m.member_maps.len() {
+        let mm = m.member_maps[i]
+        maps.push(AdaptedMemberMap {
+            member_name: mm.member_name.clone(),
+            source_field: mm.source_field.clone(),
+            rename_to: clone_opt_str(mm.rename_to),
+            removed_default: clone_opt_json(mm.removed_default),
+            refused: mm.refused,
+            replacement_method: clone_opt_str(mm.replacement_method),
+            grantable: mm.grantable,
+            required_tick: clone_opt_str(mm.required_tick),
+            scale_factor: mm.scale_factor,
+        })
+    }
+    let rem_e = clone_str_vec(m.removed_events.view_of())
+    VersionMapping {
+        consumer_version: m.consumer_version,
+        provider_version: m.provider_version,
+        refused_members: move ref_m,
+        member_maps: move maps,
+        removed_events: move rem_e,
+        event_mapping_error: clone_opt_str(m.event_mapping_error),
+    }
+}
+
+pub struct AdaptedConsumerHandle {
+    pub handle_id: u64
+    pub consumer_version: u64
+    pub generation: u64
+    pub granted_ticks: Vec<str>
+    pub last_state: Option<std.json.Value>
+    pub keyed_keys: Vec<str>
+    pub keyed_values: Vec<std.json.Value>
+    pub watch_open: bool
+    pub released: bool
+    pub event_error_reported: bool
+    pub received_events: Vec<str>
+}
+
+/// Manages adapted views for older contract consumers across provider upgrades,
+/// removals, refusals, parked restarts, and rollbacks (`v1 -> v2 -> v1 -> v2`).
+pub struct VersionAdapterRegistry {
+    pub provider_version: u64
+    pub provider_available: bool
+    pub provider_parked: bool
+    pub mappings: Vec<VersionMapping>
+    pub consumers: Vec<AdaptedConsumerHandle>
+    pub next_handle_id: u64
+    pub adapted_instance_count: u64
+    pub event_error_reports: Vec<str>
+}
+
+pub fn VersionAdapterRegistry.new(provider_version: u64) -> VersionAdapterRegistry {
+    VersionAdapterRegistry {
+        provider_version,
+        provider_available: true,
+        provider_parked: false,
+        mappings: [],
+        consumers: [],
+        next_handle_id: 1u64,
+        adapted_instance_count: 0u64,
+        event_error_reports: [],
+    }
+}
+
+pub fn VersionAdapterRegistry.register_mapping(mut r: VersionAdapterRegistry, m: VersionMapping) -> () {
+    for i in 0..r.mappings.len() {
+        if r.mappings[i].consumer_version == m.consumer_version
+            && r.mappings[i].provider_version == m.provider_version
+        {
+            r.mappings[i] = VersionMapping.clone_mapping(m)
+            return
+        }
+    }
+    r.mappings.push(VersionMapping.clone_mapping(m))
+}
+
+priv fn find_adapter_mapping(r: VersionAdapterRegistry, consumer_v: u64) -> Option<VersionMapping> {
+    for i in 0..r.mappings.len() {
+        if r.mappings[i].consumer_version == consumer_v
+            && r.mappings[i].provider_version == r.provider_version
+        {
+            return .Some(VersionMapping.clone_mapping(r.mappings[i]))
+        }
+    }
+    .None
+}
+
+priv fn has_tick(ticks: [str], req: str) -> bool {
+    for i in 0..ticks.len() {
+        if ticks[i] == req { return true }
+    }
+    false
+}
+
+priv fn keyed_get(h: AdaptedConsumerHandle, key: str) -> Option<std.json.Value> {
+    for i in 0..h.keyed_keys.len() {
+        if h.keyed_keys[i] == key { return .Some(clone_json(h.keyed_values[i])) }
+    }
+    .None
+}
+
+priv fn keyed_set(mut h: AdaptedConsumerHandle, key: str, value: std.json.Value) -> () {
+    for i in 0..h.keyed_keys.len() {
+        if h.keyed_keys[i] == key {
+            h.keyed_values[i] = clone_json(value)
+            return
+        }
+    }
+    h.keyed_keys.push(key.clone())
+    h.keyed_values.push(clone_json(value))
+}
+
+/// Binds an older consumer handle; fails `contract_mismatch` when a mapping refuses a member
+/// or when no accepting mapping exists for the consumer's version.
+pub fn VersionAdapterRegistry.bind_consumer(
+    mut r: VersionAdapterRegistry,
+    consumer_version: u64,
+    granted_ticks: [str]
+) -> u64 fails { ChordError } {
+    if consumer_version != r.provider_version {
+        let .Some(m) = find_adapter_mapping(r, consumer_version) else {
+            fail .VersionMismatch { expected: r.provider_version, got: consumer_version }
+        }
+        if !m.refused_members.is_empty() {
+            fail .InvalidOp { msg: "contract_mismatch: refused member '${m.refused_members[0]}'" }
+        }
+    }
+    let id = r.next_handle_id
+    r.next_handle_id += 1u64
+    let ticks = clone_str_vec(granted_ticks)
+    r.consumers.push(AdaptedConsumerHandle {
+        handle_id: id,
+        consumer_version,
+        generation: r.provider_version,
+        granted_ticks: move ticks,
+        last_state: .None,
+        keyed_keys: [],
+        keyed_values: [],
+        watch_open: true,
+        released: false,
+        event_error_reported: false,
+        received_events: [],
+    })
+    if consumer_version != r.provider_version {
+        r.adapted_instance_count += 1u64
+    }
+    id
+}
+
+priv fn apply_member_map_to_value(mm: AdaptedMemberMap, raw: std.json.Value) -> std.json.Value {
+    match raw {
+        .Number { value } => {
+            if mm.scale_factor != 0 && mm.scale_factor != 1 {
+                let parsed: Option<i64> = try std.num.parse_i64(value.text)
+                if parsed is .Some(n) {
+                    return .Number { value: std.json.Number { text: "${n * mm.scale_factor}" } }
+                }
+            }
+            .Number { value: std.json.Number { text: value.text.clone() } }
+        }
+        other => clone_json(other)
+    }
+}
+
+/// Projects provider state into the consumer's version shape.
+/// Preserves the consumer's last mapped value while the provider is removed, refused, or parked
+/// (never exposing the provider's raw shape).
+pub fn VersionAdapterRegistry.read_state(
+    mut r: VersionAdapterRegistry,
+    handle_id: u64,
+    provider_state: std.json.Value
+) -> std.json.Value fails { ChordError } {
+    let idx: Option<u64> = .None
+    for i in 0..r.consumers.len() {
+        if r.consumers[i].handle_id == handle_id && !r.consumers[i].released {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = idx else { fail .NotFound { msg: "consumer handle not found" } }
+    let cv = r.consumers[ci].consumer_version
+
+    if !r.provider_available || r.provider_parked {
+        match r.consumers[ci].last_state {
+            .Some(last) => return clone_json(last)
+            .None => fail .InvalidOp { msg: "not_ready: provider unavailable and no last mapped value" }
+        }
+    }
+
+    if cv == r.provider_version {
+        r.consumers[ci].last_state = .Some(clone_json(provider_state))
+        return clone_json(provider_state)
+    }
+
+    let .Some(m) = find_adapter_mapping(r, cv) else {
+        match r.consumers[ci].last_state {
+            .Some(last) => return clone_json(last)
+            .None => fail .VersionMismatch { expected: r.provider_version, got: cv }
+        }
+    }
+
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    for i in 0..m.member_maps.len() {
+        let mm = m.member_maps[i]
+        if mm.refused { continue }
+        if mm.grantable {
+            if mm.required_tick is .Some(req) {
+                if !has_tick(r.consumers[ci].granted_ticks.view_of(), req) {
+                    continue
+                }
+            }
+        }
+        let target_key = match mm.rename_to {
+            .Some(rn) => rn.clone()
+            .None => mm.member_name.clone()
+        }
+        let found: Option<std.json.Value> = match provider_state {
+            .Object { keys, values } => {
+                let res: Option<std.json.Value> = .None
+                for j in 0..keys.len() {
+                    if keys[j] == mm.source_field {
+                        res = .Some(clone_json(values[j]))
+                        break
+                    }
+                }
+                res
+            }
+            _ => .None
+        }
+        match found {
+            .Some(v) => {
+                out_keys.push(target_key)
+                out_vals.push(apply_member_map_to_value(mm, v))
+            }
+            .None => {
+                if mm.removed_default is .Some(def) {
+                    out_keys.push(target_key)
+                    out_vals.push(clone_json(def))
+                }
+            }
+        }
+    }
+    let projected: std.json.Value = .Object { keys: move out_keys.items, values: move out_vals.items }
+    r.consumers[ci].last_state = .Some(clone_json(projected))
+    projected
+}
+
+/// Maps a keyed member independently per `(member_name, key)` so two keyed members
+/// sharing one underlying document use their own mappings.
+pub fn VersionAdapterRegistry.read_keyed(
+    mut r: VersionAdapterRegistry,
+    handle_id: u64,
+    member_name: str,
+    key: str,
+    raw_value: std.json.Value
+) -> std.json.Value fails { ChordError } {
+    let idx: Option<u64> = .None
+    for i in 0..r.consumers.len() {
+        if r.consumers[i].handle_id == handle_id && !r.consumers[i].released {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = idx else { fail .NotFound { msg: "consumer handle not found" } }
+    let cache_key = "$member_name:$key"
+    if !r.provider_available || r.provider_parked {
+        match keyed_get(r.consumers[ci], cache_key) {
+            .Some(v) => return v
+            .None => fail .InvalidOp { msg: "not_ready: keyed value unavailable" }
+        }
+    }
+    let cv = r.consumers[ci].consumer_version
+    if cv == r.provider_version {
+        keyed_set(mut r.consumers[ci], cache_key, raw_value)
+        return clone_json(raw_value)
+    }
+    let .Some(m) = find_adapter_mapping(r, cv) else {
+        fail .VersionMismatch { expected: r.provider_version, got: cv }
+    }
+    for i in 0..m.member_maps.len() {
+        if m.member_maps[i].member_name == member_name {
+            let mapped = apply_member_map_to_value(m.member_maps[i], raw_value)
+            keyed_set(mut r.consumers[ci], cache_key, mapped)
+            return mapped
+        }
+    }
+    keyed_set(mut r.consumers[ci], cache_key, raw_value)
+    clone_json(raw_value)
+}
+
+/// Resolves a method call for an older consumer, enforcing grantable ticks BEFORE replacement runs.
+pub fn VersionAdapterRegistry.resolve_method_call(
+    r: VersionAdapterRegistry,
+    handle_id: u64,
+    method_name: str
+) -> str fails { ChordError } {
+    let idx: Option<u64> = .None
+    for i in 0..r.consumers.len() {
+        if r.consumers[i].handle_id == handle_id && !r.consumers[i].released {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = idx else { fail .NotFound { msg: "consumer handle not found" } }
+    let cv = r.consumers[ci].consumer_version
+    if cv == r.provider_version {
+        return method_name.clone()
+    }
+    let .Some(m) = find_adapter_mapping(r, cv) else {
+        fail .VersionMismatch { expected: r.provider_version, got: cv }
+    }
+    for i in 0..m.member_maps.len() {
+        let mm = m.member_maps[i]
+        if mm.member_name == method_name {
+            if mm.grantable {
+                if mm.required_tick is .Some(req) {
+                    if !has_tick(r.consumers[ci].granted_ticks.view_of(), req) {
+                        fail .InvalidOp { msg: "forbidden: method '$method_name' not granted" }
+                    }
+                }
+            }
+            if mm.refused {
+                fail .InvalidOp { msg: "contract_mismatch: method '$method_name' refused" }
+            }
+            match mm.replacement_method {
+                .Some(rep) => return rep.clone()
+                .None => return method_name.clone()
+            }
+        }
+    }
+    method_name.clone()
+}
+
+/// Emits an event to all live consumers:
+/// - Removed event is dropped silently for older consumers.
+/// - Mapping error drops only for that version, reported once per episode, retried next emit.
+pub fn VersionAdapterRegistry.emit_event(
+    mut r: VersionAdapterRegistry,
+    event_name: str,
+    payload: str
+) -> () {
+    for i in 0..r.consumers.len() {
+        if r.consumers[i].released { continue }
+        let cv = r.consumers[i].consumer_version
+        if cv == r.provider_version {
+            r.consumers[i].received_events.push("$event_name:$payload")
+            continue
+        }
+        let .Some(m) = find_adapter_mapping(r, cv) else { continue }
+        let removed = for j in 0..m.removed_events.len() {
+            if m.removed_events[j] == event_name { break true }
+        } else { false }
+        if removed { continue }
+        if m.event_mapping_error is .Some(err) {
+            if !r.consumers[i].event_error_reported {
+                r.consumers[i].event_error_reported = true
+                r.event_error_reports.push("v$cv:$event_name:$err")
+            }
+            continue
+        }
+        r.consumers[i].event_error_reported = false
+        r.consumers[i].received_events.push("$event_name:v$cv:$payload")
+    }
+}
+
+/// Upgrades/rolls back the provider version without destroying surviving consumer watches.
+pub fn VersionAdapterRegistry.set_provider_version(mut r: VersionAdapterRegistry, version: u64) -> () {
+    r.provider_version = version
+    r.provider_available = true
+    r.provider_parked = false
+}
+
+/// Releases a consumer handle and garbage-collects adapted instances when the last older consumer leaves.
+pub fn VersionAdapterRegistry.release_consumer(mut r: VersionAdapterRegistry, handle_id: u64) -> () {
+    let released_ver: Option<u64> = .None
+    for i in 0..r.consumers.len() {
+        if r.consumers[i].handle_id == handle_id && !r.consumers[i].released {
+            r.consumers[i].released = true
+            r.consumers[i].watch_open = false
+            r.consumers[i].last_state = .None
+            r.consumers[i].keyed_keys.clear()
+            r.consumers[i].keyed_values.clear()
+            released_ver = .Some(r.consumers[i].consumer_version)
+        }
+    }
+    if released_ver is .Some(cv) {
+        if cv != r.provider_version && r.adapted_instance_count > 0u64 {
+            r.adapted_instance_count -= 1u64
+        }
+    }
+}

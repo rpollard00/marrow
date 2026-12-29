@@ -1,0 +1,1543 @@
+/// Third-party non-Anthropic provider adapters & wire contracts matching upstream `packages/ai`:
+/// - Offline env-var API key resolution (`env-api-keys.ts`)
+/// - `supports_xhigh` thinking eligibility helper (`supports-xhigh.test.ts`)
+/// - Azure OpenAI base URL normalization, deployment map, headers & chat completions (`azure-openai-config.ts`)
+/// - OpenRouter thinking-level map, BYOK/direct cost accounting & chat images wire codec (`openrouter-*.ts`)
+/// - Mistral headers, wire payload serialization, reasoning mode & native SSE accumulator (`mistral-conversations.ts`)
+/// - xAI Responses headers, payload builder & model catalog helpers (`xai.ts`)
+namespace marrow.mito_ai
+
+// ============================================================================
+// Shared internal helpers
+// ============================================================================
+
+priv fn pa_ascii_lower(s: str) -> str {
+    let out = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn pa_env_get(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in env {
+        if pair.0 == key && !pair.1.is_empty() {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn pa_is_finite_non_neg(v: f64) -> bool {
+    v == v && v >= 0.0 && v != (1.0 / 0.0) && v != (-1.0 / 0.0)
+}
+
+priv fn pa_c_kind(c: std.json.Cursor) -> std.json.Kind {
+    (try c.kind()).ok() ?? .Null
+}
+
+priv fn pa_c_str(c: std.json.Cursor) -> Option<str> {
+    let ds = marrow.ribo_core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn pa_c_u64(c: std.json.Cursor) -> Option<u64> {
+    if pa_c_kind(c) != .Number { return .None }
+    (try c.as_u64()).ok()
+}
+
+priv fn pa_c_f64(c: std.json.Cursor) -> Option<f64> {
+    if pa_c_kind(c) != .Number { return .None }
+    (try c.as_f64()).ok()
+}
+
+priv fn pa_obj_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { obj } {
+    if pa_c_kind(obj) != .Object { return .None }
+    (try obj.opt_field(key)).ok() ?? .None
+}
+
+priv fn pa_write_raw_field(mut w: std.json.Writer, key: str, raw_json: str) -> () {
+    let trimmed = raw_json.trim()
+    let val = if trimmed.is_empty() { "{}" } else { trimmed }
+    let res: std.Result<(), std.json.Bad> = try w.field_raw(key, val)
+    if res.is_err() {
+        let _ = (try w.field_raw(key, "{}")).ok()
+    }
+}
+
+priv fn pa_strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn pa_join_url(base: str, suffix: str) -> str {
+    let b = pa_strip_trailing_slashes(base)
+    if suffix.starts_with("/") {
+        "$b$suffix"
+    } else {
+        "$b/$suffix"
+    }
+}
+
+/// Default Marrow `User-Agent` string sent on third-party HTTP provider requests.
+pub fn default_user_agent() -> str {
+    "marrow/0.1.0"
+}
+
+/// Applies case-insensitive header overrides where `.None` deletes an existing header.
+pub fn apply_header_overrides(
+    base: Vec<(str, str)>,
+    overrides: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in base {
+        out.push((h.0.clone(), h.1.clone()))
+    }
+    for ov in overrides {
+        let ov_low = pa_ascii_lower(ov.0)
+        let kept: Vec<(str, str)> = []
+        let replaced = false
+        for h in out {
+            if pa_ascii_lower(h.0) == ov_low {
+                if !replaced {
+                    if ov.1 is .Some(val) {
+                        kept.push((h.0.clone(), val.clone()))
+                    }
+                    replaced = true
+                }
+            } else {
+                kept.push((h.0.clone(), h.1.clone()))
+            }
+        }
+        if !replaced {
+            if ov.1 is .Some(val) {
+                kept.push((ov.0.clone(), val.clone()))
+            }
+        }
+        out = kept
+    }
+    out
+}
+
+priv fn pa_has_header_ci(headers: Vec<(str, Option<str>)>, target_lower: str) -> bool {
+    for h in headers {
+        if pa_ascii_lower(h.0) == target_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pa_header_value_ci(headers: Vec<(str, str)>, target_lower: str) -> Option<str> {
+    for h in headers {
+        if pa_ascii_lower(h.0) == target_lower {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Offline Environment API Key Resolution (`env-api-keys.ts`) & `supports_xhigh`
+// ============================================================================
+
+/// Returns configured API-key environment variable names for `provider` from `env`.
+/// Intentionally excludes ambient credential sources (AWS profiles/IAM, Vertex ADC)
+/// and ignores `GH_TOKEN`/`GITHUB_TOKEN` for `github-copilot` (only `COPILOT_GITHUB_TOKEN`).
+pub fn find_env_keys_from(provider: str, env: Vec<(str, str)>) -> Option<Vec<str>> {
+    let p = normalize_provider_alias(provider)
+    // Skip Anthropic policy provider.
+    if p == "anthropic" { return .None }
+    let candidates = provider_env_var_names(p)
+    if candidates.is_empty() { return .None }
+    let found: Vec<str> = []
+    for name in candidates {
+        if pa_env_get(env, name).is_some() {
+            found.push(name.clone())
+        }
+    }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// Resolves a provider's API key (or `"<authenticated>"` sentinel for ambient Vertex ADC /
+/// Amazon Bedrock credentials) from an explicit `env` slice without mutating process state.
+pub fn get_env_api_key_from(provider: str, env: Vec<(str, str)>) -> Option<str> {
+    let p = normalize_provider_alias(provider)
+    if p == "anthropic" { return .None }
+    if find_env_keys_from(p, env) is .Some(keys) {
+        if !keys.is_empty() {
+            return pa_env_get(env, keys[0u64])
+        }
+    }
+    if p == "google-vertex" {
+        let has_creds = pa_env_get(env, "GOOGLE_APPLICATION_CREDENTIALS").is_some()
+        let has_proj = pa_env_get(env, "GOOGLE_CLOUD_PROJECT").is_some()
+            || pa_env_get(env, "GCLOUD_PROJECT").is_some()
+        let has_loc = pa_env_get(env, "GOOGLE_CLOUD_LOCATION").is_some()
+        if has_creds && has_proj && has_loc {
+            return .Some("<authenticated>")
+        }
+    }
+    if p == "amazon-bedrock" {
+        let has_profile = pa_env_get(env, "AWS_PROFILE").is_some()
+        let has_iam = pa_env_get(env, "AWS_ACCESS_KEY_ID").is_some()
+            && pa_env_get(env, "AWS_SECRET_ACCESS_KEY").is_some()
+        let has_bearer = pa_env_get(env, "AWS_BEARER_TOKEN_BEDROCK").is_some()
+        let has_ecs_rel = pa_env_get(env, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+        let has_ecs_full = pa_env_get(env, "AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+        let has_irsa = pa_env_get(env, "AWS_WEB_IDENTITY_TOKEN_FILE").is_some()
+        if has_profile || has_iam || has_bearer || has_ecs_rel || has_ecs_full || has_irsa {
+            return .Some("<authenticated>")
+        }
+    }
+    .None
+}
+
+/// Returns true if `model` supports the `.XHigh` thinking level.
+pub fn supports_xhigh(model: Model) -> bool {
+    for lvl in supported_thinking_levels(model) {
+        if lvl == .XHigh {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 2. Azure OpenAI Config, URL Normalization, Deployment Map & Chat Completions
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AzureEndpointOptions {
+    pub azure_api_version: Option<str> = .None
+    pub azure_resource_name: Option<str> = .None
+    pub azure_base_url: Option<str> = .None
+    pub azure_deployment_name: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AzureResolvedConfig {
+    pub base_url: str
+    pub api_version: str
+}
+
+priv fn pa_is_azure_host(host: str) -> bool {
+    let low = pa_ascii_lower(host)
+    low.ends_with(".openai.azure.com")
+        || low.ends_with(".cognitiveservices.azure.com")
+        || low.ends_with(".ai.azure.com")
+}
+
+/// Normalizes an Azure OpenAI / Cognitive Services / Foundry base URL.
+/// Rejects malformed URLs with `"Invalid Azure OpenAI base URL: ..."`.
+/// Azure hosts with root, `/openai`, or `/openai/v1/responses` paths normalize to `/openai/v1`
+/// with query strings stripped; non-Azure proxy URLs preserve their path and query string.
+pub fn normalize_azure_base_url(base_url: str) -> std.Result<str, str> {
+    let trimmed = pa_strip_trailing_slashes(base_url.trim())
+    let scheme_end: u64 = 0u64
+    if trimmed.starts_with("https://") {
+        scheme_end = 8u64
+    } else if trimmed.starts_with("http://") {
+        scheme_end = 7u64
+    } else {
+        return .Err("Invalid Azure OpenAI base URL: $base_url")
+    }
+    let after_scheme = trimmed[scheme_end..trimmed.len()]
+    let scheme = trimmed[0u64..scheme_end]
+    let q_idx_opt: Option<u64> = try after_scheme.find("?")
+    let before_q = match q_idx_opt {
+        .Some(qi) => after_scheme[0u64..qi].clone()
+        .None => after_scheme.clone()
+    }
+    let query = match q_idx_opt {
+        .Some(qi) => after_scheme[qi..after_scheme.len()].clone()
+        .None => ""
+    }
+    let slash_idx_opt: Option<u64> = try before_q.find("/")
+    let authority = match slash_idx_opt {
+        .Some(si) => before_q[0u64..si].clone()
+        .None => before_q.clone()
+    }
+    let raw_path = match slash_idx_opt {
+        .Some(si) => before_q[si..before_q.len()].clone()
+        .None => ""
+    }
+    if authority.is_empty() || authority.contains(" ") {
+        return .Err("Invalid Azure OpenAI base URL: $base_url")
+    }
+    let host_colon_opt: Option<u64> = try authority.find(":")
+    let host = match host_colon_opt {
+        .Some(ci) => authority[0u64..ci].clone()
+        .None => authority.clone()
+    }
+    if host.is_empty() {
+        return .Err("Invalid Azure OpenAI base URL: $base_url")
+    }
+    let norm_path = pa_strip_trailing_slashes(raw_path)
+    if pa_is_azure_host(host)
+        && (norm_path.is_empty()
+            || norm_path == "/"
+            || norm_path == "/openai"
+            || norm_path == "/openai/v1/responses")
+    {
+        return .Ok("$scheme$authority/openai/v1")
+    }
+    .Ok("$scheme$authority$norm_path$query")
+}
+
+/// Resolves the Azure deployment name from explicit options, `AZURE_OPENAI_DEPLOYMENT_NAME_MAP`,
+/// or falls back to `model_id`.
+pub fn resolve_azure_deployment_name(
+    model_id: str,
+    options: AzureEndpointOptions,
+    env: Vec<(str, str)>
+) -> str {
+    if options.azure_deployment_name is .Some(d) && !d.trim().is_empty() {
+        return d.trim()
+    }
+    if pa_env_get(env, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP") is .Some(raw_map) {
+        for entry in raw_map.split(",") {
+            let trimmed = entry.trim()
+            if trimmed.is_empty() { continue }
+            let eq_opt: Option<u64> = try trimmed.find("=")
+            if eq_opt is .Some(eq) {
+                let k = trimmed[0u64..eq].trim()
+                let v = trimmed[eq + 1u64..trimmed.len()].trim()
+                if k == model_id && !v.is_empty() {
+                    return v
+                }
+            }
+        }
+    }
+    model_id.clone()
+}
+
+/// Resolves the Azure base URL with upstream precedence:
+/// `options.azure_base_url` > `AZURE_OPENAI_BASE_URL` > resource name > `model_base_url` > error.
+pub fn resolve_azure_base_url(
+    model_base_url: str,
+    options: AzureEndpointOptions,
+    env: Vec<(str, str)>
+) -> std.Result<str, str> {
+    let base: Option<str> = .None
+    if options.azure_base_url is .Some(b) && !b.trim().is_empty() {
+        base = .Some(b.trim())
+    } else if pa_env_get(env, "AZURE_OPENAI_BASE_URL") is .Some(eb) && !eb.trim().is_empty() {
+        base = .Some(eb.trim())
+    }
+    if base.is_none() {
+        let res_name: Option<str> = if options.azure_resource_name is .Some(rn) && !rn.trim().is_empty() {
+            .Some(rn.trim())
+        } else {
+            pa_env_get(env, "AZURE_OPENAI_RESOURCE_NAME")
+        }
+        if res_name is .Some(rn) {
+            base = .Some("https://$rn.openai.azure.com/openai/v1")
+        }
+    }
+    if base.is_none() && !model_base_url.trim().is_empty() {
+        base = .Some(model_base_url.trim())
+    }
+    let .Some(resolved) = base else {
+        return .Err("Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.")
+    }
+    normalize_azure_base_url(resolved)
+}
+
+/// Resolves normalized Azure OpenAI `{ base_url, api_version }` (defaulting `api_version` to `"v1"`).
+pub fn resolve_azure_config(
+    model_base_url: str,
+    options: AzureEndpointOptions,
+    env: Vec<(str, str)>
+) -> std.Result<AzureResolvedConfig, str> {
+    let base_url = match resolve_azure_base_url(model_base_url, options, env) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let api_version = if options.azure_api_version is .Some(v) && !v.trim().is_empty() {
+        v.trim()
+    } else if pa_env_get(env, "AZURE_OPENAI_API_VERSION") is .Some(ev) && !ev.trim().is_empty() {
+        ev.trim()
+    } else {
+        "v1"
+    }
+    .Ok(AzureResolvedConfig { base_url, api_version })
+}
+
+/// Builds an Azure deployment chat-completions URL with `?api-version=<ver>`.
+pub fn build_azure_openai_deployment_url(
+    base_url: str,
+    deployment: str,
+    api_version: str
+) -> std.Result<str, str> {
+    let norm = match normalize_azure_base_url(base_url) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let root_q_opt: Option<u64> = try norm.find("?")
+    let root = match root_q_opt {
+        .Some(qi) => norm[0u64..qi].clone()
+        .None => norm
+    }
+    let ver = if api_version.trim().is_empty() { "v1" } else { api_version.trim() }
+    .Ok("${pa_strip_trailing_slashes(root)}/deployments/$deployment/chat/completions?api-version=$ver")
+}
+
+/// Builds Azure OpenAI HTTP headers (`api-key`, default `User-Agent`, case-insensitive overrides).
+pub fn build_azure_openai_headers(
+    api_key: str,
+    overrides: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("api-key", api_key.clone()),
+        ("User-Agent", default_user_agent()),
+        ("content-type", "application/json"),
+    ]
+    apply_header_overrides(base, overrides)
+}
+
+/// Builds an Azure OpenAI Chat Completions payload (e.g. DeepSeek V4 Pro on Azure Foundry):
+/// - Uses `deployment_name` as wire `model`
+/// - Emits `reasoning_effort` (clamped), never DeepSeek's `thinking` field
+/// - Omits prompt cache parameters (`prompt_cache_key`, `prompt_cache_retention`)
+/// - Sends system prompt under `system` role and preserves mid-conversation system turns
+/// - Replays `reasoning_content` on assistant turns
+pub fn build_azure_openai_completions_body(
+    req: StreamRequest,
+    deployment_name: str,
+    env: Vec<(str, str)>
+) -> str {
+    let azure_req = req.clone()
+    azure_req.model.id = if deployment_name.is_empty() { req.model.id.clone() } else { deployment_name.clone() }
+    azure_req.model.compat.supports_developer_role = .Some(false)
+    azure_req.model.compat.thinking_format = .Some("openai")
+    azure_req.model.compat.supports_reasoning_effort = .Some(true)
+    azure_req.model.compat.requires_reasoning_content_on_assistant_messages = .Some(true)
+    azure_req.model.compat.prompt_cache_key_mode = .Some("disabled")
+    azure_req.model.compat.supports_long_cache_retention = .Some(false)
+    let _ = env
+    azure_req.cache_retention = .Some("none")
+    build_openai_completions_body(azure_req)
+}
+
+/// Builds an Azure OpenAI Responses payload with `store: false`, 64-char `prompt_cache_key` clamp,
+/// and `supports_strict_mode: false` honored.
+pub fn build_azure_openai_responses_body_ext(req: StreamRequest, deployment_name: str) -> str {
+    let clean_req = req.clone()
+    clean_req.model.id = if deployment_name.is_empty() { req.model.id.clone() } else { deployment_name.clone() }
+    let base = build_openai_responses_body(clean_req)
+    // Inject `"store":false` right after the opening `{`.
+    if base.starts_with("{") && !base.contains("\"store\":") {
+        let rest = base[1u64..base.len()]
+        return "{\"store\":false,$rest"
+    }
+    base
+}
+
+// ============================================================================
+// 3. OpenRouter Reasoning Options, Cost Accounting & Chat Images
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct OpenRouterReasoningMeta {
+    pub mandatory: Option<bool> = .None
+    pub default_enabled: Option<bool> = .None
+    pub supported_efforts: Vec<str> = []
+    pub default_effort: Option<str> = .None
+}
+
+priv fn pa_contains_str(list: Vec<str>, target: str) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+/// Converts OpenRouter's reasoning metadata into Marrow's `thinking_level_map`
+/// matching upstream `catalog/sources/openrouter.ts`.
+pub fn get_openrouter_thinking_level_map(meta: OpenRouterReasoningMeta) -> Option<Vec<(str, Option<str>)>> {
+    let is_mandatory = meta.mandatory == .Some(true)
+    if meta.supported_efforts.is_empty() {
+        if is_mandatory {
+            return .Some([("off", .None)])
+        }
+        return .None
+    }
+    let off_val: Option<str> = if is_mandatory { .None } else { .Some("none") }
+    let levels: Vec<str> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let out: Vec<(str, Option<str>)> = [("off", off_val)]
+    for lvl in levels {
+        if pa_contains_str(meta.supported_efforts, lvl) {
+            out.push((lvl.clone(), .Some(lvl.clone())))
+        } else {
+            out.push((lvl.clone(), .None))
+        }
+    }
+    .Some(out)
+}
+
+/// Returns true for built-in `openrouter` provider or any custom provider hitting `openrouter.ai`.
+pub fn is_openrouter_model(provider: str, base_url: str) -> bool {
+    provider == "openrouter" || base_url.contains("openrouter.ai")
+}
+
+@derive(Eq, Show, Copy)
+pub struct OpenRouterCostDetails {
+    pub upstream_inference_cost: Option<f64> = .None
+    pub upstream_inference_prompt_cost: Option<f64> = .None
+    pub upstream_inference_completions_cost: Option<f64> = .None
+    pub server_tool_cost: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct OpenRouterUsageAccounting {
+    pub cost: Option<f64> = .None
+    pub is_byok: Option<bool> = .None
+    pub cost_details: Option<OpenRouterCostDetails> = .None
+}
+
+@derive(Eq, Show)
+pub struct AppliedOpenRouterCost {
+    pub usage: Usage
+    pub total_from_provider: bool
+}
+
+/// Applies OpenRouter's reported cost onto `usage` when accounting is complete and valid
+/// (matching upstream `utils/openrouter-cost.ts`).
+pub fn apply_openrouter_reported_cost(
+    usage: Usage,
+    reported: OpenRouterUsageAccounting,
+    prev_from_provider: bool
+) -> AppliedOpenRouterCost {
+    let out = usage
+    let .Some(charged) = reported.cost else {
+        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+    }
+    if !pa_is_finite_non_neg(charged) {
+        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+    }
+    match reported.is_byok {
+        .Some(false) => {
+            out.cost.total = charged
+            AppliedOpenRouterCost { usage: out, total_from_provider: true }
+        }
+        .Some(true) => {
+            let .Some(details) = reported.cost_details else {
+                return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+            }
+            let upstream: f64 = match details.upstream_inference_cost {
+                .Some(uc) => {
+                    if !pa_is_finite_non_neg(uc) {
+                        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+                    }
+                    uc
+                }
+                .None => {
+                    let .Some(pc) = details.upstream_inference_prompt_cost else {
+                        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+                    }
+                    let .Some(cc) = details.upstream_inference_completions_cost else {
+                        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+                    }
+                    if !pa_is_finite_non_neg(pc) || !pa_is_finite_non_neg(cc) {
+                        return AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+                    }
+                    pc + cc
+                }
+            }
+            out.cost.total = charged + upstream
+            AppliedOpenRouterCost { usage: out, total_from_provider: true }
+        }
+        .None => AppliedOpenRouterCost { usage: out, total_from_provider: prev_from_provider }
+    }
+}
+
+@derive(Eq, Show)
+pub struct OpenRouterImageModel {
+    pub id: str
+    pub provider: str = "openrouter"
+    pub base_url: str = "https://openrouter.ai/api/v1"
+    pub output_text: bool = true
+    pub output_image: bool = true
+    pub cost: ModelCost = ModelCost {}
+}
+
+@derive(Eq, Show)
+pub struct OpenRouterImageRequest {
+    pub model: OpenRouterImageModel
+    pub input: Vec<ContentBlock>
+    pub aspect_ratio: Option<str> = .None
+    pub size: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OpenRouterImageResponse {
+    pub response_id: Option<str> = .None
+    pub output: Vec<ContentBlock> = []
+    pub usage: Option<Usage> = .None
+    pub total_from_provider: bool = false
+    pub stop_reason: StopReason = .Stop
+    pub error_message: Option<str> = .None
+}
+
+pub fn build_openrouter_chat_images_url(base_url: str) -> str {
+    pa_join_url(base_url, "/chat/completions")
+}
+
+/// Builds the JSON payload for OpenRouter chat-completions image generation.
+pub fn build_openrouter_chat_images_body(req: OpenRouterImageRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model.id)
+        w.field_array("messages") { mut w =>
+            w.object { mut w =>
+                w.field_str("role", "user")
+                w.field_array("content") { mut w =>
+                    for b in req.input {
+                        match b {
+                            .Text { text, .. } => {
+                                w.object { mut w =>
+                                    w.field_str("type", "text")
+                                    w.field_str("text", text)
+                                }
+                            }
+                            .Image { data_base64, mime_type } => {
+                                w.object { mut w =>
+                                    w.field_str("type", "image_url")
+                                    w.field_object("image_url") { mut w =>
+                                        w.field_str("url", "data:$mime_type;base64,$data_base64")
+                                    }
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+        w.field_bool("stream", false)
+        w.field_array("modalities") { mut w =>
+            w.str("image")
+            if req.model.output_text {
+                w.str("text")
+            }
+        }
+        let has_ar = match req.aspect_ratio { .Some(s) => !s.is_empty(), .None => false }
+        let has_sz = match req.size { .Some(s) => !s.is_empty(), .None => false }
+        if has_ar || has_sz {
+            w.field_object("image_config") { mut w =>
+                if req.aspect_ratio is .Some(ar) && !ar.is_empty() {
+                    w.field_str("aspect_ratio", ar)
+                }
+                if req.size is .Some(sz) && !sz.is_empty() {
+                    w.field_str("image_size", sz)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn pa_parse_data_url(value: str) -> Option<ContentBlock> {
+    if !value.starts_with("data:") { return .None }
+    let rest = value[5u64..value.len()]
+    let semi_opt: Option<u64> = try rest.find(";base64,")
+    let .Some(semi) = semi_opt else { return .None }
+    let mime = rest[0u64..semi].clone()
+    let data = rest[semi + 8u64..rest.len()].clone()
+    if mime.is_empty() || data.is_empty() { return .None }
+    .Some(.Image { data_base64: data, mime_type: mime })
+}
+
+priv fn pa_parse_or_error(val: std.json.Cursor) -> Option<str> {
+    if pa_c_kind(val) != .Object { return .None }
+    if obj_msg_opt(val, "message") is .Some(m) && !m.trim().is_empty() {
+        return .Some(m.trim())
+    }
+    if pa_obj_field(val, "code") is .Some(cv) {
+        if pa_c_str(cv) is .Some(cs) && !cs.trim().is_empty() {
+            return .Some("Provider error (${cs.trim()})")
+        }
+        if pa_c_u64(cv) is .Some(cn) {
+            return .Some("Provider error ($cn)")
+        }
+    }
+    .None
+}
+
+priv fn obj_msg_opt(val: std.json.Cursor, key: str) -> Option<str> {
+    if pa_obj_field(val, key) is .Some(v) {
+        return pa_c_str(v)
+    }
+    .None
+}
+
+/// Parses an OpenRouter chat-completions image generation JSON response.
+pub fn parse_openrouter_chat_images_response(
+    body_json: str,
+    model: OpenRouterImageModel
+) -> OpenRouterImageResponse {
+    let res = OpenRouterImageResponse {}
+    let root_bytes = std.bytes.of_str(body_json)
+    let root = std.json.Cursor.new(root_bytes.view_of())
+    if pa_c_kind(root) != .Object {
+        res.stop_reason = .Error
+        res.error_message = .Some("Provider returned an unexpected response")
+        return res
+    }
+    if pa_obj_field(root, "id") is .Some(idv) {
+        if pa_c_str(idv) is .Some(ids) && !ids.is_empty() {
+            res.response_id = .Some(ids)
+        }
+    }
+    // Parse usage + OpenRouter reported cost / reasoning & image output token subsets
+    if pa_obj_field(root, "usage") is .Some(uv) && pa_c_kind(uv) == .Object {
+        let prompt_tokens = if pa_obj_field(uv, "prompt_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let completion_tokens = if pa_obj_field(uv, "completion_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let total_raw = if pa_obj_field(uv, "total_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let cached: u64 = 0u64
+        let cache_write: u64 = 0u64
+        if pa_obj_field(uv, "prompt_tokens_details") is .Some(pd) && pa_c_kind(pd) == .Object {
+            if pa_obj_field(pd, "cached_tokens") is .Some(cv) { cached = pa_c_u64(cv) ?? 0u64 }
+            if pa_obj_field(pd, "cache_write_tokens") is .Some(cw) { cache_write = pa_c_u64(cw) ?? 0u64 }
+        }
+        let cache_read = if cache_write > 0u64 {
+            if cached >= cache_write { cached - cache_write } else { 0u64 }
+        } else {
+            cached
+        }
+        let deducted = cache_read + cache_write
+        let input_toks = if prompt_tokens >= deducted { prompt_tokens - deducted } else { 0u64 }
+        let reasoning_toks: u64 = 0u64
+        let image_out: Option<u64> = .None
+        if pa_obj_field(uv, "completion_tokens_details") is .Some(cd) && pa_c_kind(cd) == .Object {
+            if pa_obj_field(cd, "reasoning_tokens") is .Some(rv) { reasoning_toks = pa_c_u64(rv) ?? 0u64 }
+            if pa_obj_field(cd, "image_tokens") is .Some(iv) {
+                if pa_c_u64(iv) is .Some(inum) { image_out = .Some(inum) }
+            }
+        }
+        let sum_toks = input_toks + completion_tokens + cache_read + cache_write
+        let usage = Usage {
+            input: input_toks,
+            output: completion_tokens,
+            cache_read,
+            cache_write,
+            reasoning: reasoning_toks,
+            image_output: image_out,
+            total_tokens: if total_raw > sum_toks { total_raw } else { sum_toks },
+        }
+        let calc_model = Model {
+            id: model.id.clone(),
+            name: model.id.clone(),
+            api: .OpenAiCompletions,
+            provider: model.provider.clone(),
+            base_url: model.base_url.clone(),
+            cost: model.cost,
+        }
+        usage.cost = calculate_cost(calc_model, usage)
+        let is_byok_opt: Option<bool> = match pa_obj_field(uv, "is_byok") {
+            .Some(bv) => if pa_c_kind(bv) == .Bool { (try bv.as_bool()).ok() } else { .None }
+            .None => .None
+        }
+        let cost_opt: Option<f64> = match pa_obj_field(uv, "cost") {
+            .Some(cv) => pa_c_f64(cv)
+            .None => .None
+        }
+        let details_opt: Option<OpenRouterCostDetails> = match pa_obj_field(uv, "cost_details") {
+            .Some(dv) => {
+                if pa_c_kind(dv) == .Object {
+                    .Some(OpenRouterCostDetails {
+                        upstream_inference_cost: match pa_obj_field(dv, "upstream_inference_cost") { .Some(v) => pa_c_f64(v), .None => .None },
+                        upstream_inference_prompt_cost: match pa_obj_field(dv, "upstream_inference_prompt_cost") { .Some(v) => pa_c_f64(v), .None => .None },
+                        upstream_inference_completions_cost: match pa_obj_field(dv, "upstream_inference_completions_cost") { .Some(v) => pa_c_f64(v), .None => .None },
+                        server_tool_cost: match pa_obj_field(dv, "server_tool_cost") { .Some(v) => pa_c_f64(v), .None => .None },
+                    })
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if is_byok_opt.is_some() {
+            let applied = apply_openrouter_reported_cost(
+                usage,
+                OpenRouterUsageAccounting { cost: cost_opt, is_byok: is_byok_opt, cost_details: details_opt },
+                false
+            )
+            res.usage = .Some(applied.usage)
+            res.total_from_provider = applied.total_from_provider
+        } else {
+            res.usage = .Some(usage)
+            res.total_from_provider = false
+        }
+    }
+
+    let top_err: Option<str> = match pa_obj_field(root, "error") {
+        .Some(ev) => pa_parse_or_error(ev)
+        .None => .None
+    }
+    let first_choice: Option<std.json.Cursor> = .None
+    if pa_obj_field(root, "choices") is .Some(chs) && pa_c_kind(chs) == .Array {
+        let ch0_opt: Option<std.json.Cursor> = (try chs.index(0u64)).ok()
+        if ch0_opt is .Some(ch0) {
+            if pa_c_kind(ch0) == .Object {
+                first_choice = .Some(ch0)
+            }
+        }
+    }
+    let .Some(choice) = first_choice else {
+        res.stop_reason = .Error
+        res.error_message = .Some(top_err ?? "Provider returned no choices")
+        return res
+    }
+    let choice_err: Option<str> = match pa_obj_field(choice, "error") {
+        .Some(ev) => pa_parse_or_error(ev)
+        .None => .None
+    }
+    if choice_err.is_some() || top_err.is_some() {
+        res.stop_reason = .Error
+        res.error_message = .Some(choice_err ?? (top_err ?? "Provider error"))
+        return res
+    }
+    if pa_obj_field(choice, "finish_reason") is .Some(frv) {
+        if pa_c_str(frv) is .Some(fr) && !fr.is_empty() && fr != "stop" && fr != "end" {
+            let native: Option<str> = match pa_obj_field(choice, "native_finish_reason") {
+                .Some(nv) => pa_c_str(nv)
+                .None => .None
+            }
+            let msg = match native {
+                .Some(nr) => if !nr.is_empty() && nr != fr {
+                    "Provider finish_reason: $fr (native_finish_reason: $nr)"
+                } else {
+                    "Provider finish_reason: $fr"
+                }
+                .None => "Provider finish_reason: $fr"
+            }
+            res.stop_reason = .Error
+            res.error_message = .Some(msg)
+            return res
+        }
+    }
+    if pa_obj_field(choice, "message") is .Some(mv) && pa_c_kind(mv) == .Object {
+        if pa_obj_field(mv, "content") is .Some(cv) {
+            if pa_c_str(cv) is .Some(txt) && !txt.is_empty() {
+                res.output.push(.Text { text: txt })
+            }
+        }
+        if pa_obj_field(mv, "images") is .Some(imgs) && pa_c_kind(imgs) == .Array {
+            let iiter = imgs
+            while ((try iiter.next_elem()).ok() ?? .None) is .Some(item) {
+                if pa_c_kind(item) != .Object { continue }
+                let url_opt: Option<str> = match pa_obj_field(item, "image_url") {
+                    .Some(iu) => {
+                        if pa_c_kind(iu) == .Str {
+                            pa_c_str(iu)
+                        } else if pa_c_kind(iu) == .Object {
+                            obj_msg_opt(iu, "url")
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+                if url_opt is .Some(u) {
+                    if pa_parse_data_url(u) is .Some(blk) {
+                        res.output.push(blk)
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+// ============================================================================
+// 4. Mistral HTTP Wire Format, Reasoning Mode & Native SSE Accumulator
+// ============================================================================
+
+/// Builds Mistral request headers with default `User-Agent`, `accept`, `authorization`,
+/// case-insensitive overrides (`.None` suppresses header), and automatic `x-affinity`
+/// unless explicitly suppressed or `cache_retention == "none"`.
+pub fn build_mistral_headers(
+    api_key: str,
+    session_id: Option<str>,
+    cache_retention: Option<str>,
+    model_headers: Vec<(str, Option<str>)>,
+    req_headers: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("User-Agent", default_user_agent()),
+        ("accept", "text/event-stream"),
+        ("authorization", "Bearer $api_key"),
+        ("content-type", "application/json"),
+    ]
+    let step1 = apply_header_overrides(base, model_headers)
+    let step2 = apply_header_overrides(step1, req_headers)
+    let has_explicit_affinity = pa_has_header_ci(model_headers, "x-affinity")
+        || pa_has_header_ci(req_headers, "x-affinity")
+    let use_cache = (cache_retention ?? "") != "none"
+    if use_cache && !has_explicit_affinity {
+        if session_id is .Some(sid) && !sid.is_empty() {
+            step2.push(("x-affinity", sid.clone()))
+        }
+    }
+    step2
+}
+
+/// Selects Mistral's reasoning control pair `(prompt_mode, reasoning_effort)` matching
+/// upstream `mistral-conversations.ts`:
+/// - Non-reasoning models -> `(.None, .None)`
+/// - Reasoning models without `thinking_level_map` (e.g. Magistral) -> `(.Some("reasoning"), .None)` when enabled
+/// - Reasoning models with `thinking_level_map` (e.g. Small/Medium/GLM-5.2/GLM-5.3) -> `(.None, effort)`
+pub fn select_mistral_reasoning_mode(model: Model, requested: ThinkingLevel) -> (Option<str>, Option<str>) {
+    if !model.reasoning {
+        return (.None, .None)
+    }
+    if model.thinking_level_map.is_empty() {
+        let clamped = clamp_thinking_for_model(model, requested)
+        if clamped == .Off {
+            return (.None, .None)
+        }
+        return (.Some("reasoning"), .None)
+    }
+    if requested == .Off {
+        for pair in model.thinking_level_map {
+            if pair.0 == "off" {
+                return (.None, pair.1.clone())
+            }
+        }
+        return (.None, .None)
+    }
+    let clamped = clamp_thinking_for_model(model, requested)
+    if clamped == .Off {
+        for pair in model.thinking_level_map {
+            if pair.0 == "off" {
+                return (.None, pair.1.clone())
+            }
+        }
+        return (.None, .None)
+    }
+    let key = ThinkingLevel.as_str(clamped)
+    for pair in model.thinking_level_map {
+        if pair.0 == key {
+            if pair.1 is .Some(v) {
+                return (.None, .Some(v.clone()))
+            }
+        }
+    }
+    (.None, .Some("high"))
+}
+
+/// Optional extended Mistral wire parameters.
+@derive(Eq, Show)
+pub struct MistralWireExtras {
+    pub prompt_mode: Option<str> = .None
+    pub reasoning_effort: Option<str> = .None
+    pub top_p: Option<f64> = .None
+    pub random_seed: Option<i64> = .None
+    pub presence_penalty: Option<f64> = .None
+    pub frequency_penalty: Option<f64> = .None
+    pub safe_prompt: Option<bool> = .None
+    pub response_format_json: Option<str> = .None
+}
+
+/// Builds the snake_case Mistral `/v1/chat/completions` wire payload including:
+/// - multimodal `image_url` string data URLs on user & tool messages
+/// - assistant `prefix: false`, native nested `thinking` array chunks, indexed `tool_calls`
+/// - strict 9-char alphanumeric normalized tool call IDs
+/// - `prompt_mode`, `reasoning_effort`, `prompt_cache_key`, `top_p`, `random_seed`, penalties, `safe_prompt`, `response_format`
+pub fn build_mistral_wire_payload_ext(req: StreamRequest, extras: MistralWireExtras) -> str {
+    let mistral_model = req.model.clone()
+    mistral_model.api = .MistralConversations
+    let clean_msgs = transform_messages(req.messages, mistral_model)
+    let sys_text = SystemMessage.render(req.system)
+    let use_cache = (req.cache_retention ?? "") != "none"
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model.id)
+        w.field_bool("stream", true)
+        if req.max_tokens is .Some(mt) { w.field_u64("max_tokens", mt) }
+        if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+        if extras.top_p is .Some(tp) { w.field_f64("top_p", tp) }
+        if extras.random_seed is .Some(rs) { w.field_i64("random_seed", rs) }
+        if extras.presence_penalty is .Some(pp) { w.field_f64("presence_penalty", pp) }
+        if extras.frequency_penalty is .Some(fp) { w.field_f64("frequency_penalty", fp) }
+        if extras.safe_prompt is .Some(sp) { w.field_bool("safe_prompt", sp) }
+        if extras.prompt_mode is .Some(pm) && !pm.is_empty() { w.field_str("prompt_mode", pm) }
+        if extras.reasoning_effort is .Some(re) && !re.is_empty() { w.field_str("reasoning_effort", re) }
+        if use_cache {
+            if req.session_id is .Some(sid) && !sid.is_empty() {
+                w.field_str("prompt_cache_key", sid)
+            }
+        }
+        if req.parallel_tool_calls is .Some(ptc) { w.field_bool("parallel_tool_calls", ptc) }
+        if extras.response_format_json is .Some(rf) && !rf.is_empty() {
+            pa_write_raw_field(mut w, "response_format", rf)
+        }
+        if req.tool_choice is .Some(tc) {
+            match tc {
+                .Auto => w.field_str("tool_choice", "auto")
+                .None => w.field_str("tool_choice", "none")
+                .Required => w.field_str("tool_choice", "required")
+                .Function { name } => {
+                    w.field_object("tool_choice") { mut w =>
+                        w.field_str("type", "function")
+                        w.field_object("function") { mut w =>
+                            w.field_str("name", name)
+                        }
+                    }
+                }
+            }
+        }
+        w.field_array("messages") { mut w =>
+            if !sys_text.is_empty() {
+                w.object { mut w =>
+                    w.field_str("role", "system")
+                    w.field_str("content", sys_text)
+                }
+            }
+            for m in clean_msgs {
+                match m {
+                    .User { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "user")
+                            let has_img = false
+                            for b in msg.content {
+                                if b is .Image { .. } { has_img = true }
+                            }
+                            if !has_img {
+                                let parts: Vec<str> = []
+                                for b in msg.content {
+                                    if b is .Text { text, .. } { parts.push(text.clone()) }
+                                }
+                                w.field_str("content", join_strs(parts, ""))
+                            } else {
+                                w.field_array("content") { mut w =>
+                                    for b in msg.content {
+                                        match b {
+                                            .Text { text, .. } => {
+                                                w.object { mut w =>
+                                                    w.field_str("type", "text")
+                                                    w.field_str("text", text)
+                                                }
+                                            }
+                                            .Image { data_base64, mime_type } => {
+                                                w.object { mut w =>
+                                                    w.field_str("type", "image_url")
+                                                    w.field_str("image_url", "data:$mime_type;base64,$data_base64")
+                                                }
+                                            }
+                                            _ => ()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Assistant { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "assistant")
+                            w.field_bool("prefix", false)
+                            let has_blocks = false
+                            let calls: Vec<(str, str, str)> = []
+                            for b in msg.content {
+                                match b {
+                                    .Thinking { .. } | .Text { .. } => has_blocks = true
+                                    .ToolCall { id, name, arguments_json, .. } => {
+                                        calls.push((normalize_mistral_tool_call_id(id), name.clone(), arguments_json.clone()))
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            if has_blocks {
+                                w.field_array("content") { mut w =>
+                                    for b in msg.content {
+                                        match b {
+                                            .Thinking { thinking, .. } => {
+                                                if !thinking.is_empty() {
+                                                    w.object { mut w =>
+                                                        w.field_str("type", "thinking")
+                                                        w.field_array("thinking") { mut w =>
+                                                            w.object { mut w =>
+                                                                w.field_str("type", "text")
+                                                                w.field_str("text", thinking)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .Text { text, .. } => {
+                                                w.object { mut w =>
+                                                    w.field_str("type", "text")
+                                                    w.field_str("text", text)
+                                                }
+                                            }
+                                            _ => ()
+                                        }
+                                    }
+                                }
+                            }
+                            if !calls.is_empty() {
+                                w.field_array("tool_calls") { mut w =>
+                                    for ci in 0..calls.len() {
+                                        let c = calls[ci]
+                                        w.object { mut w =>
+                                            w.field_str("id", c.0)
+                                            w.field_str("type", "function")
+                                            w.field_object("function") { mut w =>
+                                                w.field_str("name", c.1)
+                                                w.field_str("arguments", c.2)
+                                            }
+                                            w.field_u64("index", ci)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ToolResult { msg } => {
+                        w.object { mut w =>
+                            w.field_str("role", "tool")
+                            w.field_str("tool_call_id", normalize_mistral_tool_call_id(msg.tool_call_id))
+                            w.field_str("name", msg.tool_name)
+                            let has_img = false
+                            for b in msg.content {
+                                if b is .Image { .. } { has_img = true }
+                            }
+                            if !has_img {
+                                let parts: Vec<str> = []
+                                for b in msg.content {
+                                    if b is .Text { text, .. } { parts.push(text.clone()) }
+                                }
+                                w.field_str("content", join_strs(parts, "\n"))
+                            } else {
+                                w.field_array("content") { mut w =>
+                                    for b in msg.content {
+                                        match b {
+                                            .Text { text, .. } => {
+                                                w.object { mut w =>
+                                                    w.field_str("type", "text")
+                                                    w.field_str("text", text)
+                                                }
+                                            }
+                                            .Image { data_base64, mime_type } => {
+                                                w.object { mut w =>
+                                                    w.field_str("type", "image_url")
+                                                    w.field_str("image_url", "data:$mime_type;base64,$data_base64")
+                                                }
+                                            }
+                                            _ => ()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !req.tools.is_empty() {
+            let strict_default = req.model.compat.supports_strict_mode ?? false
+            w.field_array("tools") { mut w =>
+                for td in req.tools {
+                    w.object { mut w =>
+                        w.field_str("type", "function")
+                        w.field_object("function") { mut w =>
+                            w.field_str("name", td.name)
+                            w.field_str("description", td.description)
+                            pa_write_raw_field(mut w, "parameters", td.parameters_schema_json)
+                            w.field_bool("strict", td.strict ?? strict_default)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Formats a Mistral HTTP error preserving status code and response body.
+pub fn format_mistral_http_error(status: u16, body: str) -> str {
+    let trimmed = body.trim()
+    let max_len = 4000u64
+    let shown = if trimmed.len() > max_len {
+        trimmed[0u64..max_len].clone()
+    } else {
+        trimmed
+    }
+    "Mistral API error ($status): $shown"
+}
+
+/// Accumulator for native Mistral Chat Completions SSE events:
+/// - Handles nested `content: [{type: "thinking", thinking: [{type: "text", text}]}, {type: "text", text}]`
+/// - Ignores empty `""` content deltas so thinking blocks never split (#9674)
+/// - Coalesces fragmented tool calls by `index`
+/// - Tracks `raw_stop_reason` and cached-token usage
+pub struct MistralStreamAcc {
+    pub msg: AssistantMessage
+    pub raw_stop_reason: Option<str> = .None
+    pub think_idx: Option<u64> = .None
+    pub text_idx: Option<u64> = .None
+    pub tool_slots: Vec<(u64, u64, str, str, str)> = []
+}
+
+pub fn MistralStreamAcc.new(model: Model) -> MistralStreamAcc {
+    MistralStreamAcc {
+        msg: AssistantMessage {
+            api: .MistralConversations,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Stop,
+        },
+    }
+}
+
+priv fn ms_append_thinking(mut acc: MistralStreamAcc, delta: str) -> () {
+    if delta.is_empty() { return }
+    match acc.think_idx {
+        .Some(idx) => {
+            let prev = acc.msg.content[idx].clone()
+            if prev is .Thinking { thinking, thinking_signature, redacted } {
+                acc.msg.content[idx] = .Thinking {
+                    thinking: "$thinking$delta",
+                    thinking_signature,
+                    redacted,
+                }
+            }
+        }
+        .None => {
+            let idx = acc.msg.content.len()
+            acc.msg.content.push(.Thinking { thinking: delta.clone() })
+            acc.think_idx = .Some(idx)
+        }
+    }
+}
+
+priv fn ms_append_text(mut acc: MistralStreamAcc, delta: str) -> () {
+    if delta.is_empty() { return }
+    match acc.text_idx {
+        .Some(idx) => {
+            let prev = acc.msg.content[idx].clone()
+            if prev is .Text { text, text_signature } {
+                acc.msg.content[idx] = .Text {
+                    text: "$text$delta",
+                    text_signature,
+                }
+            }
+        }
+        .None => {
+            let idx = acc.msg.content.len()
+            acc.msg.content.push(.Text { text: delta.clone() })
+            acc.text_idx = .Some(idx)
+        }
+    }
+}
+
+pub fn MistralStreamAcc.feed(mut acc: MistralStreamAcc, data: str, model: Model) -> () {
+    let trimmed = data.trim()
+    if trimmed.is_empty() || trimmed == "[DONE]" { return }
+    let raw = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(raw.view_of())
+    if pa_c_kind(root) != .Object { return }
+    if pa_obj_field(root, "id") is .Some(idv) {
+        if pa_c_str(idv) is .Some(ids) && !ids.is_empty() {
+            acc.msg.response_id = .Some(ids)
+        }
+    }
+    if pa_obj_field(root, "usage") is .Some(uv) && pa_c_kind(uv) == .Object {
+        let prompt = if pa_obj_field(uv, "prompt_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let completion = if pa_obj_field(uv, "completion_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let total = if pa_obj_field(uv, "total_tokens") is .Some(v) { pa_c_u64(v) ?? 0u64 } else { 0u64 }
+        let cached: u64 = 0u64
+        if pa_obj_field(uv, "prompt_tokens_details") is .Some(pd) && pa_c_kind(pd) == .Object {
+            if pa_obj_field(pd, "cached_tokens") is .Some(cv) { cached = pa_c_u64(cv) ?? 0u64 }
+        }
+        if cached > prompt { cached = prompt }
+        acc.msg.usage.cache_read = cached
+        acc.msg.usage.cache_write = 0u64
+        acc.msg.usage.input = prompt - cached
+        acc.msg.usage.output = completion
+        let sum = prompt + completion
+        acc.msg.usage.total_tokens = if total > sum { total } else { sum }
+        acc.msg.usage.cost = calculate_cost(model, acc.msg.usage)
+    }
+    if pa_obj_field(root, "choices") is .Some(chs) && pa_c_kind(chs) == .Array {
+        let citer = chs
+        if ((try citer.next_elem()).ok() ?? .None) is .Some(ch0) && pa_c_kind(ch0) == .Object {
+            if pa_obj_field(ch0, "finish_reason") is .Some(frv) {
+                if pa_c_str(frv) is .Some(fr) && !fr.is_empty() {
+                    acc.raw_stop_reason = .Some(fr.clone())
+                    acc.msg.stop_reason = StopReason.parse(fr)
+                }
+            }
+            if pa_obj_field(ch0, "delta") is .Some(dv) && pa_c_kind(dv) == .Object {
+                if pa_obj_field(dv, "content") is .Some(cv) {
+                    if pa_c_kind(cv) == .Str {
+                        if pa_c_str(cv) is .Some(s) && !s.is_empty() {
+                            ms_append_text(mut acc, s)
+                        }
+                    } else if pa_c_kind(cv) == .Array {
+                        let aiter = cv
+                        while ((try aiter.next_elem()).ok() ?? .None) is .Some(part) {
+                            if pa_c_kind(part) != .Object { continue }
+                            let ptype = obj_msg_opt(part, "type") ?? ""
+                            if ptype == "text" {
+                                if obj_msg_opt(part, "text") is .Some(t) && !t.is_empty() {
+                                    ms_append_text(mut acc, t)
+                                }
+                            } else if ptype == "thinking" {
+                                if pa_obj_field(part, "thinking") is .Some(th) && pa_c_kind(th) == .Array {
+                                    let titer = th
+                                    while ((try titer.next_elem()).ok() ?? .None) is .Some(tp) {
+                                        if pa_c_kind(tp) == .Object {
+                                            if obj_msg_opt(tp, "text") is .Some(tt) && !tt.is_empty() {
+                                                ms_append_thinking(mut acc, tt)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if pa_obj_field(dv, "tool_calls") is .Some(tcs) && pa_c_kind(tcs) == .Array {
+                    let tc_iter = tcs
+                    while ((try tc_iter.next_elem()).ok() ?? .None) is .Some(tc) {
+                        if pa_c_kind(tc) != .Object { continue }
+                        let sidx = if pa_obj_field(tc, "index") is .Some(iv) { pa_c_u64(iv) ?? 0u64 } else { 0u64 }
+                        let tid = obj_msg_opt(tc, "id") ?? ""
+                        let tname = ""
+                        let targs = ""
+                        if pa_obj_field(tc, "function") is .Some(fv) && pa_c_kind(fv) == .Object {
+                            tname = obj_msg_opt(fv, "name") ?? ""
+                            targs = obj_msg_opt(fv, "arguments") ?? ""
+                        }
+                        let slot_found: Option<u64> = .None
+                        for i in 0..acc.tool_slots.len() {
+                            if acc.tool_slots[i].0 == sidx {
+                                slot_found = .Some(i)
+                                break
+                            }
+                        }
+                        match slot_found {
+                            .Some(si) => {
+                                let cur = acc.tool_slots[si].clone()
+                                let next_id = if cur.2.is_empty() && !tid.is_empty() { tid } else { cur.2 }
+                                let next_name = if cur.3.is_empty() && !tname.is_empty() { tname } else { cur.3 }
+                                let next_args = "${cur.4}$targs"
+                                acc.tool_slots[si] = (cur.0, cur.1, next_id.clone(), next_name.clone(), next_args.clone())
+                                acc.msg.content[cur.1] = .ToolCall { id: next_id, name: next_name, arguments_json: next_args }
+                            }
+                            .None => {
+                                let cidx = acc.msg.content.len()
+                                acc.msg.content.push(.ToolCall { id: tid.clone(), name: tname.clone(), arguments_json: targs.clone() })
+                                acc.tool_slots.push((sidx, cidx, tid, tname, targs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn MistralStreamAcc.finish(acc: MistralStreamAcc) -> AssistantMessage {
+    acc.msg.clone()
+}
+
+// ============================================================================
+// 5. xAI Responses Headers, Request Payload & Model Catalog (`xai.ts`)
+// ============================================================================
+
+/// Builds xAI Responses request headers with `Authorization: Bearer`, default `User-Agent`,
+/// hyphenated `session-id` (never `session_id`), and case-insensitive overrides.
+pub fn build_xai_responses_headers(
+    api_key: str,
+    session_id: Option<str>,
+    overrides: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("Authorization", "Bearer $api_key"),
+        ("User-Agent", default_user_agent()),
+        ("content-type", "application/json"),
+    ]
+    if session_id is .Some(sid) && !sid.is_empty() {
+        base.push(("session-id", sid.clone()))
+    }
+    apply_header_overrides(base, overrides)
+}
+
+/// Builds an xAI `/v1/responses` streaming payload:
+/// - `store: false`, `stream: true`, `include: ["reasoning.encrypted_content"]`
+/// - System prompt placed as a `developer` message in `input`
+/// - `prompt_cache_key` set from `session_id` (no `prompt_cache_retention`)
+/// - `reasoning: { effort }` included only when reasoning is enabled / requested
+pub fn build_xai_responses_body(req: StreamRequest) -> str {
+    let clean_msgs = transform_messages(req.messages, req.model)
+    let sys_text = SystemMessage.render(req.system)
+    let omit_cache = (req.cache_retention ?? "") == "none"
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model.id)
+        w.field_bool("store", false)
+        w.field_bool("stream", true)
+        if !omit_cache {
+            if req.session_id is .Some(sid) && !sid.is_empty() {
+                w.field_str("prompt_cache_key", clamp_codex_cache_key(sid))
+            }
+        }
+        w.field_array("include") { mut w =>
+            w.str("reasoning.encrypted_content")
+        }
+        let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
+        if eff_thinking != .Off {
+            if resolve_thinking_effort(req.model, req.thinking) is .Some(ef) {
+                w.field_object("reasoning") { mut w =>
+                    w.field_str("effort", ef)
+                }
+            }
+        }
+        w.field_array("input") { mut w =>
+            if !sys_text.is_empty() {
+                w.object { mut w =>
+                    w.field_str("role", "developer")
+                    w.field_str("content", sys_text)
+                }
+            }
+            for m in clean_msgs {
+                match m {
+                    .User { msg } => {
+                        let parts: Vec<str> = []
+                        for b in msg.content {
+                            if b is .Text { text, .. } { parts.push(text.clone()) }
+                        }
+                        w.object { mut w =>
+                            w.field_str("role", "user")
+                            w.field_str("content", join_strs(parts, ""))
+                        }
+                    }
+                    .Assistant { msg } => {
+                        for b in msg.content {
+                            match b {
+                                .Text { text, .. } => {
+                                    w.object { mut w =>
+                                        w.field_str("type", "message")
+                                        w.field_str("role", "assistant")
+                                        w.field_str("content", text)
+                                    }
+                                }
+                                .ToolCall { id, name, arguments_json, .. } => {
+                                    w.object { mut w =>
+                                        w.field_str("type", "function_call")
+                                        w.field_str("call_id", id)
+                                        w.field_str("name", name)
+                                        w.field_str("arguments", arguments_json)
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    .ToolResult { msg } => {
+                        let parts: Vec<str> = []
+                        for b in msg.content {
+                            if b is .Text { text, .. } { parts.push(text.clone()) }
+                        }
+                        w.object { mut w =>
+                            w.field_str("type", "function_call_output")
+                            w.field_str("call_id", msg.tool_call_id)
+                            w.field_str("output", join_strs(parts, "\n"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Returns the built-in xAI Responses model definitions matching upstream `xai.models.ts`
+/// (all routed through `.OpenAiResponses`, excluding redundant `grok-4.20-0309-*` models).
+pub fn xai_builtin_models() -> Vec<Model> {
+    let url = "https://api.x.ai/v1"
+    let no_off_map: Vec<(str, Option<str>)> = [
+        ("off", .None),
+        ("minimal", .None),
+        ("low", .Some("low")),
+        ("medium", .Some("medium")),
+        ("high", .Some("high")),
+        ("xhigh", .Some("xhigh")),
+        ("max", .None),
+    ]
+    let with_off_map: Vec<(str, Option<str>)> = [
+        ("off", .Some("none")),
+        ("minimal", .None),
+        ("low", .Some("low")),
+        ("medium", .Some("medium")),
+        ("high", .Some("high")),
+        ("xhigh", .Some("xhigh")),
+        ("max", .None),
+    ]
+    [
+        Model {
+            id: "grok-4.7",
+            name: "Grok 4.7",
+            api: .OpenAiResponses,
+            provider: "xai",
+            base_url: url.clone(),
+            reasoning: true,
+            supports_images: true,
+            context_window: 500_000u64,
+            max_tokens: 500_000u64,
+            cost: ModelCost { input: 2.0, output: 6.0, cache_read: 0.5, cache_write: 0.0 },
+            thinking_level_map: no_off_map.clone(),
+        },
+        Model {
+            id: "grok-4.6",
+            name: "Grok 4.6",
+            api: .OpenAiResponses,
+            provider: "xai",
+            base_url: url.clone(),
+            reasoning: true,
+            supports_images: true,
+            context_window: 500_000u64,
+            max_tokens: 500_000u64,
+            cost: ModelCost { input: 2.0, output: 6.0, cache_read: 0.5, cache_write: 0.0 },
+            thinking_level_map: no_off_map.clone(),
+        },
+        Model {
+            id: "grok-4.5",
+            name: "Grok 4.5",
+            api: .OpenAiResponses,
+            provider: "xai",
+            base_url: url.clone(),
+            reasoning: true,
+            supports_images: true,
+            context_window: 500_000u64,
+            max_tokens: 500_000u64,
+            cost: ModelCost { input: 2.0, output: 6.0, cache_read: 0.5, cache_write: 0.0 },
+            thinking_level_map: no_off_map,
+        },
+        Model {
+            id: "grok-4.3",
+            name: "Grok 4.3",
+            api: .OpenAiResponses,
+            provider: "xai",
+            base_url: url,
+            reasoning: true,
+            supports_images: true,
+            context_window: 256_000u64,
+            max_tokens: 64_000u64,
+            cost: ModelCost { input: 2.0, output: 6.0, cache_read: 0.5, cache_write: 0.0 },
+            thinking_level_map: with_off_map,
+        },
+    ]
+}

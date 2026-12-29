@@ -1,0 +1,806 @@
+/// Pure-Blood subagent extension logic ported from upstream
+/// `packages/coding-agent/examples/extensions/subagent/{agents,index}.ts`.
+namespace marrow.mito_extensions
+
+pub const SUBAGENT_MAX_PARALLEL_TASKS: u64 = 8u64
+pub const SUBAGENT_MAX_CONCURRENCY: u64 = 4u64
+pub const SUBAGENT_PER_TASK_OUTPUT_CAP: u64 = 51200u64
+pub const SUBAGENT_DEFAULT_MAX_LINES: u64 = 2000u64
+pub const SUBAGENT_DEFAULT_MAX_BYTES: u64 = 51200u64
+pub const SUBAGENT_TRUNCATION_NOTICE_RESERVE: u64 = 256u64
+
+@derive(Eq, Show, Copy)
+pub enum SubagentScope {
+    User
+    Project
+    Both
+}
+
+@derive(Eq, Show)
+pub struct SubagentAgentConfig {
+    pub name: str
+    pub description: str
+    pub tools: Vec<str> = []
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub system_prompt: str = ""
+    pub source: str = "project"
+    pub file_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SubagentDiscoveryResult {
+    pub agents: Vec<SubagentAgentConfig> = []
+    pub project_agents_dir: Option<str> = .None
+}
+
+@derive(Eq, Show, Copy)
+pub enum SubagentMode {
+    Single
+    Parallel
+    Chain
+}
+
+@derive(Eq, Show)
+pub struct SubagentTaskSpec {
+    pub agent: str
+    pub task: str
+    pub cwd: Option<str> = .None
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub tools: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SubagentInvocation {
+    pub mode: SubagentMode
+    pub tasks: Vec<SubagentTaskSpec>
+    pub agent_scope: SubagentScope = .User
+    pub confirm_project_agents: bool = true
+}
+
+@derive(Eq, Show, Copy)
+pub enum SubagentChildStatus {
+    Pending
+    Running
+    Completed
+    Failed
+    Aborted
+}
+
+@derive(Eq, Show, Copy)
+pub struct SubagentUsageStats {
+    pub input: u64 = 0u64
+    pub output: u64 = 0u64
+    pub cache_read: u64 = 0u64
+    pub cache_write: u64 = 0u64
+    pub cost: f64 = 0.0
+    pub context_tokens: u64 = 0u64
+    pub turns: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct SubagentSingleResult {
+    pub agent: str
+    pub agent_source: str = "unknown"
+    pub task: str
+    pub status: SubagentChildStatus
+    pub exit_code: Option<i64> = .None
+    pub assistant_text: str = ""
+    pub stderr: str = ""
+    pub error_message: Option<str> = .None
+    pub termination_signal: Option<str> = .None
+    pub model: Option<str> = .None
+    pub step: Option<u64> = .None
+    pub usage: SubagentUsageStats = SubagentUsageStats {}
+}
+
+@derive(Eq, Show)
+pub struct ParsedAgentFrontmatter {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub tools: Vec<str> = []
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub body: str = ""
+}
+
+priv fn sa_strip_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..(t.len() - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn sa_is_numeric_literal(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let start = if t.byte(0u64) == 45u8 || t.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if start >= t.len() { return false }
+    let saw_digit = false
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+        } else if b != 46u8 {
+            return false
+        }
+    }
+    saw_digit
+}
+
+priv fn sa_parse_tool_list_value(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() || sa_is_numeric_literal(t) || t.starts_with("{") {
+        return []
+    }
+    let inner = t.clone()
+    if t.starts_with("[") && t.ends_with("]") {
+        inner = t[1u64..(t.len() - 1u64)].clone()
+    }
+    // Reject nested arrays like `[[read]]`.
+    if inner.contains("[") || inner.contains("]") || inner.contains("{") {
+        return []
+    }
+    let out: Vec<str> = []
+    for part in inner.split(",") {
+        let cleaned = sa_strip_quotes(part).trim()
+        if !cleaned.is_empty() && !sa_is_numeric_literal(cleaned) {
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+/// Parses YAML frontmatter from an agent `.md` definition file.
+/// Accepts both `tools: read, bash` and `tools: [read, bash]` (and YAML block list items `- read`),
+/// while gracefully ignoring invalid `tools` shapes (numbers, maps, nested lists).
+pub fn parse_agent_frontmatter(content: str) -> ParsedAgentFrontmatter {
+    let clean = strip_utf8_bom(content).replace("\r\n", "\n")
+    if !clean.starts_with("---\n") {
+        return ParsedAgentFrontmatter { body: clean }
+    }
+    let rest = clean[4u64..clean.len()].clone()
+    let lines = rest.split("\n")
+    let end_idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].trim() == "---" {
+            end_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(close_line) = end_idx else {
+        return ParsedAgentFrontmatter { body: clean }
+    }
+
+    let name: Option<str> = .None
+    let description: Option<str> = .None
+    let tools: Vec<str> = []
+    let model: Option<str> = .None
+    let thinking: Option<str> = .None
+    let in_tools_block = false
+    let tools_block_invalid = false
+
+    for i in 0..close_line {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if in_tools_block {
+            if trimmed.starts_with("- ") {
+                let item = sa_strip_quotes(trimmed[2u64..trimmed.len()].clone()).trim()
+                if item.contains("[") || item.contains("{") || item.contains(":") || sa_is_numeric_literal(item) {
+                    tools_block_invalid = true
+                    tools = []
+                } else if !tools_block_invalid && !item.is_empty() {
+                    tools.push(item)
+                }
+                continue
+            }
+            let starts_indented = line.starts_with(" ") || line.starts_with("\t")
+            if starts_indented {
+                // Indented mapping under `tools:` is invalid.
+                tools_block_invalid = true
+                tools = []
+                continue
+            }
+            in_tools_block = false
+        }
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        let key = line[0u64..colon].trim()
+        let val = line[(colon + 1u64)..line.len()].trim()
+        if key == "name" && !val.is_empty() {
+            name = .Some(sa_strip_quotes(val))
+        } else if key == "description" && !val.is_empty() {
+            description = .Some(sa_strip_quotes(val))
+        } else if key == "model" && !val.is_empty() {
+            model = .Some(sa_strip_quotes(val))
+        } else if key == "thinking" && !val.is_empty() {
+            thinking = .Some(sa_strip_quotes(val))
+        } else if key == "tools" {
+            if val.is_empty() {
+                in_tools_block = true
+                tools_block_invalid = false
+            } else {
+                tools = sa_parse_tool_list_value(val)
+            }
+        }
+    }
+
+    let body_lines: Vec<str> = []
+    for i in (close_line + 1u64)..lines.len() {
+        body_lines.push(lines[i].clone())
+    }
+    let body = std.text.join(body_lines, "\n")
+    ParsedAgentFrontmatter { name, description, tools, model, thinking, body }
+}
+
+priv fn load_subagents_from_dir(dir: str, source: str) -> Vec<SubagentAgentConfig> needs { std.sys.Fs } {
+    let out: Vec<SubagentAgentConfig> = []
+    if dir.is_empty() || !((try std.sys.Fs.exists(dir)).ok() ?? false) {
+        return out
+    }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return out }
+    let names: Vec<str> = []
+    for ent in entries {
+        if !ent.name.ends_with(".md") { continue }
+        names.push(ent.name.clone())
+    }
+    names.sort()
+    let flavor = std.path.host_flavor()
+    for name in names {
+        let fp = std.path.join_in(flavor, dir, name)
+        let .Some(kind) = effective_file_kind(fp) else { continue }
+        if kind != .File { continue }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(fp)
+        let .Some(content) = raw_opt else { continue }
+        let fm = parse_agent_frontmatter(content)
+        let .Some(agent_name) = fm.name else { continue }
+        let .Some(agent_desc) = fm.description else { continue }
+        if agent_name.is_empty() { continue }
+        out.push(SubagentAgentConfig {
+            name: agent_name,
+            description: agent_desc,
+            tools: fm.tools,
+            model: fm.model,
+            thinking: fm.thinking,
+            system_prompt: fm.body,
+            source: source.clone(),
+            file_path: fp,
+        })
+    }
+    out
+}
+
+/// Walks upward from `cwd` looking for the nearest `.pi/agents` directory.
+pub fn find_nearest_project_agents_dir(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if cwd.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let cur = std.path.normalize(cwd)
+    loop {
+        let cand = std.path.join_in(flavor, cur, ".pi/agents")
+        if effective_file_kind(cand) == .Some(.Dir) {
+            return .Some(cand)
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, cur) else { return .None }
+        if parent.is_empty() || parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+priv fn upsert_subagent_config(mut agents: Vec<SubagentAgentConfig>, cfg: SubagentAgentConfig) -> () {
+    for i in 0..agents.len() {
+        if agents[i].name == cfg.name {
+            agents[i] = cfg.clone()
+            return
+        }
+    }
+    agents.push(cfg.clone())
+}
+
+/// Discovers user and/or project agents with upstream scope precedence (`both`: project overrides user).
+pub fn discover_subagents(
+    agent_dir: str,
+    cwd: str,
+    scope: SubagentScope
+) -> SubagentDiscoveryResult needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let user_dir = if agent_dir.is_empty() { "" } else { std.path.join_in(flavor, agent_dir, "agents") }
+    let project_agents_dir = find_nearest_project_agents_dir(cwd)
+    let result: Vec<SubagentAgentConfig> = []
+
+    if scope == .User || scope == .Both {
+        for a in load_subagents_from_dir(user_dir, "user") {
+            upsert_subagent_config(mut result, a)
+        }
+    }
+    if scope == .Project || scope == .Both {
+        if project_agents_dir is .Some(pdir) {
+            for a in load_subagents_from_dir(pdir, "project") {
+                upsert_subagent_config(mut result, a)
+            }
+        }
+    }
+
+    SubagentDiscoveryResult { agents: result, project_agents_dir }
+}
+
+/// Formats up to `max_items` agents for display, returning `(text, remaining)`.
+pub fn format_subagent_list(agents: Vec<SubagentAgentConfig>, max_items: u64) -> (str, u64) {
+    if agents.is_empty() {
+        return ("none", 0u64)
+    }
+    let limit = if max_items < agents.len() { max_items } else { agents.len() }
+    let parts: Vec<str> = []
+    for i in 0..limit {
+        let a = agents[i]
+        parts.push("${a.name} (${a.source}): ${a.description}")
+    }
+    (std.text.join(parts, "; "), agents.len() - limit)
+}
+
+/// Resolves a task's optional `cwd` relative to the session `cwd` (never process cwd).
+pub fn resolve_subagent_task_cwd(session_cwd: str, task_cwd: Option<str>) -> str {
+    let flavor = std.path.host_flavor()
+    match task_cwd {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let t = raw.trim()
+            if std.path.is_abs_in(flavor, t) {
+                std.path.normalize(t)
+            } else {
+                std.path.normalize(std.path.join_in(flavor, session_cwd, t))
+            }
+        }
+        _ => std.path.normalize(session_cwd)
+    }
+}
+
+/// Policy flags for `needs_project_agent_confirmation`.
+@derive(Eq, Show, Copy)
+pub struct ProjectAgentConfirmPolicy {
+    pub session_trusted: bool = false
+    pub confirm_project_agents: bool = true
+    pub has_project_agent: bool = false
+}
+
+/// Returns whether a project-local agent requires interactive confirmation.
+/// Regression for #8261: an external task cwd STILL requires confirmation even when
+/// the session cwd itself is trusted.
+pub fn needs_project_agent_confirmation(
+    session_cwd: str,
+    task_cwd: str,
+    policy: ProjectAgentConfirmPolicy
+) -> bool {
+    if !policy.confirm_project_agents || !policy.has_project_agent {
+        return false
+    }
+    let norm_session = std.path.normalize(session_cwd)
+    let norm_task = std.path.normalize(task_cwd)
+    if norm_task != norm_session {
+        return true
+    }
+    !policy.session_trusted
+}
+
+/// Collects deduplicated project `.pi/agents` source directories across parallel tasks.
+pub fn collect_unique_confirmation_dirs(
+    tasks: Vec<SubagentTaskSpec>,
+    session_cwd: str,
+    agent_dir: str,
+    scope: SubagentScope
+) -> Vec<str> needs { std.sys.Fs } {
+    if scope == .User { return [] }
+    let dirs: Vec<str> = []
+    for t in tasks {
+        let eff_cwd = resolve_subagent_task_cwd(session_cwd, t.cwd)
+        let disc = discover_subagents(agent_dir, eff_cwd, scope)
+        let .Some(pdir) = disc.project_agents_dir else { continue }
+        let matched_project = for a in disc.agents {
+            if a.name == t.agent && a.source == "project" {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched_project && !dirs.contains(pdir) {
+            dirs.push(pdir)
+        }
+    }
+    dirs
+}
+
+priv fn parse_scope_str(raw: Option<str>) -> SubagentScope {
+    match raw {
+        .Some(s) if s == "project" => .Project
+        .Some(s) if s == "both" => .Both
+        _ => .User
+    }
+}
+
+priv fn parse_task_spec_obj(el: std.json.Cursor) -> Result<SubagentTaskSpec, ExtError> {
+    if ext_j_kind(el) != .Object {
+        return .Err(.InvalidArgument { detail: "Each subagent task must be an object" })
+    }
+    let .Some(agent) = ext_j_fstr(el, "agent") else {
+        return .Err(.InvalidArgument { detail: "Subagent task is missing agent name" })
+    }
+    let .Some(task) = ext_j_fstr(el, "task") else {
+        return .Err(.InvalidArgument { detail: "Subagent task is missing task description" })
+    }
+    let cwd = ext_j_fstr(el, "cwd")
+    let model = ext_j_fstr(el, "model")
+    let thinking = ext_j_fstr(el, "thinking")
+    let tools: Vec<str> = []
+    if ext_j_field(el, "tools") is .Some(tv) {
+        if ext_j_kind(tv) == .Array {
+            let it = tv
+            while ((try it.next_elem()).ok() ?? .None) is .Some(tel) {
+                if ext_j_str(tel) is .Some(ts) && !ts.trim().is_empty() {
+                    tools.push(ts.trim())
+                }
+            }
+        } else if ext_j_str(tv) is .Some(ts) {
+            tools = sa_parse_tool_list_value(ts)
+        }
+    }
+    .Ok(SubagentTaskSpec { agent, task, cwd, model, thinking, tools })
+}
+
+/// Parses and validates a subagent tool call parameter object (single / parallel / chain).
+/// Rejects ambiguous mode combinations and enforces `SUBAGENT_MAX_PARALLEL_TASKS`.
+pub fn parse_subagent_invocation(params_json: str) -> Result<SubagentInvocation, ExtError> {
+    let bytes = std.bytes.of_str(params_json)
+    let cur = std.json.Cursor.new(bytes)
+    if ext_j_kind(cur) != .Object {
+        return .Err(.InvalidArgument { detail: "Subagent parameters must be a JSON object" })
+    }
+    let has_chain = ext_j_field(cur, "chain").is_some()
+    let has_tasks = ext_j_field(cur, "tasks").is_some()
+    let has_single = ext_j_field(cur, "agent").is_some() || ext_j_field(cur, "task").is_some()
+    let mode_count = (if has_chain { 1u64 } else { 0u64 })
+        + (if has_tasks { 1u64 } else { 0u64 })
+        + (if has_single { 1u64 } else { 0u64 })
+    if mode_count != 1u64 {
+        return .Err(.InvalidArgument {
+            detail: "Invalid parameters. Provide exactly one mode: single (agent + task), parallel (tasks), or chain.",
+        })
+    }
+    let agent_scope = parse_scope_str(ext_j_fstr(cur, "agentScope"))
+    let confirm_project_agents = if ext_j_field(cur, "confirmProjectAgents") is .Some(cv) && ext_j_kind(cv) == .Bool {
+        (try cv.as_bool()).ok() ?? true
+    } else {
+        true
+    }
+
+    if has_single {
+        if ext_j_fstr(cur, "agent").is_none() || ext_j_fstr(cur, "task").is_none() {
+            return .Err(.InvalidArgument { detail: "Single mode requires both agent and task" })
+        }
+        let spec = match parse_task_spec_obj(cur) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(SubagentInvocation {
+            mode: .Single,
+            tasks: [spec],
+            agent_scope,
+            confirm_project_agents,
+        })
+    }
+
+    let key = if has_tasks { "tasks" } else { "chain" }
+    let .Some(arr) = ext_j_field(cur, key) else {
+        return .Err(.InvalidArgument { detail: "Missing $key array" })
+    }
+    if ext_j_kind(arr) != .Array {
+        return .Err(.InvalidArgument { detail: "$key must be an array" })
+    }
+    let tasks: Vec<SubagentTaskSpec> = []
+    let it = arr
+    while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+        let spec = match parse_task_spec_obj(el) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        tasks.push(spec)
+    }
+    if tasks.is_empty() {
+        return .Err(.InvalidArgument { detail: "$key array must not be empty" })
+    }
+    if has_tasks && tasks.len() > SUBAGENT_MAX_PARALLEL_TASKS {
+        return .Err(.InvalidArgument {
+            detail: "Too many parallel tasks (${tasks.len()}). Max is $SUBAGENT_MAX_PARALLEL_TASKS.",
+        })
+    }
+    .Ok(SubagentInvocation {
+        mode: if has_tasks { .Parallel } else { .Chain },
+        tasks,
+        agent_scope,
+        confirm_project_agents,
+    })
+}
+
+/// Replaces `{previous}` placeholders in chain task templates with the previous step's output.
+pub fn substitute_chain_previous(template: str, previous_output: str) -> str {
+    template.replace("{previous}", previous_output)
+}
+
+/// Builds CLI arguments for a child `pi` subagent with upstream override precedence:
+/// task override > agent frontmatter > dispatch default.
+pub fn build_subagent_cli_args(
+    agent: SubagentAgentConfig,
+    task: str,
+    override_model: Option<str>,
+    override_thinking: Option<str>,
+    override_tools: Vec<str>,
+    default_model: Option<str>,
+    default_thinking: Option<str>
+) -> Vec<str> {
+    let args: Vec<str> = ["--mode", "json", "-p", "--no-session"]
+    let eff_model: Option<str> = if override_model.is_some() {
+        override_model
+    } else if agent.model.is_some() {
+        agent.model
+    } else {
+        default_model
+    }
+    if eff_model is .Some(m) && !m.trim().is_empty() {
+        args.push("--model")
+        args.push(m.trim())
+    }
+    let eff_thinking: Option<str> = if override_thinking.is_some() {
+        override_thinking
+    } else if agent.thinking.is_some() {
+        agent.thinking
+    } else {
+        default_thinking
+    }
+    if eff_thinking is .Some(th) && !th.trim().is_empty() {
+        args.push("--thinking")
+        args.push(th.trim())
+    }
+    let eff_tools = if !override_tools.is_empty() { override_tools } else { agent.tools }
+    if !eff_tools.is_empty() {
+        args.push("--tools")
+        args.push(std.text.join(eff_tools, ","))
+    }
+    args.push("Task: $task")
+    args
+}
+
+/// Detects Bun-compiled virtual entry paths (`/$bunfs/root/...` or `B:/~BUN/root/...`).
+pub fn is_bun_virtual_script_path(path: str) -> bool {
+    if path.starts_with("/$$bunfs/root/") { return true }
+    if path.len() >= 10u64 {
+        let drive = path.byte(0u64)
+        let is_alpha = (drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)
+        if is_alpha && path.byte(1u64) == 58u8 {
+            let s2 = path.byte(2u64)
+            let is_sep2 = s2 == 47u8 || s2 == 92u8
+            let is_tilde_bun = path[3u64..7u64] == "~BUN"
+            let s7 = path.byte(7u64)
+            let is_sep7 = s7 == 47u8 || s7 == 92u8
+            let is_root = path[8u64..12u64] == "root"
+            if path.len() >= 13u64 && is_sep2 && is_tilde_bun && is_sep7 && is_root {
+                let s12 = path.byte(12u64)
+                return s12 == 47u8 || s12 == 92u8
+            }
+        }
+    }
+    false
+}
+
+/// Splits a parallel batch into `(running_count, pending_count)` under `max_concurrency`.
+pub fn partition_subagent_batch(total: u64, max_concurrency: u64) -> (u64, u64) {
+    if max_concurrency == 0u64 {
+        return (0u64, total)
+    }
+    let running = if total < max_concurrency { total } else { max_concurrency }
+    (running, total - running)
+}
+
+/// Truncates a single parallel task output to `SUBAGENT_PER_TASK_OUTPUT_CAP` bytes on a UTF-8 boundary.
+pub fn truncate_subagent_parallel_output(output: str) -> str {
+    let total_bytes = output.len()
+    if total_bytes <= SUBAGENT_PER_TASK_OUTPUT_CAP {
+        return output.clone()
+    }
+    let cut = output.floor_char_boundary(SUBAGENT_PER_TASK_OUTPUT_CAP)
+    let omitted = total_bytes - cut
+    let head = output[0u64..cut].clone()
+    "$head\n\n[Output truncated: $omitted bytes omitted. Full output preserved in tool details.]"
+}
+
+/// Truncates model-facing subagent output respecting both line and byte budgets while reserving notice space.
+pub fn truncate_subagent_model_output(
+    output: str,
+    max_lines: u64 = SUBAGENT_DEFAULT_MAX_LINES,
+    max_bytes: u64 = SUBAGENT_DEFAULT_MAX_BYTES
+) -> str {
+    let lines = output.split("\n")
+    let needs_trunc = lines.len() > max_lines || output.len() > max_bytes
+    if !needs_trunc {
+        return output.clone()
+    }
+    let body_max_lines = if max_lines > 2u64 { max_lines - 2u64 } else { 1u64 }
+    let body_max_bytes = if max_bytes > SUBAGENT_TRUNCATION_NOTICE_RESERVE {
+        max_bytes - SUBAGENT_TRUNCATION_NOTICE_RESERVE
+    } else {
+        0u64
+    }
+    let kept: Vec<str> = []
+    let used_bytes = 0u64
+    for i in 0..lines.len() {
+        if i >= body_max_lines { break }
+        let line = lines[i]
+        let sep = if i > 0u64 { 1u64 } else { 0u64 }
+        if used_bytes + sep + line.len() > body_max_bytes {
+            if i == 0u64 && body_max_bytes > 0u64 {
+                let cut = line.floor_char_boundary(body_max_bytes)
+                kept.push(line[0u64..cut].clone())
+                used_bytes = cut
+            }
+            break
+        }
+        kept.push(line.clone())
+        used_bytes += sep + line.len()
+    }
+    let omitted = if output.len() > used_bytes { output.len() - used_bytes } else { 0u64 }
+    let notice = "[Output truncated: $omitted bytes omitted. Full output preserved in tool details.]"
+    if kept.is_empty() {
+        notice
+    } else {
+        let body = std.text.join(kept, "\n")
+        "$body\n\n$notice"
+    }
+}
+
+priv fn is_failed_child(res: SubagentSingleResult) -> bool {
+    res.status == .Failed || res.status == .Aborted
+}
+
+/// Formats provider error, signal, stderr, and assistant output as distinct deduplicated evidence.
+pub fn format_subagent_failure_evidence(res: SubagentSingleResult) -> str {
+    let evidence: Vec<str> = []
+    let seen: Vec<str> = []
+    if res.error_message is .Some(em) {
+        let t = em.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            seen.push(t.clone())
+            evidence.push("Error: $t")
+        }
+    }
+    if res.termination_signal is .Some(sig) {
+        let t = sig.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            seen.push(t.clone())
+            evidence.push("Signal: $t")
+        }
+    }
+    let err_t = res.stderr.trim()
+    if !err_t.is_empty() && !seen.contains(err_t) {
+        seen.push(err_t.clone())
+        evidence.push("stderr: $err_t")
+    }
+    let asst_t = res.assistant_text.trim()
+    if !asst_t.is_empty() && !seen.contains(asst_t) {
+        seen.push(asst_t.clone())
+        evidence.push("Assistant output: $asst_t")
+    }
+    if evidence.is_empty() {
+        "(no output)"
+    } else {
+        std.text.join(evidence, "\n\n")
+    }
+}
+
+pub fn format_subagent_failure_summary(res: SubagentSingleResult) -> str {
+    if res.error_message is .Some(em) && !em.trim().is_empty() {
+        return em.trim()
+    }
+    if res.termination_signal is .Some(sig) && !sig.trim().is_empty() {
+        return "Terminated by signal ${sig.trim()}"
+    }
+    if !res.stderr.trim().is_empty() {
+        return res.stderr.trim()
+    }
+    if !res.assistant_text.trim().is_empty() {
+        return res.assistant_text.trim()
+    }
+    "(no output)"
+}
+
+/// Formats token counts compactly (`950`, `1.2k`, `42k`, `1.5M`).
+pub fn format_subagent_tokens(count: u64) -> str {
+    if count < 1000u64 { return "$count" }
+    if count < 10000u64 {
+        let tenths = (count * 10u64 + 500u64) / 1000u64
+        let w = tenths / 10u64
+        let f = tenths % 10u64
+        return "$w.${f}k"
+    }
+    if count < 1000000u64 {
+        let k = (count + 500u64) / 1000u64
+        return "${k}k"
+    }
+    let tenths = (count * 10u64 + 500000u64) / 1000000u64
+    let w = tenths / 10u64
+    let f = tenths % 10u64
+    "$w.${f}M"
+}
+
+pub fn format_subagent_usage(usage: SubagentUsageStats, model: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if usage.turns > 0u64 {
+        let suffix = if usage.turns > 1u64 { "s" } else { "" }
+        parts.push("${usage.turns} turn$suffix")
+    }
+    if usage.input > 0u64 { parts.push("↑${format_subagent_tokens(usage.input)}") }
+    if usage.output > 0u64 { parts.push("↓${format_subagent_tokens(usage.output)}") }
+    if usage.cache_read > 0u64 { parts.push("R${format_subagent_tokens(usage.cache_read)}") }
+    if usage.cache_write > 0u64 { parts.push("W${format_subagent_tokens(usage.cache_write)}") }
+    if usage.context_tokens > 0u64 { parts.push("ctx:${format_subagent_tokens(usage.context_tokens)}") }
+    if model is .Some(m) && !m.trim().is_empty() { parts.push(m.trim()) }
+    std.text.join(parts, " ")
+}
+
+priv fn status_label(status: SubagentChildStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .Running => "running"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Aborted => "aborted"
+    }
+}
+
+/// Renders collapsed or expanded summary text for single, parallel, or chain results.
+pub fn format_subagent_rendered_summary(
+    mode: SubagentMode,
+    results: Vec<SubagentSingleResult>,
+    expanded: bool
+) -> str {
+    let lines: Vec<str> = []
+    match mode {
+        .Chain => {
+            let ok_count = 0u64
+            for r in results {
+                if r.status == .Completed { ok_count += 1u64 }
+            }
+            lines.push("chain $ok_count/${results.len()} steps")
+        }
+        .Parallel => {
+            let done = 0u64
+            for r in results {
+                if r.status == .Completed { done += 1u64 }
+            }
+            lines.push("parallel $done/${results.len()} completed")
+        }
+        .Single => {
+            if !results.is_empty() {
+                lines.push("subagent ${results[0].agent} (${status_label(results[0].status)})")
+            }
+        }
+    }
+    for r in results {
+        let lbl = status_label(r.status)
+        if is_failed_child(r) {
+            if expanded {
+                lines.push("[${r.agent}] $lbl\n${format_subagent_failure_evidence(r)}")
+            } else {
+                lines.push("[${r.agent}] $lbl: ${format_subagent_failure_summary(r)}")
+            }
+        } else if expanded && !r.assistant_text.trim().is_empty() {
+            lines.push("[${r.agent}] $lbl\n${r.assistant_text.trim()}")
+        } else {
+            lines.push("[${r.agent}] $lbl")
+        }
+    }
+    std.text.join(lines, "\n")
+}
