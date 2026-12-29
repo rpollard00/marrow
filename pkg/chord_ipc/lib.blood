@@ -1,0 +1,746 @@
+/// Phase P5 local `chord.sock` `AF_UNIX` IPC transport (`bloodpie.chord_ipc`):
+/// - `SO_PEERCRED` mutual UID verification on `listen`/`accept`/`connect`
+/// - `0600` Unix socket permissions and live-listener stale socket probing
+/// - Capability negotiation (`CAP_CBOR_V1`, `CAP_SCM_RIGHTS_MEMFD`, `CAP_CHORD_V6_BINARY`)
+/// - Compact RFC 8949 CBOR v1 control framing + Chord Wire v6 binary frame transport
+/// - `SCM_RIGHTS` + `MSG_CMSG_CLOEXEC` passing of sealed `WidgetMemfd` file descriptors
+namespace bloodpie.chord_ipc
+
+// Capability negotiation bitmask flags exchanged in `ChordIpcMessage.Hello`
+pub const CAP_CBOR_V1: u64 = 1u64 << 0u64
+pub const CAP_SCM_RIGHTS_MEMFD: u64 = 1u64 << 1u64
+pub const CAP_CHORD_V6_BINARY: u64 = 1u64 << 2u64
+pub const DEFAULT_CAPS: u64 = CAP_CBOR_V1 | CAP_SCM_RIGHTS_MEMFD | CAP_CHORD_V6_BINARY
+
+// Framed wire message type tags
+pub const MSG_HELLO: u32 = 1u32
+pub const MSG_CHORD_FRAME: u32 = 2u32
+pub const MSG_WIDGET_ATTACH: u32 = 3u32
+pub const MSG_WIDGET_READY: u32 = 4u32
+pub const MSG_PING: u32 = 5u32
+pub const MSG_PONG: u32 = 6u32
+
+pub const DEFAULT_RECV_BUF_BYTES: u64 = 262144u64
+pub const MAX_FRAME_BYTES: u64 = 16777216u64
+
+// Linux errno constants returned negated by `chord_sock.c`
+priv const LINUX_EACCES: i32 = 13
+priv const LINUX_ENODATA: i32 = 61
+priv const LINUX_EPROTO: i32 = 71
+priv const LINUX_EMSGSIZE: i32 = 90
+priv const LINUX_EADDRINUSE: i32 = 98
+priv const LINUX_ECONNRESET: i32 = 104
+priv const LINUX_ETIMEDOUT: i32 = 110
+priv const LINUX_EPIPE: i32 = 32
+
+pub shareable extern service ChordSockFfi {
+    fn listen(path: [u8], @ptr mut out_fd: [i32]) -> i32 = "bp_chord_sock_listen"
+
+    fn accept(
+        listen_fd: i32,
+        timeout_ms: i32,
+        @ptr mut out_fd: [i32],
+        @ptr mut out_peer_uid: [u32],
+        @ptr mut out_peer_pid: [i32]
+    ) -> i32 = "bp_chord_sock_accept"
+
+    fn accept_expect_uid(
+        listen_fd: i32,
+        timeout_ms: i32,
+        expected_uid: u32,
+        @ptr mut out_fd: [i32],
+        @ptr mut out_peer_uid: [u32],
+        @ptr mut out_peer_pid: [i32]
+    ) -> i32 = "bp_chord_sock_accept_expect_uid"
+
+    fn connect(
+        path: [u8],
+        @ptr mut out_fd: [i32],
+        @ptr mut out_server_uid: [u32],
+        @ptr mut out_server_pid: [i32]
+    ) -> i32 = "bp_chord_sock_connect"
+
+    fn connect_expect_uid(
+        path: [u8],
+        expected_uid: u32,
+        @ptr mut out_fd: [i32],
+        @ptr mut out_server_uid: [u32],
+        @ptr mut out_server_pid: [i32]
+    ) -> i32 = "bp_chord_sock_connect_expect_uid"
+
+    fn send_frame(
+        fd: i32,
+        msg_type: u32,
+        payload: [u8],
+        optional_fd: i32
+    ) -> i32 = "bp_chord_sock_send_frame"
+
+    fn recv_frame(
+        fd: i32,
+        timeout_ms: i32,
+        @ptr mut out_msg_type: [u32],
+        mut buf: [u8],
+        @ptr mut out_len: [u64],
+        @ptr mut out_fd: [i32]
+    ) -> i32 = "bp_chord_sock_recv_frame"
+
+    fn close(fd: i32) = "bp_chord_sock_close"
+    fn unlink(path: [u8]) -> i32 = "bp_chord_sock_unlink"
+    fn fd_size(fd: i32, @ptr mut out_size: [u64]) -> i32 = "bp_chord_sock_fd_size"
+    fn file_mode(path: [u8], @ptr mut out_mode: [u32]) -> i32 = "bp_chord_sock_file_mode"
+    fn geteuid() -> u32 = "bp_chord_sock_geteuid"
+    fn getpid() -> i32 = "bp_chord_sock_getpid"
+    fn monotonic_ns() -> u64 = "bp_chord_sock_monotonic_ns"
+}
+
+@derive(Eq, Show)
+pub enum IpcError {
+    PeerCredMismatch
+    AddressInUse
+    TimedOut
+    Closed
+    FrameTooLarge
+    Protocol { msg: str }
+    InvalidFd
+    MissingFd
+    UnexpectedFd
+    ChordCodec { msg: str }
+    Errno { code: i32 }
+}
+
+priv fn map_errno(rc: i32) -> IpcError {
+    let code = if rc < 0 { -rc } else { rc }
+    if code == LINUX_EACCES { return .PeerCredMismatch }
+    if code == LINUX_EADDRINUSE { return .AddressInUse }
+    if code == LINUX_ETIMEDOUT { return .TimedOut }
+    if code == LINUX_ENODATA || code == LINUX_EPIPE || code == LINUX_ECONNRESET { return .Closed }
+    if code == LINUX_EMSGSIZE { return .FrameTooLarge }
+    if code == LINUX_EPROTO { return .Protocol { msg: "malformed ipc frame header or ancillary data" } }
+    .Errno { code }
+}
+
+@derive(Eq, Show)
+pub enum ChordIpcMessage {
+    Hello { caps: u64 }
+    ChordFrame { frame: bloodpie.roam_chord.WireFrame }
+    WidgetAttach { widget_id: str, width: u32, height: u32, memfd_fd: i32 }
+    WidgetReady { widget_id: str, seq: u64 }
+    Ping { seq: u64 }
+    Pong { seq: u64 }
+}
+
+// ============================================================================
+// RFC 8949 Compact CBOR v1 Encoder / Decoder for IPC Control Messages
+// ============================================================================
+
+priv fn cbor_push_head(mut b: std.bytes.Bytes, major: u8, val: u64) {
+    let mt = major << 5u8
+    if val < 24u64 {
+        b.push_byte(mt | val.to_u8())
+    } else if val <= 0xFFu64 {
+        b.push_byte(mt | 24u8)
+        b.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        b.push_byte(mt | 25u8)
+        b.push_u16_be(val.to_u16())
+    } else if val <= 0xFFFF_FFFFu64 {
+        b.push_byte(mt | 26u8)
+        b.push_u32_be(val.to_u32())
+    } else {
+        b.push_byte(mt | 27u8)
+        b.push_u64_be(val)
+    }
+}
+
+priv fn cbor_push_uint(mut b: std.bytes.Bytes, val: u64) {
+    cbor_push_head(mut b, 0u8, val)
+}
+
+priv fn cbor_push_text(mut b: std.bytes.Bytes, text: str) {
+    let raw = std.bytes.of_str(text)
+    cbor_push_head(mut b, 3u8, raw.len())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn cbor_push_array(mut b: std.bytes.Bytes, count: u64) {
+    cbor_push_head(mut b, 4u8, count)
+}
+
+priv fn cbor_read_head(data: [u8], mut pos: u64, expected_major: u8) -> u64 fails { IpcError } {
+    if pos >= data.len() {
+        fail .Protocol { msg: "truncated cbor header" }
+    }
+    let ib = data[pos]
+    pos += 1u64
+    let major = ib >> 5u8
+    let ai = ib & 0x1fu8
+    if major != expected_major {
+        fail .Protocol { msg: "unexpected cbor major type $major (expected $expected_major)" }
+    }
+    if ai < 24u8 {
+        return ai.to_u64()
+    }
+    if ai == 24u8 {
+        if pos + 1u64 > data.len() { fail .Protocol { msg: "truncated cbor u8" } }
+        let v = data[pos].to_u64()
+        pos += 1u64
+        return v
+    }
+    if ai == 25u8 {
+        if pos + 2u64 > data.len() { fail .Protocol { msg: "truncated cbor u16" } }
+        let v = (data[pos].to_u64() << 8u64) | data[pos + 1u64].to_u64()
+        pos += 2u64
+        return v
+    }
+    if ai == 26u8 {
+        if pos + 4u64 > data.len() { fail .Protocol { msg: "truncated cbor u32" } }
+        let v = (data[pos].to_u64() << 24u64)
+            | (data[pos + 1u64].to_u64() << 16u64)
+            | (data[pos + 2u64].to_u64() << 8u64)
+            | data[pos + 3u64].to_u64()
+        pos += 4u64
+        return v
+    }
+    if ai == 27u8 {
+        if pos + 8u64 > data.len() { fail .Protocol { msg: "truncated cbor u64" } }
+        let v = (data[pos].to_u64() << 56u64)
+            | (data[pos + 1u64].to_u64() << 48u64)
+            | (data[pos + 2u64].to_u64() << 40u64)
+            | (data[pos + 3u64].to_u64() << 32u64)
+            | (data[pos + 4u64].to_u64() << 24u64)
+            | (data[pos + 5u64].to_u64() << 16u64)
+            | (data[pos + 6u64].to_u64() << 8u64)
+            | data[pos + 7u64].to_u64()
+        pos += 8u64
+        return v
+    }
+    fail .Protocol { msg: "unsupported cbor additional info: $ai" }
+}
+
+priv fn cbor_read_uint(data: [u8], mut pos: u64) -> u64 fails { IpcError } {
+    cbor_read_head(data, mut pos, 0u8)?
+}
+
+priv fn cbor_read_u32(data: [u8], mut pos: u64) -> u32 fails { IpcError } {
+    let v = cbor_read_uint(data, mut pos)?
+    if v > 0xFFFF_FFFFu64 {
+        fail .Protocol { msg: "cbor integer exceeds u32: $v" }
+    }
+    v.to_u32()
+}
+
+priv fn cbor_read_text(data: [u8], mut pos: u64) -> str fails { IpcError } {
+    let len = cbor_read_head(data, mut pos, 3u8)?
+    if len > data.len() - pos {
+        fail .Protocol { msg: "truncated cbor text string" }
+    }
+    let slice = data[pos..(pos + len)]
+    pos += len
+    match try std.text.from_utf8_slice(slice) {
+        .Ok(s) => s
+        .Err(_) => fail .Protocol { msg: "invalid utf-8 in cbor text string" }
+    }
+}
+
+priv fn cbor_expect_array(data: [u8], mut pos: u64, expected_len: u64) -> () fails { IpcError } {
+    let got = cbor_read_head(data, mut pos, 4u8)?
+    if got != expected_len {
+        fail .Protocol { msg: "unexpected cbor array length $got (expected $expected_len)" }
+    }
+}
+
+priv fn cbor_expect_eof(data: [u8], pos: u64) -> () fails { IpcError } {
+    if pos != data.len() {
+        fail .Protocol { msg: "trailing bytes in cbor payload" }
+    }
+}
+
+priv struct EncodedIpcFrame {
+    msg_type: u32
+    payload: Vec<u8>
+    optional_fd: i32
+}
+
+priv fn encode_ipc_message(move msg: ChordIpcMessage) -> EncodedIpcFrame fails { IpcError } {
+    match move msg {
+        .Hello { caps } => {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            cbor_push_array(mut b, 1u64)
+            cbor_push_uint(mut b, caps)
+            EncodedIpcFrame {
+                msg_type: MSG_HELLO
+                payload: std.bytes.Bytes.into_vec(move b)
+                optional_fd: -1
+            }
+        }
+        .ChordFrame { frame } => {
+            let env = bloodpie.roam_chord.WireEnvelope.plain(move frame)
+            let raw = match try bloodpie.roam_chord.encode_wire_envelope(env) {
+                .Ok(bytes) => bytes
+                .Err(e) => fail .ChordCodec { msg: "encode chord frame failed: $e" }
+            }
+            EncodedIpcFrame {
+                msg_type: MSG_CHORD_FRAME
+                payload: move raw
+                optional_fd: -1
+            }
+        }
+        .WidgetAttach { widget_id, width, height, memfd_fd } => {
+            if memfd_fd < 0 {
+                fail .InvalidFd
+            }
+            let b = std.bytes.Bytes.with_capacity(32u64 + widget_id.len())
+            cbor_push_array(mut b, 3u64)
+            cbor_push_text(mut b, widget_id)
+            cbor_push_uint(mut b, width.to_u64())
+            cbor_push_uint(mut b, height.to_u64())
+            EncodedIpcFrame {
+                msg_type: MSG_WIDGET_ATTACH
+                payload: std.bytes.Bytes.into_vec(move b)
+                optional_fd: memfd_fd
+            }
+        }
+        .WidgetReady { widget_id, seq } => {
+            let b = std.bytes.Bytes.with_capacity(24u64 + widget_id.len())
+            cbor_push_array(mut b, 2u64)
+            cbor_push_text(mut b, widget_id)
+            cbor_push_uint(mut b, seq)
+            EncodedIpcFrame {
+                msg_type: MSG_WIDGET_READY
+                payload: std.bytes.Bytes.into_vec(move b)
+                optional_fd: -1
+            }
+        }
+        .Ping { seq } => {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            cbor_push_array(mut b, 1u64)
+            cbor_push_uint(mut b, seq)
+            EncodedIpcFrame {
+                msg_type: MSG_PING
+                payload: std.bytes.Bytes.into_vec(move b)
+                optional_fd: -1
+            }
+        }
+        .Pong { seq } => {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            cbor_push_array(mut b, 1u64)
+            cbor_push_uint(mut b, seq)
+            EncodedIpcFrame {
+                msg_type: MSG_PONG
+                payload: std.bytes.Bytes.into_vec(move b)
+                optional_fd: -1
+            }
+        }
+    }
+}
+
+priv fn decode_ipc_message(msg_type: u32, payload: [u8], got_fd: i32) -> ChordIpcMessage
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    if msg_type == MSG_WIDGET_ATTACH {
+        if got_fd < 0 {
+            fail .MissingFd
+        }
+        let pos = 0u64
+        let parsed = try {
+            cbor_expect_array(payload, mut pos, 3u64)?
+            let widget_id = cbor_read_text(payload, mut pos)?
+            let width = cbor_read_u32(payload, mut pos)?
+            let height = cbor_read_u32(payload, mut pos)?
+            cbor_expect_eof(payload, pos)?
+            ChordIpcMessage.WidgetAttach { widget_id, width, height, memfd_fd: got_fd }
+        }
+        match move parsed {
+            .Ok(m) => return m
+            .Err(e) => {
+                ChordSockFfi.close(got_fd)
+                fail e
+            }
+        }
+    }
+
+    if got_fd >= 0 {
+        ChordSockFfi.close(got_fd)
+        fail .UnexpectedFd
+    }
+
+    if msg_type == MSG_HELLO {
+        let pos = 0u64
+        cbor_expect_array(payload, mut pos, 1u64)?
+        let caps = cbor_read_uint(payload, mut pos)?
+        cbor_expect_eof(payload, pos)?
+        return .Hello { caps }
+    }
+
+    if msg_type == MSG_CHORD_FRAME {
+        let env = match try bloodpie.roam_chord.decode_wire_envelope(payload) {
+            .Ok(e) => e
+            .Err(e) => fail .ChordCodec { msg: "decode chord frame failed: $e" }
+        }
+        return .ChordFrame { frame: move env.frame }
+    }
+
+    if msg_type == MSG_WIDGET_READY {
+        let pos = 0u64
+        cbor_expect_array(payload, mut pos, 2u64)?
+        let widget_id = cbor_read_text(payload, mut pos)?
+        let seq = cbor_read_uint(payload, mut pos)?
+        cbor_expect_eof(payload, pos)?
+        return .WidgetReady { widget_id, seq }
+    }
+
+    if msg_type == MSG_PING {
+        let pos = 0u64
+        cbor_expect_array(payload, mut pos, 1u64)?
+        let seq = cbor_read_uint(payload, mut pos)?
+        cbor_expect_eof(payload, pos)?
+        return .Ping { seq }
+    }
+
+    if msg_type == MSG_PONG {
+        let pos = 0u64
+        cbor_expect_array(payload, mut pos, 1u64)?
+        let seq = cbor_read_uint(payload, mut pos)?
+        cbor_expect_eof(payload, pos)?
+        return .Pong { seq }
+    }
+
+    fail .Protocol { msg: "unknown chord ipc message type: $msg_type" }
+}
+
+// ============================================================================
+// Linear Unix Socket Listener & Connection Handles
+// ============================================================================
+
+pub linear struct ChordUnixListener {
+    priv fd: i32
+    priv path: str
+}
+
+pub fn ChordUnixListener.bind(path: str) -> ChordUnixListener
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let path_bytes = std.bytes.of_str(path)
+    let rc = ChordSockFfi.listen(path_bytes.view_of(), mut out_fd.items.slice_mut(0u64, 1u64))
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    ChordUnixListener { fd: out_fd[0], path: path.clone() }
+}
+
+pub fn ChordUnixListener.fd(l: ChordUnixListener) -> i32 {
+    l.fd
+}
+
+pub fn ChordUnixListener.path(l: ChordUnixListener) -> str {
+    l.path.clone()
+}
+
+pub fn accept_fd(listen_fd: i32, timeout_ms: i32) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let rc = ChordSockFfi.accept(
+        listen_fd,
+        timeout_ms,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    ChordUnixConn {
+        fd: out_fd[0]
+        peer_uid: out_uid[0]
+        peer_pid: out_pid[0]
+        negotiated_caps: 0u64
+        recv_buf: Vec.filled(DEFAULT_RECV_BUF_BYTES, 0u8)
+    }
+}
+
+pub fn accept_fd_expecting_uid(
+    listen_fd: i32,
+    timeout_ms: i32,
+    expected_uid: u32
+) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let rc = ChordSockFfi.accept_expect_uid(
+        listen_fd,
+        timeout_ms,
+        expected_uid,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    ChordUnixConn {
+        fd: out_fd[0]
+        peer_uid: out_uid[0]
+        peer_pid: out_pid[0]
+        negotiated_caps: 0u64
+        recv_buf: Vec.filled(DEFAULT_RECV_BUF_BYTES, 0u8)
+    }
+}
+
+pub fn ChordUnixListener.accept(l: ChordUnixListener, timeout_ms: i32) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    accept_fd(l.fd, timeout_ms)?
+}
+
+pub fn ChordUnixListener.accept_expecting_uid(
+    l: ChordUnixListener,
+    timeout_ms: i32,
+    expected_uid: u32
+) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    accept_fd_expecting_uid(l.fd, timeout_ms, expected_uid)?
+}
+
+pub fn ChordUnixListener.close(move l: ChordUnixListener) -> () needs { ChordSockFfi } {
+    let ChordUnixListener { fd, path } = move l
+    ChordSockFfi.close(fd)
+    let _ = ChordSockFfi.unlink(std.bytes.of_str(path).view_of())
+}
+
+pub linear struct ChordUnixConn {
+    priv fd: i32
+    priv peer_uid: u32
+    priv peer_pid: i32
+    priv negotiated_caps: u64
+    priv recv_buf: Vec<u8>
+}
+
+pub fn ChordUnixConn.connect(path: str) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let path_bytes = std.bytes.of_str(path)
+    let rc = ChordSockFfi.connect(
+        path_bytes.view_of(),
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    ChordUnixConn {
+        fd: out_fd[0]
+        peer_uid: out_uid[0]
+        peer_pid: out_pid[0]
+        negotiated_caps: 0u64
+        recv_buf: Vec.filled(DEFAULT_RECV_BUF_BYTES, 0u8)
+    }
+}
+
+pub fn ChordUnixConn.connect_expecting_uid(path: str, expected_uid: u32) -> ChordUnixConn
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let path_bytes = std.bytes.of_str(path)
+    let rc = ChordSockFfi.connect_expect_uid(
+        path_bytes.view_of(),
+        expected_uid,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    ChordUnixConn {
+        fd: out_fd[0]
+        peer_uid: out_uid[0]
+        peer_pid: out_pid[0]
+        negotiated_caps: 0u64
+        recv_buf: Vec.filled(DEFAULT_RECV_BUF_BYTES, 0u8)
+    }
+}
+
+pub fn ChordUnixConn.fd(c: ChordUnixConn) -> i32 {
+    c.fd
+}
+
+pub fn ChordUnixConn.peer_uid(c: ChordUnixConn) -> u32 {
+    c.peer_uid
+}
+
+pub fn ChordUnixConn.peer_pid(c: ChordUnixConn) -> i32 {
+    c.peer_pid
+}
+
+pub fn ChordUnixConn.negotiated_caps(c: ChordUnixConn) -> u64 {
+    c.negotiated_caps
+}
+
+pub fn ChordUnixConn.has_cap(c: ChordUnixConn, cap: u64) -> bool {
+    (c.negotiated_caps & cap) == cap
+}
+
+pub fn ChordUnixConn.set_max_frame_bytes(mut c: ChordUnixConn, max_bytes: u64) -> () fails { IpcError } {
+    if max_bytes == 0u64 || max_bytes > MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    c.recv_buf = Vec.filled(max_bytes, 0u8)
+}
+
+pub fn ChordUnixConn.send(c: ChordUnixConn, move msg: ChordIpcMessage) -> ()
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let enc = encode_ipc_message(move msg)?
+    let rc = ChordSockFfi.send_frame(c.fd, enc.msg_type, enc.payload.view_of(), enc.optional_fd)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+pub fn ChordUnixConn.recv(mut c: ChordUnixConn, timeout_ms: i32) -> ChordIpcMessage
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let out_type: Vec<u32> = [0u32]
+    let out_len: Vec<u64> = [0u64]
+    let out_fd: Vec<i32> = [-1]
+    let cap = c.recv_buf.len()
+    let rc = ChordSockFfi.recv_frame(
+        c.fd,
+        timeout_ms,
+        mut out_type.items.slice_mut(0u64, 1u64),
+        mut c.recv_buf.items.slice_mut(0u64, cap),
+        mut out_len.items.slice_mut(0u64, 1u64),
+        mut out_fd.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    let len = out_len[0]
+    decode_ipc_message(out_type[0], c.recv_buf[0..len], out_fd[0])?
+}
+
+/// Client-side capability negotiation handshake: sends `Hello { caps: offered_caps }`,
+/// receives server `Hello`, and stores the negotiated capability intersection.
+pub fn ChordUnixConn.handshake_client(
+    mut c: ChordUnixConn,
+    offered_caps: u64,
+    timeout_ms: i32
+) -> u64
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    c.send(.Hello { caps: offered_caps })?
+    let reply = c.recv(timeout_ms)?
+    match move reply {
+        .Hello { caps } => {
+            let agreed = offered_caps & caps
+            c.negotiated_caps = agreed
+            agreed
+        }
+        .WidgetAttach { memfd_fd, .. } => {
+            ChordSockFfi.close(memfd_fd)
+            fail .Protocol { msg: "expected Hello reply during handshake" }
+        }
+        _ => fail .Protocol { msg: "expected Hello reply during handshake" }
+    }
+}
+
+/// Server-side capability negotiation handshake: receives client `Hello`, computes
+/// `client_caps & supported_caps`, replies with `Hello`, and stores the negotiated caps.
+pub fn ChordUnixConn.handshake_server(
+    mut c: ChordUnixConn,
+    supported_caps: u64,
+    timeout_ms: i32
+) -> u64
+    needs { ChordSockFfi }
+    fails { IpcError }
+{
+    let req = c.recv(timeout_ms)?
+    let agreed = match move req {
+        .Hello { caps } => caps & supported_caps
+        .WidgetAttach { memfd_fd, .. } => {
+            ChordSockFfi.close(memfd_fd)
+            fail .Protocol { msg: "expected Hello request during handshake" }
+        }
+        _ => fail .Protocol { msg: "expected Hello request during handshake" }
+    }
+    c.send(.Hello { caps: agreed })?
+    c.negotiated_caps = agreed
+    agreed
+}
+
+pub fn ChordUnixConn.close(move c: ChordUnixConn) -> () needs { ChordSockFfi } {
+    let ChordUnixConn { fd, peer_uid: _, peer_pid: _, negotiated_caps: _, recv_buf: _ } = move c
+    ChordSockFfi.close(fd)
+}
+
+// ============================================================================
+// Widget memfd Integration & OS Helpers
+// ============================================================================
+
+pub fn fd_size(fd: i32) -> u64 needs { ChordSockFfi } fails { IpcError } {
+    let out: Vec<u64> = [0u64]
+    let rc = ChordSockFfi.fd_size(fd, mut out.items.slice_mut(0u64, 1u64))
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    out[0]
+}
+
+pub fn close_fd(fd: i32) -> () needs { ChordSockFfi } {
+    ChordSockFfi.close(fd)
+}
+
+/// Maps a sealed `memfd` received via `ChordIpcMessage.WidgetAttach` read-only using
+/// `bloodpie.roam_widgets.WidgetMemfdReader.map_ro` (which enforces `F_SEAL_SHRINK`).
+pub fn map_attached_widget(memfd_fd: i32) -> bloodpie.roam_widgets.WidgetMemfdReader
+    needs { ChordSockFfi, bloodpie.roam_widgets.WidgetFfi }
+    fails { IpcError, bloodpie.roam_widgets.WidgetError }
+{
+    let sz = fd_size(memfd_fd)?
+    bloodpie.roam_widgets.WidgetMemfdReader.map_ro(memfd_fd, sz)?
+}
+
+pub fn socket_mode(path: str) -> u32 needs { ChordSockFfi } fails { IpcError } {
+    let out: Vec<u32> = [0u32]
+    let rc = ChordSockFfi.file_mode(std.bytes.of_str(path).view_of(), mut out.items.slice_mut(0u64, 1u64))
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    out[0]
+}
+
+pub fn current_uid() -> u32 needs { ChordSockFfi } {
+    ChordSockFfi.geteuid()
+}
+
+pub fn current_pid() -> i32 needs { ChordSockFfi } {
+    ChordSockFfi.getpid()
+}
+
+pub fn monotonic_ns() -> u64 needs { ChordSockFfi } {
+    ChordSockFfi.monotonic_ns()
+}
