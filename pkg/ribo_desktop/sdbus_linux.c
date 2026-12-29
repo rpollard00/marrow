@@ -2178,19 +2178,26 @@ int blood_desktop_query_color_scheme(blood_desktop *ctx) {
         return -ENOTCONN;
     }
     sd_bus_error error = SD_BUS_ERROR_NULL;
+    sd_bus_message *call = nullptr;
     sd_bus_message *reply = nullptr;
-    int r = sd_bus_call_method(
+    int r = sd_bus_message_new_method_call(
         ctx->bus,
+        &call,
         BLOOD_PORTAL_DEST,
         BLOOD_PORTAL_PATH,
         BLOOD_PORTAL_SETTINGS_IFACE,
-        "ReadOne",
-        &error,
-        &reply,
-        "ss",
-        BLOOD_APPEARANCE_NS,
-        BLOOD_COLOR_SCHEME_KEY
+        "ReadOne"
     );
+    if (r < 0) {
+        return r;
+    }
+    r = sd_bus_message_append(call, "ss", BLOOD_APPEARANCE_NS, BLOOD_COLOR_SCHEME_KEY);
+    if (r < 0) {
+        sd_bus_message_unref(call);
+        return r;
+    }
+    r = sd_bus_call(ctx->bus, call, 500000ULL, &error, &reply);
+    sd_bus_message_unref(call);
     if (r < 0) {
         sd_bus_error_free(&error);
         return r;

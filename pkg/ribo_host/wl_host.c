@@ -1291,6 +1291,17 @@ uint64_t blood_host_window_open(uint32_t w_pt, uint32_t h_pt,
 
     wl_surface_commit(w->surface);
     wl_display_roundtrip(d->display);
+    for (int i = 0; i < 20 && !w->configured && !d->disconnected; i++) {
+        if (wl_display_dispatch_pending(d->display) < 0) break;
+        if (w->configured) break;
+        struct pollfd pfd = { .fd = wl_display_get_fd(d->display), .events = POLLIN };
+        wl_display_flush(d->display);
+        if (poll(&pfd, 1, 10) > 0) {
+            if (wl_display_dispatch(d->display) < 0) break;
+        } else {
+            break;
+        }
+    }
 
     w->vk = bp_vk_target_create_wayland(vkdev, d->display, w->surface, w->width_pt, w->height_pt, w->scale_120);
     if (!w->vk) {
@@ -1553,7 +1564,7 @@ uint64_t blood_host_window_present(
     const uint8_t *clips, uint64_t clip_count
 ) {
     BpWlWindow *w = bp_wl_get_win(h);
-    if (!w || !w->vk) return 0;
+    if (!w || !w->vk || !w->configured) return 0;
     return bp_vk_target_render(
         w->vk,
         (const BpTriInst *)tris, (uint32_t)tri_count,

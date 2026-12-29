@@ -384,7 +384,18 @@ EOF
                     [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
                     [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
                     BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
-                    chmod 0755 '${REL_BIN_STAGE}/ribo'"
+                    chmod 0755 '${REL_BIN_STAGE}/ribo'
+                    mkdir -p '${REL_LIB_STAGE}'
+                    ldd '${REL_BIN_STAGE}/ribo' | awk '/=> \//{print \$1, \$3}' | while read -r so path; do
+                        case \"\$so\" in
+                            libssl.so.*|libcrypto.so.*|libbrotli*.so.*|libzstd.so.*)
+                                if [ -f \"\$path\" ] && [ ! -f '${REL_LIB_STAGE}/'\"\$so\" ]; then
+                                    cp -L \"\$path\" '${REL_LIB_STAGE}/'\"\$so\"
+                                    chmod 0755 '${REL_LIB_STAGE}/'\"\$so\"
+                                fi
+                                ;;
+                        esac
+                    done"
             else
                 echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
                 "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
@@ -527,7 +538,7 @@ PY
 # 1. Stage versioned tarball: dist/marrow-v<ver>-linux-x86_64.tar.gz
 TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
 TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
-mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps" "${TAR_TREE}/share/marrow/docs"
+mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps" "${TAR_TREE}/share/marrow/docs" "${TAR_TREE}/share/marrow/examples"
 cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
 cp -a "${LIB_STAGE}/." "${TAR_TREE}/lib/" 2>/dev/null || true
 cp "${SHARE_APPS}/ribo.desktop" "${TAR_TREE}/share/applications/ribo.desktop"
@@ -535,6 +546,9 @@ cp "${SHARE_ICONS}/ribo.svg" "${TAR_TREE}/share/icons/hicolor/scalable/apps/ribo
 cp "${SHARE_ICONS_256}/ribo.png" "${TAR_TREE}/share/icons/hicolor/256x256/apps/ribo.png"
 if [ -d "$ROOT/docs" ]; then
     cp -a "$ROOT/docs/." "${TAR_TREE}/share/marrow/docs/"
+fi
+if [ -d "$ROOT/examples" ]; then
+    cp -a "$ROOT/examples/." "${TAR_TREE}/share/marrow/examples/"
 fi
 
 echo "[release] Packing ${TARBALL_PATH}..."
@@ -547,12 +561,16 @@ mkdir -p "${APPDIR_PATH}/usr/bin" \
     "${APPDIR_PATH}/usr/share/applications" \
     "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps" \
     "${APPDIR_PATH}/usr/share/icons/hicolor/256x256/apps" \
-    "${APPDIR_PATH}/usr/share/marrow/docs"
+    "${APPDIR_PATH}/usr/share/marrow/docs" \
+    "${APPDIR_PATH}/usr/share/marrow/examples"
 
 cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
 cp -a "${LIB_STAGE}/." "${APPDIR_PATH}/usr/lib/" 2>/dev/null || true
 if [ -d "$ROOT/docs" ]; then
     cp -a "$ROOT/docs/." "${APPDIR_PATH}/usr/share/marrow/docs/"
+fi
+if [ -d "$ROOT/examples" ]; then
+    cp -a "$ROOT/examples/." "${APPDIR_PATH}/usr/share/marrow/examples/"
 fi
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/ribo.desktop"
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/usr/share/applications/ribo.desktop"

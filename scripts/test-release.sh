@@ -128,7 +128,15 @@ for pattern in 'libssl.so.*' 'libcrypto.so.*' 'libsqlite3.so.*'; do
         exit 1
     fi
 done
-echo "[release-test] PASS: tarball layout, \$ORIGIN/../lib RPATH, and bundled OpenSSL/SQLite verified"
+for doc_asset in \
+    share/marrow/docs/marrow.md \
+    share/marrow/docs/extensions.md \
+    share/marrow/docs/ribo.md \
+    share/marrow/examples/extensions/hello.ts \
+    share/marrow/examples/themes/marrow-midnight.json; do
+    [ -f "${TAR_ROOT}/${doc_asset}" ] || { echo "[release-test] FAIL: missing bundled doc/example asset ${doc_asset}" >&2; exit 1; }
+done
+echo "[release-test] PASS: tarball layout, \$ORIGIN/../lib RPATH, bundled OpenSSL/SQLite, and docs/examples verified"
 
 # 3. Execute mito & ribod directly on the HOST OS (catches Arch->Ubuntu SONAME & GLIBC breaks!).
 MITO_VER_OUT="$("${TAR_ROOT}/bin/mito" --version)"
