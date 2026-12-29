@@ -1,0 +1,742 @@
+/// Tree-structured JSONL v3 SessionStore (all 11 upstream entry types + lossless Unknown),
+/// deferred file creation, `Fs.truncate` rollback on write failure, and compaction-aware
+/// branch context reconstruction.
+namespace bloodpie.pi_core
+
+pub const SESSION_VERSION: u32 = 3u32
+
+@derive(Eq, Show)
+pub struct SessionHeader {
+    pub version: u32 = SESSION_VERSION
+    pub id: str
+    pub timestamp: str
+    pub cwd: str
+    pub parent_session: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum EntryPayload {
+    Message { message: bloodpie.pi_ai.Message }
+    ThinkingLevelChange { thinking_level: bloodpie.pi_ai.ThinkingLevel }
+    ModelChange { provider: str, model_id: str }
+    Usage { kind: str, provider: str, model: str, usage: bloodpie.pi_ai.Usage, note: Option<str> = .None }
+    Compaction { summary: str, first_kept_entry_id: str, tokens_before: u64, from_hook: bool = false }
+    BranchSummary { from_id: str, summary: str, from_hook: bool = false }
+    Custom { custom_type: str, data_json: str }
+    CustomMessage { custom_type: str, content: str, display: bool = true }
+    Label { target_id: str, label: Option<str> = .None }
+    SessionInfo { name: Option<str> = .None }
+    Unknown { entry_type: str, raw_json: str }
+}
+
+@derive(Eq, Show)
+pub struct SessionEntry {
+    pub id: str
+    pub parent_id: Option<str>
+    pub timestamp: str
+    pub payload: EntryPayload
+}
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Io { detail: str }
+    Malformed { line: u64, detail: str }
+    NotFound { id: str }
+}
+
+// ============================================================================
+// JSONL v3 Serialization
+// ============================================================================
+
+priv fn write_raw_or_empty(mut w: std.json.Writer, key: str, raw: str) -> () {
+    let t = raw.trim()
+    let val = if t.is_empty() { "{}" } else { t }
+    if (try w.field_raw(key, val)).is_err() {
+        let _ = (try w.field_raw(key, "{}")).ok()
+    }
+}
+
+priv fn write_content_blocks(mut w: std.json.Writer, blocks: Vec<bloodpie.pi_ai.ContentBlock>) -> () {
+    w.field_array("content") { mut w =>
+        for b in blocks {
+            match b {
+                .Text { text, text_signature } => {
+                    w.object { mut w =>
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                        if text_signature is .Some(sig) {
+                            w.field_str("textSignature", sig)
+                        }
+                    }
+                }
+                .Thinking { thinking, thinking_signature, redacted } => {
+                    w.object { mut w =>
+                        w.field_str("type", "thinking")
+                        w.field_str("thinking", thinking)
+                        if thinking_signature is .Some(sig) {
+                            w.field_str("thinkingSignature", sig)
+                        }
+                        if redacted { w.field_bool("redacted", true) }
+                    }
+                }
+                .Image { data_base64, mime_type } => {
+                    w.object { mut w =>
+                        w.field_str("type", "image")
+                        w.field_str("data", data_base64)
+                        w.field_str("mimeType", mime_type)
+                    }
+                }
+                .ToolCall { id, name, arguments_json, thought_signature } => {
+                    w.object { mut w =>
+                        w.field_str("type", "toolCall")
+                        w.field_str("id", id)
+                        w.field_str("name", name)
+                        write_raw_or_empty(mut w, "arguments", arguments_json)
+                        if thought_signature is .Some(sig) {
+                            w.field_str("thoughtSignature", sig)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_usage(mut w: std.json.Writer, u: bloodpie.pi_ai.Usage) -> () {
+    w.field_object("usage") { mut w =>
+        w.field_u64("input", u.input)
+        w.field_u64("output", u.output)
+        w.field_u64("cacheRead", u.cache_read)
+        w.field_u64("cacheWrite", u.cache_write)
+        w.field_u64("totalTokens", u.total_tokens)
+        w.field_object("cost") { mut w =>
+            w.field_f64("input", u.cost.input)
+            w.field_f64("output", u.cost.output)
+            w.field_f64("cacheRead", u.cost.cache_read)
+            w.field_f64("cacheWrite", u.cost.cache_write)
+            w.field_f64("total", u.cost.total)
+        }
+    }
+}
+
+pub fn encode_header_line(h: SessionHeader) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "session")
+        w.field_u64("version", h.version.to_u64())
+        w.field_str("id", h.id)
+        w.field_str("timestamp", h.timestamp)
+        w.field_str("cwd", h.cwd)
+        if h.parent_session is .Some(ps) {
+            w.field_str("parentSession", ps)
+        }
+    }
+    w.finish()
+}
+
+pub fn encode_entry_line(e: SessionEntry) -> str {
+    if e.payload is .Unknown { raw_json, .. } {
+        return raw_json.clone()
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        match e.payload {
+            .Message { message } => {
+                w.field_str("type", "message")
+                w.field_str("id", e.id)
+                match e.parent_id {
+                    .Some(pid) => w.field_str("parentId", pid)
+                    .None => w.field_null("parentId")
+                }
+                w.field_str("timestamp", e.timestamp)
+                w.field_object("message") { mut w =>
+                    match message {
+                        .User { msg } => {
+                            w.field_str("role", "user")
+                            write_content_blocks(mut w, msg.content)
+                            w.field_i64("timestamp", msg.timestamp_ms)
+                        }
+                        .Assistant { msg } => {
+                            w.field_str("role", "assistant")
+                            write_content_blocks(mut w, msg.content)
+                            w.field_str("api", bloodpie.pi_ai.KnownApi.as_str(msg.api))
+                            w.field_str("provider", msg.provider)
+                            w.field_str("model", msg.model)
+                            if msg.response_id is .Some(rid) { w.field_str("responseId", rid) }
+                            write_usage(mut w, msg.usage)
+                            w.field_str("stopReason", bloodpie.pi_ai.StopReason.as_str(msg.stop_reason))
+                            if msg.error_message is .Some(em) { w.field_str("errorMessage", em) }
+                            w.field_i64("timestamp", msg.timestamp_ms)
+                        }
+                        .ToolResult { msg } => {
+                            w.field_str("role", "toolResult")
+                            w.field_str("toolCallId", msg.tool_call_id)
+                            w.field_str("toolName", msg.tool_name)
+                            write_content_blocks(mut w, msg.content)
+                            w.field_bool("isError", msg.is_error)
+                            w.field_i64("timestamp", msg.timestamp_ms)
+                        }
+                    }
+                }
+            }
+            .ThinkingLevelChange { thinking_level } => {
+                w.field_str("type", "thinking_level_change")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("thinkingLevel", bloodpie.pi_ai.ThinkingLevel.as_str(thinking_level))
+            }
+            .ModelChange { provider, model_id } => {
+                w.field_str("type", "model_change")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("provider", provider)
+                w.field_str("modelId", model_id)
+            }
+            .Usage { kind, provider, model, usage, note } => {
+                w.field_str("type", "usage")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("kind", kind)
+                w.field_str("provider", provider)
+                w.field_str("model", model)
+                write_usage(mut w, usage)
+                if note is .Some(n) { w.field_str("note", n) }
+            }
+            .Compaction { summary, first_kept_entry_id, tokens_before, from_hook } => {
+                w.field_str("type", "compaction")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("summary", summary)
+                w.field_str("firstKeptEntryId", first_kept_entry_id)
+                w.field_u64("tokensBefore", tokens_before)
+                if from_hook { w.field_bool("fromHook", true) }
+            }
+            .BranchSummary { from_id, summary, from_hook } => {
+                w.field_str("type", "branch_summary")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("fromId", from_id)
+                w.field_str("summary", summary)
+                if from_hook { w.field_bool("fromHook", true) }
+            }
+            .Custom { custom_type, data_json } => {
+                w.field_str("type", "custom")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("customType", custom_type)
+                write_raw_or_empty(mut w, "data", data_json)
+            }
+            .CustomMessage { custom_type, content, display } => {
+                w.field_str("type", "custom_message")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("customType", custom_type)
+                w.field_str("content", content)
+                w.field_bool("display", display)
+            }
+            .Label { target_id, label } => {
+                w.field_str("type", "label")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("targetId", target_id)
+                match label { .Some(l) => w.field_str("label", l), .None => w.field_null("label") }
+            }
+            .SessionInfo { name } => {
+                w.field_str("type", "session_info")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                if name is .Some(n) { w.field_str("name", n) }
+            }
+            .Unknown { .. } => ()
+        }
+    }
+    w.finish()
+}
+
+// ============================================================================
+// JSONL v3 Deserialization
+// ============================================================================
+
+priv fn j_kind(c: std.json.Cursor) -> std.json.Kind {
+    (try c.kind()).ok() ?? .Null
+}
+
+priv fn j_str(c: std.json.Cursor) -> Option<str> {
+    let ds = bloodpie.core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn j_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } {
+    if j_kind(c) != .Object { return .None }
+    (try c.opt_field(key)).ok() ?? .None
+}
+
+priv fn j_fstr(c: std.json.Cursor, key: str) -> Option<str> {
+    let fv = j_field(c, key) ?? return .None
+    j_str(fv)
+}
+
+priv fn j_fu64(c: std.json.Cursor, key: str) -> u64 {
+    let fv = j_field(c, key) ?? return 0u64
+    if j_kind(fv) != .Number { return 0u64 }
+    (try fv.as_u64()).ok() ?? 0u64
+}
+
+priv fn j_fi64(c: std.json.Cursor, key: str) -> i64 {
+    let fv = j_field(c, key) ?? return 0
+    if j_kind(fv) != .Number { return 0 }
+    (try fv.as_i64()).ok() ?? 0
+}
+
+priv fn j_ff64(c: std.json.Cursor, key: str) -> f64 {
+    let fv = j_field(c, key) ?? return 0.0
+    if j_kind(fv) != .Number { return 0.0 }
+    (try fv.as_f64()).ok() ?? 0.0
+}
+
+priv fn j_fbool(c: std.json.Cursor, key: str, default: bool) -> bool {
+    let fv = j_field(c, key) ?? return default
+    if j_kind(fv) != .Bool { return default }
+    (try fv.as_bool()).ok() ?? default
+}
+
+priv fn parse_content_blocks(c: std.json.Cursor) -> Vec<bloodpie.pi_ai.ContentBlock> {
+    let out: Vec<bloodpie.pi_ai.ContentBlock> = []
+    let k = j_kind(c)
+    if k == .Str {
+        if j_str(c) is .Some(s) {
+            out.push(.Text { text: s })
+        }
+        return out
+    }
+    if k != .Array { return out }
+    let it = c
+    while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+        if j_kind(el) != .Object { continue }
+        let bt = j_fstr(el, "type") ?? ""
+        if bt == "text" {
+            out.push(.Text {
+                text: j_fstr(el, "text") ?? "",
+                text_signature: j_fstr(el, "textSignature"),
+            })
+        } else if bt == "thinking" {
+            out.push(.Thinking {
+                thinking: j_fstr(el, "thinking") ?? "",
+                thinking_signature: j_fstr(el, "thinkingSignature"),
+                redacted: j_fbool(el, "redacted", false),
+            })
+        } else if bt == "image" {
+            out.push(.Image {
+                data_base64: j_fstr(el, "data") ?? "",
+                mime_type: j_fstr(el, "mimeType") ?? "image/png",
+            })
+        } else if bt == "toolCall" {
+            let args_raw = if j_field(el, "arguments") is .Some(av) {
+                let rb = (try av.raw()).ok() ?? []
+                if rb.is_empty() { "{}" } else { (try std.text.from_utf8_slice(rb)).ok() ?? "{}" }
+            } else {
+                "{}"
+            }
+            out.push(.ToolCall {
+                id: j_fstr(el, "id") ?? "",
+                name: j_fstr(el, "name") ?? "",
+                arguments_json: args_raw,
+                thought_signature: j_fstr(el, "thoughtSignature"),
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_usage_obj(c: std.json.Cursor) -> bloodpie.pi_ai.Usage {
+    let cost = if j_field(c, "cost") is .Some(cc) && j_kind(cc) == .Object {
+        bloodpie.pi_ai.Cost {
+            input: j_ff64(cc, "input"),
+            output: j_ff64(cc, "output"),
+            cache_read: j_ff64(cc, "cacheRead"),
+            cache_write: j_ff64(cc, "cacheWrite"),
+            total: j_ff64(cc, "total"),
+        }
+    } else {
+        bloodpie.pi_ai.Cost {}
+    }
+    bloodpie.pi_ai.Usage {
+        input: j_fu64(c, "input"),
+        output: j_fu64(c, "output"),
+        cache_read: j_fu64(c, "cacheRead"),
+        cache_write: j_fu64(c, "cacheWrite"),
+        total_tokens: j_fu64(c, "totalTokens"),
+        cost,
+    }
+}
+
+pub fn parse_header_line(line: str, line_no: u64) -> SessionHeader fails { StoreError } {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { fail .Malformed { line: line_no, detail: "header is not a JSON object" } }
+    let t = j_fstr(cur, "type") ?? ""
+    if t != "session" { fail .Malformed { line: line_no, detail: "expected session header" } }
+    let ver = j_fu64(cur, "version")
+    SessionHeader {
+        version: if ver == 0u64 { 1u32 } else { ver.to_u32() },
+        id: j_fstr(cur, "id") ?? "",
+        timestamp: j_fstr(cur, "timestamp") ?? "",
+        cwd: j_fstr(cur, "cwd") ?? "",
+        parent_session: j_fstr(cur, "parentSession"),
+    }
+}
+
+pub fn parse_entry_line(line: str, line_no: u64) -> SessionEntry fails { StoreError } {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { fail .Malformed { line: line_no, detail: "entry is not a JSON object" } }
+    let etype = j_fstr(cur, "type") ?? ""
+    let id = j_fstr(cur, "id") ?? ""
+    let parent_id = j_fstr(cur, "parentId")
+    let timestamp = j_fstr(cur, "timestamp") ?? ""
+
+    let payload: EntryPayload = if etype == "message" {
+        let .Some(mv) = j_field(cur, "message") else {
+            fail .Malformed { line: line_no, detail: "message entry missing message object" }
+        }
+        let role = j_fstr(mv, "role") ?? ""
+        let blocks = if j_field(mv, "content") is .Some(cv) { parse_content_blocks(cv) } else { [] }
+        let ts = j_fi64(mv, "timestamp")
+        if role == "user" {
+            .Message { message: .User { msg: bloodpie.pi_ai.UserMessage { content: blocks, timestamp_ms: ts } } }
+        } else if role == "assistant" {
+            let usage = if j_field(mv, "usage") is .Some(uv) { parse_usage_obj(uv) } else { bloodpie.pi_ai.Usage {} }
+            .Message {
+                message: .Assistant {
+                    msg: bloodpie.pi_ai.AssistantMessage {
+                        content: blocks,
+                        api: bloodpie.pi_ai.KnownApi.parse(j_fstr(mv, "api") ?? "openai-completions"),
+                        provider: j_fstr(mv, "provider") ?? "",
+                        model: j_fstr(mv, "model") ?? "",
+                        response_id: j_fstr(mv, "responseId"),
+                        usage,
+                        stop_reason: bloodpie.pi_ai.StopReason.parse(j_fstr(mv, "stopReason") ?? "stop"),
+                        error_message: j_fstr(mv, "errorMessage"),
+                        timestamp_ms: ts,
+                    },
+                },
+            }
+        } else if role == "toolResult" {
+            .Message {
+                message: .ToolResult {
+                    msg: bloodpie.pi_ai.ToolResultMessage {
+                        tool_call_id: j_fstr(mv, "toolCallId") ?? "",
+                        tool_name: j_fstr(mv, "toolName") ?? "",
+                        content: blocks,
+                        is_error: j_fbool(mv, "isError", false),
+                        timestamp_ms: ts,
+                    },
+                },
+            }
+        } else {
+            .Unknown { entry_type: etype, raw_json: line.clone() }
+        }
+    } else if etype == "thinking_level_change" {
+        let lvl = bloodpie.pi_ai.ThinkingLevel.parse(j_fstr(cur, "thinkingLevel") ?? "off") ?? .Off
+        .ThinkingLevelChange { thinking_level: lvl }
+    } else if etype == "model_change" {
+        .ModelChange {
+            provider: j_fstr(cur, "provider") ?? "",
+            model_id: j_fstr(cur, "modelId") ?? "",
+        }
+    } else if etype == "usage" {
+        let usage = if j_field(cur, "usage") is .Some(uv) { parse_usage_obj(uv) } else { bloodpie.pi_ai.Usage {} }
+        .Usage {
+            kind: j_fstr(cur, "kind") ?? "",
+            provider: j_fstr(cur, "provider") ?? "",
+            model: j_fstr(cur, "model") ?? "",
+            usage,
+            note: j_fstr(cur, "note"),
+        }
+    } else if etype == "compaction" {
+        .Compaction {
+            summary: j_fstr(cur, "summary") ?? "",
+            first_kept_entry_id: j_fstr(cur, "firstKeptEntryId") ?? "",
+            tokens_before: j_fu64(cur, "tokensBefore"),
+            from_hook: j_fbool(cur, "fromHook", false),
+        }
+    } else if etype == "branch_summary" {
+        .BranchSummary {
+            from_id: j_fstr(cur, "fromId") ?? "",
+            summary: j_fstr(cur, "summary") ?? "",
+            from_hook: j_fbool(cur, "fromHook", false),
+        }
+    } else if etype == "custom" {
+        let data_raw = if j_field(cur, "data") is .Some(dv) {
+            let rb = (try dv.raw()).ok() ?? []
+            if rb.is_empty() { "{}" } else { (try std.text.from_utf8_slice(rb)).ok() ?? "{}" }
+        } else {
+            "{}"
+        }
+        .Custom { custom_type: j_fstr(cur, "customType") ?? "", data_json: data_raw }
+    } else if etype == "custom_message" {
+        .CustomMessage {
+            custom_type: j_fstr(cur, "customType") ?? "",
+            content: j_fstr(cur, "content") ?? "",
+            display: j_fbool(cur, "display", true),
+        }
+    } else if etype == "label" {
+        .Label {
+            target_id: j_fstr(cur, "targetId") ?? "",
+            label: j_fstr(cur, "label"),
+        }
+    } else if etype == "session_info" {
+        .SessionInfo { name: j_fstr(cur, "name") }
+    } else {
+        .Unknown { entry_type: etype, raw_json: line.clone() }
+    }
+
+    SessionEntry { id, parent_id, timestamp, payload }
+}
+
+// ============================================================================
+// Tree-Structured SessionStore (In-Memory + Deferred-Create JSONL File Backing)
+// ============================================================================
+
+pub struct SessionStore {
+    pub header: SessionHeader
+    pub entries: Vec<SessionEntry> = []
+    pub leaf_id: Option<str> = .None
+    pub file_path: Option<str> = .None
+    pub flushed: bool = false
+    pub next_seq: u64 = 1u64
+}
+
+pub fn SessionStore.in_memory(id: str, cwd: str, timestamp: str) -> SessionStore {
+    SessionStore {
+        header: SessionHeader { id: id.clone(), timestamp: timestamp.clone(), cwd: cwd.clone() },
+        file_path: .None,
+        flushed: false,
+    }
+}
+
+pub fn SessionStore.with_file(path: str, id: str, cwd: str, timestamp: str) -> SessionStore {
+    SessionStore {
+        header: SessionHeader { id: id.clone(), timestamp: timestamp.clone(), cwd: cwd.clone() },
+        file_path: .Some(path.clone()),
+        flushed: false,
+    }
+}
+
+pub fn SessionStore.open_file(path: str) -> SessionStore needs { std.sys.Fs } fails { StoreError } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = raw_opt else {
+        fail .Io { detail: "failed to read session file $path" }
+    }
+    let lines = text.split("\n")
+    let header_opt: Option<SessionHeader> = .None
+    let entries: Vec<SessionEntry> = []
+    let leaf: Option<str> = .None
+    let line_no: u64 = 0u64
+
+    for raw_line in lines {
+        line_no = line_no + 1u64
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { continue }
+        if header_opt is .None {
+            header_opt = .Some(parse_header_line(trimmed, line_no)?)
+        } else {
+            let e = parse_entry_line(trimmed, line_no)?
+            leaf = .Some(e.id.clone())
+            entries.push(e)
+        }
+    }
+    let .Some(hdr) = header_opt else {
+        fail .Malformed { line: 1u64, detail: "empty session file" }
+    }
+    let next_seq = entries.len() + 1u64
+    SessionStore {
+        header: hdr,
+        entries,
+        leaf_id: leaf,
+        file_path: .Some(path.clone()),
+        flushed: true,
+        next_seq,
+    }
+}
+
+priv fn should_trigger_flush(payload: EntryPayload) -> bool {
+    if payload is .Message { message } {
+        return message is .User { .. } || message is .Assistant { .. }
+    }
+    false
+}
+
+priv fn append_line_atomic(path: str, data: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadWriteCreate) else {
+        fail .Io { detail: "failed to open session file $path" }
+    }
+    defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+    let prev_size = (try std.sys.Fs.size(fd)).ok() ?? 0u64
+    let bytes = std.bytes.of_str(data)
+    let written = try std.sys.Fs.write_at(fd, prev_size, bytes.view_of())
+    match written {
+        .Ok(n) => {
+            if n != bytes.len() {
+                let _ = (try std.sys.Fs.truncate(fd, prev_size)).ok()
+                fail .Io { detail: "short write to session file $path; rolled back" }
+            }
+        }
+        .Err(_) => {
+            let _ = (try std.sys.Fs.truncate(fd, prev_size)).ok()
+            fail .Io { detail: "write failed on session file $path; rolled back" }
+        }
+    }
+}
+
+/// Appends a new entry as a child of the current `leaf_id` and updates `leaf_id`.
+/// Honors deferred file creation: if `file_path` is set, does not touch disk until
+/// the first `User` or `Assistant` message arrives.
+pub fn SessionStore.append(
+    mut store: SessionStore,
+    timestamp: str,
+    payload: EntryPayload
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let seq = store.next_seq
+    store.next_seq = seq + 1u64
+    let id = "e$seq"
+    let entry = SessionEntry {
+        id: id.clone(),
+        parent_id: store.leaf_id.clone(),
+        timestamp: timestamp.clone(),
+        payload: payload.clone(),
+    }
+    let trigger = should_trigger_flush(payload)
+    store.entries.push(entry.clone())
+    store.leaf_id = .Some(id.clone())
+
+    if store.file_path is .Some(path) {
+        if !store.flushed && trigger {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(encode_header_line(store.header))
+            buf.push_byte(10u8)
+            for e in store.entries {
+                buf.push_str(encode_entry_line(e))
+                buf.push_byte(10u8)
+            }
+            let text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+            append_line_atomic(path, text)?
+            store.flushed = true
+        } else if store.flushed {
+            let line = encode_entry_line(entry)
+            append_line_atomic(path, "$line\n")?
+        }
+    }
+    id
+}
+
+pub fn SessionStore.set_leaf(mut store: SessionStore, id: str) -> () fails { StoreError } {
+    let exists = for e in store.entries {
+        if e.id == id { break true }
+    } else {
+        false
+    }
+    if !exists { fail .NotFound { id: id.clone() } }
+    store.leaf_id = .Some(id.clone())
+}
+
+priv fn find_entry(entries: Vec<SessionEntry>, id: str) -> Option<SessionEntry> {
+    for e in entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Returns the ordered root -> leaf path of entries for the given leaf (or current `leaf_id`).
+pub fn SessionStore.branch_entries(store: SessionStore, leaf: Option<str>) -> Vec<SessionEntry> {
+    let cur_opt: Option<str> = match leaf {
+        .Some(l) => .Some(l.clone())
+        .None => store.leaf_id.clone()
+    }
+    let rev: Vec<SessionEntry> = []
+    let steps: u64 = 0u64
+    let max_steps = store.entries.len() + 1u64
+    while cur_opt is .Some(cid) && steps < max_steps {
+        steps = steps + 1u64
+        let .Some(e) = find_entry(store.entries, cid) else { break }
+        cur_opt = e.parent_id.clone()
+        rev.push(e)
+    }
+    let out: Vec<SessionEntry> = []
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(rev[i].clone())
+    }
+    out
+}
+
+/// Reconstructs the LLM `Message` history along the active branch, respecting the latest
+/// `Compaction` boundary (`first_kept_entry_id`) and `BranchSummary` entries.
+pub fn SessionStore.build_context_messages(store: SessionStore, leaf: Option<str>) -> Vec<bloodpie.pi_ai.Message> {
+    let path = store.branch_entries(leaf)
+    let last_comp_idx: Option<u64> = .None
+    for i in 0..path.len() {
+        if path[i].payload is .Compaction { .. } {
+            last_comp_idx = .Some(i)
+        }
+    }
+
+    let out: Vec<bloodpie.pi_ai.Message> = []
+    if last_comp_idx is .Some(ci) {
+        if path[ci].payload is .Compaction { summary, first_kept_entry_id, .. } {
+            out.push(.User {
+                msg: bloodpie.pi_ai.UserMessage {
+                    content: [.Text { text: "[Compaction Summary]\n$summary" }],
+                },
+            })
+            let start_idx: u64 = ci + 1u64
+            for k in 0..ci {
+                if path[k].id == first_kept_entry_id {
+                    start_idx = k
+                    break
+                }
+            }
+            for idx in start_idx..path.len() {
+                if idx == ci { continue }
+                push_context_entry(mut out, path[idx])
+            }
+            return out
+        }
+    }
+
+    for e in path {
+        push_context_entry(mut out, e)
+    }
+    out
+}
+
+priv fn push_context_entry(mut out: Vec<bloodpie.pi_ai.Message>, e: SessionEntry) -> () {
+    match e.payload {
+        .Message { message } => out.push(message.clone())
+        .BranchSummary { summary, .. } => {
+            out.push(.User {
+                msg: bloodpie.pi_ai.UserMessage {
+                    content: [.Text { text: "[Branch Summary]\n$summary" }],
+                },
+            })
+        }
+        .CustomMessage { content, .. } => {
+            out.push(.User {
+                msg: bloodpie.pi_ai.UserMessage {
+                    content: [.Text { text: content.clone() }],
+                },
+            })
+        }
+        _ => ()
+    }
+}

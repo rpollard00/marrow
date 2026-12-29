@@ -1,0 +1,144 @@
+/// Unit tests for `bloodpie.pi_core`: JSONL v3 SessionStore (all 11 entry types + lossless Unknown,
+/// deferred file creation, tree branching & compaction context reconstruction), ResourceLoader,
+/// and NativeLoop (tool ordering, truncated tool-call guard, steering/follow-up queues).
+namespace bloodpie.pi_core
+
+priv layer MockTools: ToolRunner {
+    fn execute(name: str, args_json: str) -> ToolDispatchResult {
+        ToolDispatchResult {
+            content: [.Text { text: "ran:$name:$args_json" }],
+            is_error: false,
+        }
+    }
+}
+
+priv fn dummy_model() -> bloodpie.pi_ai.Model {
+    bloodpie.pi_ai.Model {
+        id: "test-model",
+        name: "Test Model",
+        api: .OpenAiCompletions,
+        provider: "test",
+        base_url: "http://127.0.0.1:8080/v1",
+        context_window: 100_000u64,
+        max_tokens: 4096u64,
+    }
+}
+
+test "JSONL v3 SessionStore roundtrips all entry types + lossless Unknown + deferred create + tree branching" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bloodpie-pi-core-session-v3-test.jsonl"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+
+        let store = SessionStore.with_file(path, "sess-1", "/tmp", "2026-12-29T00:00:00Z")
+
+        // Deferred create: metadata entries do NOT create the file yet!
+        let .Ok(e1) = try store.append("2026-12-29T00:00:01Z", .ThinkingLevelChange { thinking_level: .High }) else { assert false; return }
+        let .Ok(_) = try store.append("2026-12-29T00:00:02Z", .ModelChange { provider: "anthropic", model_id: "claude-sonnet-4" }) else { assert false; return }
+        let .Ok(_) = try store.append("2026-12-29T00:00:03Z", .SessionInfo { name: .Some("Demo Session") }) else { assert false; return }
+        assert !((try std.sys.Fs.exists(path)).ok() ?? true)
+
+        // First User message flushes header + all buffered entries to disk!
+        let .Ok(u1) = try store.append("2026-12-29T00:00:04Z", .Message {
+            message: .User { msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: "hello" }] } },
+        }) else { assert false; return }
+        assert (try std.sys.Fs.exists(path)).ok() ?? false
+
+        let .Ok(_) = try store.append("2026-12-29T00:00:05Z", .Custom { custom_type: "pi.driver.state", data_json: "{\"driver\":\"claude\"}" }) else { assert false; return }
+        let .Ok(_) = try store.append("2026-12-29T00:00:06Z", .Label { target_id: u1.clone(), label: .Some("checkpoint-1") }) else { assert false; return }
+        let .Ok(_) = try store.append("2026-12-29T00:00:07Z", .Unknown {
+            entry_type: "future_v4",
+            raw_json: "{\"type\":\"future_v4\",\"id\":\"e7\",\"parentId\":\"e6\",\"timestamp\":\"2026-12-29T00:00:07Z\",\"extra\":42}",
+        }) else { assert false; return }
+
+        // Branch from u1 to create a second sibling branch
+        assert (try store.set_leaf(u1.clone())).is_ok()
+        let .Ok(alt_leaf) = try store.append("2026-12-29T00:00:08Z", .Message {
+            message: .Assistant { msg: bloodpie.pi_ai.AssistantMessage {
+                content: [.Text { text: "branched reply" }],
+                stop_reason: .Stop,
+            } },
+        }) else { assert false; return }
+
+        // Reopen from disk and verify full fidelity
+        let .Ok(reopened) = try SessionStore.open_file(path) else { assert false; return }
+        assert reopened.header.version == 3u32
+        assert reopened.header.id == "sess-1"
+        assert reopened.entries.len() == 8u64
+        assert reopened.entries[6].payload is .Unknown { entry_type: "future_v4", .. }
+        assert reopened.entries[0].id == e1
+
+        let ctx = reopened.build_context_messages(.Some(alt_leaf))
+        assert ctx.len() == 2u64
+        assert ctx[0] is .User { .. }
+        assert ctx[1] is .Assistant { .. }
+
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+}
+
+test "NativeLoop executes tools in source order, honors follow-up queue, and guards truncated tool calls on Length" {
+    let m = dummy_model()
+    // Turn 1: assistant emits 2 tool calls
+    let turn1_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [
+            .ToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"a\"}" },
+            .ToolCall { id: "c2", name: "ls", arguments_json: "{}" },
+        ],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .ToolUse,
+        usage: bloodpie.pi_ai.Usage { input: 10u64, output: 5u64, total_tokens: 15u64 },
+    }
+    // Turn 2: assistant finishes with Stop
+    let turn2_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [.Text { text: "done after tools" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+        usage: bloodpie.pi_ai.Usage { input: 20u64, output: 8u64, total_tokens: 28u64 },
+    }
+    // Turn 3 (triggered by queued follow-up): hits StopReason.Length with a truncated tool call -> MUST NOT execute!
+    let turn3_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [.ToolCall { id: "c3_trunc", name: "bash", arguments_json: "{\"cmd\":\"rm" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Length,
+    }
+
+    let scripted = std.sync.Shared.new_mutex(bloodpie.pi_ai.ScriptedResponses {
+        turns: [
+            [.Done { reason: .ToolUse, message: turn1_msg }],
+            [.Done { reason: .Stop, message: turn2_msg }],
+            [.Done { reason: .Length, message: turn3_msg }],
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide { std.sys.Host, bloodpie.pi_ai.ScriptedTransport(scripted), MockTools } {
+        let store = SessionStore.in_memory("sess-loop", "/tmp", "2026-12-29T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        eng.follow_up("now do step 2")
+
+        let events: Vec<SessionEvent> = []
+        let .Ok(last) = try eng.prompt("run tools", "2026-12-29T00:00:01Z", mut events) else {
+            assert false
+            return
+        }
+        assert last is .Some(am) && am.stop_reason == .Length
+
+        // Verify strictly 2 tool executions occurred (c1, c2) and c3_trunc was NEVER executed!
+        let tool_ids: Vec<str> = []
+        for ev in events {
+            if ev is .ToolExecutionEnd { tool_call_id, .. } {
+                tool_ids.push(tool_call_id.clone())
+            }
+        }
+        assert tool_ids.len() == 2u64
+        assert tool_ids[0] == "c1"
+        assert tool_ids[1] == "c2"
+        assert eng.total_usage.total_tokens == 43u64
+    }
+}

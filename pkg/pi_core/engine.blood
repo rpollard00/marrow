@@ -1,0 +1,327 @@
+/// Unified `NativeLoop` / `SessionEngine` with nested steering & follow-up queues,
+/// truncated tool-call guard on `StopReason.Length`, deterministic tool-result ordering,
+/// auto-compaction on overflow, and JSONL v3 persistence.
+namespace bloodpie.pi_core
+
+@derive(Eq, Show, Copy)
+pub enum QueueMode {
+    All
+    OneAtATime
+}
+
+@derive(Eq, Show)
+pub struct ToolDispatchResult {
+    pub content: Vec<bloodpie.pi_ai.ContentBlock>
+    pub is_error: bool = false
+}
+
+/// Pluggable tool execution capability (`pi_tools.LocalToolExecutor` in production,
+/// scripted mocks in deterministic tests).
+pub service ToolRunner {
+    fn execute(name: str, args_json: str) -> ToolDispatchResult
+}
+
+@derive(Eq, Show)
+pub enum SessionEvent {
+    AgentStart
+    TurnStart { turn_index: u32 }
+    MessageStart { message: bloodpie.pi_ai.Message }
+    MessageUpdate { event: bloodpie.pi_ai.AiEvent }
+    MessageEnd { message: bloodpie.pi_ai.Message }
+    ToolExecutionStart { tool_call_id: str, tool_name: str, args_json: str }
+    ToolExecutionEnd { tool_call_id: str, tool_name: str, result: ToolDispatchResult }
+    TurnEnd { turn_index: u32, message: bloodpie.pi_ai.AssistantMessage }
+    CompactionStart
+    CompactionEnd { summary: str, kept_entries: u64 }
+    AgentEnd { turns: u32, last_message: Option<bloodpie.pi_ai.AssistantMessage> }
+}
+
+@derive(Eq, Show)
+pub enum EngineError {
+    Ai { err: bloodpie.pi_ai.AiError }
+    Store { err: StoreError }
+    MaxTurnsReached { turns: u32 }
+}
+
+pub struct EngineConfig {
+    pub model: bloodpie.pi_ai.Model
+    pub system: bloodpie.pi_ai.SystemMessage = bloodpie.pi_ai.SystemMessage {}
+    pub tools: Vec<bloodpie.pi_ai.ToolDef> = []
+    pub api_key: Option<str> = .None
+    pub thinking: bloodpie.pi_ai.ThinkingLevel = .Off
+    pub max_turns: u32 = 64u32
+    pub steering_mode: QueueMode = .OneAtATime
+    pub follow_up_mode: QueueMode = .OneAtATime
+    pub auto_compaction: bool = true
+}
+
+pub struct SessionEngine {
+    pub config: EngineConfig
+    pub store: SessionStore
+    pub steering_queue: Vec<str> = []
+    pub follow_up_queue: Vec<str> = []
+    pub total_usage: bloodpie.pi_ai.Usage = bloodpie.pi_ai.Usage {}
+}
+
+pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
+    SessionEngine { config: config.clone(), store: store.clone() }
+}
+
+pub fn SessionEngine.steer(mut eng: SessionEngine, text: str) -> () {
+    eng.steering_queue.push(text.clone())
+}
+
+pub fn SessionEngine.follow_up(mut eng: SessionEngine, text: str) -> () {
+    eng.follow_up_queue.push(text.clone())
+}
+
+pub fn SessionEngine.clear_queues(mut eng: SessionEngine) -> (Vec<str>, Vec<str>) {
+    let s = eng.steering_queue.clone()
+    let f = eng.follow_up_queue.clone()
+    eng.steering_queue = []
+    eng.follow_up_queue = []
+    (s, f)
+}
+
+priv fn drain_queue(mut q: Vec<str>, mode: QueueMode) -> Vec<str> {
+    if q.is_empty() { return [] }
+    match mode {
+        .All => {
+            let out = q.clone()
+            q = []
+            out
+        }
+        .OneAtATime => {
+            let first = q[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..q.len() {
+                rest.push(q[i].clone())
+            }
+            q = rest
+            [first]
+        }
+    }
+}
+
+priv fn emit_session_event(mut sink: Vec<SessionEvent>, ev: SessionEvent) -> () {
+    sink.push(ev.clone())
+}
+
+priv fn add_usage(mut total: bloodpie.pi_ai.Usage, u: bloodpie.pi_ai.Usage) -> () {
+    total.input = total.input + u.input
+    total.output = total.output + u.output
+    total.cache_read = total.cache_read + u.cache_read
+    total.cache_write = total.cache_write + u.cache_write
+    total.total_tokens = total.total_tokens + u.total_tokens
+    total.cost.input = total.cost.input + u.cost.input
+    total.cost.output = total.cost.output + u.cost.output
+    total.cost.cache_read = total.cost.cache_read + u.cost.cache_read
+    total.cost.cache_write = total.cost.cache_write + u.cost.cache_write
+    total.cost.total = total.cost.total + u.cost.total
+}
+
+/// Deterministic compaction summary builder: preserves the most recent `keep_tail` entries
+/// and summarizes older messages into a `Compaction` entry.
+pub fn SessionEngine.compact(
+    mut eng: SessionEngine,
+    timestamp: str,
+    keep_tail: u64,
+    mut events: Vec<SessionEvent>
+) -> str needs { std.sys.Fs } fails { EngineError } {
+    emit_session_event(mut events, .CompactionStart)
+    let branch = eng.store.branch_entries(.None)
+    let split_idx = if branch.len() > keep_tail { branch.len() - keep_tail } else { 0u64 }
+    let first_kept = if split_idx < branch.len() { branch[split_idx].id.clone() } else { "" }
+
+    let summary_lines: Vec<str> = []
+    for i in 0..split_idx {
+        if branch[i].payload is .Message { message } {
+            match message {
+                .User { msg } => {
+                    for b in msg.content {
+                        if b is .Text { text, .. } { summary_lines.push("User: $text") }
+                    }
+                }
+                .Assistant { msg } => {
+                    let t = msg.text_concat()
+                    if !t.is_empty() { summary_lines.push("Assistant: $t") }
+                }
+                .ToolResult { msg } => {
+                    summary_lines.push("Tool(${msg.tool_name}): completed")
+                }
+            }
+        }
+    }
+    let summary = if summary_lines.is_empty() {
+        "Earlier conversation compacted."
+    } else {
+        bloodpie.pi_ai.join_strs(summary_lines, "\n")
+    }
+    let .Ok(_) = try eng.store.append(timestamp, .Compaction {
+        summary: summary.clone(),
+        first_kept_entry_id: first_kept,
+        tokens_before: eng.total_usage.total_tokens,
+        from_hook: false,
+    }) else {
+        fail .Store { err: .Io { detail: "failed to append compaction entry" } }
+    }
+    let kept = if branch.len() > split_idx { branch.len() - split_idx } else { 0u64 }
+    emit_session_event(mut events, .CompactionEnd { summary: summary.clone(), kept_entries: kept })
+    summary
+}
+
+/// Runs a complete agent prompt loop:
+/// 1. Appends user prompt message to JSONL v3 `SessionStore`.
+/// 2. Streams LLM via `bloodpie.pi_ai.LlmTransport`.
+/// 3. Guards truncated tool calls when `stop_reason == .Length` (never executes partial JSON).
+/// 4. Executes tool calls via `ToolRunner`, recording `ToolResult` entries strictly in
+///    assistant source order, and interleaving any queued steering messages.
+/// 5. Drains follow-up queue once the model produces a non-tool final answer.
+pub fn SessionEngine.prompt(
+    mut eng: SessionEngine,
+    prompt_text: str,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Option<bloodpie.pi_ai.AssistantMessage>
+    needs { std.sys.Fs, bloodpie.pi_ai.LlmTransport, ToolRunner }
+    fails { EngineError }
+{
+    emit_session_event(mut events, .AgentStart)
+
+    let user_msg = bloodpie.pi_ai.Message.User {
+        msg: bloodpie.pi_ai.UserMessage {
+            content: [.Text { text: prompt_text.clone() }],
+        },
+    }
+    emit_session_event(mut events, .MessageStart { message: user_msg.clone() })
+    let .Ok(_) = try eng.store.append(timestamp, .Message { message: user_msg.clone() }) else {
+        fail .Store { err: .Io { detail: "failed to append user message" } }
+    }
+    emit_session_event(mut events, .MessageEnd { message: user_msg })
+
+    let turn_index: u32 = 0u32
+    let last_assistant: Option<bloodpie.pi_ai.AssistantMessage> = .None
+    let compacted_once = false
+
+    loop {
+        if turn_index >= eng.config.max_turns {
+            fail .MaxTurnsReached { turns: turn_index }
+        }
+        emit_session_event(mut events, .TurnStart { turn_index })
+
+        let ctx_msgs = eng.store.build_context_messages(.None)
+        let req = bloodpie.pi_ai.StreamRequest {
+            model: eng.config.model.clone(),
+            system: eng.config.system.clone(),
+            messages: ctx_msgs,
+            tools: eng.config.tools.clone(),
+            api_key: eng.config.api_key.clone(),
+            thinking: eng.config.thinking,
+        }
+
+        let ai_ch = std.sync.Channel.new<bloodpie.pi_ai.AiEvent>(256u64)
+        let ai_sink = ai_ch.sink()
+        let stream_res = try bloodpie.pi_ai.LlmTransport.stream(req, ai_sink)
+        std.sync.Sink.release(move ai_sink)
+        let drained = std.sync.Channel.into_vec(move ai_ch)
+        for aev in drained {
+            emit_session_event(mut events, .MessageUpdate { event: aev.clone() })
+        }
+        let assistant = match stream_res {
+            .Ok(m) => m
+            .Err(err) => fail .Ai { err }
+        }
+
+        // Auto-compaction recovery on context overflow
+        if eng.config.auto_compaction
+            && !compacted_once
+            && bloodpie.pi_ai.is_context_overflow(assistant, eng.config.model.context_window)
+        {
+            compacted_once = true
+            let _ = eng.compact(timestamp, 4u64, mut events)?
+            continue
+        }
+
+        add_usage(mut eng.total_usage, assistant.usage)
+        let asst_entry_msg = bloodpie.pi_ai.Message.Assistant { msg: assistant.clone() }
+        let .Ok(_) = try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() }) else {
+            fail .Store { err: .Io { detail: "failed to append assistant message" } }
+        }
+        emit_session_event(mut events, .MessageEnd { message: asst_entry_msg })
+        emit_session_event(mut events, .TurnEnd { turn_index, message: assistant.clone() })
+        last_assistant = .Some(assistant.clone())
+        turn_index = turn_index + 1u32
+
+        // Collect tool calls ONLY if stop_reason != .Length (truncated tool-call guard!)
+        let tool_calls: Vec<(str, str, str)> = []
+        if assistant.stop_reason != .Length {
+            for b in assistant.content {
+                if b is .ToolCall { id, name, arguments_json, .. } {
+                    tool_calls.push((id.clone(), name.clone(), arguments_json.clone()))
+                }
+            }
+        }
+
+        if !tool_calls.is_empty() {
+            // Execute tool calls and persist ToolResult entries strictly in assistant source order
+            for tc in tool_calls {
+                emit_session_event(mut events, .ToolExecutionStart {
+                    tool_call_id: tc.0.clone(),
+                    tool_name: tc.1.clone(),
+                    args_json: tc.2.clone(),
+                })
+                let res = ToolRunner.execute(tc.1, tc.2)
+                emit_session_event(mut events, .ToolExecutionEnd {
+                    tool_call_id: tc.0.clone(),
+                    tool_name: tc.1.clone(),
+                    result: res.clone(),
+                })
+                let tr_msg = bloodpie.pi_ai.Message.ToolResult {
+                    msg: bloodpie.pi_ai.ToolResultMessage {
+                        tool_call_id: tc.0.clone(),
+                        tool_name: tc.1.clone(),
+                        content: res.content,
+                        is_error: res.is_error,
+                    },
+                }
+                let .Ok(_) = try eng.store.append(timestamp, .Message { message: tr_msg.clone() }) else {
+                    fail .Store { err: .Io { detail: "failed to append tool result" } }
+                }
+                emit_session_event(mut events, .MessageEnd { message: tr_msg })
+            }
+
+            // Inject any queued steering messages before next model turn
+            let steered = drain_queue(mut eng.steering_queue, eng.config.steering_mode)
+            for st in steered {
+                let sm = bloodpie.pi_ai.Message.User {
+                    msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: st.clone() }] },
+                }
+                let .Ok(_) = try eng.store.append(timestamp, .Message { message: sm.clone() }) else {
+                    fail .Store { err: .Io { detail: "failed to append steering message" } }
+                }
+                emit_session_event(mut events, .MessageEnd { message: sm })
+            }
+            continue
+        }
+
+        // No tool calls: drain follow-up queue if any, otherwise settle
+        let follow_ups = drain_queue(mut eng.follow_up_queue, eng.config.follow_up_mode)
+        if !follow_ups.is_empty() {
+            for fu in follow_ups {
+                let fm = bloodpie.pi_ai.Message.User {
+                    msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: fu.clone() }] },
+                }
+                let .Ok(_) = try eng.store.append(timestamp, .Message { message: fm.clone() }) else {
+                    fail .Store { err: .Io { detail: "failed to append follow-up message" } }
+                }
+                emit_session_event(mut events, .MessageEnd { message: fm })
+            }
+            continue
+        }
+
+        break
+    }
+
+    emit_session_event(mut events, .AgentEnd { turns: turn_index, last_message: last_assistant.clone() })
+    last_assistant
+}
