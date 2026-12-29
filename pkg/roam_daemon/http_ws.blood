@@ -259,15 +259,71 @@ pub enum HttpDispatchOutcome {
     }
 }
 
+priv fn authenticate_bearer_http(
+    db: bloodpie.sqlite_wal.Db,
+    req: HttpRequest,
+    now_ms: i64
+) -> Option<bloodpie.roam_auth.SignInRecord>
+    needs { bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+{
+    // Strict zero-cookie bearer auth: ONLY Authorization: Bearer <token> (NEVER Cookie!).
+    let .Some(tok) = bloodpie.roam_auth.extract_bearer_token(req.headers.get_cloned_str("authorization")) else {
+        return .None
+    }
+    match try bloodpie.roam_auth.verify_sign_in(db, tok, now_ms) {
+        .Ok(.Valid { record, touched: _ }) => .Some(record)
+        _ => .None
+    }
+}
+
+priv fn http_error_for_daemon_error(err: DaemonError) -> Vec<u8> {
+    let (status, reason, code_tag) = match err {
+        .Threads { err: te } => match te {
+            .NotFound { .. } => (404u16, "Not Found", "not_found")
+            .AccessDenied { .. } => (403u16, "Forbidden", "access_denied")
+            .PathTraversal { .. } => (403u16, "Forbidden", "path_traversal")
+            .InvalidInput { .. } => (400u16, "Bad Request", "invalid_input")
+            .IntegrityMismatch { .. } => (400u16, "Bad Request", "integrity_mismatch")
+            .Conflict { .. } => (409u16, "Conflict", "conflict")
+            .Network { .. } => (502u16, "Bad Gateway", "network_error")
+            _ => (500u16, "Internal Server Error", "thread_error")
+        }
+        .Forbidden { .. } => (403u16, "Forbidden", "forbidden")
+        .InvalidArg { .. } => (400u16, "Bad Request", "invalid_arg")
+        _ => (500u16, "Internal Server Error", "internal_error")
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", false)
+        w.field_str("code", code_tag)
+        w.field_str("error", "$err")
+    }
+    build_http_response(status, reason, "application/json; charset=utf-8", w.finish())
+}
+
 pub fn dispatch_http_request(
     req: HttpRequest,
     store: bloodpie.roam_chord.ChordStore,
+    mut thread_orch: bloodpie.pi_threads.ThreadOrchestrator,
+    home_dir: str,
+    mut mcp_servers: Vec<bloodpie.pi_drivers.McpServerSpec>,
     port: u16,
     plugins_count: u64,
     web_dir: Option<str>,
     now_ms: i64
 ) -> HttpDispatchOutcome
-    needs { std.sys.Fs, RoamNetFfi, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+    needs {
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi
+    }
 {
     if req.method == "GET" && req.path == "/health" {
         let places_count = match try bloodpie.roam_things.list_places(store, false) {
@@ -372,6 +428,102 @@ pub fn dispatch_http_request(
                     response_bytes: build_http_response(401u16, "Unauthorized", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"unauthorized\"}"),
                 }
             }
+        }
+    }
+
+    // Authenticated T3 Threads & Environments HTTP Federation Endpoints
+    // (Strict `Authorization: Bearer <token>` via `roam_auth.SignInsTable`, ZERO HTTP cookies!)
+    let is_federation_path = req.path.starts_with("/_pi-roam/threads/")
+        || req.path == "/_pi-roam/environments"
+        || req.path == "/_pi-roam/environments/link"
+    if is_federation_path {
+        if authenticate_bearer_http(store.db, req, now_ms).is_none() {
+            return .ReplyAndClose {
+                response_bytes: build_http_response(
+                    401u16,
+                    "Unauthorized",
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"unauthorized\"}"
+                ),
+            }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/threads/delegate" {
+            let resp_bytes = match try handle_thread_delegate_json(mut thread_orch, req.body, home_dir, true) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/threads/send" {
+            let resp_bytes = match try dispatch_t3_or_mcp_method("thread.send", req.body, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/threads/read" {
+            let resp_bytes = match try dispatch_t3_or_mcp_method("thread.read", req.body, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/threads/list" {
+            let resp_bytes = match try dispatch_t3_or_mcp_method("thread.list", req.body, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/threads/cancel" {
+            let resp_bytes = match try dispatch_t3_or_mcp_method("thread.cancel", req.body, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && (req.path == "/_pi-roam/threads/handoff-export" || req.path == "/_pi-roam/threads/handoff/export") {
+            let resp_bytes = match try handle_thread_handoff_export_json(mut thread_orch, req.body) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && (req.path == "/_pi-roam/threads/handoff-import" || req.path == "/_pi-roam/threads/handoff/import") {
+            let resp_bytes = match try handle_thread_handoff_import_json(mut thread_orch, req.body, home_dir) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "GET" && req.path == "/_pi-roam/environments" {
+            let probe_flag = parse_query_param(req.query, "probe") == .Some("true")
+            let args_j = if probe_flag { "{\"probe\":true}" } else { "{\"probe\":false}" }
+            let resp_bytes = match try dispatch_t3_or_mcp_method("environment.links", args_j, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        if req.method == "POST" && req.path == "/_pi-roam/environments/link" {
+            let resp_bytes = match try dispatch_t3_or_mcp_method("environment.link", req.body, mut thread_orch, home_dir, mut mcp_servers) {
+                .Ok(json) => build_http_response(200u16, "OK", "application/json; charset=utf-8", json)
+                .Err(e) => http_error_for_daemon_error(e)
+            }
+            return .ReplyAndClose { response_bytes: move resp_bytes }
+        }
+
+        return .ReplyAndClose {
+            response_bytes: build_http_response(404u16, "Not Found", "application/json; charset=utf-8", "{\"error\":\"not_found\"}"),
         }
     }
 
@@ -718,6 +870,9 @@ priv fn run_plugin_with_sqlite(
     admission: bloodpie.roam_things.RoamAdmission,
     mut coord: bloodpie.durable_runtime.CommitCoordinator,
     mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    mut thread_orch: bloodpie.pi_threads.ThreadOrchestrator,
+    home_dir: str,
+    mut mcp_servers: Vec<bloodpie.pi_drivers.McpServerSpec>,
     now_ms: i64
 ) -> Result<str, DaemonError>
     needs {
@@ -728,7 +883,11 @@ priv fn run_plugin_with_sqlite(
         std.sys.Fs,
         std.sys.Process,
         std.sys.Clock,
-        std.sys.Random
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
     }
     fails { bloodpie.durable_store.StoreError }
 {
@@ -742,6 +901,9 @@ priv fn run_plugin_with_sqlite(
             admission,
             mut coord,
             mut wake_daemon,
+            mut thread_orch,
+            home_dir,
+            mut mcp_servers,
             now_ms
         )
     }
@@ -766,6 +928,9 @@ pub fn handle_chord_wire_envelope(
     db_path: str,
     mut coord: bloodpie.durable_runtime.CommitCoordinator,
     mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    mut thread_orch: bloodpie.pi_threads.ThreadOrchestrator,
+    home_dir: str,
+    mut mcp_servers: Vec<bloodpie.pi_drivers.McpServerSpec>,
     agent_cfg: AgentRuntimeConfig,
     mut admission: bloodpie.roam_things.RoamAdmission,
     now_ms: i64
@@ -780,7 +945,11 @@ pub fn handle_chord_wire_envelope(
         std.sys.Fs,
         std.sys.Process,
         std.sys.Clock,
-        std.sys.Random
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
     }
 {
     let origin_opt = env.origin
@@ -990,6 +1159,9 @@ pub fn handle_chord_wire_envelope(
                     admission,
                     mut coord,
                     mut wake_daemon,
+                    mut thread_orch,
+                    home_dir,
+                    mut mcp_servers,
                     now_ms
                 ) {
                     .Ok(inner) => inner
