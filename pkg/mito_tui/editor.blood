@@ -85,6 +85,7 @@ pub struct PromptEditor {
     pub history: Vec<str> = []
     pub history_idx: Option<u64> = .None
     pub draft_backup: str = ""
+    pub draft_return_start: bool = false
     pub commands: Vec<SlashCommand>
     pub extra_commands: Vec<SlashCommand> = []
     pub workspace_files: Vec<str> = []
@@ -1873,14 +1874,24 @@ pub fn PromptEditor.move_down_visual(mut ed: PromptEditor, max_width: u64) -> bo
             .None
         }
         let dst_idx = vis_row + 1u64
-        // Skip continuation visual rows that still sit strictly inside the same multi-VL paste marker
+        // Skip continuation visual rows that still sit inside the same multi-VL paste marker
+        // when the target column lands inside the marker tail.
         if start_marker_end is .Some(mend) {
             while dst_idx < rows.len()
                 && rows[dst_idx].logical_line == ed.row
                 && rows[dst_idx].start_byte < mend
-                && rows[dst_idx].end_byte <= mend
             {
-                if dst_idx + 1u64 < rows.len() {
+                let dst_row = rows[dst_idx]
+                let is_last_of_l = dst_idx + 1u64 >= rows.len()
+                    || rows[dst_idx + 1u64].logical_line != dst_row.logical_line
+                let probe_col = byte_offset_for_display_col(
+                    cur_line,
+                    dst_row.start_byte,
+                    dst_row.end_byte,
+                    target_col,
+                    is_last_of_l,
+                )
+                if probe_col < mend && dst_idx + 1u64 < rows.len() {
                     dst_idx += 1u64
                 } else {
                     break
@@ -2030,7 +2041,9 @@ pub fn PromptEditor.history_down(mut ed: PromptEditor) {
     } else {
         ed.history_idx = .None
         let backup = ed.draft_backup.clone()
-        set_text_for_history(mut ed, backup, false)
+        let at_start = ed.draft_return_start
+        ed.draft_return_start = false
+        set_text_for_history(mut ed, backup, at_start)
     }
 }
 
@@ -2270,6 +2283,18 @@ pub fn PromptEditor.handle_event(mut ed: PromptEditor, ev: KeyEvent) -> EditorAc
                     }
                     if ed.move_up_visual(ed.last_wrap_width) {
                         return .Changed
+                    }
+                    // Jump to start (0, 0) before entering history from a non-empty draft
+                    if ed.history_idx.is_none() && !ed.is_empty() && ed.row == 0u64 && ed.col > 0u64 {
+                        ed.col = 0u64
+                        ed.preferred_visual_col = .None
+                        ed.last_edit_was_word_char = false
+                        ed.last_action_was_kill = false
+                        ed.last_action_was_yank = false
+                        return .Changed
+                    }
+                    if ed.history_idx.is_none() {
+                        ed.draft_return_start = !ed.is_empty()
                     }
                     ed.history_up()
                     return .Changed
@@ -2580,4 +2605,373 @@ pub fn PromptEditor.visual_cursor(ed: PromptEditor, rows: Vec<EditorVisualRow>) 
         return (last_match, str_display_width(vr.text))
     }
     (0u64, 0u64)
+}
+
+/// Renders an editor content line with a fake reverse-video cursor (`\x1b[7m...\x1b[27m`)
+/// padded to exact `width` display columns, handling wide characters (emoji/CJK) cleanly.
+pub fn render_wide_cursor_line(text: str, cursor_byte: u64, width: u64) -> str {
+    let clamped = if cursor_byte > text.len() { text.len() } else { cursor_byte }
+    let before = str_slice(text, 0u64, clamped)
+    let cursor_ch = " "
+    let after = ""
+    if clamped < text.len() {
+        let dec = std.text.decode_char(text, clamped)
+        let step = if dec.len == 0u64 { 1u64 } else { dec.len }
+        cursor_ch = str_slice(text, clamped, clamped + step)
+        after = str_slice(text, clamped + step, text.len())
+    }
+    let body = "${before}\x1b[7m${cursor_ch}\x1b[27m${after}"
+    let vw = str_display_width(before) + str_display_width(cursor_ch) + str_display_width(after)
+    if vw < width {
+        let pad = std.bytes.Bytes.with_capacity(width - vw)
+        for _ in 0..(width - vw) { pad.push_byte(32u8) }
+        let ps = (try std.text.from_utf8_slice(pad.view_of())).ok() ?? ""
+        return "${body}${ps}"
+    }
+    body
+}
+
+// ---------------------------------------------------------------------------
+// EditorAutocompleteController — debouncing, CJK boundaries, force mode,
+// removed-trigger tracking (#12758), stale-list safety, and prefix selection
+// ---------------------------------------------------------------------------
+
+/// Records a trigger character stripped from buffer text after accepting an item (#12758).
+@derive(Eq, Show)
+pub struct RemovedTrigger {
+    pub token_start: u64
+    pub prefix_before_token: str
+    pub accepted_text: str
+    pub trigger: str
+}
+
+/// Active autocomplete popup state paired with debounce & abort counters.
+@derive(Eq, Show)
+pub struct EditorAutocompleteController {
+    pub trigger_chars: Vec<str> = []
+    pub debounce_ms: u64 = 20u64
+    pub pending_ms: u64 = 0u64
+    pub pending_active: bool = false
+    pub menu_open: bool = false
+    pub force_mode: bool = false
+    pub is_tab_slash_menu: bool = false
+    pub items: Vec<AutocompleteItem> = []
+    pub active_prefix: str = ""
+    pub active_token_start: u64 = 0u64
+    pub selected_idx: u64 = 0u64
+    pub requests: Vec<str> = []
+    pub aborts: u64 = 0u64
+    pub inflight: bool = false
+    pub removed_trigger: Option<RemovedTrigger> = .None
+}
+
+pub fn EditorAutocompleteController.new() -> EditorAutocompleteController {
+    EditorAutocompleteController {}
+}
+
+/// Replaces provider custom `triggerCharacters` (resets prior custom triggers immediately).
+pub fn EditorAutocompleteController.set_provider_triggers(
+    mut ac: EditorAutocompleteController,
+    triggers: Vec<str>,
+) {
+    ac.trigger_chars = triggers.clone()
+    ac.cancel_pending()
+}
+
+pub fn EditorAutocompleteController.is_trigger_char(ac: EditorAutocompleteController, ch: str) -> bool {
+    if ch == "@" || ch == "#" { return true }
+    for t in ac.trigger_chars {
+        if t == ch { return true }
+    }
+    false
+}
+
+pub fn EditorAutocompleteController.cancel_pending(mut ac: EditorAutocompleteController) {
+    ac.pending_active = false
+    ac.pending_ms = 0u64
+    if ac.inflight {
+        ac.aborts += 1u64
+        ac.inflight = false
+    }
+}
+
+pub fn EditorAutocompleteController.forget_removed_trigger(mut ac: EditorAutocompleteController) {
+    ac.removed_trigger = .None
+}
+
+/// Checks whether a removed trigger is still anchored to unchanged text before its token.
+pub fn EditorAutocompleteController.validate_removed_trigger(
+    mut ac: EditorAutocompleteController,
+    line_before_cursor: str,
+) {
+    let .Some(rt) = ac.removed_trigger else { return }
+    if line_before_cursor.len() < rt.prefix_before_token.len() {
+        ac.removed_trigger = .None
+        return
+    }
+    let cur_prefix = str_slice(line_before_cursor, 0u64, rt.prefix_before_token.len())
+    if cur_prefix != rt.prefix_before_token {
+        ac.removed_trigger = .None
+    }
+}
+
+/// Returns the text before cursor as the provider should see it (re-inserting a stripped trigger).
+pub fn EditorAutocompleteController.effective_text_before(
+    mut ac: EditorAutocompleteController,
+    line_before_cursor: str,
+) -> str {
+    ac.validate_removed_trigger(line_before_cursor)
+    let .Some(rt) = ac.removed_trigger else { return line_before_cursor.clone() }
+    let head = str_slice(line_before_cursor, 0u64, rt.token_start)
+    let tail = str_slice(line_before_cursor, rt.token_start, line_before_cursor.len())
+    if tail.starts_with(rt.trigger) {
+        return line_before_cursor.clone()
+    }
+    "${head}${rt.trigger}${tail}"
+}
+
+priv fn ac_is_cjk_letter(cp: u32) -> bool {
+    (cp >= 0x4e00u32 && cp <= 0x9fffu32)
+        || (cp >= 0x3400u32 && cp <= 0x4dbfu32)
+        || (cp >= 0x3040u32 && cp <= 0x30ffu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7afu32)
+        || (cp >= 0x3100u32 && cp <= 0x312fu32)
+        || (cp >= 0x20000u32 && cp <= 0x2ebefu32)
+        || (cp >= 0xff21u32 && cp <= 0xff5au32)
+        || cp == 0x3005u32
+}
+
+priv fn ac_is_unquoted_boundary(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 0xa0u32 || is_cjk_autocomplete_punctuation(cp)
+}
+
+/// Returns whether auto-triggering autocomplete is allowed for `ch` given `before_cursor`.
+/// - Allows `@`, `#`, and custom triggers at start-of-line, whitespace, or CJK punctuation (NOT letters).
+/// - Rejects unprefixed paths (`src/index.ts`, `./doc/`, CJK-letter-prefixed paths).
+pub fn EditorAutocompleteController.should_auto_trigger(
+    ac: EditorAutocompleteController,
+    before_cursor: str,
+    ch: str,
+) -> bool {
+    if !ac.is_trigger_char(ch) { return false }
+    if before_cursor.is_empty() { return true }
+    let prev_pos = prev_char_boundary(before_cursor, before_cursor.len())
+    let prev_cp = std.text.decode_char(before_cursor, prev_pos).c
+    if ac_is_cjk_letter(prev_cp) { return false }
+    // Also reject ASCII word chars before trigger (e.g. user@example.com, prefix#123)
+    if (prev_cp >= 0x30u32 && prev_cp <= 0x39u32)
+        || (prev_cp >= 0x41u32 && prev_cp <= 0x5au32)
+        || (prev_cp >= 0x61u32 && prev_cp <= 0x7au32)
+        || prev_cp == 0x5fu32
+    {
+        return false
+    }
+    if ac_is_unquoted_boundary(prev_cp) || prev_cp == 0x28u32 || prev_cp == 0x5bu32 || prev_cp == 0x60u32 {
+        return true
+    }
+    false
+}
+
+/// Schedules a debounced symbol-trigger query on typing. Typing cancels any in-flight request.
+pub fn EditorAutocompleteController.on_type_char(
+    mut ac: EditorAutocompleteController,
+    before_cursor_after_char: str,
+    typed_ch: str,
+    in_active_context: bool,
+) {
+    let before_ch_len = if before_cursor_after_char.len() >= typed_ch.len() {
+        before_cursor_after_char.len() - typed_ch.len()
+    } else {
+        0u64
+    }
+    let before_ch = str_slice(before_cursor_after_char, 0u64, before_ch_len)
+    if ac.inflight {
+        ac.aborts += 1u64
+        ac.inflight = false
+    }
+    // Ending an unquoted context on whitespace or CJK punctuation cancels menu & debounce
+    if !typed_ch.is_empty() {
+        let dec = std.text.decode_char(typed_ch, 0u64)
+        if ac_is_unquoted_boundary(dec.c) {
+            ac.menu_open = false
+            ac.pending_active = false
+            ac.pending_ms = 0u64
+            ac.force_mode = false
+            return
+        }
+    }
+    if in_active_context || ac.pending_active || ac.force_mode || ac.should_auto_trigger(before_ch, typed_ch) {
+        ac.pending_active = true
+        ac.pending_ms = ac.debounce_ms
+    }
+}
+
+/// Advances the debounce timer by `ms` milliseconds, returning the effective query string
+/// if the debounce window fired.
+pub fn EditorAutocompleteController.tick_ms(
+    mut ac: EditorAutocompleteController,
+    ms: u64,
+    line_before_cursor: str,
+) -> Option<str> {
+    if !ac.pending_active { return .None }
+    if ms < ac.pending_ms {
+        ac.pending_ms -= ms
+        return .None
+    }
+    ac.pending_active = false
+    ac.pending_ms = 0u64
+    let eff = ac.effective_text_before(line_before_cursor)
+    ac.requests.push(eff.clone())
+    ac.inflight = true
+    .Some(eff)
+}
+
+/// Handles Tab-forced completion: auto-applies a single suggestion without opening a menu
+/// (pushing undo snapshot), or opens the menu for multiple suggestions in force mode.
+pub fn EditorAutocompleteController.apply_force_suggestions(
+    mut ac: EditorAutocompleteController,
+    mut ed: PromptEditor,
+    prefix: str,
+    items: Vec<AutocompleteItem>,
+) -> bool {
+    if items.is_empty() {
+        ac.menu_open = false
+        ac.items = []
+        return false
+    }
+    if items.len() == 1u64 {
+        push_undo_snapshot(mut ed)
+        ac.apply_item_to_editor(mut ed, items[0u64].clone(), prefix)
+        ac.menu_open = false
+        ac.items = []
+        ac.force_mode = false
+        return true
+    }
+    ac.menu_open = true
+    ac.force_mode = true
+    ac.is_tab_slash_menu = prefix.starts_with("/") && !str_slice(prefix, 1u64, prefix.len()).contains("/")
+    ac.items = items.clone()
+    ac.active_prefix = prefix.clone()
+    ac.active_token_start = if ed.col >= prefix.len() { ed.col - prefix.len() } else { 0u64 }
+    ac.selected_idx = 0u64
+    false
+}
+
+/// Applies `item` to `ed`, stripping any `item.trigger` (`@`) from the visible buffer text
+/// while storing `RemovedTrigger` so later queries still see the trigger (#12758).
+/// Also safely handles stale lists where the cursor moved out of the token.
+pub fn EditorAutocompleteController.apply_item_to_editor(
+    mut ac: EditorAutocompleteController,
+    mut ed: PromptEditor,
+    item: AutocompleteItem,
+    stale_prefix: str,
+) {
+    let line = ed.lines[ed.row]
+    let before = str_slice(line, 0u64, ed.col)
+    let after = str_slice(line, ed.col, line.len())
+
+    // Guard stale list: if cursor moved left of active_token_start, close without modifying or submitting
+    if ed.col < ac.active_token_start {
+        ac.menu_open = false
+        return
+    }
+
+    // Reconstruct effective prefix against current token
+    let raw_value = item.value.clone()
+    let has_removed = item.trigger.is_some()
+    let trig_str = (item.trigger ?? "").clone()
+    let stripped_value = if has_removed && !trig_str.is_empty() && raw_value.starts_with(trig_str) {
+        str_slice(raw_value, trig_str.len(), raw_value.len())
+    } else {
+        raw_value.clone()
+    }
+
+    // If a removed trigger was previously tracked, replace from its token_start when replacing the whole token,
+    // or strip any re-injected trigger if the provider replaced only part of the token.
+    let replace_start = if before.ends_with(stale_prefix) && stale_prefix.len() <= before.len() {
+        before.len() - stale_prefix.len()
+    } else if ac.removed_trigger is .Some(rt) && before.len() >= rt.token_start {
+        let cur_tok = str_slice(before, rt.token_start, before.len())
+        if stale_prefix.starts_with(rt.trigger) && !cur_tok.starts_with(rt.trigger) {
+            // Provider saw re-injected trigger; keep matching start of real token
+            let without_trig = str_slice(stale_prefix, rt.trigger.len(), stale_prefix.len())
+            if cur_tok.starts_with(without_trig) || without_trig.starts_with(cur_tok) {
+                rt.token_start
+            } else if before.len() >= without_trig.len() {
+                before.len() - without_trig.len()
+            } else {
+                before.len()
+            }
+        } else if before.len() >= stale_prefix.len() {
+            before.len() - stale_prefix.len()
+        } else {
+            rt.token_start
+        }
+    } else if ac.active_token_start <= before.len() {
+        ac.active_token_start
+    } else {
+        before.len()
+    }
+
+    let head = str_slice(before, 0u64, replace_start)
+    let is_dir = stripped_value.ends_with("/") || item.label.ends_with("/")
+    let add_space = has_removed && !is_dir && !after.starts_with(" ")
+    let suffix = if add_space { " " } else { "" }
+    let next_line = "${head}${stripped_value}${suffix}${after}"
+    ed.lines[ed.row] = next_line
+    ed.col = head.len() + stripped_value.len() + suffix.len()
+
+    if has_removed && !trig_str.is_empty() {
+        ac.removed_trigger = .Some(RemovedTrigger {
+            token_start: head.len(),
+            prefix_before_token: head.clone(),
+            accepted_text: stripped_value.clone(),
+            trigger: trig_str,
+        })
+    } else if ac.removed_trigger is .Some(rt) {
+        if head != rt.prefix_before_token {
+            ac.removed_trigger = .None
+        }
+    }
+    ac.menu_open = false
+}
+
+/// Applies the selected item for Enter on a slash-argument menu:
+/// retains exact typed value if it matches an item exactly, else picks first prefix match.
+pub fn EditorAutocompleteController.apply_enter_slash_arg(
+    mut ac: EditorAutocompleteController,
+    mut ed: PromptEditor,
+    typed_arg: str,
+) {
+    let vals: Vec<str> = []
+    for it in ac.items { vals.push(it.value.clone()) }
+    let idx = select_autocomplete_prefix_index(vals, typed_arg)
+    if idx < ac.items.len() {
+        ac.apply_item_to_editor(mut ed, ac.items[idx].clone(), typed_arg)
+    }
+}
+
+/// Determines Enter action when an autocomplete menu is open:
+/// - Tab slash command menu -> completes AND submits
+/// - Tab path menu (even with `/` prefix!) or argument menu -> completes WITHOUT submitting (#12309)
+pub fn EditorAutocompleteController.should_submit_on_enter(ac: EditorAutocompleteController) -> bool {
+    !should_enter_complete_without_submit(ac.is_tab_slash_menu)
+}
+
+@derive(Eq, Show, Copy)
+pub struct ArgCompletionFilter {
+    pub has_completer: bool = false
+    pub is_valid_list: bool = false
+}
+
+/// Filters slash argument completions safely, returning empty list if provider returned
+/// an invalid/non-list sentinel or the command has no argument completer.
+pub fn filter_valid_arg_completions(
+    filter: ArgCompletionFilter,
+    items: Vec<AutocompleteItem>,
+) -> Vec<AutocompleteItem> {
+    if !filter.has_completer || !filter.is_valid_list {
+        return []
+    }
+    items.clone()
 }

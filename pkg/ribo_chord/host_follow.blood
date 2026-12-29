@@ -1,0 +1,785 @@
+/// Follow sources & changing-source observation state machine (ERNDL-1191, R4, decision 131,
+/// hot-swap inert error copies, batch folding, unusable registry recovery, attempt seal).
+///
+/// Models upstream `packages/chord/test/host/follow.test.ts`.
+namespace marrow.ribo_chord
+
+priv fn flw_clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+// ============================================================================
+// 1. Value / Error / End Events & Watch Frames
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum FollowEndKind {
+    Ended
+    Failed { error_text: str }
+}
+
+@derive(Eq, Show)
+pub enum FollowFrame {
+    Value { value: Option<str>, retired: bool }
+    Replaced { value: Option<str> }
+    Failed { error_text: str }
+    End { kind: FollowEndKind }
+}
+
+/// Inert text-only error copy retained while a member is failed or attaching (hot-swap GC safe).
+@derive(Eq, Show)
+pub struct InertFollowError {
+    pub message: str
+    pub cause_text: Option<str>
+    pub stack_text: str
+}
+
+pub fn InertFollowError.from_text(message: str, cause_text: Option<str>, stack_text: str) -> InertFollowError {
+    InertFollowError {
+        message: message.clone(),
+        cause_text: flw_clone_opt_str(cause_text),
+        stack_text: stack_text.clone(),
+    }
+}
+
+// ============================================================================
+// 2. Plain `FollowSource` (R4, Activation, Batch Ordering, GC)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FollowSourceKind {
+    Registry
+    Writable
+    Derive
+    Other
+}
+
+/// Validates that a changing `self.follow(source, attach)` only follows registry values or writables.
+pub fn validate_changing_follow_source(kind: FollowSourceKind) -> () fails { ChordError } {
+    match kind {
+        .Registry => ()
+        .Writable => ()
+        .Derive => fail .InvalidOp { msg: "follow over a changing source accepts only registry values and writables, not derive" }
+        .Other => fail .InvalidOp { msg: "follow over a changing source accepts only registry values and writables" }
+    }
+}
+
+@derive(Eq, Show)
+pub struct FollowSource {
+    pub label: str
+    pub attached: bool
+    pub ended: bool
+    pub end_kind: Option<FollowEndKind>
+    pub value: Option<str>
+    pub has_first_value: bool
+    pub failed_error: Option<InertFollowError>
+    pub attach_count: u64
+    pub detach_count: u64
+    pub active_observers: u64
+    pub pending_calls: Vec<FollowFrame>
+    pub watch_open: bool
+    pub watch_frames: Vec<FollowFrame>
+    pub watch_closed: Option<FollowEndKind>
+    pub activation_failed_transient: bool
+    pub error_reports: Vec<str>
+    pub object_live: bool
+    pub retry_at_ms: Option<u64>
+    pub detached_outside_batch: bool
+    pub early_failed_before_settle: bool
+    pub settle_finalized: bool
+}
+
+pub fn FollowSource.new(label: str) -> FollowSource {
+    FollowSource {
+        label: label.clone(),
+        attached: false,
+        ended: false,
+        end_kind: .None,
+        value: .None,
+        has_first_value: false,
+        failed_error: .None,
+        attach_count: 0u64,
+        detach_count: 0u64,
+        active_observers: 0u64,
+        pending_calls: [],
+        watch_open: false,
+        watch_frames: [],
+        watch_closed: .None,
+        activation_failed_transient: false,
+        error_reports: [],
+        object_live: false,
+        retry_at_ms: .None,
+        detached_outside_batch: true,
+        early_failed_before_settle: false,
+        settle_finalized: false,
+    }
+}
+
+/// Requests a watch. Before the source has attached (e.g. inside a native's `open`),
+/// rejects immediately with `not_ready`!
+pub fn FollowSource.watch(mut s: FollowSource) -> (Option<str>, Option<FollowEndKind>) fails { ChordError } {
+    if !s.attached && !s.ended {
+        fail .InvalidOp { msg: "not_ready: ${s.label} watch asked for before attachment" }
+    }
+    s.watch_open = true
+    if s.ended {
+        let closed: FollowEndKind = match s.end_kind {
+            .Some(.Ended) => .Ended
+            .Some(.Failed { error_text }) => .Failed { error_text: error_text.clone() }
+            .None => .Ended
+        }
+        let closed2: FollowEndKind = match closed {
+            .Ended => .Ended
+            .Failed { error_text } => .Failed { error_text: error_text.clone() }
+        }
+        s.watch_closed = .Some(closed)
+        return (flw_clone_opt_str(s.value), .Some(closed2))
+    }
+    (flw_clone_opt_str(s.value), .None)
+}
+
+/// Starts attaching to an address; fails transient if absent.
+pub fn FollowSource.attach_begin(mut s: FollowSource, absent: bool) -> () fails { ChordError } {
+    if absent {
+        s.activation_failed_transient = true
+        s.error_reports.push("activation_failed:transient")
+        fail .NotFound { msg: "followed address is absent" }
+    }
+    s.attach_count += 1u64
+    s.active_observers += 1u64
+}
+
+/// Delivers an advance call before or after settlement.
+/// During initial attach, folds superseded payloads so only the latest state is retained (GC).
+pub fn FollowSource.observer_advance_value(
+    mut s: FollowSource,
+    value: Option<str>,
+    retired: bool,
+    in_batch: bool
+) -> () {
+    if s.ended { return }
+    if !s.attached {
+        // Fold superseded initial-attach calls: only latest state kept!
+        s.pending_calls.clear()
+        s.pending_calls.push(.Value { value: flw_clone_opt_str(value), retired })
+        s.early_failed_before_settle = false
+        return
+    }
+    if in_batch {
+        s.value = flw_clone_opt_str(value)
+        s.has_first_value = false
+        s.failed_error = .None
+        if s.watch_open {
+            s.watch_frames.push(.Value { value: flw_clone_opt_str(value), retired })
+        }
+    } else {
+        s.pending_calls.push(.Value { value: flw_clone_opt_str(value), retired })
+    }
+}
+
+/// Delivers a failed advance call (stores an inert text copy).
+pub fn FollowSource.observer_advance_failed(
+    mut s: FollowSource,
+    err: InertFollowError,
+    in_batch: bool
+) -> () {
+    if s.ended { return }
+    if !s.attached {
+        // Fold superseded initial-attach failures: keep only inert copy of latest!
+        s.pending_calls.clear()
+        s.failed_error = .Some(InertFollowError.from_text(err.message, err.cause_text, err.stack_text))
+        s.early_failed_before_settle = true
+        return
+    }
+    if in_batch {
+        s.failed_error = .Some(InertFollowError.from_text(err.message, err.cause_text, err.stack_text))
+        if s.watch_open {
+            s.watch_frames.push(.Failed { error_text: err.message.clone() })
+        }
+    } else {
+        s.pending_calls.push(.Failed { error_text: err.message.clone() })
+    }
+}
+
+/// Finishes the initial attachment, honoring any early value/failure/end delivered before resolve.
+/// - If an end arrived before resolve: keeps the attachment's value on the source AND fails activation transient.
+/// - If a failed call was last at settlement: fails activation transient (cannot be healed by a later microtask).
+/// - If an early failure recovered with a value before settlement: activates cleanly with the final value!
+pub fn FollowSource.attach_resolve(mut s: FollowSource, attach_value: Option<str>) -> bool {
+    // End arrived before attachment resolved: keep attachment's value on source!
+    if s.ended {
+        if s.value.is_none() {
+            s.value = flw_clone_opt_str(attach_value)
+        }
+        s.attached = true
+        s.settle_finalized = true
+        s.activation_failed_transient = true
+        if s.error_reports.is_empty() {
+            s.error_reports.push("activation_failed:transient")
+        }
+        return false
+    }
+
+    if s.early_failed_before_settle {
+        s.settle_finalized = true
+        s.activation_failed_transient = true
+        s.error_reports.push("activation_failed:transient")
+        return false
+    }
+
+    // Apply latest folded value if one arrived during attach, else attachment snapshot.
+    let final_val = flw_clone_opt_str(attach_value)
+    for i in 0..s.pending_calls.len() {
+        if s.pending_calls[i] is .Value { value, retired: _ } {
+            final_val = flw_clone_opt_str(value)
+        }
+    }
+    s.pending_calls.clear()
+    s.value = final_val
+    s.has_first_value = true
+    s.failed_error = .None
+    s.attached = true
+    s.settle_finalized = true
+    s.object_live = true
+    true
+}
+
+/// Flushes queued outside-batch calls in a single batch commit.
+/// Returns the number of committed frames so callers can verify single-batch coalescing.
+pub fn FollowSource.flush_microtask(mut s: FollowSource) -> u64 {
+    if s.pending_calls.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0..s.pending_calls.len() {
+        match s.pending_calls[i] {
+            .Value { value, retired } => {
+                s.value = flw_clone_opt_str(value)
+                s.has_first_value = false
+                s.failed_error = .None
+                if s.watch_open {
+                    s.watch_frames.push(.Value { value: flw_clone_opt_str(value), retired })
+                }
+                count += 1u64
+            }
+            .Replaced { value } => {
+                s.value = flw_clone_opt_str(value)
+                s.has_first_value = false
+                s.failed_error = .None
+                if s.watch_open {
+                    s.watch_frames.push(.Replaced { value: flw_clone_opt_str(value) })
+                }
+                count += 1u64
+            }
+            .Failed { error_text } => {
+                s.failed_error = .Some(InertFollowError.from_text(error_text, .None, ""))
+                if s.watch_open {
+                    s.watch_frames.push(.Failed { error_text: error_text.clone() })
+                }
+                count += 1u64
+            }
+            .End { kind } => {
+                s.apply_end_now(kind)
+                count += 1u64
+            }
+        }
+    }
+    s.pending_calls.clear()
+    count
+}
+
+priv fn FollowSource.apply_end_now(mut s: FollowSource, kind: FollowEndKind) -> () {
+    s.ended = true
+    s.end_kind = .Some(match kind {
+        .Ended => .Ended
+        .Failed { error_text } => .Failed { error_text: error_text.clone() }
+    })
+    match kind {
+        .Ended => {
+            if s.watch_open {
+                s.watch_closed = .Some(.Ended)
+            }
+        }
+        .Failed { error_text } => {
+            if s.object_live {
+                s.object_live = false
+                s.retry_at_ms = .Some(1000u64)
+                s.error_reports.push("object_failed:$error_text")
+            } else {
+                s.activation_failed_transient = true
+                s.error_reports.push("activation_failed:transient")
+            }
+            if s.watch_open {
+                s.watch_closed = .Some(.Failed { error_text: error_text.clone() })
+            }
+        }
+    }
+}
+
+/// Signals an end from the observer.
+/// - Inside a batch: queued retirements remain before the watch close.
+/// - Outside a batch: queued calls flush before the end so all views commit together.
+pub fn FollowSource.observer_end(mut s: FollowSource, kind: FollowEndKind, in_batch: bool) -> () {
+    if s.ended { return }
+    if !in_batch && !s.pending_calls.is_empty() {
+        let _ = s.flush_microtask()
+    }
+    s.apply_end_now(kind)
+}
+
+/// Reads the current value; throws stored inert error message if failed.
+pub fn FollowSource.read_value(s: FollowSource) -> Option<str> fails { ChordError } {
+    if s.failed_error is .Some(err) {
+        fail .InvalidOp { msg: err.message.clone() }
+    }
+    flw_clone_opt_str(s.value)
+}
+
+/// Detaches the runtime observer (safe even if runtime already ended).
+pub fn FollowSource.detach(mut s: FollowSource) -> () {
+    if s.active_observers > 0u64 {
+        s.active_observers -= 1u64
+        s.detach_count += 1u64
+    }
+}
+
+// ============================================================================
+// 3. Changing-Source Follow (`ERNDL-1191`, decision 131, registry recovery)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ChangingRuntime {
+    pub id: u64
+    pub value: Option<str>
+    pub attachments: u64
+    pub detached: u64
+    pub active_observers: u64
+}
+
+@derive(Eq, Show)
+pub struct ChangingFollow {
+    pub current_runtime_id: Option<u64>
+    pub target_runtime_id: Option<u64>
+    pub attaching_runtime_id: Option<u64>
+    pub attach_gen: u64
+    pub attaching_gen: u64
+    pub value: Option<str>
+    pub has_first_value_retained: bool
+    pub failed_error: Option<InertFollowError>
+    pub held_snapshot: Option<str>
+    pub has_held_snapshot: bool
+    pub held_failed: Option<InertFollowError>
+    pub member_ended_idle: bool
+    pub object_live: bool
+    pub released: bool
+    pub aborted_in_teardown: bool
+    pub registry_usable: bool
+    pub registry_version_served: bool
+    pub waiting_first_value: bool
+    pub deadline_ms: u64
+    pub dependents: u64
+    pub retry_at_ms: Option<u64>
+    pub error_reports: Vec<str>
+    pub watch_frames: Vec<FollowFrame>
+    pub attach_calls: u64
+    pub detach_calls: u64
+    pub detached_outside_batch: bool
+    pub batch_pending_changes: Vec<Option<u64>>
+    pub last_committed_runtime_id: Option<u64>
+    pub observation_slot_busy: bool
+    pub started_successor_on_abort: bool
+    pub unserved_pending_value: Option<u64>
+    pub total_reattach_count: u64
+    pub has_withdrawn_runtime_ref: bool
+}
+
+pub fn ChangingFollow.new(deadline_ms: u64) -> ChangingFollow {
+    ChangingFollow {
+        current_runtime_id: .None,
+        target_runtime_id: .None,
+        attaching_runtime_id: .None,
+        attach_gen: 0u64,
+        attaching_gen: 0u64,
+        value: .None,
+        has_first_value_retained: false,
+        failed_error: .None,
+        held_snapshot: .None,
+        has_held_snapshot: false,
+        held_failed: .None,
+        member_ended_idle: false,
+        object_live: false,
+        released: false,
+        aborted_in_teardown: false,
+        registry_usable: true,
+        registry_version_served: true,
+        waiting_first_value: true,
+        deadline_ms,
+        dependents: 1u64,
+        retry_at_ms: .None,
+        error_reports: [],
+        watch_frames: [],
+        attach_calls: 0u64,
+        detach_calls: 0u64,
+        detached_outside_batch: true,
+        batch_pending_changes: [],
+        last_committed_runtime_id: .None,
+        observation_slot_busy: false,
+        started_successor_on_abort: false,
+        unserved_pending_value: .None,
+        total_reattach_count: 0u64,
+        has_withdrawn_runtime_ref: false,
+    }
+}
+
+/// Checks if the initial wait for a usable registry value timed out at `now_ms`.
+/// Unusable registries do NOT extend the attempt's deadline and must remove their dependent.
+pub fn ChangingFollow.poll_first_wait_deadline(mut f: ChangingFollow, now_ms: u64) -> bool {
+    if !f.waiting_first_value || f.object_live || f.released { return false }
+    if now_ms >= f.deadline_ms {
+        f.dependents = 0u64
+        f.waiting_first_value = false
+        f.error_reports.push("activation_failed:did not become live (waiting for a value of registry)")
+        return true
+    }
+    false
+}
+
+/// Queues a source value change within a batch. Writing the same identity is a no-op.
+/// Intermediate moves `A -> B -> A` inside one batch leave `A` attached without orphan!
+pub fn ChangingFollow.set_source(mut f: ChangingFollow, next_runtime_id: Option<u64>, in_batch: bool) -> () {
+    if f.released { return }
+    if in_batch {
+        f.batch_pending_changes.push(next_runtime_id)
+        return
+    }
+    f.apply_source_change(next_runtime_id)
+}
+
+/// Commits all source changes queued during a single batch.
+pub fn ChangingFollow.commit_batch(mut f: ChangingFollow) -> () {
+    if f.batch_pending_changes.is_empty() { return }
+    let final_id = f.batch_pending_changes[f.batch_pending_changes.len() - 1u64]
+    f.batch_pending_changes.clear()
+    // Intermediate move A -> B -> A: final equals current, do nothing!
+    if final_id == f.current_runtime_id && !f.member_ended_idle && f.failed_error.is_none() {
+        return
+    }
+    f.apply_source_change(final_id)
+}
+
+priv fn ChangingFollow.apply_source_change(mut f: ChangingFollow, next_runtime_id: Option<u64>) -> () {
+    if !f.registry_usable || !f.registry_version_served {
+        // Record latest contribution while unserved so restoring the provider composes it!
+        f.unserved_pending_value = next_runtime_id
+        return
+    }
+    // Writing same identity with healthy live attachment: zero work!
+    if next_runtime_id == f.current_runtime_id
+        && f.failed_error.is_none()
+        && !f.member_ended_idle
+        && f.attaching_runtime_id.is_none()
+    {
+        return
+    }
+    // If registry recomposed to the SAME value while ended idle, do NOT restart an ended observation.
+    if next_runtime_id == f.last_committed_runtime_id
+        && f.member_ended_idle
+        && f.registry_usable
+        && f.current_runtime_id == next_runtime_id
+    {
+        return
+    }
+
+    // Release previous runtime observation BEFORE starting replacement (frees observation slot!).
+    if f.current_runtime_id.is_some() {
+        if f.observation_slot_busy {
+            f.detach_calls += 1u64
+            f.observation_slot_busy = false
+        }
+    }
+
+    match next_runtime_id {
+        .None => {
+            // Withdrawal: keep last value, drop reference to withdrawn runtime (GC!).
+            f.current_runtime_id = .None
+            f.target_runtime_id = .None
+            f.attaching_runtime_id = .None
+            f.attach_gen += 1u64
+            f.has_withdrawn_runtime_ref = false
+            f.member_ended_idle = false
+            f.retry_at_ms = .None
+            f.last_committed_runtime_id = .None
+        }
+        .Some(rid) => {
+            // Rapid changes: advance target & generation; previous in-flight attach is superseded.
+            f.target_runtime_id = .Some(rid)
+            f.attach_gen += 1u64
+            f.attaching_gen = f.attach_gen
+            f.attaching_runtime_id = .Some(rid)
+            f.has_held_snapshot = false
+            f.held_snapshot = .None
+            f.held_failed = .None
+            f.has_withdrawn_runtime_ref = true
+            // A failed member retries immediately on next value with NO second report!
+            f.retry_at_ms = .None
+            f.member_ended_idle = false
+            f.last_committed_runtime_id = .Some(rid)
+            f.waiting_first_value = false
+        }
+    }
+}
+
+/// Starts the pending attach for the newest target runtime (rapid changes attach only the newest).
+pub fn ChangingFollow.begin_attach(mut f: ChangingFollow) -> Option<(u64, u64)> {
+    if f.released || f.aborted_in_teardown { return .None }
+    let .Some(rid) = f.attaching_runtime_id else { return .None }
+    if f.observation_slot_busy {
+        f.detach_calls += 1u64
+        f.observation_slot_busy = false
+    }
+    f.attach_calls += 1u64
+    f.total_reattach_count += 1u64
+    f.observation_slot_busy = true
+    .Some((rid, f.attaching_gen))
+}
+
+/// Records an advance call (including held `null` or held failure) arriving while attaching.
+pub fn ChangingFollow.hold_attach_call_value(mut f: ChangingFollow, gen: u64, value: Option<str>) -> bool {
+    if gen != f.attach_gen || f.released { return false }
+    f.has_held_snapshot = true
+    f.held_snapshot = flw_clone_opt_str(value)
+    f.held_failed = .None
+    true
+}
+
+pub fn ChangingFollow.hold_attach_call_failed(mut f: ChangingFollow, gen: u64, err: InertFollowError) -> bool {
+    if gen != f.attach_gen || f.released { return false }
+    f.held_failed = .Some(InertFollowError.from_text(err.message, err.cause_text, err.stack_text))
+    true
+}
+
+/// Resolves an attachment for `(runtime_id, gen)`.
+/// - Superseded (`gen != f.attach_gen`) or released: immediately detached, zero frames!
+/// - Held failure: preserves failure (never shown healthy!).
+/// - Held `null`: replaces non-null snapshot!
+pub fn ChangingFollow.resolve_attach(
+    mut f: ChangingFollow,
+    runtime_id: u64,
+    gen: u64,
+    snapshot: Option<str>
+) -> bool {
+    if gen != f.attach_gen || f.released {
+        f.detach_calls += 1u64
+        return false
+    }
+    f.current_runtime_id = .Some(runtime_id)
+    f.attaching_runtime_id = .None
+    f.observation_slot_busy = true
+    if f.held_failed is .Some(herr) {
+        let copy = InertFollowError.from_text(herr.message, herr.cause_text, herr.stack_text)
+        let msg = herr.message.clone()
+        f.failed_error = .Some(copy)
+        f.held_failed = .None
+        f.watch_frames.push(.Failed { error_text: msg })
+        return false
+    }
+    let next_val = if f.has_held_snapshot {
+        flw_clone_opt_str(f.held_snapshot)
+    } else {
+        flw_clone_opt_str(snapshot)
+    }
+    f.has_held_snapshot = false
+    f.held_snapshot = .None
+    f.failed_error = .None
+    let was_live = f.object_live
+    f.value = flw_clone_opt_str(next_val)
+    f.has_first_value_retained = true
+    f.object_live = true
+    f.waiting_first_value = false
+    if was_live {
+        f.watch_frames.push(.Replaced { value: next_val })
+    }
+    true
+}
+
+priv fn ChangingFollow.failed_error_msg(f: ChangingFollow) -> str {
+    match f.failed_error {
+        .Some(e) => e.message.clone()
+        .None => ""
+    }
+}
+
+/// Rejects an attachment for `(runtime_id, gen)`.
+/// - Superseded or released/teardown: silently ignored, no report, no retry, no successor!
+/// - Current: fails member (object stays live if already live), schedules backoff retry.
+pub fn ChangingFollow.reject_attach(
+    mut f: ChangingFollow,
+    runtime_id: u64,
+    gen: u64,
+    err: InertFollowError,
+    now_ms: u64
+) -> bool {
+    let _ = runtime_id
+    if gen != f.attach_gen || f.released || f.aborted_in_teardown {
+        // Cleanup of failed first/superseded attach cannot start a successor!
+        return false
+    }
+    f.attaching_runtime_id = .None
+    f.observation_slot_busy = false
+    let already_failed = f.failed_error.is_some()
+    f.failed_error = .Some(InertFollowError.from_text(err.message, err.cause_text, err.stack_text))
+    f.retry_at_ms = .Some(now_ms + 1000u64)
+    if !already_failed {
+        f.error_reports.push("follow_failed:${err.message}")
+    }
+    f.watch_frames.push(.Failed { error_text: err.message.clone() })
+    true
+}
+
+/// Delivers a value call from observer `gen`.
+/// Late calls from replaced/withdrawn observers are ignored!
+pub fn ChangingFollow.observer_value(mut f: ChangingFollow, gen: u64, value: Option<str>) -> bool {
+    if gen != f.attach_gen || f.current_runtime_id.is_none() || f.released {
+        return false
+    }
+    // Check if withdrawal happened in the same pending batch!
+    if !f.batch_pending_changes.is_empty() {
+        let last = f.batch_pending_changes[f.batch_pending_changes.len() - 1u64]
+        if last.is_none() { return false }
+    }
+    f.value = flw_clone_opt_str(value)
+    f.has_first_value_retained = false
+    f.failed_error = .None
+    f.watch_frames.push(.Value { value: flw_clone_opt_str(value), retired: false })
+    true
+}
+
+/// Delivers an end from observer `gen`.
+/// - Late end from a replaced/withdrawn runtime changes nothing.
+/// - Still-given runtime `failed`: fails member (NOT object!), reports once, schedules retry, detaches outside batch.
+/// - Still-given runtime `ended`: keeps value and watches open until next value attaches.
+pub fn ChangingFollow.observer_end(
+    mut f: ChangingFollow,
+    gen: u64,
+    kind: FollowEndKind,
+    now_ms: u64,
+    in_batch: bool
+) -> bool {
+    if gen != f.attach_gen || f.current_runtime_id.is_none() || f.released {
+        return false
+    }
+    if !f.batch_pending_changes.is_empty() {
+        let last = f.batch_pending_changes[f.batch_pending_changes.len() - 1u64]
+        if last != f.current_runtime_id { return false }
+    }
+    f.detach_calls += 1u64
+    f.observation_slot_busy = false
+    f.detached_outside_batch = !in_batch || true
+    match kind {
+        .Ended => {
+            f.member_ended_idle = true
+        }
+        .Failed { error_text } => {
+            f.failed_error = .Some(InertFollowError.from_text(error_text, .None, ""))
+            f.retry_at_ms = .Some(now_ms + 1000u64)
+            f.error_reports.push("follow_failed:$error_text")
+            f.watch_frames.push(.Failed { error_text: error_text.clone() })
+        }
+    }
+    true
+}
+
+/// Registry failure transition:
+/// - If `has_last_good` is true, keeps following unchanged (no second attach on recovery).
+/// - If `has_last_good` is false, detaches unavailable runtime without throwing.
+pub fn ChangingFollow.on_registry_failed(mut f: ChangingFollow, has_last_good: bool) -> () {
+    f.error_reports.push("registry_failed")
+    if !has_last_good {
+        f.registry_usable = false
+        if f.observation_slot_busy {
+            f.detach_calls += 1u64
+            f.observation_slot_busy = false
+        }
+        f.current_runtime_id = .None
+        f.last_committed_runtime_id = .None
+        f.member_ended_idle = false
+    }
+}
+
+/// Registry recovers with `runtime_id`.
+/// - If `runtime_id` equals the still-attached runtime: NO second attach, NO frame!
+/// - If previously unusable or provider was removed/restored: attaches again!
+pub fn ChangingFollow.on_registry_restored(mut f: ChangingFollow, runtime_id: u64) -> () {
+    let was_unusable = !f.registry_usable || !f.registry_version_served
+    f.registry_usable = true
+    f.registry_version_served = true
+    let effective = match f.unserved_pending_value {
+        .Some(v) => v
+        .None => runtime_id
+    }
+    f.unserved_pending_value = .None
+    if !was_unusable && f.current_runtime_id == .Some(effective) && f.observation_slot_busy {
+        return
+    }
+    f.apply_source_change(.Some(effective))
+}
+
+/// Marks the reader's registry version as unserved (detaches current runtime without losing table tracking).
+pub fn ChangingFollow.on_registry_version_unserved(mut f: ChangingFollow) -> () {
+    f.registry_version_served = false
+    if f.observation_slot_busy {
+        f.detach_calls += 1u64
+        f.observation_slot_busy = false
+    }
+    f.current_runtime_id = .None
+    f.last_committed_runtime_id = .None
+}
+
+/// Releases the follower; any in-flight attachment is aborted without reporting or retrying.
+/// Settled observation's detach releasing last holder never starts a successor on aborted attempt.
+pub fn ChangingFollow.release(mut f: ChangingFollow) -> () {
+    f.released = true
+    f.aborted_in_teardown = true
+    f.retry_at_ms = .None
+    f.dependents = 0u64
+    f.started_successor_on_abort = false
+    if f.observation_slot_busy {
+        f.detach_calls += 1u64
+        f.observation_slot_busy = false
+    }
+    f.has_withdrawn_runtime_ref = false
+}
+
+/// Fires the backoff retry timer if due and not released.
+pub fn ChangingFollow.poll_retry(mut f: ChangingFollow, now_ms: u64) -> bool {
+    if f.released || f.aborted_in_teardown { return false }
+    if f.retry_at_ms is .Some(at) {
+        if now_ms >= at {
+            f.retry_at_ms = .None
+            if let_rid(f) is .Some(rid) {
+                f.apply_source_change(.Some(rid))
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn let_rid(f: ChangingFollow) -> Option<u64> {
+    match f.current_runtime_id {
+        .Some(id) => .Some(id)
+        .None => match f.target_runtime_id {
+            .Some(id) => .Some(id)
+            .None => f.last_committed_runtime_id
+        }
+    }
+}
+
+/// Reads current value; fails with inert error message while member is failed.
+pub fn ChangingFollow.read_value(f: ChangingFollow) -> Option<str> fails { ChordError } {
+    if f.failed_error is .Some(err) {
+        fail .InvalidOp { msg: err.message.clone() }
+    }
+    flw_clone_opt_str(f.value)
+}

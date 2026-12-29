@@ -1545,3 +1545,486 @@ pub fn TuiAltScreenEmu.handle_mouse(mut t: TuiAltScreenEmu, seq: str) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Extended alt-screen layout, scroll, search, mouse & Kitty compositing helpers
+// ---------------------------------------------------------------------------
+
+/// Jump-to-end indicator centering helper invariant across auto-scrollbar show/hide (#9136).
+/// Reserves 1 right-edge column whenever the scroll view uses `scrollbar: "auto"` or `"always"`.
+pub fn centered_jump_to_end_col(viewport_width: u64, label_width: u64, reserve_scrollbar: bool) -> u64 {
+    let avail = if reserve_scrollbar && viewport_width > 1u64 {
+        viewport_width - 1u64
+    } else {
+        viewport_width
+    }
+    if avail > label_width { (avail - label_width) / 2u64 } else { 0u64 }
+}
+
+/// Auto-scrollbar hover/reveal + track-click-jump + drag state (#9549).
+@derive(Eq, Show, Copy)
+pub struct AltScrollbarState {
+    pub total_lines: u64
+    pub viewport_height: u64
+    pub width: u64
+    pub scroll_top: u64 = 0u64
+    pub mode_auto: bool = true
+    pub visible: bool = false
+    pub active: bool = false
+    pub dragging: bool = false
+    pub hide_delay_ms: u64 = 20u64
+    pub hide_timer_ms: u64 = 0u64
+    pub osc52_emitted: bool = false
+}
+
+pub fn AltScrollbarState.new(total_lines: u64, viewport_height: u64, width: u64, mode_auto: bool) -> AltScrollbarState {
+    AltScrollbarState {
+        total_lines: total_lines,
+        viewport_height: viewport_height,
+        width: width,
+        mode_auto: mode_auto,
+        visible: !mode_auto && total_lines > viewport_height,
+    }
+}
+
+pub fn AltScrollbarState.max_top(s: AltScrollbarState) -> u64 {
+    if s.total_lines > s.viewport_height { s.total_lines - s.viewport_height } else { 0u64 }
+}
+
+pub fn AltScrollbarState.hover(mut s: AltScrollbarState, col1: u64) {
+    let on_track = col1 == s.width && s.total_lines > s.viewport_height
+    if on_track {
+        s.visible = true
+        s.active = true
+        s.hide_timer_ms = 0u64
+    } else if s.mode_auto && !s.dragging {
+        s.active = false
+        s.hide_timer_ms = s.hide_delay_ms
+    }
+}
+
+pub fn AltScrollbarState.tick_ms(mut s: AltScrollbarState, ms: u64) {
+    if s.mode_auto && !s.active && !s.dragging && s.visible {
+        if ms >= s.hide_timer_ms {
+            s.visible = false
+            s.hide_timer_ms = 0u64
+        } else {
+            s.hide_timer_ms -= ms
+        }
+    }
+}
+
+pub fn AltScrollbarState.press_track(mut s: AltScrollbarState, row1: u64) {
+    let max_t = s.max_top()
+    if max_t == 0u64 || s.viewport_height <= 1u64 { return }
+    let r0 = if row1 > 0u64 { row1 - 1u64 } else { 0u64 }
+    let clamped = if r0 >= s.viewport_height { s.viewport_height - 1u64 } else { r0 }
+    // Map row proportionally into [0, max_top]
+    s.scroll_top = (clamped * max_t) / (s.viewport_height - 1u64)
+    s.dragging = true
+    s.visible = true
+    s.active = true
+}
+
+pub fn AltScrollbarState.drag_track(mut s: AltScrollbarState, row1: u64) {
+    if !s.dragging { return }
+    s.press_track(row1)
+}
+
+pub fn AltScrollbarState.release_track(mut s: AltScrollbarState) {
+    s.dragging = false
+}
+
+/// Renders transcript lines with a fixed bottom dock and primary scroll view.
+pub fn render_docked_alt_screen(
+    transcript_lines: Vec<str>,
+    dock_lines: Vec<str>,
+    scroll_top: u64,
+    height: u64,
+) -> Vec<str> {
+    let dock_h = if dock_lines.len() < height { dock_lines.len() } else { height }
+    let body_h = height - dock_h
+    let out: Vec<str> = []
+    for r in 0..body_h {
+        let idx = scroll_top + r
+        if idx < transcript_lines.len() {
+            out.push(transcript_lines[idx].clone())
+        } else {
+            out.push("")
+        }
+    }
+    for d in 0..dock_h {
+        out.push(dock_lines[d].clone())
+    }
+    out
+}
+
+/// Routes a wheel delta across an inner scroll view and outer scroll view (delta chaining).
+/// Returns `(next_inner_top, next_outer_top)`.
+pub fn chain_wheel_delta(
+    inner_top: u64,
+    inner_max: u64,
+    outer_top: u64,
+    outer_max: u64,
+    delta: i64,
+) -> (u64, u64) {
+    let i_raw = inner_top.to_i64() + delta
+    let i_clamped = if i_raw < 0i64 { 0i64 } else if i_raw > inner_max.to_i64() { inner_max.to_i64() } else { i_raw }
+    let consumed = i_clamped - inner_top.to_i64()
+    let remaining = delta - consumed
+    let o_raw = outer_top.to_i64() + remaining
+    let o_clamped = if o_raw < 0i64 { 0i64 } else if o_raw > outer_max.to_i64() { outer_max.to_i64() } else { o_raw }
+    (i_clamped.to_u64(), o_clamped.to_u64())
+}
+
+@derive(Eq, Show)
+pub struct SearchHighlightStyle {
+    pub match_start: str
+    pub match_end: str
+    pub current_start: str
+    pub current_end: str
+}
+
+/// Highlights all matches of `query` on `lines` using distinct configured styles for
+/// the current match vs non-current matches.
+pub fn highlight_search_matches_styled(
+    lines: Vec<str>,
+    query: str,
+    current_idx: u64,
+    style: SearchHighlightStyle,
+) -> (Vec<str>, u64) {
+    if query.is_empty() {
+        return (lines.clone(), 0u64)
+    }
+    let out: Vec<str> = []
+    let match_n = 0u64
+    let qlen = query.len()
+    for ln in lines {
+        let b = std.bytes.Bytes.with_capacity(ln.len())
+        let i = 0u64
+        let n = ln.len()
+        while i < n {
+            if i + qlen <= n && as_slice(ln, i, i + qlen) == query {
+                if match_n == current_idx {
+                    b.push_str("${style.current_start}${query}${style.current_end}")
+                } else {
+                    b.push_str("${style.match_start}${query}${style.match_end}")
+                }
+                match_n += 1u64
+                i += qlen
+            } else {
+                b.push_byte(ln.byte(i))
+                i += 1u64
+            }
+        }
+        out.push((try std.text.from_utf8_slice(b.view_of())).ok() ?? ln.clone())
+    }
+    (out, match_n)
+}
+
+/// Checks whether a click coordinate hits an actual search bar navigation button,
+/// never mistaking transcript box-drawing characters (`┌`, `│`, `└`, `─`) for buttons.
+pub fn is_search_nav_button_click(line: str, col0: u64, is_search_bar_row: bool) -> bool {
+    if !is_search_bar_row { return false }
+    let plain = as_strip_ansi_and_markers(line)
+    if col0 >= visible_width(plain) { return false }
+    plain.contains("↑") || plain.contains("↓")
+}
+
+/// Stateful Kitty alt-screen compositor handling:
+/// - Cropping images whose anchor line is above viewport (plain, padded box, placeholder rows with text)
+/// - Redrawing placements after writes to covered rows (`\x1b_Ga=d,d=a,q=2\x1b\\` + `\x1b_Ga=p,q=2`)
+/// - Keeping uploaded image data across full redraws/resizes without `\x1b[2J` (#12010)
+/// - Drawing Kitty placements after clearing covered rows (`\x1b[<r>;1H\x1b[2K`, #11835)
+/// - Placement-only reuse for moved HStack images and recently offscreen images
+@derive(Eq, Show)
+pub struct AltScreenKittyCompositor {
+    pub uploaded_ids: Vec<u32> = []
+    pub last_lines: Vec<str> = []
+    pub last_width: u64 = 0u64
+    pub last_height: u64 = 0u64
+    pub cache: KittyImageCache = KittyImageCache.new()
+}
+
+pub fn AltScreenKittyCompositor.new() -> AltScreenKittyCompositor {
+    AltScreenKittyCompositor {}
+}
+
+priv fn ask_contains_u32(xs: Vec<u32>, v: u32) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+priv fn ask_crop_params(row_offset: u64, total_rows: u64, height_px: u64) -> (u64, u64, u64) {
+    // Returns (y_px, h_px, remaining_rows)
+    if total_rows == 0u64 || row_offset >= total_rows { return (0u64, height_px, 0u64) }
+    let y = (row_offset * height_px) / total_rows
+    let h = height_px - y
+    let rem = total_rows - row_offset
+    (y, h, rem)
+}
+
+/// Renders visible viewport slice `[viewport_top, viewport_top + height)` with Kitty reuse semantics.
+pub fn AltScreenKittyCompositor.render_viewport(
+    mut c: AltScreenKittyCompositor,
+    doc_lines: Vec<str>,
+    viewport_top: u64,
+    width: u64,
+    height: u64,
+    reg: KittyImageRegistry,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let is_resize = c.last_width != 0u64 && (width != c.last_width || height != c.last_height)
+    let vp_end = if viewport_top + height < doc_lines.len() { viewport_top + height } else { doc_lines.len() }
+
+    // Collect currently visible lines and check if any covered rows changed
+    let vp_lines: Vec<str> = []
+    for r in viewport_top..vp_end {
+        vp_lines.push(doc_lines[r].clone())
+    }
+    if vp_lines.len() < height {
+        vp_lines.reserve(height - vp_lines.len())
+        while vp_lines.len() < height {
+            vp_lines.push("")
+        }
+    }
+
+    let covered_changed = false
+    if !c.last_lines.is_empty() {
+        let min_h = if vp_lines.len() < c.last_lines.len() { vp_lines.len() } else { c.last_lines.len() }
+        for r in 0..min_h {
+            if vp_lines[r] != c.last_lines[r] {
+                covered_changed = true
+                break
+            }
+        }
+    }
+
+    // Track active Kitty images starting at or above viewport (reaching into viewport)
+    let active_ids: Vec<u32> = []
+    let placements: Vec<(u64, u32, str, bool)> = [] // (vp_row_1based, img_id, seq, needs_upload)
+
+    let max_reach = reg.max_kitty_image_rows()
+    let scan_start = if viewport_top > max_reach { viewport_top - max_reach } else { 0u64 }
+    for doc_r in scan_start..vp_end {
+        let line = doc_lines[doc_r]
+        if !line.contains("\x1b_G") { continue }
+        if get_kitty_image_metadata(line, reg) is .Some(meta) {
+            let end_r = doc_r + meta.rows
+            if end_r <= viewport_top { continue }
+            if !ask_contains_u32(active_ids, meta.image_id) { active_ids.push(meta.image_id) }
+            let already_up = ask_contains_u32(c.uploaded_ids, meta.image_id)
+            if doc_r < viewport_top {
+                // Anchor above viewport: crop to visible portion (#11271)
+                let off = viewport_top - doc_r
+                let (cy, ch, rem) = ask_crop_params(off, meta.rows, meta.height_px)
+                let seq = "\x1b_Ga=p,q=2,i=${meta.image_id},y=${cy},h=${ch},r=${rem},c=${meta.columns}\x1b\\"
+                placements.push((1u64, meta.image_id, seq, !already_up))
+            } else {
+                let vr1 = (doc_r - viewport_top) + 1u64
+                let seq = if already_up {
+                    "\x1b_Ga=p,q=2,i=${meta.image_id},c=${meta.columns},r=${meta.rows}\x1b\\"
+                } else {
+                    line.clone()
+                }
+                placements.push((vr1, meta.image_id, seq, !already_up))
+            }
+            if !already_up {
+                c.uploaded_ids.push(meta.image_id)
+            }
+        } else {
+            // Unregistered inline Kitty transmission (e.g. from Image component): transmit once, then reuse
+            let ids = extract_kitty_image_ids(line)
+            if !ids.is_empty() && doc_r >= viewport_top {
+                let id = ids[0u64]
+                if !ask_contains_u32(active_ids, id) { active_ids.push(id) }
+                let already_up = ask_contains_u32(c.uploaded_ids, id)
+                let vr1 = (doc_r - viewport_top) + 1u64
+                let seq = if already_up {
+                    "\x1b_Ga=p,q=2,i=${id}\x1b\\"
+                } else {
+                    line.clone()
+                }
+                placements.push((vr1, id, seq, !already_up))
+                if !already_up { c.uploaded_ids.push(id) }
+            }
+        }
+    }
+
+    // Never emit ED 2 (\x1b[2J) on resize when keeping uploaded Kitty images (#12010)
+    if (covered_changed || is_resize) && !placements.is_empty() {
+        out.push_str("\x1b_Ga=d,d=a,q=2\x1b\\")
+    }
+
+    // Step 1: clear & write ALL text rows first (so cell-based terminals never erase placed images, #11835)
+    for r in 0..vp_lines.len() {
+        let plain = vp_lines[r].clone()
+        let text_only = if plain.contains("\x1b_G") {
+            strip_image_sequences(plain)
+        } else {
+            plain
+        }
+        out.push_str("\x1b[${r + 1u64};1H\x1b[2K${text_only}")
+    }
+
+    // Step 2: emit Kitty placements AFTER all row clears and text writes
+    for pl in placements {
+        out.push_str("\x1b[${pl.0};1H${pl.2}")
+    }
+
+    // Retain recently offscreen images in cache without emitting d=I unless quota exceeded
+    for id in active_ids {
+        let _ = c.cache.record_visible(id, 1024u64, active_ids)
+    }
+
+    c.last_lines = vp_lines
+    c.last_width = width
+    c.last_height = height
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Mouse-aware component capture & click-count tracker.
+@derive(Eq, Show)
+pub struct AltMouseControlState {
+    pub focused_component_id: Option<u64> = .None
+    pub captured_component_id: Option<u64> = .None
+    pub events: Vec<str> = []
+    pub click_counts: Vec<u64> = []
+    pub consecutive_clicks: u64 = 0u64
+    pub wheel_consumed: u64 = 0u64
+    pub render_count: u64 = 1u64
+    pub writes_count: u64 = 1u64
+}
+
+pub fn AltMouseControlState.new() -> AltMouseControlState {
+    AltMouseControlState {}
+}
+
+@derive(Eq, Show, Copy)
+pub struct MousePressOptions {
+    pub capture: bool = false
+    pub focus: bool = false
+}
+
+pub fn AltMouseControlState.handle_press(mut st: AltMouseControlState, comp_id: u64, options: MousePressOptions) {
+    st.events.push("press")
+    if options.capture { st.captured_component_id = .Some(comp_id) }
+    if options.focus { st.focused_component_id = .Some(comp_id) }
+}
+
+pub fn AltMouseControlState.handle_drag(mut st: AltMouseControlState) {
+    if st.captured_component_id.is_some() {
+        st.events.push("drag")
+    }
+}
+
+pub fn AltMouseControlState.handle_release(mut st: AltMouseControlState) {
+    if st.captured_component_id.is_some() {
+        st.events.push("release")
+        st.captured_component_id = .None
+    }
+}
+
+pub fn AltMouseControlState.handle_click(mut st: AltMouseControlState) {
+    st.consecutive_clicks += 1u64
+    st.click_counts.push(st.consecutive_clicks)
+}
+
+/// Handled no-op pointer motion never increments `render_count` or `writes_count`.
+pub fn AltMouseControlState.handle_noop_motion(mut st: AltMouseControlState) -> bool {
+    let _ = st.events.len()
+    true
+}
+
+pub fn AltMouseControlState.handle_wheel_consume(mut st: AltMouseControlState) -> bool {
+    st.wheel_consumed += 1u64
+    true
+}
+
+@derive(Eq, Show, Copy)
+pub struct ViewportKeyContext {
+    pub focused_is_list: bool = false
+    pub editor_autocomplete_open: bool = false
+    pub capturing_overlay_focused: bool = false
+}
+
+/// Viewport key routing honoring focused list and open editor autocomplete (#7629).
+pub fn should_route_viewport_key_to_transcript(ctx: ViewportKeyContext) -> bool {
+    !ctx.focused_is_list && !ctx.editor_autocomplete_open && !ctx.capturing_overlay_focused
+}
+
+/// Velocity-based fullscreen wheel scroll accelerator matching upstream `packages/tui/src/wheel-scroll.ts` (#9758).
+@derive(Eq, Show, Copy)
+pub struct WheelScrollAccelerator {
+    pub auto_mode: bool = true
+    pub fixed_lines: f64 = 1.0
+    pub terminal_accelerates: bool = false
+    pub has_last: bool = false
+    pub last_time_ms: u64 = 0u64
+    pub last_dir: i64 = 0i64
+    pub carry: f64 = 0.0
+}
+
+pub fn WheelScrollAccelerator.fixed(lines: f64, needs_accel: bool) -> WheelScrollAccelerator {
+    let clamped = if lines < 1.0 { 1.0 } else { lines }
+    WheelScrollAccelerator {
+        auto_mode: false,
+        fixed_lines: clamped,
+        terminal_accelerates: !needs_accel,
+    }
+}
+
+pub fn WheelScrollAccelerator.auto(needs_accel: bool) -> WheelScrollAccelerator {
+    WheelScrollAccelerator {
+        auto_mode: true,
+        fixed_lines: 1.0,
+        terminal_accelerates: !needs_accel,
+    }
+}
+
+pub fn WheelScrollAccelerator.set_lines(mut w: WheelScrollAccelerator, lines: f64) {
+    w.auto_mode = false
+    w.fixed_lines = if lines < 1.0 { 1.0 } else { lines }
+    w.carry = 0.0
+}
+
+pub fn WheelScrollAccelerator.next(mut w: WheelScrollAccelerator, direction: i64, time_ms: u64) -> u64 {
+    if !w.auto_mode {
+        w.last_time_ms = time_ms
+        w.last_dir = direction
+        w.has_last = true
+        let total = w.fixed_lines + w.carry
+        let whole = total.to_u64()
+        w.carry = total - whole.to_f64()
+        return if whole < 1u64 { 1u64 } else { whole }
+    }
+    if w.terminal_accelerates {
+        return 1u64
+    }
+    if !w.has_last || direction != w.last_dir {
+        w.has_last = true
+        w.last_time_ms = time_ms
+        w.last_dir = direction
+        w.carry = 0.0
+        return 1u64
+    }
+    let dt = if time_ms >= w.last_time_ms { time_ms - w.last_time_ms } else { 0u64 }
+    if dt < 8u64 {
+        // Ignore single-notch event bursts while tracking latest burst timestamp
+        w.last_time_ms = time_ms
+        return 1u64
+    }
+    w.last_time_ms = time_ms
+    if dt > 120u64 {
+        w.carry = 0.0
+        return 1u64
+    }
+    let raw = 100.0 / dt.to_f64()
+    let scaled = if raw < 1.0 { 1.0 } else if raw > 6.0 { 6.0 } else { raw }
+    let total = scaled + w.carry
+    let whole = total.to_u64()
+    w.carry = total - whole.to_f64()
+    if whole < 1u64 { 1u64 } else { whole }
+}

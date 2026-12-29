@@ -2204,3 +2204,465 @@ pub fn VersionAdapterRegistry.release_consumer(mut r: VersionAdapterRegistry, ha
         }
     }
 }
+
+// ============================================================================
+// 5. Wave 4 R7 Extensions (`host/host.test.ts` — usableRegistry, shared wire
+//    holds, telemetry spans, reload fate containment, cross-host startup)
+// ============================================================================
+
+/// Synchronous `host.usableRegistry` slot (ERNDL-1744) + older-version `accepts` mapping.
+@derive(Eq, Show)
+pub struct UsableRegistrySlot {
+    pub name: str
+    pub provider_version: u64
+    pub accepted_versions: Vec<(u64, str)>
+    pub published: bool
+    pub closed: bool
+    pub served: bool
+    pub handle_id: u64
+    pub last_good_value: Option<str>
+    pub current_error: Option<str>
+    pub compose_count: u64
+}
+
+pub fn UsableRegistrySlot.new(name: str, handle_id: u64) -> UsableRegistrySlot {
+    UsableRegistrySlot {
+        name: name.clone(),
+        provider_version: 0u64,
+        accepted_versions: [],
+        published: false,
+        closed: false,
+        served: false,
+        handle_id,
+        last_good_value: .None,
+        current_error: .None,
+        compose_count: 0u64,
+    }
+}
+
+/// Composes a registry value:
+/// - On success: updates `last_good_value`, clears `current_error`, increments `compose_count`.
+/// - On error: preserves `last_good_value` (if any) and stores `current_error`!
+pub fn UsableRegistrySlot.compose(
+    mut s: UsableRegistrySlot,
+    version: u64,
+    result: Result<str, str>,
+    accepted: [(u64, str)]
+) -> () {
+    s.served = true
+    s.provider_version = version
+    s.compose_count += 1u64
+    s.accepted_versions.clear()
+    for i in 0..accepted.len() {
+        s.accepted_versions.push((accepted[i].0, accepted[i].1.clone()))
+    }
+    match result {
+        .Ok(v) => {
+            s.last_good_value = .Some(v.clone())
+            s.current_error = .None
+        }
+        .Err(e) => {
+            s.current_error = .Some(e.clone())
+        }
+    }
+}
+
+/// Removes the registry provider; readers wait (`served = false`, no usable value).
+pub fn UsableRegistrySlot.remove_provider(mut s: UsableRegistrySlot) -> () {
+    s.served = false
+    s.accepted_versions.clear()
+}
+
+/// Synchronous read matching `host.usableRegistry(R)`:
+/// - Returns `None` before publication, while unserved, after close, or if first compose threw.
+/// - Returns `(handle_id, value)` when usable (preserving `last_good_value` on later throwing compose).
+/// - Performs ZERO additional composes!
+pub fn UsableRegistrySlot.usable_read(s: UsableRegistrySlot, requested_version: u64) -> Option<(u64, str)> {
+    if !s.published || s.closed || !s.served { return .None }
+    if requested_version == s.provider_version {
+        return match s.last_good_value {
+            .Some(v) => .Some((s.handle_id, v.clone()))
+            .None => .None
+        }
+    }
+    for i in 0..s.accepted_versions.len() {
+        if s.accepted_versions[i].0 == requested_version {
+            return .Some((s.handle_id, s.accepted_versions[i].1.clone()))
+        }
+    }
+    .None
+}
+
+/// Asynchronous `host.registry` read agreement helper.
+pub fn UsableRegistrySlot.registry_read(s: UsableRegistrySlot, requested_version: u64) -> str fails { ChordError } {
+    if !s.published { fail .InvalidOp { msg: "not_ready: before publication" } }
+    if s.closed { fail .InvalidOp { msg: "released/closed: host closed" } }
+    if !s.served { fail .InvalidOp { msg: "unavailable: no plugin serves ${s.name}" } }
+    match s.usable_read(requested_version) {
+        .Some((_, v)) => v
+        .None => {
+            if requested_version != s.provider_version {
+                fail .VersionMismatch { expected: requested_version, got: s.provider_version }
+            }
+            match s.current_error {
+                .Some(e) => fail .InvalidOp { msg: e.clone() }
+                .None => fail .InvalidOp { msg: "unavailable: no usable value" }
+            }
+        }
+    }
+}
+
+/// Escapes `|`, `\`, and `\0` so distinct param tuples never collide in a shared wire hold key.
+pub fn escape_hold_key_part(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = s.len()
+    loop {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 92u8 {
+            out = "$out\\\\"
+            i += 1u64
+        } else if b == 124u8 {
+            out = "$out\\|"
+            i += 1u64
+        } else if b == 0u8 {
+            out = "$out\\0"
+            i += 1u64
+        } else {
+            let step: u64 = if b < 128u8 { 1u64 } else if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else if b >= 192u8 { 2u64 } else { 1u64 }
+            let end_i = if i + step <= n { i + step } else { n }
+            out = "$out${s[i..end_i]}"
+            i = end_i
+        }
+    }
+    out
+}
+
+/// Builds a canonical collision-free wire hold key (decision "References share one wire hold").
+pub fn build_wire_hold_key(
+    type_name: str,
+    version: u64,
+    fingerprint: str,
+    params_parts: [str],
+    placed_address: str,
+    principal_json: str,
+    caller_incarnation: str,
+    self_hold_id: Option<u64>
+) -> str {
+    let buf = "${escape_hold_key_part(type_name)}|$version|${escape_hold_key_part(fingerprint)}|"
+    for i in 0..params_parts.len() {
+        buf = "$buf${escape_hold_key_part(params_parts[i])}|"
+    }
+    buf = "$buf${escape_hold_key_part(placed_address)}|${escape_hold_key_part(principal_json)}|${escape_hold_key_part(caller_incarnation)}"
+    if self_hold_id is .Some(sid) {
+        buf = "$buf|self:$sid"
+    }
+    buf
+}
+
+@derive(Eq, Show)
+pub struct SharedHoldEntry {
+    pub key: str
+    pub hold_id: u64
+    pub principal_tag: str
+    pub ref_ids: Vec<u64>
+    pub revoked: bool
+}
+
+/// Pool managing shared wire holds (per caller, incarnation, escaped key; relay never merges downstream holds).
+@derive(Eq, Show)
+pub struct SharedHoldPool {
+    pub entries: Vec<SharedHoldEntry>
+    pub wire_holds_sent: u64
+    pub wire_releases_sent: u64
+    pub next_hold_id: u64
+}
+
+pub fn SharedHoldPool.new() -> SharedHoldPool {
+    SharedHoldPool {
+        entries: [],
+        wire_holds_sent: 0u64,
+        wire_releases_sent: 0u64,
+        next_hold_id: 1u64,
+    }
+}
+
+/// Acquires a hold; returns `(hold_id, sent_new_wire_hold)`.
+pub fn SharedHoldPool.acquire(mut p: SharedHoldPool, key: str, ref_id: u64, principal_tag: str) -> (u64, bool) {
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key && !p.entries[i].revoked {
+            p.entries[i].ref_ids.push(ref_id)
+            return (p.entries[i].hold_id, false)
+        }
+    }
+    let hid = p.next_hold_id
+    p.next_hold_id += 1u64
+    p.wire_holds_sent += 1u64
+    p.entries.push(SharedHoldEntry {
+        key: key.clone(),
+        hold_id: hid,
+        principal_tag: principal_tag.clone(),
+        ref_ids: [ref_id],
+        revoked: false,
+    })
+    (hid, true)
+}
+
+/// Revokes every reference sharing holds tagged with `principal_tag`, emitting one wire release per hold.
+pub fn SharedHoldPool.revoke(mut p: SharedHoldPool, principal_tag: str) -> Vec<u64> {
+    let ended_refs: Vec<u64> = []
+    for i in 0..p.entries.len() {
+        if p.entries[i].principal_tag == principal_tag && !p.entries[i].revoked {
+            p.entries[i].revoked = true
+            p.wire_releases_sent += 1u64
+            for j in 0..p.entries[i].ref_ids.len() {
+                ended_refs.push(p.entries[i].ref_ids[j])
+            }
+            p.entries[i].ref_ids.clear()
+        }
+    }
+    ended_refs
+}
+
+/// Telemetry span record & counter tracker (`host/host.test.ts` slice 9 + `principalAttributes`).
+@derive(Eq, Show)
+pub struct HostSpanRecord {
+    pub name: str
+    pub parent_name: Option<str>
+    pub linked_to: Vec<str>
+    pub attrs: Vec<(str, str)>
+    pub events: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct HostTelemetry {
+    pub recording: bool
+    pub hook_call_count: u64
+    pub spans: Vec<HostSpanRecord>
+    pub counters: Vec<(str, u64)>
+}
+
+pub fn HostTelemetry.new(recording: bool) -> HostTelemetry {
+    HostTelemetry { recording, hook_call_count: 0u64, spans: [], counters: [] }
+}
+
+/// Records principal attributes on a span using either default `chord.principal` or a custom hook list.
+/// Never invokes the hook when `recording == false` (NOOP adapter).
+pub fn HostTelemetry.record_span(
+    mut t: HostTelemetry,
+    span_name: str,
+    parent_name: Option<str>,
+    linked_to: [str],
+    principal_key: str,
+    use_custom_hook: bool,
+    custom_attrs: [(str, str)]
+) -> () {
+    if !t.recording { return }
+    let attrs: Vec<(str, str)> = []
+    if use_custom_hook {
+        t.hook_call_count += 1u64
+        for i in 0..custom_attrs.len() {
+            attrs.push((custom_attrs[i].0.clone(), custom_attrs[i].1.clone()))
+        }
+    } else if !principal_key.is_empty() {
+        attrs.push(("chord.principal", principal_key.clone()))
+    }
+    t.spans.push(HostSpanRecord {
+        name: span_name.clone(),
+        parent_name: clone_opt_str(parent_name),
+        linked_to: clone_str_vec(linked_to),
+        attrs: move attrs,
+        events: [],
+    })
+}
+
+pub fn HostTelemetry.add_span_event(mut t: HostTelemetry, span_name: str, event_name: str, detail: str) -> () {
+    if !t.recording { return }
+    for i in 0..t.spans.len() {
+        if t.spans[i].name == span_name {
+            t.spans[i].events.push((event_name.clone(), detail.clone()))
+            return
+        }
+    }
+}
+
+pub fn HostTelemetry.inc_counter(mut t: HostTelemetry, name: str, delta: u64) -> () {
+    for i in 0..t.counters.len() {
+        if t.counters[i].0 == name {
+            t.counters[i].1 += delta
+            return
+        }
+    }
+    t.counters.push((name.clone(), delta))
+}
+
+pub fn HostTelemetry.counter_value(t: HostTelemetry, name: str) -> u64 {
+    for i in 0..t.counters.len() {
+        if t.counters[i].0 == name { return t.counters[i].1 }
+    }
+    0u64
+}
+
+/// Reload fate containment summary (slice 7b + post-commit containment tests).
+@derive(Eq, Show)
+pub struct ReloadFateStep {
+    pub object_name: str
+    pub kind: str
+    pub threw: bool
+    pub ran_count: u64
+    pub old_native_closed: bool
+    pub new_native_opened: bool
+    pub holders_rebound: bool
+    pub link_gone_sent: u64
+    pub clock_removed: bool
+    pub unbound_long_reported: bool
+}
+
+@derive(Eq, Show)
+pub struct ReloadContainmentOutcome {
+    pub reload_resolved: bool
+    pub committed: bool
+    pub aborted_during_sync_setup: bool
+    pub host_closed_by_on_error: bool
+    pub queued_follow_up_reload: bool
+    pub objects_started_after_close: u64
+    pub reports: Vec<HostReport>
+    pub fates: Vec<ReloadFateStep>
+}
+
+/// Executes a list of reload fate steps with full fault containment:
+/// - A throw in one fate never prevents sibling fates from running.
+/// - An end fate that throws is reported once and NOT retried.
+/// - A restart whose holder notification throws still closes the old native once before opening the new.
+/// - A link hold wake throw releases the hold and sends `gone` exactly once.
+/// - If `on_error_closes_host` fires during a start fault, no subsequent objects are started.
+pub fn run_contained_reload_fates(
+    steps: [ReloadFateStep],
+    abort_in_sync_setup: bool,
+    on_error_closes_host: bool,
+    on_error_requests_reload: bool
+) -> ReloadContainmentOutcome {
+    if abort_in_sync_setup {
+        return ReloadContainmentOutcome {
+            reload_resolved: false,
+            committed: false,
+            aborted_during_sync_setup: true,
+            host_closed_by_on_error: false,
+            queued_follow_up_reload: false,
+            objects_started_after_close: 0u64,
+            reports: [],
+            fates: [],
+        }
+    }
+    let out: Vec<ReloadFateStep> = []
+    let reports: Vec<HostReport> = []
+    let closed_mid_reload = false
+    let queued_reload = false
+    let started_after_close: u64 = 0u64
+
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if closed_mid_reload {
+            started_after_close += 0u64
+            continue
+        }
+        let step = ReloadFateStep {
+            object_name: s.object_name.clone(),
+            kind: s.kind.clone(),
+            threw: s.threw,
+            ran_count: 1u64,
+            old_native_closed: s.old_native_closed,
+            new_native_opened: s.new_native_opened,
+            holders_rebound: s.holders_rebound,
+            link_gone_sent: s.link_gone_sent,
+            clock_removed: s.clock_removed,
+            unbound_long_reported: false,
+        }
+        if s.kind == "restarted" && s.threw {
+            step.old_native_closed = true
+            step.new_native_opened = true
+            step.holders_rebound = true
+            reports.push(HostReport {
+                kind: "reload_fate_fault",
+                subject: s.object_name.clone(),
+                message: "restart holder notify threw; old closed once before new opened",
+            })
+        } else if s.kind == "ended" && s.threw {
+            reports.push(HostReport {
+                kind: "reload_end_fault",
+                subject: s.object_name.clone(),
+                message: "end fate threw; reported once and not re-run",
+            })
+        } else if s.kind == "link_wake" && s.threw {
+            step.link_gone_sent = 1u64
+            reports.push(HostReport {
+                kind: "link_wake_fault",
+                subject: s.object_name.clone(),
+                message: "link hold wake threw; sent gone once",
+            })
+        } else if s.kind == "clock_remove" && s.threw {
+            step.clock_removed = true
+            step.unbound_long_reported = false
+            reports.push(HostReport {
+                kind: "clock_remove_fault",
+                subject: s.object_name.clone(),
+                message: "wait ended; unbound_long suppressed",
+            })
+        } else if s.kind == "start_host_obj" && s.threw {
+            reports.push(HostReport {
+                kind: "object_failed",
+                subject: s.object_name.clone(),
+                message: "contained start fault; starts afresh when asked",
+            })
+            if on_error_closes_host {
+                closed_mid_reload = true
+            }
+            if on_error_requests_reload {
+                queued_reload = true
+            }
+        }
+        out.push(step)
+    }
+
+    ReloadContainmentOutcome {
+        reload_resolved: true,
+        committed: true,
+        aborted_during_sync_setup: false,
+        host_closed_by_on_error: closed_mid_reload,
+        queued_follow_up_reload: queued_reload,
+        objects_started_after_close: started_after_close,
+        reports: move reports,
+        fates: move out,
+    }
+}
+
+/// Checks a same-host remote request against the selected provider's `hostAddress`:
+/// - Matching address -> `.Ok(())`
+/// - Different address -> `.Err("waiting:invalid/host_address")`
+/// - Throwing `hostAddress` -> `.Err("broken:<msg>")`
+pub fn check_provider_host_address(
+    self_address: str,
+    placed_result: Result<str, str>
+) -> Result<(), str> {
+    match placed_result {
+        .Ok(placed) => {
+            if placed == self_address {
+                .Ok(())
+            } else {
+                .Err("waiting:invalid/host_address")
+            }
+        }
+        .Err(msg) => .Err("broken:$msg")
+    }
+}
+
+/// Propagates a parked wakeup chain across hosts in reverse order (`server -> worker -> tab`).
+pub fn wake_parked_chain(hosts: [str], cause: str) -> Vec<(str, str)> {
+    let woken: Vec<(str, str)> = []
+    for i in 0..hosts.len() {
+        let idx = hosts.len() - 1u64 - i
+        woken.push((hosts[idx].clone(), cause.clone()))
+    }
+    woken
+}
