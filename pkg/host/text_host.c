@@ -301,7 +301,7 @@ static BpSizedFont *bp_get_font(BpText *t, uint32_t slot, uint16_t size_milli) {
         ff = &t->faces[slot];
     }
     if (!ff->set) return NULL;
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * t->scale * 4.0f);
     uint32_t px_q4 = q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
@@ -696,7 +696,7 @@ uint32_t bp_text_shape_band(
             (_Float16)a,
         };
         const uint8_t *s = text_bytes + tr->byte_off;
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         bool wrapped = ((tr->align & BP_RUN_TRIM_CAP) == 0u) && tr->rect[3] > size_pt * 2.2f;
         uint32_t g_start = em.n;
         if (wrapped) bp_emit_wrapped(t, &em, f, fb, s, tr->byte_len, tr);
@@ -724,8 +724,8 @@ const uint8_t *bp_text_atlas(const BpText *t) {
 
 static uint16_t bp_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     return (uint16_t)(sm < 1 ? 1 : sm);
 }
 
