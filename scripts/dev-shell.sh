@@ -28,6 +28,17 @@ if [ -d /dev/dri ]; then
     DOCKER_ARGS+=(--group-add "$VIDEO_GID" --group-add "$RENDER_GID")
 fi
 
+# Mount host bun runtime (read-only) so Bun extension sidecar tests run inside container too.
+if [ -d /home/linuxbrew/.linuxbrew ]; then
+    DOCKER_ARGS+=(-v "/home/linuxbrew/.linuxbrew:/home/linuxbrew/.linuxbrew:ro")
+fi
+if [ -d "$HOME/.bun" ]; then
+    DOCKER_ARGS+=(-v "$HOME/.bun:/home/dev/.bun:ro")
+fi
+if command -v bun >/dev/null 2>&1; then
+    DOCKER_ARGS+=(-e "PI_BUN_BIN=$(readlink -f "$(command -v bun)")")
+fi
+
 # Allow mounting scratch reference dir when set
 if [ -n "${BLOODPIE_SCRATCH:-}" ] && [ -d "$BLOODPIE_SCRATCH" ]; then
     DOCKER_ARGS+=(-v "$BLOODPIE_SCRATCH:/scratch:ro")
