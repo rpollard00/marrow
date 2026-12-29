@@ -444,11 +444,79 @@ int32_t bp_roam_net_read(
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return -EAGAIN;
+            if (errno == ENOTSOCK) {
+                ssize_t rn = read(fd, buf, (size_t)cap);
+                if (rn < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) return -EAGAIN;
+                    return -errno;
+                }
+                *out_n = (uint64_t)rn;
+                return 0;
+            }
             return -errno;
         }
         *out_n = (uint64_t)n;
         return 0;
     }
+}
+
+int32_t bp_roam_net_read_posix_fd(
+    int32_t fd,
+    uint8_t *buf,
+    uint64_t cap,
+    int32_t timeout_ms,
+    uint64_t *out_n
+) {
+    if (out_n) *out_n = 0u;
+    if (fd < 0 || !buf || cap == 0u || !out_n) return -EINVAL;
+
+    uint64_t deadline = timeout_ms > 0 ? monotonic_ms_now() + (uint64_t)timeout_ms : 0u;
+    uint64_t total = 0u;
+
+    while (total < cap) {
+        if (timeout_ms > 0) {
+            uint64_t now = monotonic_ms_now();
+            if (now >= deadline) {
+                if (total > 0u) break;
+                return -ETIMEDOUT;
+            }
+            uint64_t rem = deadline - now;
+            int wait = rem > 600000u ? 600000 : (int)rem;
+            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+            int prc = poll(&pfd, 1u, wait);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            if (prc == 0) {
+                if (total > 0u) break;
+                return -ETIMEDOUT;
+            }
+        }
+
+        ssize_t n = read(fd, buf + total, (size_t)(cap - total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (total > 0u) break;
+                if (timeout_ms <= 0) return -EAGAIN;
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            break;
+        }
+        uint64_t prev = total;
+        total += (uint64_t)n;
+        if (memchr(buf + prev, '\n', (size_t)n) != nullptr) {
+            break;
+        }
+    }
+
+    *out_n = total;
+    return 0;
 }
 
 int32_t bp_roam_net_write_all(

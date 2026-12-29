@@ -45,6 +45,11 @@ priv linear struct ChordIpcSlot {
     session: ChordSession
 }
 
+priv struct RadiusStreamSlot {
+    stream_id: u64
+    session: ChordSession
+}
+
 pub linear struct RoamDaemon {
     pub data_dir: str
     pub home_dir: str
@@ -78,11 +83,17 @@ pub linear struct RoamDaemon {
     priv chord_listener: bloodpie.chord_ipc.ChordUnixListener
     priv http_clients: Vec<HttpClientSlot>
     priv chord_clients: Vec<ChordIpcSlot>
+    priv radius_streams: Vec<RadiusStreamSlot>
     priv active_chats: Vec<ActiveChatJob>
     priv active_threads: Vec<ActiveThreadJob>
     priv chat_job_ch: std.sync.Channel<ChatWorkerArgs>
     priv thread_job_ch: std.sync.Channel<ThreadWorkerArgs>
+    priv radius_in_ch: std.sync.Channel<RadiusInboundEvent>
+    priv radius_out_ch: std.sync.Channel<bloodpie.roam_radius.TunnelFrame>
     priv radius_state: RadiusTunnelState
+    priv dispatched_recovery_tasks: Set<u64>
+    priv last_recovery_poll_ms: i64
+    priv last_remote_sync_ms: i64
     priv next_link_id: u64
     priv sip_key: std.crypto.SipKey
 }
@@ -479,6 +490,8 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
 
     let chat_job_ch = std.sync.Channel.unbounded<ChatWorkerArgs>()
     let thread_job_ch = std.sync.Channel.unbounded<ThreadWorkerArgs>()
+    let radius_in_ch = std.sync.Channel.unbounded<RadiusInboundEvent>()
+    let radius_out_ch = std.sync.Channel.unbounded<bloodpie.roam_radius.TunnelFrame>()
     let radius_state = RadiusTunnelState.new()
 
     RoamDaemon {
@@ -514,11 +527,17 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         chord_listener: move chord_listener,
         http_clients: [],
         chord_clients: Vec.new_linear<ChordIpcSlot>(),
+        radius_streams: [],
         active_chats: Vec.new_linear<ActiveChatJob>(),
         active_threads: Vec.new_linear<ActiveThreadJob>(),
         chat_job_ch: move chat_job_ch,
         thread_job_ch: move thread_job_ch,
+        radius_in_ch: move radius_in_ch,
+        radius_out_ch: move radius_out_ch,
         radius_state: move radius_state,
+        dispatched_recovery_tasks: Set.new<u64>(),
+        last_recovery_poll_ms: 0,
+        last_remote_sync_ms: 0,
         next_link_id: 1u64,
         sip_key,
     }
@@ -632,6 +651,8 @@ priv fn handle_ws_buffer(
 ) -> bool
     needs {
         RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
         bloodpie.sqlite_wal.SqlSys,
         bloodpie.pi_sys.PiSysFfi,
         bloodpie.pi_ai.LlmTransport,
@@ -769,6 +790,8 @@ priv fn handle_http_client_event(
 ) -> bool
     needs {
         RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
         bloodpie.sqlite_wal.SqlSys,
         bloodpie.pi_sys.PiSysFfi,
         bloodpie.pi_ai.LlmTransport,
@@ -971,6 +994,19 @@ priv fn handle_chord_ipc_slot_readable(
                     let rframe = dispatch.replies[i].frame.clone()
                     if (try slot.conn.send(.ChordFrame { frame: move rframe })).is_err() { return false }
                 }
+                if dispatch.replay_widgets_to_holder {
+                    for wi in 0..widget_reg.surfaces.len() {
+                        let s = widget_reg.surfaces[wi]
+                        if s.dup_fd >= 0 {
+                            let _ = (try slot.conn.send(.WidgetAttach {
+                                widget_id: s.widget_id.clone(),
+                                width: s.width,
+                                height: s.height,
+                                memfd_fd: s.dup_fd,
+                            })).ok()
+                        }
+                    }
+                }
                 record_dispatch_effects(mut fx, lid, false, dispatch)
             }
             .WidgetAttach { widget_id, width, height, memfd_fd } => {
@@ -995,7 +1031,7 @@ priv fn handle_chord_ipc_slot_readable(
                         }
                         fx.broadcasts.push((.Some(slot.session.link_id), ContractBroadcast {
                             contract_type: "widgets",
-                            ops_json: widget_reg.snapshot_json(),
+                            ops_json: widget_reg.snapshot_json_live(),
                         }))
                         if (try slot.conn.send(.WidgetReady { widget_id: wid, seq })).is_err() { return false }
                     }
@@ -1033,6 +1069,18 @@ priv fn send_envelope_to_link(
     for j in 0..d.chord_clients.len() {
         if d.chord_clients[j].session.link_id == link_id {
             let _ = (try d.chord_clients[j].conn.send(.ChordFrame { frame: env.frame.clone() })).ok()
+            return
+        }
+    }
+    for k in 0..d.radius_streams.len() {
+        if d.radius_streams[k].session.link_id == link_id {
+            if (try bloodpie.roam_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                let b64 = bloodpie.pi_threads.base64_encode(raw.view_of())
+                let _ = d.radius_out_ch.try_send(.Data {
+                    stream_id: d.radius_streams[k].stream_id,
+                    payload_base64: b64,
+                })
+            }
             return
         }
     }
@@ -1097,6 +1145,36 @@ priv fn broadcast_contract_update(
                     fresh: [],
                 }
                 let _ = (try d.chord_clients[j].conn.send(.ChordFrame { frame: .State { holds: [st] } })).ok()
+            }
+        }
+    }
+
+    // 3. Broadcast to matching Radius relay virtual streams
+    for k in 0..d.radius_streams.len() {
+        if exclude_link_id == .Some(d.radius_streams[k].session.link_id) { continue }
+        let holds_len = d.radius_streams[k].session.holds.len()
+        for hi in 0..holds_len {
+            if contract_matches(d.radius_streams[k].session.holds[hi].contract_type, contract_type) {
+                let st = bloodpie.roam_chord.StateEntry {
+                    hold: d.radius_streams[k].session.holds[hi].hold_id,
+                    members: [
+                        bloodpie.roam_chord.MemberOps {
+                            member: 0u64,
+                            ops: bloodpie.roam_chord.Part.from_str(ops_json, true),
+                        },
+                    ],
+                    failed: [],
+                    retired: [],
+                    fresh: [],
+                }
+                let env = bloodpie.roam_chord.WireEnvelope.plain(.State { holds: [st] })
+                if (try bloodpie.roam_chord.encode_wire_envelope(env)) is .Ok(raw) {
+                    let b64 = bloodpie.pi_threads.base64_encode(raw.view_of())
+                    let _ = d.radius_out_ch.try_send(.Data {
+                        stream_id: d.radius_streams[k].stream_id,
+                        payload_base64: b64,
+                    })
+                }
             }
         }
     }
@@ -1228,6 +1306,37 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
     }
 }
 
+priv fn format_server_sock_chat_answer(res: ChatSendResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("kind", "answer")
+        w.field_object("value") { mut w =>
+            w.field_bool("ok", true)
+            w.field_u64("conversationId", res.conversation_id)
+            w.field_str("thingId", res.thing_id)
+            w.field_u64("taskId", res.task_id)
+            w.field_str("assistantText", res.assistant_text)
+            w.field_u64("toolCallsRun", res.tool_calls_run)
+            w.field_u64("turns", res.turns.to_u64())
+            w.field_u64("commitSeq", res.commit_seq)
+        }
+    }
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+priv fn format_server_sock_chat_error(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("kind", "error")
+        w.field_str("error", "chat.send failed: $msg")
+    }
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
 priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
     needs {
         RoamNetFfi,
@@ -1247,31 +1356,35 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         .Delta { event } => {
                             if !job.aborted_notified {
                                 let live_json = encode_live_delta_json(event)
-                                let live_st = bloodpie.roam_chord.StateEntry {
-                                    hold: job.hold_id,
-                                    members: [
-                                        bloodpie.roam_chord.MemberOps {
-                                            member: 0u64,
-                                            ops: bloodpie.roam_chord.Part.from_str(live_json.clone(), true),
-                                        },
-                                    ],
-                                    failed: [],
-                                    retired: [],
-                                    fresh: [],
+                                if job.server_sock_fd < 0 && job.link_id > 0u64 {
+                                    let live_st = bloodpie.roam_chord.StateEntry {
+                                        hold: job.hold_id,
+                                        members: [
+                                            bloodpie.roam_chord.MemberOps {
+                                                member: 0u64,
+                                                ops: bloodpie.roam_chord.Part.from_str(live_json.clone(), true),
+                                            },
+                                        ],
+                                        failed: [],
+                                        retired: [],
+                                        fresh: [],
+                                    }
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .State { holds: [live_st] })
+                                    )
+                                    broadcast_contract_update(mut d, "chat", live_json, .Some(job.link_id))
+                                } else {
+                                    broadcast_contract_update(mut d, "chat", live_json, .None)
                                 }
-                                send_envelope_to_link(
-                                    mut d,
-                                    job.link_id,
-                                    wrap_envelope(job.origin, .State { holds: [live_st] })
-                                )
-                                broadcast_contract_update(mut d, "chat", live_json, .Some(job.link_id))
                             }
                             continue()
                         }
                         .Completed { result } => {
                             finished = true
                             if !job.aborted_notified {
-                                let thing_delta_json = match try upsert_conversation_thing(
+                                let (actual_tid, thing_delta_json) = match try upsert_conversation_thing(
                                     mut d.chord_store,
                                     job.req.place_id,
                                     job.req.principal,
@@ -1281,43 +1394,66 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                     result.assistant_text,
                                     now_ms
                                 ) {
-                                    .Ok(dj) => dj
-                                    .Err(_) => "[]"
+                                    .Ok(pair) => pair
+                                    .Err(_) => (result.thing_id.clone(), "[]")
                                 }
-                                let thing_st = bloodpie.roam_chord.StateEntry {
-                                    hold: job.hold_id,
-                                    members: [
-                                        bloodpie.roam_chord.MemberOps {
-                                            member: 0u64,
-                                            ops: bloodpie.roam_chord.Part.from_str(thing_delta_json.clone(), true),
-                                        },
-                                    ],
-                                    failed: [],
-                                    retired: [],
-                                    fresh: [],
+                                let final_res = ChatSendResult {
+                                    conversation_id: result.conversation_id,
+                                    thing_id: actual_tid,
+                                    task_id: result.task_id,
+                                    assistant_text: result.assistant_text.clone(),
+                                    tool_calls_run: result.tool_calls_run,
+                                    turns: result.turns,
+                                    commit_seq: result.commit_seq,
+                                    thing_delta_wire_json: thing_delta_json.clone(),
+                                    live_deltas: result.live_deltas.clone(),
                                 }
-                                send_envelope_to_link(
-                                    mut d,
-                                    job.link_id,
-                                    wrap_envelope(job.origin, .State { holds: [thing_st] })
-                                )
-                                broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id))
-                                broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id))
-                                let res_json = encode_chat_send_result_json(result)
-                                send_envelope_to_link(
-                                    mut d,
-                                    job.link_id,
-                                    wrap_envelope(
-                                        job.origin,
-                                        .Result {
-                                            call_id: job.call_id,
-                                            payload: .Some(bloodpie.roam_chord.Payload {
-                                                body: bloodpie.roam_chord.Part.from_str(res_json, true),
-                                                segments: [],
-                                            }),
-                                        }
+                                if job.server_sock_fd >= 0 {
+                                    let ans_line = format_server_sock_chat_answer(final_res)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                } else if job.link_id > 0u64 {
+                                    let thing_st = bloodpie.roam_chord.StateEntry {
+                                        hold: job.hold_id,
+                                        members: [
+                                            bloodpie.roam_chord.MemberOps {
+                                                member: 0u64,
+                                                ops: bloodpie.roam_chord.Part.from_str(thing_delta_json.clone(), true),
+                                            },
+                                        ],
+                                        failed: [],
+                                        retired: [],
+                                        fresh: [],
+                                    }
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .State { holds: [thing_st] })
                                     )
-                                )
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id))
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id))
+                                    let res_json = encode_chat_send_result_json(final_res)
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(
+                                            job.origin,
+                                            .Result {
+                                                call_id: job.call_id,
+                                                payload: .Some(bloodpie.roam_chord.Payload {
+                                                    body: bloodpie.roam_chord.Part.from_str(res_json, true),
+                                                    segments: [],
+                                                }),
+                                            }
+                                        )
+                                    )
+                                } else {
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                }
                             }
                             break
                         }
@@ -1325,22 +1461,36 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                             finished = true
                             if !job.aborted_notified {
                                 job.aborted_notified = true
-                                send_envelope_to_link(
-                                    mut d,
-                                    job.link_id,
-                                    wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("aborted", reason) })
-                                )
+                                if job.server_sock_fd >= 0 {
+                                    let err_line = format_server_sock_chat_error(reason)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                } else if job.link_id > 0u64 {
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("aborted", reason) })
+                                    )
+                                }
                             }
                             break
                         }
                         .Failed { error } => {
                             finished = true
                             if !job.aborted_notified {
-                                send_envelope_to_link(
-                                    mut d,
-                                    job.link_id,
-                                    wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("provider_error", error) })
-                                )
+                                if job.server_sock_fd >= 0 {
+                                    let err_line = format_server_sock_chat_error(error)
+                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(job.server_sock_fd)
+                                    job.server_sock_fd = -1
+                                } else if job.link_id > 0u64 {
+                                    send_envelope_to_link(
+                                        mut d,
+                                        job.link_id,
+                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("provider_error", error) })
+                                    )
+                                }
                             }
                             break
                         }
@@ -1492,6 +1642,44 @@ priv fn pump_queued_thread_mailbox(mut d: RoamDaemon, now_ms: i64) -> ()
         let _ = (try d.thread_orch.store.mark_mailbox_delivered(msg.id)).ok()
         let _ = (try d.thread_orch.store.update_thread_state(tr.id.clone(), .Running, .Working, now_ms)).ok()
 
+        // Reconstruct full chronological conversation history from persisted `pi_thread_messages`
+        // so follow-up turns preserve all prior user & assistant turns!
+        let history: Vec<bloodpie.pi_ai.Message> = []
+        let last_user_text = ""
+        let last_was_user = false
+        if (try d.thread_orch.store.read_messages(tr.id.clone(), .Messages, .None, .None, 500u64)) is .Ok(persisted) {
+            for mi in 0..persisted.len() {
+                let pm = persisted[mi]
+                if pm.role == "user" {
+                    history.push(.User {
+                        msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: pm.content.clone() }] },
+                    })
+                    last_user_text = pm.content.clone()
+                    last_was_user = true
+                } else if pm.role == "assistant" {
+                    let asst_model = match tr.target.model {
+                        .Some(m) => m.clone()
+                        .None => d.agent_config.model_id.clone()
+                    }
+                    history.push(.Assistant {
+                        msg: bloodpie.pi_ai.AssistantMessage {
+                            content: [.Text { text: pm.content.clone(), text_signature: .None }],
+                            api: d.agent_config.api,
+                            provider: d.agent_config.provider.clone(),
+                            model: asst_model,
+                            stop_reason: .Stop,
+                        },
+                    })
+                    last_was_user = false
+                }
+            }
+        }
+        if !last_was_user || last_user_text != msg.content {
+            history.push(.User {
+                msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: msg.content.clone() }] },
+            })
+        }
+
         let eff_cfg = d.agent_config.clone()
         if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
             eff_cfg.mcp_servers = d.mcp_servers.clone()
@@ -1503,6 +1691,7 @@ priv fn pump_queued_thread_mailbox(mut d: RoamDaemon, now_ms: i64) -> ()
             tr.target.driver_kind.clone(),
             tr.target.model.clone(),
             msg.content.clone(),
+            history,
             eff_cfg,
             d.mcp_servers.clone(),
             d.wake_write_fd
@@ -1514,6 +1703,279 @@ priv fn pump_queued_thread_mailbox(mut d: RoamDaemon, now_ms: i64) -> ()
     if spawned_any {
         let tsnap = snapshot_threads_json(d.thread_orch)
         broadcast_contract_update(mut d, "threads", tsnap, .None)
+    }
+}
+
+priv fn pump_remote_thread_mirrors(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    if d.last_remote_sync_ms > 0 && now_ms - d.last_remote_sync_ms < 200 {
+        return
+    }
+    d.last_remote_sync_ms = now_ms
+    let threads = match try d.thread_orch.list_threads(.None, 100u64) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    let any_changed = false
+    for i in 0..threads.len() {
+        let tr = threads[i]
+        if tr.environment_id is .Some(rem_env) && !rem_env.raw.is_empty() && rem_env.raw != d.environment_id {
+            if !tr.status.is_terminal() && (tr.status != .Idle || tr.work_state == .Working) {
+                if (try d.thread_orch.sync_remote_thread_mirror(tr.id.clone())).ok() == .Some(true) {
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if any_changed {
+        let tsnap = snapshot_threads_json(d.thread_orch)
+        broadcast_contract_update(mut d, "threads", tsnap, .None)
+    }
+}
+
+priv fn extract_meta_str_field(meta_json: str, field: str) -> Option<str> {
+    if meta_json.trim().is_empty() { return .None }
+    let bytes = std.bytes.of_str(meta_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = bloodpie.core.decode_json_str(f) ?? return .None
+    if ds.text.trim().is_empty() { return .None }
+    .Some(ds.text)
+}
+
+/// Actively re-dispatches any crash-recovered `Pending` durable `Generation` tasks onto the
+/// background chat worker pool so interrupted turns retry and complete after `roamd` restart.
+priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi
+    }
+{
+    if d.last_recovery_poll_ms > 0 && now_ms - d.last_recovery_poll_ms < 300 {
+        return
+    }
+    d.last_recovery_poll_ms = now_ms
+
+    let pending_reqs: Vec<(u64, ChatSendRequest)> = []
+    let snap_res = try {
+        provide { bloodpie.durable_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
+            bloodpie.durable_store.DurableStore.snapshot()?
+        }
+    }
+    let .Ok(snap) = snap_res else { return }
+
+    snap.tasks.for_each { _, t =>
+        if t.state == .Pending && !d.dispatched_recovery_tasks.contains(t.id.raw) {
+            if t.kind is .Generation { model_id, .. } {
+                let place_id = bloodpie.roam_things.DEFAULT_HOME_PLACE_ID
+                let thing_id = "conv-${t.conversation_id.raw}"
+                if snap.conversations.lookup(t.conversation_id) is .Some(conv) {
+                    if extract_meta_str_field(conv.meta_json, "placeId") is .Some(pid) {
+                        place_id = pid
+                    }
+                    if extract_meta_str_field(conv.meta_json, "thingId") is .Some(tid) {
+                        thing_id = tid
+                    }
+                }
+                let last_prompt = ""
+                let best_entry_id: u64 = 0u64
+                snap.entries.for_each { _, ent =>
+                    if ent.conversation_id == t.conversation_id && ent.kind == "user_message" && ent.id.raw >= best_entry_id {
+                        if extract_meta_str_field(ent.payload_json, "text") is .Some(txt) {
+                            last_prompt = txt
+                            best_entry_id = ent.id.raw
+                        }
+                    }
+                }
+                if last_prompt.is_empty() {
+                    last_prompt = "Continue"
+                }
+                let safe_tid = sanitize_chat_thing_id(d.chord_store, .Some(thing_id))
+                let model_opt: Option<str> = if model_id.trim().is_empty() { .None } else { .Some(model_id.clone()) }
+                pending_reqs.push((
+                    t.id.raw,
+                    ChatSendRequest {
+                        conversation_id: .Some(t.conversation_id.raw),
+                        thing_id: safe_tid,
+                        place_id,
+                        prompt: last_prompt,
+                        model: model_opt,
+                        principal: "owner",
+                        resume_task_id: .Some(t.id.raw),
+                        resume_attempt: t.attempt,
+                    }
+                ))
+            }
+        }
+    }
+
+    for i in 0..pending_reqs.len() {
+        let (task_raw, req) = pending_reqs[i].clone()
+        let cwd = resolve_chat_cwd(d.chord_store, req.place_id)
+        let eff_cfg = d.agent_config.clone()
+        if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+            eff_cfg.mcp_servers = d.mcp_servers.clone()
+        }
+        if (try enqueue_chat_job(
+            d.chat_job_ch,
+            0u64,
+            0u64,
+            .None,
+            0u64,
+            false,
+            req,
+            eff_cfg,
+            cwd,
+            d.db_path,
+            d.coordinator,
+            now_ms,
+            d.wake_write_fd,
+            -1
+        )) is .Ok(job) {
+            let _ = d.dispatched_recovery_tasks.insert(task_raw)
+            d.active_chats.push_linear(move job)
+        }
+    }
+}
+
+priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, now_ms: i64) -> ()
+    needs {
+        RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+{
+    loop () {
+        let ev = match d.radius_in_ch.try_recv() {
+            .Ok(e) => e
+            .Err(_) => return
+        }
+        let RadiusInboundEvent { kind, reply_sink } = move ev
+        let out_frames: Vec<bloodpie.roam_radius.TunnelFrame> = []
+
+        match kind {
+            .OpenStream { stream_id, principal_user_id, role } => {
+                // Evict any stale slot with the same stream_id first.
+                let old_streams = std.mem.replace(mut d.radius_streams, [])
+                old_streams.drain_with { move slot =>
+                    if slot.stream_id == stream_id {
+                        for hi in 0..slot.session.holds.len() {
+                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
+                        }
+                    } else {
+                        d.radius_streams.push(move slot)
+                    }
+                }
+
+                let eff_principal = if principal_user_id.trim().is_empty() { "owner" } else { principal_user_id.trim().clone() }
+                let low_role = ascii_lower_str(role.trim())
+                if low_role == "owner" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Owner)
+                } else if low_role == "member" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Member)
+                } else if low_role == "viewer" {
+                    let _ = d.admission.set_role(eff_principal.clone(), .Viewer)
+                }
+
+                let relay_origin = match d.radius_config {
+                    .Some(rcfg) => rcfg.gateway_url.clone()
+                    .None => "https://radius.local"
+                }
+                let lid = d.next_link_id
+                d.next_link_id += 1u64
+                if (try ChordSession.new(lid, eff_principal.clone(), .RadiusEdge { relay_origin, provider: "radius", subject: eff_principal })) is .Ok(sess) {
+                    d.radius_streams.push(RadiusStreamSlot { stream_id, session: move sess })
+                }
+            }
+            .Data { stream_id, wire_bytes } => {
+                if (try bloodpie.roam_chord.decode_wire_envelope(wire_bytes.view_of())) is .Ok(wire_env) {
+                    for i in 0..d.radius_streams.len() {
+                        if d.radius_streams[i].stream_id == stream_id {
+                            let lid = d.radius_streams[i].session.link_id
+                            let dispatch = handle_chord_wire_envelope(
+                                mut d.radius_streams[i].session,
+                                wire_env,
+                                d.incarnation,
+                                mut d.chord_store,
+                                d.db_path,
+                                mut d.coordinator,
+                                mut d.wake_daemon,
+                                mut d.thread_orch,
+                                d.home_dir,
+                                d.data_dir,
+                                mut d.mcp_servers,
+                                mut d.agent_config,
+                                mut d.widget_registry,
+                                mut d.admission,
+                                now_ms
+                            )
+                            for ri in 0..dispatch.replies.len() {
+                                if (try bloodpie.roam_chord.encode_wire_envelope(dispatch.replies[ri])) is .Ok(raw) {
+                                    let b64 = bloodpie.pi_threads.base64_encode(raw.view_of())
+                                    out_frames.push(.Data { stream_id, payload_base64: b64 })
+                                }
+                            }
+                            record_dispatch_effects(mut fx, lid, false, dispatch)
+                            break
+                        }
+                    }
+                }
+            }
+            .CloseStream { stream_id, reason: _ } => {
+                let old_streams = std.mem.replace(mut d.radius_streams, [])
+                old_streams.drain_with { move slot =>
+                    if slot.stream_id == stream_id {
+                        for hi in 0..slot.session.holds.len() {
+                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
+                        }
+                    } else {
+                        d.radius_streams.push(move slot)
+                    }
+                }
+            }
+            .Disconnected => {
+                for i in 0..d.radius_streams.len() {
+                    for hi in 0..d.radius_streams[i].session.holds.len() {
+                        d.admission.evaluator.arena.remove(d.radius_streams[i].session.holds[hi].sub_id)
+                    }
+                }
+                d.radius_streams.clear()
+            }
+        }
+
+        match move reply_sink {
+            .Some(sink) => {
+                let _ = sink.send(move out_frames)
+                std.sync.Sink.release(move sink)
+            }
+            .None => {}
+        }
+        continue()
     }
 }
 
@@ -1565,10 +2027,16 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
         let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.wake_daemon, mut d.coordinator, now_tick)).ok()
     }
 
-    // Drain any already-queued background chat/thread events & launch pending thread mailbox work
+    // Drain any already-queued background chat/thread/radius events, launch pending thread
+    // mailbox work, re-dispatch crash-recovered durable generations, and sync remote mirrors.
+    let pre_fx = PendingClientEffects.new()
+    drain_radius_inbound(mut d, mut pre_fx, now_tick)
+    apply_client_effects(mut d, pre_fx, now_tick)
     drain_active_chats(mut d, now_tick)
     drain_active_threads(mut d, now_tick)
     pump_queued_thread_mailbox(mut d, now_tick)
+    pump_pending_durable_generations(mut d, now_tick)
+    pump_remote_thread_mirrors(mut d, now_tick)
 
     let http_count = d.http_clients.len()
     let chord_count = d.chord_clients.len()
@@ -1601,9 +2069,12 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 
     let now_ms = RoamNetFfi.wall_ms()
 
-    // 0. Drain background worker wake pipe and flush ready chat/thread events immediately
+    // 0. Drain background worker wake pipe and flush ready chat/thread/radius events immediately
     if (revents[3] & POLL_EVENT_READ) != 0u32 {
         RoamNetFfi.wake_drain(d.wake_read_fd)
+        let wake_fx = PendingClientEffects.new()
+        drain_radius_inbound(mut d, mut wake_fx, now_ms)
+        apply_client_effects(mut d, wake_fx, now_ms)
         drain_active_chats(mut d, now_ms)
         drain_active_threads(mut d, now_ms)
     }
@@ -1647,8 +2118,44 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                             d.port,
                             d.pid,
                             radius_live,
-                            now_ms
+                            now_ms,
+                            true
                         )
+                        if resp.start_chat is .Some(chat_req) {
+                            let cwd = resolve_chat_cwd(d.chord_store, chat_req.place_id)
+                            let eff_cfg = d.agent_config.clone()
+                            if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
+                                eff_cfg.mcp_servers = d.mcp_servers.clone()
+                            }
+                            match try enqueue_chat_job(
+                                d.chat_job_ch,
+                                0u64,
+                                0u64,
+                                .None,
+                                0u64,
+                                false,
+                                chat_req,
+                                eff_cfg,
+                                cwd,
+                                d.db_path,
+                                d.coordinator,
+                                now_ms,
+                                d.wake_write_fd,
+                                cfd
+                            ) {
+                                .Ok(job) => {
+                                    d.active_chats.push_linear(move job)
+                                    // `cfd` is now owned by `job.server_sock_fd` until turn completes!
+                                    continue()
+                                }
+                                .Err(e) => {
+                                    let err_line = format_server_sock_chat_error("$e")
+                                    let _ = write_socket_all(cfd, std.bytes.of_str(err_line).view_of(), 2000)
+                                    RoamNetFfi.close(cfd)
+                                    continue()
+                                }
+                            }
+                        }
                         let _ = write_socket_all(cfd, std.bytes.of_str(resp.json_line).view_of(), 2000)
                         for bi in 0..resp.broadcasts.len() {
                             broadcast_contract_update(
@@ -1811,6 +2318,9 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
     let radius_cfg_opt = d.radius_config.clone()
     let chat_ch = d.chat_job_ch
     let thread_ch = d.thread_job_ch
+    let r_in_ch = d.radius_in_ch
+    let r_out_ch = d.radius_out_ch
+    let r_wake_fd = d.wake_write_fd
     let r_stop = std.sync.Shared.share(d.radius_state.stop_flag)
     let r_conn = std.sync.Shared.share(d.radius_state.connected_flag)
     let r_att = std.sync.Shared.share(d.radius_state.attempts)
@@ -1823,7 +2333,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
         let tw2 = fork { run_thread_worker_loop(thread_ch) }
         let rw = fork {
             if radius_cfg_opt is .Some(rcfg) && rcfg.enabled {
-                run_radius_tunnel_loop(rcfg, r_stop, r_conn, r_att, r_cancel)
+                run_radius_tunnel_loop(rcfg, r_stop, r_conn, r_att, r_cancel, r_in_ch, r_out_ch, r_wake_fd)
             }
         }
 
@@ -1831,6 +2341,14 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
 
         // Signal all background workers to stop and join cleanly before returning.
         d.radius_state.request_stop()
+        std.sync.Channel.close(d.radius_in_ch)
+        loop () {
+            match d.radius_in_ch.try_recv() {
+                .Ok(ev) => RadiusInboundEvent.discard(move ev)
+                .Err(_) => break
+            }
+            continue()
+        }
         for ci in 0..d.active_chats.len() {
             d.active_chats[ci].request_abort()
         }
@@ -1895,11 +2413,17 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         chord_listener,
         http_clients,
         chord_clients,
+        radius_streams: _,
         active_chats,
         active_threads,
         chat_job_ch,
         thread_job_ch,
+        radius_in_ch,
+        radius_out_ch,
         radius_state,
+        dispatched_recovery_tasks: _,
+        last_recovery_poll_ms: _,
+        last_remote_sync_ms: _,
         next_link_id: _,
         sip_key: _,
     } = move d
@@ -1909,6 +2433,10 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
 
     radius_state.request_stop()
     RadiusTunnelState.close(move radius_state)
+    std.sync.Channel.close_drain(move radius_in_ch) { move item =>
+        RadiusInboundEvent.discard(move item)
+    }
+    std.sync.Channel.release(move radius_out_ch)
     std.sync.Channel.close_drain(move chat_job_ch) { move item =>
         ChatWorkerArgs.discard(move item)
     }

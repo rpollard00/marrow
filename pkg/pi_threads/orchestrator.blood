@@ -168,7 +168,8 @@ priv fn resolve_worktree_dest(base_workspace: str, branch: str, explicit_dest: O
     "${base_workspace}-wt-${clean_branch}-${thread_id}"
 }
 
-/// Launches a new top-level thread (idempotent on `client_request_id`, supports `.Worktree` isolation).
+/// Launches a new top-level thread (idempotent on `client_request_id`, supports `.Worktree` isolation,
+/// and forwards to a linked remote environment over HTTP federation when `target.environment_id` is remote).
 pub fn ThreadOrchestrator.launch_thread(
     mut orch: ThreadOrchestrator,
     req: LaunchThreadRequest
@@ -177,7 +178,11 @@ pub fn ThreadOrchestrator.launch_thread(
         bloodpie.sqlite_wal.SqlSys,
         bloodpie.pi_sys.PiSysFfi,
         std.sys.Process,
-        std.sys.Clock
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
     }
     fails { ThreadError }
 {
@@ -193,6 +198,98 @@ pub fn ThreadOrchestrator.launch_thread(
         fail .InvalidInput { detail: "workspace_dir must be non-empty" }
     }
 
+    let now = now_unix_ms()
+    let has_prompt = match req.initial_prompt {
+        .Some(p) => !p.trim().is_empty()
+        .None => false
+    }
+    let clean_title = if req.title.trim().is_empty() { "Untitled thread" } else { req.title.trim().clone() }
+
+    // Remote environment forwarding when `target.environment_id` targets a linked peer `roamd`.
+    if req.target.environment_id is .Some(rem_env_id_str) && !rem_env_id_str.is_empty() && rem_env_id_str != orch.local_environment_id {
+        let env_id = EnvironmentId.new(rem_env_id_str.clone())
+        let .Some(env_link) = orch.store.get_environment(env_id.clone())? else {
+            fail .NotFound { entity: "environment", id: rem_env_id_str.clone() }
+        }
+        if req.access_level.rank() > env_link.access_level.rank() {
+            fail .AccessDenied { detail: "remote launch exceeds linked environment access level" }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("title", clean_title)
+            w.field_str("driver_kind", req.target.driver_kind)
+            w.field_str("access_level", req.access_level.as_str())
+            if req.target.model is .Some(m) && !m.is_empty() {
+                w.field_str("model", m)
+            }
+            if req.target.effort is .Some(ef) && !ef.is_empty() {
+                w.field_str("effort", ef)
+            }
+            if req.initial_prompt is .Some(p) && !p.trim().is_empty() {
+                w.field_str("initial_prompt", p)
+            }
+            if req.client_request_id is .Some(cid) && !cid.is_empty() {
+                w.field_str("client_request_id", cid)
+            }
+            if req.isolation is .Worktree { branch, base_ref } {
+                w.field_str("isolation", "worktree")
+                w.field_str("branch", branch)
+                if base_ref is .Some(br) && !br.is_empty() {
+                    w.field_str("base_ref", br)
+                }
+            }
+        }
+        let remote_resp = remote_thread_launch(env_link, w.finish())?
+        let remote_tid_str = match extract_json_str_opt(remote_resp, "thread_id") {
+            .Some(rt) if !rt.is_empty() => rt
+            _ => generate_id("thr")?
+        }
+        let remote_ws = match extract_json_str_opt(remote_resp, "workspace_dir") {
+            .Some(rws) if !rws.is_empty() => rws
+            _ => req.workspace_dir.clone()
+        }
+        let mirror_status: ThreadStatus = if has_prompt {
+            .Running
+        } else {
+            match extract_json_str_opt(remote_resp, "status") {
+                .Some(st) => ThreadStatus.parse(st)
+                .None => .Idle
+            }
+        }
+        let mirror_work: WorkState = if has_prompt {
+            .Working
+        } else {
+            match extract_json_str_opt(remote_resp, "work_state") {
+                .Some(ws) => WorkState.parse(ws)
+                .None => .Idle
+            }
+        }
+        let remote_tid = ThreadId.new(remote_tid_str)
+        let rec = ThreadRecord {
+            id: remote_tid.clone(),
+            parent_thread_id: .None,
+            environment_id: .Some(env_id),
+            title: clean_title,
+            status: mirror_status,
+            work_state: mirror_work,
+            workspace_dir: remote_ws,
+            isolation: req.isolation.clone(),
+            target: req.target.clone(),
+            access_level: req.access_level,
+            client_request_id: req.client_request_id.clone(),
+            handed_off_to_env: .None,
+            handed_off_thread_id: .None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }
+        orch.store.insert_thread(rec.clone())?
+        if req.initial_prompt is .Some(p) && !p.trim().is_empty() {
+            let _ = orch.store.append_message(remote_tid.clone(), "user", "message", p, .None, .None, now)?
+            record_signal(mut orch, thread_signal_key(remote_tid), "{\"event\":\"remote_thread_launched\"}")
+        }
+        return rec
+    }
+
     let tid_str = generate_id("thr")?
     let tid = ThreadId.new(tid_str.clone())
     let actual_workspace = match req.isolation {
@@ -203,11 +300,6 @@ pub fn ThreadOrchestrator.launch_thread(
         }
     }
 
-    let now = now_unix_ms()
-    let has_prompt = match req.initial_prompt {
-        .Some(p) => !p.trim().is_empty()
-        .None => false
-    }
     // Without an attached active worker process, newly launched threads start Queued (if prompted)
     // or Idle (if empty) rather than falsely claiming Running/Working.
     let status: ThreadStatus = if has_prompt { .Queued } else { .Idle }
@@ -220,7 +312,7 @@ pub fn ThreadOrchestrator.launch_thread(
         id: tid.clone(),
         parent_thread_id: .None,
         environment_id: env_id,
-        title: if req.title.trim().is_empty() { "Untitled thread" } else { req.title.trim().clone() },
+        title: clean_title,
         status,
         work_state,
         workspace_dir: actual_workspace,
@@ -505,19 +597,45 @@ pub fn ThreadOrchestrator.send_message(
         let .Some(env_link) = orch.store.get_environment(EnvironmentId.new(env_str.clone()))? else {
             fail .NotFound { entity: "environment", id: env_str.clone() }
         }
+        let remote_tid = match orch.store.find_task_by_child_thread(req.target_thread_id.clone())? {
+            .Some(task) => match task.remote_thread_id {
+                .Some(rt) if !rt.is_empty() => rt
+                _ => req.target_thread_id.raw.clone()
+            }
+            .None => req.target_thread_id.raw.clone()
+        }
         let resp = remote_thread_send(
             env_link,
-            req.target_thread_id.raw.clone(),
+            remote_tid,
             req.mode,
             req.message,
             req.client_request_id.clone()
         )?
+        let now = now_unix_ms()
+        let msg_pos: i64 = -1
+        if orch.store.get_thread(req.target_thread_id.clone())? is .Some(_) {
+            let sender_str: Option<str> = match req.sender_thread_id {
+                .Some(sid) => .Some(sid.raw.clone())
+                .None => .None
+            }
+            let m = orch.store.append_message(
+                req.target_thread_id.clone(),
+                "user",
+                "message",
+                req.message,
+                sender_str,
+                req.client_request_id.clone(),
+                now
+            )?
+            msg_pos = m.position
+            orch.store.update_thread_state(req.target_thread_id.clone(), .Running, .Working, now)?
+        }
         return SendMessageResult {
             thread_id: req.target_thread_id.raw.clone(),
             effective_mode: req.mode.as_str(),
             thread_status: "remote",
             mailbox_id: 0,
-            message_position: -1,
+            message_position: msg_pos,
             wake_signal_key: thread_signal_key(req.target_thread_id),
             remote_response: .Some(resp),
         }
@@ -528,6 +646,52 @@ pub fn ThreadOrchestrator.send_message(
     }
     if thread.status == .HandedOff {
         fail .Conflict { detail: "thread ${thread.id.raw} was handed off and is read-only here" }
+    }
+
+    // If this local record mirrors a thread hosted on a linked remote environment,
+    // transparently forward the send over HTTP federation and update the local mirror!
+    if thread.environment_id is .Some(rem_env_id) && !rem_env_id.raw.is_empty() && rem_env_id.raw != orch.local_environment_id {
+        let .Some(env_link) = orch.store.get_environment(rem_env_id.clone())? else {
+            fail .NotFound { entity: "environment", id: rem_env_id.raw.clone() }
+        }
+        let remote_tid = match orch.store.find_task_by_child_thread(thread.id.clone())? {
+            .Some(task) => match task.remote_thread_id {
+                .Some(rt) if !rt.is_empty() => rt
+                _ => thread.id.raw.clone()
+            }
+            .None => thread.id.raw.clone()
+        }
+        let resp = remote_thread_send(
+            env_link,
+            remote_tid,
+            req.mode,
+            req.message,
+            req.client_request_id.clone()
+        )?
+        let now = now_unix_ms()
+        let sender_str: Option<str> = match req.sender_thread_id {
+            .Some(sid) => .Some(sid.raw.clone())
+            .None => .None
+        }
+        let msg = orch.store.append_message(
+            req.target_thread_id.clone(),
+            "user",
+            "message",
+            req.message,
+            sender_str,
+            req.client_request_id.clone(),
+            now
+        )?
+        orch.store.update_thread_state(req.target_thread_id.clone(), .Running, .Working, now)?
+        return SendMessageResult {
+            thread_id: req.target_thread_id.raw.clone(),
+            effective_mode: req.mode.as_str(),
+            thread_status: "running",
+            mailbox_id: 0,
+            message_position: msg.position,
+            wake_signal_key: thread_signal_key(req.target_thread_id),
+            remote_response: .Some(resp),
+        }
     }
 
     let now = now_unix_ms()
@@ -667,6 +831,15 @@ pub fn ThreadOrchestrator.read_thread(
         }
     }
 
+    let .Some(pre_thread) = orch.store.get_thread(req.thread_id.clone())? else {
+        fail .NotFound { entity: "thread", id: req.thread_id.raw.clone() }
+    }
+    // Actively pull fresh remote state & messages for mirrored remote threads before returning.
+    if pre_thread.environment_id is .Some(rem_env) && !rem_env.raw.is_empty() && rem_env.raw != orch.local_environment_id {
+        if !pre_thread.status.is_terminal() {
+            let _ = (try orch.sync_remote_thread_mirror(req.thread_id.clone())).ok()
+        }
+    }
     let .Some(thread) = orch.store.get_thread(req.thread_id.clone())? else {
         fail .NotFound { entity: "thread", id: req.thread_id.raw.clone() }
     }
@@ -723,14 +896,124 @@ pub fn ThreadOrchestrator.list_threads(
     }
 }
 
-/// Reads a delegated task's status; if a final result is available, marks it delivered.
+/// Pulls the latest state & messages for a mirrored remote thread from its linked peer `roamd`,
+/// updating the local mirror thread, any associated `DelegatedTaskRecord`, and parent `work_state`.
+/// Returns `true` if local mirror state or messages changed.
+pub fn ThreadOrchestrator.sync_remote_thread_mirror(
+    mut orch: ThreadOrchestrator,
+    local_thread_id: ThreadId
+) -> bool
+    needs {
+        bloodpie.sqlite_wal.SqlSys,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+    fails { ThreadError }
+{
+    let .Some(tr) = orch.store.get_thread(local_thread_id.clone())? else {
+        return false
+    }
+    let .Some(rem_env_id) = tr.environment_id else {
+        return false
+    }
+    if rem_env_id.raw.is_empty() || rem_env_id.raw == orch.local_environment_id {
+        return false
+    }
+    let .Some(env_link) = orch.store.get_environment(rem_env_id.clone())? else {
+        return false
+    }
+    let task_opt = orch.store.find_task_by_child_thread(local_thread_id.clone())?
+    let remote_tid: str = match task_opt {
+        .Some(t) => match t.remote_thread_id {
+            .Some(rt) if !rt.is_empty() => rt
+            _ => local_thread_id.raw.clone()
+        }
+        .None => local_thread_id.raw.clone()
+    }
+
+    let raw_page = remote_thread_read(env_link, remote_tid, .Messages, .None, .None, 200u64)?
+    let remote_page = match try std.json.decode<ReadThreadPage>(raw_page) {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+
+    let now = now_unix_ms()
+    let changed = false
+
+    // Sync any new messages from peer B (append messages beyond our current local count).
+    let local_msgs = orch.store.read_messages(local_thread_id.clone(), .Messages, .None, .None, 500u64)?
+    let last_assistant_reply = ""
+    for i in 0..remote_page.messages.len() {
+        let rm = remote_page.messages[i]
+        if rm.role == "assistant" && !rm.content.is_empty() {
+            last_assistant_reply = rm.content.clone()
+        }
+        if i >= local_msgs.len() {
+            let _ = orch.store.append_message(
+                local_thread_id,
+                rm.role,
+                rm.kind,
+                rm.content,
+                rm.sender_thread_id,
+                .None,
+                rm.created_at_ms
+            )?
+            changed = true
+        }
+    }
+
+    let r_status = remote_page.thread.status
+    let r_work = remote_page.thread.work_state
+    if r_status != tr.status || r_work != tr.work_state {
+        orch.store.update_thread_state(local_thread_id.clone(), r_status, r_work, now)?
+        changed = true
+    }
+
+    if task_opt is .Some(task) && !task.status.is_terminal() {
+        if r_status == .Failed {
+            let err_summary = if !last_assistant_reply.is_empty() { last_assistant_reply.clone() } else { "Remote thread failed" }
+            orch.store.update_task_result(task.task_id.clone(), .Failed, .ResultAvailable, .Some(err_summary), now)?
+            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
+            changed = true
+        } else if r_status == .Cancelled {
+            orch.store.update_task_result(task.task_id.clone(), .Cancelled, .Cancelled, .Some("Cancelled remotely"), now)?
+            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
+            changed = true
+        } else if r_status == .Completed || (r_status == .Idle && (r_work == .ResultAvailable || !last_assistant_reply.is_empty())) {
+            let sum_opt: Option<str> = if last_assistant_reply.is_empty() { .None } else { .Some(last_assistant_reply.clone()) }
+            orch.store.update_task_result(task.task_id.clone(), .Completed, .ResultAvailable, sum_opt, now)?
+            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Reads a delegated task's status; for active remote tasks syncs peer state first,
+/// and if a final result is available, marks it delivered.
 pub fn ThreadOrchestrator.task_status(
     mut orch: ThreadOrchestrator,
     task_id: TaskId
 ) -> DelegatedTaskRecord
-    needs { bloodpie.sqlite_wal.SqlSys, std.sys.Clock }
+    needs {
+        bloodpie.sqlite_wal.SqlSys,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
     fails { ThreadError }
 {
+    let .Some(initial_task) = orch.store.get_task(task_id.clone())? else {
+        fail .NotFound { entity: "task", id: task_id.raw.clone() }
+    }
+    if initial_task.remote_environment_id.is_some() && !initial_task.status.is_terminal() {
+        let _ = (try orch.sync_remote_thread_mirror(initial_task.child_thread_id.clone())).ok()
+    }
     let .Some(task) = orch.store.get_task(task_id.clone())? else {
         fail .NotFound { entity: "task", id: task_id.raw.clone() }
     }
@@ -771,8 +1054,8 @@ pub fn ThreadOrchestrator.cancel_task(
         target_threads.push(desc[i].id.clone())
     }
 
-    // Cancel root task if not already terminal with a delivered result.
-    if root_task.status != .Completed {
+    // Cancel root task ONLY if not already terminal (never overwrite Completed/Failed/HandedOff!).
+    if !root_task.status.is_terminal() {
         orch.store.update_task_result(
             root_task.task_id.clone(),
             .Cancelled,
