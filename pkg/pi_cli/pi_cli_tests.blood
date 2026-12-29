@@ -1,0 +1,521 @@
+/// Comprehensive unit and integration tests for `bloodpie.pi_cli`:
+/// - CLI flag parsing (all flags, `=` syntax, defaults, and error cases)
+/// - `--mode json` `partial`-stripped `SessionEvent` NDJSON serialization
+/// - End-to-end `--mode rpc` JSONL protocol dispatch against `ScriptedTransport`
+/// - `models.json` + `auth.json` + env var auto-resolution (and zero secret leakage)
+/// - `LocalToolRunnerAdapter` <-> `LocalToolExecutor` production wiring
+namespace bloodpie.pi_cli
+
+priv layer MockCliToolRunner: bloodpie.pi_core.ToolRunner {
+    fn execute(name: str, args_json: str) -> bloodpie.pi_core.ToolDispatchResult {
+        bloodpie.pi_core.ToolDispatchResult {
+            content: [.Text { text: "tool-ok:$name:$args_json" }],
+            is_error: false,
+        }
+    }
+}
+
+priv fn test_json_cursor_fstr(raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let fv = (try cur.opt_field(key)).ok() ?? .None
+    let .Some(c) = fv else { return .None }
+    let ds = bloodpie.core.decode_json_str(c) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn test_json_cursor_fbool(raw: str, key: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let fv = (try cur.opt_field(key)).ok() ?? .None
+    let .Some(c) = fv else { return .None }
+    (try c.as_bool()).ok()
+}
+
+priv fn test_model(provider: str, id: str) -> bloodpie.pi_ai.Model {
+    bloodpie.pi_ai.Model {
+        id: id.clone(),
+        name: id.clone(),
+        api: .OpenAiCompletions,
+        provider: provider.clone(),
+        base_url: "https://example.invalid/v1",
+        reasoning: true,
+        supports_images: true,
+        context_window: 128_000u64,
+        max_tokens: 8_192u64,
+    }
+}
+
+test "parse_cli_args parses all flags, eq syntax, defaults, and rejects invalid inputs" {
+    // 1. Empty args -> TUI mode by default
+    let .Ok(empty) = try parse_cli_args([]) else { assert false; return }
+    assert empty.mode == .Tui
+    assert !empty.mode_explicit
+    assert empty.driver == .Native
+    assert empty.tools == .Default
+    assert empty.thinking == .Off
+    assert empty.prompt is .None
+
+    // 2. Print mode with -p + full option set
+    let .Ok(full) = try parse_cli_args([
+        "-p", "summarize repo",
+        "--mode=json",
+        "--driver", "claude",
+        "--provider", "anthropic",
+        "--model=claude-sonnet-4",
+        "--api", "anthropic-messages",
+        "--base-url", "https://api.anthropic.com/v1",
+        "--api-key", "sk-test-secret",
+        "--session", "/tmp/demo.jsonl",
+        "--no-session",
+        "--thinking", "xhigh",
+        "--system", "Be terse",
+        "--cwd", "/tmp",
+        "--tools", "all",
+    ]) else { assert false; return }
+    assert full.print_mode
+    assert full.prompt == .Some("summarize repo")
+    assert full.mode == .Json
+    assert full.mode_explicit
+    assert full.driver == .Claude
+    assert full.provider == .Some("anthropic")
+    assert full.model == .Some("claude-sonnet-4")
+    assert full.api == .Some(.AnthropicMessages)
+    assert full.base_url == .Some("https://api.anthropic.com/v1")
+    assert full.api_key == .Some("sk-test-secret")
+    assert full.session_path == .Some("/tmp/demo.jsonl")
+    assert full.no_session
+    assert full.thinking == .XHigh
+    assert full.system_prompt == .Some("Be terse")
+    assert full.cwd == .Some("/tmp")
+    assert full.tools == .All
+    assert full.tools.to_tool_defs().len() == 7u64
+
+    // 3. Positional prompt defaults to text mode; -- separates flag-like text
+    let .Ok(pos) = try parse_cli_args(["--tools", "none", "--", "--not-a-flag", "hello"]) else {
+        assert false
+        return
+    }
+    assert pos.mode == .Text
+    assert pos.prompt == .Some("--not-a-flag hello")
+    assert pos.tools == .None
+    assert pos.tools.to_tool_defs().is_empty()
+
+    // 4. --version and --help
+    let .Ok(ver) = try parse_cli_args(["--version"]) else { assert false; return }
+    assert ver.show_version
+    let .Ok(hlp) = try parse_cli_args(["-h"]) else { assert false; return }
+    assert hlp.show_help
+
+    // 5. Error cases
+    assert (try parse_cli_args(["--unknown-flag"])) is .Err(.UnknownFlag { flag: "--unknown-flag" })
+    assert (try parse_cli_args(["--mode"])) is .Err(.MissingValue { flag: "--mode" })
+    assert (try parse_cli_args(["--mode", "xml"])) is .Err(.InvalidValue { flag: "--mode", .. })
+    assert (try parse_cli_args(["--driver", "invalid"])) is .Err(.InvalidValue { flag: "--driver", .. })
+    assert (try parse_cli_args(["--thinking", "turbo"])) is .Err(.InvalidValue { flag: "--thinking", .. })
+    assert (try parse_cli_args(["--tools", "weird"])) is .Err(.InvalidValue { flag: "--tools", .. })
+    assert (try parse_cli_args(["--api", "not-an-api"])) is .Err(.InvalidValue { flag: "--api", .. })
+}
+
+test "mode json strips partial from streaming SessionEvents and serializes valid NDJSON" {
+    let partial_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [.Text { text: "secret-partial-snapshot" }],
+        api: .AnthropicMessages,
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        stop_reason: .Stop,
+    }
+    let start_line = encode_session_event_json(.MessageUpdate {
+        event: .Start { partial: partial_msg },
+    })
+    assert test_json_cursor_fstr(start_line, "type") == .Some("message_update")
+    assert !start_line.contains("\"partial\"")
+    assert !start_line.contains("secret-partial-snapshot")
+    assert start_line.contains("\"type\":\"start\"")
+
+    let delta_line = encode_session_event_json(.MessageUpdate {
+        event: .TextDelta { content_index: 0u64, delta: "hello" },
+    })
+    assert !delta_line.contains("\"partial\"")
+    assert delta_line.contains("\"type\":\"text_delta\"")
+    assert delta_line.contains("\"delta\":\"hello\"")
+
+    let tool_end_line = encode_session_event_json(.ToolExecutionEnd {
+        tool_call_id: "tc_1",
+        tool_name: "read",
+        result: bloodpie.pi_core.ToolDispatchResult {
+            content: [.Text { text: "contents" }],
+            is_error: false,
+        },
+    })
+    assert test_json_cursor_fstr(tool_end_line, "type") == .Some("tool_execution_end")
+    assert test_json_cursor_fstr(tool_end_line, "toolCallId") == .Some("tc_1")
+    assert test_json_cursor_fbool(tool_end_line, "isError") == .Some(false)
+}
+
+test "end-to-end mode rpc JSONL protocol against ScriptedTransport covers all core commands" {
+    let m = test_model("test-prov", "test-model-1")
+    let turn1_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [
+            .ToolCall { id: "call_1", name: "ls", arguments_json: "{}" },
+        ],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .ToolUse,
+        usage: bloodpie.pi_ai.Usage {
+            input: 100u64,
+            output: 20u64,
+            total_tokens: 120u64,
+            cost: bloodpie.pi_ai.Cost { total: 0.002 },
+        },
+    }
+    let turn2_msg = bloodpie.pi_ai.AssistantMessage {
+        content: [.Text { text: "All done from scripted RPC!" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+        usage: bloodpie.pi_ai.Usage {
+            input: 150u64,
+            output: 30u64,
+            total_tokens: 180u64,
+            cost: bloodpie.pi_ai.Cost { total: 0.003 },
+        },
+    }
+
+    let scripted = std.sync.Shared.new_mutex(bloodpie.pi_ai.ScriptedResponses {
+        turns: [
+            [
+                .Start { partial: bloodpie.pi_ai.AssistantMessage { content: [.Text { text: "MUST_BE_STRIPPED" }] } },
+                .ToolCallStart { content_index: 0u64, id: "call_1", name: "ls" },
+                .ToolCallEnd { content_index: 0u64, id: "call_1", name: "ls", arguments_json: "{}" },
+                .Done { reason: .ToolUse, message: turn1_msg },
+            ],
+            [
+                .Start { partial: bloodpie.pi_ai.AssistantMessage {} },
+                .TextDelta { content_index: 0u64, delta: "All done from scripted RPC!" },
+                .Done { reason: .Stop, message: turn2_msg },
+            ],
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    let catalog = bloodpie.pi_ai.ModelsCatalog {
+        providers: [
+            bloodpie.pi_ai.ProviderConfig {
+                name: "alt-prov",
+                base_url: "https://alt.invalid/v1",
+                api: .AnthropicMessages,
+                models: [
+                    bloodpie.pi_ai.Model {
+                        id: "alt-model-2",
+                        name: "Alt Model 2",
+                        api: .AnthropicMessages,
+                        provider: "alt-prov",
+                        base_url: "https://alt.invalid/v1",
+                    },
+                ],
+            },
+        ],
+    }
+
+    provide { std.sys.Host, bloodpie.pi_ai.ScriptedTransport(scripted), MockCliToolRunner } {
+        let ts = "2026-12-29T01:00:00Z"
+        let store = bloodpie.pi_core.SessionStore.in_memory("sess-rpc-1", "/tmp", ts)
+        let cfg = bloodpie.pi_core.EngineConfig {
+            model: m,
+            api_key: .Some("SUPER_SECRET_KEY_NEVER_LEAK"),
+            thinking: .Off,
+        }
+        let eng = bloodpie.pi_core.SessionEngine.new(cfg, store)
+        let rpc = RpcSession.new(eng, catalog, [], "/tmp", true)
+
+        // 1. get_state (must succeed and NEVER leak api_key)
+        let r1 = rpc.handle_line("{\"id\":\"1\",\"type\":\"get_state\"}", ts)
+        assert r1.len() == 1u64
+        assert test_json_cursor_fstr(r1[0], "id") == .Some("1")
+        assert test_json_cursor_fstr(r1[0], "type") == .Some("response")
+        assert test_json_cursor_fstr(r1[0], "command") == .Some("get_state")
+        assert test_json_cursor_fbool(r1[0], "success") == .Some(true)
+        assert r1[0].contains("\"thinkingLevel\":\"off\"")
+        assert r1[0].contains("\"sessionId\":\"sess-rpc-1\"")
+        assert !r1[0].contains("SUPER_SECRET_KEY_NEVER_LEAK")
+
+        // 2. set_thinking_level (valid + invalid)
+        let r2 = rpc.handle_line("{\"id\":\"2\",\"type\":\"set_thinking_level\",\"level\":\"high\"}", ts)
+        assert r2.len() == 1u64
+        assert test_json_cursor_fbool(r2[0], "success") == .Some(true)
+        assert r2[0].contains("\"thinkingLevel\":\"high\"")
+        assert rpc.engine.config.thinking == .High
+
+        let r2_bad = rpc.handle_line("{\"id\":\"2b\",\"type\":\"set_thinking_level\",\"level\":\"bogus\"}", ts)
+        assert test_json_cursor_fbool(r2_bad[0], "success") == .Some(false)
+
+        // 3. set_session_name + set_model
+        let r_name = rpc.handle_line("{\"id\":\"3\",\"type\":\"set_session_name\",\"name\":\"Sprint 1\"}", ts)
+        assert test_json_cursor_fbool(r_name[0], "success") == .Some(true)
+        assert rpc.session_name == .Some("Sprint 1")
+
+        let r_mod = rpc.handle_line("{\"id\":\"4\",\"type\":\"set_model\",\"provider\":\"alt-prov\",\"modelId\":\"alt-model-2\"}", ts)
+        assert test_json_cursor_fbool(r_mod[0], "success") == .Some(true)
+        assert rpc.engine.config.model.id == "alt-model-2"
+        assert rpc.engine.config.model.api == .AnthropicMessages
+
+        // 4. steer / follow_up / clear_queue / abort
+        let r_st = rpc.handle_line("{\"id\":\"5a\",\"type\":\"steer\",\"message\":\"stay focused\"}", ts)
+        assert test_json_cursor_fbool(r_st[0], "success") == .Some(true)
+        let r_fu = rpc.handle_line("{\"id\":\"5b\",\"type\":\"follow_up\",\"message\":\"wrap up\"}", ts)
+        assert test_json_cursor_fbool(r_fu[0], "success") == .Some(true)
+        let r_cq = rpc.handle_line("{\"id\":\"5c\",\"type\":\"clear_queue\"}", ts)
+        assert test_json_cursor_fbool(r_cq[0], "success") == .Some(true)
+        assert r_cq[0].contains("stay focused")
+        assert r_cq[0].contains("wrap up")
+        let r_ab = rpc.handle_line("{\"id\":\"5d\",\"type\":\"abort\"}", ts)
+        assert test_json_cursor_fbool(r_ab[0], "success") == .Some(true)
+
+        // 5. prompt (2 scripted turns: tool call -> final answer; verify partial stripped)
+        let r_prompt = rpc.handle_line("{\"id\":\"6\",\"type\":\"prompt\",\"message\":\"list files\"}", ts)
+        assert r_prompt.len() >= 5u64
+        let saw_tool_end = false
+        for line in r_prompt {
+            assert !line.contains("MUST_BE_STRIPPED")
+            assert !line.contains("\"partial\"")
+            if line.contains("\"type\":\"tool_execution_end\"") {
+                saw_tool_end = true
+            }
+        }
+        assert saw_tool_end
+        let last_resp = r_prompt[r_prompt.len() - 1u64]
+        assert test_json_cursor_fstr(last_resp, "id") == .Some("6")
+        assert test_json_cursor_fstr(last_resp, "command") == .Some("prompt")
+        assert test_json_cursor_fbool(last_resp, "success") == .Some(true)
+
+        // 6. get_messages
+        let r_msgs = rpc.handle_line("{\"id\":\"7\",\"type\":\"get_messages\"}", ts)
+        assert r_msgs.len() == 1u64
+        assert test_json_cursor_fbool(r_msgs[0], "success") == .Some(true)
+        assert r_msgs[0].contains("list files")
+        assert r_msgs[0].contains("tool-ok:ls:{}")
+        assert r_msgs[0].contains("All done from scripted RPC!")
+
+        // 7. get_last_assistant_text
+        let r_last = rpc.handle_line("{\"id\":\"8\",\"type\":\"get_last_assistant_text\"}", ts)
+        assert test_json_cursor_fbool(r_last[0], "success") == .Some(true)
+        assert r_last[0].contains("All done from scripted RPC!")
+
+        // 8. get_session_stats
+        let r_stats = rpc.handle_line("{\"id\":\"9\",\"type\":\"get_session_stats\"}", ts)
+        assert test_json_cursor_fbool(r_stats[0], "success") == .Some(true)
+        assert r_stats[0].contains("\"userMessages\":1")
+        assert r_stats[0].contains("\"assistantMessages\":2")
+        assert r_stats[0].contains("\"toolCalls\":1")
+        assert r_stats[0].contains("\"toolResults\":1")
+        assert r_stats[0].contains("\"total\":300")
+
+        // 9. get_entries + fork
+        let r_ents = rpc.handle_line("{\"id\":\"10\",\"type\":\"get_entries\"}", ts)
+        assert test_json_cursor_fbool(r_ents[0], "success") == .Some(true)
+        assert r_ents[0].contains("\"entries\":[")
+        let first_id = rpc.engine.store.entries[0].id.clone()
+        let r_fork_bad = rpc.handle_line("{\"id\":\"10b\",\"type\":\"fork\",\"entryId\":\"nonexistent\"}", ts)
+        assert test_json_cursor_fbool(r_fork_bad[0], "success") == .Some(false)
+        let r_fork = rpc.handle_line("{\"id\":\"10c\",\"type\":\"fork\",\"entryId\":\"$first_id\"}", ts)
+        assert test_json_cursor_fbool(r_fork[0], "success") == .Some(true)
+        assert rpc.engine.store.leaf_id == .Some(first_id)
+
+        // Restore leaf to end before compact
+        let tail_id = rpc.engine.store.entries[rpc.engine.store.entries.len() - 1u64].id.clone()
+        let _ = rpc.handle_line("{\"id\":\"10d\",\"type\":\"fork\",\"entryId\":\"$tail_id\"}", ts)
+
+        // 10. compact
+        let r_comp = rpc.handle_line("{\"id\":\"11\",\"type\":\"compact\",\"keepTail\":1}", ts)
+        assert r_comp.len() >= 3u64
+        let comp_resp = r_comp[r_comp.len() - 1u64]
+        assert test_json_cursor_fstr(comp_resp, "command") == .Some("compact")
+        assert test_json_cursor_fbool(comp_resp, "success") == .Some(true)
+        assert comp_resp.contains("\"summary\":")
+
+        // 11. new_session resets session id, name, messages, and usage
+        let r_new = rpc.handle_line("{\"id\":\"12\",\"type\":\"new_session\"}", ts)
+        assert test_json_cursor_fbool(r_new[0], "success") == .Some(true)
+        assert r_new[0].contains("\"sessionId\":\"sess-2\"")
+        let r_after = rpc.handle_line("{\"id\":\"13\",\"type\":\"get_last_assistant_text\"}", ts)
+        assert r_after[0].contains("\"text\":null")
+
+        // 12. Unknown command returns success:false
+        let r_unk = rpc.handle_line("{\"id\":\"14\",\"type\":\"totally_unknown\"}", ts)
+        assert test_json_cursor_fstr(r_unk[0], "command") == .Some("totally_unknown")
+        assert test_json_cursor_fbool(r_unk[0], "success") == .Some(false)
+    }
+}
+
+test "models.json + auth.json auto-resolution honors priority and LocalToolRunnerAdapter runs local tools" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_resolve_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let dir = tmp.path()
+        let models_jsonc = """
+        {
+          // Custom local gateway provider
+          "providers": {
+            "my-gateway": {
+              "baseUrl": "https://gw.example.invalid/v1",
+              "api": "anthropic-messages",
+              "apiKey": "gw-key-from-models",
+              "models": [
+                {
+                  "id": "claude-custom-1",
+                  "name": "Claude Custom 1",
+                  "reasoning": true,
+                  "contextWindow": 200000,
+                  "maxTokens": 16384,
+                },
+              ],
+            },
+            "auth-only-prov": {
+              "baseUrl": "https://authonly.example.invalid/v1",
+              "api": "openai-responses",
+              "models": [
+                { "id": "o-auth-model" }
+              ]
+            }
+          }
+        }
+        """
+        let auth_json = """
+        {
+          "auth-only-prov": {
+            "type": "api_key",
+            "key": "key-from-auth-json"
+          }
+        }
+        """
+        assert (try std.sys.Fs.write("$dir/models.json", std.bytes.of_str(models_jsonc))).is_ok()
+        assert (try std.sys.Fs.write("$dir/auth.json", std.bytes.of_str(auth_json))).is_ok()
+
+        // Case A: Auto-selects first provider/model from models.json when flags omitted
+        let .Ok(args_a) = try parse_cli_args(["-p", "hi"]) else { assert false; return }
+        let res_a = resolve_model_and_auth(args_a, dir)
+        assert res_a.model.provider == "my-gateway"
+        assert res_a.model.id == "claude-custom-1"
+        assert res_a.model.api == .AnthropicMessages
+        assert res_a.model.base_url == "https://gw.example.invalid/v1"
+        assert res_a.model.context_window == 200_000u64
+        assert res_a.api_key == .Some("gw-key-from-models")
+
+        // Case B: Falls back to auth.json when provider has no apiKey in models.json
+        let .Ok(args_b) = try parse_cli_args(["--provider", "auth-only-prov", "--model", "o-auth-model"]) else {
+            assert false
+            return
+        }
+        let res_b = resolve_model_and_auth(args_b, dir)
+        assert res_b.model.provider == "auth-only-prov"
+        assert res_b.model.id == "o-auth-model"
+        assert res_b.model.api == .OpenAiResponses
+        assert res_b.api_key == .Some("key-from-auth-json")
+
+        // Case C: CLI --api-key and --base-url override models.json & auth.json
+        let .Ok(args_c) = try parse_cli_args([
+            "--provider", "auth-only-prov",
+            "--model", "o-auth-model",
+            "--base-url", "https://override.invalid/v2",
+            "--api-key", "cli-override-key",
+        ]) else { assert false; return }
+        let res_c = resolve_model_and_auth(args_c, dir)
+        assert res_c.model.base_url == "https://override.invalid/v2"
+        assert res_c.api_key == .Some("cli-override-key")
+
+        // Case D: LocalToolRunnerAdapter delegates to LocalToolExecutor
+        let sample_file = "$dir/hello.txt"
+        assert (try std.sys.Fs.write(sample_file, std.bytes.of_str("blood-pi-works\n"))).is_ok()
+        provide { bloodpie.pi_tools.LocalToolExecutor(), LocalToolRunnerAdapter(dir, 5_000u64) } {
+            let tool_res = bloodpie.pi_core.ToolRunner.execute("read", "{\"path\":\"hello.txt\"}")
+            assert !tool_res.is_error
+            let txt = match tool_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert txt.contains("blood-pi-works")
+        }
+    }
+}
+
+test "env var auto-resolution picks ANTHROPIC/OPENAI/GEMINI keys when models.json is absent" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_env_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let empty_dir = tmp.path()
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENAI_API_KEY", "env-openai-test-key")
+            let .Ok(a1) = try parse_cli_args(["-p", "hi"]) else { assert false; return }
+            let r1 = resolve_model_and_auth(a1, empty_dir)
+            assert r1.model.provider == "openai"
+            assert r1.model.api == .OpenAiResponses
+            assert r1.api_key == .Some("env-openai-test-key")
+
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "env-anth-test-key")
+            let .Ok(a2) = try parse_cli_args(["--provider", "anthropic", "-p", "hi"]) else { assert false; return }
+            let r2 = resolve_model_and_auth(a2, empty_dir)
+            assert r2.model.provider == "anthropic"
+            assert r2.model.api == .AnthropicMessages
+            assert r2.api_key == .Some("env-anth-test-key")
+
+            std.sys.Env.Test.set("GEMINI_API_KEY", "env-gem-test-key")
+            let .Ok(a3) = try parse_cli_args(["--provider", "google", "-p", "hi"]) else { assert false; return }
+            let r3 = resolve_model_and_auth(a3, empty_dir)
+            assert r3.model.provider == "google"
+            assert r3.model.api == .GoogleGenerativeAi
+            assert r3.api_key == .Some("env-gem-test-key")
+        }
+    }
+}
+
+test "rpc handles malformed JSON, numeric IDs, omitted IDs, and driver JSON event serialization" {
+    let scripted = std.sync.Shared.new_mutex(bloodpie.pi_ai.ScriptedResponses { turns: [] })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide { std.sys.Host, bloodpie.pi_ai.ScriptedTransport(scripted), MockCliToolRunner } {
+        let ts = "2026-12-29T01:00:00Z"
+        let store = bloodpie.pi_core.SessionStore.in_memory("sess-edge", "/tmp", ts)
+        let eng = bloodpie.pi_core.SessionEngine.new(
+            bloodpie.pi_core.EngineConfig { model: test_model("openai", "gpt-4o") },
+            store
+        )
+        let rpc = RpcSession.new(eng, bloodpie.pi_ai.ModelsCatalog {}, [], "/tmp", true)
+
+        // Malformed JSON line
+        let bad = rpc.handle_line("{not-json", ts)
+        assert bad.len() == 1u64
+        assert test_json_cursor_fbool(bad[0], "success") == .Some(false)
+
+        // Numeric id preserved cleanly
+        let num_id = rpc.handle_line("{\"id\":42,\"type\":\"get_state\"}", ts)
+        assert num_id.len() == 1u64
+        assert num_id[0].contains("\"id\":42")
+        assert test_json_cursor_fbool(num_id[0], "success") == .Some(true)
+
+        // Omitted id omits "id" key
+        let no_id = rpc.handle_line("{\"type\":\"abort\"}", ts)
+        assert no_id.len() == 1u64
+        assert !no_id[0].contains("\"id\":")
+        assert test_json_cursor_fbool(no_id[0], "success") == .Some(true)
+
+        // Blank line returns empty output
+        assert rpc.handle_line("   \t ", ts).is_empty()
+
+        // Driver event serialization
+        let d_line = encode_driver_event_json(.TextDelta { delta: "hi driver" })
+        assert d_line.contains("\"type\":\"message_update\"")
+        assert d_line.contains("\"delta\":\"hi driver\"")
+        assert !d_line.contains("\"partial\"")
+    }
+}

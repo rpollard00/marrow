@@ -1,0 +1,575 @@
+/// Entry point for `pi-blood` (`bloodpie.pi_cli.main`):
+/// Wires OpenSSL TLS (`bloodpie.pi_sys.OpenSslTls`), DNS (`http.DnsLookup`),
+/// streaming LLM HTTP transport (`bloodpie.pi_ai.HttpTransport`), local tools
+/// (`bloodpie.pi_tools.LocalToolExecutor` -> `bloodpie.pi_core.ToolRunner`),
+/// `SessionEngine`, external CLI drivers (`claude`/`agy`/`codex`), and `pi_tui`.
+namespace bloodpie.pi_cli
+
+/// Adapts `bloodpie.pi_tools.ToolExecutor` (cwd + timeout-aware) to `bloodpie.pi_core.ToolRunner`.
+pub layer LocalToolRunnerAdapter(cwd: str, timeout_ms: u64): bloodpie.pi_core.ToolRunner
+    needs { bloodpie.pi_tools.ToolExecutor }
+{
+    fn execute(name: str, args_json: str) -> bloodpie.pi_core.ToolDispatchResult {
+        let outcome = bloodpie.pi_tools.ToolExecutor.execute(name, args_json, cwd, timeout_ms)
+        bloodpie.pi_core.ToolDispatchResult {
+            content: outcome.content,
+            is_error: outcome.is_error,
+        }
+    }
+}
+
+priv fn write_stdout_line(text: str) -> () needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    out.push_str(text)
+    out.push_byte(10u8)
+    let _ = (try std.sys.Stdio.write_out_or_broken_pipe(out.view_of())).ok()
+}
+
+priv fn write_stdout_str(text: str) -> () needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let _ = (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of())).ok()
+}
+
+priv fn now_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn format_driver_error(err: bloodpie.pi_drivers.DriverError) -> str {
+    match err {
+        .SpawnFailed { program, detail } => "failed to spawn '$program': $detail"
+        .Io { detail } => "driver I/O error: $detail"
+        .Protocol { detail } => "driver protocol error: $detail"
+        .Json { detail } => "driver JSON error: $detail"
+        .ProcessExit { code, stderr } => {
+            if stderr.is_empty() { "driver exited with code $code" } else { "driver exited with code $code: $stderr" }
+        }
+        .TimedOut { detail } => "driver timed out: $detail"
+        .Aborted => "driver aborted"
+    }
+}
+
+priv fn find_saved_driver_resume_id(
+    store: bloodpie.pi_core.SessionStore,
+    kind: bloodpie.pi_drivers.DriverKind
+) -> Option<str> {
+    let idx = store.entries.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if store.entries[idx].payload is .Custom { custom_type, data_json } {
+            if custom_type == bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE {
+                if (try bloodpie.pi_drivers.DriverStateRecord.from_json(data_json)) is .Ok(rec) {
+                    if rec.driver == kind && rec.remote_session_id is .Some(sid) {
+                        return .Some(sid)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn emit_driver_events(
+    events: Vec<bloodpie.pi_drivers.DriverEvent>,
+    mode: OutputMode
+) -> str needs { std.sys.Stdio } {
+    let text_acc = std.bytes.Bytes.new()
+    for ev in events {
+        if mode == .Json {
+            write_stdout_line(encode_driver_event_json(ev))
+        } else if ev is .TextDelta { delta } {
+            text_acc.push_str(delta)
+        }
+    }
+    let collected = (try std.text.from_utf8_slice(text_acc.view_of())).ok() ?? ""
+    if mode == .Text && !collected.is_empty() {
+        write_stdout_line(collected)
+    }
+    collected
+}
+
+priv fn run_external_driver(
+    args: CliArgs,
+    target: ResolvedTarget,
+    mut eng: bloodpie.pi_core.SessionEngine,
+    prompt: str,
+    cwd: str,
+    timestamp: str
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi } {
+    let _ = (try eng.store.append(timestamp, .Message {
+        message: .User {
+            msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: prompt.clone() }] },
+        },
+    })).ok()
+
+    match args.driver {
+        .Claude => {
+            let resume_id = find_saved_driver_resume_id(eng.store, .ClaudeCli)
+            let cfg = bloodpie.pi_drivers.ClaudeConfig {
+                cwd: cwd.clone(),
+                model: args.model.clone(),
+                resume_id,
+            }
+            let res = try bloodpie.pi_drivers.ClaudeDriver.run_collect(cfg, prompt)
+            match res {
+                .Ok(run_res) => {
+                    let text = emit_driver_events(run_res.events, args.mode)
+                    let _ = (try eng.store.append(timestamp, .Custom {
+                        custom_type: bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                        data_json: run_res.state.to_json(),
+                    })).ok()
+                    if !text.is_empty() {
+                        let _ = (try eng.store.append(timestamp, .Message {
+                            message: .Assistant {
+                                msg: bloodpie.pi_ai.AssistantMessage {
+                                    content: [.Text { text }],
+                                    provider: "claude-cli",
+                                    model: target.model.id.clone(),
+                                    stop_reason: .Stop,
+                                },
+                            },
+                        })).ok()
+                    }
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                    1u8
+                }
+            }
+        }
+        .Codex => {
+            let thread_id = find_saved_driver_resume_id(eng.store, .CodexAppServer)
+            let cfg = bloodpie.pi_drivers.CodexConfig {
+                cwd: cwd.clone(),
+                model: args.model.clone(),
+                thread_id,
+            }
+            let res = try bloodpie.pi_drivers.CodexDriver.run_exec_collect(cfg, prompt)
+            match res {
+                .Ok(run_res) => {
+                    let text = emit_driver_events(run_res.events, args.mode)
+                    let _ = (try eng.store.append(timestamp, .Custom {
+                        custom_type: bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                        data_json: run_res.state.to_json(),
+                    })).ok()
+                    if !text.is_empty() {
+                        let _ = (try eng.store.append(timestamp, .Message {
+                            message: .Assistant {
+                                msg: bloodpie.pi_ai.AssistantMessage {
+                                    content: [.Text { text }],
+                                    provider: "codex",
+                                    model: target.model.id.clone(),
+                                    stop_reason: .Stop,
+                                },
+                            },
+                        })).ok()
+                    }
+                    0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                    1u8
+                }
+            }
+        }
+        .Agy => {
+            let resume_id = find_saved_driver_resume_id(eng.store, .AgyAcp)
+            let cfg = bloodpie.pi_drivers.AgyAcpConfig {
+                cwd: cwd.clone(),
+                resume_id,
+            }
+            let sess = match try bloodpie.pi_drivers.AgyAcpSession.start(cfg) {
+                .Ok(s) => s
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                    return 1u8
+                }
+            }
+            let send_res = try sess.send_prompt(prompt)
+            if send_res is .Err(err) {
+                bloodpie.pi_drivers.AgyAcpSession.abort(move sess)
+                std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                return 1u8
+            }
+            let all_events: Vec<bloodpie.pi_drivers.DriverEvent> = []
+            loop {
+                let next_res = try sess.next_events()
+                match next_res {
+                    .Ok(.Some(batch)) => {
+                        let finished = false
+                        for ev in batch {
+                            if ev is .PermissionRequest { request_id, .. } {
+                                let _ = (try sess.respond_permission(request_id, .Deny {})).ok()
+                            }
+                            if ev is .TurnFinished { .. } {
+                                finished = true
+                            }
+                            all_events.push(ev.clone())
+                        }
+                        if finished { break }
+                    }
+                    .Ok(.None) => break
+                    .Err(err) => {
+                        bloodpie.pi_drivers.AgyAcpSession.abort(move sess)
+                        std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                        return 1u8
+                    }
+                }
+            }
+            let state_rec = sess.state_record()
+            let _ = (try bloodpie.pi_drivers.AgyAcpSession.close(move sess)).ok()
+            let text = emit_driver_events(all_events, args.mode)
+            let _ = (try eng.store.append(timestamp, .Custom {
+                custom_type: bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                data_json: state_rec.to_json(),
+            })).ok()
+            if !text.is_empty() {
+                let _ = (try eng.store.append(timestamp, .Message {
+                    message: .Assistant {
+                        msg: bloodpie.pi_ai.AssistantMessage {
+                            content: [.Text { text }],
+                            provider: "agy-acp",
+                            model: target.model.id.clone(),
+                            stop_reason: .Stop,
+                        },
+                    },
+                })).ok()
+            }
+            0u8
+        }
+        .Native => 0u8
+    }
+}
+
+priv fn apply_session_events_to_tui(
+    mut st: bloodpie.pi_tui.TuiState,
+    events: Vec<bloodpie.pi_core.SessionEvent>,
+    total_usage: bloodpie.pi_ai.Usage
+) -> () {
+    for ev in events {
+        match ev {
+            .MessageUpdate { event } => st.apply_ai_event(event)
+            .ToolExecutionEnd { tool_call_id, result, .. } => {
+                let parts: Vec<str> = []
+                for b in result.content {
+                    if b is .Text { text, .. } { parts.push(text.clone()) }
+                }
+                let out_txt = bloodpie.pi_ai.join_strs(parts, "")
+                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
+            }
+            .CompactionEnd { summary, .. } => {
+                st.push_notice("Compacted session: $summary", false)
+            }
+            .AgentEnd { .. } => {
+                st.status = .Idle
+            }
+            _ => ()
+        }
+    }
+    st.usage = total_usage
+}
+
+priv fn run_tui_interactive(
+    mut eng: bloodpie.pi_core.SessionEngine,
+    cwd: str,
+    initial_prompt: Option<str>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Clock,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_core.ToolRunner
+    }
+{
+    let st = bloodpie.pi_tui.TuiState.new(eng.config.model.id, eng.config.model.provider, cwd)
+    st.thinking = eng.config.thinking
+    st.context_window = eng.config.model.context_window
+
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+
+    let stdout_fd: std.os.Fd = std.os.from_raw(1i32)
+    defer { let _ = std.os.into_raw(move stdout_fd) }
+
+    let (init_w, init_h) = match try std.sys.Tty.winsize(stdout_fd) {
+        .Ok(ws) => (if ws.cols > 0u16 { ws.cols } else { 80u16 }, if ws.rows > 0u16 { ws.rows } else { 24u16 })
+        .Err(_) => (80u16, 24u16)
+    }
+
+    let raw_res = try std.sys.Tty.raw_mode(stdin_fd)
+    let .Ok(orig_mode) = raw_res else {
+        std.sys.Stdio.eprintln("pi-blood: --mode tui requires an interactive terminal (use -p, --mode json, or --mode rpc)")
+        return 1u8
+    }
+    defer { let _ = try std.sys.Tty.restore(stdin_fd, orig_mode) }
+
+    let sess = bloodpie.pi_tui.TuiSession.new(move st, init_w, init_h)
+    let enter_seq = sess.renderer.enter_sequence()
+    let _ = (try std.sys.Stdio.write_out(enter_seq.view_of())).ok()
+    defer {
+        let leave_seq = sess.renderer.leave_sequence()
+        let _ = (try std.sys.Stdio.write_out(leave_seq.view_of())).ok()
+    }
+
+    if initial_prompt is .Some(p) && !p.is_empty() {
+        sess.state.push_user_message(p)
+        let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+        match try eng.prompt(p, now_timestamp(), mut evs) {
+            .Ok(_) => apply_session_events_to_tui(mut sess.state, evs, eng.total_usage)
+            .Err(err) => sess.state.push_notice(format_engine_error(err), true)
+        }
+    }
+
+    let _ = sess.paint()
+    if !sess.out_buf.is_empty() {
+        let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
+    }
+
+    let read_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let running = true
+    while running {
+        read_buf.clear()
+        let got_res = try std.sys.Stdio.read_in(mut read_buf)
+        let .Ok(got) = got_res else { break }
+        if got == 0u64 { break }
+        let actions = sess.feed_bytes(read_buf.view_of())
+        let needs_paint = false
+        for act in actions {
+            match act {
+                .Quit => {
+                    running = false
+                    break
+                }
+                .Abort => {
+                    if sess.state.status != .Idle {
+                        sess.state.status = .Idle
+                        sess.state.status_message = "aborted"
+                        needs_paint = true
+                    } else {
+                        running = false
+                        break
+                    }
+                }
+                .Submit { text } => {
+                    let trimmed = text.trim()
+                    if trimmed == "/quit" || trimmed == "/exit" {
+                        running = false
+                        break
+                    }
+                    if trimmed == "/help" {
+                        sess.state.push_notice("Commands: /help /compact /clear /thinking <level> /quit", false)
+                        needs_paint = true
+                        continue
+                    }
+                    if trimmed == "/clear" {
+                        sess.state.transcript = []
+                        sess.state.status_message = "cleared"
+                        needs_paint = true
+                        continue
+                    }
+                    if trimmed == "/compact" {
+                        let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+                        match try eng.compact(now_timestamp(), 4u64, mut evs) {
+                            .Ok(summary) => sess.state.push_notice("Compacted: $summary", false)
+                            .Err(err) => sess.state.push_notice(format_engine_error(err), true)
+                        }
+                        needs_paint = true
+                        continue
+                    }
+                    if trimmed.starts_with("/thinking ") {
+                        let lvl_str = trimmed[10u64..trimmed.len()].trim()
+                        if bloodpie.pi_ai.ThinkingLevel.parse(lvl_str) is .Some(lvl) {
+                            eng.config.thinking = lvl
+                            sess.state.thinking = lvl
+                            sess.state.push_notice("Thinking level set to ${bloodpie.pi_ai.ThinkingLevel.as_str(lvl)}", false)
+                        } else {
+                            sess.state.push_notice("Invalid thinking level: $lvl_str", true)
+                        }
+                        needs_paint = true
+                        continue
+                    }
+                    sess.state.push_user_message(text)
+                    sess.state.status = .Streaming
+                    let _ = sess.paint()
+                    if !sess.out_buf.is_empty() {
+                        let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
+                    }
+                    let evs: Vec<bloodpie.pi_core.SessionEvent> = []
+                    match try eng.prompt(text, now_timestamp(), mut evs) {
+                        .Ok(_) => apply_session_events_to_tui(mut sess.state, evs, eng.total_usage)
+                        .Err(err) => {
+                            sess.state.status = .Error
+                            sess.state.push_notice(format_engine_error(err), true)
+                        }
+                    }
+                    needs_paint = true
+                }
+                .Changed => needs_paint = true
+                _ => ()
+            }
+        }
+        if running && needs_paint {
+            if (try std.sys.Tty.winsize(stdout_fd)) is .Ok(ws) {
+                if ws.cols > 0u16 && ws.rows > 0u16 {
+                    sess.width = ws.cols
+                    sess.height = ws.rows
+                }
+            }
+            let _ = sess.paint()
+            if !sess.out_buf.is_empty() {
+                let _ = (try std.sys.Stdio.write_out(sess.out_buf.view_of())).ok()
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_cli(args: CliArgs) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi
+    }
+{
+    if args.show_version {
+        write_stdout_line(format_version())
+        return 0u8
+    }
+    if args.show_help {
+        write_stdout_line(format_help())
+        return 0u8
+    }
+
+    let cwd = match args.cwd {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => (try std.sys.Fs.resolve(".")).ok() ?? "."
+    }
+    let agent_dir = default_agent_dir()
+    let target = resolve_model_and_auth(args, agent_dir)
+    let ts = now_timestamp()
+
+    let store = if args.no_session {
+        bloodpie.pi_core.SessionStore.in_memory("sess-1", cwd, ts)
+    } else if args.session_path is .Some(sp) {
+        if (try std.sys.Fs.exists(sp)).ok() ?? false {
+            match try bloodpie.pi_core.SessionStore.open_file(sp) {
+                .Ok(s) => s
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("pi-blood: failed to open session '$sp': ${format_engine_error(.Store { err })}")
+                    return 1u8
+                }
+            }
+        } else {
+            bloodpie.pi_core.SessionStore.with_file(sp, "sess-1", cwd, ts)
+        }
+    } else {
+        bloodpie.pi_core.SessionStore.in_memory("sess-1", cwd, ts)
+    }
+
+    let base_sys = args.system_prompt ?? ""
+    let system_msg = if args.no_session && args.mode == .Rpc && base_sys.is_empty() {
+        bloodpie.pi_ai.SystemMessage {}
+    } else {
+        let resources = bloodpie.pi_core.load_resources(cwd, agent_dir)
+        bloodpie.pi_core.build_system_message(base_sys, resources)
+    }
+
+    let eng_cfg = bloodpie.pi_core.EngineConfig {
+        model: target.model.clone(),
+        system: system_msg,
+        tools: args.tools.to_tool_defs(),
+        api_key: target.api_key.clone(),
+        thinking: args.thinking,
+    }
+    let eng = bloodpie.pi_core.SessionEngine.new(eng_cfg, store)
+
+    provide {
+        bloodpie.pi_sys.OpenSslTls,
+        http.DnsLookup,
+        bloodpie.pi_ai.HttpTransport,
+        bloodpie.pi_tools.LocalToolExecutor(),
+        LocalToolRunnerAdapter(cwd, 120_000u64)
+    } {
+        match args.mode {
+            .Rpc => {
+                let rpc_sess = RpcSession.new(eng, target.catalog, target.auth_creds, cwd, args.no_session)
+                return run_rpc_stdio(mut rpc_sess)
+            }
+            .Tui => {
+                return run_tui_interactive(mut eng, cwd, args.prompt)
+            }
+            .Text | .Json => {
+                let prompt_text = match args.prompt {
+                    .Some(p) => p
+                    .None => {
+                        let stdin_bytes_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(16_777_216u64)
+                        match stdin_bytes_opt {
+                            .Some(b) => ((try b.to_str()).ok() ?? "").trim()
+                            .None => ""
+                        }
+                    }
+                }
+                if prompt_text.is_empty() {
+                    std.sys.Stdio.eprintln("pi-blood: no prompt provided (pass -p <prompt>, --mode rpc, or --help)")
+                    return 2u8
+                }
+
+                if args.driver != .Native {
+                    return run_external_driver(args, target, mut eng, prompt_text, cwd, ts)
+                }
+
+                let events: Vec<bloodpie.pi_core.SessionEvent> = []
+                let run_res = try eng.prompt(prompt_text, ts, mut events)
+                if args.mode == .Json {
+                    for ev in events {
+                        write_stdout_line(encode_session_event_json(ev))
+                    }
+                }
+                match run_res {
+                    .Ok(last_opt) => {
+                        if args.mode == .Text {
+                            if last_opt is .Some(am) {
+                                let out_txt = am.text_concat()
+                                if !out_txt.is_empty() {
+                                    write_stdout_str(out_txt)
+                                    if !out_txt.ends_with("\n") {
+                                        write_stdout_str("\n")
+                                    }
+                                }
+                            }
+                        }
+                        0u8
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("pi-blood: ${format_engine_error(err)}")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi, bloodpie.pi_sys.OpenSslTlsFfi } {
+        let raw_args = std.os.args()
+        match try parse_cli_args(raw_args) {
+            .Ok(parsed) => run_cli(parsed)
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi-blood: ${err.format()}")
+                std.sys.Stdio.eprintln("Run 'pi-blood --help' for usage.")
+                2u8
+            }
+        }
+    }
+}
