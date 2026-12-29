@@ -1,0 +1,277 @@
+/// Real git worktree isolation, binary patch capture/apply, path-traversal guard,
+/// and live `worktree_handoff` over `std.sys.Process` + `std.sys.Fs`.
+namespace bloodpie.pi_threads
+
+priv fn run_git(cwd: str, args: Vec<str>) -> str
+    needs { std.sys.Process }
+    fails { ThreadError }
+{
+    let cmd = std.sys.command("git")
+    if !cwd.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, cwd)
+    }
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            let detail = if msg.is_empty() { output.stdout.trim().clone() } else { msg.clone() }
+            fail .Git { detail }
+        }
+        std.sys.IoError { .. } => fail .Git { detail: "failed to execute git" }
+    }
+    out.stdout
+}
+
+/// Validates a relative file path against path traversal (`..`), absolute paths,
+/// backslashes, NUL bytes, and `.git` metadata injection.
+pub fn validate_safe_rel_path(rel: str) -> () fails { ThreadError } {
+    if rel.is_empty() {
+        fail .PathTraversal { path: rel.clone() }
+    }
+    if rel.starts_with("/") || rel.starts_with("\\") {
+        fail .PathTraversal { path: rel.clone() }
+    }
+    let bytes = std.bytes.of_str(rel)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 || b == 92u8 {
+            fail .PathTraversal { path: rel.clone() }
+        }
+    }
+    let segs = rel.split("/")
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            fail .PathTraversal { path: rel.clone() }
+        }
+        if seg.contains(":") {
+            fail .PathTraversal { path: rel.clone() }
+        }
+    }
+}
+
+priv fn validate_branch_name(branch: str) -> () fails { ThreadError } {
+    let trimmed = branch.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") || trimmed.contains("..") || trimmed.contains(" ") {
+        fail .InvalidInput { detail: "invalid git branch name: $branch" }
+    }
+}
+
+/// Returns true if `dir` is inside a git repository (`git rev-parse --is-inside-work-tree`).
+pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process } {
+    match try run_git(dir, ["rev-parse", "--is-inside-work-tree"]) {
+        .Ok(s) => s.trim() == "true"
+        .Err(_) => false
+    }
+}
+
+/// Creates a new git worktree on a new branch (`git worktree add -b <branch> <dest_dir> [<base_ref>]`).
+pub fn create_worktree(
+    repo_root: str,
+    branch: str,
+    base_ref: Option<str>,
+    dest_dir: str
+) -> str
+    needs { std.sys.Process }
+    fails { ThreadError }
+{
+    validate_branch_name(branch)?
+    if dest_dir.trim().is_empty() {
+        fail .InvalidInput { detail: "worktree dest_dir must be non-empty" }
+    }
+    let args: Vec<str> = ["worktree", "add", "-b", branch.clone(), dest_dir.clone()]
+    if base_ref is .Some(ref_name) && !ref_name.trim().is_empty() {
+        args.push(ref_name.trim().clone())
+    }
+    let _ = run_git(repo_root, args)?
+    dest_dir.clone()
+}
+
+/// Force-removes a git worktree (`git worktree remove --force <worktree_dir>`).
+pub fn remove_worktree(repo_root: str, worktree_dir: str) -> ()
+    needs { std.sys.Process }
+    fails { ThreadError }
+{
+    let _ = run_git(repo_root, ["worktree", "remove", "--force", worktree_dir.clone()])?
+}
+
+/// Captures uncommitted tracked modifications (`git diff --binary HEAD`) and all untracked
+/// non-ignored files (`git ls-files --others --exclude-standard`), base64-encoded in pure Blood.
+pub fn capture_git_patch(repo_dir: str) -> GitPatch
+    needs { std.sys.Process, std.sys.Fs }
+    fails { ThreadError }
+{
+    let branch = (try run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])).ok() ?? ""
+    let base_head = (try run_git(repo_dir, ["rev-parse", "HEAD"])).ok() ?? ""
+
+    let diff_text = if !base_head.trim().is_empty() {
+        run_git(repo_dir, ["diff", "--binary", "HEAD"])?
+    } else {
+        run_git(repo_dir, ["diff", "--binary"])?
+    }
+    let diff_binary_b64 = if diff_text.is_empty() {
+        ""
+    } else {
+        base64_encode(std.bytes.of_str(diff_text).view_of())
+    }
+
+    let untracked_out = run_git(repo_dir, ["ls-files", "--others", "--exclude-standard"])?
+    let untracked_files: Vec<UntrackedFile> = []
+    let lines = untracked_out.lines()
+    for i in 0..lines.len() {
+        let rel = lines[i].trim()
+        if rel.is_empty() { continue }
+        validate_safe_rel_path(rel)?
+        let full_path = std.path.join(repo_dir, rel)
+        let data = match try std.sys.Fs.read(full_path) {
+            .Ok(b) => b
+            .Err(_) => fail .Io { detail: "failed to read untracked file: $rel" }
+        }
+        untracked_files.push(UntrackedFile {
+            rel_path: rel.clone(),
+            content_b64: base64_encode(data.view_of()),
+        })
+    }
+
+    GitPatch {
+        base_head: base_head.trim().clone(),
+        branch: branch.trim().clone(),
+        diff_binary_b64,
+        untracked_files,
+    }
+}
+
+priv fn validate_diff_headers(diff_bytes: [u8]) -> () fails { ThreadError } {
+    let text = (try std.text.from_utf8_slice(diff_bytes)).ok() ?? ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("+++ b/") {
+            let rel = line[6u64..line.len()].trim()
+            if rel != "/dev/null" {
+                validate_safe_rel_path(rel)?
+            }
+        } else if line.starts_with("--- a/") {
+            let rel = line[6u64..line.len()].trim()
+            if rel != "/dev/null" {
+                validate_safe_rel_path(rel)?
+            }
+        }
+    }
+}
+
+/// Applies a `GitPatch` to `repo_dir`: validates all paths against `..` traversal BEFORE writing,
+/// runs `git apply --binary` for tracked changes, and restores every untracked file.
+pub fn apply_git_patch(repo_dir: str, patch: GitPatch) -> ()
+    needs { std.sys.Process, std.sys.Fs, bloodpie.pi_sys.PiSysFfi }
+    fails { ThreadError }
+{
+    // Fail-closed validation of all untracked paths before mutating disk.
+    for i in 0..patch.untracked_files.len() {
+        validate_safe_rel_path(patch.untracked_files[i].rel_path)?
+    }
+
+    if !patch.diff_binary_b64.is_empty() {
+        let diff_bytes = base64_decode(patch.diff_binary_b64)?
+        if !diff_bytes.is_empty() {
+            validate_diff_headers(diff_bytes.view_of())?
+            let tmp_id = generate_id("patch")?
+            let patch_path = std.path.join(repo_dir, ".pi_handoff_${tmp_id}.patch")
+            match try std.sys.Fs.write(patch_path, diff_bytes) {
+                .Ok(()) => ()
+                .Err(_) => fail .Io { detail: "failed to write temp patch file" }
+            }
+            defer {
+                let _ = (try std.sys.Fs.remove(patch_path)).ok()
+            }
+            let _ = run_git(repo_dir, ["apply", "--binary", patch_path.clone()])?
+        }
+    }
+
+    for i in 0..patch.untracked_files.len() {
+        let uf = patch.untracked_files[i]
+        let decoded = base64_decode(uf.content_b64)?
+        let dest = std.path.join(repo_dir, uf.rel_path)
+        if (try std.path.parent(dest)).ok() is .Some(parent_dir) && !parent_dir.is_empty() {
+            match try std.sys.Fs.make_dir_all(parent_dir) {
+                .Ok(()) => ()
+                .Err(_) => fail .Io { detail: "failed to create dir $parent_dir" }
+            }
+        }
+        match try std.sys.Fs.write(dest, decoded) {
+            .Ok(()) => ()
+            .Err(_) => fail .Io { detail: "failed to restore untracked file ${uf.rel_path}" }
+        }
+    }
+}
+
+/// Moves an existing thread into a fresh git worktree & branch, carrying over uncommitted
+/// edits + untracked files, updating the thread's workspace in SQLite, and enqueueing
+/// `continuation_prompt` for the next turn.
+pub fn worktree_handoff(
+    store: ThreadStore,
+    thread_id: ThreadId,
+    branch: str,
+    base_ref: Option<str>,
+    dest_dir: str,
+    continuation_prompt: str
+) -> ThreadRecord
+    needs { bloodpie.sqlite_wal.SqlSys, std.sys.Process, std.sys.Fs, std.sys.Clock, bloodpie.pi_sys.PiSysFfi }
+    fails { ThreadError }
+{
+    let .Some(thread) = store.get_thread(thread_id.clone())? else {
+        fail .NotFound { entity: "thread", id: thread_id.raw.clone() }
+    }
+    if thread.status == .HandedOff {
+        fail .Conflict { detail: "thread ${thread_id.raw} was already handed off" }
+    }
+    let src_dir = thread.workspace_dir.clone()
+    let has_git = is_git_repo(src_dir)
+    if !has_git {
+        fail .Git { detail: "workspace is not a git repository: $src_dir" }
+    }
+    let patch = capture_git_patch(src_dir)?
+    let created_dir = create_worktree(src_dir, branch.clone(), base_ref.clone(), dest_dir)?
+    apply_git_patch(created_dir, patch)?
+
+    let now = now_unix_ms()
+    let iso = WorkspaceIsolation.Worktree { branch: branch.clone(), base_ref: base_ref.clone() }
+    store.update_thread_workspace(thread_id, created_dir, iso, now)?
+
+    let _ = store.append_message(
+        thread_id.clone(),
+        "activity",
+        "activity",
+        "worktree_handoff: moved workspace to $created_dir on branch $branch",
+        .None,
+        .None,
+        now
+    )?
+    if !continuation_prompt.trim().is_empty() {
+        let _ = store.append_message(
+            thread_id.clone(),
+            "user",
+            "message",
+            continuation_prompt,
+            .None,
+            .None,
+            now
+        )?
+        let _ = store.enqueue_mailbox(
+            thread_id.clone(),
+            .None,
+            .Auto,
+            continuation_prompt,
+            .None,
+            now
+        )?
+    }
+
+    match store.get_thread(thread_id.clone())? {
+        .Some(updated) => updated
+        .None => fail .NotFound { entity: "thread", id: thread_id.raw.clone() }
+    }
+}

@@ -1,0 +1,250 @@
+/// Linked remote environment registry (SQLite WAL) and authenticated HTTP/HTTPS
+/// federation client over `http.HttpStream` + `bloodpie.pi_sys.OpenSslTls`.
+namespace bloodpie.pi_threads
+
+priv fn has_loopback_host_prefix(after_scheme: str) -> bool {
+    if after_scheme.starts_with("127.0.0.1") {
+        let rest = after_scheme[9u64..after_scheme.len()]
+        return rest.is_empty() || rest.starts_with(":") || rest.starts_with("/")
+    }
+    if after_scheme.starts_with("localhost") {
+        let rest = after_scheme[9u64..after_scheme.len()]
+        return rest.is_empty() || rest.starts_with(":") || rest.starts_with("/")
+    }
+    if after_scheme.starts_with("[::1]") {
+        let rest = after_scheme[5u64..after_scheme.len()]
+        return rest.is_empty() || rest.starts_with(":") || rest.starts_with("/")
+    }
+    false
+}
+
+/// Returns true iff `url` targets an explicit loopback host (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.starts_with("http://") {
+        return has_loopback_host_prefix(trimmed[7u64..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("https://") {
+        return has_loopback_host_prefix(trimmed[8u64..trimmed.len()].clone())
+    }
+    false
+}
+
+/// Validates that an environment URL uses `https://` or an explicit loopback `http://` address.
+/// Rejects cleartext `http://` to non-loopback hosts and malformed URLs.
+pub fn validate_environment_url(url: str) -> str fails { ThreadError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.contains(" ") || trimmed.contains("\n") || trimmed.contains("\r") {
+        fail .InvalidInput { detail: "invalid environment URL" }
+    }
+    if trimmed.starts_with("https://") {
+        let host = trimmed[8u64..trimmed.len()]
+        if host.is_empty() || host.starts_with("/") {
+            fail .InvalidInput { detail: "missing host in https environment URL" }
+        }
+        return strip_trailing_slash(trimmed)
+    }
+    if trimmed.starts_with("http://") {
+        let rest = trimmed[7u64..trimmed.len()].clone()
+        if !has_loopback_host_prefix(rest) {
+            fail .AccessDenied { detail: "cleartext http:// environment URLs are only permitted for loopback hosts" }
+        }
+        return strip_trailing_slash(trimmed)
+    }
+    fail .InvalidInput { detail: "environment URL must start with https:// or loopback http://" }
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let cur = s.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0u64..(cur.len() - 1u64)].clone()
+    }
+    cur
+}
+
+/// Links a remote environment in SQLite WAL, storing its OpenSSL SHA-256 token fingerprint
+/// and validating HTTPS/loopback URL rules. Never logs or returns raw tokens in summaries.
+pub fn link_environment(
+    store: ThreadStore,
+    name: str,
+    hint: str,
+    url: str,
+    token: str,
+    access_level: AccessLevel
+) -> EnvironmentLink
+    needs { bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi, std.sys.Clock }
+    fails { ThreadError }
+{
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        fail .InvalidInput { detail: "environment name must be non-empty" }
+    }
+    let clean_url = validate_environment_url(url)?
+    if token.trim().is_empty() {
+        fail .InvalidInput { detail: "environment bearer token must be non-empty" }
+    }
+    let token_sha256_hex = sha256_hex(std.bytes.of_str(token).view_of())?
+    let id = EnvironmentId.new(generate_id("env")?)
+    let now = now_unix_ms()
+    let link = EnvironmentLink {
+        id,
+        name: clean_name.clone(),
+        hint: hint.trim().clone(),
+        url: clean_url,
+        token_sha256_hex,
+        token: token.clone(),
+        access_level,
+        healthy: false,
+        last_probed_ms: 0,
+        created_at_ms: now,
+    }
+    store.upsert_environment(link.clone())?
+    link
+}
+
+pub fn unlink_environment(store: ThreadStore, env_id: EnvironmentId) -> bool
+    needs { bloodpie.sqlite_wal.SqlSys }
+    fails { ThreadError }
+{
+    store.delete_environment(env_id)?
+}
+
+pub fn list_environments(store: ThreadStore) -> Vec<EnvironmentLink>
+    needs { bloodpie.sqlite_wal.SqlSys }
+    fails { ThreadError }
+{
+    store.list_environments()?
+}
+
+priv fn stream_config_for_url(url: str) -> http.StreamConfig {
+    let loopback = is_loopback_url(url)
+    http.StreamConfig {
+        allow_http: loopback,
+        allow_private_ips: loopback,
+    }
+}
+
+/// Probes `GET <env.url>/health` over `http.HttpStream` + `http.Tls` (`OpenSslTls`),
+/// updates `healthy` and `last_probed_ms` in SQLite WAL, and returns whether the peer answered 2xx.
+pub fn probe_environment_health(store: ThreadStore, env: EnvironmentLink) -> bool
+    needs {
+        bloodpie.sqlite_wal.SqlSys,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+    fails { ThreadError }
+{
+    let health_url = "${env.url}/health"
+    let req = http.ClientRequest.get(health_url)
+    if !env.token.is_empty() {
+        req = (try req.clone().with_bearer(env.token)).ok() ?? req
+    }
+    let cfg = stream_config_for_url(health_url)
+    let now = now_unix_ms()
+    let healthy = match try http.HttpStream.open(req, cfg) {
+        .Ok(stream) => {
+            defer http.HttpStream.close(move stream)
+            let st = stream.status()
+            let _ = (try stream.read_all_text()).ok()
+            st >= 200u16 && st < 300u16
+        }
+        .Err(_) => false
+    }
+    store.update_environment_health(env.id.clone(), healthy, now)?
+    healthy
+}
+
+priv fn post_remote_json(env: EnvironmentLink, path: str, body_json: str) -> str
+    needs {
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup
+    }
+    fails { ThreadError }
+{
+    let full_url = "${env.url}${path}"
+    let req = http.ClientRequest.post(full_url).with_json_body(body_json)
+    req = (try req.with_header("Accept", "application/json")).ok()
+        ?? fail .Network { detail: "failed to set Accept header" }
+    req = (try req.with_bearer(env.token)).ok()
+        ?? fail .Network { detail: "failed to set Authorization header" }
+    let cfg = stream_config_for_url(full_url)
+    let .Ok(stream) = try http.HttpStream.open(req, cfg) else {
+        fail .Network { detail: "failed to connect to linked environment ${env.name} at $full_url" }
+    }
+    defer http.HttpStream.close(move stream)
+    let st = stream.status()
+    let resp_text = (try stream.read_all_text()).ok() ?? ""
+    if st < 200u16 || st >= 300u16 {
+        fail .Network { detail: "linked environment ${env.name} returned HTTP $st for $path: $resp_text" }
+    }
+    resp_text
+}
+
+/// Forwards a `delegate_task` request to a linked remote `roamd` (`POST /_pi-roam/threads/delegate`).
+pub fn remote_delegate_task(env: EnvironmentLink, req_json: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { ThreadError }
+{
+    post_remote_json(env, "/_pi-roam/threads/delegate", req_json)?
+}
+
+/// Forwards a `thread_send` message to a linked remote `roamd` (`POST /_pi-roam/threads/send`).
+pub fn remote_thread_send(
+    env: EnvironmentLink,
+    thread_id: str,
+    mode: SendMode,
+    message: str,
+    client_request_id: Option<str>
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { ThreadError }
+{
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("thread_id", thread_id)
+        w.field_str("mode", mode.as_str())
+        w.field_str("message", message)
+        if client_request_id is .Some(cid) {
+            w.field_str("client_request_id", cid)
+        }
+    }
+    post_remote_json(env, "/_pi-roam/threads/send", w.finish())?
+}
+
+/// Forwards a `thread_read` request to a linked remote `roamd` (`POST /_pi-roam/threads/read`).
+pub fn remote_thread_read(
+    env: EnvironmentLink,
+    thread_id: str,
+    view: ReadView,
+    after_position: Option<i64>,
+    before_position: Option<i64>,
+    limit: u64
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { ThreadError }
+{
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("thread_id", thread_id)
+        w.field_str("view", match view { .Messages => "messages", .Activity => "activity" })
+        if after_position is .Some(ap) { w.field_i64("after_position", ap) }
+        if before_position is .Some(bp) { w.field_i64("before_position", bp) }
+        w.field_u64("limit", limit)
+    }
+    post_remote_json(env, "/_pi-roam/threads/read", w.finish())?
+}
+
+/// Pushes a signed `HandoffBundle` to a linked remote `roamd` (`POST /_pi-roam/threads/handoff/import`).
+pub fn remote_handoff_export(env: EnvironmentLink, bundle: HandoffBundle) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { ThreadError }
+{
+    let payload = std.json.encode(bundle)
+    post_remote_json(env, "/_pi-roam/threads/handoff/import", payload)?
+}
