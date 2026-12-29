@@ -18,6 +18,9 @@ pub struct DaemonOptions {
     pub policy_path: Option<str> = .None
     pub ready_fd: Option<i32> = .None
     pub expected_uid: Option<u32> = .None
+    pub web_dir: Option<str> = .None
+    pub radius_config: Option<bloodpie.roam_radius.RadiusConfig> = .None
+    pub agent_config: AgentRuntimeConfig = AgentRuntimeConfig.default()
 }
 
 @derive(Copy, Eq, Show)
@@ -42,6 +45,7 @@ priv linear struct ChordIpcSlot {
 
 pub linear struct RoamDaemon {
     pub data_dir: str
+    pub db_path: str
     pub server_sock_path: str
     pub chord_sock_path: str
     pub port_json_path: str
@@ -53,9 +57,13 @@ pub linear struct RoamDaemon {
     pub chord_store: bloodpie.roam_chord.ChordStore
     pub durable_store: bloodpie.durable_store.SqliteDurableStore
     pub coordinator: bloodpie.durable_runtime.CommitCoordinator
+    pub wake_daemon: bloodpie.durable_runtime.WakeDaemon
+    pub last_recovery: bloodpie.durable_runtime.RecoveryReport
     pub admission: bloodpie.roam_things.RoamAdmission
     pub plugins: Vec<bloodpie.roam_plugins.PluginMeta>
     pub radius_config: Option<bloodpie.roam_radius.RadiusConfig>
+    pub web_dir: Option<str>
+    pub agent_config: AgentRuntimeConfig
     priv http_fd: i32
     priv server_sock_fd: i32
     priv chord_listener: bloodpie.chord_ipc.ChordUnixListener
@@ -157,6 +165,44 @@ priv fn make_dir_0700(path: str) -> ()
     }
 }
 
+priv fn run_startup_recovery(
+    db_path: str,
+    pid: i32,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey
+) -> Result<(bloodpie.durable_runtime.CommitCoordinator, bloodpie.durable_runtime.RecoveryReport, bloodpie.durable_runtime.WakeDaemon), DaemonError>
+    needs { bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+    fails { bloodpie.durable_store.StoreError }
+{
+    provide { bloodpie.durable_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let coord = match try bloodpie.durable_runtime.CommitCoordinator.open("roamd:$pid", now_ms, 30_000) {
+            .Ok(c) => c
+            .Err(e) => return .Err(.Runtime { err: e })
+        }
+        let report = match try bloodpie.durable_runtime.recover_on_startup_live(mut coord, now_ms) {
+            .Ok(r) => r
+            .Err(e) => return .Err(.Runtime { err: e })
+        }
+        let post_snap = bloodpie.durable_store.DurableStore.snapshot()?
+        let wdaemon = bloodpie.durable_runtime.WakeDaemon.from_snapshot(post_snap, sip_key)
+        .Ok((coord, report, wdaemon))
+    }
+}
+
+priv fn poll_due_wakes_sqlite(
+    db_path: str,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    now_ms: i64
+) -> ()
+    needs { bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+    fails { bloodpie.durable_store.StoreError }
+{
+    provide { bloodpie.durable_store.SqliteStoreLayer(db_path, "", now_ms) } {
+        let _ = (try wake_daemon.poll_due_timers(mut coord, now_ms, 32u64)).ok()
+    }
+}
+
 /// Starts a live single-process `RoamDaemon` instance.
 pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     needs {
@@ -174,6 +220,13 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
 
     // 1. Fail-closed `/etc/pi` policy check BEFORE touching sockets or `port.json`.
     let policy = load_startup_policy(options.policy_path)?
+
+    if options.radius_config is .Some(rcfg) {
+        match try bloodpie.roam_radius.validate_radius_config(rcfg) {
+            .Ok(()) => {}
+            .Err(e) => fail .Radius { err: e }
+        }
+    }
 
     let data_dir = std.path.normalize(options.data_dir)
     let home_dir = if !options.home_dir.is_empty() && options.home_dir.starts_with("/") {
@@ -236,6 +289,23 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         .Err(e) => {
             bloodpie.roam_chord.ChordStore.close(move chord_store)
             fail .Durable { err: e }
+        }
+    }
+
+    // 3b. Startup Crash Recovery against `server/store.sqlite`:
+    //     acquires monotonic writer lease, reconciles interrupted tasks, discards partial
+    //     `pi.live` docs, cleans up orphaned `/proc` processes via `bloodpie.pi_sys`, and
+    //     hydrates `WakeDaemon` from the reconciled snapshot.
+    let recovery_res: Result<(bloodpie.durable_runtime.CommitCoordinator, bloodpie.durable_runtime.RecoveryReport, bloodpie.durable_runtime.WakeDaemon), DaemonError> = match try run_startup_recovery(db_path, pid, now_ms, sip_key) {
+        .Ok(inner) => inner
+        .Err(se) => .Err(.Durable { err: se })
+    }
+    let (coordinator, last_recovery, wake_daemon) = match move recovery_res {
+        .Ok(triple) => triple
+        .Err(e) => {
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail e
         }
     }
 
@@ -317,15 +387,14 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         }
     }
 
-    let coordinator = bloodpie.durable_runtime.CommitCoordinator.with_lease(
-        "roamd:$pid",
-        bloodpie.durable_core.FenceToken.new(1u64),
-        30_000,
-        bloodpie.durable_core.CommitSeq.new(0u64)
-    )
+    let web_dir_norm: Option<str> = match options.web_dir {
+        .Some(wd) => if wd.trim().is_empty() { .None } else { .Some(std.path.normalize(wd)) }
+        .None => .None
+    }
 
     RoamDaemon {
         data_dir,
+        db_path,
         server_sock_path,
         chord_sock_path,
         port_json_path,
@@ -337,9 +406,13 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         chord_store: move chord_store,
         durable_store: move durable_store,
         coordinator,
+        wake_daemon,
+        last_recovery,
         admission,
-        plugins: [],
-        radius_config: .None,
+        plugins: builtin_plugin_metas(),
+        radius_config: options.radius_config.clone(),
+        web_dir: web_dir_norm,
+        agent_config: options.agent_config.clone(),
         http_fd,
         server_sock_fd,
         chord_listener: move chord_listener,
@@ -392,10 +465,26 @@ priv fn handle_ws_buffer(
     mut client: HttpClientSlot,
     incarnation: str,
     mut chord_store: bloodpie.roam_chord.ChordStore,
+    db_path: str,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    agent_cfg: AgentRuntimeConfig,
     mut admission: bloodpie.roam_things.RoamAdmission,
     now_ms: i64
 ) -> bool
-    needs { RoamNetFfi, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+    needs {
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
+    }
 {
     loop () {
         if client.recv_buf.is_empty() { return true }
@@ -457,6 +546,10 @@ priv fn handle_ws_buffer(
                                 env,
                                 incarnation,
                                 mut chord_store,
+                                db_path,
+                                mut coord,
+                                mut wake_daemon,
+                                agent_cfg,
                                 mut admission,
                                 now_ms
                             )
@@ -487,14 +580,31 @@ priv fn handle_http_client_event(
     mut client: HttpClientSlot,
     d_port: u16,
     d_plugins: u64,
+    d_web_dir: Option<str>,
     d_incarnation: str,
     d_sip_key: std.crypto.SipKey,
     mut next_link_id: u64,
     mut chord_store: bloodpie.roam_chord.ChordStore,
+    db_path: str,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    agent_cfg: AgentRuntimeConfig,
     mut admission: bloodpie.roam_things.RoamAdmission,
     now_ms: i64
 ) -> bool
-    needs { RoamNetFfi, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+    needs {
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
+    }
 {
     match read_socket_nonblocking(client.fd, 65_536u64) {
         .Ok(.Some(chunk)) => {
@@ -506,7 +616,17 @@ priv fn handle_http_client_event(
     }
 
     if client.mode == .WebSocket {
-        return handle_ws_buffer(mut client, d_incarnation, mut chord_store, mut admission, now_ms)
+        return handle_ws_buffer(
+            mut client,
+            d_incarnation,
+            mut chord_store,
+            db_path,
+            mut coord,
+            mut wake_daemon,
+            agent_cfg,
+            mut admission,
+            now_ms
+        )
     }
 
     let parsed = parse_http_request(client.recv_buf.view_of(), d_sip_key)
@@ -518,7 +638,7 @@ priv fn handle_http_client_event(
             false
         }
         .Ready { req, consumed } => {
-            let outcome = dispatch_http_request(req, chord_store, d_port, d_plugins, now_ms)
+            let outcome = dispatch_http_request(req, chord_store, d_port, d_plugins, d_web_dir, now_ms)
             match move outcome {
                 .ReplyAndClose { response_bytes } => {
                     let _ = write_socket_all(client.fd, response_bytes.view_of(), 2000)
@@ -530,14 +650,24 @@ priv fn handle_http_client_event(
                     }
                     let lid = next_link_id
                     next_link_id += 1u64
-                    let sess = match try ChordSession.new(lid, auth.principal.person) {
+                    let sess = match try ChordSession.new(lid, auth.principal.person, .LocalLoopback) {
                         .Ok(s) => s
                         .Err(_) => return false
                     }
                     client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
                     client.mode = .WebSocket
                     client.session = .Some(move sess)
-                    handle_ws_buffer(mut client, d_incarnation, mut chord_store, mut admission, now_ms)
+                    handle_ws_buffer(
+                        mut client,
+                        d_incarnation,
+                        mut chord_store,
+                        db_path,
+                        mut coord,
+                        mut wake_daemon,
+                        agent_cfg,
+                        mut admission,
+                        now_ms
+                    )
                 }
             }
         }
@@ -548,14 +678,26 @@ priv fn handle_chord_ipc_slot_readable(
     mut slot: ChordIpcSlot,
     incarnation: str,
     mut chord_store: bloodpie.roam_chord.ChordStore,
+    db_path: str,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    agent_cfg: AgentRuntimeConfig,
     mut admission: bloodpie.roam_things.RoamAdmission,
     now_ms: i64
 ) -> bool
     needs {
         bloodpie.chord_ipc.ChordSockFfi,
         bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
         bloodpie.sqlite_wal.SqlSys,
-        bloodpie.pi_sys.PiSysFfi
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
     }
 {
     let msg = slot.conn.recv(50) catch {
@@ -589,6 +731,10 @@ priv fn handle_chord_ipc_slot_readable(
                 env,
                 incarnation,
                 mut chord_store,
+                db_path,
+                mut coord,
+                mut wake_daemon,
+                agent_cfg,
                 mut admission,
                 now_ms
             )
@@ -623,13 +769,26 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
         RoamNetFfi,
         bloodpie.chord_ipc.ChordSockFfi,
         bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
         bloodpie.sqlite_wal.SqlSys,
-        bloodpie.pi_sys.PiSysFfi
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
     }
 {
     if d.stop_requested || RoamNetFfi.stop_requested() != 0 {
         d.stop_requested = true
         return false
+    }
+
+    let now_tick = RoamNetFfi.wall_ms()
+    if d.wake_daemon.next_wake_ms() is .Some(next_ms) && next_ms <= now_tick {
+        let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.wake_daemon, mut d.coordinator, now_tick)).ok()
     }
 
     let http_count = d.http_clients.len()
@@ -693,7 +852,10 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     if read_line_with_timeout(cfd, 1000) is .Some(line) {
                         let resp = dispatch_server_sock_command(
                             line,
-                            d.chord_store,
+                            mut d.chord_store,
+                            d.db_path,
+                            mut d.coordinator,
+                            d.agent_config,
                             d.port,
                             d.pid,
                             radius_sid,
@@ -720,7 +882,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
             .Ok(conn) => {
                 let lid = d.next_link_id
                 d.next_link_id += 1u64
-                match try ChordSession.new(lid, "owner") {
+                match try ChordSession.new(lid, "owner", .LocalUnix) {
                     .Ok(sess) => {
                         d.chord_clients.push_linear(ChordIpcSlot { conn: move conn, session: move sess })
                     }
@@ -746,10 +908,15 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     mut slot,
                     d.port,
                     plugins_len,
+                    d.web_dir,
                     d.incarnation,
                     d.sip_key,
                     mut d.next_link_id,
                     mut d.chord_store,
+                    d.db_path,
+                    mut d.coordinator,
+                    mut d.wake_daemon,
+                    d.agent_config,
                     mut d.admission,
                     now_ms
                 )
@@ -778,6 +945,10 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     mut slot,
                     d.incarnation,
                     mut d.chord_store,
+                    d.db_path,
+                    mut d.coordinator,
+                    mut d.wake_daemon,
+                    d.agent_config,
                     mut d.admission,
                     now_ms
                 )
@@ -803,8 +974,16 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
         RoamNetFfi,
         bloodpie.chord_ipc.ChordSockFfi,
         bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
         bloodpie.sqlite_wal.SqlSys,
-        bloodpie.pi_sys.PiSysFfi
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.pi_codemode.QjsFfi,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
     }
 {
     while d.step(50) {}
@@ -821,6 +1000,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
 {
     let RoamDaemon {
         data_dir: _,
+        db_path: _,
         server_sock_path,
         chord_sock_path: _,
         port_json_path,
@@ -832,9 +1012,13 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         chord_store,
         durable_store,
         coordinator: _,
+        wake_daemon: _,
+        last_recovery: _,
         admission: _,
         plugins: _,
         radius_config: _,
+        web_dir: _,
+        agent_config: _,
         http_fd,
         server_sock_fd,
         chord_listener,

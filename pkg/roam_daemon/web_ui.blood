@@ -1,0 +1,347 @@
+/// Built-in zero-dependency Pi Roam Web SPA & strict `--web-dir` static file server.
+/// - Serves static files from `--web-dir <dir>` when configured, rejecting path traversal
+///   (`..`, `%2e%2e`, backslashes, null bytes, symlink escapes) with `403 Forbidden`.
+/// - Otherwise serves an embedded dark/light responsive HTML/CSS/JS SPA connecting to
+///   `/_pi-roam/signed-in` (zero HTTP cookies; bearer token in memory/sessionStorage) and
+///   `/chord` RFC 6455 Wire v6 WebSocket (`Sec-WebSocket-Protocol: pi-roam, pi.token.<token>`).
+namespace bloodpie.roam_daemon
+
+pub const MAX_STATIC_FILE_BYTES: u64 = 4_194_304u64
+
+@derive(Eq, Show)
+pub enum StaticPathCheck {
+    Safe { abs_path: str }
+    Forbidden { reason: str }
+}
+
+/// Checks whether a requested HTTP path maps safely inside `web_dir` with zero traversal.
+pub fn resolve_web_dir_path(web_dir: str, raw_req_path: str) -> StaticPathCheck
+    needs { std.sys.Fs }
+{
+    if web_dir.trim().is_empty() || !web_dir.starts_with("/") {
+        return .Forbidden { reason: "invalid web_dir" }
+    }
+    if raw_req_path.is_empty() || !raw_req_path.starts_with("/") {
+        return .Forbidden { reason: "invalid request path" }
+    }
+
+    // Check raw path AND percent-decoded path for traversal markers before normalization.
+    let decoded = percent_decode(raw_req_path)
+    if contains_traversal_hazard(raw_req_path) || contains_traversal_hazard(decoded) {
+        return .Forbidden { reason: "path traversal rejected" }
+    }
+
+    let mapped = if decoded == "/" || decoded == "/_pi-roam/sign-in/owner/" || decoded == "/_p4/sign-in/owner/" {
+        "index.html"
+    } else {
+        decoded[1..decoded.len()].clone()
+    }
+    if mapped.starts_with("/") || mapped.is_empty() {
+        return .Forbidden { reason: "invalid relative asset path" }
+    }
+
+    let norm_root = std.path.normalize(web_dir)
+    let joined = std.path.join(norm_root, mapped)
+    let norm_target = std.path.normalize(joined)
+    if norm_target != norm_root && !norm_target.starts_with("$norm_root/") {
+        return .Forbidden { reason: "escaped web_dir root" }
+    }
+
+    // Reject any symlink component inside web_dir to prevent symlink escapes.
+    let rel_parts = mapped.split("/")
+    let cur = norm_root.clone()
+    for i in 0..rel_parts.len() {
+        let seg = rel_parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        cur = std.path.join(cur, seg)
+        if (try std.sys.Fs.lstat(cur)) is .Ok(st) {
+            if st.kind == .Symlink {
+                return .Forbidden { reason: "symlink escapes web_dir" }
+            }
+        }
+    }
+    .Safe { abs_path: norm_target }
+}
+
+priv fn contains_traversal_hazard(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == 92u8 { // NUL or backslash
+            return true
+        }
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Maps a static file path extension to an HTTP `Content-Type` header value.
+pub fn content_type_for_path(path: str) -> str {
+    let lower = ascii_lower_str(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".ico") { return "image/x-icon" }
+    if lower.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".wasm") { return "application/wasm" }
+    "application/octet-stream"
+}
+
+/// Builds an HTTP/1.1 binary response with `Cache-Control: no-store` and strictly ZERO cookies.
+pub fn build_http_binary_response(status: u16, reason: str, content_type: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serves `GET /`, `GET /_pi-roam/sign-in/owner/`, or static files under `--web-dir`.
+pub fn serve_web_ui_request(req_path: str, web_dir: Option<str>) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    match web_dir {
+        .Some(dir) => {
+            match resolve_web_dir_path(dir, req_path) {
+                .Forbidden { reason } => {
+                    return .Some(build_http_response(
+                        403u16,
+                        "Forbidden",
+                        "application/json; charset=utf-8",
+                        "{\"error\":\"$reason\"}"
+                    ))
+                }
+                .Safe { abs_path } => {
+                    if !((try std.sys.Fs.exists(abs_path)).ok() ?? false) {
+                        return .None
+                    }
+                    let st = (try std.sys.Fs.stat(abs_path)).ok() ?? return .None
+                    if st.kind != .File {
+                        return .None
+                    }
+                    let raw_bytes = match try std.sys.Fs.read_regular_bounded_nofollow(abs_path, MAX_STATIC_FILE_BYTES) {
+                        .Ok(b) => b
+                        .Err(_) => {
+                            return .Some(build_http_response(
+                                403u16,
+                                "Forbidden",
+                                "application/json; charset=utf-8",
+                                "{\"error\":\"asset_unreadable_or_too_large\"}"
+                            ))
+                        }
+                    }
+                    let ct = content_type_for_path(abs_path)
+                    return .Some(build_http_binary_response(200u16, "OK", ct, raw_bytes.view_of()))
+                }
+            }
+        }
+        .None => {
+            if req_path == "/"
+                || req_path == "/index.html"
+                || req_path == "/_pi-roam/sign-in/owner/"
+                || req_path == "/_p4/sign-in/owner/"
+            {
+                return .Some(build_http_response(
+                    200u16,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    embedded_web_spa_html()
+                ))
+            }
+            .None
+        }
+    }
+}
+
+/// Returns the embedded zero-dependency dark/light responsive Pi Roam Web UI HTML/JS page.
+pub fn embedded_web_spa_html() -> str {
+    let html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi Roam</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--err:#f85149}
+@media (prefers-color-scheme: light){:root:not([data-theme="dark"]){--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76;--accent:#0969da;--ok:#1a7f37;--err:#cf222e}}
+:root[data-theme="light"]{--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--fg:#1f2328;--muted:#656d76;--accent:#0969da;--ok:#1a7f37;--err:#cf222e}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);gap:12px}
+header h1{margin:0;font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);color:var(--muted)}
+.badge.ok{color:var(--ok);border-color:var(--ok)}
+.badge.err{color:var(--err);border-color:var(--err)}
+main{flex:1;display:grid;grid-template-columns:260px 1fr;min-height:0}
+@media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}}
+aside{background:var(--panel);border-right:1px solid var(--border);padding:12px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+section.chat{display:flex;flex-direction:column;min-height:0}
+#log{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:780px;padding:10px 12px;border-radius:8px;border:1px solid var(--border);background:var(--panel);white-space:pre-wrap;word-break:break-word}
+.msg.user{align-self:flex-end;border-color:var(--accent)}
+.msg.meta{font-size:12px;color:var(--muted);background:transparent}
+form.composer{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--border);background:var(--panel)}
+input,button,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+input[type="text"]{flex:1}
+button{cursor:pointer;background:var(--panel)}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+ul.list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+ul.list li{padding:6px 8px;border-radius:6px;border:1px solid var(--border);font-size:12px}
+.row{display:flex;gap:6px;align-items:center}
+h2{margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Pi Roam <span id="status" class="badge">disconnected</span></h1>
+  <div class="row">
+    <input id="tokenInput" type="text" placeholder="Owner link or bearer token" style="width:220px">
+    <button id="signInBtn" class="primary">Sign In</button>
+    <button id="themeBtn" title="Toggle theme">Theme</button>
+  </div>
+</header>
+<main>
+  <aside>
+    <div><h2>Places</h2><ul id="places" class="list"></ul></div>
+    <div><h2>Things</h2><ul id="things" class="list"></ul></div>
+  </aside>
+  <section class="chat">
+    <div id="log"><div class="msg meta">Pi Roam native Blood daemon Web UI (zero-cookie auth + Wire v6 /chord).</div></div>
+    <form id="chatForm" class="composer">
+      <select id="driver"><option value="native">native</option><option value="claude">claude</option><option value="agy">agy</option><option value="codex">codex</option></select>
+      <input id="prompt" type="text" placeholder="Message Pi Roam..." autocomplete="off">
+      <button type="submit" class="primary">Send</button>
+    </form>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const statusEl = $("status"), logEl = $("log"), placesEl = $("places"), thingsEl = $("things");
+  let token = sessionStorage.getItem("pi_roam_token") || "";
+  let ws = null, nextCallId = 1, convId = null;
+
+  function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = "badge " + (cls || ""); }
+  function addMsg(text, cls) {
+    const div = document.createElement("div");
+    div.className = "msg " + (cls || "");
+    div.textContent = text;
+    logEl.appendChild(div);
+    logEl.scrollTop = logEl.scrollHeight;
+    return div;
+  }
+
+  // Minimal Wire v6 binary encoder/decoder (plain frames: [tag, ...])
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  function encodeVarint(n) {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return out;
+  }
+  function encodeStr(s) { const b = enc.encode(s); return [...encodeVarint(b.length), ...b]; }
+  function encodePart(s, isJson) { const b = enc.encode(s); return [isJson ? 1 : 0, 0, ...encodeVarint(b.length), ...b]; }
+  function wireHello(uuid) { return new Uint8Array([0, 0, ...encodeVarint(6), ...encodeStr(uuid), 1, ...encodeVarint(64)]); }
+  function wireHold(holdId, contract) {
+    return new Uint8Array([0, 1, ...encodeVarint(holdId), ...encodeStr(contract), ...encodeVarint(1), ...encodeStr("0123456789abcdef"), ...encodePart("{}", false), ...encodeStr("local"), ...encodeStr("{}"), 0, 0, 0, 0, 0, 0]);
+  }
+  function wireCall(callId, holdId, method, bodyJson) {
+    return new Uint8Array([0, 3, ...encodeVarint(callId), ...encodeVarint(holdId), ...encodeVarint(method), 0, 1, ...encodePart(bodyJson, false), 0]);
+  }
+
+  async function signIn(rawTok) {
+    const t = (rawTok || "").trim();
+    if (!t) return;
+    const res = await fetch("/_pi-roam/signed-in?token=" + encodeURIComponent(t), { cache: "no-store" });
+    if (!res.ok) { setStatus("auth failed", "err"); addMsg("Sign-in failed (" + res.status + ")", "meta"); return; }
+    const data = await res.json();
+    token = data.token || t;
+    sessionStorage.setItem("pi_roam_token", token);
+    $("tokenInput").value = "";
+    setStatus("signed in", "ok");
+    connectChord();
+  }
+
+  function connectChord() {
+    if (!token) return;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(proto + "//" + location.host + "/chord", ["pi-roam", "pi.token." + token]);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      setStatus("chord connected", "ok");
+      const id = (crypto.randomUUID ? crypto.randomUUID() : "00000000-0000-4000-8000-000000000001");
+      ws.send(wireHello(id));
+      ws.send(wireHold(1, "places"));
+      ws.send(wireHold(2, "things"));
+      ws.send(wireHold(3, "chat"));
+    };
+    ws.onmessage = ev => {
+      const txt = dec.decode(new Uint8Array(ev.data));
+      const idx = txt.indexOf("{");
+      if (idx >= 0) {
+        try {
+          const obj = JSON.parse(txt.slice(idx));
+          if (obj.assistantText) { convId = obj.conversationId || convId; addMsg(obj.assistantText, "assistant"); }
+          else if (obj.deltaText) { addMsg(obj.deltaText, "meta"); }
+        } catch (_) {}
+      }
+      const arrIdx = txt.indexOf("[");
+      if (arrIdx >= 0 && (idx < 0 || arrIdx < idx)) {
+        try {
+          const arr = JSON.parse(txt.slice(arrIdx));
+          if (Array.isArray(arr) && arr.length > 0 && arr[0].directory) {
+            placesEl.innerHTML = arr.map(p => "<li>" + p.name + " (" + p.id + ")</li>").join("");
+          } else if (Array.isArray(arr) && arr.length > 0 && arr[0].kind) {
+            thingsEl.innerHTML = arr.map(t => "<li>" + t.title + " [" + t.kind + "]</li>").join("");
+          }
+        } catch (_) {}
+      }
+    };
+    ws.onclose = () => setStatus("disconnected", "err");
+  }
+
+  $("signInBtn").onclick = () => signIn($("tokenInput").value);
+  $("themeBtn").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+  };
+  $("chatForm").onsubmit = e => {
+    e.preventDefault();
+    const text = $("prompt").value.trim();
+    if (!text || !ws || ws.readyState !== 1) return;
+    $("prompt").value = "";
+    addMsg(text, "user");
+    const body = JSON.stringify({ method: "chat.send", prompt: text, placeId: "home", driver: $("driver").value, conversationId: convId });
+    ws.send(wireCall(nextCallId++, 3, 1, body));
+  };
+
+  // Auto-redeem owner sign-in fragment `#<token>` without leaking it to URL history or cookies.
+  if (location.hash && location.hash.length > 1) {
+    const frag = decodeURIComponent(location.hash.slice(1));
+    history.replaceState(null, "", "/");
+    signIn(frag);
+  } else if (token) {
+    signIn(token);
+  }
+})();
+</script>
+</body>
+</html>
+"""
+    html
+}

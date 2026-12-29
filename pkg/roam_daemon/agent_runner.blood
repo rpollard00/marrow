@@ -1,0 +1,935 @@
+/// Live Durable Agent Chat Runner for `roamd`:
+/// - Bridges `SqliteDurableStore` directly into `bloodpie.durable_store.DurableStore`
+/// - Handles `chat.send` / `conversation.prompt` via `/chord` WebSocket, `chord.sock`, or `server.sock`
+/// - Commits durable conversation + user entry + `Generation` task through `CommitCoordinator`
+///   into `server/store.sqlite`
+/// - Executes real LLM turns via `bloodpie.pi_ai.LlmTransport` (`HttpTransport` + `OpenSslTls`)
+///   + `bloodpie.pi_tools.ToolExecutor` (`LocalToolExecutor`), or external CLI drivers
+///   (`claude` / `agy` / `codex` via `bloodpie.pi_drivers`)
+/// - Streams incremental `pi.live` deltas to subscribed Chord clients and persists final
+///   assistant + tool results durably in `server/store.sqlite` + updates the `Thing` in `roam_things`.
+namespace bloodpie.roam_daemon
+
+@derive(Eq, Show)
+pub struct AgentRuntimeConfig {
+    pub model_id: str = "gpt-4o-mini"
+    pub base_url: str = "https://api.openai.com/v1"
+    pub api_key: Option<str> = .None
+    pub api: bloodpie.pi_ai.KnownApi = .OpenAiCompletions
+    pub provider: str = "openai"
+    pub max_turns: u32 = 16u32
+    pub tool_timeout_ms: u64 = 30_000u64
+    pub system_prompt: str = "You are Pi Roam, a helpful coding and workspace assistant."
+}
+
+pub fn AgentRuntimeConfig.default() -> AgentRuntimeConfig {
+    AgentRuntimeConfig {}
+}
+
+pub fn AgentRuntimeConfig.from_flags(
+    model_opt: Option<str>,
+    base_url_opt: Option<str>,
+    api_key_opt: Option<str>
+) -> AgentRuntimeConfig needs { std.sys.Env } {
+    let model_id: str = match model_opt {
+        .Some(m) => m.clone()
+        .None => std.sys.Env.var("PI_MODEL") ?? "gpt-4o-mini"
+    }
+    let base_url: str = match base_url_opt {
+        .Some(u) => u.clone()
+        .None => std.sys.Env.var("PI_BASE_URL") ?? "https://api.openai.com/v1"
+    }
+    let api_key: Option<str> = match api_key_opt {
+        .Some(k) => if k.is_empty() { .None } else { .Some(k.clone()) }
+        .None => {
+            match std.sys.Env.var("PI_API_KEY") {
+                .Some(k) if !k.is_empty() => .Some(k)
+                _ => match std.sys.Env.var("OPENAI_API_KEY") {
+                    .Some(k) if !k.is_empty() => .Some(k)
+                    _ => match std.sys.Env.var("ANTHROPIC_API_KEY") {
+                        .Some(k) if !k.is_empty() => .Some(k)
+                        _ => .None
+                    }
+                }
+            }
+        }
+    }
+    let (provider, api) = infer_provider_and_api(model_id, base_url)
+    AgentRuntimeConfig {
+        model_id,
+        base_url,
+        api_key,
+        api,
+        provider,
+    }
+}
+
+priv fn infer_provider_and_api(model_id: str, base_url: str) -> (str, bloodpie.pi_ai.KnownApi) {
+    let low_m = ascii_lower_str(model_id)
+    let low_u = ascii_lower_str(base_url)
+    if low_u.contains("anthropic") || (low_m.starts_with("claude-") && !low_u.contains("127.0.0.1") && !low_u.contains("localhost")) {
+        return ("anthropic", .AnthropicMessages)
+    }
+    if low_u.contains("googleapis") || low_m.starts_with("gemini-") {
+        return ("google", .GoogleGenerativeAi)
+    }
+    ("openai", .OpenAiCompletions)
+}
+
+@derive(Eq, Show)
+pub struct ChatSendRequest {
+    pub conversation_id: Option<u64> = .None
+    pub thing_id: Option<str> = .None
+    pub place_id: str = bloodpie.roam_things.DEFAULT_HOME_PLACE_ID
+    pub prompt: str
+    pub driver: Option<str> = .None
+    pub model: Option<str> = .None
+    pub base_url: Option<str> = .None
+    pub api_key: Option<str> = .None
+    pub principal: str = "owner"
+}
+
+@derive(Eq, Show)
+pub struct LiveDeltaEvent {
+    pub conversation_id: u64
+    pub thing_id: str
+    pub seq: u64
+    pub delta_text: str
+    pub accumulated_text: str
+    pub done: bool
+}
+
+@derive(Eq, Show)
+pub struct ChatSendResult {
+    pub conversation_id: u64
+    pub thing_id: str
+    pub task_id: u64
+    pub assistant_text: str
+    pub tool_calls_run: u64
+    pub turns: u32
+    pub commit_seq: u64
+    pub thing_delta_wire_json: str
+    pub live_deltas: Vec<LiveDeltaEvent>
+}
+
+pub fn encode_live_delta_json(ev: LiveDeltaEvent) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("kind", "pi.live")
+        w.field_u64("conversationId", ev.conversation_id)
+        w.field_str("thingId", ev.thing_id)
+        w.field_u64("seq", ev.seq)
+        w.field_str("deltaText", ev.delta_text)
+        w.field_str("accumulatedText", ev.accumulated_text)
+        w.field_bool("done", ev.done)
+    }
+    w.finish()
+}
+
+pub fn encode_chat_send_result_json(res: ChatSendResult) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_u64("conversationId", res.conversation_id)
+        w.field_str("thingId", res.thing_id)
+        w.field_u64("taskId", res.task_id)
+        w.field_str("assistantText", res.assistant_text)
+        w.field_u64("toolCallsRun", res.tool_calls_run)
+        w.field_u64("turns", res.turns.to_u64())
+        w.field_u64("commitSeq", res.commit_seq)
+        w.field_u64("liveDeltaCount", res.live_deltas.len())
+    }
+    w.finish()
+}
+
+/// Parses a `chat.send` / `conversation.prompt` JSON request body.
+pub fn parse_chat_send_json(body_json: str, principal: str) -> ChatSendRequest fails { DaemonError } {
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let k = (try cur.kind()).ok() ?? fail .InvalidArg { msg: "chat.send body must be JSON object" }
+    if k != .Object {
+        fail .InvalidArg { msg: "chat.send body must be JSON object" }
+    }
+    let iter = cur
+    let conv_id: Option<u64> = .None
+    let thing_id: Option<str> = .None
+    let place_id = bloodpie.roam_things.DEFAULT_HOME_PLACE_ID
+    let prompt = ""
+    let driver: Option<str> = .None
+    let model: Option<str> = .None
+    let base_url: Option<str> = .None
+    let api_key: Option<str> = .None
+
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let key = f.key_str() ?? continue
+        if key == "prompt" || key == "text" || key == "message" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                prompt = ds.text
+            }
+        } else if key == "placeId" || key == "place_id" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { place_id = ds.text }
+            }
+        } else if key == "thingId" || key == "thing_id" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { thing_id = .Some(ds.text) }
+            }
+        } else if key == "conversationId" || key == "conversation_id" {
+            let fk = (try f.value.kind()).ok() ?? .Null
+            if fk == .Number {
+                if (try f.value.as_u64()).ok() is .Some(n) && n > 0u64 {
+                    conv_id = .Some(n)
+                }
+            } else if fk == .Str {
+                if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                    if (try std.num.parse_u64(ds.text)).ok() is .Some(n) && n > 0u64 {
+                        conv_id = .Some(n)
+                    }
+                }
+            }
+        } else if key == "driver" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { driver = .Some(ds.text) }
+            }
+        } else if key == "model" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { model = .Some(ds.text) }
+            }
+        } else if key == "baseUrl" || key == "base_url" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { base_url = .Some(ds.text) }
+            }
+        } else if key == "apiKey" || key == "api_key" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if !ds.text.is_empty() { api_key = .Some(ds.text) }
+            }
+        }
+    }
+
+    if prompt.trim().is_empty() {
+        fail .InvalidArg { msg: "chat.send requires non-empty 'prompt'" }
+    }
+    ChatSendRequest {
+        conversation_id: conv_id,
+        thing_id,
+        place_id,
+        prompt,
+        driver,
+        model,
+        base_url,
+        api_key,
+        principal: principal.clone(),
+    }
+}
+
+priv fn encode_user_entry_json(prompt: str, principal: str, place_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("role", "user")
+        w.field_str("text", prompt)
+        w.field_str("principal", principal)
+        w.field_str("placeId", place_id)
+    }
+    w.finish()
+}
+
+priv fn encode_assistant_entry_json(text: str, model_id: str, stop_reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("role", "assistant")
+        w.field_str("text", text)
+        w.field_str("model", model_id)
+        w.field_str("stopReason", stop_reason)
+    }
+    w.finish()
+}
+
+priv fn encode_tool_result_entry_json(call_id: str, tool_name: str, output: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("role", "tool_result")
+        w.field_str("toolCallId", call_id)
+        w.field_str("toolName", tool_name)
+        w.field_str("output", output)
+        w.field_bool("isError", is_error)
+    }
+    w.finish()
+}
+
+priv fn extract_json_str_field_simple(json_text: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = bloodpie.core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn build_history_messages(
+    snap: bloodpie.durable_core.SnapshotView,
+    conv_id: bloodpie.durable_core.ConversationId
+) -> Vec<bloodpie.pi_ai.Message> {
+    let entries: Vec<bloodpie.durable_core.EntryRecord> = []
+    snap.entries.for_each { _, e =>
+        if e.conversation_id == conv_id {
+            entries.push(e.clone())
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.id.raw < b.id.raw { .Less } else if a.id.raw > b.id.raw { .Greater } else { .Equal }
+    }
+    let msgs: Vec<bloodpie.pi_ai.Message> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind == "user_message" {
+            if extract_json_str_field_simple(e.payload_json, "text") is .Some(txt) {
+                msgs.push(.User {
+                    msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: txt }] },
+                })
+            }
+        } else if e.kind == "assistant_message" {
+            if extract_json_str_field_simple(e.payload_json, "text") is .Some(txt) {
+                if !txt.is_empty() {
+                    msgs.push(.Assistant {
+                        msg: bloodpie.pi_ai.AssistantMessage {
+                            content: [.Text { text: txt }],
+                            stop_reason: .Stop,
+                        },
+                    })
+                }
+            }
+        }
+    }
+    msgs
+}
+
+priv fn resolve_chat_cwd(
+    chord_store: bloodpie.roam_chord.ChordStore,
+    place_id: str
+) -> str needs { bloodpie.sqlite_wal.SqlSys } {
+    if (try bloodpie.roam_things.get_place(chord_store, place_id)) is .Ok(.Some(place)) {
+        return place.directory
+    }
+    if (try bloodpie.roam_things.get_place(chord_store, bloodpie.roam_things.DEFAULT_HOME_PLACE_ID)) is .Ok(.Some(home)) {
+        return home.directory
+    }
+    "/tmp"
+}
+
+priv fn truncate_preview(text: str, max_bytes: u64) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    let out = trimmed[0..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn allocate_durable_id(record_type: str) -> u64
+    needs { bloodpie.durable_store.DurableStore }
+    fails { DaemonError }
+{
+    match try bloodpie.durable_store.DurableStore.allocate_id(record_type) {
+        .Ok(id) => id
+        .Err(e) => fail .Durable { err: e }
+    }
+}
+
+priv fn run_external_driver_for_chat(
+    driver_name: str,
+    prompt: str,
+    cwd: str,
+    model_opt: Option<str>,
+    conv_id: bloodpie.durable_core.ConversationId,
+    live_doc_id: bloodpie.durable_core.DocumentId,
+    thing_id: str,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    now_ms: i64,
+    mut live_deltas: Vec<LiveDeltaEvent>
+) -> (str, u64)
+    needs { std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi }
+    fails { DaemonError }
+{
+    let kind = bloodpie.pi_drivers.DriverKind.parse(driver_name)
+        ?? fail .InvalidArg { msg: "unknown driver: $driver_name" }
+    let events: Vec<bloodpie.pi_drivers.DriverEvent> = match kind {
+        .ClaudeCli => {
+            let cfg = bloodpie.pi_drivers.ClaudeConfig { cwd: cwd.clone(), model: model_opt.clone() }
+            match try bloodpie.pi_drivers.ClaudeDriver.run_collect(cfg, prompt) {
+                .Ok(res) => res.events
+                .Err(e) => fail .Protocol { msg: "claude driver failed: $e" }
+            }
+        }
+        .CodexAppServer => {
+            let cfg = bloodpie.pi_drivers.CodexConfig { cwd: cwd.clone(), model: model_opt.clone() }
+            match try bloodpie.pi_drivers.CodexDriver.run_exec_collect(cfg, prompt) {
+                .Ok(res) => res.events
+                .Err(e) => fail .Protocol { msg: "codex driver failed: $e" }
+            }
+        }
+        .AgyAcp => {
+            let cfg = bloodpie.pi_drivers.AgyAcpConfig { cwd: cwd.clone() }
+            let sess = match try bloodpie.pi_drivers.AgyAcpSession.start(cfg) {
+                .Ok(s) => s
+                .Err(e) => fail .Protocol { msg: "agy driver start failed: $e" }
+            }
+            if (try sess.send_prompt(prompt)) is .Err(e) {
+                bloodpie.pi_drivers.AgyAcpSession.abort(move sess)
+                fail .Protocol { msg: "agy driver prompt failed: $e" }
+            }
+            let evs: Vec<bloodpie.pi_drivers.DriverEvent> = []
+            loop () {
+                match try sess.next_events() {
+                    .Ok(.Some(batch)) => {
+                        let finished = false
+                        for i in 0..batch.len() {
+                            let ev = batch[i].clone()
+                            if ev is .PermissionRequest { request_id, .. } {
+                                let _ = (try sess.respond_permission(request_id, .Deny {})).ok()
+                            }
+                            if ev is .TurnFinished { .. } { finished = true }
+                            evs.push(ev)
+                        }
+                        if finished { break }
+                        continue()
+                    }
+                    .Ok(.None) => break
+                    .Err(e) => {
+                        bloodpie.pi_drivers.AgyAcpSession.abort(move sess)
+                        fail .Protocol { msg: "agy driver failed: $e" }
+                    }
+                }
+            }
+            let _ = (try bloodpie.pi_drivers.AgyAcpSession.close(move sess)).ok()
+            evs
+        }
+    }
+
+    let acc = ""
+    let tool_calls: u64 = 0u64
+    let delta_seq: u64 = 1u64
+    for i in 0..events.len() {
+        match events[i] {
+            .TextDelta { delta } => {
+                acc.push(delta)
+                let lev = LiveDeltaEvent {
+                    conversation_id: conv_id.raw,
+                    thing_id: thing_id.clone(),
+                    seq: delta_seq,
+                    delta_text: delta.clone(),
+                    accumulated_text: acc.clone(),
+                    done: false,
+                }
+                delta_seq += 1u64
+                let _ = (try coord.stage_deferred_live(
+                    conv_id,
+                    live_doc_id,
+                    encode_live_delta_json(lev),
+                    now_ms,
+                    bloodpie.durable_runtime.DEFAULT_DEFERRED_WITHIN_MS
+                )).ok()
+                live_deltas.push(lev)
+            }
+            .ToolUse { .. } => {
+                tool_calls += 1u64
+            }
+            _ => {}
+        }
+    }
+    (acc, tool_calls)
+}
+
+/// Runs a complete durable chat turn:
+/// 1. Commits durable `ConversationRecord` + `user_message` entry + running `Generation` task
+///    through `CommitCoordinator` into `server/store.sqlite`.
+/// 2. Executes native LLM + tool loop (or requested external CLI driver), staging incremental
+///    `pi.live` deltas and invoking `on_live_delta` for live Chord subscriber streaming.
+/// 3. Persists final assistant + tool result entries durably, retires `pi.live`, completes the
+///    `Generation` task, enqueues `OutboxEventKind.RunEnded`, and creates/updates the `Thing`
+///    in `roam_things`.
+pub fn run_durable_chat_turn(
+    req: ChatSendRequest,
+    agent_cfg: AgentRuntimeConfig,
+    mut chord_store: bloodpie.roam_chord.ChordStore,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    now_ms: i64
+) -> ChatSendResult
+    needs {
+        bloodpie.durable_store.DurableStore,
+        bloodpie.pi_ai.LlmTransport,
+        bloodpie.pi_tools.ToolExecutor,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        std.sys.Process,
+        std.sys.Clock
+    }
+    fails { DaemonError }
+{
+    let cwd = resolve_chat_cwd(chord_store, req.place_id)
+    let effective_model_id = req.model ?? agent_cfg.model_id
+    let effective_base_url = req.base_url ?? agent_cfg.base_url
+    let effective_api_key: Option<str> = match req.api_key {
+        .Some(k) => .Some(k.clone())
+        .None => agent_cfg.api_key.clone()
+    }
+    let (eff_provider, eff_api) = if req.model is .Some(_) || req.base_url is .Some(_) {
+        infer_provider_and_api(effective_model_id, effective_base_url)
+    } else {
+        (agent_cfg.provider.clone(), agent_cfg.api)
+    }
+
+    let conv_id = match req.conversation_id {
+        .Some(id) => bloodpie.durable_core.ConversationId.new(id)
+        .None => bloodpie.durable_core.ConversationId.new(allocate_durable_id("conversation")?)
+    }
+    let user_entry_id = bloodpie.durable_core.RecordId.new(allocate_durable_id("entry")?)
+    let gen_task_id = bloodpie.durable_core.TaskId.new(allocate_durable_id("task")?)
+    let live_doc_id = bloodpie.durable_core.DocumentId.new(allocate_durable_id("document")?)
+    let thing_id: str = match req.thing_id {
+        .Some(tid) => tid.clone()
+        .None => "conv-${conv_id.raw}"
+    }
+
+    // 1. Snapshot + Durable Commit 1 (Conversation + User Entry + Generation Task)
+    let snap0 = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail .Durable { err: e }
+    }
+    let history = build_history_messages(snap0, conv_id)
+    let existing_conv = snap0.conversations.lookup(conv_id)
+
+    let conv_rec = match existing_conv {
+        .Some(c) => bloodpie.durable_core.ConversationRecord {
+            id: c.id,
+            owner_conversation_id: c.owner_conversation_id,
+            owner_task_id: c.owner_task_id,
+            run_epoch: bloodpie.durable_core.RunEpoch.new(c.run_epoch.raw + 1u64),
+            active_submission: c.active_submission,
+            budget: c.budget,
+            usage: c.usage,
+            meta_json: c.meta_json,
+        }
+        .None => bloodpie.durable_core.ConversationRecord {
+            id: conv_id,
+            owner_conversation_id: .None,
+            owner_task_id: .None,
+            run_epoch: bloodpie.durable_core.RunEpoch.new(1u64),
+            active_submission: .None,
+            budget: bloodpie.durable_core.TurnBudget.default(),
+            usage: bloodpie.durable_core.TurnUsage.zero(),
+            meta_json: "{\"placeId\":\"${req.place_id}\",\"thingId\":\"$thing_id\"}",
+        }
+    }
+
+    let gen_task = bloodpie.durable_core.TaskRecord {
+        id: gen_task_id,
+        conversation_id: conv_id,
+        parent_task_id: .None,
+        kind: .Generation { model_id: effective_model_id.clone(), turn_index: 0u32, phase: .Streaming },
+        state: .Running,
+        abort_requested: false,
+        background: false,
+        attempt: 0u32,
+        max_attempts: 3u32,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+
+    let start_plan = bloodpie.durable_core.plan_commit(move snap0) { move rtx =>
+        let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+        wtx.put_conversation(conv_rec.clone())
+        wtx.append_entry(bloodpie.durable_core.EntryDraft {
+            id: user_entry_id,
+            conversation_id: conv_id,
+            parent_id: .None,
+            is_head: true,
+            kind: "user_message",
+            payload_json: encode_user_entry_json(req.prompt, req.principal, req.place_id),
+        })
+        wtx.put_task(gen_task.clone())
+        bloodpie.durable_core.WriteTx.finish(move wtx)
+    }
+    match try coord.commit_one(start_plan, now_ms) {
+        .Ok(_) => {}
+        .Err(e) => fail .Runtime { err: e }
+    }
+
+    // 2. Execute Turn (external CLI driver OR native LlmTransport + ToolExecutor loop)
+    let live_deltas: Vec<LiveDeltaEvent> = []
+    let final_text = ""
+    let tool_calls_run: u64 = 0u64
+    let turns_done: u32 = 0u32
+    let last_entry_id = user_entry_id
+
+    let is_external = match req.driver {
+        .Some(drv) => !drv.is_empty() && drv != "native"
+        .None => false
+    }
+
+    if is_external {
+        let drv_name = req.driver ?? "claude"
+        let (ext_text, ext_tools) = run_external_driver_for_chat(
+            drv_name,
+            req.prompt,
+            cwd,
+            req.model,
+            conv_id,
+            live_doc_id,
+            thing_id,
+            mut coord,
+            now_ms,
+            mut live_deltas
+        )?
+        final_text = ext_text
+        tool_calls_run = ext_tools
+        turns_done = 1u32
+
+        let asst_entry_id = bloodpie.durable_core.RecordId.new(allocate_durable_id("entry")?)
+        let snap_ext = match try bloodpie.durable_store.DurableStore.snapshot() {
+            .Ok(s) => s
+            .Err(e) => fail .Durable { err: e }
+        }
+        let ext_plan = bloodpie.durable_core.plan_commit(move snap_ext) { move rtx =>
+            let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+            wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                id: asst_entry_id,
+                conversation_id: conv_id,
+                parent_id: .Some(last_entry_id),
+                is_head: true,
+                kind: "assistant_message",
+                payload_json: encode_assistant_entry_json(final_text, effective_model_id, "stop"),
+            })
+            bloodpie.durable_core.WriteTx.finish(move wtx)
+        }
+        match try coord.commit_one(ext_plan, now_ms) {
+            .Ok(_) => {}
+            .Err(e) => fail .Runtime { err: e }
+        }
+        last_entry_id = asst_entry_id
+    } else {
+        // Native multi-turn durable agent loop
+        history.push(.User {
+            msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: req.prompt.clone() }] },
+        })
+        let model = bloodpie.pi_ai.Model {
+            id: effective_model_id.clone(),
+            name: effective_model_id.clone(),
+            api: eff_api,
+            provider: eff_provider,
+            base_url: effective_base_url.clone(),
+        }
+        let system = bloodpie.pi_ai.SystemMessage {
+            sections: [bloodpie.pi_ai.SystemSection { id: "system", text: agent_cfg.system_prompt.clone() }],
+        }
+        let tools = bloodpie.pi_tools.default_coding_tools()
+        let delta_seq: u64 = 1u64
+
+        loop () {
+            if turns_done >= agent_cfg.max_turns { break }
+            let stream_req = bloodpie.pi_ai.StreamRequest {
+                model: model.clone(),
+                system: system.clone(),
+                messages: history.clone(),
+                tools: tools.clone(),
+                api_key: effective_api_key.clone(),
+                allow_http: effective_base_url.starts_with("http://"),
+                allow_private_ips: effective_base_url.contains("127.0.0.1") || effective_base_url.contains("localhost"),
+            }
+
+            let ai_ch = std.sync.Channel.new<bloodpie.pi_ai.AiEvent>(256u64)
+            let ai_sink = ai_ch.sink()
+            let stream_res = try bloodpie.pi_ai.LlmTransport.stream(stream_req, ai_sink)
+            std.sync.Sink.release(move ai_sink)
+            let drained = std.sync.Channel.into_vec(move ai_ch)
+
+            let turn_acc = ""
+            for i in 0..drained.len() {
+                if drained[i] is .TextDelta { delta, .. } {
+                    turn_acc.push(delta)
+                    let lev = LiveDeltaEvent {
+                        conversation_id: conv_id.raw,
+                        thing_id: thing_id.clone(),
+                        seq: delta_seq,
+                        delta_text: delta.clone(),
+                        accumulated_text: turn_acc.clone(),
+                        done: false,
+                    }
+                    delta_seq += 1u64
+                    let _ = (try coord.stage_deferred_live(
+                        conv_id,
+                        live_doc_id,
+                        encode_live_delta_json(lev),
+                        now_ms,
+                        bloodpie.durable_runtime.DEFAULT_DEFERRED_WITHIN_MS
+                    )).ok()
+                    live_deltas.push(lev)
+                }
+            }
+
+            let assistant = match stream_res {
+                .Ok(m) => m
+                .Err(e) => fail .Ai { err: e }
+            }
+
+            let asst_text = assistant.text_concat()
+            if !asst_text.is_empty() && turn_acc.is_empty() {
+                let lev = LiveDeltaEvent {
+                    conversation_id: conv_id.raw,
+                    thing_id: thing_id.clone(),
+                    seq: delta_seq,
+                    delta_text: asst_text.clone(),
+                    accumulated_text: asst_text.clone(),
+                    done: false,
+                }
+                delta_seq += 1u64
+                let _ = (try coord.stage_deferred_live(
+                    conv_id,
+                    live_doc_id,
+                    encode_live_delta_json(lev),
+                    now_ms,
+                    bloodpie.durable_runtime.DEFAULT_DEFERRED_WITHIN_MS
+                )).ok()
+                live_deltas.push(lev)
+            }
+            if !asst_text.is_empty() {
+                final_text = asst_text.clone()
+            }
+
+            // Persist assistant entry durably (causally flushes deferred pi.live first!).
+            let asst_entry_id = bloodpie.durable_core.RecordId.new(allocate_durable_id("entry")?)
+            let snap_a = match try bloodpie.durable_store.DurableStore.snapshot() {
+                .Ok(s) => s
+                .Err(e) => fail .Durable { err: e }
+            }
+            let asst_plan = bloodpie.durable_core.plan_commit(move snap_a) { move rtx =>
+                let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+                wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                    id: asst_entry_id,
+                    conversation_id: conv_id,
+                    parent_id: .Some(last_entry_id),
+                    is_head: true,
+                    kind: "assistant_message",
+                    payload_json: encode_assistant_entry_json(
+                        asst_text,
+                        effective_model_id,
+                        bloodpie.pi_ai.StopReason.as_str(assistant.stop_reason)
+                    ),
+                })
+                bloodpie.durable_core.WriteTx.finish(move wtx)
+            }
+            match try coord.commit_one(asst_plan, now_ms) {
+                .Ok(_) => {}
+                .Err(e) => fail .Runtime { err: e }
+            }
+            last_entry_id = asst_entry_id
+            history.push(.Assistant { msg: assistant.clone() })
+            turns_done += 1u32
+
+            // Collect tool calls ONLY when stop_reason != .Length (truncated tool-call guard)
+            let tool_calls: Vec<(str, str, str)> = []
+            if assistant.stop_reason != .Length {
+                for ci in 0..assistant.content.len() {
+                    if assistant.content[ci] is .ToolCall { id, name, arguments_json, .. } {
+                        tool_calls.push((id.clone(), name.clone(), arguments_json.clone()))
+                    }
+                }
+            }
+
+            if tool_calls.is_empty() {
+                break
+            }
+
+            for ti in 0..tool_calls.len() {
+                let tc = tool_calls[ti].clone()
+                let tool_task_id = bloodpie.durable_core.TaskId.new(allocate_durable_id("task")?)
+                let is_safe = tc.1 == "read" || tc.1 == "ls" || tc.1 == "grep" || tc.1 == "find"
+                let replay: bloodpie.durable_core.ReplayPolicy = if is_safe { .Safe } else { .Unsafe }
+
+                // Commit durable tool intent BEFORE executing side effects
+                let snap_ti = match try bloodpie.durable_store.DurableStore.snapshot() {
+                    .Ok(s) => s
+                    .Err(e) => fail .Durable { err: e }
+                }
+                let intent_plan = bloodpie.durable_core.plan_commit(move snap_ti) { move rtx =>
+                    let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(bloodpie.durable_core.TaskRecord {
+                        id: tool_task_id,
+                        conversation_id: conv_id,
+                        parent_task_id: .Some(gen_task_id),
+                        kind: .ToolCall {
+                            call_id: tc.0.clone(),
+                            tool_name: tc.1.clone(),
+                            replay,
+                            cancel_grace_ms: 2000u64,
+                            phase: .Executing,
+                        },
+                        state: .Running,
+                        abort_requested: false,
+                        background: false,
+                        attempt: 0u32,
+                        max_attempts: 1u32,
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    })
+                    bloodpie.durable_core.WriteTx.finish(move wtx)
+                }
+                match try coord.commit_one(intent_plan, now_ms) {
+                    .Ok(_) => {}
+                    .Err(e) => fail .Runtime { err: e }
+                }
+
+                // Execute real tool via ToolExecutor (`LocalToolExecutor`)
+                let outcome = bloodpie.pi_tools.ToolExecutor.execute(tc.1, tc.2, cwd, agent_cfg.tool_timeout_ms)
+                let out_text = outcome.text_concat()
+                tool_calls_run += 1u64
+
+                // Commit durable tool_result entry + terminal tool task
+                let tr_entry_id = bloodpie.durable_core.RecordId.new(allocate_durable_id("entry")?)
+                let tr_json = encode_tool_result_entry_json(tc.0, tc.1, out_text, outcome.is_error)
+                let snap_tr = match try bloodpie.durable_store.DurableStore.snapshot() {
+                    .Ok(s) => s
+                    .Err(e) => fail .Durable { err: e }
+                }
+                let tr_plan = bloodpie.durable_core.plan_commit(move snap_tr) { move rtx =>
+                    let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(bloodpie.durable_core.TaskRecord {
+                        id: tool_task_id,
+                        conversation_id: conv_id,
+                        parent_task_id: .Some(gen_task_id),
+                        kind: .ToolCall {
+                            call_id: tc.0.clone(),
+                            tool_name: tc.1.clone(),
+                            replay,
+                            cancel_grace_ms: 2000u64,
+                            phase: .AfterTool,
+                        },
+                        state: .Terminal { outcome: .Completed { result_json: tr_json.clone() } },
+                        abort_requested: false,
+                        background: false,
+                        attempt: 0u32,
+                        max_attempts: 1u32,
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    })
+                    wtx.append_entry(bloodpie.durable_core.EntryDraft {
+                        id: tr_entry_id,
+                        conversation_id: conv_id,
+                        parent_id: .Some(last_entry_id),
+                        is_head: true,
+                        kind: "tool_result",
+                        payload_json: tr_json.clone(),
+                    })
+                    bloodpie.durable_core.WriteTx.finish(move wtx)
+                }
+                match try coord.commit_one(tr_plan, now_ms) {
+                    .Ok(_) => {}
+                    .Err(e) => fail .Runtime { err: e }
+                }
+                last_entry_id = tr_entry_id
+
+                history.push(.ToolResult {
+                    msg: bloodpie.pi_ai.ToolResultMessage {
+                        tool_call_id: tc.0,
+                        tool_name: tc.1,
+                        content: outcome.content,
+                        is_error: outcome.is_error,
+                    },
+                })
+            }
+            continue()
+        }
+    }
+
+    // 3. Durable Commit Final: complete Generation task, retire pi.live, enqueue RunEnded outbox
+    let outbox_id = bloodpie.durable_core.OutboxId.new(allocate_durable_id("outbox")?)
+    let snap_end = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail .Durable { err: e }
+    }
+    let done_summary_json = encode_assistant_entry_json(final_text, effective_model_id, "stop")
+    let end_plan = bloodpie.durable_core.plan_commit(move snap_end) { move rtx =>
+        let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+        wtx.put_task(bloodpie.durable_core.TaskRecord {
+            id: gen_task_id,
+            conversation_id: conv_id,
+            parent_task_id: .None,
+            kind: .Generation { model_id: effective_model_id.clone(), turn_index: turns_done, phase: .Finalizing },
+            state: .Terminal { outcome: .Completed { result_json: done_summary_json.clone() } },
+            abort_requested: false,
+            background: false,
+            attempt: 0u32,
+            max_attempts: 3u32,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+        wtx.retire_document(live_doc_id)
+        wtx.enqueue_outbox(bloodpie.durable_core.OutboxEvent {
+            id: outbox_id,
+            kind: .RunEnded,
+            conversation_id: conv_id,
+            payload_json: done_summary_json.clone(),
+            created_at_ms: now_ms,
+            delivered_at_ms: .None,
+        })
+        bloodpie.durable_core.WriteTx.finish(move wtx)
+    }
+    let final_seq = match try coord.commit_one(end_plan, now_ms) {
+        .Ok(.Some(res)) => res.new_seq.raw
+        .Ok(.None) => coord.last_seq.raw
+        .Err(e) => fail .Runtime { err: e }
+    }
+
+    // 4. Create or update the Conversation `Thing` in `roam_things`
+    let thing_summary = truncate_preview(final_text, 160u64)
+    let turn_body = "User: ${req.prompt}\nAssistant: $final_text\n"
+    let thing_delta_json = match try bloodpie.roam_things.get_thing(chord_store, thing_id) {
+        .Ok(.Some(_)) => {
+            match try bloodpie.roam_things.update_thing(
+                mut chord_store,
+                thing_id,
+                bloodpie.roam_things.ThingPatch {
+                    summary: .Some(thing_summary),
+                    append_body: .Some(turn_body),
+                    state: .Some(.Active),
+                    conversation_id: .Some("${conv_id.raw}"),
+                },
+                now_ms
+            ) {
+                .Ok(mres) => mres.delta_wire_json
+                .Err(e) => fail .Things { err: e.clone() }
+            }
+        }
+        .Ok(.None) => {
+            let title = truncate_preview(req.prompt, 80u64)
+            match try bloodpie.roam_things.create_thing(
+                mut chord_store,
+                bloodpie.roam_things.CreateThingInput {
+                    id: thing_id.clone(),
+                    kind: .Conversation,
+                    title,
+                    summary: thing_summary,
+                    body: turn_body,
+                    place_id: req.place_id.clone(),
+                    conversation_id: .Some("${conv_id.raw}"),
+                    created_by: req.principal.clone(),
+                },
+                now_ms
+            ) {
+                .Ok(mres) => mres.delta_wire_json
+                .Err(e) => fail .Things { err: e.clone() }
+            }
+        }
+        .Err(e) => fail .Things { err: e.clone() }
+    }
+
+    ChatSendResult {
+        conversation_id: conv_id.raw,
+        thing_id,
+        task_id: gen_task_id.raw,
+        assistant_text: final_text,
+        tool_calls_run,
+        turns: turns_done,
+        commit_seq: final_seq,
+        thing_delta_wire_json: thing_delta_json,
+        live_deltas,
+    }
+}

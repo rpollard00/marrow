@@ -1,0 +1,683 @@
+/// Built-in Roam Server Plugins dispatched via Chord `Call` (and guarded by
+/// `RoamAdmission` role checks + `/etc/pi` `AdminPolicy` + Place root containment):
+/// - `files.list`, `files.read`, `files.write` (strictly scoped to Place root path)
+/// - `git.status`, `git.diff` (read-only git inspection scoped to Place root)
+/// - `terminal.exec` (bounded `bloodpie.pi_tools.exec_bash` with `killpg` timeout + spill)
+/// - `codemode.eval` (sandboxed QuickJS-NG via `bloodpie.pi_codemode.CodemodeEngine`)
+/// - `widget.build` (`bloodpie.roam_widgets.WidgetBuildLoop` self-repair build controller)
+/// - `schedule.add`, `schedule.list` (durable `.WaitingTimer` tasks in `WakeDaemon`)
+namespace bloodpie.roam_daemon
+
+pub const MAX_PLUGIN_READ_BYTES: u64 = 1_048_576u64
+pub const MAX_TERMINAL_TIMEOUT_MS: u64 = 120_000u64
+
+/// Returns built-in plugin metadata registered at `roamd` startup.
+pub fn builtin_plugin_metas() -> Vec<bloodpie.roam_plugins.PluginMeta> {
+    [
+        bloodpie.roam_plugins.PluginMeta {
+            id: "files",
+            so_path: "builtin:files",
+            rt_prefix: "roam_builtin_files",
+            version: ROAMD_VERSION,
+        },
+        bloodpie.roam_plugins.PluginMeta {
+            id: "git",
+            so_path: "builtin:git",
+            rt_prefix: "roam_builtin_git",
+            version: ROAMD_VERSION,
+        },
+        bloodpie.roam_plugins.PluginMeta {
+            id: "terminal",
+            so_path: "builtin:terminal",
+            rt_prefix: "roam_builtin_terminal",
+            version: ROAMD_VERSION,
+        },
+        bloodpie.roam_plugins.PluginMeta {
+            id: "codemode",
+            so_path: "builtin:codemode",
+            rt_prefix: "roam_builtin_codemode",
+            version: ROAMD_VERSION,
+        },
+        bloodpie.roam_plugins.PluginMeta {
+            id: "widget",
+            so_path: "builtin:widget",
+            rt_prefix: "roam_builtin_widget",
+            version: ROAMD_VERSION,
+        },
+        bloodpie.roam_plugins.PluginMeta {
+            id: "schedule",
+            so_path: "builtin:schedule",
+            rt_prefix: "roam_builtin_schedule",
+            version: ROAMD_VERSION,
+        },
+    ]
+}
+
+/// Returns `true` if `method` is one of the 10 built-in Roam plugin methods.
+pub fn is_builtin_plugin_method(method: str) -> bool {
+    method == "files.list"
+        || method == "files.read"
+        || method == "files.write"
+        || method == "git.status"
+        || method == "git.diff"
+        || method == "terminal.exec"
+        || method == "codemode.eval"
+        || method == "widget.build"
+        || method == "schedule.add"
+        || method == "schedule.list"
+}
+
+priv fn plugin_id_for_method(method: str) -> str {
+    if method.starts_with("files.") { return "files" }
+    if method.starts_with("git.") { return "git" }
+    if method.starts_with("terminal.") { return "terminal" }
+    if method.starts_with("codemode.") { return "codemode" }
+    if method.starts_with("widget.") { return "widget" }
+    if method.starts_with("schedule.") { return "schedule" }
+    method.clone()
+}
+
+priv fn required_action_for_plugin(method: str) -> bloodpie.roam_things.RoamAction {
+    if method == "files.list"
+        || method == "files.read"
+        || method == "git.status"
+        || method == "git.diff"
+        || method == "schedule.list"
+    {
+        return .ReadThing
+    }
+    .CreateThing
+}
+
+priv fn wildcard_match_plugin(pattern: str, value: str) -> bool {
+    if pattern == "*" { return true }
+    if pattern.ends_with("*") {
+        let prefix = pattern[0..pattern.len() - 1u64].clone()
+        return value.starts_with(prefix)
+    }
+    pattern == value
+}
+
+/// Enforces `/etc/pi` `AdminPolicy.plugins.deny` AND `RoamAdmission` role/channel checks.
+pub fn authorize_builtin_plugin(
+    admission: bloodpie.roam_things.RoamAdmission,
+    principal: str,
+    channel: bloodpie.roam_auth.PrincipalChannel,
+    place_id: str,
+    method: str
+) -> () fails { DaemonError } {
+    let plugin_id = plugin_id_for_method(method)
+    for i in 0..admission.policy.plugins.deny.len() {
+        let pat = admission.policy.plugins.deny[i]
+        if wildcard_match_plugin(pat, plugin_id) || wildcard_match_plugin(pat, method) {
+            fail .Forbidden { reason: "plugin '$method' denied by /etc/pi policy" }
+        }
+    }
+    let req_action = required_action_for_plugin(method)
+    match admission.authorize_action(principal, channel, req_action, .Some(place_id.clone())) {
+        .Ok(_) => {}
+        .Err(reason) => fail .Forbidden { reason }
+    }
+}
+
+/// Resolves `rel_path` strictly inside `place_root`, rejecting `..` escapes, null bytes,
+/// absolute escapes, and symlinks pointing outside `place_root`.
+pub fn resolve_place_scoped_path(place_root: str, raw_path: str) -> str
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    if place_root.trim().is_empty() || !place_root.starts_with("/") {
+        fail .InvalidArg { msg: "place root must be absolute" }
+    }
+    for i in 0..raw_path.len() {
+        if raw_path.byte(i) == 0u8 {
+            fail .Forbidden { reason: "path contains null byte" }
+        }
+    }
+    let norm_root = std.path.normalize(place_root)
+    let clean_rel = if raw_path.trim().is_empty() || raw_path.trim() == "." {
+        ""
+    } else {
+        raw_path.trim()
+    }
+    let joined = if clean_rel.is_empty() {
+        norm_root.clone()
+    } else if clean_rel.starts_with("/") {
+        std.path.normalize(clean_rel)
+    } else {
+        std.path.normalize(std.path.join(norm_root, clean_rel))
+    }
+
+    if joined != norm_root && !joined.starts_with("$norm_root/") {
+        fail .Forbidden { reason: "path '$raw_path' escapes place root" }
+    }
+
+    // Reject symlinks along relative path components inside place_root to prevent symlink escape.
+    if joined != norm_root {
+        let suffix = joined[(norm_root.len() + 1u64)..joined.len()].clone()
+        let parts = suffix.split("/")
+        let cur = norm_root.clone()
+        for i in 0..parts.len() {
+            let seg = parts[i]
+            if seg.is_empty() || seg == "." { continue }
+            cur = std.path.join(cur, seg)
+            if (try std.sys.Fs.lstat(cur)) is .Ok(st) {
+                if st.kind == .Symlink {
+                    fail .Forbidden { reason: "symlink escapes place root" }
+                }
+            }
+        }
+    }
+    joined
+}
+
+priv fn json_opt_str_field(body_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = bloodpie.core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn json_opt_u64_field(body_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn json_opt_i64_field(body_json: str, field: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_i64()).ok()
+}
+
+priv fn json_opt_bool_field(body_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+priv fn lookup_place_root(
+    chord_store: bloodpie.roam_chord.ChordStore,
+    place_id: str
+) -> str
+    needs { bloodpie.sqlite_wal.SqlSys }
+    fails { DaemonError }
+{
+    match try bloodpie.roam_things.get_place(chord_store, place_id) {
+        .Ok(.Some(place)) => place.directory
+        .Ok(.None) => fail .InvalidArg { msg: "unknown placeId: $place_id" }
+        .Err(e) => fail .Things { err: e }
+    }
+}
+
+priv fn plugin_files_list(place_root: str, args_json: str) -> str
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    let rel = json_opt_str_field(args_json, "path") ?? "."
+    let abs = resolve_place_scoped_path(place_root, rel)?
+    let entries = match try std.sys.Fs.list(abs) {
+        .Ok(es) => es
+        .Err(e) => fail .Io { msg: "files.list failed: $e" }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("path", rel)
+        w.field_array("entries") { mut w =>
+            for i in 0..entries.len() {
+                let nm = entries[i].name
+                let child = std.path.join(abs, nm)
+                let (kind_str, size_val) = match try std.sys.Fs.stat(child) {
+                    .Ok(st) => {
+                        let ks = match st.kind {
+                            .Dir => "dir"
+                            .File => "file"
+                            .Symlink => "symlink"
+                            _ => "other"
+                        }
+                        (ks, st.len)
+                    }
+                    .Err(_) => ("unknown", 0u64)
+                }
+                w.object { mut w =>
+                    w.field_str("name", nm)
+                    w.field_str("kind", kind_str)
+                    w.field_u64("size", size_val)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn plugin_files_read(place_root: str, args_json: str) -> str
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    let rel = json_opt_str_field(args_json, "path")
+        ?? fail .InvalidArg { msg: "files.read requires 'path'" }
+    let abs = resolve_place_scoped_path(place_root, rel)?
+    let raw = match try std.sys.Fs.read(abs) {
+        .Ok(b) => b
+        .Err(e) => fail .Io { msg: "files.read failed: $e" }
+    }
+    if raw.len() > MAX_PLUGIN_READ_BYTES {
+        fail .InvalidArg { msg: "files.read exceeds 1 MiB limit" }
+    }
+    let text = match try std.text.from_utf8(raw) {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidArg { msg: "files.read target is not valid UTF-8" }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("path", rel)
+        w.field_str("content", text)
+        w.field_u64("bytes", text.len())
+    }
+    w.finish()
+}
+
+priv fn plugin_files_write(place_root: str, args_json: str) -> str
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    let rel = json_opt_str_field(args_json, "path")
+        ?? fail .InvalidArg { msg: "files.write requires 'path'" }
+    let content = json_opt_str_field(args_json, "content")
+        ?? fail .InvalidArg { msg: "files.write requires 'content'" }
+    let abs = resolve_place_scoped_path(place_root, rel)?
+    if (try std.path.parent(abs)) is .Ok(par) {
+        if !par.is_empty() && par != place_root {
+            let _ = (try std.sys.Fs.make_dir_all(par)).ok()
+        }
+    }
+    match try std.sys.write_text(abs, content) {
+        .Ok(()) => {}
+        .Err(e) => fail .Io { msg: "files.write failed: $e" }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("path", rel)
+        w.field_u64("bytes", content.len())
+    }
+    w.finish()
+}
+
+priv fn plugin_git_status(place_root: str) -> str
+    needs { std.sys.Process }
+    fails { DaemonError }
+{
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, place_root)
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain=v1")
+    std.sys.arg(mut cmd, "-b")
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+
+    let (ok, stdout, stderr) = try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout, out.stderr)
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout, output.stderr)
+        std.sys.IoError { kind, .. } => fail .Io { msg: "git status spawn failed: $kind" }
+    }
+
+    let lines = stdout.lines()
+    let branch = ""
+    let dirty = false
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.starts_with("## ") {
+            branch = ln[3..ln.len()].clone().trim()
+        } else if !ln.trim().is_empty() {
+            dirty = true
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", ok)
+        w.field_str("branch", branch)
+        w.field_bool("dirty", dirty)
+        w.field_str("stdout", stdout)
+        w.field_str("stderr", stderr)
+    }
+    w.finish()
+}
+
+priv fn plugin_git_diff(place_root: str, args_json: str) -> str
+    needs { std.sys.Process, std.sys.Fs }
+    fails { DaemonError }
+{
+    let staged = json_opt_bool_field(args_json, "staged") ?? false
+    let path_opt = json_opt_str_field(args_json, "path")
+
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, place_root)
+    std.sys.arg(mut cmd, "diff")
+    if staged {
+        std.sys.arg(mut cmd, "--cached")
+    }
+    if path_opt is .Some(rel) && !rel.trim().is_empty() {
+        if rel.trim().starts_with("-") {
+            fail .Forbidden { reason: "git.diff path cannot start with '-'" }
+        }
+        let _ = resolve_place_scoped_path(place_root, rel)?
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, rel.trim())
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+
+    let (ok, stdout, stderr) = try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout, out.stderr)
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout, output.stderr)
+        std.sys.IoError { kind, .. } => fail .Io { msg: "git diff spawn failed: $kind" }
+    }
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", ok)
+        w.field_bool("staged", staged)
+        w.field_str("diff", stdout)
+        w.field_str("stderr", stderr)
+    }
+    w.finish()
+}
+
+priv fn plugin_terminal_exec(place_root: str, args_json: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi }
+    fails { DaemonError }
+{
+    let cmd_str = json_opt_str_field(args_json, "command")
+        ?? fail .InvalidArg { msg: "terminal.exec requires 'command'" }
+    let req_timeout = json_opt_u64_field(args_json, "timeoutMs") ?? 10_000u64
+    let timeout_ms = if req_timeout == 0u64 || req_timeout > MAX_TERMINAL_TIMEOUT_MS {
+        10_000u64
+    } else {
+        req_timeout
+    }
+    let bash_args = std.json.Writer.new()
+    bash_args.object { mut w =>
+        w.field_str("command", cmd_str)
+        w.field_u64("timeout", (timeout_ms + 999u64) / 1000u64)
+    }
+    let outcome = bloodpie.pi_tools.exec_bash(bash_args.finish(), place_root, timeout_ms)
+    let text = outcome.text_concat()
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", !outcome.is_error)
+        w.field_bool("isError", outcome.is_error)
+        w.field_str("output", text)
+    }
+    w.finish()
+}
+
+priv fn plugin_codemode_eval(args_json: str) -> str
+    needs { bloodpie.pi_codemode.QjsFfi, std.sys.Random }
+    fails { DaemonError }
+{
+    let code = json_opt_str_field(args_json, "code")
+        ?? fail .InvalidArg { msg: "codemode.eval requires 'code'" }
+    let timeout_ms = json_opt_u64_field(args_json, "timeoutMs") ?? 2_000u64
+    let seed = (json_opt_u64_field(args_json, "seed") ?? 1u64).to_u32()
+
+    let idx = match try bloodpie.pi_codemode.Bm25Index.build(bloodpie.pi_codemode.ApiCatalog.new()) {
+        .Ok(i) => i
+        .Err(e) => fail .Protocol { msg: "codemode index init failed: $e" }
+    }
+    let cfg = bloodpie.pi_codemode.CodemodeConfig {
+        timeout_ms,
+        seed,
+    }
+    let engine = bloodpie.pi_codemode.CodemodeEngine.new(cfg, move idx)
+    let outcome = match try engine.execute_pure(code) {
+        .Ok(o) => o
+        .Err(e) => fail .Protocol { msg: "codemode eval failed: $e" }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", outcome.is_ok())
+        w.field_str("status", "${outcome.status}")
+        w.field_str("resultJson", outcome.result_json)
+        w.field_str("consoleOutput", outcome.console_output)
+        w.field_str("error", outcome.error_text)
+    }
+    w.finish()
+}
+
+priv fn plugin_widget_build(place_root: str, args_json: str) -> str
+    needs { std.sys.Fs, bloodpie.roam_widgets.WidgetBuildRunner }
+    fails { DaemonError }
+{
+    let w_rel = json_opt_str_field(args_json, "widgetDir") ?? "."
+    let o_rel = json_opt_str_field(args_json, "outDir") ?? ".widget-out"
+    let db_opt = json_opt_str_field(args_json, "dbDir")
+    let max_rep = (json_opt_u64_field(args_json, "maxRepairAttempts") ?? 3u64).to_u32()
+
+    let widget_dir = resolve_place_scoped_path(place_root, w_rel)?
+    let out_dir = resolve_place_scoped_path(place_root, o_rel)?
+    let _ = (try std.sys.Fs.make_dir_all(out_dir)).ok()
+
+    let loop_st = bloodpie.roam_widgets.WidgetBuildLoop.new(widget_dir, out_dir, db_opt, max_rep)
+    let outcome = match try loop_st.step() {
+        .Ok(o) => o
+        .Err(e) => fail .Protocol { msg: "widget.build failed: $e" }
+    }
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        match outcome {
+            .Ready { build_gen, worker_id, binary_path, .. } => {
+                w.field_bool("ok", true)
+                w.field_str("status", "ready")
+                w.field_u64("buildGen", build_gen)
+                w.field_u64("workerId", worker_id)
+                w.field_str("binaryPath", binary_path)
+            }
+            .NeedsRepair { attempt, report, repair_prompt } => {
+                w.field_bool("ok", false)
+                w.field_str("status", "needs_repair")
+                w.field_u64("attempt", attempt.to_u64())
+                w.field_u64("diagnosticCount", report.diagnostics.len())
+                w.field_str("repairPrompt", repair_prompt)
+            }
+            .RepairExhausted { attempts, last_report } => {
+                w.field_bool("ok", false)
+                w.field_str("status", "repair_exhausted")
+                w.field_u64("attempts", attempts.to_u64())
+                w.field_u64("diagnosticCount", last_report.diagnostics.len())
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn plugin_schedule_add(
+    args_json: str,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    now_ms: i64
+) -> str
+    needs { bloodpie.durable_store.DurableStore }
+    fails { DaemonError }
+{
+    let delay_ms = json_opt_i64_field(args_json, "delayMs") ?? 60_000
+    let wake_at_ms = match json_opt_i64_field(args_json, "wakeAtMs") {
+        .Some(ts) => ts
+        .None => now_ms + delay_ms
+    }
+    let conv_id = match json_opt_u64_field(args_json, "conversationId") {
+        .Some(cid) if cid > 0u64 => bloodpie.durable_core.ConversationId.new(cid)
+        _ => bloodpie.durable_core.ConversationId.new(allocate_durable_id("conversation")?)
+    }
+    let task_id = bloodpie.durable_core.TaskId.new(allocate_durable_id("task")?)
+    let deadline_u64 = if wake_at_ms > 0 { wake_at_ms.to_u64() } else { 0u64 }
+
+    let snap = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail .Durable { err: e }
+    }
+    let has_conv = snap.conversations.contains(conv_id)
+    let plan = bloodpie.durable_core.plan_commit(move snap) { move rtx =>
+        let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+        if !has_conv {
+            wtx.put_conversation(bloodpie.durable_core.ConversationRecord {
+                id: conv_id,
+                owner_conversation_id: .None,
+                owner_task_id: .None,
+                run_epoch: bloodpie.durable_core.RunEpoch.new(1u64),
+                active_submission: .None,
+                budget: bloodpie.durable_core.TurnBudget.default(),
+                usage: bloodpie.durable_core.TurnUsage.zero(),
+                meta_json: "{\"scheduled\":true}",
+            })
+        }
+        wtx.put_task(bloodpie.durable_core.TaskRecord {
+            id: task_id,
+            conversation_id: conv_id,
+            parent_task_id: .None,
+            kind: .CodemodeDeadline { deadline_ms: deadline_u64 },
+            state: .WaitingTimer { wake_at_ms },
+            abort_requested: false,
+            background: true,
+            attempt: 0u32,
+            max_attempts: 1u32,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+        bloodpie.durable_core.WriteTx.finish(move wtx)
+    }
+    let batch_res = match try coord.commit_one(plan, now_ms) {
+        .Ok(r) => r
+        .Err(e) => fail .Runtime { err: e }
+    }
+    if batch_res is .Some(res) {
+        wake_daemon.apply_delta(res.delta)
+    }
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_u64("taskId", task_id.raw)
+        w.field_u64("conversationId", conv_id.raw)
+        w.field_i64("wakeAtMs", wake_at_ms)
+        w.field_u64("sleepingTimers", wake_daemon.sleeping_timer_count())
+    }
+    w.finish()
+}
+
+priv fn plugin_schedule_list(mut wake_daemon: bloodpie.durable_runtime.WakeDaemon) -> str
+    needs { bloodpie.durable_store.DurableStore }
+    fails { DaemonError }
+{
+    let snap = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail .Durable { err: e }
+    }
+    let timers: Vec<(u64, u64, i64)> = []
+    snap.tasks.for_each { _, t =>
+        if t.state.wake_at_ms() is .Some(w_ms) {
+            timers.push((t.id.raw, t.conversation_id.raw, w_ms))
+        }
+    }
+    timers.sort_by { a, b =>
+        if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else if a.0 < b.0 { .Less } else { .Greater }
+    }
+    let next_ms = wake_daemon.next_wake_ms()
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_u64("sleepingTimers", wake_daemon.sleeping_timer_count())
+        if next_ms is .Some(nms) {
+            w.field_i64("nextWakeMs", nms)
+        } else {
+            w.field_null("nextWakeMs")
+        }
+        w.field_array("schedules") { mut w =>
+            for i in 0..timers.len() {
+                w.object { mut w =>
+                    w.field_u64("taskId", timers[i].0)
+                    w.field_u64("conversationId", timers[i].1)
+                    w.field_i64("wakeAtMs", timers[i].2)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Dispatches a built-in Roam server plugin method (`files.*`, `git.*`, `terminal.exec`,
+/// `codemode.eval`, `widget.build`, `schedule.*`) after enforcing `RoamAdmission` and `/etc/pi`.
+pub fn dispatch_builtin_plugin(
+    method: str,
+    args_json: str,
+    principal: str,
+    channel: bloodpie.roam_auth.PrincipalChannel,
+    chord_store: bloodpie.roam_chord.ChordStore,
+    admission: bloodpie.roam_things.RoamAdmission,
+    mut coord: bloodpie.durable_runtime.CommitCoordinator,
+    mut wake_daemon: bloodpie.durable_runtime.WakeDaemon,
+    now_ms: i64
+) -> str
+    needs {
+        bloodpie.durable_store.DurableStore,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.roam_widgets.WidgetBuildRunner,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random
+    }
+    fails { DaemonError }
+{
+    let place_id = json_opt_str_field(args_json, "placeId") ?? bloodpie.roam_things.DEFAULT_HOME_PLACE_ID
+    authorize_builtin_plugin(admission, principal, channel, place_id, method)?
+
+    if method == "schedule.add" {
+        return plugin_schedule_add(args_json, mut coord, mut wake_daemon, now_ms)?
+    }
+    if method == "schedule.list" {
+        return plugin_schedule_list(mut wake_daemon)?
+    }
+    if method == "codemode.eval" {
+        return plugin_codemode_eval(args_json)?
+    }
+
+    let place_root = lookup_place_root(chord_store, place_id)?
+    if method == "files.list" {
+        return plugin_files_list(place_root, args_json)?
+    }
+    if method == "files.read" {
+        return plugin_files_read(place_root, args_json)?
+    }
+    if method == "files.write" {
+        return plugin_files_write(place_root, args_json)?
+    }
+    if method == "git.status" {
+        return plugin_git_status(place_root)?
+    }
+    if method == "git.diff" {
+        return plugin_git_diff(place_root, args_json)?
+    }
+    if method == "terminal.exec" {
+        return plugin_terminal_exec(place_root, args_json)?
+    }
+    if method == "widget.build" {
+        return plugin_widget_build(place_root, args_json)?
+    }
+
+    fail .InvalidArg { msg: "unknown builtin plugin method: $method" }
+}
