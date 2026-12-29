@@ -1,0 +1,648 @@
+/// Built-in `edit` tool:
+/// - Exact match first, fuzzy fallback (smart quotes, Unicode dashes, special spaces,
+///   fullwidth/ligatures, trailing whitespace)
+/// - Preserves UTF-8 BOM and per-line CRLF/LF line endings
+/// - Refuses ambiguous multiple matches, overlapping edits, and no-op edits
+/// - Supports both upstream `edits: [{ oldText, newText }]` and legacy `{ oldText, newText }`
+/// - Serialized per canonical file path via `PathLockTable`
+namespace bloodpie.pi_tools
+
+pub struct EditOp {
+    pub old_text: str
+    pub new_text: str
+}
+
+priv struct MatchedEdit {
+    pub edit_index: u64
+    pub match_index: u64
+    pub match_length: u64
+    pub new_text: str
+}
+
+@derive(Copy)
+priv struct LineSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn split_utf8_bom(raw: str) -> (str, str) {
+    if raw.len() >= 3u64 && raw.byte(0u64) == 0xEFu8 && raw.byte(1u64) == 0xBBu8 && raw.byte(2u64) == 0xBFu8 {
+        return (raw[0..3].clone(), raw[3..raw.len()].clone())
+    }
+    ("", raw.clone())
+}
+
+pub fn normalize_to_lf(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                i = i + 1u64
+            }
+            out.push_byte(10u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? text.clone()
+}
+
+priv fn push_fuzzy_char(mut out: std.bytes.Bytes, cp: u32, raw_slice: [u8]) -> () {
+    // Smart single quotes -> '
+    if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Au32 || cp == 0x201Bu32 {
+        out.push_byte(39u8)
+        return
+    }
+    // Smart double quotes -> "
+    if cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x201Eu32 || cp == 0x201Fu32 {
+        out.push_byte(34u8)
+        return
+    }
+    // Unicode dashes/hyphens/minus -> -
+    if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 {
+        out.push_byte(45u8)
+        return
+    }
+    // Special Unicode spaces -> ASCII space
+    if cp == 0x00A0u32 || (cp >= 0x2002u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        out.push_byte(32u8)
+        return
+    }
+    // Fullwidth ASCII variants (NFKC)
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        out.push_byte((cp - 0xFEE0u32).to_u8())
+        return
+    }
+    // Common NFKC ligatures & ellipsis
+    if cp == 0xFB00u32 { out.push_str("ff"); return }
+    if cp == 0xFB01u32 { out.push_str("fi"); return }
+    if cp == 0xFB02u32 { out.push_str("fl"); return }
+    if cp == 0xFB03u32 { out.push_str("ffi"); return }
+    if cp == 0xFB04u32 { out.push_str("ffl"); return }
+    if cp == 0x2026u32 { out.push_str("..."); return }
+    out.push_bytes(raw_slice)
+}
+
+priv fn trim_trailing_horiz_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+/// Normalize text for fuzzy edit matching:
+/// - Smart single/double quotes -> ASCII quotes
+/// - Unicode dashes/hyphens/minus -> ASCII `-`
+/// - Special Unicode spaces -> ASCII space
+/// - Fullwidth ASCII & common NFKC ligatures -> ASCII
+/// - Strip trailing horizontal whitespace per line
+pub fn normalize_for_fuzzy_match(text: str) -> str {
+    let lines = split_lines_raw(text)
+    let norm_lines: Vec<str> = []
+    for line in lines {
+        let buf = std.bytes.Bytes.with_capacity(line.len())
+        let raw_bytes = std.bytes.of_str(line)
+        let pos: u64 = 0u64
+        let n = line.len()
+        while pos < n {
+            let dec = std.text.decode_char(line, pos)
+            if dec.len == 0u64 {
+                break
+            }
+            push_fuzzy_char(mut buf, dec.c, raw_bytes.view_of()[pos..pos + dec.len])
+            pos = pos + dec.len
+        }
+        let converted = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? line.clone()
+        norm_lines.push(trim_trailing_horiz_ws(converted))
+    }
+    bloodpie.pi_ai.join_strs(norm_lines, "\n")
+}
+
+priv fn count_non_overlapping(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = haystack.len()
+    let step = needle.len()
+    while pos <= n {
+        match try haystack.find_from(needle, pos) {
+            .Ok(idx) => {
+                count = count + 1u64
+                pos = idx + step
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+priv fn get_line_spans(content: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let n = content.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if content.byte(i) == 10u8 {
+            spans.push(LineSpan { start, end: i + 1u64 })
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        spans.push(LineSpan { start, end: n })
+    }
+    spans
+}
+
+priv fn apply_replacements_slice(content: str, reps: Vec<MatchedEdit>, base_offset: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    let cursor: u64 = 0u64
+    for r in reps {
+        let local_start = r.match_index - base_offset
+        if local_start > cursor {
+            out.push_str(content[cursor..local_start])
+        }
+        out.push_str(r.new_text)
+        cursor = local_start + r.match_length
+    }
+    if cursor < content.len() {
+        out.push_str(content[cursor..content.len()])
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? content.clone()
+}
+
+priv fn widen_replacements_to_lines(
+    original_lf: str,
+    fuzzy_lf: str,
+    sorted_reps: Vec<MatchedEdit>
+) -> Result<Vec<MatchedEdit>, str> {
+    let orig_spans = get_line_spans(original_lf)
+    let fuzzy_spans = get_line_spans(fuzzy_lf)
+    if orig_spans.len() != fuzzy_spans.len() {
+        return .Err("Cannot preserve unchanged lines: line count changed during normalization")
+    }
+
+    // Group replacements whose touched line ranges overlap
+    let group_starts: Vec<u64> = []
+    let group_ends: Vec<u64> = []
+    let group_reps: Vec<Vec<MatchedEdit>> = []
+
+    for rep in sorted_reps {
+        let rep_start = rep.match_index
+        let rep_end = rep.match_index + rep.match_length
+        let start_line: u64 = 0u64
+        let found_start = for li in 0..fuzzy_spans.len() {
+            if rep_start >= fuzzy_spans[li].start && rep_start < fuzzy_spans[li].end {
+                start_line = li
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_start {
+            return .Err("Replacement range is outside file content")
+        }
+        let end_line = start_line
+        while end_line < fuzzy_spans.len() && fuzzy_spans[end_line].end < rep_end {
+            end_line = end_line + 1u64
+        }
+        if end_line >= fuzzy_spans.len() {
+            return .Err("Replacement range is outside file content")
+        }
+        let range_end = end_line + 1u64
+
+        if !group_starts.is_empty() && start_line < group_ends[group_ends.len() - 1u64] {
+            let last_idx = group_ends.len() - 1u64
+            if range_end > group_ends[last_idx] {
+                group_ends[last_idx] = range_end
+            }
+            group_reps[last_idx].push(MatchedEdit {
+                edit_index: rep.edit_index,
+                match_index: rep.match_index,
+                match_length: rep.match_length,
+                new_text: rep.new_text.clone(),
+            })
+        } else {
+            group_starts.push(start_line)
+            group_ends.push(range_end)
+            group_reps.push([MatchedEdit {
+                edit_index: rep.edit_index,
+                match_index: rep.match_index,
+                match_length: rep.match_length,
+                new_text: rep.new_text.clone(),
+            }])
+        }
+    }
+
+    let widened: Vec<MatchedEdit> = []
+    for gi in 0..group_starts.len() {
+        let sl = group_starts[gi]
+        let el = group_ends[gi]
+        let f_start = fuzzy_spans[sl].start
+        let f_end = fuzzy_spans[el - 1u64].end
+        let o_start = orig_spans[sl].start
+        let o_end = orig_spans[el - 1u64].end
+        let rebuilt = apply_replacements_slice(fuzzy_lf[f_start..f_end].clone(), group_reps[gi], f_start)
+        widened.push(MatchedEdit {
+            edit_index: gi,
+            match_index: o_start,
+            match_length: o_end - o_start,
+            new_text: rebuilt,
+        })
+    }
+    .Ok(widened)
+}
+
+priv fn detect_line_ending_at(original: str, offset: u64) -> str {
+    let n = original.len()
+    // Search forward for '\n'
+    let i = offset
+    while i < n {
+        if original.byte(i) == 10u8 {
+            if i > 0u64 && original.byte(i - 1u64) == 13u8 {
+                return "\r\n"
+            }
+            return "\n"
+        }
+        i = i + 1u64
+    }
+    // Search backward for '\n'
+    let j = if offset < n { offset } else { n }
+    while j > 0u64 {
+        j = j - 1u64
+        if original.byte(j) == 10u8 {
+            if j > 0u64 && original.byte(j - 1u64) == 13u8 {
+                return "\r\n"
+            }
+            return "\n"
+        }
+    }
+    if original.contains("\r") { "\r" } else { "\n" }
+}
+
+priv fn replace_lf_with_ending(text: str, ending: str) -> str {
+    if ending == "\n" {
+        return text.clone()
+    }
+    text.replace("\n", ending)
+}
+
+/// Splice LF-offset replacements back into `original` preserving untouched line endings.
+priv fn apply_replacements_to_original(original: str, reps: Vec<MatchedEdit>) -> str {
+    let orig_len = original.len()
+    let crlf_before: u64 = 0u64
+    let next_crlf_opt: Option<u64> = (try original.find_from("\r\n", 0u64)).ok()
+
+    let out = std.bytes.Bytes.with_capacity(orig_len)
+    let ends_with_cr = false
+    let orig_pos: u64 = 0u64
+
+    for rep in reps {
+        // Advance next_crlf to map rep.match_index -> original byte offset
+        while next_crlf_opt is .Some(nc) && nc - crlf_before < rep.match_index {
+            crlf_before = crlf_before + 1u64
+            next_crlf_opt = (try original.find_from("\r\n", nc + 2u64)).ok()
+        }
+        let start_orig = rep.match_index + crlf_before
+
+        if start_orig > orig_pos {
+            let chunk = original[orig_pos..start_orig]
+            if ends_with_cr && !chunk.is_empty() && chunk.byte(0u64) == 10u8 {
+                out.push_byte(10u8)
+            }
+            out.push_str(chunk)
+            ends_with_cr = !chunk.is_empty() && chunk.byte(chunk.len() - 1u64) == 13u8
+        }
+
+        let ending = detect_line_ending_at(original, start_orig)
+        let adapted = replace_lf_with_ending(rep.new_text, ending)
+        if !adapted.is_empty() {
+            if ends_with_cr && adapted.byte(0u64) == 10u8 {
+                out.push_byte(10u8)
+            }
+            out.push_str(adapted)
+            ends_with_cr = adapted.byte(adapted.len() - 1u64) == 13u8
+        }
+
+        let end_lf = rep.match_index + rep.match_length
+        while next_crlf_opt is .Some(nc) && nc - crlf_before < end_lf {
+            crlf_before = crlf_before + 1u64
+            next_crlf_opt = (try original.find_from("\r\n", nc + 2u64)).ok()
+        }
+        orig_pos = end_lf + crlf_before
+    }
+
+    if orig_pos < orig_len {
+        let tail = original[orig_pos..orig_len]
+        if ends_with_cr && !tail.is_empty() && tail.byte(0u64) == 10u8 {
+            out.push_byte(10u8)
+        }
+        out.push_str(tail)
+    }
+
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? original.clone()
+}
+
+priv fn sort_matched_edits(mut edits: Vec<MatchedEdit>) -> () {
+    // Simple insertion sort (typically 1-20 edits)
+    let i: u64 = 1u64
+    while i < edits.len() {
+        let j = i
+        while j > 0u64 && edits[j - 1u64].match_index > edits[j].match_index {
+            let a = MatchedEdit {
+                edit_index: edits[j - 1u64].edit_index,
+                match_index: edits[j - 1u64].match_index,
+                match_length: edits[j - 1u64].match_length,
+                new_text: edits[j - 1u64].new_text.clone(),
+            }
+            let b = MatchedEdit {
+                edit_index: edits[j].edit_index,
+                match_index: edits[j].match_index,
+                match_length: edits[j].match_length,
+                new_text: edits[j].new_text.clone(),
+            }
+            edits[j - 1u64] = b
+            edits[j] = a
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Core pure edit application on full file string (with optional UTF-8 BOM and CRLF/LF).
+pub fn apply_file_edits(raw_content: str, edits: Vec<EditOp>, display_path: str) -> Result<str, str> {
+    if edits.is_empty() {
+        return .Err("Edit tool input is invalid: edits must contain at least one replacement.")
+    }
+
+    let (bom, content_no_bom) = split_utf8_bom(raw_content)
+    let normalized_lf = normalize_to_lf(content_no_bom)
+
+    let norm_edits: Vec<EditOp> = []
+    for i in 0..edits.len() {
+        let old_lf = normalize_to_lf(edits[i].old_text)
+        let new_lf = normalize_to_lf(edits[i].new_text)
+        if old_lf.is_empty() {
+            if edits.len() == 1u64 {
+                return .Err("oldText must not be empty in ${display_path}.")
+            }
+            return .Err("edits[${i}].oldText must not be empty in ${display_path}.")
+        }
+        norm_edits.push(EditOp { old_text: old_lf, new_text: new_lf })
+    }
+
+    // Check whether all edits can match exact first; if any fails exact, fall back to fuzzy.
+    let need_fuzzy = for e in norm_edits {
+        if (try normalized_lf.find(e.old_text)).is_err() {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let search_base = if need_fuzzy {
+        normalize_for_fuzzy_match(normalized_lf)
+    } else {
+        normalized_lf.clone()
+    }
+
+    let matched: Vec<MatchedEdit> = []
+    for i in 0..norm_edits.len() {
+        let needle = if need_fuzzy {
+            normalize_for_fuzzy_match(norm_edits[i].old_text)
+        } else {
+            norm_edits[i].old_text.clone()
+        }
+        let first_idx_res = try search_base.find(needle)
+        let .Ok(match_idx) = first_idx_res else {
+            if norm_edits.len() == 1u64 {
+                return .Err("Could not find the exact text in ${display_path}. The old text must match exactly including all whitespace and newlines.")
+            }
+            return .Err("Could not find edits[${i}] in ${display_path}. The oldText must match exactly including all whitespace and newlines.")
+        }
+
+        let occurrences = count_non_overlapping(search_base, needle)
+        if occurrences > 1u64 {
+            if norm_edits.len() == 1u64 {
+                return .Err("Found ${occurrences} occurrences of the text in ${display_path}. The text must be unique. Please provide more context to make it unique.")
+            }
+            return .Err("Found ${occurrences} occurrences of edits[${i}] in ${display_path}. Each oldText must be unique. Please provide more context to make it unique.")
+        }
+
+        matched.push(MatchedEdit {
+            edit_index: i,
+            match_index: match_idx,
+            match_length: needle.len(),
+            new_text: norm_edits[i].new_text.clone(),
+        })
+    }
+
+    sort_matched_edits(mut matched)
+    for i in 1..matched.len() {
+        let prev = matched[i - 1u64]
+        let curr = matched[i]
+        if prev.match_index + prev.match_length > curr.match_index {
+            return .Err("edits[${prev.edit_index}] and edits[${curr.edit_index}] overlap in ${display_path}. Merge them into one edit or target disjoint regions.")
+        }
+    }
+
+    let final_reps: Vec<MatchedEdit> = if need_fuzzy {
+        match widen_replacements_to_lines(normalized_lf, search_base, matched) {
+            .Ok(w) => w
+            .Err(msg) => return .Err(msg)
+        }
+    } else {
+        matched
+    }
+
+    let new_lf = apply_replacements_slice(normalized_lf, final_reps, 0u64)
+    if new_lf == normalized_lf {
+        return .Err("No changes made to ${display_path}. The replacement produced identical content.")
+    }
+
+    let body_out = if content_no_bom == normalized_lf {
+        new_lf
+    } else {
+        apply_replacements_to_original(content_no_bom, final_reps)
+    }
+
+    if bom.is_empty() {
+        .Ok(body_out)
+    } else {
+        let full = bom.clone()
+        full.push(body_out)
+        .Ok(full)
+    }
+}
+
+priv fn parse_single_edit_obj(c: std.json.Cursor) -> Result<EditOp, str> {
+    let old_opt = (try c.opt_str("oldText")).ok() ?? .None
+    let old_val = match old_opt {
+        .Some(s) => s
+        .None => {
+            let alt = (try c.opt_str("old_text")).ok() ?? .None
+            let .Some(s2) = alt else {
+                return .Err("Edit entry missing required string field 'oldText'")
+            }
+            s2
+        }
+    }
+    let new_opt = (try c.opt_str("newText")).ok() ?? .None
+    let new_val = match new_opt {
+        .Some(s) => s
+        .None => {
+            let alt = (try c.opt_str("new_text")).ok() ?? .None
+            let .Some(s2) = alt else {
+                return .Err("Edit entry missing required string field 'newText'")
+            }
+            s2
+        }
+    }
+    .Ok(EditOp { old_text: old_val, new_text: new_val })
+}
+
+priv fn parse_edits_cursor(edits_cur: std.json.Cursor) -> Result<Vec<EditOp>, str> {
+    let kind = (try edits_cur.kind()).ok() ?? std.json.Kind.Null
+    if kind == std.json.Kind.Array {
+        let out: Vec<EditOp> = []
+        let arr_cur = edits_cur
+        loop {
+            let elem_res = try arr_cur.next_elem()
+            let .Ok(elem_opt) = elem_res else {
+                return .Err("Invalid JSON array in 'edits'")
+            }
+            let .Some(ec) = elem_opt else {
+                break
+            }
+            match parse_single_edit_obj(ec) {
+                .Ok(op) => out.push(op)
+                .Err(msg) => return .Err(msg)
+            }
+        }
+        return .Ok(out)
+    }
+    if kind == std.json.Kind.Object {
+        match parse_single_edit_obj(edits_cur) {
+            .Ok(op) => return .Ok([op])
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    if kind == std.json.Kind.Str {
+        // Some models send edits as a JSON-encoded string
+        if (try edits_cur.as_str()) is .Ok(inner_str) {
+            let inner_bytes = std.bytes.of_str(inner_str)
+            let inner_cur = std.json.Cursor.new(inner_bytes.view_of())
+            return parse_edits_cursor(inner_cur)
+        }
+    }
+    .Err("Parameter 'edits' must be an array of {oldText, newText} objects")
+}
+
+pub fn exec_edit(
+    args_json: str,
+    cwd: str,
+    locks: std.sync.Shared<std.sync.Mutex<PathLockTable>>
+) -> ToolOutcome
+    needs { std.sys.Fs }
+{
+    let raw_args = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw_args.view_of())
+
+    let path_res = try cur.opt_str("path")
+    let .Ok(path_opt) = path_res else {
+        return ToolOutcome.err_text("Invalid JSON arguments for edit tool")
+    }
+    let .Some(raw_path) = path_opt else {
+        return ToolOutcome.err_text("Missing required parameter: path")
+    }
+    if raw_path.trim().is_empty() {
+        return ToolOutcome.err_text("Parameter 'path' must not be empty")
+    }
+
+    let edits: Vec<EditOp> = []
+    if (try cur.get_field("edits")) is .Ok(.Some(edits_field)) {
+        match parse_edits_cursor(edits_field) {
+            .Ok(parsed) => {
+                for op in parsed {
+                    edits.push(EditOp {
+                        old_text: op.old_text.clone(),
+                        new_text: op.new_text.clone(),
+                    })
+                }
+            }
+            .Err(msg) => return ToolOutcome.err_text(msg)
+        }
+    }
+
+    // Also support legacy top-level oldText/newText (or old_text/new_text)
+    let legacy_old = (try cur.opt_str("oldText")).ok() ?? .None
+    let legacy_new = (try cur.opt_str("newText")).ok() ?? .None
+    if legacy_old is .Some(o) && legacy_new is .Some(n) {
+        edits.push(EditOp { old_text: o, new_text: n })
+    } else {
+        let snake_old = (try cur.opt_str("old_text")).ok() ?? .None
+        let snake_new = (try cur.opt_str("new_text")).ok() ?? .None
+        if snake_old is .Some(o) && snake_new is .Some(n) {
+            edits.push(EditOp { old_text: o, new_text: n })
+        }
+    }
+
+    if edits.is_empty() {
+        return ToolOutcome.err_text("Edit tool input is invalid. Provide 'edits' array or 'oldText'/'newText'.")
+    }
+
+    let abs_path = resolve_to_cwd(raw_path, cwd)
+    let lock_key = canonical_lock_key(abs_path)
+    let path_lock = acquire_path_lock(locks, lock_key)
+    defer std.sync.Shared.release_mutex(move path_lock)
+
+    let edit_count = edits.len()
+    let edit_outcome: Result<u64, str> = path_lock.with_mutex { _ =>
+        let stat_res = try std.sys.Fs.stat(abs_path)
+        let .Ok(st) = stat_res else {
+            return .Err("Could not edit file: ${raw_path}. File not found.")
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            return .Err("Could not edit file: ${raw_path}. Path is a directory.")
+        }
+
+        let read_res = try std.sys.Fs.read(abs_path)
+        let .Ok(raw_bytes) = read_res else {
+            return .Err("Could not read file: ${raw_path}")
+        }
+        if is_binary_bytes(raw_bytes.view_of()) {
+            return .Err("Cannot edit binary file: ${raw_path}")
+        }
+        let .Ok(raw_text) = try std.text.from_utf8_slice(raw_bytes.view_of()) else {
+            return .Err("Cannot edit non-UTF-8 file: ${raw_path}")
+        }
+
+        let updated = match apply_file_edits(raw_text, edits, raw_path) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(msg)
+        }
+
+        let wr = try std.sys.Fs.write(abs_path, std.bytes.of_str(updated))
+        if wr.is_err() {
+            return .Err("Failed to write edited file: ${raw_path}")
+        }
+        .Ok(edit_count)
+    }
+
+    match edit_outcome {
+        .Ok(cnt) => ToolOutcome.ok_text("Successfully replaced ${cnt} block(s) in ${raw_path}.")
+        .Err(msg) => ToolOutcome.err_text(msg)
+    }
+}
