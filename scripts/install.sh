@@ -537,6 +537,7 @@ EOF
     mv -f "$shim_tmp" "$shim_dest"
   }
 
+  write_shim marrow marrow
   write_shim ribo ribo
   write_shim mito mito
   write_shim ribod ribod
@@ -544,7 +545,7 @@ EOF
   if "$interactive"; then printf '\r\033[2K' >&2; fi
   printf '  %sInstalled Marrow %s (AppImage)%s\n' "$green" "$version" "$reset" >&2
   printf '    AppImage: %s\n' "$appimage_dest" >&2
-  printf '    Commands: %s/{ribo,mito,ribod}\n\n' "$bin_dir" >&2
+  printf '    Commands: %s/{marrow,ribo,mito,ribod}\n\n' "$bin_dir" >&2
 else
   asset_url="$(parse_manifest_field "$manifest_file" "tarball" "url")"
   asset_sha="$(parse_manifest_field "$manifest_file" "tarball" "sha256")"
@@ -612,7 +613,7 @@ else
   step "Activating Marrow ${version}..."
   atomic_symlink "versions/${version}" "${marrow_home}/current"
 
-  for cmd_name in mito ribo ribod; do
+  for cmd_name in marrow mito ribo ribod; do
     if [ -e "${target_dir}/bin/${cmd_name}" ]; then
       atomic_symlink "${marrow_home}/current/bin/${cmd_name}" "${bin_dir}/${cmd_name}"
     fi
@@ -630,13 +631,17 @@ else
   if "$interactive"; then printf '\r\033[2K' >&2; fi
   printf '  %sInstalled Marrow %s%s\n' "$green" "$version" "$reset" >&2
   printf '    Home:     %s/current -> versions/%s\n' "$marrow_home" "$version" >&2
-  printf '    Commands: %s/{mito,ribo,ribod}\n\n' "$bin_dir" >&2
+  if [ -e "${target_dir}/bin/marrow" ]; then
+    printf '    Commands: %s/{marrow,mito,ribo,ribod}\n\n' "$bin_dir" >&2
+  else
+    printf '    Commands: %s/{mito,ribo,ribod}\n\n' "$bin_dir" >&2
+  fi
 fi
 
 # Print clean PATH hint if bin_dir is not yet on PATH.
 case ":${PATH}:" in
   *":${bin_dir}:"* | *":${bin_dir}/:"*)
-    printf '  Run %smito%s (CLI), %sribo%s (desktop), or %sribod%s (daemon).\n\n' "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" >&2
+    printf '  Run %smarrow doctor%s (stack), %smito%s (CLI), %sribo%s (desktop), or %sribod%s (daemon).\n\n' "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" >&2
     ;;
   *)
     path_display="$bin_dir"

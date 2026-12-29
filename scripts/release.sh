@@ -129,15 +129,18 @@ detect_target() {
     return 1
 }
 
+MARROW_CLI_INFO="$(detect_target marrow_cli || true)"
 MITO_INFO="$(detect_target mito pi_cli || true)"
 RIBOD_INFO="$(detect_target ribod roam_daemon || true)"
 RIBO_INFO="$(detect_target ribo app || true)"
 
+MARROW_CLI_PKG="${MARROW_CLI_INFO%%$'\t'*}"; MARROW_CLI_ENTRY="${MARROW_CLI_INFO#*$'\t'}"
 MITO_PKG="${MITO_INFO%%$'\t'*}"; MITO_ENTRY="${MITO_INFO#*$'\t'}"
 RIBOD_PKG="${RIBOD_INFO%%$'\t'*}"; RIBOD_ENTRY="${RIBOD_INFO#*$'\t'}"
 RIBO_PKG="${RIBO_INFO%%$'\t'*}"; RIBO_ENTRY="${RIBO_INFO#*$'\t'}"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
+    [ -n "$MARROW_CLI_ENTRY" ] || { echo "release.sh: could not detect marrow_cli entry target" >&2; exit 1; }
     [ -n "$MITO_ENTRY" ] || { echo "release.sh: could not detect mito/pi_cli entry target" >&2; exit 1; }
     [ -n "$RIBOD_ENTRY" ] || { echo "release.sh: could not detect ribod/roam_daemon entry target" >&2; exit 1; }
     [ -n "$RIBO_ENTRY" ] || { echo "release.sh: could not detect ribo/app entry target" >&2; exit 1; }
@@ -166,9 +169,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   out_dir:     ${OUT_ABS}
   base_url:    ${BASE_URL}
   targets:
-    mito  <- ${MITO_PKG:-<prebuilt>} (${MITO_ENTRY:-prebuilt})
-    ribod <- ${RIBOD_PKG:-<prebuilt>} (${RIBOD_ENTRY:-prebuilt})
-    ribo  <- ${RIBO_PKG:-<prebuilt>} (${RIBO_ENTRY:-prebuilt})
+    marrow <- ${MARROW_CLI_PKG:-<prebuilt>} (${MARROW_CLI_ENTRY:-prebuilt})
+    mito   <- ${MITO_PKG:-<prebuilt>} (${MITO_ENTRY:-prebuilt})
+    ribod  <- ${RIBOD_PKG:-<prebuilt>} (${RIBOD_ENTRY:-prebuilt})
+    ribo   <- ${RIBO_PKG:-<prebuilt>} (${RIBO_ENTRY:-prebuilt})
   artifacts:
     tarball:   ${TARBALL_PATH}
     appdir:    ${APPDIR_PATH}
@@ -239,6 +243,10 @@ if [ "$SKIP_BUILD" -eq 1 ]; then
     copy_prebuilt mito mito pi-blood
     copy_prebuilt ribod ribod roamd
     copy_prebuilt ribo ribo bloodpie
+    if [ -f "${PREBUILT_BIN_DIR}/marrow" ]; then
+        cp "${PREBUILT_BIN_DIR}/marrow" "${BIN_STAGE}/marrow"
+        chmod 0755 "${BIN_STAGE}/marrow"
+    fi
 else
     if [ -f "$VERSION_BLOOD" ]; then
         VERSION_BACKUP="$(mktemp "${TMPDIR:-/tmp}/marrow-version-blood.XXXXXX")"
@@ -268,7 +276,7 @@ EOF
         local lib_dir="$2"
         mkdir -p "$lib_dir"
         local bin line soname resolved
-        for bin in "${bin_dir}/mito" "${bin_dir}/ribod"; do
+        for bin in "${bin_dir}/marrow" "${bin_dir}/mito" "${bin_dir}/ribod"; do
             [ -x "$bin" ] || continue
             while IFS= read -r line; do
                 case "$line" in
@@ -316,13 +324,15 @@ EOF
         local cc_wrap="${STAGE_DIR}/cc-rpath.sh"
         ensure_generated_assets
         make_rpath_cc_wrapper "$cc_wrap"
+        echo "[release] Building marrow (${MARROW_CLI_ENTRY}, v${VERSION})..."
+        BLOOD_CC="$cc_wrap" blood build --release "$MARROW_CLI_ENTRY" -o "${out_dir}/marrow"
         echo "[release] Building mito (${MITO_ENTRY}, v${VERSION})..."
         BLOOD_CC="$cc_wrap" blood build --release "$MITO_ENTRY" -o "${out_dir}/mito"
         echo "[release] Building ribod (${RIBOD_ENTRY}, v${VERSION})..."
         BLOOD_CC="$cc_wrap" blood build --release "$RIBOD_ENTRY" -o "${out_dir}/ribod"
         echo "[release] Building ribo (${RIBO_ENTRY}, v${VERSION})..."
         BLOOD_CC="$cc_wrap" blood build --release "$RIBO_ENTRY" -o "${out_dir}/ribo"
-        chmod 0755 "${out_dir}/mito" "${out_dir}/ribod" "${out_dir}/ribo"
+        chmod 0755 "${out_dir}/marrow" "${out_dir}/mito" "${out_dir}/ribod" "${out_dir}/ribo"
         bundle_core_libs "$out_dir" "$lib_dir"
     }
 
@@ -362,11 +372,12 @@ EOF
                     -e "HOME=/home/dev" \
                     -e "BLOOD_CC=${CC_WRAP_CONT}" \
                     "$PORTABLE_IMG" bash -lc "set -euo pipefail
+                        blood build --release '${MARROW_CLI_ENTRY}' -o '${REL_BIN_STAGE}/marrow'
                         blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
                         blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
-                        chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'
+                        chmod 0755 '${REL_BIN_STAGE}/marrow' '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'
                         mkdir -p '${REL_LIB_STAGE}'
-                        for bin in '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
+                        for bin in '${REL_BIN_STAGE}/marrow' '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
                             ldd \"\$bin\" | awk '/=> \//{print \$1, \$3}' | while read -r so path; do
                                 case \"\$so\" in
                                     libssl.so.*|libcrypto.so.*|libsqlite3.so.*)
@@ -403,12 +414,13 @@ EOF
                 "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
                     [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
                     [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
+                    BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${MARROW_CLI_ENTRY}' -o '${REL_BIN_STAGE}/marrow'
                     BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
                     BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
                     BLOOD_CC='${CC_WRAP_CONT}' blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
-                    chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'
+                    chmod 0755 '${REL_BIN_STAGE}/marrow' '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'
                     mkdir -p '${REL_LIB_STAGE}'
-                    for bin in '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
+                    for bin in '${REL_BIN_STAGE}/marrow' '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod'; do
                         ldd \"\$bin\" | awk '/=> \//{print \$1, \$3}' | while read -r so path; do
                             case \"\$so\" in
                                 libssl.so.*|libcrypto.so.*|libsqlite3.so.*|libbrotli*.so.*|libzstd.so.*)
@@ -424,6 +436,9 @@ EOF
             rm -f "$CC_WRAP_HOST"
             if [ "$COPY_BACK" -eq 1 ]; then
                 cp "${WORKSPACE_BIN_STAGE}/bin/mito" "${WORKSPACE_BIN_STAGE}/bin/ribod" "${WORKSPACE_BIN_STAGE}/bin/ribo" "${BIN_STAGE}/"
+                if [ -f "${WORKSPACE_BIN_STAGE}/bin/marrow" ]; then
+                    cp "${WORKSPACE_BIN_STAGE}/bin/marrow" "${BIN_STAGE}/"
+                fi
                 if [ -d "${WORKSPACE_BIN_STAGE}/lib" ]; then
                     cp -a "${WORKSPACE_BIN_STAGE}/lib/." "${LIB_STAGE}/" 2>/dev/null || true
                 fi
@@ -542,6 +557,9 @@ TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
 TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
 mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps" "${TAR_TREE}/share/marrow/docs" "${TAR_TREE}/share/marrow/examples"
 cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
+if [ -f "${BIN_STAGE}/marrow" ]; then
+    cp "${BIN_STAGE}/marrow" "${TAR_TREE}/bin/"
+fi
 cp -a "${LIB_STAGE}/." "${TAR_TREE}/lib/" 2>/dev/null || true
 cp "${SHARE_APPS}/ribo.desktop" "${TAR_TREE}/share/applications/ribo.desktop"
 cp "${SHARE_ICONS}/ribo.svg" "${TAR_TREE}/share/icons/hicolor/scalable/apps/ribo.svg"
@@ -567,6 +585,9 @@ mkdir -p "${APPDIR_PATH}/usr/bin" \
     "${APPDIR_PATH}/usr/share/marrow/examples"
 
 cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
+if [ -f "${BIN_STAGE}/marrow" ]; then
+    cp "${BIN_STAGE}/marrow" "${APPDIR_PATH}/usr/bin/"
+fi
 cp -a "${LIB_STAGE}/." "${APPDIR_PATH}/usr/lib/" 2>/dev/null || true
 if [ -d "$ROOT/docs" ]; then
     cp -a "$ROOT/docs/." "${APPDIR_PATH}/usr/share/marrow/docs/"
@@ -592,6 +613,7 @@ export PATH="${HERE}/usr/bin:${PATH}"
 entry="${MARROW_APPIMAGE_ENTRYPOINT:-}"
 if [ -z "$entry" ]; then
     case "$(basename "${ARGV0:-$0}")" in
+        marrow) entry="marrow" ;;
         mito) entry="mito" ;;
         ribod) entry="ribod" ;;
         *) entry="ribo" ;;
@@ -599,6 +621,7 @@ if [ -z "$entry" ]; then
 fi
 
 case "$entry" in
+    marrow) exec "${HERE}/usr/bin/marrow" "$@" ;;
     mito) exec "${HERE}/usr/bin/mito" "$@" ;;
     ribod) exec "${HERE}/usr/bin/ribod" "$@" ;;
     *) exec "${HERE}/usr/bin/ribo" "$@" ;;
