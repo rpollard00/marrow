@@ -116,6 +116,18 @@ def check_strict_no_stubs(errors: list[str]) -> None:
                 errors.append(f"pkg/mito/subcommands.blood: {reason}")
 
 
+def check_marrow_system_prompts(errors: list[str]) -> None:
+    targets = [
+        (ROOT / "pkg" / "mito_core" / "resources.blood", "running inside pi,", "mito system prompt must identify as Mito/Marrow, not pi"),
+        (ROOT / "pkg" / "ribod" / "agent_runner.blood", "You are Pi Roam,", "ribod system prompt must identify as Ribo/Marrow, not Pi Roam"),
+    ]
+    for p, needle, reason in targets:
+        if not p.exists():
+            continue
+        if needle in read_text(p):
+            errors.append(f"{p.relative_to(ROOT)}: {reason}")
+
+
 def main() -> int:
     strict = "--strict" in sys.argv[1:]
     errors: list[str] = []
@@ -126,6 +138,7 @@ def main() -> int:
     check_no_user_agent_dir_mutation(errors)
     check_no_wgpu_dependency(errors)
     check_no_anthropic_driver(errors)
+    check_marrow_system_prompts(errors)
     if strict:
         check_strict_no_stubs(errors)
 

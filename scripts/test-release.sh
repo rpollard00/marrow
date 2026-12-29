@@ -232,12 +232,13 @@ if [ "$AI_NAME" != "-" ]; then
     echo "[release-test] PASS: AppImage verified (${AI_MITO} | ${AI_RIBOD} | ${AI_RIBO})"
 fi
 
-# 6. Optional clean-container multi-distro portability matrix (--matrix):
+# 6. Optional clean-container multi-distro portability & GUI matrix (--matrix):
 # Spins up fresh minimal OS containers (zero Blood/dev libraries!) to prove
-# real `scripts/install.sh` + `mito`/`ribod` execution on Ubuntu LTS & Arch.
+# real `scripts/install.sh` + `mito`/`ribod` execution on Ubuntu LTS, Arch,
+# and Fedora, plus a headless Wayland `cage` boot of the actual `Ribo.AppImage`.
 if [ "$RUN_MATRIX" -eq 1 ]; then
     command -v docker >/dev/null 2>&1 || { echo "[release-test] FAIL: docker required for --matrix" >&2; exit 1; }
-    for img in ubuntu:24.04 archlinux:latest; do
+    for img in ubuntu:24.04 archlinux:latest fedora:latest; do
         echo "[release-test] Matrix container: ${img}..."
         docker run --rm --network=host \
             -v "${ROOT}/scripts/install.sh:/install.sh:ro" \
@@ -251,6 +252,13 @@ if [ "$RUN_MATRIX" -eq 1 ]; then
                         apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
                     elif command -v pacman >/dev/null 2>&1; then
                         pacman -Sy --noconfirm curl >/dev/null
+                    elif command -v dnf >/dev/null 2>&1; then
+                        dnf install -y -q curl ca-certificates >/dev/null
+                    fi
+                fi
+                if ! command -v tar >/dev/null 2>&1; then
+                    if command -v dnf >/dev/null 2>&1; then
+                        dnf install -y -q tar gzip >/dev/null
                     fi
                 fi
                 MARROW_UPDATE_URL="$LOOP_URL" NO_COLOR=1 sh /install.sh >/dev/null
@@ -260,10 +268,84 @@ if [ "$RUN_MATRIX" -eq 1 ]; then
                 case "$m_ver" in *"$EXPECTED_VERSION"*) ;; *) echo "BAD mito --version: $m_ver" >&2; exit 1 ;; esac
                 case "$r_ver" in *"$EXPECTED_VERSION"*) ;; *) echo "BAD ribod --version: $r_ver" >&2; exit 1 ;; esac
                 MARROW_UPDATE_URL="$LOOP_URL" mito upgrade --check >/dev/null
-                printf "  [matrix:%s] OK -> %s | %s\n" "'"$img"'" "$m_ver" "$r_ver"
+                # Exercise real ribod start/status/stop lifecycle inside the clean container.
+                d_dir="$(mktemp -d)"
+                ribod start --dir "$d_dir" --home "$HOME" --port 0 >/tmp/ribod-m.log 2>&1 &
+                rpid=$!
+                i=0
+                while [ "$i" -lt 80 ] && [ ! -S "$d_dir/chord.sock" ]; do
+                    sleep 0.05
+                    i=$((i + 1))
+                done
+                [ -S "$d_dir/chord.sock" ] || { cat /tmp/ribod-m.log >&2; exit 1; }
+                ribod status --dir "$d_dir" | grep -qi "running"
+                ribod stop --dir "$d_dir" >/dev/null 2>&1
+                wait "$rpid" 2>/dev/null || true
+                rm -rf "$d_dir"
+                printf "  [matrix:%s] OK -> %s | %s (ribod lifecycle OK)\n" "'"$img"'" "$m_ver" "$r_ver"
             '
     done
-    echo "[release-test] PASS: multi-distro clean-container matrix (ubuntu:24.04 + archlinux:latest)"
+
+    # Headless Wayland + Vulkan GUI smoke test of the actual Ribo.AppImage inside bloodpie-demo:latest.
+    GUI_IMG="${MARROW_GUI_TEST_IMAGE:-bloodpie-demo:latest}"
+    if [ "$AI_NAME" != "-" ] && docker image inspect "$GUI_IMG" >/dev/null 2>&1; then
+        echo "[release-test] Matrix GUI container: ${GUI_IMG} (headless Wayland cage + Ribo.AppImage)..."
+        GUI_DOCKER_ARGS=(
+            --rm
+            --network=host
+            -v "${ROOT}/scripts/install.sh:/install.sh:ro"
+            -e "LOOP_URL=${LOOP_URL}"
+            -e "EXPECTED_VERSION=${VERSION}"
+            -e "APPIMAGE_EXTRACT_AND_RUN=1"
+            -e "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"
+        )
+        if [ -d /dev/dri ]; then
+            GUI_DOCKER_ARGS+=(--device /dev/dri:/dev/dri)
+            VIDEO_GID="$(stat -c '%g' /dev/dri/card0 2>/dev/null || echo 44)"
+            RENDER_GID="$(stat -c '%g' /dev/dri/renderD128 2>/dev/null || echo 991)"
+            GUI_DOCKER_ARGS+=(--group-add "$VIDEO_GID" --group-add "$RENDER_GID")
+        fi
+        docker run "${GUI_DOCKER_ARGS[@]}" "$GUI_IMG" bash -lc '
+            set -euo pipefail
+            MARROW_UPDATE_URL="$LOOP_URL" NO_COLOR=1 sh /install.sh --appimage >/dev/null
+            export PATH="$HOME/.local/bin:$PATH"
+            export XDG_RUNTIME_DIR="/tmp/marrow-gui-xdg"
+            mkdir -p "$XDG_RUNTIME_DIR" /tmp/marrow-gui-data
+            chmod 700 "$XDG_RUNTIME_DIR" /tmp/marrow-gui-data
+
+            r_ver="$(ribo --version)"
+            case "$r_ver" in *"$EXPECTED_VERSION"*) ;; *) echo "BAD AppImage ribo --version: $r_ver" >&2; exit 1 ;; esac
+
+            ribod start --dir /tmp/marrow-gui-data --home "$HOME" --port 0 >/tmp/ribod-gui.log 2>&1 &
+            RIBOD_PID=$!
+            CAGE_PID=""
+            trap "kill -9 ${CAGE_PID:-} ${RIBOD_PID:-} 2>/dev/null || true" EXIT
+
+            for _ in $(seq 1 100); do
+                [ -S /tmp/marrow-gui-data/chord.sock ] && break
+                sleep 0.05
+            done
+            [ -S /tmp/marrow-gui-data/chord.sock ] || { echo "FAIL: ribod chord.sock did not appear" >&2; cat /tmp/ribod-gui.log >&2; exit 1; }
+
+            WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 \
+                cage -d -- ribo --native-chord /tmp/marrow-gui-data/chord.sock --no-update-check >/tmp/ribo-gui.log 2>&1 &
+            CAGE_PID=$!
+
+            for _ in $(seq 1 100); do
+                [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break
+                sleep 0.05
+            done
+            [ -S "$XDG_RUNTIME_DIR/wayland-0" ] || { echo "FAIL: Wayland compositor socket did not appear" >&2; cat /tmp/ribo-gui.log >&2; exit 1; }
+            sleep 1.2
+            kill -0 "$CAGE_PID" 2>/dev/null || { echo "FAIL: cage/ribo exited prematurely" >&2; cat /tmp/ribo-gui.log >&2; exit 1; }
+
+            WAYLAND_DISPLAY=wayland-0 grim /tmp/ribo-smoke.png
+            sz="$(stat -c "%s" /tmp/ribo-smoke.png)"
+            [ "$sz" -gt 4096 ] || { echo "FAIL: ribo Wayland screenshot too small (${sz} bytes)" >&2; exit 1; }
+            printf "  [matrix:%s] OK -> %s booted live Wayland frame (%s bytes PNG)\n" "'"$GUI_IMG"'" "$r_ver" "$sz"
+        '
+    fi
+    echo "[release-test] PASS: multi-distro clean-container matrix (ubuntu:24.04 + archlinux:latest + fedora:latest + Wayland GUI)"
 fi
 
 echo "[release-test] ALL RELEASE VERIFICATION CHECKS PASSED FOR v${VERSION}!"

@@ -527,12 +527,15 @@ PY
 # 1. Stage versioned tarball: dist/marrow-v<ver>-linux-x86_64.tar.gz
 TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
 TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
-mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps"
+mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps" "${TAR_TREE}/share/marrow/docs"
 cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
 cp -a "${LIB_STAGE}/." "${TAR_TREE}/lib/" 2>/dev/null || true
 cp "${SHARE_APPS}/ribo.desktop" "${TAR_TREE}/share/applications/ribo.desktop"
 cp "${SHARE_ICONS}/ribo.svg" "${TAR_TREE}/share/icons/hicolor/scalable/apps/ribo.svg"
 cp "${SHARE_ICONS_256}/ribo.png" "${TAR_TREE}/share/icons/hicolor/256x256/apps/ribo.png"
+if [ -d "$ROOT/docs" ]; then
+    cp -a "$ROOT/docs/." "${TAR_TREE}/share/marrow/docs/"
+fi
 
 echo "[release] Packing ${TARBALL_PATH}..."
 tar -czf "${TARBALL_PATH}" -C "${STAGE_DIR}" "${TAR_ROOT_NAME}"
@@ -543,10 +546,14 @@ mkdir -p "${APPDIR_PATH}/usr/bin" \
     "${APPDIR_PATH}/usr/lib" \
     "${APPDIR_PATH}/usr/share/applications" \
     "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps" \
-    "${APPDIR_PATH}/usr/share/icons/hicolor/256x256/apps"
+    "${APPDIR_PATH}/usr/share/icons/hicolor/256x256/apps" \
+    "${APPDIR_PATH}/usr/share/marrow/docs"
 
 cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
 cp -a "${LIB_STAGE}/." "${APPDIR_PATH}/usr/lib/" 2>/dev/null || true
+if [ -d "$ROOT/docs" ]; then
+    cp -a "$ROOT/docs/." "${APPDIR_PATH}/usr/share/marrow/docs/"
+fi
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/ribo.desktop"
 cp "${SHARE_APPS}/ribo.desktop" "${APPDIR_PATH}/usr/share/applications/ribo.desktop"
 cp "${SHARE_ICONS}/ribo.svg" "${APPDIR_PATH}/usr/share/icons/hicolor/scalable/apps/ribo.svg"
