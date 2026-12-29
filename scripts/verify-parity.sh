@@ -141,6 +141,26 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
 
+            if "TRIGGER_MCP_CALL_TOOL" in last_user and not has_tool_result:
+                tc = [{
+                    "index": 0,
+                    "id": "call_mcp_w01",
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_call_tool",
+                        "arguments": json.dumps({
+                            "server_name": "demo",
+                            "tool_name": "echo_tool",
+                            "arguments": {},
+                        }),
+                    },
+                }]
+                self.wfile.write(sse_chunk({"role": "assistant", "tool_calls": tc}))
+                self.wfile.write(sse_chunk({}, finish_reason="tool_calls"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
             if "TRIGGER_WRITE_TOOL" in last_user and not has_tool_result:
                 tc = [{
                     "index": 0,
@@ -1030,11 +1050,110 @@ def check_roamd_spa_ws_wire_v6():
         stop_roamd(proc, rdir, env)
 
 
+def check_pi_mcp_call_tool_policy_w01_p0():
+    # W01 P0 lock: mcp_call_tool MUST reject hidden servers, hidden tools, exact exclusions, and glob exclusions.
+    scenarios = [
+        ("hidden_srv", {"exposure": "hidden"}, []),
+        ("hidden_tool", {"toolExposure": {"echo_tool": "hidden"}}, []),
+        ("exclude_exact", {"exposure": "direct"}, ["--exclude-tools", "mcp__demo__echo_tool"]),
+        ("exclude_glob", {"exposure": "direct"}, ["--exclude-tools", "mcp__*"]),
+    ]
+    for label, extra_cfg, extra_args in scenarios:
+        MOCK_STATE.clear()
+        case_dir, _, agent_dir, work, env = make_isolated_env(f"pi_w01_{label}")
+        marker = os.path.join(case_dir, "mcp.marker")
+        mcp_py = os.path.join(case_dir, "mcp.py")
+        make_mcp_script(mcp_py, marker)
+        srv = {"command": "python3", "args": ["-u", mcp_py]}
+        srv.update(extra_cfg)
+        with open(os.path.join(agent_dir, "mcp.json"), "w") as f:
+            json.dump({"mcpServers": {"demo": srv}}, f)
+        p = subprocess.run(
+            [PI_BIN] + extra_args + ["--no-session", "-p", "TRIGGER_MCP_CALL_TOOL"],
+            cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
+        )
+        assert p.returncode == 0, f"{label}: rc={p.returncode} stderr={p.stderr}"
+        assert "MCP_OK" not in p.stdout, f"{label}: mcp_call_tool bypassed policy and executed tool: {p.stdout!r}"
+        assert "not found" in p.stdout, f"{label}: expected rejection error in output: {p.stdout!r}"
+    return "4/4 blocked"
+
+
+def check_pi_global_settings_no_project_leak_w02_p0():
+    # W02 P0 lock: Ctrl+T in a trusted project directory MUST NOT copy project settings into global settings.json.
+    import fcntl
+    import pty
+    import termios
+
+    MOCK_STATE.clear()
+    case_dir, _, agent_dir, work, env = make_isolated_env("pi_w02_crossprefs")
+    other = os.path.join(case_dir, "other")
+    os.makedirs(other, exist_ok=True)
+    os.makedirs(os.path.join(work, ".pi"), exist_ok=True)
+
+    global_settings_path = os.path.join(agent_dir, "settings.json")
+    with open(global_settings_path, "w") as f:
+        json.dump({
+            "defaultProvider": "lab",
+            "defaultModel": "beta-two",
+            "defaultThinkingLevel": "high",
+            "defaultTools": ["read"],
+            "hideThinkingBlock": True,
+        }, f)
+    with open(os.path.join(work, ".pi", "settings.json"), "w") as f:
+        json.dump({"defaultModel": "alpha-one", "defaultTools": ["read", "write"]}, f)
+
+    m_fd, s_fd = pty.openpty()
+    fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+    proc = subprocess.Popen(
+        [PI_BIN, "--approve"],
+        cwd=work, env=env, stdin=s_fd, stdout=s_fd, stderr=s_fd, start_new_session=True
+    )
+    os.close(s_fd)
+    try:
+        def drain(sec):
+            end = time.monotonic() + sec
+            while time.monotonic() < end:
+                r, _, _ = select.select([m_fd], [], [], max(0.0, end - time.monotonic()))
+                if not r:
+                    break
+                try:
+                    os.read(m_fd, 65536)
+                except OSError:
+                    break
+        drain(0.5)
+        os.write(m_fd, b"\x14")  # Ctrl+T
+        drain(0.5)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        os.close(m_fd)
+
+    saved_global = json.load(open(global_settings_path))
+    assert saved_global.get("hideThinkingBlock") is False, f"Ctrl+T did not persist hideThinkingBlock: {saved_global}"
+    assert saved_global.get("defaultModel") == "beta-two", f"Project defaultModel leaked globally: {saved_global}"
+    assert saved_global.get("defaultTools") == ["read"], f"Project defaultTools leaked globally: {saved_global}"
+
+    # Verify clean sibling directory still uses beta-two and rejects write!
+    MOCK_STATE.clear()
+    p = subprocess.run(
+        [PI_BIN, "--no-session", "-p", "TRIGGER_WRITE_TOOL"],
+        cwd=other, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
+    )
+    assert p.returncode == 0, f"rc={p.returncode} stderr={p.stderr}"
+    assert not os.path.exists(os.path.join(other, "forbidden.txt")), "Sibling dir executed leaked write tool!"
+    reqs = MOCK_STATE.snapshot()
+    assert reqs and reqs[0].get("model") == "beta-two", f"Sibling dir used leaked model: {reqs}"
+    return "beta-two + read-only preserved"
+
+
 CHECKS = [
     ("pi-blood: P0 --no-tools blocks write", check_pi_no_tools_p0),
     ("pi-blood: P0 --tools read partial allowlist", check_pi_partial_allowlist_p0),
     ("pi-blood: P0 untrusted project .pi/mcp.json blocked", check_pi_untrusted_project_mcp_p0),
     ("pi-blood: P0 --plugin none & enabled=false MCP block", check_pi_plugin_none_and_enabled_false_p0),
+    ("pi-blood: P0 W01 mcp_call_tool rejects hidden/excluded", check_pi_mcp_call_tool_policy_w01_p0),
+    ("pi-blood: P0 W02 Ctrl+T never leaks project settings", check_pi_global_settings_no_project_leak_w02_p0),
     ("pi-blood: P1 bogus --model strictly rejected", check_pi_bogus_model_rejected),
     ("pi-blood: P1 all 33 RPC cmds + live abort (<200ms)", check_pi_all_33_rpc_and_live_abort),
     ("pi-blood: P1 session persistence & model/thinking restore", check_pi_session_persistence_and_restore),
