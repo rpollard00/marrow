@@ -338,26 +338,32 @@ struct _BpWpeDisplay {
 G_DEFINE_FINAL_TYPE(BpWpeDisplay, bp_wpe_display, WPE_TYPE_DISPLAY)
 
 static gboolean bp_display_connect(WPEDisplay *display, GError **error) {
+    (void)error;
     BpWpeDisplay *self = BP_WPE_DISPLAY(display);
-    self->drm_device = wpe_drm_device_new(g_wpe_primary_node, g_wpe_render_node);
-    if (!self->drm_device) {
-        g_set_error(error, WPE_DISPLAY_ERROR, WPE_DISPLAY_ERROR_CONNECTION_FAILED,
-                    "wpe_drm_device_new(%s, %s) failed", g_wpe_primary_node, g_wpe_render_node);
-        return FALSE;
-    }
 
     if (!g_wpe_force_shm) {
-        BpVkDevice *vk = bp_vk_device_get(g_wpe_render_node);
-        uint32_t count = 0;
-        const BpDrmFmtMod *fmts = bp_vk_device_dmabuf_formats(vk, &count);
-        if (fmts && count > 0) {
-            WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(self->drm_device);
-            wpe_buffer_formats_builder_append_group(builder, NULL, WPE_BUFFER_FORMAT_USAGE_RENDERING);
-            for (uint32_t i = 0; i < count; i++) {
-                wpe_buffer_formats_builder_append_format(builder, fmts[i].fourcc, fmts[i].modifier);
+        self->drm_device = wpe_drm_device_new(g_wpe_primary_node, g_wpe_render_node);
+        if (!self->drm_device) {
+            g_wpe_force_shm = true;
+            g_setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", TRUE);
+        } else {
+            BpVkDevice *vk = bp_vk_device_get(g_wpe_render_node);
+            uint32_t count = 0;
+            const BpDrmFmtMod *fmts = bp_vk_device_dmabuf_formats(vk, &count);
+            if (fmts && count > 0) {
+                WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(self->drm_device);
+                wpe_buffer_formats_builder_append_group(builder, NULL, WPE_BUFFER_FORMAT_USAGE_RENDERING);
+                for (uint32_t i = 0; i < count; i++) {
+                    wpe_buffer_formats_builder_append_format(builder, fmts[i].fourcc, fmts[i].modifier);
+                }
+                self->formats = wpe_buffer_formats_builder_end(builder);
+                wpe_buffer_formats_builder_unref(builder);
+            } else {
+                wpe_drm_device_unref(self->drm_device);
+                self->drm_device = NULL;
+                g_wpe_force_shm = true;
+                g_setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", TRUE);
             }
-            self->formats = wpe_buffer_formats_builder_end(builder);
-            wpe_buffer_formats_builder_unref(builder);
         }
     }
 
@@ -382,7 +388,7 @@ static gpointer bp_display_get_egl_display(WPEDisplay *display, GError **error) 
 }
 
 static WPEDRMDevice *bp_display_get_drm_device(WPEDisplay *display) {
-    return BP_WPE_DISPLAY(display)->drm_device;
+    return g_wpe_force_shm ? NULL : BP_WPE_DISPLAY(display)->drm_device;
 }
 
 static WPEBufferFormats *bp_display_get_preferred_buffer_formats(WPEDisplay *display) {
@@ -455,7 +461,12 @@ static void bp_wpe_display_init(BpWpeDisplay *self) { (void)self; }
 bool bp_wpe_ensure_init(const char *render_node, bool force_shm) {
     if (g_wpe_init_done) return g_wpe_display != NULL;
     g_wpe_init_done = true;
-    g_wpe_force_shm = force_shm;
+    const char *disable_dmabuf = getenv("WEBKIT_DISABLE_DMABUF_RENDERER");
+    bool env_shm = (disable_dmabuf != NULL && disable_dmabuf[0] != '\0' && strcmp(disable_dmabuf, "0") != 0);
+    g_wpe_force_shm = force_shm || env_shm;
+    if (g_wpe_force_shm) {
+        g_setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", TRUE);
+    }
 
     BpVkDevice *vk = bp_vk_device_get(render_node);
     snprintf(g_wpe_render_node, sizeof(g_wpe_render_node), "%s",
