@@ -1630,6 +1630,7 @@ pub struct TreeNode {
     pub parent_id: Option<str>
     pub depth: u64
     pub label: Option<str> = .None
+    pub label_timestamp: Option<str> = .None
     pub role: str
     pub preview: str
     pub is_leaf: bool = false
@@ -1669,7 +1670,7 @@ priv fn dfs_tree_nodes(
     depth: u64,
     active_ids: Vec<str>,
     leaf_id: Option<str>,
-    labels: Vec<(str, str)>,
+    labels: Vec<(str, str, str)>,
     mut out: Vec<TreeNode>
 ) -> () {
     for e in entries {
@@ -1684,8 +1685,12 @@ priv fn dfs_tree_nodes(
                 .None => false
             }
             let lbl: Option<str> = .None
+            let lbl_ts: Option<str> = .None
             for lp in labels {
-                if lp.0 == e.id { lbl = .Some(lp.1.clone()) }
+                if lp.0 == e.id {
+                    lbl = .Some(lp.1.clone())
+                    lbl_ts = .Some(lp.2.clone())
+                }
             }
             let (role, preview) = entry_role_and_preview(e)
             out.push(TreeNode {
@@ -1693,6 +1698,7 @@ priv fn dfs_tree_nodes(
                 parent_id: e.parent_id.clone(),
                 depth,
                 label: lbl,
+                label_timestamp: lbl_ts,
                 role,
                 preview,
                 is_leaf,
@@ -1711,23 +1717,565 @@ pub fn build_session_tree(store: SessionStore) -> Vec<TreeNode> {
     for ae in active_branch {
         active_ids.push(ae.id.clone())
     }
-    let label_map: Map<str, str> = Map.new()
+    let label_map: Map<str, (str, str)> = Map.new()
     for e in store.entries {
         if e.payload is .Label { target_id, label } {
             match label {
-                .Some(l) => label_map.insert(target_id.clone(), l.clone())
+                .Some(l) => label_map.insert(target_id.clone(), (l.clone(), e.timestamp.clone()))
                 .None => { let _ = label_map.remove(target_id) }
             }
         }
     }
-    let labels: Vec<(str, str)> = []
+    let labels: Vec<(str, str, str)> = []
     let keys = label_map.keys_view()
     for k in keys {
-        if label_map.lookup(k) is .Some(v) {
-            labels.push((k.clone(), v))
+        if label_map.lookup(k) is .Some(pair) {
+            labels.push((k.clone(), pair.0, pair.1))
         }
     }
     let out: Vec<TreeNode> = []
     dfs_tree_nodes(store.entries, .None, 0u64, active_ids, store.leaf_id, labels, mut out)
     out
+}
+
+// ============================================================================
+// Labels, Branch Summaries, In-Memory Forking, Session Context & Compaction Math
+// ============================================================================
+
+/// Resolves the effective `(label, timestamp)` for `target_id` (last label entry wins; `.None` clears it).
+pub fn SessionStore.get_label_with_timestamp(store: SessionStore, target_id: str) -> Option<(str, str)> {
+    let current: Option<(str, str)> = .None
+    for e in store.entries {
+        if e.payload is .Label { target_id: tid, label } {
+            if tid == target_id {
+                current = match label {
+                    .Some(l) => .Some((l.clone(), e.timestamp.clone()))
+                    .None => .None
+                }
+            }
+        }
+    }
+    current
+}
+
+/// Appends a label entry targeting `target_id`, failing with `StoreError.NotFound` if `target_id` is absent.
+pub fn SessionStore.append_label_checked(
+    mut store: SessionStore,
+    target_id: str,
+    label: Option<str>,
+    timestamp: str
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    if find_entry(store.entries, target_id).is_none() {
+        fail .NotFound { id: target_id.clone() }
+    }
+    store.append(timestamp, .Label { target_id: target_id.clone(), label: label.clone() })?
+}
+
+/// Switches leaf to `target_id` and appends a `BranchSummary` entry recording `from_id` (the previous leaf).
+/// Fails with `StoreError.NotFound` when `target_id` does not exist.
+pub fn SessionStore.branch_with_summary(
+    mut store: SessionStore,
+    target_id: str,
+    summary: str,
+    timestamp: str,
+    from_hook: bool = false
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    if find_entry(store.entries, target_id).is_none() {
+        fail .NotFound { id: target_id.clone() }
+    }
+    let from_id = store.leaf_id.clone() ?? "root"
+    store.leaf_id = .Some(target_id.clone())
+    store.append(timestamp, .BranchSummary {
+        from_id,
+        summary: summary.clone(),
+        from_hook,
+    })?
+}
+
+/// Rebuilds `store` in-memory along the path to `target_id`:
+/// - Drops entries not on the path to `target_id`.
+/// - Removes inline `Label` entries while rewiring their children to their parent so
+///   the non-label parent chain stays intact (`labels.test.ts` parity).
+/// - Re-attaches winning labels whose target is on the forked path, preserving original timestamps.
+pub fn SessionStore.fork_in_memory(mut store: SessionStore, target_id: str) -> () fails { StoreError } {
+    if find_entry(store.entries, target_id).is_none() {
+        fail .NotFound { id: target_id.clone() }
+    }
+    let path = store.branch_entries(.Some(target_id.clone()))
+    let path_ids: Set<str> = Set.new()
+    for e in path {
+        path_ids.insert(e.id.clone())
+    }
+
+    // Map each removed inline label entry id to its nearest surviving ancestor id.
+    let rewire: Map<str, Option<str>> = Map.new()
+    let kept: Vec<SessionEntry> = []
+    for e in path {
+        let resolved_parent: Option<str> = match e.parent_id {
+            .Some(pid) => match rewire.lookup(pid) {
+                .Some(mapped) => mapped
+                .None => .Some(pid.clone())
+            }
+            .None => .None
+        }
+        if e.payload is .Label { .. } {
+            rewire.insert(e.id.clone(), resolved_parent)
+        } else {
+            kept.push(SessionEntry {
+                id: e.id.clone(),
+                parent_id: resolved_parent,
+                timestamp: e.timestamp.clone(),
+                payload: e.payload.clone(),
+            })
+        }
+    }
+
+    // Collect winning labels (in order of last appearance) ONLY for targets on the kept path.
+    let preserved_labels: Vec<(str, str, str, str)> = []
+    for e in store.entries {
+        if e.payload is .Label { target_id: tid, label } {
+            if !path_ids.contains(tid) { continue }
+            let next_list: Vec<(str, str, str, str)> = []
+            for pl in preserved_labels {
+                if pl.0 != tid { next_list.push(pl.clone()) }
+            }
+            if label is .Some(lbl) {
+                next_list.push((tid.clone(), lbl.clone(), e.id.clone(), e.timestamp.clone()))
+            }
+            preserved_labels = next_list
+        }
+    }
+
+    let tail_id: Option<str> = if kept.is_empty() {
+        .None
+    } else {
+        .Some(kept[kept.len() - 1u64].id.clone())
+    }
+    for pl in preserved_labels {
+        kept.push(SessionEntry {
+            id: pl.2.clone(),
+            parent_id: tail_id.clone(),
+            timestamp: pl.3.clone(),
+            payload: .Label { target_id: pl.0.clone(), label: .Some(pl.1.clone()) },
+        })
+        tail_id = .Some(pl.2.clone())
+    }
+
+    store.entries = kept
+    store.leaf_id = .Some(target_id.clone())
+}
+
+@derive(Eq, Show)
+pub struct SessionContextState {
+    pub messages: Vec<marrow.mito_ai.Message> = []
+    pub thinking_level: marrow.mito_ai.ThinkingLevel = .Off
+    pub model: Option<(str, str)> = .None
+}
+
+/// Reconstructs the full session context (messages, thinking level, active model),
+/// excluding label entries and honoring the latest compaction boundary.
+pub fn SessionStore.build_session_context(
+    store: SessionStore,
+    leaf: Option<str> = .None
+) -> SessionContextState {
+    let path = store.branch_entries(leaf)
+    let thinking: marrow.mito_ai.ThinkingLevel = .Off
+    let model: Option<(str, str)> = .None
+    for e in path {
+        match e.payload {
+            .ThinkingLevelChange { thinking_level } => { thinking = thinking_level }
+            .ModelChange { provider, model_id } => { model = .Some((provider.clone(), model_id.clone())) }
+            .Message { message: .Assistant { msg } } => {
+                if !msg.provider.is_empty() && !msg.model.is_empty() {
+                    model = .Some((msg.provider.clone(), msg.model.clone()))
+                }
+            }
+            _ => ()
+        }
+    }
+    SessionContextState {
+        messages: store.build_context_messages(leaf),
+        thinking_level: thinking,
+        model,
+    }
+}
+
+/// Computes total context tokens from a `Usage` record (`input + output + cache_read + cache_write`).
+pub fn calculate_context_tokens(usage: marrow.mito_ai.Usage) -> u64 {
+    usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+priv fn is_non_zero_usage(usage: marrow.mito_ai.Usage) -> bool {
+    calculate_context_tokens(usage) > 0u64 || usage.total_tokens > 0u64
+}
+
+/// Finds the last non-aborted, non-zero assistant message usage in `entries`.
+pub fn get_last_assistant_usage(entries: Vec<SessionEntry>) -> Option<marrow.mito_ai.Usage> {
+    let i = entries.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if entries[i].payload is .Message { message: .Assistant { msg } } {
+            if msg.stop_reason == .Aborted { continue }
+            if is_non_zero_usage(msg.usage) {
+                return .Some(msg.usage)
+            }
+        }
+    }
+    .None
+}
+
+priv fn estimate_chars_tokens(chars: u64) -> u64 {
+    if chars == 0u64 { 0u64 } else { (chars + 3u64) / 4u64 }
+}
+
+priv fn estimate_content_blocks_tokens(blocks: Vec<marrow.mito_ai.ContentBlock>) -> u64 {
+    let chars: u64 = 0u64
+    let extra: u64 = 0u64
+    for b in blocks {
+        match b {
+            .Text { text, .. } => { chars = chars + text.len() }
+            .Thinking { thinking, .. } => { chars = chars + thinking.len() }
+            .ToolCall { name, arguments_json, .. } => { chars = chars + name.len() + arguments_json.len() }
+            .Image { .. } => { extra = extra + 1200u64 }
+        }
+    }
+    estimate_chars_tokens(chars) + extra
+}
+
+/// Estimates token count for a single `Message` using upstream's ~4 chars/token heuristic.
+pub fn estimate_message_tokens(msg: marrow.mito_ai.Message) -> u64 {
+    match msg {
+        .User { msg: um } => estimate_content_blocks_tokens(um.content)
+        .Assistant { msg: am } => estimate_content_blocks_tokens(am.content)
+        .ToolResult { msg: tm } => estimate_content_blocks_tokens(tm.content)
+    }
+}
+
+/// Estimates token count for a `SessionEntry` (0 for metadata/label/system/compaction entries).
+pub fn estimate_entry_tokens(entry: SessionEntry) -> u64 {
+    match entry.payload {
+        .Message { message } => estimate_message_tokens(message)
+        .CustomMessage { content, .. } => estimate_chars_tokens(content.len())
+        .BranchSummary { summary, .. } => estimate_chars_tokens(summary.len())
+        _ => 0u64
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct ContextTokenEstimate {
+    pub tokens: u64
+    pub usage_tokens: u64
+    pub trailing_tokens: u64
+    pub last_usage_index: Option<u64> = .None
+}
+
+/// Anchors context token estimation at the last non-aborted, non-zero assistant usage
+/// and adds heuristic token counts for context-visible entries after that anchor.
+pub fn estimate_context_tokens(entries: Vec<SessionEntry>) -> ContextTokenEstimate {
+    let last_idx: Option<u64> = .None
+    let usage_tokens: u64 = 0u64
+    let i = entries.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if entries[i].payload is .Message { message: .Assistant { msg } } {
+            if msg.stop_reason == .Aborted { continue }
+            if is_non_zero_usage(msg.usage) {
+                last_idx = .Some(i)
+                let ct = calculate_context_tokens(msg.usage)
+                usage_tokens = if ct > 0u64 { ct } else { msg.usage.total_tokens }
+                break
+            }
+        }
+    }
+    let start = match last_idx {
+        .Some(idx) => idx + 1u64
+        .None => 0u64
+    }
+    let trailing: u64 = 0u64
+    for j in start..entries.len() {
+        trailing = trailing + estimate_entry_tokens(entries[j])
+    }
+    ContextTokenEstimate {
+        tokens: usage_tokens + trailing,
+        usage_tokens,
+        trailing_tokens: trailing,
+        last_usage_index: last_idx,
+    }
+}
+
+/// Returns `true` when compaction is enabled and `context_tokens > context_window - reserve_tokens`.
+pub fn should_compact(
+    context_tokens: u64,
+    context_window: u64,
+    enabled: bool,
+    reserve_tokens: u64
+) -> bool {
+    if !enabled { return false }
+    let threshold = if context_window > reserve_tokens { context_window - reserve_tokens } else { 0u64 }
+    context_tokens > threshold
+}
+
+@derive(Eq, Show, Copy)
+pub struct CutPointResult {
+    pub first_kept_entry_index: u64
+    pub turn_start_index: Option<u64> = .None
+    pub is_split_turn: bool = false
+}
+
+priv fn is_valid_cut_point(entry: SessionEntry) -> bool {
+    match entry.payload {
+        .Message { message: .User { .. } } => true
+        .Message { message: .Assistant { .. } } => true
+        .CustomMessage { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_turn_start_entry(entry: SessionEntry) -> bool {
+    match entry.payload {
+        .Message { message: .User { .. } } => true
+        .CustomMessage { .. } => true
+        _ => false
+    }
+}
+
+/// Selects the earliest kept entry index within `[start_index, end_index)` targeting
+/// `keep_recent_tokens` of recent history, handling split turns and falling back to the
+/// latest valid cut point before oversized trailing tool results (#9740).
+pub fn find_cut_point(
+    entries: Vec<SessionEntry>,
+    start_index: u64,
+    end_index: u64,
+    keep_recent_tokens: u64
+) -> CutPointResult {
+    let clamped_end = if end_index <= entries.len() { end_index } else { entries.len() }
+    if start_index >= clamped_end {
+        return CutPointResult { first_kept_entry_index: start_index }
+    }
+
+    let valid_cuts: Vec<u64> = []
+    for i in start_index..clamped_end {
+        if is_valid_cut_point(entries[i]) {
+            valid_cuts.push(i)
+        }
+    }
+    if valid_cuts.is_empty() {
+        return CutPointResult { first_kept_entry_index: start_index }
+    }
+
+    let accumulated: u64 = 0u64
+    let cut_index = valid_cuts[0]
+    let found_cut = false
+    let i = clamped_end
+    while i > start_index {
+        i = i - 1u64
+        let t = estimate_entry_tokens(entries[i])
+        accumulated = accumulated + t
+        if accumulated >= keep_recent_tokens {
+            // Prefer the earliest valid cut point >= i; if none exists after i (e.g., oversized
+            // trailing tool results), fall back to the latest valid cut point before or at i (#9740).
+            let chosen: Option<u64> = .None
+            for vc in valid_cuts {
+                if vc >= i {
+                    chosen = .Some(vc)
+                    break
+                }
+            }
+            if chosen is .None {
+                chosen = .Some(valid_cuts[valid_cuts.len() - 1u64])
+            }
+            if chosen is .Some(ci) {
+                cut_index = ci
+                found_cut = true
+                break
+            }
+        }
+    }
+
+    if !found_cut {
+        return CutPointResult { first_kept_entry_index: start_index }
+    }
+
+    let cut_entry = entries[cut_index]
+    if is_turn_start_entry(cut_entry) {
+        return CutPointResult {
+            first_kept_entry_index: cut_index,
+            turn_start_index: .None,
+            is_split_turn: false,
+        }
+    }
+
+    // Cutting mid-turn (at an assistant message): find the turn start before `cut_index`.
+    let turn_start: Option<u64> = .None
+    let k = cut_index
+    while k > start_index {
+        k = k - 1u64
+        if is_turn_start_entry(entries[k]) {
+            turn_start = .Some(k)
+            break
+        }
+    }
+    match turn_start {
+        .Some(ts) => CutPointResult {
+            first_kept_entry_index: cut_index,
+            turn_start_index: .Some(ts),
+            is_split_turn: true,
+        }
+        .None => CutPointResult {
+            first_kept_entry_index: cut_index,
+            turn_start_index: .None,
+            is_split_turn: false,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct FileOperationTracker {
+    pub read_files: Vec<str> = []
+    pub modified_files: Vec<str> = []
+}
+
+priv fn extract_json_path_field(args_json: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(args_json).view_of())
+    let p_cur = (try cur.field("path")).ok() ?? return .None
+    let s = (try p_cur.as_str()).ok() ?? return .None
+    let trimmed = s.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) -> () {
+    for x in xs {
+        if x == val { return }
+    }
+    xs.push(val.clone())
+}
+
+/// Tracks sorted unique file paths read (`read`) and modified (`write`, `edit`) across tool calls.
+pub fn extract_file_operations(entries: Vec<SessionEntry>) -> FileOperationTracker {
+    let reads: Vec<str> = []
+    let mods: Vec<str> = []
+    for e in entries {
+        if e.payload is .Message { message: .Assistant { msg } } {
+            for b in msg.content {
+                if b is .ToolCall { name, arguments_json, .. } {
+                    if extract_json_path_field(arguments_json) is .Some(p) {
+                        if name == "read" {
+                            push_unique_str(mut reads, p)
+                        } else if name == "write" || name == "edit" {
+                            push_unique_str(mut mods, p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Exclude modified files from read-only list so each path appears in its highest-precedence bucket.
+    let read_only: Vec<str> = []
+    for r in reads {
+        let is_mod = for m in mods { if m == r { break true } } else { false }
+        if !is_mod { read_only.push(r.clone()) }
+    }
+    read_only.sort()
+    mods.sort()
+    FileOperationTracker { read_files: read_only, modified_files: mods }
+}
+
+@derive(Eq, Show)
+pub struct CompactionPreparation {
+    pub first_kept_entry_id: str
+    pub messages_to_summarize: Vec<SessionEntry> = []
+    pub turn_prefix_messages: Vec<SessionEntry> = []
+    pub is_split_turn: bool = false
+    pub previous_summary: Option<str> = .None
+    pub file_ops: FileOperationTracker = FileOperationTracker {}
+}
+
+/// Prepares a compaction boundary over `entries`:
+/// - Respects the latest `Compaction` entry (re-summarizing previously kept entries only if
+///   the recent window moved past them, and skipping when kept messages still fit).
+/// - Excludes `SystemMessage` entries from conversation history.
+/// - Tracks file read/modified operations across entries being summarized.
+pub fn prepare_compaction(
+    entries: Vec<SessionEntry>,
+    keep_recent_tokens: u64
+) -> Option<CompactionPreparation> {
+    if entries.is_empty() { return .None }
+
+    let last_comp_idx: Option<u64> = .None
+    let prev_summary: Option<str> = .None
+    let prev_first_kept = ""
+    for i in 0..entries.len() {
+        if entries[i].payload is .Compaction { summary, first_kept_entry_id, .. } {
+            last_comp_idx = .Some(i)
+            prev_summary = .Some(summary.clone())
+            prev_first_kept = first_kept_entry_id.clone()
+        }
+    }
+
+    let boundary_start: u64 = match last_comp_idx {
+        .Some(ci) => {
+            let found_idx = ci + 1u64
+            if !prev_first_kept.is_empty() {
+                for k in 0..ci {
+                    if entries[k].id == prev_first_kept {
+                        found_idx = k
+                        break
+                    }
+                }
+            }
+            found_idx
+        }
+        .None => 0u64
+    }
+
+    // Build list of active entries skipping compaction/system metadata entries.
+    let active: Vec<SessionEntry> = []
+    for i in boundary_start..entries.len() {
+        if last_comp_idx is .Some(ci) && i == ci { continue }
+        if entries[i].payload is .SystemMessage { .. } { continue }
+        active.push(entries[i].clone())
+    }
+    if active.is_empty() { return .None }
+
+    let cut = find_cut_point(active, 0u64, active.len(), keep_recent_tokens)
+    if cut.first_kept_entry_index == 0u64 && !cut.is_split_turn {
+        return .None
+    }
+
+    let sum_end = match cut.turn_start_index {
+        .Some(ts) => ts
+        .None => cut.first_kept_entry_index
+    }
+    let to_summarize: Vec<SessionEntry> = []
+    for i in 0..sum_end {
+        if active[i].payload is .Message { .. } || active[i].payload is .CustomMessage { .. } {
+            to_summarize.push(active[i].clone())
+        }
+    }
+    let turn_prefix: Vec<SessionEntry> = []
+    if cut.is_split_turn {
+        if cut.turn_start_index is .Some(ts) {
+            for i in ts..cut.first_kept_entry_index {
+                if active[i].payload is .Message { .. } || active[i].payload is .CustomMessage { .. } {
+                    turn_prefix.push(active[i].clone())
+                }
+            }
+        }
+    }
+    if to_summarize.is_empty() && turn_prefix.is_empty() {
+        return .None
+    }
+
+    let file_ops_input: Vec<SessionEntry> = []
+    for e in to_summarize { file_ops_input.push(e.clone()) }
+    for e in turn_prefix { file_ops_input.push(e.clone()) }
+
+    .Some(CompactionPreparation {
+        first_kept_entry_id: active[cut.first_kept_entry_index].id.clone(),
+        messages_to_summarize: to_summarize,
+        turn_prefix_messages: turn_prefix,
+        is_split_turn: cut.is_split_turn,
+        previous_summary: prev_summary,
+        file_ops: extract_file_operations(file_ops_input),
+    })
 }

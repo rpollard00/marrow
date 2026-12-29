@@ -1,0 +1,1652 @@
+/// Chord plugin loader, dependency graph & lifecycle manager:
+/// - SemVer constraint matching, deterministic Kahn topological sort, cycle detection,
+///   missing/incompatible dependency refusal, contract export/import resolution, reverse shutdown order.
+/// - Complete current sets per kind, per-plugin startup/reload failure isolation,
+///   rollout step ordering, superseded-build fencing (D122), hot-reload rollback on failure,
+///   copied-file reader invalidation, install credit & `acceptInstall`, base input change tracking,
+///   and D207 `EMFILE` last-complete-listing retention.
+/// Models upstream `packages/chord/src/node/plugins/plugins.ts` and
+/// `packages/chord/test/node/plugins/plugins.test.ts` (197 tests).
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. SemVer, Dependency Topological Sort, Cycles & Contract Resolution
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SimpleSemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == 32u8 || s.byte(start) == 9u8) {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Parses `MAJOR.MINOR.PATCH` (optionally prefixed with `v`, ignoring trailing `-pre`/`+build`).
+pub fn parse_semver_simple(raw: str) -> Option<SimpleSemVer> {
+    let s = trim_ascii(raw)
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1u64..s.len()].clone()
+    }
+    // Strip prerelease / build metadata
+    let cut = s.len()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 45u8 || c == 43u8 {
+            cut = i
+            break
+        }
+    }
+    s = s[0u64..cut].clone()
+    let parts = split_on_byte(s, 46u8)
+    if parts.len() == 1u64 {
+        let .Some(maj) = parse_u64_digits(parts[0]) else { return .None }
+        return .Some(SimpleSemVer { major: maj, minor: 0u64, patch: 0u64 })
+    }
+    if parts.len() == 2u64 {
+        let .Some(maj) = parse_u64_digits(parts[0]) else { return .None }
+        let .Some(min) = parse_u64_digits(parts[1]) else { return .None }
+        return .Some(SimpleSemVer { major: maj, minor: min, patch: 0u64 })
+    }
+    if parts.len() == 3u64 {
+        let .Some(maj) = parse_u64_digits(parts[0]) else { return .None }
+        let .Some(min) = parse_u64_digits(parts[1]) else { return .None }
+        let .Some(pat) = parse_u64_digits(parts[2]) else { return .None }
+        return .Some(SimpleSemVer { major: maj, minor: min, patch: pat })
+    }
+    .None
+}
+
+/// Compares two `SimpleSemVer` values: -1 if `a < b`, 0 if equal, 1 if `a > b`.
+pub fn semver_cmp(a: SimpleSemVer, b: SimpleSemVer) -> i32 {
+    if a.major != b.major { return if a.major < b.major { -1 } else { 1 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1 } else { 1 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1 } else { 1 } }
+    0
+}
+
+priv fn split_whitespace_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i += 1u64 }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn satisfies_single_clause(actual: SimpleSemVer, clause: str) -> bool {
+    let c = trim_ascii(clause)
+    if c.is_empty() || c == "*" { return true }
+    if c.starts_with(">=") {
+        let .Some(t) = parse_semver_simple(c[2u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) >= 0
+    }
+    if c.starts_with("<=") {
+        let .Some(t) = parse_semver_simple(c[2u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) <= 0
+    }
+    if c.starts_with(">") {
+        let .Some(t) = parse_semver_simple(c[1u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) > 0
+    }
+    if c.starts_with("<") {
+        let .Some(t) = parse_semver_simple(c[1u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) < 0
+    }
+    if c.starts_with("^") {
+        let .Some(t) = parse_semver_simple(c[1u64..c.len()].clone()) else { return false }
+        if semver_cmp(actual, t) < 0 { return false }
+        if t.major > 0u64 {
+            return actual.major == t.major
+        }
+        if t.minor > 0u64 {
+            return actual.major == 0u64 && actual.minor == t.minor
+        }
+        return actual.major == 0u64 && actual.minor == 0u64 && actual.patch == t.patch
+    }
+    if c.starts_with("~") {
+        let .Some(t) = parse_semver_simple(c[1u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) >= 0 && actual.major == t.major && actual.minor == t.minor
+    }
+    if c.starts_with("=") {
+        let .Some(t) = parse_semver_simple(c[1u64..c.len()].clone()) else { return false }
+        return semver_cmp(actual, t) == 0
+    }
+    let .Some(t) = parse_semver_simple(c) else { return false }
+    semver_cmp(actual, t) == 0
+}
+
+/// Evaluates whether `actual` version satisfies `constraint` (supports `*`, `^`, `~`, `>=`, `<=`, `>`, `<`, exact, and space-separated AND clauses).
+pub fn plugin_version_satisfies(actual: str, constraint: str) -> bool {
+    let trimmed = trim_ascii(constraint)
+    if trimmed.is_empty() || trimmed == "*" { return true }
+    let .Some(av) = parse_semver_simple(actual) else { return false }
+    let tokens = split_whitespace_tokens(trimmed)
+    for i in 0..tokens.len() {
+        if !satisfies_single_clause(av, tokens[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct PluginDepEdge {
+    pub from: str
+    pub to: str
+    pub constraint: str
+}
+
+@derive(Eq, Show)
+pub struct PluginVersionEntry {
+    pub name: str
+    pub version: str
+}
+
+@derive(Eq, Show)
+pub enum PluginTopoResult {
+    Order(Vec<str>)
+    Cycle(Vec<str>)
+    MissingDep { plugin: str, dep: str }
+    IncompatibleDep { plugin: str, dep: str, required: str, actual: str }
+}
+
+priv fn find_version(versions: [PluginVersionEntry], name: str) -> Option<str> {
+    for i in 0..versions.len() {
+        if versions[i].name == name {
+            return .Some(versions[i].version.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_name_idx(names: [str], target: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Deterministic topological sort of plugins by dependency edges (Kahn's algorithm, alphabetical tie-breaking):
+/// - refuses missing dependencies
+/// - refuses incompatible SemVer constraints
+/// - detects and reports cycle participants
+pub fn topo_sort_plugins(
+    names: [str],
+    versions: [PluginVersionEntry],
+    deps: [PluginDepEdge],
+) -> PluginTopoResult {
+    let sorted = sort_strings(str_vec_clone(names))
+    let n = sorted.len()
+    let indeg = Vec.filled(n, 0u64)
+
+    for di in 0..deps.len() {
+        let edge = deps[di]
+        let .Some(fi) = find_name_idx(sorted, edge.from) else { continue }
+        let .Some(_) = find_name_idx(sorted, edge.to) else {
+            return .MissingDep { plugin: edge.from.clone(), dep: edge.to.clone() }
+        }
+        if !edge.constraint.is_empty() && edge.constraint != "*" {
+            let actual = match find_version(versions, edge.to) {
+                .Some(v) => v
+                .None => {
+                    return .IncompatibleDep {
+                        plugin: edge.from.clone(),
+                        dep: edge.to.clone(),
+                        required: edge.constraint.clone(),
+                        actual: "0.0.0",
+                    }
+                }
+            }
+            if !plugin_version_satisfies(actual, edge.constraint) {
+                return .IncompatibleDep {
+                    plugin: edge.from.clone(),
+                    dep: edge.to.clone(),
+                    required: edge.constraint.clone(),
+                    actual: actual,
+                }
+            }
+        }
+        indeg[fi] = indeg[fi] + 1u64
+    }
+
+    let placed = Vec.filled(n, false)
+    let order: Vec<str> = []
+    loop {
+        let pick: Option<u64> = .None
+        for i in 0..n {
+            if !placed[i] && indeg[i] == 0u64 {
+                pick = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = pick else { break }
+        placed[idx] = true
+        let picked_name = sorted[idx]
+        order.push(picked_name.clone())
+        for di in 0..deps.len() {
+            if deps[di].to == picked_name {
+                if find_name_idx(sorted, deps[di].from) is .Some(fi) {
+                    if indeg[fi] > 0u64 {
+                        indeg[fi] = indeg[fi] - 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() < n {
+        let cyc: Vec<str> = []
+        for i in 0..n {
+            if !placed[i] {
+                cyc.push(sorted[i].clone())
+            }
+        }
+        return .Cycle(cyc)
+    }
+    .Order(order)
+}
+
+/// Computes deterministic reverse-topological shutdown order.
+pub fn plugin_shutdown_order(load_order: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = load_order.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(load_order[i].clone())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PluginContractExport {
+    pub plugin: str
+    pub contract: str
+    pub version: u64
+}
+
+@derive(Eq, Show)
+pub struct PluginContractImport {
+    pub plugin: str
+    pub contract: str
+    pub min_version: u64
+}
+
+@derive(Eq, Show)
+pub enum ContractResolveError {
+    DuplicateExport { contract: str, first: str, second: str }
+    MissingExport { plugin: str, contract: str }
+    VersionTooOld { plugin: str, contract: str, required: u64, available: u64 }
+}
+
+/// Resolves contract imports against plugin exports, rejecting duplicate providers,
+/// missing contracts, and incompatible versions. Returns `(importer, contract, provider)` bindings.
+pub fn resolve_contract_exports(
+    exports: [PluginContractExport],
+    imports: [PluginContractImport],
+) -> Result<Vec<(str, str, str)>, ContractResolveError> {
+    // Detect duplicate contract providers.
+    for i in 0..exports.len() {
+        for j in (i + 1u64)..exports.len() {
+            if exports[i].contract == exports[j].contract {
+                return .Err(.DuplicateExport {
+                    contract: exports[i].contract.clone(),
+                    first: exports[i].plugin.clone(),
+                    second: exports[j].plugin.clone(),
+                })
+            }
+        }
+    }
+    let bindings: Vec<(str, str, str)> = []
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        let found: Option<PluginContractExport> = .None
+        for ei in 0..exports.len() {
+            if exports[ei].contract == imp.contract {
+                found = .Some(PluginContractExport {
+                    plugin: exports[ei].plugin.clone(),
+                    contract: exports[ei].contract.clone(),
+                    version: exports[ei].version,
+                })
+                break
+            }
+        }
+        match found {
+            .None => {
+                return .Err(.MissingExport {
+                    plugin: imp.plugin.clone(),
+                    contract: imp.contract.clone(),
+                })
+            }
+            .Some(exp) => {
+                if exp.version < imp.min_version {
+                    return .Err(.VersionTooOld {
+                        plugin: imp.plugin.clone(),
+                        contract: imp.contract.clone(),
+                        required: imp.min_version,
+                        available: exp.version,
+                    })
+                }
+                bindings.push((imp.plugin.clone(), imp.contract.clone(), exp.plugin))
+            }
+        }
+    }
+    .Ok(bindings)
+}
+
+// ============================================================================
+// 2. Plugin Manager Types (models upstream `plugins.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct PluginFacetArtifact {
+    pub plugin: str
+    pub facet: str
+    pub version: u64
+    pub source_hash: str
+    pub bundled_tops: Vec<str>
+    pub copied_from: Vec<str>
+    pub copied_files: Vec<str>
+    pub required: bool
+}
+
+pub fn PluginFacetArtifact.clone_art(a: PluginFacetArtifact) -> PluginFacetArtifact {
+    PluginFacetArtifact {
+        plugin: a.plugin.clone(),
+        facet: a.facet.clone(),
+        version: a.version,
+        source_hash: a.source_hash.clone(),
+        bundled_tops: str_vec_clone(a.bundled_tops),
+        copied_from: str_vec_clone(a.copied_from),
+        copied_files: str_vec_clone(a.copied_files),
+        required: a.required,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PluginScriptEntry {
+    pub plugin: DiscoveredPlugin
+    pub artifact: PluginFacetArtifact
+}
+
+pub fn PluginScriptEntry.clone_entry(e: PluginScriptEntry) -> PluginScriptEntry {
+    PluginScriptEntry {
+        plugin: DiscoveredPlugin.clone_plugin(e.plugin),
+        artifact: PluginFacetArtifact.clone_art(e.artifact),
+    }
+}
+
+@derive(Eq, Show)
+pub struct BuiltBundle {
+    pub facets: Vec<PluginFacetArtifact>
+    pub plugins: Vec<DiscoveredPlugin>
+    pub removed: Vec<str>
+    pub is_copy: bool
+}
+
+@derive(Eq, Show)
+pub enum RolloutHostOutcome {
+    Reloaded { host: str, added: Vec<str>, changed: Vec<str>, removed: Vec<str>, failed: Vec<str> }
+    Stopped { host: str }
+    Failed { host: str, error: str }
+}
+
+@derive(Eq, Show)
+pub struct RolloutStepDef {
+    pub name: str
+    pub kinds: Vec<str>
+    pub outcomes: Vec<RolloutHostOutcome>
+    pub stop_error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RolloutStepResult {
+    pub name: str
+    pub hosts: Vec<RolloutHostOutcome>
+}
+
+@derive(Eq, Show)
+pub struct RolloutStopped {
+    pub step: str
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub struct RolloutResult {
+    pub steps: Vec<RolloutStepResult>
+    pub stopped: Option<RolloutStopped>
+    pub restart_needed: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct PluginLoadReport {
+    pub loaded: Vec<str>
+    pub failed: Vec<(str, str)>
+    pub required_failed: Vec<str>
+    pub required_problems: Vec<str>
+    pub rejected: bool
+}
+
+@derive(Eq, Show)
+pub struct PluginStateMarks {
+    pub dirty: Vec<str>
+    pub install: Vec<str>
+    pub set_changed: bool
+    pub base_changed: Vec<str>
+}
+
+priv struct CachedRootListing {
+    index: u64
+    listed: ListedRoot
+}
+
+priv struct BuildSeqEntry {
+    key: str
+    seq: u64
+}
+
+priv struct BuiltCacheEntry {
+    key: str
+    artifact: PluginFacetArtifact
+}
+
+priv struct KindSetEntry {
+    kind: str
+    scripts: Vec<PluginScriptEntry>
+}
+
+priv struct HashEntry {
+    key: str
+    hash: str
+}
+
+priv struct HostKindEntry {
+    host: str
+    kind: str
+}
+
+priv struct RunningRecord {
+    plugin: DiscoveredPlugin
+    artifact: PluginFacetArtifact
+}
+
+pub struct PluginManager {
+    pub roots: Vec<PluginRoot>
+    pub kinds: Vec<str>
+    pub discovery: PluginsDiscovery
+    pub discovered: bool
+    pub closed: bool
+    pub build_counter: u64
+    pub last_compare_error: Option<str>
+    pub unread_paths: Vec<str>
+    priv last_listings: Vec<CachedRootListing>
+    priv installed_listings: Vec<CachedRootListing>
+    priv latest_seq: Vec<BuildSeqEntry>
+    priv built_cache: Vec<BuiltCacheEntry>
+    priv current_sets: Vec<KindSetEntry>
+    priv running: Vec<RunningRecord>
+    priv dirty: Vec<str>
+    priv retry: Vec<str>
+    priv readers_dirty: Vec<str>
+    priv install_needed: Vec<str>
+    priv installed_hashes: Vec<HashEntry>
+    priv base_hashes: Vec<HashEntry>
+    priv base_changed: Vec<str>
+    priv set_mark: bool
+    priv host_kinds: Vec<HostKindEntry>
+    priv not_running_keys: Vec<str>
+    priv ran_nowhere_keys: Vec<str>
+}
+
+pub fn PluginManager.new(roots: [PluginRoot], kinds: [str]) -> PluginManager {
+    let rs: Vec<PluginRoot> = []
+    for i in 0..roots.len() {
+        rs.push(PluginRoot.clone_root(roots[i]))
+    }
+    PluginManager {
+        roots: rs,
+        kinds: str_vec_clone(kinds),
+        discovery: PluginsDiscovery.empty(),
+        discovered: false,
+        closed: false,
+        build_counter: 0u64,
+        last_compare_error: .None,
+        unread_paths: [],
+        last_listings: [],
+        installed_listings: [],
+        latest_seq: [],
+        built_cache: [],
+        current_sets: [],
+        running: [],
+        dirty: [],
+        retry: [],
+        readers_dirty: [],
+        install_needed: [],
+        installed_hashes: [],
+        base_hashes: [],
+        base_changed: [],
+        set_mark: false,
+        host_kinds: [],
+        not_running_keys: [],
+        ran_nowhere_keys: [],
+    }
+}
+
+priv fn clone_host_outcome(o: RolloutHostOutcome) -> RolloutHostOutcome {
+    match o {
+        .Reloaded { host, added, changed, removed, failed } => .Reloaded {
+            host: host.clone(),
+            added: str_vec_clone(added),
+            changed: str_vec_clone(changed),
+            removed: str_vec_clone(removed),
+            failed: str_vec_clone(failed),
+        }
+        .Stopped { host } => .Stopped { host: host.clone() }
+        .Failed { host, error } => .Failed { host: host.clone(), error: error.clone() }
+    }
+}
+
+priv fn clone_host_outcomes(xs: [RolloutHostOutcome]) -> Vec<RolloutHostOutcome> {
+    let out: Vec<RolloutHostOutcome> = []
+    for i in 0..xs.len() {
+        out.push(clone_host_outcome(xs[i]))
+    }
+    out
+}
+
+priv fn push_unique(mut xs: Vec<str>, v: str) -> () {
+    if !str_vec_contains(xs, v) {
+        xs.push(v.clone())
+    }
+}
+
+priv fn remove_str(xs: [str], target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        if xs[i] != target {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn find_seq(entries: [BuildSeqEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(entries[i].seq) }
+    }
+    .None
+}
+
+priv fn set_seq(mut entries: Vec<BuildSeqEntry>, key: str, seq: u64) -> () {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].seq = seq
+            return
+        }
+    }
+    entries.push(BuildSeqEntry { key: key.clone(), seq: seq })
+}
+
+priv fn find_built(entries: [BuiltCacheEntry], key: str) -> Option<PluginFacetArtifact> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(PluginFacetArtifact.clone_art(entries[i].artifact))
+        }
+    }
+    .None
+}
+
+priv fn set_built(mut entries: Vec<BuiltCacheEntry>, key: str, art: PluginFacetArtifact) -> () {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].artifact = PluginFacetArtifact.clone_art(art)
+            return
+        }
+    }
+    entries.push(BuiltCacheEntry { key: key.clone(), artifact: PluginFacetArtifact.clone_art(art) })
+}
+
+priv fn find_hash(entries: [HashEntry], key: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(entries[i].hash.clone()) }
+    }
+    .None
+}
+
+priv fn set_hash(mut entries: Vec<HashEntry>, key: str, h: str) -> () {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].hash = h.clone()
+            return
+        }
+    }
+    entries.push(HashEntry { key: key.clone(), hash: h.clone() })
+}
+
+priv fn find_cached_listing(entries: [CachedRootListing], idx: u64) -> Option<ListedRoot> {
+    for i in 0..entries.len() {
+        if entries[i].index == idx {
+            return .Some(ListedRoot.clone_listed(entries[i].listed))
+        }
+    }
+    .None
+}
+
+priv fn set_cached_listing(mut entries: Vec<CachedRootListing>, idx: u64, lr: ListedRoot) -> () {
+    for i in 0..entries.len() {
+        if entries[i].index == idx {
+            entries[i].listed = ListedRoot.clone_listed(lr)
+            return
+        }
+    }
+    entries.push(CachedRootListing { index: idx, listed: ListedRoot.clone_listed(lr) })
+}
+
+priv fn find_kind_set_idx(sets: [KindSetEntry], kind: str) -> Option<u64> {
+    for i in 0..sets.len() {
+        if sets[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_plugin_by_name(plugins: [DiscoveredPlugin], name: str) -> Option<DiscoveredPlugin> {
+    for i in 0..plugins.len() {
+        if plugins[i].name == name {
+            return .Some(DiscoveredPlugin.clone_plugin(plugins[i]))
+        }
+    }
+    .None
+}
+
+priv fn install_credit_key(top: str, pkg_dir: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str(top)
+    sb.push_byte(0u8)
+    sb.push_str(pkg_dir)
+    bytes_to_str_lossy(sb)
+}
+
+priv fn PluginManager.recompute_install_marks(mut m: PluginManager) -> () {
+    let holders = name_holders(m.discovery)
+    let needed: Vec<str> = []
+    for i in 0..holders.len() {
+        let p = holders[i]
+        if p.package is .Some(pk) {
+            if pk.dependencies.is_empty() { continue }
+            let ck = install_credit_key(pk.top, pk.dir)
+            let matches_credited = match find_hash(m.installed_hashes, ck) {
+                .Some(ch) => ch == pk.hash
+                .None => false
+            }
+            if !matches_credited {
+                push_unique(mut needed, pk.top)
+            }
+        }
+    }
+    m.install_needed = sort_strings(needed)
+}
+
+priv fn PluginManager.drop_stale_builds(mut m: PluginManager, previous: [DiscoveredPlugin]) -> () {
+    let dr = DiscoveryResult {
+        plugins: clone_discovered_plugins(m.discovery.plugins),
+        shadowed: clone_shadowed(m.discovery.shadowed),
+        problems: clone_discovery_problems(m.discovery.problems),
+    }
+    let valid_keys = facet_keys(dr)
+    let next_built: Vec<BuiltCacheEntry> = []
+    for i in 0..m.built_cache.len() {
+        if str_vec_contains(valid_keys, m.built_cache[i].key) {
+            next_built.push(BuiltCacheEntry {
+                key: m.built_cache[i].key.clone(),
+                artifact: PluginFacetArtifact.clone_art(m.built_cache[i].artifact),
+            })
+        }
+    }
+    let next_seq: Vec<BuildSeqEntry> = []
+    for i in 0..m.latest_seq.len() {
+        if str_vec_contains(valid_keys, m.latest_seq[i].key) {
+            next_seq.push(BuildSeqEntry {
+                key: m.latest_seq[i].key.clone(),
+                seq: m.latest_seq[i].seq,
+            })
+        }
+    }
+    // Also drop builds for plugins whose record changed (`!same_plugin`).
+    let changed_names: Vec<str> = []
+    for i in 0..m.discovery.plugins.len() {
+        let now_p = m.discovery.plugins[i]
+        if find_plugin_by_name(previous, now_p.name) is .Some(prev_p) {
+            if !same_plugin(prev_p, now_p) {
+                changed_names.push(now_p.name.clone())
+                push_unique(mut m.dirty, now_p.name)
+            }
+        } else if m.discovered {
+            push_unique(mut m.dirty, now_p.name)
+        }
+    }
+    let final_built: Vec<BuiltCacheEntry> = []
+    for i in 0..next_built.len() {
+        let drop_it = false
+        for ci in 0..changed_names.len() {
+            for ki in 0..m.kinds.len() {
+                if next_built[i].key == facet_key(changed_names[ci], m.kinds[ki]) {
+                    drop_it = true
+                }
+            }
+        }
+        if !drop_it {
+            final_built.push(BuiltCacheEntry {
+                key: next_built[i].key.clone(),
+                artifact: PluginFacetArtifact.clone_art(next_built[i].artifact),
+            })
+        }
+    }
+    let final_seq: Vec<BuildSeqEntry> = []
+    for i in 0..next_seq.len() {
+        let drop_it = false
+        for ci in 0..changed_names.len() {
+            for ki in 0..m.kinds.len() {
+                if next_seq[i].key == facet_key(changed_names[ci], m.kinds[ki]) {
+                    drop_it = true
+                }
+            }
+        }
+        if !drop_it {
+            final_seq.push(BuildSeqEntry {
+                key: next_seq[i].key.clone(),
+                seq: next_seq[i].seq,
+            })
+        }
+    }
+    m.built_cache = final_built
+    m.latest_seq = final_seq
+}
+
+priv fn PluginManager.mark_readers_of_removed(mut m: PluginManager, prev_owners: [DiscoveredPlugin], now_owners: [DiscoveredPlugin]) -> () {
+    let gone_names: Vec<str> = []
+    for i in 0..prev_owners.len() {
+        let pn = prev_owners[i].name
+        if find_plugin_by_name(now_owners, pn) is .None {
+            gone_names.push(pn.clone())
+        }
+    }
+    if gone_names.is_empty() { return }
+    for ri in 0..m.running.len() {
+        let art = m.running[ri].artifact
+        for ci in 0..art.copied_from.len() {
+            if str_vec_contains(gone_names, art.copied_from[ci]) {
+                push_unique(mut m.readers_dirty, art.plugin)
+                push_unique(mut m.dirty, art.plugin)
+            }
+        }
+    }
+}
+
+/// Applies a merged discovery (with optional `select` choices) to the manager state machine.
+pub fn PluginManager.install_discovery(
+    mut m: PluginManager,
+    merged: DiscoveryResult,
+    choices: [PluginChoiceEntry],
+    has_choices: bool,
+    has_unread: bool,
+) -> PluginsDiscovery {
+    let prev_plugins = clone_discovered_plugins(m.discovery.plugins)
+    let prev_owners = path_owners(name_holders(m.discovery), m.discovery.shadowed)
+    let next_pd = if has_choices {
+        choose_among(merged, choices)
+    } else {
+        PluginsDiscovery {
+            plugins: clone_discovered_plugins(merged.plugins),
+            shadowed: clone_shadowed(merged.shadowed),
+            problems: clone_discovery_problems(merged.problems),
+            excluded: [],
+            has_choices: false,
+        }
+    }
+    m.discovery = next_pd
+    m.drop_stale_builds(prev_plugins)
+    let now_owners = path_owners(name_holders(m.discovery), m.discovery.shadowed)
+    m.mark_readers_of_removed(prev_owners, now_owners)
+    m.discovered = true
+    if !has_unread {
+        m.set_mark = false
+    }
+    // Any plugin that was in previous discovery and is no longer chosen stays dirty until removed from sets.
+    for i in 0..prev_plugins.len() {
+        let pname = prev_plugins[i].name
+        if find_plugin_by_name(m.discovery.plugins, pname) is .None {
+            if m.is_in_any_set(pname) {
+                push_unique(mut m.dirty, pname)
+            }
+        }
+    }
+    m.recompute_install_marks()
+    PluginsDiscovery.clone_pd(m.discovery)
+}
+
+/// Runs real filesystem discovery across `m.roots`:
+/// - caches `installed` roots once (D26/D191/D210)
+/// - retains last complete listing on D207 `EMFILE` unknown read (fails only if no prior listing exists)
+pub fn PluginManager.discover(
+    mut m: PluginManager,
+    choices: [PluginChoiceEntry],
+    has_choices: bool,
+    fault_path: Option<str>,
+) -> PluginsDiscovery
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { ChordError }
+{
+    if m.closed {
+        fail .Protocol { msg: "plugins: the component closed" }
+    }
+    let listings: Vec<RootDiscovery> = []
+    let unread: Vec<str> = []
+    let last_err: Option<str> = .None
+    for i in 0..m.roots.len() {
+        let r = m.roots[i]
+        let lr_opt: Option<ListedRoot> = if r.installed {
+            match find_cached_listing(m.installed_listings, i) {
+                .Some(cached) => .Some(cached)
+                .None => {
+                    match list_plugin_root_with_fault(r, m.kinds, fault_path) {
+                        .Listed(lr) => {
+                            set_cached_listing(mut m.installed_listings, i, lr)
+                            .Some(lr)
+                        }
+                        .Unknown { path, error } => {
+                            unread.push(path)
+                            last_err = .Some(error)
+                            .None
+                        }
+                    }
+                }
+            }
+        } else {
+            match list_plugin_root_with_fault(r, m.kinds, fault_path) {
+                .Listed(lr) => {
+                    set_cached_listing(mut m.last_listings, i, lr)
+                    .Some(lr)
+                }
+                .Unknown { path, error } => {
+                    unread.push(path)
+                    last_err = .Some(error)
+                    find_cached_listing(m.last_listings, i)
+                }
+            }
+        }
+        match lr_opt {
+            .Some(lr) => {
+                listings.push(RootDiscovery { listed: lr, stack: opt_str_clone(r.stack) })
+            }
+            .None => {
+                let err_msg = match last_err {
+                    .Some(e) => e
+                    .None => "unknown read error"
+                }
+                fail .Storage { msg: err_msg }
+            }
+        }
+    }
+    m.unread_paths = unread
+    m.last_compare_error = last_err
+    let merged = merge_root_listings(listings)
+    m.install_discovery(merged, choices, has_choices, !m.unread_paths.is_empty())
+}
+
+priv fn PluginManager.is_in_any_set(m: PluginManager, plugin_name: str) -> bool {
+    for si in 0..m.current_sets.len() {
+        let scripts = m.current_sets[si].scripts
+        for i in 0..scripts.len() {
+            if scripts[i].plugin.name == plugin_name { return true }
+        }
+    }
+    false
+}
+
+priv fn PluginManager.running_plugin_names(m: PluginManager) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.running.len() {
+        push_unique(mut out, m.running[i].plugin.name)
+    }
+    for si in 0..m.current_sets.len() {
+        let scripts = m.current_sets[si].scripts
+        for i in 0..scripts.len() {
+            push_unique(mut out, scripts[i].plugin.name)
+        }
+    }
+    out
+}
+
+/// Returns the current script set for `kind`, or `.None` before its first use.
+pub fn PluginManager.current_set(m: PluginManager, kind: str) -> Option<Vec<PluginScriptEntry>> {
+    let .Some(idx) = find_kind_set_idx(m.current_sets, kind) else { return .None }
+    let out: Vec<PluginScriptEntry> = []
+    let scripts = m.current_sets[idx].scripts
+    for i in 0..scripts.len() {
+        out.push(PluginScriptEntry.clone_entry(scripts[i]))
+    }
+    .Some(out)
+}
+
+/// Builds/creates a kind's first complete set from `artifacts`, reusing cached builds.
+pub fn PluginManager.make_first_set(
+    mut m: PluginManager,
+    kind: str,
+    artifacts: [PluginFacetArtifact],
+) -> Vec<PluginScriptEntry>
+    fails { ChordError }
+{
+    if m.closed {
+        fail .Protocol { msg: "plugins: the component closed" }
+    }
+    if find_kind_set_idx(m.current_sets, kind) is .Some(_) {
+        match m.current_set(kind) {
+            .Some(s) => return s
+            .None => {}
+        }
+    }
+    let scripts: Vec<PluginScriptEntry> = []
+    for i in 0..m.discovery.plugins.len() {
+        let p = m.discovery.plugins[i]
+        if plugin_facet_path(p.facets, kind) is .None { continue }
+        let fk = facet_key(p.name, kind)
+        let art_opt = find_built(m.built_cache, fk)
+        let art = match art_opt {
+            .Some(cached) => cached
+            .None => {
+                let picked: Option<PluginFacetArtifact> = .None
+                for ai in 0..artifacts.len() {
+                    if artifacts[ai].plugin == p.name && artifacts[ai].facet == kind {
+                        picked = .Some(PluginFacetArtifact.clone_art(artifacts[ai]))
+                        break
+                    }
+                }
+                let made = match picked {
+                    .Some(a) => a
+                    .None => PluginFacetArtifact {
+                        plugin: p.name.clone(),
+                        facet: kind.clone(),
+                        version: 1u64,
+                        source_hash: "",
+                        bundled_tops: [],
+                        copied_from: [],
+                        copied_files: [],
+                        required: p.required,
+                    }
+                }
+                m.build_counter += 1u64
+                set_seq(mut m.latest_seq, fk, m.build_counter)
+                set_built(mut m.built_cache, fk, made)
+                made
+            }
+        }
+        scripts.push(PluginScriptEntry {
+            plugin: DiscoveredPlugin.clone_plugin(p),
+            artifact: PluginFacetArtifact.clone_art(art),
+        })
+        m.record_running(p, art)
+    }
+    let copy_scripts: Vec<PluginScriptEntry> = []
+    for i in 0..scripts.len() {
+        copy_scripts.push(PluginScriptEntry.clone_entry(scripts[i]))
+    }
+    m.current_sets.push(KindSetEntry { kind: kind.clone(), scripts: copy_scripts })
+    scripts
+}
+
+priv fn PluginManager.record_running(mut m: PluginManager, plugin: DiscoveredPlugin, art: PluginFacetArtifact) -> () {
+    let fk = facet_key(art.plugin, art.facet)
+    for i in 0..m.running.len() {
+        if facet_key(m.running[i].artifact.plugin, m.running[i].artifact.facet) == fk {
+            m.running[i] = RunningRecord {
+                plugin: DiscoveredPlugin.clone_plugin(plugin),
+                artifact: PluginFacetArtifact.clone_art(art),
+            }
+            return
+        }
+    }
+    m.running.push(RunningRecord {
+        plugin: DiscoveredPlugin.clone_plugin(plugin),
+        artifact: PluginFacetArtifact.clone_art(art),
+    })
+}
+
+priv fn PluginManager.retire_running_key(mut m: PluginManager, key: str) -> () {
+    let next: Vec<RunningRecord> = []
+    for i in 0..m.running.len() {
+        if facet_key(m.running[i].artifact.plugin, m.running[i].artifact.facet) != key {
+            next.push(RunningRecord {
+                plugin: DiscoveredPlugin.clone_plugin(m.running[i].plugin),
+                artifact: PluginFacetArtifact.clone_art(m.running[i].artifact),
+            })
+        }
+    }
+    m.running = next
+}
+
+/// Loads a host with `kind`'s current set, isolating non-required plugin failures.
+/// Rejects if a required plugin failed OR if discovery reported any problem in a required root.
+pub fn PluginManager.load_host(
+    mut m: PluginManager,
+    host_name: str,
+    kind: str,
+    core: [str],
+    failed_evals: [(str, str)],
+) -> PluginLoadReport {
+    m.host_kinds.push(HostKindEntry { host: host_name.clone(), kind: kind.clone() })
+    let loaded: Vec<str> = str_vec_clone(core)
+    let failed: Vec<(str, str)> = []
+    let required_failed: Vec<str> = []
+    let required_problems: Vec<str> = []
+
+    for i in 0..m.discovery.problems.len() {
+        let pr = m.discovery.problems[i]
+        if pr.required {
+            required_problems.push(pr.error.clone())
+        }
+    }
+
+    if find_kind_set_idx(m.current_sets, kind) is .Some(si) {
+        let scripts = m.current_sets[si].scripts
+        for i in 0..scripts.len() {
+            let p = scripts[i].plugin
+            let fail_reason: Option<str> = .None
+            for fi in 0..failed_evals.len() {
+                if failed_evals[fi].0 == p.name {
+                    fail_reason = .Some(failed_evals[fi].1.clone())
+                    break
+                }
+            }
+            match fail_reason {
+                .Some(err) => {
+                    failed.push((p.name.clone(), err))
+                    if p.required {
+                        required_failed.push(p.name.clone())
+                    }
+                }
+                .None => {
+                    loaded.push(p.name.clone())
+                }
+            }
+        }
+    }
+
+    let rejected = !required_failed.is_empty() || !required_problems.is_empty()
+    PluginLoadReport {
+        loaded: loaded,
+        failed: failed,
+        required_failed: required_failed,
+        required_problems: required_problems,
+        rejected: rejected,
+    }
+}
+
+/// D122 fencing: only publishes a completed build if it is still the latest build started for `key`.
+pub fn PluginManager.publish_build_result(
+    mut m: PluginManager,
+    key: str,
+    build_seq: u64,
+    art: PluginFacetArtifact,
+) -> bool {
+    if m.closed { return false }
+    let .Some(cur) = find_seq(m.latest_seq, key) else { return false }
+    if cur != build_seq { return false }
+    set_built(mut m.built_cache, key, art)
+    true
+}
+
+/// Builds a `BuiltBundle` of the selected/dirty/new/reader plugins and computes `removed`
+/// (from previous discovery + still-running sets), advancing monotonic `build_seq` per facet.
+pub fn PluginManager.build_bundle(
+    mut m: PluginManager,
+    named: [str],
+    only_names: Option<Vec<str>>,
+    artifacts: [PluginFacetArtifact],
+) -> BuiltBundle
+    fails { ChordError }
+{
+    if m.closed {
+        fail .Protocol { msg: "plugins: the component closed" }
+    }
+    let now = m.discovery.plugins
+    let kept: Vec<str> = []
+    for i in 0..now.len() { kept.push(now[i].name.clone()) }
+
+    let candidates = m.running_plugin_names()
+    let removed: Vec<str> = []
+    for i in 0..candidates.len() {
+        let cn = candidates[i]
+        let take = match only_names {
+            .None => true
+            .Some(xs) => str_vec_contains(xs, cn)
+        }
+        if take && !str_vec_contains(kept, cn) {
+            removed.push(cn.clone())
+        }
+    }
+
+    let wanted_plugins: Vec<DiscoveredPlugin> = []
+    let built_facets: Vec<PluginFacetArtifact> = []
+    for i in 0..now.len() {
+        let p = now[i]
+        let take = match only_names {
+            .None => true
+            .Some(xs) => str_vec_contains(xs, p.name)
+        }
+        if !take { continue }
+        let want = str_vec_contains(named, p.name)
+            || str_vec_contains(m.dirty, p.name)
+            || str_vec_contains(m.readers_dirty, p.name)
+            || str_vec_contains(m.retry, p.name)
+        if !want { continue }
+        wanted_plugins.push(DiscoveredPlugin.clone_plugin(p))
+        for fi in 0..p.facets.len() {
+            let kind = p.facets[fi].kind
+            let fk = facet_key(p.name, kind)
+            let picked: Option<PluginFacetArtifact> = .None
+            for ai in 0..artifacts.len() {
+                if artifacts[ai].plugin == p.name && artifacts[ai].facet == kind {
+                    picked = .Some(PluginFacetArtifact.clone_art(artifacts[ai]))
+                    break
+                }
+            }
+            if picked is .Some(art) {
+                m.build_counter += 1u64
+                set_seq(mut m.latest_seq, fk, m.build_counter)
+                set_built(mut m.built_cache, fk, art)
+                built_facets.push(art)
+                m.readers_dirty = remove_str(m.readers_dirty, p.name)
+            }
+        }
+    }
+
+    BuiltBundle {
+        facets: built_facets,
+        plugins: wanted_plugins,
+        removed: sort_strings(removed),
+        is_copy: false,
+    }
+}
+
+priv fn ship_to_kind_set(mut m: PluginManager, kind: str, built: BuiltBundle) -> () {
+    let idx_opt = find_kind_set_idx(m.current_sets, kind)
+    let idx = match idx_opt {
+        .Some(i) => i
+        .None => {
+            m.current_sets.push(KindSetEntry { kind: kind.clone(), scripts: [] })
+            m.current_sets.len() - 1u64
+        }
+    }
+    let next_scripts: Vec<PluginScriptEntry> = []
+    let cur = m.current_sets[idx].scripts
+    for i in 0..cur.len() {
+        let entry = cur[i]
+        let pname = entry.plugin.name
+        if str_vec_contains(built.removed, pname) {
+            continue
+        }
+        // If rebuilt without a facet of `kind`, remove it from this kind's set.
+        if find_plugin_by_name(built.plugins, pname) is .Some(np) {
+            if plugin_facet_path(np.facets, kind) is .None {
+                continue
+            }
+        }
+        next_scripts.push(PluginScriptEntry.clone_entry(entry))
+    }
+    for i in 0..built.facets.len() {
+        let f = built.facets[i]
+        if f.facet != kind { continue }
+        let .Some(np) = find_plugin_by_name(built.plugins, f.plugin) else { continue }
+        let replaced = for si in 0..next_scripts.len() {
+            if next_scripts[si].plugin.name == f.plugin {
+                next_scripts[si] = PluginScriptEntry {
+                    plugin: DiscoveredPlugin.clone_plugin(np),
+                    artifact: PluginFacetArtifact.clone_art(f),
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            next_scripts.push(PluginScriptEntry {
+                plugin: DiscoveredPlugin.clone_plugin(np),
+                artifact: PluginFacetArtifact.clone_art(f),
+            })
+        }
+    }
+    m.current_sets[idx].scripts = next_scripts
+}
+
+/// Applies `built` to a single host's kind set and keeps its loaded facet on failure.
+/// Marks the shipped facets of `kind` as `not_running_keys` (other hosts haven't received them).
+pub fn PluginManager.reload_host(
+    mut m: PluginManager,
+    host_name: str,
+    built: BuiltBundle,
+    failed_plugins: [str],
+) -> Vec<str>
+    fails { ChordError }
+{
+    let kind_opt: Option<str> = .None
+    for i in 0..m.host_kinds.len() {
+        if m.host_kinds[i].host == host_name {
+            kind_opt = .Some(m.host_kinds[i].kind.clone())
+            break
+        }
+    }
+    let .Some(kind) = kind_opt else {
+        fail .NotFound { msg: "plugins.reload: host \"$host_name\" was not loaded by this component" }
+    }
+    // Filter out failed plugins so their old loaded facet stays intact in the host set!
+    let kept_facets: Vec<PluginFacetArtifact> = []
+    for i in 0..built.facets.len() {
+        let f = built.facets[i]
+        if !str_vec_contains(failed_plugins, f.plugin) {
+            kept_facets.push(PluginFacetArtifact.clone_art(f))
+        }
+        if f.facet == kind {
+            push_unique(mut m.not_running_keys, facet_key(f.plugin, f.facet))
+        }
+    }
+    let applied: Vec<str> = []
+    for i in 0..kept_facets.len() {
+        if kept_facets[i].facet == kind {
+            applied.push(kept_facets[i].plugin.clone())
+        }
+    }
+    let filtered = BuiltBundle {
+        facets: kept_facets,
+        plugins: clone_discovered_plugins(built.plugins),
+        removed: str_vec_clone(built.removed),
+        is_copy: built.is_copy,
+    }
+    ship_to_kind_set(mut m, kind, filtered)
+    applied
+}
+
+/// Runs rollout steps in order:
+/// - leaves out superseded facets (when `check_superseded` is true) and marks them for retry if still discovered
+/// - stops immediately on a step with `stop_error`, marking earlier-shipped facets dirty / notRunning / ranNowhere
+/// - handles `Stopped` host cleanly (dirties nothing)
+/// - handles `Failed` host by marking step's built plugins failed and removals undelivered
+/// - keeps plugins with an unshipped built kind dirty
+/// - commits `running` records ONLY for non-copy builds applied cleanly on every host of every step
+/// - retires removed plugins and removed kinds only when delivered to every host!
+pub fn PluginManager.rollout(
+    mut m: PluginManager,
+    steps: [RolloutStepDef],
+    built: BuiltBundle,
+    check_superseded: bool,
+) -> RolloutResult {
+    let done: Vec<RolloutStepResult> = []
+    let failed_plugins: Vec<str> = []
+    let shipped_kinds: Vec<str> = []
+    let undelivered_kinds: Vec<str> = []
+    let reached_keys: Vec<str> = []
+    let left_keys: Vec<str> = []
+
+    for si in 0..steps.len() {
+        let step = steps[si]
+        let ship_facets: Vec<PluginFacetArtifact> = []
+        for fi in 0..built.facets.len() {
+            let f = built.facets[fi]
+            let fk = facet_key(f.plugin, f.facet)
+            let is_superseded = if check_superseded {
+                match find_built(m.built_cache, fk) {
+                    .Some(latest) => latest.version != f.version || latest.source_hash != f.source_hash
+                    .None => true
+                }
+            } else {
+                false
+            }
+            if is_superseded {
+                push_unique(mut left_keys, fk)
+            } else {
+                ship_facets.push(PluginFacetArtifact.clone_art(f))
+            }
+        }
+
+        let shipping = BuiltBundle {
+            facets: ship_facets,
+            plugins: clone_discovered_plugins(built.plugins),
+            removed: str_vec_clone(built.removed),
+            is_copy: built.is_copy,
+        }
+
+        if step.stop_error is .Some(err) {
+            // Stopped step: earlier shipped facets stay dirty; reached/uncertain marked not_running, others ran_nowhere.
+            for fi in 0..built.facets.len() {
+                let f = built.facets[fi]
+                let fk = facet_key(f.plugin, f.facet)
+                let in_this_step = str_vec_contains(step.kinds, f.facet)
+                if in_this_step || str_vec_contains(reached_keys, fk) {
+                    push_unique(mut m.not_running_keys, fk)
+                    push_unique(mut m.dirty, f.plugin)
+                } else if str_vec_contains(shipped_kinds, f.facet) {
+                    push_unique(mut m.ran_nowhere_keys, fk)
+                    push_unique(mut m.dirty, f.plugin)
+                }
+            }
+            m.retry_left_keys(left_keys)
+            return RolloutResult {
+                steps: done,
+                stopped: .Some(RolloutStopped { step: step.name.clone(), error: err.clone() }),
+                restart_needed: str_vec_clone(m.base_changed),
+            }
+        }
+
+        for ki in 0..step.kinds.len() {
+            let k = step.kinds[ki]
+            push_unique(mut shipped_kinds, k)
+            ship_to_kind_set(mut m, k, shipping)
+        }
+
+        let any_stopped_or_empty = step.outcomes.is_empty()
+        for hi in 0..step.outcomes.len() {
+            match step.outcomes[hi] {
+                .Stopped { host: _ } => {
+                    any_stopped_or_empty = true
+                }
+                .Failed { host: _, error: _ } => {
+                    for fi in 0..built.facets.len() {
+                        if str_vec_contains(step.kinds, built.facets[fi].facet) {
+                            push_unique(mut failed_plugins, built.facets[fi].plugin)
+                        }
+                    }
+                    for ki in 0..step.kinds.len() {
+                        push_unique(mut undelivered_kinds, step.kinds[ki])
+                    }
+                }
+                .Reloaded { host: _, added: _, changed: _, removed: _, failed } => {
+                    for fi in 0..failed.len() {
+                        push_unique(mut failed_plugins, failed[fi])
+                    }
+                }
+            }
+        }
+
+        for fi in 0..shipping.facets.len() {
+            let f = shipping.facets[fi]
+            if !str_vec_contains(step.kinds, f.facet) { continue }
+            let fk = facet_key(f.plugin, f.facet)
+            let taken_somewhere = any_stopped_or_empty
+            if !taken_somewhere {
+                for hi in 0..step.outcomes.len() {
+                    match step.outcomes[hi] {
+                        .Reloaded { host: _, added: _, changed: _, removed: _, failed } => {
+                            if !str_vec_contains(failed, f.plugin) {
+                                taken_somewhere = true
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if taken_somewhere {
+                push_unique(mut reached_keys, fk)
+            }
+        }
+
+        done.push(RolloutStepResult { name: step.name.clone(), hosts: clone_host_outcomes(step.outcomes) })
+    }
+
+    // Any plugin with a built kind that no step shipped stays dirty.
+    for fi in 0..built.facets.len() {
+        let f = built.facets[fi]
+        if !str_vec_contains(shipped_kinds, f.facet) {
+            push_unique(mut failed_plugins, f.plugin)
+        }
+    }
+
+    // Any superseded facet still discovered gets a retry mark.
+    let retried = m.retry_left_keys(left_keys)
+    for ri in 0..retried.len() {
+        push_unique(mut failed_plugins, retried[ri])
+    }
+
+    // Update running records for cleanly applied plugins (never for copied builds).
+    if !built.is_copy {
+        for fi in 0..built.facets.len() {
+            let f = built.facets[fi]
+            let fk = facet_key(f.plugin, f.facet)
+            if str_vec_contains(failed_plugins, f.plugin) || str_vec_contains(left_keys, fk) {
+                push_unique(mut m.dirty, f.plugin)
+                if str_vec_contains(reached_keys, fk) {
+                    push_unique(mut m.not_running_keys, fk)
+                } else {
+                    push_unique(mut m.ran_nowhere_keys, fk)
+                }
+            } else {
+                if find_plugin_by_name(built.plugins, f.plugin) is .Some(bp) {
+                    m.record_running(bp, f)
+                    m.dirty = remove_str(m.dirty, f.plugin)
+                    m.retry = remove_str(m.retry, f.plugin)
+                    m.not_running_keys = remove_str(m.not_running_keys, fk)
+                    m.ran_nowhere_keys = remove_str(m.ran_nowhere_keys, fk)
+                }
+            }
+        }
+    } else {
+        for fi in 0..built.facets.len() {
+            push_unique(mut m.dirty, built.facets[fi].plugin)
+        }
+    }
+
+    // Retire removed plugins and removed kinds only for delivered kinds.
+    for ki in 0..shipped_kinds.len() {
+        let kind = shipped_kinds[ki]
+        if str_vec_contains(undelivered_kinds, kind) { continue }
+        for ri in 0..built.removed.len() {
+            let rname = built.removed[ri]
+            m.retire_running_key(facet_key(rname, kind))
+            if !m.is_in_any_set(rname) {
+                m.dirty = remove_str(m.dirty, rname)
+            }
+        }
+        for pi in 0..built.plugins.len() {
+            let bp = built.plugins[pi]
+            if plugin_facet_path(bp.facets, kind) is .None && !str_vec_contains(failed_plugins, bp.name) {
+                m.retire_running_key(facet_key(bp.name, kind))
+            }
+        }
+    }
+
+    RolloutResult {
+        steps: done,
+        stopped: .None,
+        restart_needed: str_vec_clone(m.base_changed),
+    }
+}
+
+priv fn PluginManager.retry_left_keys(mut m: PluginManager, left_keys: [str]) -> Vec<str> {
+    if left_keys.is_empty() { return [] }
+    let dr = DiscoveryResult {
+        plugins: clone_discovered_plugins(m.discovery.plugins),
+        shadowed: clone_shadowed(m.discovery.shadowed),
+        problems: clone_discovery_problems(m.discovery.problems),
+    }
+    let valid = facet_keys(dr)
+    let retried: Vec<str> = []
+    for i in 0..left_keys.len() {
+        let lk = left_keys[i]
+        if str_vec_contains(valid, lk) {
+            // Split `plugin\0kind` at NUL byte
+            let sep_idx: u64 = 0u64
+            while sep_idx < lk.len() && lk.byte(sep_idx) != 0u8 {
+                sep_idx += 1u64
+            }
+            let pname = lk[0u64..sep_idx].clone()
+            push_unique(mut m.retry, pname)
+            push_unique(mut m.dirty, pname)
+            push_unique(mut retried, pname)
+        }
+    }
+    retried
+}
+
+/// Credits all plugins (including excluded ones) sharing `top`, dirties chosen sharers
+/// and every running facet that bundled a package from `top`.
+priv fn PluginManager.credit_install_top(mut m: PluginManager, top: str) -> () {
+    let holders = name_holders(m.discovery)
+    for i in 0..holders.len() {
+        let p = holders[i]
+        if p.package is .Some(pk) {
+            if pk.top == top {
+                let ck = install_credit_key(pk.top, pk.dir)
+                set_hash(mut m.installed_hashes, ck, pk.hash)
+                // Only chosen plugins (not excluded) are marked dirty.
+                if find_plugin_by_name(m.discovery.plugins, p.name) is .Some(_) {
+                    push_unique(mut m.dirty, p.name)
+                }
+            }
+        }
+    }
+    // Mark every running facet that bundled a package from `top`.
+    for ri in 0..m.running.len() {
+        if str_vec_contains(m.running[ri].artifact.bundled_tops, top) {
+            push_unique(mut m.dirty, m.running[ri].artifact.plugin)
+        }
+    }
+    m.recompute_install_marks()
+}
+
+/// Credits the install top of chosen plugin `plugin_name`.
+pub fn PluginManager.install_dependencies(mut m: PluginManager, plugin_name: str) -> bool {
+    let .Some(p) = find_plugin_by_name(m.discovery.plugins, plugin_name) else { return false }
+    let .Some(pk) = p.package else { return true }
+    m.credit_install_top(pk.top)
+    true
+}
+
+/// Accepts external installs for tops named in `accepted_tops`; leaves refused tops marked.
+/// Returns the number of accepted tops credited.
+pub fn PluginManager.accept_install(mut m: PluginManager, accepted_tops: [str]) -> u64 {
+    let credited: u64 = 0u64
+    for i in 0..accepted_tops.len() {
+        let top = accepted_tops[i]
+        if str_vec_contains(m.install_needed, top) {
+            m.credit_install_top(top)
+            credited += 1u64
+        }
+    }
+    credited
+}
+
+/// Records a running base artifact file hash for restart detection.
+pub fn PluginManager.record_base(mut m: PluginManager, path: str, hash: str) -> () {
+    set_hash(mut m.base_hashes, path, hash)
+}
+
+/// Compares a base file's current hash against what was recorded; marks `base_changed` if different or gone.
+pub fn PluginManager.check_base_changed(mut m: PluginManager, path: str, current_hash: Option<str>) -> bool {
+    let .Some(expected) = find_hash(m.base_hashes, path) else { return false }
+    let changed = match current_hash {
+        .Some(cur) => cur != expected
+        .None => true
+    }
+    if changed {
+        push_unique(mut m.base_changed, path)
+    }
+    changed
+}
+
+/// Marks the plugin set as changed (e.g. after `installPlugin`).
+pub fn PluginManager.mark_set_changed(mut m: PluginManager) -> () {
+    m.set_mark = true
+}
+
+/// Computes `(added, changed, removed)` diff between two script sets of a kind.
+pub fn compute_plugin_reload_diff(
+    before: [PluginScriptEntry],
+    after: [PluginScriptEntry],
+) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let added: Vec<str> = []
+    let changed: Vec<str> = []
+    let removed: Vec<str> = []
+    for i in 0..after.len() {
+        let ae = after[i]
+        let found: Option<PluginScriptEntry> = .None
+        for bi in 0..before.len() {
+            if before[bi].plugin.name == ae.plugin.name {
+                found = .Some(PluginScriptEntry.clone_entry(before[bi]))
+                break
+            }
+        }
+        match found {
+            .None => added.push(ae.plugin.name.clone())
+            .Some(be) => {
+                if !same_plugin(be.plugin, ae.plugin) || be.artifact.source_hash != ae.artifact.source_hash {
+                    changed.push(ae.plugin.name.clone())
+                }
+            }
+        }
+    }
+    for i in 0..before.len() {
+        let bn = before[i].plugin.name
+        let still_here = for ai in 0..after.len() {
+            if after[ai].plugin.name == bn {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_here {
+            removed.push(bn.clone())
+        }
+    }
+    (sort_strings(added), sort_strings(changed), sort_strings(removed))
+}
+
+/// Closes the plugins manager; subsequent builds/discoveries fail cleanly.
+pub fn PluginManager.close(mut m: PluginManager) -> () {
+    m.closed = true
+}
+
+/// Returns a snapshot of the watcher state marks (`dirty`, `install`, `set_changed`, `base_changed`).
+pub fn PluginManager.state_marks(m: PluginManager) -> PluginStateMarks {
+    PluginStateMarks {
+        dirty: sort_strings(str_vec_clone(m.dirty)),
+        install: sort_strings(str_vec_clone(m.install_needed)),
+        set_changed: m.set_mark,
+        base_changed: sort_strings(str_vec_clone(m.base_changed)),
+    }
+}
+
+/// Returns the list of facet keys flagged `not_running` (shipped to some hosts or failed after reach).
+pub fn PluginManager.not_running(m: PluginManager) -> Vec<str> {
+    sort_strings(str_vec_clone(m.not_running_keys))
+}
+
+/// Returns the list of facet keys flagged `ran_nowhere` (rolled out nowhere).
+pub fn PluginManager.ran_nowhere(m: PluginManager) -> Vec<str> {
+    sort_strings(str_vec_clone(m.ran_nowhere_keys))
+}
