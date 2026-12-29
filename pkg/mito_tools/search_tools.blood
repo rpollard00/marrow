@@ -533,11 +533,72 @@ priv fn is_dir_or_symlink_dir(full_path: str, kind: std.sys.FileKind) -> bool ne
         return true
     }
     if kind == std.sys.FileKind.Symlink {
-        if (try std.sys.Fs.stat(full_path)) is .Ok(st) {
+        if stat_follow(full_path) is .Ok(st) {
             return st.kind == std.sys.FileKind.Dir
         }
     }
     false
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> () {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes UTF-16LE (`FF FE`) or UTF-16BE (`FE FF`) files with BOM into UTF-8 text for `grep`.
+priv fn decode_utf16_with_bom(raw: [u8]) -> Option<str> {
+    if raw.len() < 2u64 { return .None }
+    let is_le = raw[0] == 0xFFu8 && raw[1] == 0xFEu8
+    let is_be = raw[0] == 0xFEu8 && raw[1] == 0xFFu8
+    if !is_le && !is_be { return .None }
+    if (raw.len() - 2u64) % 2u64 != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 2u64
+    let n = raw.len()
+    while i + 1u64 < n {
+        let u: u32 = if is_le {
+            raw[i].to_u32() | (raw[i + 1u64].to_u32() << 8u32)
+        } else {
+            (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+        }
+        i = i + 2u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let u2: u32 = if is_le {
+                raw[i].to_u32() | (raw[i + 1u64].to_u32() << 8u32)
+            } else {
+                (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+            }
+            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                i = i + 2u64
+                let cp = 0x10000u32 + (((u - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                push_utf8_scalar(mut out, cp)
+                continue
+            }
+        }
+        push_utf8_scalar(mut out, u)
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok()
+}
+
+priv fn match_grep_glob(raw_glob: str, rel_path: str, basename: str) -> bool {
+    if raw_glob.starts_with("!") {
+        let inner = raw_glob[1..raw_glob.len()].clone()
+        return !match_path_glob(inner, rel_path, basename, false)
+    }
+    match_path_glob(raw_glob, rel_path, basename, false)
 }
 
 // ============================================================================
@@ -550,6 +611,7 @@ priv struct GrepState {
     pub match_count: u64
     pub match_limit_reached: bool
     pub lines_truncated: bool
+    pub dropped_lines: bool
     pub limit: u64
     pub context: u64
     pub pattern: str
@@ -572,11 +634,17 @@ priv fn grep_file(
     let .Ok(raw) = read_res else {
         return
     }
-    if is_binary_bytes(raw.view_of()) {
-        return
-    }
-    let .Ok(text) = try std.text.from_utf8_slice(raw.view_of()) else {
-        return
+    let text: str = match decode_utf16_with_bom(raw.view_of()) {
+        .Some(decoded_u16) => decoded_u16
+        .None => {
+            if is_binary_bytes(raw.view_of()) {
+                return
+            }
+            let .Ok(utf8_txt) = try std.text.from_utf8_slice(raw.view_of()) else {
+                return
+            }
+            utf8_txt
+        }
     }
     if text.is_empty() {
         return
@@ -612,7 +680,11 @@ priv fn grep_file(
     for i in 0..total {
         if matched_flags[i] {
             let lo: u64 = if i > st.context { i - st.context } else { 0u64 }
-            let hi: u64 = if i + st.context + 1u64 < total { i + st.context + 1u64 } else { total }
+            let hi: u64 = if st.context < total && i + 1u64 < total - st.context {
+                i + st.context + 1u64
+            } else {
+                total
+            }
             for k in lo..hi {
                 emit_flags[k] = true
             }
@@ -640,6 +712,8 @@ priv fn grep_file(
         }
         if st.output_bytes <= DEFAULT_MAX_BYTES + 2048u64 {
             st.output_lines.push(formatted.clone())
+        } else {
+            st.dropped_lines = true
         }
         st.output_bytes = st.output_bytes + formatted.len() + 1u64
     }
@@ -649,7 +723,6 @@ priv fn grep_walk_dir(
     dir_abs: str,
     rel_prefix: str,
     mut st: GrepState,
-    in_git_repo: bool,
     parent_rules: Vec<GitIgnoreRule>,
     depth: u64
 ) -> ()
@@ -659,9 +732,7 @@ priv fn grep_walk_dir(
         return
     }
     let rules = parent_rules.clone()
-    if in_git_repo {
-        load_gitignore_into(dir_abs, mut rules)
-    }
+    load_gitignore_into(dir_abs, mut rules)
     let list_res = try std.sys.Fs.list(dir_abs)
     let .Ok(entries) = list_res else {
         return
@@ -678,7 +749,7 @@ priv fn grep_walk_dir(
         }
         let child_abs = std.path.join_in(flavor, dir_abs, entry.name)
         let is_dir = entry.kind == std.sys.FileKind.Dir
-        if in_git_repo && is_gitignored(rules, child_abs, entry.name, is_dir) {
+        if !rules.is_empty() && is_gitignored(rules, child_abs, entry.name, is_dir) {
             continue
         }
         let child_rel = if rel_prefix.is_empty() {
@@ -687,10 +758,10 @@ priv fn grep_walk_dir(
             "${rel_prefix}/${entry.name}"
         }
         if is_dir {
-            grep_walk_dir(child_abs, child_rel, mut st, in_git_repo, rules, depth + 1u64)
+            grep_walk_dir(child_abs, child_rel, mut st, rules, depth + 1u64)
         } else if entry.kind == std.sys.FileKind.File {
             let pass_glob = match st.glob {
-                .Some(gp) => match_path_glob(gp, child_rel, entry.name, false)
+                .Some(gp) => match_grep_glob(gp, child_rel, entry.name)
                 .None => true
             }
             if pass_glob {
@@ -721,14 +792,17 @@ pub fn exec_grep(args_json: str, cwd: str) -> ToolOutcome
     let glob_opt = (try cur.opt_str("glob")).ok() ?? .None
     let ignore_case = ((try cur.opt_bool("ignoreCase")).ok() ?? .None) ?? false
     let literal = ((try cur.opt_bool("literal")).ok() ?? .None) ?? false
-    let context_val = ((try cur.opt_u64("context")).ok() ?? .None) ?? 0u64
-    let raw_limit = ((try cur.opt_u64("limit")).ok() ?? .None) ?? GREP_DEFAULT_LIMIT
-    let effective_limit = if raw_limit == 0u64 { 1u64 } else { raw_limit }
+    let context_val = parse_saturating_u64_arg(cur, "context", 0u64)
+    let effective_limit = parse_positive_limit_arg(cur, "limit", GREP_DEFAULT_LIMIT)
 
-    let abs_target = resolve_to_cwd(search_path_arg, cwd)
-    let stat_res = try std.sys.Fs.stat(abs_target)
+    let (display_target, abs_target) = resolve_read_path(search_path_arg, cwd)
+    let stat_res = stat_follow(abs_target)
     let .Ok(st_meta) = stat_res else {
-        return ToolOutcome.err_text("Path not found: ${search_path_arg}")
+        let .Err(io_err) = stat_res else {
+            return ToolOutcome.err_text("Path not found: ${display_target}")
+        }
+        let code = format_io_error_code(io_err)
+        return ToolOutcome.err_text("Path not found: ${display_target} (${code})")
     }
 
     let st = GrepState {
@@ -737,6 +811,7 @@ pub fn exec_grep(args_json: str, cwd: str) -> ToolOutcome
         match_count: 0u64,
         match_limit_reached: false,
         lines_truncated: false,
+        dropped_lines: false,
         limit: effective_limit,
         context: context_val,
         pattern,
@@ -746,10 +821,10 @@ pub fn exec_grep(args_json: str, cwd: str) -> ToolOutcome
     }
 
     if st_meta.kind == std.sys.FileKind.Dir {
-        let (in_git, init_rules) = load_initial_gitignore_rules(abs_target)
-        grep_walk_dir(abs_target, "", mut st, in_git, init_rules, 0u64)
+        let (_, init_rules) = load_initial_gitignore_rules(abs_target)
+        grep_walk_dir(abs_target, "", mut st, init_rules, 0u64)
     } else {
-        let base_name = (try std.path.file_name_in(std.path.host_flavor(), abs_target)).ok() ?? search_path_arg.clone()
+        let base_name = (try std.path.file_name_in(std.path.host_flavor(), abs_target)).ok() ?? display_target.clone()
         grep_file(abs_target, base_name, mut st)
     }
 
@@ -760,13 +835,14 @@ pub fn exec_grep(args_json: str, cwd: str) -> ToolOutcome
     let joined = marrow.mito_ai.join_strs(st.output_lines, "\n")
     let trunc = truncate_head(joined, std.u64.MAX, DEFAULT_MAX_BYTES)
     let out = trunc.content.clone()
+    let byte_truncated = trunc.truncated || st.dropped_lines
 
     let notices: Vec<str> = []
     if st.match_limit_reached {
         let next_lim = effective_limit * 2u64
         notices.push("${effective_limit} matches limit reached. Use limit=${next_lim} for more, or refine pattern")
     }
-    if trunc.truncated {
+    if byte_truncated {
         let lim_sz = format_size(DEFAULT_MAX_BYTES)
         notices.push("${lim_sz} limit reached")
     }
@@ -781,7 +857,7 @@ pub fn exec_grep(args_json: str, cwd: str) -> ToolOutcome
     ToolOutcome {
         content: [marrow.mito_ai.ContentBlock.Text { text: out }],
         is_error: false,
-        truncated: trunc.truncated || st.match_limit_reached,
+        truncated: byte_truncated || st.match_limit_reached,
         spill_path: .None,
     }
 }
@@ -802,7 +878,6 @@ priv fn find_walk_dir(
     dir_abs: str,
     rel_prefix: str,
     mut st: FindState,
-    in_git_repo: bool,
     parent_rules: Vec<GitIgnoreRule>,
     depth: u64
 ) -> ()
@@ -812,9 +887,7 @@ priv fn find_walk_dir(
         return
     }
     let rules = parent_rules.clone()
-    if in_git_repo {
-        load_gitignore_into(dir_abs, mut rules)
-    }
+    load_gitignore_into(dir_abs, mut rules)
     let list_res = try std.sys.Fs.list(dir_abs)
     let .Ok(entries) = list_res else {
         return
@@ -831,7 +904,7 @@ priv fn find_walk_dir(
         }
         let child_abs = std.path.join_in(flavor, dir_abs, entry.name)
         let is_dir = entry.kind == std.sys.FileKind.Dir
-        if in_git_repo && is_gitignored(rules, child_abs, entry.name, is_dir) {
+        if !rules.is_empty() && is_gitignored(rules, child_abs, entry.name, is_dir) {
             continue
         }
         let child_rel = if rel_prefix.is_empty() {
@@ -851,7 +924,7 @@ priv fn find_walk_dir(
             }
         }
         if is_dir {
-            find_walk_dir(child_abs, child_rel, mut st, in_git_repo, rules, depth + 1u64)
+            find_walk_dir(child_abs, child_rel, mut st, rules, depth + 1u64)
         }
     }
 }
@@ -872,18 +945,24 @@ pub fn exec_find(args_json: str, cwd: str) -> ToolOutcome
     if pattern.is_empty() {
         return ToolOutcome.err_text("Parameter 'pattern' must not be empty")
     }
+    if validate_glob_pattern(pattern) is .Err(glob_err) {
+        return ToolOutcome.err_text(glob_err)
+    }
 
     let search_path_arg = ((try cur.opt_str("path")).ok() ?? .None) ?? "."
-    let raw_limit = ((try cur.opt_u64("limit")).ok() ?? .None) ?? FIND_DEFAULT_LIMIT
-    let effective_limit = if raw_limit == 0u64 { 1u64 } else { raw_limit }
+    let effective_limit = parse_positive_limit_arg(cur, "limit", FIND_DEFAULT_LIMIT)
 
-    let abs_dir = resolve_to_cwd(search_path_arg, cwd)
-    let stat_res = try std.sys.Fs.stat(abs_dir)
+    let (display_dir, abs_dir) = resolve_read_path(search_path_arg, cwd)
+    let stat_res = stat_follow(abs_dir)
     let .Ok(st_meta) = stat_res else {
-        return ToolOutcome.err_text("Path not found: ${search_path_arg}")
+        let .Err(io_err) = stat_res else {
+            return ToolOutcome.err_text("Path not found: ${display_dir}")
+        }
+        let code = format_io_error_code(io_err)
+        return ToolOutcome.err_text("Path not found: ${display_dir} (${code})")
     }
     if st_meta.kind != std.sys.FileKind.Dir {
-        return ToolOutcome.err_text("Not a directory: ${search_path_arg}")
+        return ToolOutcome.err_text("Not a directory: ${display_dir}")
     }
 
     let st = FindState {
@@ -894,8 +973,8 @@ pub fn exec_find(args_json: str, cwd: str) -> ToolOutcome
         ignore_case: !has_ascii_upper(pattern),
     }
 
-    let (in_git, init_rules) = load_initial_gitignore_rules(abs_dir)
-    find_walk_dir(abs_dir, "", mut st, in_git, init_rules, 0u64)
+    let (_, init_rules) = load_initial_gitignore_rules(abs_dir)
+    find_walk_dir(abs_dir, "", mut st, init_rules, 0u64)
 
     if st.results.is_empty() {
         return ToolOutcome.ok_text("No files found matching pattern")
@@ -942,21 +1021,28 @@ pub fn exec_ls(args_json: str, cwd: str) -> ToolOutcome
         return ToolOutcome.err_text("Invalid JSON arguments for ls tool")
     }
     let dir_arg = path_opt ?? "."
-    let raw_limit = ((try cur.opt_u64("limit")).ok() ?? .None) ?? LS_DEFAULT_LIMIT
-    let effective_limit = if raw_limit == 0u64 { 1u64 } else { raw_limit }
+    let effective_limit = parse_positive_limit_arg(cur, "limit", LS_DEFAULT_LIMIT)
 
-    let abs_dir = resolve_to_cwd(dir_arg, cwd)
-    let stat_res = try std.sys.Fs.stat(abs_dir)
+    let (display_dir, abs_dir) = resolve_read_path(dir_arg, cwd)
+    let stat_res = stat_follow(abs_dir)
     let .Ok(st_meta) = stat_res else {
-        return ToolOutcome.err_text("Path not found: ${dir_arg}")
+        let .Err(io_err) = stat_res else {
+            return ToolOutcome.err_text("Path not found: ${display_dir}")
+        }
+        let code = format_io_error_code(io_err)
+        return ToolOutcome.err_text("Path not found: ${display_dir} (${code})")
     }
     if st_meta.kind != std.sys.FileKind.Dir {
-        return ToolOutcome.err_text("Not a directory: ${dir_arg}")
+        return ToolOutcome.err_text("Not a directory: ${display_dir}")
     }
 
     let list_res = try std.sys.Fs.list(abs_dir)
     let .Ok(entries) = list_res else {
-        return ToolOutcome.err_text("Cannot read directory: ${dir_arg}")
+        let .Err(io_err) = list_res else {
+            return ToolOutcome.err_text("Cannot read directory: ${display_dir}")
+        }
+        let code = format_io_error_code(io_err)
+        return ToolOutcome.err_text("Cannot read directory: ${display_dir} (${code})")
     }
 
     sort_dir_entries_by_name(mut entries, true)

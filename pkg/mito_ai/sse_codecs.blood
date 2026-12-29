@@ -30,6 +30,79 @@ priv fn c_u64(c: std.json.Cursor) -> Option<u64> {
     (try c.as_u64()).ok()
 }
 
+priv fn c_bool(c: std.json.Cursor) -> Option<bool> {
+    if c_kind(c) != .Bool { return .None }
+    (try c.as_bool()).ok()
+}
+
+priv fn extract_sse_error_text(err_val: std.json.Cursor) -> str {
+    let k = c_kind(err_val)
+    if k == .Str {
+        return c_str(err_val) ?? "Provider stream error"
+    }
+    if k == .Object {
+        let msg = if obj_field(err_val, "message") is .Some(mv) { c_str(mv) ?? "" } else { "" }
+        let code = if obj_field(err_val, "code") is .Some(cv) {
+            if c_kind(cv) == .Str { c_str(cv) ?? "" }
+            else if c_kind(cv) == .Number {
+                match c_u64(cv) { .Some(n) => "$n", .None => "" }
+            } else { "" }
+        } else { "" }
+        let typ = if obj_field(err_val, "type") is .Some(tv) { c_str(tv) ?? "" } else { "" }
+        if !msg.is_empty() {
+            if !code.is_empty() && !msg.contains(code) { return "$code: $msg" }
+            return msg
+        }
+        if !code.is_empty() { return code }
+        if !typ.is_empty() { return typ }
+    }
+    let raw_b = (try err_val.raw()).ok() ?? []
+    if !raw_b.is_empty() {
+        return (try std.text.from_utf8_slice(raw_b)).ok() ?? "Provider stream error"
+    }
+    "Provider stream error"
+}
+
+/// Flushes any trailing SSE event buffered in `parser` when the underlying stream reaches EOF
+/// without a terminating blank line (upstream #9047).
+pub fn flush_sse_eof(mut parser: http.SseParser) -> Option<http.SseEvent> {
+    if parser.cancelled { return .None }
+    if parser.line.len() == 0u64 && !parser.has_data {
+        return .None
+    }
+    let eof_bytes = std.bytes.of_str("\n\n")
+    let at: u64 = 0u64
+    let first: Option<http.SseEvent> = (try parser.step(eof_bytes.view_of(), mut at)).ok() ?? .None
+    if first.is_some() { return first }
+    if at < eof_bytes.len() {
+        return (try parser.step(eof_bytes.view_of(), mut at)).ok() ?? .None
+    }
+    .None
+}
+
+/// Decodes an arbitrary sequence of raw byte chunks into SSE events using `http.SseParser`
+/// plus EOF flushing (handles split multi-byte UTF-8, `\n`/`\r\n`/`\r`, split `\r`+`\n`,
+/// `data:` with/without leading space, comment lines, and trailing events without blank lines).
+pub fn decode_sse_chunks(chunks: Vec<Vec<u8>>) -> Vec<http.SseEvent> {
+    let parser = http.SseParser.new()
+    let out: Vec<http.SseEvent> = []
+    for ch in chunks {
+        let at: u64 = 0u64
+        let slice = ch.view_of()
+        while at < slice.len() {
+            match try parser.step(slice, mut at) {
+                .Ok(.Some(ev)) => out.push(ev)
+                .Ok(.None) => break
+                .Err(_) => break
+            }
+        }
+    }
+    if flush_sse_eof(mut parser) is .Some(ev) {
+        out.push(ev)
+    }
+    out
+}
+
 priv fn obj_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { obj } {
     if c_kind(obj) != .Object { return .None }
     (try obj.opt_field(key)).ok() ?? .None
@@ -298,13 +371,18 @@ pub fn OpenAiCompletionsAcc.feed(
     let cur = std.json.Cursor.new(bytes)
     if c_kind(cur) != .Object { return }
 
+    if obj_field(cur, "error") is .Some(ev) && c_kind(ev) != .Null {
+        acc.msg.stop_reason = .Error
+        acc.msg.error_message = .Some(extract_sse_error_text(ev))
+        return
+    }
     if obj_field(cur, "id") is .Some(idv) {
         if c_str(idv) is .Some(rid) && acc.msg.response_id is .None {
             acc.msg.response_id = .Some(rid)
         }
     }
     if obj_field(cur, "usage") is .Some(uval) && c_kind(uval) == .Object {
-        let raw_prompt = acc.msg.usage.input + acc.msg.usage.cache_read
+        let raw_prompt = acc.msg.usage.input + acc.msg.usage.cache_read + acc.msg.usage.cache_write
         if obj_field(uval, "prompt_tokens") is .Some(v) {
             if c_u64(v) is .Some(n) { raw_prompt = n }
         }
@@ -315,13 +393,19 @@ pub fn OpenAiCompletionsAcc.feed(
             if c_u64(v) is .Some(n) { acc.msg.usage.total_tokens = n }
         }
         let cached = acc.msg.usage.cache_read
+        let cache_write = acc.msg.usage.cache_write
         if obj_field(uval, "prompt_tokens_details") is .Some(pd) && c_kind(pd) == .Object {
             if obj_field(pd, "cached_tokens") is .Some(cv) {
                 if c_u64(cv) is .Some(cn) { cached = cn }
             }
+            if obj_field(pd, "cache_write_tokens") is .Some(cwv) {
+                if c_u64(cwv) is .Some(cwn) { cache_write = cwn }
+            }
         }
         acc.msg.usage.cache_read = cached
-        acc.msg.usage.input = if raw_prompt >= cached { raw_prompt - cached } else { 0u64 }
+        acc.msg.usage.cache_write = cache_write
+        let deducted = cached + cache_write
+        acc.msg.usage.input = if raw_prompt >= deducted { raw_prompt - deducted } else { 0u64 }
         acc.msg.usage.cost = calculate_cost(model, acc.msg.usage)
     }
 
@@ -330,7 +414,18 @@ pub fn OpenAiCompletionsAcc.feed(
 
     if obj_field(choice, "finish_reason") is .Some(frv) {
         if c_str(frv) is .Some(fr) && !fr.is_empty() {
-            acc.msg.stop_reason = StopReason.parse(fr)
+            let parsed = StopReason.parse(fr)
+            acc.msg.stop_reason = parsed
+            if parsed == .Error {
+                let native = if model.provider == "openrouter" {
+                    if obj_field(choice, "native_finish_reason") is .Some(nfv) { c_str(nfv) ?? "" } else { "" }
+                } else { "" }
+                if !native.is_empty() && native != fr {
+                    acc.msg.error_message = .Some("Provider finish_reason: $fr (native_finish_reason: $native)")
+                } else {
+                    acc.msg.error_message = .Some("Provider finish_reason: $fr")
+                }
+            }
         }
     }
 
@@ -339,6 +434,7 @@ pub fn OpenAiCompletionsAcc.feed(
 
     let r_opt = obj_field(delta, "reasoning_content")
     if r_opt is .None { r_opt = obj_field(delta, "reasoning") }
+    if r_opt is .None { r_opt = obj_field(delta, "reasoning_text") }
     if r_opt is .Some(rv) {
         if c_str(rv) is .Some(rd) && !rd.is_empty() {
             let idx = match acc.think_idx {
@@ -409,8 +505,20 @@ pub fn OpenAiCompletionsAcc.feed(
                 }
             }
             let entry = acc.tool_slots[pos].clone()
-            let new_id = if !id_part.is_empty() { id_part } else { entry.2 }
-            let new_name = if !name_part.is_empty() { "${entry.3}$name_part" } else { entry.3 }
+            let new_id = if !id_part.is_empty() { id_part.clone() } else { entry.2.clone() }
+            // Do not duplicate `function.name` when providers resend the full name on every chunk
+            // (e.g. Mistral / vLLM with `id` + `name` repeated per delta).
+            let new_name = if name_part.is_empty() {
+                entry.3.clone()
+            } else if entry.3.is_empty() {
+                name_part.clone()
+            } else if entry.3 == name_part {
+                entry.3.clone()
+            } else if !id_part.is_empty() && id_part == entry.2 {
+                name_part.clone()
+            } else {
+                "${entry.3}$name_part"
+            }
             let new_args = "${entry.4}$args_part"
             acc.tool_slots[pos] = (entry.0, entry.1, new_id.clone(), new_name.clone(), new_args.clone())
             acc.msg.content[entry.1] = .ToolCall {
@@ -445,7 +553,11 @@ pub fn OpenAiCompletionsAcc.finish(mut acc: OpenAiCompletionsAcc, mut events: Ve
     if acc.msg.usage.total_tokens == 0u64 {
         acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
     }
-    events.push(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    if acc.msg.stop_reason == .Error || acc.msg.stop_reason == .Aborted {
+        events.push(.Error { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    } else {
+        events.push(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    }
     acc.msg.clone()
 }
 
@@ -804,13 +916,26 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
                     }
                     .ToolResult { msg } => {
                         let parts: Vec<str> = []
+                        let has_images = false
                         for b in msg.content {
-                            if b is .Text { text, .. } { parts.push(text.clone()) }
+                            match b {
+                                .Text { text, .. } => parts.push(text.clone())
+                                .Image { .. } => has_images = true
+                                _ => ()
+                            }
+                        }
+                        let joined = join_strs(parts, "\n")
+                        let out_text = if !joined.trim().is_empty() {
+                            joined
+                        } else if has_images {
+                            "(see attached image)"
+                        } else {
+                            "(no tool output)"
                         }
                         w.object { mut w =>
                             w.field_str("type", "function_call_output")
                             w.field_str("call_id", msg.tool_call_id)
-                            w.field_str("output", join_strs(parts, "\n"))
+                            w.field_str("output", out_text)
                         }
                     }
                 }
@@ -835,7 +960,9 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
 pub struct OpenAiResponsesAcc {
     pub msg: AssistantMessage
     pub text_idx: Option<u64> = .None
+    pub think_idx: Option<u64> = .None
     pub item_map: Vec<(str, u64)> = []
+    pub active_tool_ci: Option<u64> = .None
 }
 
 pub fn OpenAiResponsesAcc.new(model: Model) -> OpenAiResponsesAcc {
@@ -846,6 +973,22 @@ pub fn OpenAiResponsesAcc.new(model: Model) -> OpenAiResponsesAcc {
             model: model.id.clone(),
             stop_reason: .Stop,
         },
+    }
+}
+
+priv fn responses_find_tool_ci(acc: OpenAiResponsesAcc, item_id: str) -> Option<u64> {
+    if !item_id.is_empty() {
+        for p in acc.item_map {
+            if p.0 == item_id { return .Some(p.1) }
+        }
+    }
+    acc.active_tool_ci
+}
+
+priv fn set_tool_args_block(mut msg: AssistantMessage, idx: u64, full_args: str) -> () {
+    let cur = msg.content[idx].clone()
+    if cur is .ToolCall { id, name, thought_signature, .. } {
+        msg.content[idx] = .ToolCall { id, name, arguments_json: full_args.clone(), thought_signature }
     }
 }
 
@@ -862,7 +1005,37 @@ pub fn OpenAiResponsesAcc.feed(
     if c_kind(cur) != .Object { return }
     let ev_type = if obj_field(cur, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
 
-    if ev_type == "response.output_text.delta" {
+    if ev_type == "error" || (ev_type.is_empty() && obj_field(cur, "error").is_some()) {
+        acc.msg.stop_reason = .Error
+        let err_msg = match obj_field(cur, "error") {
+            .Some(ev) => extract_sse_error_text(ev)
+            .None => extract_sse_error_text(cur)
+        }
+        acc.msg.error_message = .Some(err_msg)
+        return
+    }
+
+    if ev_type == "response.created" {
+        if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
+            if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
+        }
+    } else if ev_type == "response.reasoning_summary_text.delta" || ev_type == "response.reasoning_text.delta" {
+        let delta = if obj_field(cur, "delta") is .Some(v) { c_str(v) ?? "" } else { "" }
+        if !delta.is_empty() {
+            let ci = match acc.think_idx {
+                .Some(i) => i
+                .None => {
+                    let i = acc.msg.content.len()
+                    acc.msg.content.push(.Thinking { thinking: "" })
+                    acc.think_idx = .Some(i)
+                    events.push(.ThinkingStart { content_index: i })
+                    i
+                }
+            }
+            append_thinking_block(mut acc.msg, ci, delta)
+            events.push(.ThinkingDelta { content_index: ci, delta })
+        }
+    } else if ev_type == "response.output_text.delta" {
         let delta = if obj_field(cur, "delta") is .Some(v) { c_str(v) ?? "" } else { "" }
         if !delta.is_empty() {
             let ci = match acc.text_idx {
@@ -888,41 +1061,154 @@ pub fn OpenAiResponsesAcc.feed(
                 let ci = acc.msg.content.len()
                 acc.msg.content.push(.ToolCall { id: call_id.clone(), name: name.clone(), arguments_json: "" })
                 acc.item_map.push((item_id, ci))
+                acc.active_tool_ci = .Some(ci)
                 events.push(.ToolCallStart { content_index: ci, id: call_id, name })
+            } else if itype == "reasoning" {
+                if acc.think_idx.is_none() {
+                    let ci = acc.msg.content.len()
+                    acc.msg.content.push(.Thinking { thinking: "" })
+                    acc.think_idx = .Some(ci)
+                    events.push(.ThinkingStart { content_index: ci })
+                }
             }
         }
     } else if ev_type == "response.function_call_arguments.delta" {
         let item_id = if obj_field(cur, "item_id") is .Some(v) { c_str(v) ?? "" } else { "" }
         let delta = if obj_field(cur, "delta") is .Some(v) { c_str(v) ?? "" } else { "" }
-        for p in acc.item_map {
-            if p.0 == item_id {
-                let ci = p.1
-                append_tool_args_block(mut acc.msg, ci, delta)
-                events.push(.ToolCallDelta { content_index: ci, delta: delta.clone() })
-                break
+        if responses_find_tool_ci(acc, item_id) is .Some(ci) {
+            append_tool_args_block(mut acc.msg, ci, delta)
+            events.push(.ToolCallDelta { content_index: ci, delta })
+        }
+    } else if ev_type == "response.function_call_arguments.done" {
+        let item_id = if obj_field(cur, "item_id") is .Some(v) { c_str(v) ?? "" } else { "" }
+        if obj_field(cur, "arguments") is .Some(av) {
+            if c_str(av) is .Some(full_args) && !full_args.is_empty() {
+                if responses_find_tool_ci(acc, item_id) is .Some(ci) {
+                    set_tool_args_block(mut acc.msg, ci, full_args)
+                }
             }
+        }
+    } else if ev_type == "response.output_item.done" {
+        if obj_field(cur, "item") is .Some(item) && c_kind(item) == .Object {
+            let itype = if obj_field(item, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
+            if itype == "function_call" {
+                let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                if obj_field(item, "arguments") is .Some(av) {
+                    if c_str(av) is .Some(full_args) && !full_args.is_empty() {
+                        if responses_find_tool_ci(acc, item_id) is .Some(ci) {
+                            set_tool_args_block(mut acc.msg, ci, full_args)
+                        }
+                    }
+                }
+            } else if itype == "reasoning" {
+                if obj_field(item, "encrypted_content") is .Some(ecv) {
+                    if c_str(ecv) is .Some(enc) && !enc.is_empty() {
+                        if acc.think_idx is .Some(ti) {
+                            let cur_b = acc.msg.content[ti].clone()
+                            if cur_b is .Thinking { thinking, redacted, .. } {
+                                acc.msg.content[ti] = .Thinking { thinking, thinking_signature: .Some(enc), redacted }
+                            }
+                        }
+                    }
+                }
+            } else if itype == "message" && acc.text_idx.is_none() {
+                if obj_field(item, "content") is .Some(carr) && c_kind(carr) == .Array {
+                    let citer = carr
+                    while ((try citer.next_elem()).ok() ?? .None) is .Some(part) {
+                        if obj_field(part, "text") is .Some(tv) {
+                            if c_str(tv) is .Some(t) && !t.is_empty() {
+                                let ci = match acc.text_idx {
+                                    .Some(i) => i
+                                    .None => {
+                                        let i = acc.msg.content.len()
+                                        acc.msg.content.push(.Text { text: "" })
+                                        acc.text_idx = .Some(i)
+                                        events.push(.TextStart { content_index: i })
+                                        i
+                                    }
+                                }
+                                append_text_block(mut acc.msg, ci, t)
+                                events.push(.TextDelta { content_index: ci, delta: t })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ev_type == "response.failed" {
+        acc.msg.stop_reason = .Error
+        if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
+            if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
+            if obj_field(resp, "error") is .Some(ev) && c_kind(ev) != .Null {
+                acc.msg.error_message = .Some(extract_sse_error_text(ev))
+            } else {
+                acc.msg.error_message = .Some("OpenAI Responses stream failed")
+            }
+        } else {
+            acc.msg.error_message = .Some("OpenAI Responses stream failed")
         }
     } else if ev_type == "response.completed" || ev_type == "response.incomplete" {
         if ev_type == "response.incomplete" { acc.msg.stop_reason = .Length }
         if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
             if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
             if obj_field(resp, "usage") is .Some(uv) && c_kind(uv) == .Object {
-                let raw_in = acc.msg.usage.input + acc.msg.usage.cache_read
+                let raw_in = acc.msg.usage.input + acc.msg.usage.cache_read + acc.msg.usage.cache_write
                 if obj_field(uv, "input_tokens") is .Some(v) { if c_u64(v) is .Some(n) { raw_in = n } }
                 if obj_field(uv, "output_tokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.output = n } }
                 if obj_field(uv, "total_tokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.total_tokens = n } }
                 let cached = acc.msg.usage.cache_read
+                let cache_write = acc.msg.usage.cache_write
                 if obj_field(uv, "input_tokens_details") is .Some(idv) && c_kind(idv) == .Object {
                     if obj_field(idv, "cached_tokens") is .Some(cv) {
                         if c_u64(cv) is .Some(cn) { cached = cn }
                     }
+                    if obj_field(idv, "cache_write_tokens") is .Some(cwv) {
+                        if c_u64(cwv) is .Some(cwn) { cache_write = cwn }
+                    }
                 }
                 acc.msg.usage.cache_read = cached
-                acc.msg.usage.input = if raw_in >= cached { raw_in - cached } else { 0u64 }
+                acc.msg.usage.cache_write = cache_write
+                let deducted = cached + cache_write
+                acc.msg.usage.input = if raw_in >= deducted { raw_in - deducted } else { 0u64 }
                 acc.msg.usage.cost = calculate_cost(model, acc.msg.usage)
             }
         }
     }
+}
+
+pub fn OpenAiResponsesAcc.finish(mut acc: OpenAiResponsesAcc, mut events: Vec<AiEvent>) -> AssistantMessage {
+    if acc.think_idx is .Some(ti) {
+        if acc.msg.content[ti] is .Thinking { thinking, .. } {
+            events.push(.ThinkingEnd { content_index: ti, thinking: thinking.clone() })
+        }
+    }
+    if acc.text_idx is .Some(ti) {
+        if acc.msg.content[ti] is .Text { text, .. } {
+            events.push(.TextEnd { content_index: ti, text: text.clone() })
+        }
+    }
+    for p in acc.item_map {
+        if acc.msg.content[p.1] is .ToolCall { id, name, arguments_json, .. } {
+            events.push(.ToolCallEnd {
+                content_index: p.1,
+                id: id.clone(),
+                name: name.clone(),
+                arguments_json: arguments_json.clone(),
+            })
+        }
+    }
+    if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
+        acc.msg.stop_reason = .ToolUse
+    }
+    if acc.msg.usage.total_tokens == 0u64 {
+        acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
+    }
+    if acc.msg.stop_reason == .Error || acc.msg.stop_reason == .Aborted {
+        events.push(.Error { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    } else {
+        events.push(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    }
+    acc.msg.clone()
 }
 
 // ============================================================================
@@ -1023,6 +1309,7 @@ pub fn build_google_genai_body(req: StreamRequest) -> str {
 pub struct GoogleGenAiAcc {
     pub msg: AssistantMessage
     pub text_idx: Option<u64> = .None
+    pub think_idx: Option<u64> = .None
     pub call_seq: u64 = 0u64
 }
 
@@ -1037,6 +1324,42 @@ pub fn GoogleGenAiAcc.new(model: Model) -> GoogleGenAiAcc {
     }
 }
 
+/// Retains an existing non-empty `thoughtSignature` when subsequent deltas omit it or pass `""`.
+pub fn retain_thought_signature(existing: Option<str>, incoming: Option<str>) -> Option<str> {
+    if incoming is .Some(s) && !s.is_empty() {
+        return .Some(s.clone())
+    }
+    existing.clone()
+}
+
+priv fn format_google_prompt_blocked(model: Model, fb: std.json.Cursor) -> Option<str> {
+    let reason = if obj_field(fb, "blockReason") is .Some(v) { c_str(v) ?? "" } else { "" }
+    if reason.is_empty() { return .None }
+    let prefix = if model.api == .GoogleVertex { "Google Vertex prompt blocked" } else { "Google prompt blocked" }
+    let msg_part = if obj_field(fb, "blockReasonMessage") is .Some(v) {
+        match c_str(v) {
+            .Some(m) if !m.is_empty() => ". $m"
+            _ => ""
+        }
+    } else { "" }
+    let safety_part = ""
+    if obj_field(fb, "safetyRatings") is .Some(sarr) && c_kind(sarr) == .Array {
+        let siter = sarr
+        let ratings: Vec<str> = []
+        while ((try siter.next_elem()).ok() ?? .None) is .Some(sr) {
+            let cat = if obj_field(sr, "category") is .Some(cv) { c_str(cv) ?? "" } else { "" }
+            let prob = if obj_field(sr, "probability") is .Some(pv) { c_str(pv) ?? "" } else { "" }
+            if !cat.is_empty() && !prob.is_empty() {
+                ratings.push("$cat ($prob)")
+            }
+        }
+        if !ratings.is_empty() {
+            safety_part = ". Safety rating: ${join_strs(ratings, ", ")}"
+        }
+    }
+    .Some("$prefix: $reason$msg_part$safety_part")
+}
+
 pub fn GoogleGenAiAcc.feed(
     mut acc: GoogleGenAiAcc,
     data: str,
@@ -1049,16 +1372,42 @@ pub fn GoogleGenAiAcc.feed(
     let raw_cur = std.json.Cursor.new(bytes)
     if c_kind(raw_cur) != .Object { return }
 
+    if obj_field(raw_cur, "error") is .Some(ev) && c_kind(ev) != .Null {
+        acc.msg.stop_reason = .Error
+        acc.msg.error_message = .Some(extract_sse_error_text(ev))
+        return
+    }
+
     // Gemini CLI (`v1internal:streamGenerateContent`) wraps each chunk in `{"response": {...}}`.
     let cur = match obj_field(raw_cur, "response") {
         .Some(inner) if c_kind(inner) == .Object => inner
         _ => raw_cur
     }
 
+    if obj_field(cur, "error") is .Some(ev) && c_kind(ev) != .Null {
+        acc.msg.stop_reason = .Error
+        acc.msg.error_message = .Some(extract_sse_error_text(ev))
+        return
+    }
+
+    if obj_field(cur, "promptFeedback") is .Some(fb) && c_kind(fb) == .Object {
+        if format_google_prompt_blocked(model, fb) is .Some(bmsg) {
+            acc.msg.stop_reason = .Error
+            acc.msg.error_message = .Some(bmsg)
+            return
+        }
+    }
+
     if obj_field(cur, "usageMetadata") is .Some(uv) && c_kind(uv) == .Object {
         let raw_prompt = acc.msg.usage.input + acc.msg.usage.cache_read
         if obj_field(uv, "promptTokenCount") is .Some(v) { if c_u64(v) is .Some(n) { raw_prompt = n } }
-        if obj_field(uv, "candidatesTokenCount") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.output = n } }
+        let cand_out: Option<u64> = if obj_field(uv, "candidatesTokenCount") is .Some(v) { c_u64(v) } else { .None }
+        let thoughts_out: u64 = if obj_field(uv, "thoughtsTokenCount") is .Some(v) { c_u64(v) ?? 0u64 } else { 0u64 }
+        if cand_out is .Some(co) {
+            acc.msg.usage.output = co + thoughts_out
+        } else if thoughts_out > 0u64 {
+            acc.msg.usage.output = thoughts_out
+        }
         let cached = acc.msg.usage.cache_read
         if obj_field(uv, "cachedContentTokenCount") is .Some(v) { if c_u64(v) is .Some(n) { cached = n } }
         if obj_field(uv, "totalTokenCount") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.total_tokens = n } }
@@ -1080,20 +1429,50 @@ pub fn GoogleGenAiAcc.feed(
     if c_kind(parts) != .Array { return }
     let piter = parts
     while ((try piter.next_elem()).ok() ?? .None) is .Some(part) {
+        // Per Google thought-signatures spec, ONLY `thought === true` indicates thinking content;
+        // `thoughtSignature` alone can appear on text or functionCall parts for replay.
+        let is_thought = if obj_field(part, "thought") is .Some(thv) { c_bool(thv) ?? false } else { false }
+        let sig_opt: Option<str> = if obj_field(part, "thoughtSignature") is .Some(sv) { c_str(sv) } else { .None }
+
         if obj_field(part, "text") is .Some(tv) {
             if c_str(tv) is .Some(delta) && !delta.is_empty() {
-                let ci = match acc.text_idx {
-                    .Some(i) => i
-                    .None => {
-                        let i = acc.msg.content.len()
-                        acc.msg.content.push(.Text { text: "" })
-                        acc.text_idx = .Some(i)
-                        events.push(.TextStart { content_index: i })
-                        i
+                if is_thought {
+                    let ci = match acc.think_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = acc.msg.content.len()
+                            acc.msg.content.push(.Thinking { thinking: "" })
+                            acc.think_idx = .Some(i)
+                            events.push(.ThinkingStart { content_index: i })
+                            i
+                        }
                     }
+                    append_thinking_block(mut acc.msg, ci, delta)
+                    let cur_tb = acc.msg.content[ci].clone()
+                    if cur_tb is .Thinking { thinking, thinking_signature, redacted } {
+                        let next_sig = retain_thought_signature(thinking_signature, sig_opt)
+                        acc.msg.content[ci] = .Thinking { thinking, thinking_signature: next_sig, redacted }
+                    }
+                    events.push(.ThinkingDelta { content_index: ci, delta })
+                } else {
+                    let ci = match acc.text_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = acc.msg.content.len()
+                            acc.msg.content.push(.Text { text: "" })
+                            acc.text_idx = .Some(i)
+                            events.push(.TextStart { content_index: i })
+                            i
+                        }
+                    }
+                    append_text_block(mut acc.msg, ci, delta)
+                    let cur_txt = acc.msg.content[ci].clone()
+                    if cur_txt is .Text { text, text_signature } {
+                        let next_sig = retain_thought_signature(text_signature, sig_opt)
+                        acc.msg.content[ci] = .Text { text, text_signature: next_sig }
+                    }
+                    events.push(.TextDelta { content_index: ci, delta })
                 }
-                append_text_block(mut acc.msg, ci, delta)
-                events.push(.TextDelta { content_index: ci, delta })
             }
         }
         if obj_field(part, "functionCall") is .Some(fc) && c_kind(fc) == .Object {
@@ -1107,12 +1486,40 @@ pub fn GoogleGenAiAcc.feed(
             let id = "gcall_${acc.call_seq}"
             acc.call_seq = acc.call_seq + 1u64
             let ci = acc.msg.content.len()
-            acc.msg.content.push(.ToolCall { id: id.clone(), name: name.clone(), arguments_json: args.clone() })
+            let fc_sig = retain_thought_signature(.None, sig_opt)
+            acc.msg.content.push(.ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments_json: args.clone(),
+                thought_signature: fc_sig,
+            })
             acc.msg.stop_reason = .ToolUse
             events.push(.ToolCallStart { content_index: ci, id: id.clone(), name: name.clone() })
             events.push(.ToolCallEnd { content_index: ci, id, name, arguments_json: args })
         }
     }
+}
+
+pub fn GoogleGenAiAcc.finish(mut acc: GoogleGenAiAcc, mut events: Vec<AiEvent>) -> AssistantMessage {
+    if acc.think_idx is .Some(ti) {
+        if acc.msg.content[ti] is .Thinking { thinking, .. } {
+            events.push(.ThinkingEnd { content_index: ti, thinking: thinking.clone() })
+        }
+    }
+    if acc.text_idx is .Some(ti) {
+        if acc.msg.content[ti] is .Text { text, .. } {
+            events.push(.TextEnd { content_index: ti, text: text.clone() })
+        }
+    }
+    if acc.msg.usage.total_tokens == 0u64 {
+        acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
+    }
+    if acc.msg.stop_reason == .Error || acc.msg.stop_reason == .Aborted {
+        events.push(.Error { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    } else {
+        events.push(.Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
+    }
+    acc.msg.clone()
 }
 
 // ============================================================================
@@ -1802,6 +2209,11 @@ priv fn run_http_stream(
                     .None => break
                 }
             }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)
             emit_events(sink, final_ev)
@@ -1826,6 +2238,11 @@ priv fn run_http_stream(
                     .None => break
                 }
             }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
             emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
             acc.msg
         }
@@ -1848,26 +2265,15 @@ priv fn run_http_stream(
                     .None => break
                 }
             }
-            if acc.text_idx is .Some(ti) {
-                if acc.msg.content[ti] is .Text { text, .. } {
-                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
-                }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
-            for p in acc.item_map {
-                if acc.msg.content[p.1] is .ToolCall { id, name, arguments_json, .. } {
-                    emit_one(sink, .ToolCallEnd {
-                        content_index: p.1,
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments_json: arguments_json.clone(),
-                    })
-                }
-            }
-            if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
-                acc.msg.stop_reason = .ToolUse
-            }
-            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-            acc.msg
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
         }
         .GoogleGenerativeAi | .GoogleVertex | .GoogleGeminiCli => {
             let acc = GoogleGenAiAcc.new(req.model)
@@ -1888,13 +2294,15 @@ priv fn run_http_stream(
                     .None => break
                 }
             }
-            if acc.text_idx is .Some(ti) {
-                if acc.msg.content[ti] is .Text { text, .. } {
-                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
-                }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
-            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-            acc.msg
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
         }
         .BedrockConverseStream => {
             let acc = BedrockConverseAcc.new(req.model)
@@ -1914,6 +2322,11 @@ priv fn run_http_stream(
                     }
                     .None => break
                 }
+            }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)
@@ -1996,6 +2409,11 @@ priv fn run_http_stream_cancellable(
                     }
                 }
             }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)
             emit_events(sink, final_ev)
@@ -2023,6 +2441,11 @@ priv fn run_http_stream_cancellable(
                     }
                 }
             }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
             emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
             acc.msg
         }
@@ -2048,26 +2471,15 @@ priv fn run_http_stream_cancellable(
                     }
                 }
             }
-            if acc.text_idx is .Some(ti) {
-                if acc.msg.content[ti] is .Text { text, .. } {
-                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
-                }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
-            for p in acc.item_map {
-                if acc.msg.content[p.1] is .ToolCall { id, name, arguments_json, .. } {
-                    emit_one(sink, .ToolCallEnd {
-                        content_index: p.1,
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments_json: arguments_json.clone(),
-                    })
-                }
-            }
-            if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
-                acc.msg.stop_reason = .ToolUse
-            }
-            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-            acc.msg
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
         }
         .GoogleGenerativeAi | .GoogleVertex | .GoogleGeminiCli => {
             let acc = GoogleGenAiAcc.new(req.model)
@@ -2091,13 +2503,15 @@ priv fn run_http_stream_cancellable(
                     }
                 }
             }
-            if acc.text_idx is .Some(ti) {
-                if acc.msg.content[ti] is .Text { text, .. } {
-                    emit_one(sink, .TextEnd { content_index: ti, text: text.clone() })
-                }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
-            emit_one(sink, .Done { reason: acc.msg.stop_reason, message: acc.msg.clone() })
-            acc.msg
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
         }
         .BedrockConverseStream => {
             let acc = BedrockConverseAcc.new(req.model)
@@ -2120,6 +2534,11 @@ priv fn run_http_stream_cancellable(
                         fail .Network { detail: "SSE read error" }
                     }
                 }
+            }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
             }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)

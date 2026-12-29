@@ -19,9 +19,17 @@ When encoding a behavioral contract, bug regression, or architecture invariant i
    - Zero stubbed CLI handlers in `pkg/mito/subcommands.blood`.
 4. **Keep `scripts/check-guardrails.py` strictly minimal:** only pre-execution safety checks that must run *before* `blood test` executes (specifically ensuring no test or script references `/home/reese/.pi/agent`). Do **not** add new Python regex checks for behaviors that belong in Blood tests.
 
-## 2. Upstream Parity Testing Rules
+## 2. Upstream Parity Testing Rules (Totality Matrix Discipline)
 
-- Reference upstream `earendil-works/pi` test suites (`packages/coding-agent`, `packages/tui`, `packages/mcp`, `packages/ai`, `packages/codemode`, `packages/durable`, `packages/chord`, `apps/roam`, `apps/roam-mac`) as the behavioral specification before diverging.
+- Reference upstream `earendil-works/pi` test suites (`packages/coding-agent`, `packages/tui`, `packages/mcp`, `packages/ai`, `packages/codemode`, `packages/durable`, `packages/chord`, `apps/roam`, `apps/roam-mac`) as the exhaustive behavioral specification before diverging.
+- **Evaluate the matrix in totality:** every upstream test file and its `it()` cases must be inspected and accounted for — no hand-picked subsets.
+- **NEVER exclude a test as `NA-*` because a feature is not implemented yet.** Unimplemented upstream features (e.g., MCP OAuth 2.1, `plan-mode`, session/TUI wiring, spill-file savers) MUST stay `TODO-ADAPT` / `PARTIAL` and be implemented — finding missing features is the entire point of adapting upstream tests.
+- **Valid `NA-*` exclusions ONLY** (and only after reading the file):
+  - `NA-NO-ANTHROPIC`: Anthropic/Claude policy exclusion
+  - `NA-PLATFORM`: Windows / macOS AppKit / Kitty / Sixel (non-Linux)
+  - `NA-TS-RUNTIME`: Pure JS/TS/Node-SEA/jiti/TypeBox-schema-compiler internals replaced by Blood's native runtime
+  - `NA-LIVE-API`: Paid external cloud API tests requiring live vendor credentials
+  - `NA-UPSTREAM-META`: Upstream repo-only packages (`evals`, `telemetry`, `changelog`, npm publishing)
 - **Do not make implementations broader than upstream accidentally** (e.g., auto-discovering `.mjs`/`.mts` when upstream only discovers `.ts`/`.js`) unless the divergence is deliberate and documented.
 - **Do not add unasked-for restrictions that break upstream workflows** (e.g., blocking LAN/Tailscale private IPs or `http://` URLs configured by the user in `models.json`, `mcp.json`, or peer links). Always use `marrow.sys.user_endpoint_stream_config(url)` for user-configured endpoints; reserve strict loopback-only HTTP guards for security-sensitive updater redirect chains (`pkg/marrow_update`).
 - Cite the upstream test file name in parity test names, e.g. `test "parity(resources): [skills.test.ts] ..."`.

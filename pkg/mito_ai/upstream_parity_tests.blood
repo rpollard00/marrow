@@ -1,0 +1,879 @@
+/// Upstream `earendil-works/pi` parity test suite for `marrow.mito_ai` (Wave 3B).
+///
+/// Covers `packages/ai/test/` and `packages/coding-agent/test/` contracts for:
+/// - Incremental SSE decoding (split multi-byte UTF-8, LF/CRLF/CR, EOF flush, comments)
+/// - Streaming codecs (OpenAI Completions, OpenAI Responses/Codex, Google GenAI/Vertex/CLI)
+/// - Tool-call JSON argument accumulation, repair (#10868), and malformed rejection (#10897)
+/// - Provider-agnostic context-overflow & recoverable-length detection (#9482, #12343, #12625)
+/// - Tiered cost math & thinking-level clamping
+/// - `auth.json` 0600 atomic storage, `$ENV`/`!cmd` secret resolution, precedence, logout, redaction
+/// - `models.json` JSONC, `modelOverrides`, per-model headers, diagnostics (#12522), model resolution (#5823/#5643)
+/// - `settings.json` JSONC, deep-merge nested objects, global-only `defaultProjectTrust`
+/// - 500-event streaming SSE parse benchmark (< 25 ms)
+///
+/// Excludes Anthropic/Claude per project policy and uses `std.r#test.TempDir` exclusively.
+namespace marrow.mito_ai
+
+priv fn parity_model(provider: str, api: KnownApi, id: str) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        provider: provider.clone(),
+        base_url: "https://example.invalid/v1",
+        reasoning: true,
+        supports_images: true,
+        context_window: 128_000u64,
+        max_tokens: 8_192u64,
+        cost: ModelCost { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 },
+    }
+}
+
+priv fn parity_err_msg(error_message: str, provider: str = "ollama") -> AssistantMessage {
+    AssistantMessage {
+        api: .OpenAiCompletions,
+        provider: provider.clone(),
+        model: "qwen3.5:35b",
+        stop_reason: .Error,
+        error_message: .Some(error_message.clone()),
+    }
+}
+
+priv fn split_bytes_fixed(raw: [u8], chunk_size: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let end = if i + chunk_size < raw.len() { i + chunk_size } else { raw.len() }
+        let chunk: Vec<u8> = []
+        for k in i..end { chunk.push(raw[k]) }
+        out.push(chunk)
+        i = end
+    }
+    out
+}
+
+// ============================================================================
+// 1. SSE Framing & Chunking Parity (`sse.test.ts`, `openai-codex-stream.test.ts`)
+// ============================================================================
+
+test "parity(ai): [sse.test.ts] split multi-byte UTF-8, LF/CRLF/CR, leading space, comments, and EOF flush" {
+    let seps: Vec<str> = ["\n", "\r\n", "\r"]
+    for sep in seps {
+        // Includes 2-byte UTF-8 ("é") and 4-byte UTF-8 ("😀"), comment line, multi-line data,
+        // `data:` with double leading space (only 1 space stripped), `data:` with no leading space,
+        // and trailing event without final blank line.
+        let payload = ": keepalive${sep}event: delta${sep}data: {\"a\":${sep}data:  \"é😀\"}${sep}${sep}data:{\"n\":1}${sep}${sep}data: tail"
+        let bytes = std.bytes.of_str(payload)
+        let sizes: Vec<u64> = [1u64, 2u64, 3u64, 5u64, 7u64, bytes.len()]
+        for sz in sizes {
+            let chunks = split_bytes_fixed(bytes.view_of(), sz)
+            let evs = decode_sse_chunks(chunks)
+            assert evs.len() == 3u64
+            assert evs[0].event == "delta"
+            assert evs[0].data == "{\"a\":\n \"é😀\"}"
+            assert evs[1].event == "message"
+            assert evs[1].data == "{\"n\":1}"
+            assert evs[2].event == "message"
+            assert evs[2].data == "tail"
+        }
+    }
+
+    // CRLF split right across chunk boundary must not prematurely end the event
+    let crlf_split: Vec<Vec<u8>> = [
+        std.bytes.of_str("data: a\r"),
+        std.bytes.of_str("\ndata: b\r\n\r\n"),
+    ]
+    let evs2 = decode_sse_chunks(crlf_split)
+    assert evs2.len() == 1u64
+    assert evs2[0].data == "a\nb"
+
+    // Empty `event:` line + blank line must not carry over to the next event; comment-only blocks drop
+    let misc: Vec<Vec<u8>> = [
+        std.bytes.of_str("event:\n\n: ping\n\ndata: x\n\n"),
+    ]
+    let evs3 = decode_sse_chunks(misc)
+    assert evs3.len() == 1u64
+    assert evs3[0].event == "message"
+    assert evs3[0].data == "x"
+}
+
+// ============================================================================
+// 2. OpenAI Completions Streaming, Parallel Tools, Reasoning, Usage & Errors
+// ============================================================================
+
+test "parity(ai): [streaming-tool-arguments.test.ts] parallel tool calls, repeated name chunks, reasoning, final usage, and SSE error" {
+    let m = parity_model("openai", .OpenAiCompletions, "gpt-5.4")
+    let acc = OpenAiCompletionsAcc.new(m)
+    let evs: Vec<AiEvent> = []
+
+    // Reasoning deltas via `reasoning_content`, `reasoning`, and `reasoning_text`
+    acc.feed("{\"id\":\"chatcmpl-p1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1; \"}}]}", m, mut evs)
+    acc.feed("{\"choices\":[{\"delta\":{\"reasoning\":\"step 2; \"}}]}", m, mut evs)
+    acc.feed("{\"choices\":[{\"delta\":{\"reasoning_text\":\"step 3\"}}]}", m, mut evs)
+
+    // Interleaved parallel tool calls (index 0 and index 1), with repeated id+name on every delta (Mistral/vLLM style)
+    acc.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", m, mut evs)
+    acc.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"file\\\":\"}}]}}]}", m, mut evs)
+    acc.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"write\",\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}", m, mut evs)
+    acc.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"b.txt\\\"}\"}}]}}]}", m, mut evs)
+
+    // Finish reason on one chunk, usage on final chunk with empty choices[] (`stream_options.include_usage`)
+    acc.feed("{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", m, mut evs)
+    acc.feed("{\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"total_tokens\":125,\"prompt_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10}}}", m, mut evs)
+    acc.feed("[DONE]", m, mut evs)
+
+    let msg = acc.finish(mut evs)
+    assert msg.response_id == .Some("chatcmpl-p1")
+    assert msg.stop_reason == .ToolUse
+    assert msg.content.len() == 3u64
+    assert msg.content[0] is .Thinking { thinking: "step 1; step 2; step 3", .. }
+    // Repeated `name` must NEVER become `"writewrite"` or `"readread"`!
+    assert msg.content[1] is .ToolCall { id: "call_a", name: "write", arguments_json: "{\"path\":\"a.txt\"}", .. }
+    assert msg.content[2] is .ToolCall { id: "call_b", name: "read", arguments_json: "{\"file\":\"b.txt\"}", .. }
+    assert msg.usage.input == 50u64
+    assert msg.usage.cache_read == 40u64
+    assert msg.usage.cache_write == 10u64
+    assert msg.usage.output == 25u64
+    assert msg.usage.total_tokens == 125u64
+
+    // SSE error payload must produce stop_reason = .Error + descriptive message + AiEvent.Error
+    let err_acc = OpenAiCompletionsAcc.new(m)
+    let err_evs: Vec<AiEvent> = []
+    err_acc.feed("{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Input exceeds maximum context length\"}}", m, mut err_evs)
+    let err_msg = err_acc.finish(mut err_evs)
+    assert err_msg.stop_reason == .Error
+    assert (err_msg.error_message ?? "").contains("Input exceeds maximum context length")
+    assert is_context_overflow(err_msg, m.context_window)
+    assert err_evs[err_evs.len() - 1u64] is .Error { reason: .Error, .. }
+}
+
+test "parity(ai): [openai-completions-raw-stop-reason.test.ts] error finish_reason and OpenRouter native_finish_reason" {
+    let m = parity_model("openai", .OpenAiCompletions, "gpt-5")
+    let acc1 = OpenAiCompletionsAcc.new(m)
+    let evs1: Vec<AiEvent> = []
+    acc1.feed("{\"id\":\"chatcmpl-cf\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}", m, mut evs1)
+    let msg1 = acc1.finish(mut evs1)
+    assert msg1.stop_reason == .Error
+    assert msg1.error_message == .Some("Provider finish_reason: content_filter")
+
+    let or_m = parity_model("openrouter", .OpenAiCompletions, "google/gemini-2.5-pro")
+    let acc2 = OpenAiCompletionsAcc.new(or_m)
+    let evs2: Vec<AiEvent> = []
+    acc2.feed("{\"id\":\"gen-3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_FUNCTION_CALL\"}]}", or_m, mut evs2)
+    let msg2 = acc2.finish(mut evs2)
+    assert msg2.stop_reason == .Error
+    assert msg2.error_message == .Some("Provider finish_reason: error (native_finish_reason: MALFORMED_FUNCTION_CALL)")
+}
+
+// ============================================================================
+// 3. OpenAI Responses & Codex Parity
+// ============================================================================
+
+test "parity(ai): [openai-responses-terminal-event.test.ts] reasoning_summary_text, omitted item_id, cache_write_tokens, and response.failed" {
+    let m = parity_model("openai", .OpenAiResponses, "gpt-5.4")
+    let acc = OpenAiResponsesAcc.new(m)
+    let evs: Vec<AiEvent> = []
+
+    acc.feed("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_r1\"}}", m, mut evs)
+    acc.feed("{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}", m, mut evs)
+    acc.feed("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Planning \"}", m, mut evs)
+    acc.feed("{\"type\":\"response.reasoning_text.delta\",\"delta\":\"the edit\"}", m, mut evs)
+    acc.feed("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc_sig_99\"}}", m, mut evs)
+    // Tool call whose deltas omit `item_id` (matching openai-responses-partial-json-cleanup.test.ts)
+    acc.feed("{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"edit\",\"arguments\":\"\"}}", m, mut evs)
+    acc.feed("{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"\"}", m, mut evs)
+    acc.feed("{\"type\":\"response.function_call_arguments.delta\",\"delta\":\",\\\"content\\\":\\\"ok\\\"}\"}", m, mut evs)
+    acc.feed("{\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\",\\\"content\\\":\\\"ok\\\"}\"}", m, mut evs)
+    acc.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":7,\"total_tokens\":27,\"input_tokens_details\":{\"cached_tokens\":2,\"cache_write_tokens\":3}}}}", m, mut evs)
+
+    let msg = acc.finish(mut evs)
+    assert msg.response_id == .Some("resp_r1")
+    assert msg.stop_reason == .ToolUse
+    assert msg.content.len() == 2u64
+    assert msg.content[0] is .Thinking { thinking: "Planning the edit", thinking_signature: .Some("enc_sig_99"), .. }
+    assert msg.content[1] is .ToolCall { id: "call_1", name: "edit", arguments_json: "{\"path\":\"README.md\",\"content\":\"ok\"}", .. }
+    assert msg.usage.input == 15u64
+    assert msg.usage.cache_read == 2u64
+    assert msg.usage.cache_write == 3u64
+    assert msg.usage.output == 7u64
+    assert msg.usage.total_tokens == 27u64
+
+    // `response.failed` must emit `.Error` with extracted error message
+    let fail_acc = OpenAiResponsesAcc.new(m)
+    let fail_evs: Vec<AiEvent> = []
+    fail_acc.feed("{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}", m, mut fail_evs)
+    let fail_msg = fail_acc.finish(mut fail_evs)
+    assert fail_msg.stop_reason == .Error
+    assert fail_msg.response_id == .Some("resp_failed")
+    assert (fail_msg.error_message ?? "").contains("boom")
+    assert fail_evs[fail_evs.len() - 1u64] is .Error { reason: .Error, .. }
+
+    // `response.incomplete` -> `.Length`
+    let inc_acc = OpenAiResponsesAcc.new(m)
+    let inc_evs: Vec<AiEvent> = []
+    inc_acc.feed("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"status\":\"incomplete\"}}", m, mut inc_evs)
+    let inc_msg = inc_acc.finish(mut inc_evs)
+    assert inc_msg.stop_reason == .Length
+}
+
+test "parity(ai): [openai-responses-empty-tool-result.test.ts] empty and whitespace-only tool outputs use placeholder" {
+    let m = parity_model("openai", .OpenAiResponses, "gpt-5.4")
+    let blanks: Vec<str> = ["", "\r\n", " \n\t"]
+    for blank in blanks {
+        let req = StreamRequest {
+            model: m.clone(),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "run" }] } },
+                .Assistant { msg: AssistantMessage {
+                    content: [.ToolCall { id: "call_1", name: "bash", arguments_json: "{}" }],
+                    api: .OpenAiResponses,
+                    provider: "openai",
+                    model: "gpt-5.4",
+                    stop_reason: .ToolUse,
+                } },
+                .ToolResult { msg: ToolResultMessage {
+                    tool_call_id: "call_1",
+                    tool_name: "bash",
+                    content: [.Text { text: blank.clone() }],
+                } },
+            ],
+        }
+        let body = build_openai_responses_body(req)
+        assert body.contains("\"(no tool output)\"")
+        assert !body.contains("see attached image")
+    }
+}
+
+// ============================================================================
+// 4. Google GenAI / Vertex Thinking Signatures & Stream Errors
+// ============================================================================
+
+test "parity(ai): [google-thinking-signature.test.ts] thought===true vs thoughtSignature and promptFeedback errors" {
+    // retain_thought_signature contract
+    assert retain_thought_signature(.None, .Some("sig-1")) == .Some("sig-1")
+    assert retain_thought_signature(.Some("sig-1"), .None) == .Some("sig-1")
+    assert retain_thought_signature(.Some("sig-1"), .Some("")) == .Some("sig-1")
+    assert retain_thought_signature(.Some("sig-1"), .Some("sig-2")) == .Some("sig-2")
+
+    let m = parity_model("google", .GoogleGenerativeAi, "gemini-2.5-pro")
+    let acc = GoogleGenAiAcc.new(m)
+    let evs: Vec<AiEvent> = []
+
+    // Part with `thought: true` -> .Thinking; part with `thoughtSignature` alone -> .Text (NOT thinking!)
+    acc.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"internal plan\",\"thought\":true,\"thoughtSignature\":\"tsig-1\"}]}}]}", m, mut evs)
+    acc.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"final answer\",\"thoughtSignature\":\"txt-sig-1\"}]}}]}", m, mut evs)
+    acc.feed("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\",\"thought\":false}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":5,\"candidatesTokenCount\":8,\"thoughtsTokenCount\":4,\"totalTokenCount\":32}}", m, mut evs)
+
+    let msg = acc.finish(mut evs)
+    assert msg.stop_reason == .Stop
+    assert msg.content.len() == 2u64
+    assert msg.content[0] is .Thinking { thinking: "internal plan", thinking_signature: .Some("tsig-1"), .. }
+    assert msg.content[1] is .Text { text: "final answer!", text_signature: .Some("txt-sig-1") }
+    assert msg.usage.input == 15u64
+    assert msg.usage.cache_read == 5u64
+    assert msg.usage.output == 12u64
+    assert msg.usage.total_tokens == 32u64
+
+    // [google-stream-errors.test.ts] promptFeedback.blockReason on Google Generative AI and Vertex
+    let blk_acc = GoogleGenAiAcc.new(m)
+    let blk_evs: Vec<AiEvent> = []
+    blk_acc.feed("{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"probability\":\"HIGH\"}]}}", m, mut blk_evs)
+    let blk_msg = blk_acc.finish(mut blk_evs)
+    assert blk_msg.stop_reason == .Error
+    assert blk_msg.error_message == .Some("Google prompt blocked: PROHIBITED_CONTENT. Safety rating: HARM_CATEGORY_SEXUALLY_EXPLICIT (HIGH)")
+
+    let vm = parity_model("google-vertex", .GoogleVertex, "gemini-2.5-pro")
+    let v_acc = GoogleGenAiAcc.new(vm)
+    let v_evs: Vec<AiEvent> = []
+    v_acc.feed("{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"Blocked by policy\",\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"probability\":\"HIGH\"}]}}", vm, mut v_evs)
+    let v_msg = v_acc.finish(mut v_evs)
+    assert v_msg.stop_reason == .Error
+    assert v_msg.error_message == .Some("Google Vertex prompt blocked: PROHIBITED_CONTENT. Blocked by policy. Safety rating: HARM_CATEGORY_SEXUALLY_EXPLICIT (HIGH)")
+}
+
+// ============================================================================
+// 5. Tool-Call JSON Repair & Validation (`json-parse.test.ts`, `streaming-json.test.ts`)
+// ============================================================================
+
+test "parity(ai): [json-parse.test.ts] invalid escape repair (#10868), partial repair, and malformed rejection (#10897)" {
+    // Empty text -> {}
+    assert parse_tool_call_arguments_json("") == .Ok("{}")
+    assert parse_tool_call_arguments_json("   ") == .Ok("{}")
+
+    // Invalid \u / TeX escapes repaired literally without dropping fields (#10868)
+    let tex_raw = "{\"path\":\"a.tex\",\"content\":\"\\usepackage{x} \\url{y}\",\"mode\":\"w\"}"
+    let .Ok(tex_fixed) = parse_tool_call_arguments_json(tex_raw) else { assert false; return }
+    let tex_bytes = std.bytes.of_str(tex_fixed)
+    let tex_cur = std.json.Cursor.new(tex_bytes)
+    let content_field = (try tex_cur.field("content")).ok()
+    assert content_field.is_some()
+    if content_field is .Some(cf) {
+        let decoded = marrow.ribo_core.decode_json_str(cf)
+        assert decoded.is_some()
+        if decoded is .Some(ds) {
+            assert ds.text == "\\usepackage{x} \\url{y}"
+        }
+    }
+
+    // Valid \u00e9 still decodes alongside invalid \url
+    let mixed = "{\"text\":\"caf\\u00e9 \\url\"}"
+    let .Ok(mixed_fixed) = parse_tool_call_arguments_json(mixed) else { assert false; return }
+    let mbytes = std.bytes.of_str(mixed_fixed)
+    let mcur = std.json.Cursor.new(mbytes)
+    if (try mcur.field("text")) is .Ok(tf) {
+        if marrow.ribo_core.decode_json_str(tf) is .Some(ds) {
+            assert ds.text == "café \\url"
+        } else { assert false }
+    } else { assert false }
+
+    // Streaming partial repair closes open strings/objects and drops cut-off \u00 escape
+    let cut_u = repair_partial_json("{\"text\":\"ab\\u00")
+    let ubytes = std.bytes.of_str(cut_u)
+    let ucur = std.json.Cursor.new(ubytes)
+    if (try ucur.field("text")) is .Ok(tf) {
+        if marrow.ribo_core.decode_json_str(tf) is .Some(ds) {
+            assert ds.text == "ab"
+        } else { assert false }
+    } else { assert false }
+
+    // Final argument parser rejects malformed / truncated / non-object JSON (#10897)
+    let bad1 = "{\"action\":\"apply\",\"actions\":[{\"kind\":\"seek\",\"time\":.5}]}"
+    let res1 = parse_tool_call_arguments_json(bad1)
+    assert res1.is_err()
+    if res1 is .Err(msg) {
+        assert msg.contains("\n\nReceived arguments:\n")
+        assert msg.ends_with(bad1)
+    }
+
+    let cut = "{\"kind\":\"seek\",\"clipId\":\"clip-fl"
+    let res2 = parse_tool_call_arguments_json(cut)
+    assert res2.is_err()
+    if res2 is .Err(msg) { assert msg.ends_with(cut) }
+
+    let arr = "[1,2]"
+    let res3 = parse_tool_call_arguments_json(arr)
+    assert res3 == .Err("Tool arguments must be a JSON object\n\nReceived arguments:\n[1,2]")
+}
+
+// ============================================================================
+// 6. Context Overflow & Recoverable Length (`overflow.test.ts`, `context-overflow.test.ts`)
+// ============================================================================
+
+test "parity(ai): [overflow.test.ts] provider overflow patterns, 413/identifier boundaries, Cerebras 400, and Xiaomi 99%" {
+    // Provider-independent HTTP 413 prefixes
+    let http413_positives: Vec<str> = [
+        "github-copilot API error (413): {\"message\":\"failed to parse request\",\"code\":\"\"}",
+        "custom-provider API error (413): Payload Too Large",
+        "413 {\"error\":{\"message\":\"failed to parse request\"}}",
+        "413: {\"code\":\"plugin_request_too_large\"}",
+        "413",
+    ]
+    for msg in http413_positives {
+        assert is_context_overflow(parity_err_msg(msg), 1_000_000u64)
+        assert is_context_overflow(parity_err_msg(msg), 0u64)
+    }
+
+    // Reject false-positive 413/4130/embedded 413 and substring request_too_large (#12343)
+    let negatives: Vec<str> = [
+        "github-copilot API error (400): {\"message\":\"failed to parse request\"}",
+        "custom-provider API error (429): Too many requests",
+        "github-copilot API error (400): {\"message\":\"invalid value 413\"}",
+        "custom-provider API error (400): upstream mentioned OpenAI API error (413): invalid input",
+        "custom-provider API error (4130): invalid input",
+        "4130 failed to parse request",
+        "400 {\"code\":\"plugin_request_too_large\",\"message\":\"plugin input rejected\"}",
+        "Unknown error code xrequest_too_large",
+        "Unknown error code request_too_large2",
+        "Unknown error code request_too_large_flag",
+        "500 `model runner crashed unexpectedly`",
+        "Throttling error: Too many tokens, please wait",
+        "Service unavailable: The service is temporarily unavailable.",
+        "Rate limit exceeded, please retry after 30 seconds.",
+    ]
+    for msg in negatives {
+        assert !is_context_overflow(parity_err_msg(msg), 200_000u64)
+    }
+
+    // Standalone request_too_large matches (#12343)
+    assert is_context_overflow(parity_err_msg("request_too_large"), 0u64)
+    assert is_context_overflow(parity_err_msg("400 {\"error\":{\"type\":\"request_too_large\"}}"), 0u64)
+
+    // Cross-provider overflow messages (OpenCode Go, Together, OpenRouter/Poolside, DS4, Copilot, z.ai, Google, xAI, Groq, Mistral)
+    let provider_overflows: Vec<str> = [
+        "400: {\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes\"}",
+        "400 The input (516368 tokens) is longer than the model's context length (262144 tokens).",
+        "Provider returned error: Input length 131393 exceeds the maximum allowed input length of 131040 tokens.",
+        "Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens",
+        "prompt token count of 150000 exceeds the limit of 128000",
+        "400 {\"code\":\"1261\",\"message\":\"Prompt too long\"}",
+        "400 {\"code\":\"1261\",\"message\":\"Prompt exceeds max length\"}",
+        "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
+        "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+        "Please reduce the length of the messages or completion",
+        "Prompt contains 200000 tokens too large for model with 128000 maximum context length",
+    ]
+    for msg in provider_overflows {
+        assert is_context_overflow(parity_err_msg(msg), 1_000_000u64)
+    }
+
+    // Bodyless 400 is overflow ONLY for Cerebras (#9482)
+    assert is_context_overflow(parity_err_msg("400 status code (no body)", "cerebras"), 131_072u64)
+    assert !is_context_overflow(parity_err_msg("400 status code (no body)", "opencode-go"), 1_000_000u64)
+
+    // Non-error stop_reason ignores error_message
+    let aborted_413 = AssistantMessage {
+        stop_reason: .Aborted,
+        error_message: .Some("OpenAI API error (413): payload too large"),
+    }
+    assert !is_context_overflow(aborted_413, 128_000u64)
+
+    // Xiaomi MiMo 99% filled context + zero output length-stop
+    let xiaomi_msg = AssistantMessage {
+        provider: "xiaomi",
+        model: "mimo-v2.6-pro",
+        stop_reason: .Length,
+        usage: Usage { input: 58u64, cache_read: 1_048_512u64, output: 0u64 },
+    }
+    assert is_context_overflow(xiaomi_msg, 1_048_576u64)
+
+    // Normal length stop vs recoverable length stop
+    let below_cap = AssistantMessage {
+        stop_reason: .Length,
+        usage: Usage { input: 3u64, cache_read: 253_584u64, output: 16u64 },
+    }
+    assert !is_context_overflow(below_cap, 272_000u64)
+    assert is_recoverable_length(below_cap, 128_000u64)
+
+    let at_cap = AssistantMessage {
+        stop_reason: .Length,
+        usage: Usage { input: 4_062u64, output: 1_024u64 },
+    }
+    assert !is_recoverable_length(at_cap, 1_024u64)
+}
+
+// ============================================================================
+// 7. Tiered Cost Math & Thinking Level Clamping (`model-cost-tiers.test.ts`, `supports-xhigh.test.ts`)
+// ============================================================================
+
+test "parity(ai): [model-cost-tiers.test.ts] base + tiered cost brackets and thinking level clamping" {
+    let base = ModelCost { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 }
+    let tiers: Vec<ModelCostTier> = [
+        ModelCostTier { input_tokens_above: 272_000u64, input: 4.0, output: 15.0, cache_read: 0.4, cache_write: 5.0 },
+    ]
+    // Below threshold: uses base rate
+    let u_small = Usage { input: 100_000u64, output: 50_000u64, cache_read: 50_000u64, cache_write: 0u64 }
+    let c_small = calculate_tiered_cost(base, tiers, u_small)
+    assert c_small.input > 0.199 && c_small.input < 0.201
+    assert c_small.output > 0.499 && c_small.output < 0.501
+    assert c_small.cache_read > 0.0099 && c_small.cache_read < 0.0101
+    assert c_small.total > 0.709 && c_small.total < 0.711
+
+    // Above 272K threshold: switches to higher tier
+    let u_large = Usage { input: 200_000u64, output: 100_000u64, cache_read: 100_000u64, cache_write: 0u64 }
+    let c_large = calculate_tiered_cost(base, tiers, u_large)
+    assert c_large.input > 0.799 && c_large.input < 0.801
+    assert c_large.output > 1.499 && c_large.output < 1.501
+    assert c_large.cache_read > 0.0399 && c_large.cache_read < 0.0401
+    assert c_large.total > 2.339 && c_large.total < 2.341
+
+    // Thinking level clamping across reasoning vs non-reasoning and Responses vs Completions
+    let oai_resp = parity_model("openai", .OpenAiResponses, "gpt-6.2-sol")
+    let oai_comp = parity_model("openai", .OpenAiCompletions, "gpt-4.1-reason")
+    let non_reason = Model {
+        id: "gpt-4o",
+        name: "GPT-4o",
+        api: .OpenAiResponses,
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        reasoning: false,
+    }
+    assert supported_thinking_levels(oai_resp).contains(.XHigh)
+    assert !supported_thinking_levels(oai_comp).contains(.XHigh)
+    assert clamp_thinking_for_model(oai_resp, .Max) == .XHigh
+    assert clamp_thinking_for_model(oai_comp, .XHigh) == .High
+    assert clamp_thinking_for_model(non_reason, .High) == .Off
+}
+
+// ============================================================================
+// 8. Auth Storage, Secret Resolution, Precedence, Logout & Redaction
+// ============================================================================
+
+test "parity(ai): [auth-storage.test.ts] 0600 permissions, !cmd & $ENV keys, precedence, logout, and secret redaction" {
+    provide { std.sys.Host, http.TlsNone, http.DnsLookup } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-parity-auth-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let auth_path = "${tmp.path()}/auth.json"
+
+        // Atomic write creates owner-only 0600 file
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "openai",
+            kind: "api_key",
+            key: "!printf 'cmd-secret-key'",
+        })).is_ok()
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "google",
+            kind: "api_key",
+            key: "$$PI_PARITY_UNSET_ENV_KEY_XYZ",
+        })).is_ok()
+        assert (try upsert_auth_credential(auth_path, AuthCredential {
+            provider: "openrouter",
+            kind: "api_key",
+            key: "sk-or-secret-999",
+        })).is_ok()
+
+        let .Ok(st) = try std.sys.Fs.stat(auth_path) else { assert false; return }
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let reg = ModelRegistry.load(tmp.path(), .None)
+        // `!cmd` resolves in auth.json
+        assert reg.resolve_api_key("openai") == .Some("cmd-secret-key")
+        // Unresolved `$ENV` in auth.json is NOT treated as configured (`auth-check.test.ts`)
+        assert reg.resolve_api_key("google").is_none()
+        let g_chk = reg.check_provider_readiness(.Some("google"), false)
+        assert g_chk.len() == 1u64
+        assert g_chk[0].status == .NotReady
+        assert g_chk[0].reason == .Some("credentials_not_configured")
+
+        // Precedence: runtime CLI override > auth.json > env > models.json
+        let prec_reg = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            ModelsCatalog {
+                providers: [ProviderConfig {
+                    name: "openrouter",
+                    base_url: "https://openrouter.ai/api/v1",
+                    api: .OpenAiCompletions,
+                    api_key_expr: .Some("models-json-key"),
+                }],
+            },
+            [AuthCredential { provider: "openrouter", kind: "api_key", key: "auth-json-key" }],
+            [("openrouter", "env-key")],
+            .Some("cli-override-key")
+        )
+        assert prec_reg.resolve_api_key("openrouter") == .Some("cli-override-key")
+        let prec_reg2 = prec_reg.clone()
+        prec_reg2.cli_api_key = .None
+        assert prec_reg2.resolve_api_key("openrouter") == .Some("auth-json-key")
+        prec_reg2.auth_creds = []
+        assert prec_reg2.resolve_api_key("openrouter") == .Some("env-key")
+        prec_reg2.env_keys = []
+        assert prec_reg2.resolve_api_key("openrouter") == .Some("models-json-key")
+
+        // [credential-print.test.ts] default JSON check output NEVER leaks raw secret
+        let or_chk = reg.check_provider_readiness(.Some("openrouter"), false)
+        assert or_chk.len() == 1u64
+        assert or_chk[0].status == .Ready
+        let safe_json = or_chk[0].to_json(false)
+        assert !safe_json.contains("sk-or-secret-999")
+        let explicit_json = or_chk[0].to_json(true)
+        assert explicit_json.contains("sk-or-secret-999")
+
+        // [auth-logout.test.ts] case-insensitive logout removes ONLY the selected provider
+        let .Ok(removed) = try remove_auth_credential_locked(auth_path, "OpenAI") else { assert false; return }
+        assert removed
+        let .Ok(after_logout) = try load_auth_file(auth_path) else { assert false; return }
+        assert after_logout.len() == 2u64
+        assert after_logout[0].provider == "google"
+        assert after_logout[1].provider == "openrouter"
+        // Repeated logout is idempotent (returns false)
+        let .Ok(removed_again) = try remove_auth_credential_locked(auth_path, "openai") else { assert false; return }
+        assert !removed_again
+
+        // [auth-check.test.ts] malformed auth.json reports `.Invalid` (`invalid_state`, exit code 2)
+        let bad_dir = "${tmp.path()}/bad-auth"
+        assert (try std.sys.Fs.make_dir_all(bad_dir)).is_ok()
+        assert (try std.sys.write_text("$bad_dir/auth.json", "{invalid-json")).is_ok()
+        assert (try load_auth_file("$bad_dir/auth.json")).is_err()
+        let bad_reg = ModelRegistry.load(bad_dir, .None)
+        let bad_chk = bad_reg.check_provider_readiness(.Some("openai"), false)
+        assert bad_chk.len() == 1u64
+        assert bad_chk[0].status == .Invalid
+        assert bad_chk[0].reason == .Some("invalid_state")
+        assert bad_chk[0].exit_code() == 2u8
+    }
+}
+
+test "parity(ai): [oauth-auth.test.ts] Copilot proxy-ep baseUrl, padded JWT decode, and env key boundaries" {
+    // Copilot baseUrl derivation
+    assert derive_github_copilot_base_url("tid=abc;exp=123;proxy-ep=proxy.enterprise.example;rest") == "https://api.enterprise.example"
+    assert derive_github_copilot_base_url("no-proxy-ep", .Some("https://company.ghe.com")) == "https://copilot-api.company.ghe.com"
+    assert derive_github_copilot_base_url("no-proxy-ep", .None) == "https://api.individual.githubcopilot.com"
+
+    // JWT account extraction accepts standard base64 with `=` padding as well as base64url
+    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acc_padded_42\"}}"
+    let std_b64 = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .Standard)
+    assert extract_jwt_account_id("aaa.$std_b64.bbb") == .Some("acc_padded_42")
+
+    // [env-api-keys.test.ts] env var mapping
+    assert provider_env_var_names("github-copilot") == ["COPILOT_GITHUB_TOKEN"]
+    assert provider_env_var_names("zai-coding-cn") == ["ZAI_CODING_CN_API_KEY"]
+    assert provider_env_var_names("openai-codex").is_empty()
+}
+
+// ============================================================================
+// 9. `models.json` Overrides, Headers, Validation & Model Resolution
+// ============================================================================
+
+test "parity(ai): [model-registry.test.ts] JSONC, baseUrl/headers propagation, modelOverrides, ${ENV} headers, and validation (#12522)" {
+    provide { std.sys.Host } {
+        let mj = """
+        {
+          // JSONC comment + trailing commas
+          "providers": {
+            "openai": {
+              /* Override baseUrl + headers without specifying api; built-in OpenAiResponses api must be preserved */
+              "baseUrl": "https://proxy.example.com/v1",
+              "headers": {
+                "X-Proxy": "yes",
+                "X-Literal": "HEADER_API_KEY",
+                "X-Home": "$${HOME}",
+                "X-Missing": "$${PI_PARITY_MISSING_HDR_999}",
+              },
+              "modelOverrides": {
+                "gpt-4o": {
+                  "name": "Proxied GPT-4o",
+                  "contextWindow": 256000,
+                  "headers": { "X-Model-Override": "override-val" },
+                },
+              },
+            },
+            "custom-gw": {
+              "baseUrl": "http://127.0.0.1:9000/v1",
+              "api": "openai-completions",
+              "apiKey": "CUSTOM_API_KEY",
+              "headers": { "X-Provider": "p1", "X-Shared": "from-provider" },
+              "models": [
+                {
+                  "id": "model-a",
+                  "headers": { "X-Shared": "from-model", "X-Cmd": "!printf 'hdr-cmd'" },
+                },
+              ],
+            },
+          },
+        }
+        """
+        let .Ok(custom_cat) = try parse_models_json(mj) else { assert false; return }
+        let reg = ModelRegistry.from_parts(builtin_models_catalog(), [], custom_cat, [], [])
+
+        // Built-in openai models inherit overridden baseUrl & headers while keeping .OpenAiResponses api
+        let .Ok(gpt4o) = try reg.find_strict_model("openai", "gpt-4o") else { assert false; return }
+        assert gpt4o.api == .OpenAiResponses
+        assert gpt4o.base_url == "https://proxy.example.com/v1"
+        assert gpt4o.name == "Proxied GPT-4o"
+        assert gpt4o.context_window == 256_000u64
+
+        let .Ok(gpt41) = try reg.find_strict_model("openai", "gpt-4.1") else { assert false; return }
+        assert gpt41.api == .OpenAiResponses
+        assert gpt41.base_url == "https://proxy.example.com/v1"
+        assert gpt41.name == "GPT-4.1"
+
+        // Header resolution: ${HOME} expands, unset ${PI_PARITY_MISSING_HDR_999} omitted, literal HEADER_API_KEY verbatim
+        let oai_hdrs = reg.resolve_model_headers(gpt4o)
+        let saw_literal = false
+        let saw_override = false
+        let saw_missing = false
+        let saw_home = false
+        for h in oai_hdrs {
+            if h.0 == "X-Literal" && h.1 == "HEADER_API_KEY" { saw_literal = true }
+            if h.0 == "X-Model-Override" && h.1 == "override-val" { saw_override = true }
+            if h.0 == "X-Missing" { saw_missing = true }
+            if h.0 == "X-Home" && !h.1.is_empty() && !h.1.contains("$${HOME}") { saw_home = true }
+        }
+        assert saw_literal && saw_override && saw_home && !saw_missing
+
+        // Per-model header overrides provider header and resolves `!cmd`
+        let .Ok(ma) = try reg.find_strict_model("custom-gw", "model-a") else { assert false; return }
+        let ma_hdrs = reg.resolve_model_headers(ma)
+        let saw_shared_model = false
+        let saw_cmd_hdr = false
+        for h in ma_hdrs {
+            if h.0 == "X-Shared" && h.1 == "from-model" { saw_shared_model = true }
+            if h.0 == "X-Cmd" && h.1 == "hdr-cmd" { saw_cmd_hdr = true }
+        }
+        assert saw_shared_model && saw_cmd_hdr
+
+        // [models-json-error-diagnostic.test.ts] string contextWindow fails with exact field path (#12522)
+        let bad_mj = "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m1\",\"contextWindow\":\"32000\"}]}}}"
+        let bad_res = try parse_models_json(bad_mj)
+        assert bad_res.is_err()
+        if bad_res is .Err(.Config { detail }) {
+            assert detail.contains("providers.local.models.0.contextWindow")
+        } else { assert false }
+    }
+}
+
+test "parity(ai): [model-resolver.test.ts] qualified vs raw ID (#5823/#5643), alias over dated ID, colon IDs + :thinking" {
+    provide { std.sys.Host } {
+        let custom_cat = ModelsCatalog {
+            providers: [
+                ProviderConfig {
+                    name: "gw-a",
+                    base_url: "https://a.invalid/v1",
+                    api: .OpenAiCompletions,
+                    models: [
+                        parity_model("gw-a", .OpenAiCompletions, "shared"),
+                        parity_model("gw-a", .OpenAiCompletions, "qwen/qwen3-coder:exacto"),
+                    ],
+                },
+                ProviderConfig {
+                    name: "gw-b",
+                    base_url: "https://b.invalid/v1",
+                    api: .OpenAiCompletions,
+                    models: [
+                        parity_model("gw-b", .OpenAiCompletions, "shared"),
+                    ],
+                },
+            ],
+        }
+
+        // Case A: Both openai and openrouter authenticated -> `openai/gpt-4o` resolves to openai's gpt-4o (#5823)
+        let reg_both = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            custom_cat,
+            [
+                AuthCredential { provider: "openai", kind: "api_key", key: "k1" },
+                AuthCredential { provider: "openrouter", kind: "api_key", key: "k2" },
+            ],
+            []
+        )
+        let .Ok(r1) = try resolve_model_query(reg_both, "openai/gpt-4o") else { assert false; return }
+        assert r1.model.provider == "openai" && r1.model.id == "gpt-4o"
+
+        // Case B: Only openrouter authenticated -> `openai/gpt-4o` resolves to usable raw ID on openrouter (#5643)
+        let reg_or_only = ModelRegistry.from_parts(
+            builtin_models_catalog(),
+            [],
+            custom_cat,
+            [AuthCredential { provider: "openrouter", kind: "api_key", key: "k2" }],
+            []
+        )
+        let .Ok(r2) = try resolve_model_query(reg_or_only, "openai/gpt-4o") else { assert false; return }
+        assert r2.model.provider == "openrouter" && r2.model.id == "openai/gpt-4o"
+
+        // Alias preferred over dated release IDs regardless of catalog order
+        let dated_first_cat = ModelsCatalog {
+            providers: [ProviderConfig {
+                name: "myprov",
+                base_url: "https://my.invalid/v1",
+                api: .OpenAiResponses,
+                models: [
+                    parity_model("myprov", .OpenAiResponses, "gpt-4o-2024-08-06"),
+                    parity_model("myprov", .OpenAiResponses, "gpt-4o-2024-11-20"),
+                    parity_model("myprov", .OpenAiResponses, "gpt-4o"),
+                ],
+            }],
+        }
+        let reg_dated = ModelRegistry.from_parts(dated_first_cat, [], ModelsCatalog {}, [], [])
+        let .Ok(r3) = try resolve_model_query(reg_dated, "4o") else { assert false; return }
+        assert r3.model.id == "gpt-4o"
+
+        // Colon in literal model ID + `:high` thinking suffix
+        let .Ok(r4) = try resolve_model_query(reg_both, "gw-a/qwen/qwen3-coder:exacto:high") else { assert false; return }
+        assert r4.model.provider == "gw-a" && r4.model.id == "qwen/qwen3-coder:exacto"
+        assert r4.thinking == .Some(.High)
+
+        // Explicit provider accepts its own prefix (`GW-B/shared` with explicit provider `gw-b`)
+        let .Ok(r5) = try resolve_model_query(reg_both, "GW-B/shared", .Some("gw-b")) else { assert false; return }
+        assert r5.model.provider == "gw-b" && r5.model.id == "shared"
+    }
+}
+
+// ============================================================================
+// 10. Settings JSONC, Deep-Merge Nested Objects & Global-Only Project Trust
+// ============================================================================
+
+test "parity(ai): [settings-manager.test.ts] JSONC, deep-merge nested objects, global-only trust, and no .pi creation on read" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi-parity-settings-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let agent_dir = "${tmp.path()}/agent"
+        let proj_dir = "${tmp.path()}/project"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+
+        // Global settings with JSONC comments + trailing commas + nested objects
+        let global_jsonc = """
+        {
+          // Global preferences
+          "theme": "dark",
+          "defaultProjectTrust": "always",
+          "compaction": { "enabled": true, "reserveTokens": 16384, },
+          "notices": { "cacheMisses": false, "cacheWarming": true, },
+        }
+        """
+        assert (try std.sys.write_text("$agent_dir/settings.json", global_jsonc)).is_ok()
+
+        // Reading merged settings must NOT create `<proj>/.pi`
+        let .Ok(no_proj) = try load_merged_settings(agent_dir, proj_dir, true) else { assert false; return }
+        assert !((try std.sys.Fs.exists("$proj_dir/.pi")).ok() ?? true)
+        assert no_proj.default_project_trust == "always"
+
+        // Project overlay deep-merges `compaction` and `notices`, but CANNOT override `defaultProjectTrust`
+        assert (try std.sys.Fs.make_dir_all("$proj_dir/.pi")).is_ok()
+        let proj_jsonc = """
+        {
+          /* Project overrides */
+          "theme": "light",
+          "defaultProjectTrust": "never",
+          "compaction": { "keepRecentTokens": 8192, },
+          "notices": { "cacheWarming": false, },
+        }
+        """
+        assert (try std.sys.write_text("$proj_dir/.pi/settings.json", proj_jsonc)).is_ok()
+
+        let .Ok(merged) = try load_merged_settings(agent_dir, proj_dir, true) else { assert false; return }
+        assert merged.theme == "light"
+        assert merged.default_project_trust == "always"
+        assert merged.auto_compact
+
+        // Verify deep-merged nested fields survive encoding
+        let encoded = encode_settings_json(merged)
+        assert encoded.contains("\"reserveTokens\": 16384")
+        assert encoded.contains("\"keepRecentTokens\": 8192")
+        assert encoded.contains("\"cacheMisses\": false")
+        assert encoded.contains("\"cacheWarming\": false")
+
+        // Invalid `defaultProjectTrust` value falls back to `"ask"`
+        let .Ok(inv) = try parse_settings_json("{\"defaultProjectTrust\": \"sometimes\"}") else { assert false; return }
+        assert inv.default_project_trust == "ask"
+    }
+}
+
+// ============================================================================
+// 11. Performance Benchmark: 500-Event Streaming SSE Parse (< 25 ms)
+// ============================================================================
+
+test "parity(ai): [sse.test.ts] benchmark parsing 500-event OpenAI Completions SSE stream under 25ms" {
+    provide { std.sys.Host } {
+        // Build a realistic 500-event raw SSE payload (498 text deltas + 1 usage chunk + [DONE])
+        let sse_buf = std.bytes.Bytes.with_capacity(65_536u64)
+        for i in 0..498u64 {
+            sse_buf.push_str("data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok$i \"}}]}\n\n")
+        }
+        sse_buf.push_str("data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":498,\"total_tokens\":998}}\n\n")
+        sse_buf.push_str("data: [DONE]\n\n")
+
+        let raw_chunks = split_bytes_fixed(sse_buf.view_of(), 512u64)
+        let m = parity_model("openai", .OpenAiCompletions, "gpt-5.4")
+
+        let timer = std.time.Timer.start()
+        let sse_events = decode_sse_chunks(raw_chunks)
+        let acc = OpenAiCompletionsAcc.new(m)
+        let ai_events: Vec<AiEvent> = []
+        for ev in sse_events {
+            acc.feed(ev.data, m, mut ai_events)
+        }
+        let msg = acc.finish(mut ai_events)
+        let elapsed_ms = timer.elapsed_ms()
+
+        assert sse_events.len() == 500u64
+        assert msg.stop_reason == .Stop
+        assert msg.usage.total_tokens == 998u64
+        assert msg.text_concat().starts_with("tok0 tok1 ")
+        assert msg.text_concat().ends_with("tok497 ")
+        assert elapsed_ms < 25u64
+    }
+}

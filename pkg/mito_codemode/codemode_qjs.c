@@ -66,6 +66,7 @@ typedef struct BpQjsSession {
 
     bool timed_out;
     bool oom;
+    bool output_overflow;
     bool done;
     bool done_ok;
 
@@ -290,6 +291,7 @@ static int bp_qjs_interrupt_cb(JSContext *ctx, void *opaque) {
     (void)ctx;
     BpQjsSession *s = (BpQjsSession *)opaque;
     if (!s) return 0;
+    if (s->done || s->output_overflow) return 1;
     return bp_qjs_check_timeout(s) ? 1 : 0;
 }
 
@@ -311,13 +313,21 @@ static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc
     (void)this_val;
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
     if (!s || argc < 1) return JS_UNDEFINED;
+    if (s->done || s->output_overflow) return JS_UNDEFINED;
     size_t len = 0;
     const char *txt = JS_ToCStringLen(ctx, &len, argv[0]);
     if (!txt) return JS_EXCEPTION;
-    if (s->console_buf.len + len + 1u <= BP_QJS_MAX_CONSOLE_BYTES) {
-        if (s->console_buf.len > 0) bp_buf_append(&s->console_buf, "\n", 1u);
-        bp_buf_append(&s->console_buf, txt, len);
+    size_t sep = (s->console_buf.len > 0) ? 1u : 0u;
+    if (s->console_buf.len + sep + len > BP_QJS_MAX_CONSOLE_BYTES) {
+        JS_FreeCString(ctx, txt);
+        s->output_overflow = true;
+        s->done = true;
+        s->done_ok = false;
+        bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
+        return JS_ThrowRangeError(ctx, "script output exceeded 4194304 bytes");
     }
+    if (sep > 0) bp_buf_append(&s->console_buf, "\n", 1u);
+    bp_buf_append(&s->console_buf, txt, len);
     JS_FreeCString(ctx, txt);
     return JS_UNDEFINED;
 }
@@ -429,15 +439,18 @@ static const char *PRELUDE_JS =
 "    };\n"
 "    Object.defineProperty(Math, 'random', { value: mulberry32, writable: false, enumerable: false, configurable: false });\n"
 "    Object.defineProperty(Date, 'now', { value: function now() { return bridge.virtualNow(); }, writable: false, enumerable: false, configurable: false });\n"
-"    Object.defineProperty(globalThis, 'performance', {\n"
-"      value: Object.freeze({ now: function now() { return bridge.virtualElapsed(); } }),\n"
-"      writable: false, enumerable: true, configurable: false\n"
-"    });\n"
 "  }\n"
+"  Object.defineProperty(globalThis, 'performance', {\n"
+"    value: Object.freeze({ now: function now() { return bridge.virtualElapsed(); } }),\n"
+"    writable: false, enumerable: true, configurable: false\n"
+"  });\n"
 "\n"
 "  function formatValue(v) {\n"
 "    if (typeof v === 'string') return v;\n"
-"    if (v instanceof ErrorCtor) return v.message ? (v.name + ': ' + v.message) : String(v.name);\n"
+"    if (v instanceof ErrorCtor) {\n"
+"      const m = (v.message !== undefined && v.message !== null) ? String(v.message) : '';\n"
+"      return m ? (String(v.name) + ': ' + m) : String(v.name);\n"
+"    }\n"
 "    if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) return String(v);\n"
 "    try {\n"
 "      const j = stringify(v);\n"
@@ -445,6 +458,25 @@ static const char *PRELUDE_JS =
 "    } catch {\n"
 "      return String(v);\n"
 "    }\n"
+"  }\n"
+"\n"
+"  function text(v) {\n"
+"    if (finished) return;\n"
+"    let s;\n"
+"    if (typeof v === 'string') s = v;\n"
+"    else if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) s = String(v);\n"
+"    else {\n"
+"      const j = stringify(v);\n"
+"      s = j === undefined ? String(v) : j;\n"
+"    }\n"
+"    bridge.console(s);\n"
+"  }\n"
+"\n"
+"  function exit() {\n"
+"    if (finished) return;\n"
+"    finished = true;\n"
+"    bridge.done(true, 'null', false);\n"
+"    throw new ErrorCtor('__codemode_exit__');\n"
 "  }\n"
 "\n"
 "  const consoleObj = {};\n"
@@ -456,6 +488,8 @@ static const char *PRELUDE_JS =
 "  }\n"
 "  Object.freeze(consoleObj);\n"
 "  Object.defineProperty(globalThis, 'console', { value: consoleObj, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'text', { value: text, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'exit', { value: exit, writable: false, enumerable: true, configurable: false });\n"
 "\n"
 "  function enqueueRequest(kind, ns, fnName, argsJson, parseJsonResult) {\n"
 "    return new Promise((resolve, reject) => {\n"
@@ -552,6 +586,11 @@ static const char *PRELUDE_JS =
 "    add(Object.getPrototypeOf(function* () {}));\n"
 "    add(Object.getPrototypeOf(async function () {}));\n"
 "    add(Object.getPrototypeOf(Int8Array));\n"
+"    add(Object.getPrototypeOf([][Symbol.iterator]()));\n"
+"    add(Object.getPrototypeOf(new Map()[Symbol.iterator]()));\n"
+"    add(Object.getPrototypeOf(new Set()[Symbol.iterator]()));\n"
+"    add(Object.getPrototypeOf(''[Symbol.iterator]()));\n"
+"    add(Object.getPrototypeOf(/a/[Symbol.matchAll]('')));\n"
 "    while (queue.length > 0) {\n"
 "      const obj = queue.pop();\n"
 "      add(Object.getPrototypeOf(obj));\n"
@@ -577,7 +616,7 @@ static const char *PRELUDE_JS =
 "    try {\n"
 "      if (err instanceof ErrorCtor) {\n"
 "        const name = String(err.name);\n"
-"        const m = String(err.message || '');\n"
+"        const m = (err.message !== undefined && err.message !== null) ? String(err.message) : '';\n"
 "        if (name === 'InternalError' && m.includes('out of memory')) isOom = true;\n"
 "        msg = m ? (name + ': ' + m) : name;\n"
 "      } else {\n"
@@ -643,6 +682,13 @@ static const char *PRELUDE_JS =
 "})\n";
 
 static int32_t bp_classify_exception(BpQjsSession *s) {
+    if (s->output_overflow) {
+        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
+        return BP_QJS_STATUS_EXCEPTION;
+    }
+    if (s->done && s->done_ok) {
+        return BP_QJS_STATUS_OK;
+    }
     if (s->timed_out) {
         bp_buf_set_cstr(&s->error_buf, "Execution timed out");
         return BP_QJS_STATUS_TIMEOUT;
@@ -689,6 +735,13 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
             bp_buf_set_cstr(&s->error_buf, "Execution timed out");
             return BP_QJS_STATUS_TIMEOUT;
         }
+    }
+    if (s->output_overflow) {
+        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
+        return BP_QJS_STATUS_EXCEPTION;
+    }
+    if (s->done && s->done_ok) {
+        return BP_QJS_STATUS_OK;
     }
     if (s->timed_out) {
         bp_buf_set_cstr(&s->error_buf, "Execution timed out");
@@ -755,7 +808,7 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     opts.random_opaque = s;
     opts.realtime_clock = bp_qjs_realtime_clock;
     opts.monotonic_clock = bp_qjs_monotonic_clock;
-    opts.timezone_offset = bp_qjs_tz_offset;
+    opts.timezone_offset = s->deterministic ? bp_qjs_tz_offset : NULL;
     opts.clock_opaque = s;
 
     s->rt = JS_NewRuntime3(&opts);
