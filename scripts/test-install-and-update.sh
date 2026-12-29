@@ -379,7 +379,7 @@ PY
     if command -v wget >/dev/null 2>&1; then
         NO_CURL_BIN="${TMP_ROOT}/no-curl-bin"
         mkdir -p "$NO_CURL_BIN"
-        for tool in sh awk sed grep tr cut uname tar sha256sum shasum mktemp rm mv cp ln chmod mkdir dirname basename readlink cat sleep wget python3; do
+        for tool in sh awk sed grep tail tr cut uname tar sha256sum shasum mktemp rm mv cp ln chmod mkdir dirname basename readlink cat sleep wget python3; do
             tool_path="$(command -v "$tool" 2>/dev/null || true)"
             [ -n "$tool_path" ] && ln -sf "$tool_path" "${NO_CURL_BIN}/${tool}"
         done
