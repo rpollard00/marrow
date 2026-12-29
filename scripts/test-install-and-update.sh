@@ -231,27 +231,35 @@ AFTER_AI_SHA="$(sha256sum "${AI_APPS}/Ribo.AppImage" | awk '{print $1}')"
 [ "$ORIG_AI_SHA" = "$AFTER_AI_SHA" ]
 echo "[smoke] PASS: tampered AppImage SHA-256 rejected cleanly without mutating Ribo.AppImage"
 
-# 6. P0 regression: manifest with "version":"v" and "version":"../escape" MUST fail cleanly WITHOUT deleting versions/!
-python3 - "${SRV_DIR}/v0.2.0/latest-linux.json" "${SRV_DIR}/bad-v.json" "${SRV_DIR}/bad-escape.json" <<'PY'
-import json, sys
+# 6. P0 regression: unsafe or invalid SemVer manifest versions MUST fail cleanly WITHOUT deleting versions/!
+python3 - "${SRV_DIR}/v0.2.0/latest-linux.json" "${SRV_DIR}" <<'PY'
+import json, os, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     base = json.load(f)
-for out_path, bad_ver in ((sys.argv[2], "v"), (sys.argv[3], "../escape")):
+cases = [
+    ("bad-v.json", "v"),
+    ("bad-escape.json", "../escape"),
+    ("bad-leading-zero.json", "01.2.3"),
+    ("bad-pre-zero.json", "1.2.3-01"),
+    ("bad-trailing-dot.json", "1.2.3-rc."),
+    ("bad-empty-build.json", "1.2.3+"),
+]
+for fname, bad_ver in cases:
     doc = dict(base)
     doc["version"] = bad_ver
-    with open(out_path, "w", encoding="utf-8") as f:
+    with open(os.path.join(sys.argv[2], fname), "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")
 PY
 
-for bad_manifest in "bad-v.json" "bad-escape.json"; do
+for bad_manifest in "bad-v.json" "bad-escape.json" "bad-leading-zero.json" "bad-pre-zero.json" "bad-trailing-dot.json" "bad-empty-build.json"; do
     if MARROW_UPDATE_URL="${BASE_URL}/${bad_manifest}" \
        MARROW_HOME="$M_HOME" \
        MARROW_BIN_DIR="$M_BIN" \
        XDG_DATA_HOME="$M_SHARE" \
        NO_COLOR=1 \
        sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
-        echo "FAIL: unsafe manifest ${bad_manifest} unexpectedly succeeded!" >&2
+        echo "FAIL: unsafe/invalid SemVer manifest ${bad_manifest} unexpectedly succeeded!" >&2
         exit 1
     fi
     [ "$(readlink "${M_HOME}/current")" = "versions/0.2.0" ]
@@ -260,7 +268,7 @@ for bad_manifest in "bad-v.json" "bad-escape.json"; do
     [ -x "${M_HOME}/versions/0.2.0/bin/ribo" ]
     [ -x "${M_HOME}/versions/0.2.0/bin/ribod" ]
 done
-echo "[smoke] PASS: unsafe manifest versions ('v' and '../escape') rejected cleanly without wiping versions/"
+echo "[smoke] PASS: unsafe & non-SemVer versions ('v', '../escape', '01.2.3', '1.2.3-01', '1.2.3-rc.', '1.2.3+') rejected cleanly"
 
 # 7. P1 regression: incomplete tarball containing only bin/ribo MUST fail cleanly without mutating current!
 INC_STAGE="${TMP_ROOT}/incomplete-0.8.8"
@@ -363,10 +371,35 @@ PY
        XDG_DATA_HOME="$M_SHARE" \
        NO_COLOR=1 \
        sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
-        echo "FAIL: HTTPS -> HTTP redirect downgrade unexpectedly succeeded!" >&2
+        echo "FAIL: HTTPS -> HTTP redirect downgrade unexpectedly succeeded via curl!" >&2
         exit 1
     fi
-    echo "[smoke] PASS: non-loopback HTTP & live TLS HTTPS->HTTP redirect downgrade refused cleanly"
+
+    # Also test wget fallback (hiding curl from PATH) against the identical live TLS HTTPS->HTTP redirect!
+    if command -v wget >/dev/null 2>&1; then
+        NO_CURL_BIN="${TMP_ROOT}/no-curl-bin"
+        mkdir -p "$NO_CURL_BIN"
+        for tool in sh awk sed grep tr cut uname tar sha256sum shasum mktemp rm mv cp ln chmod mkdir dirname basename readlink cat sleep wget python3; do
+            tool_path="$(command -v "$tool" 2>/dev/null || true)"
+            [ -n "$tool_path" ] && ln -sf "$tool_path" "${NO_CURL_BIN}/${tool}"
+        done
+        WGETRC_FILE="${TMP_ROOT}/wgetrc"
+        printf 'ca_certificate = %s\n' "$TLS_CERT" > "$WGETRC_FILE"
+        if PATH="$NO_CURL_BIN" \
+           WGETRC="$WGETRC_FILE" \
+           MARROW_UPDATE_URL="https://127.0.0.1:${TLS_PORT}/downgrade.json" \
+           MARROW_HOME="$M_HOME" \
+           MARROW_BIN_DIR="$M_BIN" \
+           XDG_DATA_HOME="$M_SHARE" \
+           NO_COLOR=1 \
+           sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
+            echo "FAIL: HTTPS -> HTTP redirect downgrade unexpectedly succeeded via wget fallback!" >&2
+            exit 1
+        fi
+        echo "[smoke] PASS: non-loopback HTTP & live TLS HTTPS->HTTP redirect downgrade refused cleanly (curl + wget)"
+    else
+        echo "[smoke] PASS: non-loopback HTTP & live TLS HTTPS->HTTP redirect downgrade refused cleanly (curl)"
+    fi
 else
     echo "[smoke] PASS: non-loopback HTTP refused & --proto-redir '=https' verified"
 fi

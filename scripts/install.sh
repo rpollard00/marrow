@@ -104,7 +104,7 @@ validate_semver_var() {
       fail "refusing unsafe SemVer ${label}: ${validated_semver}"
       ;;
   esac
-  if ! printf '%s\n' "$validated_semver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+  if ! printf '%s\n' "$validated_semver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'; then
     fail "refusing invalid SemVer ${label}: ${validated_semver}"
   fi
 }
@@ -231,30 +231,63 @@ fetch() {
     esac
   elif command -v wget >/dev/null 2>&1; then
     if [ "$https_only" -eq 1 ]; then
-      if wget --help 2>&1 | grep -q -- '--https-only'; then
-        if wget -q --https-only --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
+      cur_url="$url"
+      hops=0
+      while :; do
+        if wget -q --max-redirect=0 --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$cur_url" -O "$out" 2>"$out.headers"; then
           rm -f "$out.headers"
           return 0
         fi
-      else
-        if wget -q --max-redirect=0 --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
-          rm -f "$out.headers"
-          return 0
-        fi
-      fi
+        status_line="$(grep -E '^[[:space:]]*HTTP/[0-9.]+ [0-9]{3}' "$out.headers" 2>/dev/null | tail -n 1 || true)"
+        w_status="$(printf '%s\n' "$status_line" | awk '{print $2}')"
+        case "$w_status" in
+          301 | 302 | 303 | 307 | 308)
+            loc="$(grep -i '^[[:space:]]*Location:' "$out.headers" 2>/dev/null | tail -n 1 | sed -E 's/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//' | tr -d '\r')"
+            rm -f "$out.headers"
+            [ -n "$loc" ] || return 1
+            hops=$((hops + 1))
+            if [ "$hops" -gt 5 ]; then
+              printf 'marrow install: too many redirects fetching %s\n' "$url" >&2
+              return 1
+            fi
+            case "$loc" in
+              https://*)
+                cur_url="$loc"
+                ;;
+              /*)
+                origin="$(printf '%s\n' "$cur_url" | sed -E 's#^(https://[^/]+).*#\1#')"
+                cur_url="${origin}${loc}"
+                ;;
+              *)
+                printf 'marrow install: refusing HTTPS to non-HTTPS redirect: %s\n' "$loc" >&2
+                return 1
+                ;;
+            esac
+            ;;
+          404)
+            rm -f "$out.headers"
+            return 44
+            ;;
+          *)
+            cat "$out.headers" >&2
+            rm -f "$out.headers"
+            return 1
+            ;;
+        esac
+      done
     else
       if wget -q --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
         rm -f "$out.headers"
         return 0
       fi
-    fi
-    if grep -q ' 404 ' "$out.headers" 2>/dev/null; then
+      if grep -q ' 404 ' "$out.headers" 2>/dev/null; then
+        rm -f "$out.headers"
+        return 44
+      fi
+      cat "$out.headers" >&2
       rm -f "$out.headers"
-      return 44
+      return 1
     fi
-    cat "$out.headers" >&2
-    rm -f "$out.headers"
-    return 1
   else
     fail "curl or wget is required"
   fi
