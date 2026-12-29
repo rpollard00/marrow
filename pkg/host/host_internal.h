@@ -125,6 +125,7 @@ _Static_assert(sizeof(BpHostEvent) == 24, "BpHostEvent size");
 #define BP_NO_CLIP             0xFFFFFFFFu
 #define BP_MAX_DRAW_BAND       255u
 #define BP_MAX_WINDOWS         16u
+#define BP_MAX_MOUNTED_WIDGETS 16u
 #define BP_MAX_IMAGES          256u
 #define BP_MAX_EXTERNAL        64u
 #define BP_IMAGE_EXTERNAL      0x80000000u
@@ -246,6 +247,24 @@ typedef struct BpDrmFmtMod {
     uint64_t modifier;
 } BpDrmFmtMod;
 
+typedef uint64_t BpWidgetMemfdRo;
+
+typedef struct BpMountedWidget {
+    uint64_t widget_id;
+    BpWidgetMemfdRo ro_handle;
+    float wx;
+    float wy;
+    float w;
+    float h;
+    float clip_x;
+    float clip_y;
+    float clip_w;
+    float clip_h;
+    bool allow_overlay;
+    bool allow_external_images;
+    bool active;
+} BpMountedWidget;
+
 BpText *bp_text_create(float scale);
 void bp_text_destroy(BpText *t);
 void bp_text_set_scale(BpText *t, float scale);
@@ -303,6 +322,21 @@ void bp_vk_target_release_external_sync(BpVkTarget *tgt, uint32_t ext_slot);
 void bp_vk_target_flush_releases(BpVkTarget *tgt);
 int32_t bp_vk_target_attach_webview(BpVkTarget *tgt, BpWebView *wv, uint32_t ext_slot,
                                     float x, float y, float w, float ht);
+int32_t bp_vk_target_widget_mount(BpVkTarget *tgt, uint64_t widget_id, int32_t memfd_fd,
+                                  float wx, float wy, float w, float h,
+                                  float clip_x, float clip_y, float clip_w, float clip_h);
+int32_t bp_vk_target_widget_set_rect(BpVkTarget *tgt, uint64_t widget_id,
+                                     float wx, float wy, float w, float h,
+                                     float clip_x, float clip_y, float clip_w, float clip_h);
+int32_t bp_vk_target_widget_unmount(BpVkTarget *tgt, uint64_t widget_id);
+
+int32_t blood_host_widget_mount(uint64_t win_h, uint64_t widget_id, int32_t memfd_fd,
+                                float wx, float wy, float w, float h,
+                                float clip_x, float clip_y, float clip_w, float clip_h);
+int32_t blood_host_widget_set_rect(uint64_t win_h, uint64_t widget_id,
+                                   float wx, float wy, float w, float h,
+                                   float clip_x, float clip_y, float clip_w, float clip_h);
+int32_t blood_host_widget_unmount(uint64_t win_h, uint64_t widget_id);
 
 uint64_t bp_vk_target_render(
     BpVkTarget *tgt,
@@ -336,6 +370,7 @@ void bp_wl_handle_repeat(BpWlDisplay *d);
 int32_t blood_host_clipboard_set(const uint8_t *text, uint64_t len);
 uint64_t blood_host_clipboard_get(uint8_t *dst, uint64_t dst_cap);
 uint64_t blood_host_window_take_dnd_uris(uint64_t h, uint8_t *dst, uint64_t dst_cap, uint32_t *out_is_uris);
+BpVkTarget *bp_wl_window_vk_target(uint64_t h);
 
 bool bp_wpe_ensure_init(const char *render_node, bool force_shm);
 void bp_wpe_shutdown(void);

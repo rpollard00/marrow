@@ -1574,6 +1574,11 @@ int32_t blood_host_window_attach_webview(uint64_t win_h, uint64_t wv_h, uint32_t
     return bp_vk_target_attach_webview(win->vk, wv, ext_slot, x, y, w, ht);
 }
 
+BpVkTarget *bp_wl_window_vk_target(uint64_t h) {
+    BpWlWindow *win = bp_wl_get_win(h);
+    return win ? win->vk : NULL;
+}
+
 void blood_host_shutdown(void) {
     bp_wpe_shutdown();
     bp_wl_display_shutdown();

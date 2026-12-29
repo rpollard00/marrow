@@ -1,4 +1,5 @@
 #include "host_internal.h"
+#include "../roam_widgets/widget_memfd.h"
 
 #include <drm_fourcc.h>
 #include <errno.h>
@@ -63,6 +64,38 @@ alignas(4) static const uint8_t k_image_frag_spv[] = {
 #define BP_TOTAL_TEX_SLOTS  (BP_MAX_IMAGES + BP_MAX_EXTERNAL)
 #define BP_FRAMES_IN_FLIGHT 2u
 #define BP_MAX_FRAME_SEMS   8u
+#define BP_WIDGET_MAX_BAND  16u
+#define BP_HEADLESS_HANDLE_TAG 0x80000000u
+
+_Static_assert(sizeof(BpWidgetClipRect) == sizeof(BpClipRect), "widget clip size mismatch");
+_Static_assert(_Alignof(BpWidgetClipRect) == _Alignof(BpClipRect), "widget clip align mismatch");
+_Static_assert(sizeof(BpWidgetRectInst) == sizeof(BpQuadInst), "widget quad size mismatch");
+_Static_assert(_Alignof(BpWidgetRectInst) == _Alignof(BpQuadInst), "widget quad align mismatch");
+_Static_assert(sizeof(BpWidgetGlyphInst) == sizeof(BpGlyphInst), "widget glyph size mismatch");
+_Static_assert(_Alignof(BpWidgetGlyphInst) == _Alignof(BpGlyphInst), "widget glyph align mismatch");
+_Static_assert(sizeof(BpWidgetLineInst) == sizeof(BpStrokeInst), "widget stroke size mismatch");
+_Static_assert(_Alignof(BpWidgetLineInst) == _Alignof(BpStrokeInst), "widget stroke align mismatch");
+_Static_assert(sizeof(BpWidgetImageInst) == sizeof(BpImageInst), "widget image size mismatch");
+_Static_assert(_Alignof(BpWidgetImageInst) == _Alignof(BpImageInst), "widget image align mismatch");
+
+int32_t bp_host_w_memfd_get_seals(int32_t fd);
+uint64_t bp_host_w_memfd_map_ro(int32_t fd, uint64_t size);
+void bp_host_w_memfd_unmap(uint64_t handle);
+int32_t bp_host_w_validate_mapped_ro(
+    uint64_t ro_handle,
+    uint32_t max_w, uint32_t max_h,
+    float wx, float wy,
+    float host_clip_x, float host_clip_y, float host_clip_w, float host_clip_h,
+    uint32_t allow_overlay,
+    uint32_t allow_external_images,
+    uint32_t max_draw_band,
+    uint8_t *out_clips, uint64_t out_clips_bytes_cap,
+    uint8_t *out_rects, uint64_t out_rects_bytes_cap,
+    uint8_t *out_glyphs, uint64_t out_glyphs_bytes_cap,
+    uint8_t *out_lines, uint64_t out_lines_bytes_cap,
+    uint8_t *out_images, uint64_t out_images_bytes_cap,
+    uint64_t *out_stats_12
+);
 
 struct BpVkDevice {
     VkInstance instance;
@@ -213,6 +246,13 @@ struct BpVkTarget {
     BpStrokeInst *stroke_scratch;
     BpGlyphInst *glyph_scratch;
     BpClipRect *clip_scratch;
+
+    BpMountedWidget widgets[BP_MAX_MOUNTED_WIDGETS];
+    uint32_t mounted_widget_count;
+    BpQuadInst *w_quad_scratch;
+    BpGlyphInst *w_glyph_scratch;
+    BpStrokeInst *w_stroke_scratch;
+    BpImageInst *w_img_scratch;
 };
 
 static BpVkDevice *g_vk_dev = NULL;
@@ -1378,6 +1418,13 @@ BpVkTarget *bp_vk_target_create_wayland(BpVkDevice *dev, void *wl_display, void 
 
 void bp_vk_target_destroy(BpVkTarget *tgt) {
     if (!tgt) return;
+    for (uint32_t i = 0; i < BP_MAX_MOUNTED_WIDGETS; i++) {
+        if (tgt->widgets[i].active && tgt->widgets[i].ro_handle != 0u) {
+            bp_host_w_memfd_unmap(tgt->widgets[i].ro_handle);
+        }
+        memset(&tgt->widgets[i], 0, sizeof(tgt->widgets[i]));
+    }
+    tgt->mounted_widget_count = 0;
     if (tgt->attached_wv) {
         bp_wpe_detach_target(tgt->attached_wv, tgt);
         tgt->attached_wv = NULL;
@@ -1441,6 +1488,10 @@ void bp_vk_target_destroy(BpVkTarget *tgt) {
     free(tgt->stroke_scratch);
     free(tgt->glyph_scratch);
     free(tgt->clip_scratch);
+    free(tgt->w_quad_scratch);
+    free(tgt->w_glyph_scratch);
+    free(tgt->w_stroke_scratch);
+    free(tgt->w_img_scratch);
     free(tgt);
 }
 
@@ -1923,6 +1974,107 @@ uint64_t bp_vk_target_render(
     memset(slices, 0, sizeof(slices));
     memset(used_bands, 0, sizeof(used_bands));
 
+    // Validate & collect mounted native Blood widgets (strict zero-trust host validation,
+    // coordinate translation, C_host clip intersection, overlay/external-image flag stripping).
+    uint32_t wq_total = 0, wg_total = 0, ws_total = 0, wi_total = 0;
+    if (tgt->mounted_widget_count > 0 && tgt->w_quad_scratch && tgt->w_glyph_scratch &&
+        tgt->w_stroke_scratch && tgt->w_img_scratch) {
+        for (uint32_t wi = 0; wi < BP_MAX_MOUNTED_WIDGETS; wi++) {
+            const BpMountedWidget *mw = &tgt->widgets[wi];
+            if (!mw->active || mw->ro_handle == 0u) continue;
+            if (total_clips >= BP_CLIP_CAP) break;
+
+            uint32_t rem_clips = BP_CLIP_CAP - total_clips;
+            uint32_t rem_quads = BP_MAX_QUADS - wq_total;
+            uint32_t rem_glyphs = BP_MAX_GLYPHS - wg_total;
+            uint32_t rem_strokes = BP_MAX_STROKES - ws_total;
+            uint32_t rem_imgs = BP_MAX_IMAGES_INST - wi_total;
+
+            uint64_t stats[12] = {0};
+            int32_t vrc = bp_host_w_validate_mapped_ro(
+                mw->ro_handle,
+                BP_WIDGET_MAX_DIM, BP_WIDGET_MAX_DIM,
+                mw->wx, mw->wy,
+                mw->clip_x, mw->clip_y, mw->clip_w, mw->clip_h,
+                mw->allow_overlay ? 1u : 0u,
+                mw->allow_external_images ? 1u : 0u,
+                BP_WIDGET_MAX_BAND,
+                (uint8_t *)&tgt->clip_scratch[total_clips], (uint64_t)rem_clips * sizeof(BpClipRect),
+                rem_quads ? (uint8_t *)&tgt->w_quad_scratch[wq_total] : NULL, (uint64_t)rem_quads * sizeof(BpQuadInst),
+                rem_glyphs ? (uint8_t *)&tgt->w_glyph_scratch[wg_total] : NULL, (uint64_t)rem_glyphs * sizeof(BpGlyphInst),
+                rem_strokes ? (uint8_t *)&tgt->w_stroke_scratch[ws_total] : NULL, (uint64_t)rem_strokes * sizeof(BpStrokeInst),
+                rem_imgs ? (uint8_t *)&tgt->w_img_scratch[wi_total] : NULL, (uint64_t)rem_imgs * sizeof(BpImageInst),
+                stats
+            );
+            if (vrc != BP_WVAL_OK) continue;
+
+            uint32_t n_clips = (uint32_t)stats[4];
+            uint32_t n_rects = (uint32_t)stats[5];
+            uint32_t n_glyphs = (uint32_t)stats[6];
+            uint32_t n_lines = (uint32_t)stats[7];
+            uint32_t n_images = (uint32_t)stats[8];
+            if (n_clips > rem_clips || n_rects > rem_quads || n_glyphs > rem_glyphs ||
+                n_lines > rem_strokes || n_images > rem_imgs) {
+                continue;
+            }
+
+            uint32_t clip_base = total_clips;
+            for (uint32_t ci = 0; ci < n_clips; ci++) {
+                BpClipRect *cr = &tgt->clip_scratch[clip_base + ci];
+                if (cr->rect[2] <= 0.0f || cr->rect[3] <= 0.0f) {
+                    // Prevent (0,0,0,0) from being treated as unclipped by GLSL clip_coverage()
+                    cr->rect = (bp_f32x4){ -1.0f, -1.0f, 0.0f, 0.0f };
+                }
+            }
+            total_clips += n_clips;
+
+            uint32_t wq_dst = wq_total;
+            for (uint32_t qi = 0; qi < n_rects; qi++) {
+                BpQuadInst q = tgt->w_quad_scratch[wq_total + qi];
+                if ((q.flags & BP_FLAG_CLIP_INDEX) != 0u) {
+                    uint32_t cslot = (q.flags >> 16u) + clip_base;
+                    if (cslot >= BP_CLIP_CAP) continue;
+                    q.flags = (q.flags & 0xFFFFu) | (cslot << 16u);
+                } else {
+                    if (q.clip[2] <= 0.0f || q.clip[3] <= 0.0f) continue;
+                }
+                used_bands[(q.flags & BP_FLAG_OVERLAY) ? 1 : 0][bp_quad_band(q.flags)] = 1;
+                tgt->w_quad_scratch[wq_dst++] = q;
+            }
+            wq_total = wq_dst;
+
+            for (uint32_t gi = 0; gi < n_glyphs; gi++) {
+                BpGlyphInst *g = &tgt->w_glyph_scratch[wg_total + gi];
+                uint32_t cslot = (g->clip_ix & 0xFFFFu) + clip_base;
+                g->clip_ix = (g->clip_ix & 0xFFFF0000u) | (cslot & 0xFFFFu);
+            }
+            if (n_glyphs > 0) used_bands[0][0] = 1;
+            wg_total += n_glyphs;
+
+            for (uint32_t si = 0; si < n_lines; si++) {
+                BpStrokeInst *s = &tgt->w_stroke_scratch[ws_total + si];
+                s->meta[0] += clip_base;
+                used_bands[(s->meta[2] & BP_FLAG_OVERLAY) ? 1 : 0][bp_stroke_band(s)] = 1;
+            }
+            ws_total += n_lines;
+
+            uint32_t wi_dst = wi_total;
+            for (uint32_t ii = 0; ii < n_images; ii++) {
+                BpImageInst img = tgt->w_img_scratch[wi_total + ii];
+                if ((img.flags & BP_FLAG_CLIP_INDEX) != 0u) {
+                    uint32_t cslot = (img.flags >> 16u) + clip_base;
+                    if (cslot >= BP_CLIP_CAP) continue;
+                    img.flags = (img.flags & 0xFFFFu) | (cslot << 16u);
+                } else {
+                    if (img.clip[2] <= 0.0f || img.clip[3] <= 0.0f) continue;
+                }
+                used_bands[(img.flags & BP_FLAG_OVERLAY) ? 1 : 0][bp_quad_band(img.flags)] = 1;
+                tgt->w_img_scratch[wi_dst++] = img;
+            }
+            wi_total = wi_dst;
+        }
+    }
+
     if (inject_web_img) used_bands[0][0] = 1;
     for (uint32_t i = 0; i < max_q; i++) used_bands[(quads[i].flags & BP_FLAG_OVERLAY) ? 1 : 0][bp_quad_band(quads[i].flags)] = 1;
     for (uint32_t i = 0; i < max_t; i++) used_bands[(tris[i].meta[1] & BP_FLAG_OVERLAY) ? 1 : 0][bp_tri_band(&tris[i])] = 1;
@@ -1950,6 +2102,12 @@ uint64_t bp_vk_target_render(
                 bool iov = (quads[i].flags & BP_FLAG_OVERLAY) != 0;
                 if (iov == ov && bp_quad_band(quads[i].flags) == b) tgt->quad_scratch[q_total++] = quads[i];
             }
+            for (uint32_t i = 0; i < wq_total && q_total < BP_MAX_QUADS; i++) {
+                bool iov = (tgt->w_quad_scratch[i].flags & BP_FLAG_OVERLAY) != 0;
+                if (iov == ov && bp_quad_band(tgt->w_quad_scratch[i].flags) == b) {
+                    tgt->quad_scratch[q_total++] = tgt->w_quad_scratch[i];
+                }
+            }
             sl->q1 = q_total;
 
             sl->t0 = t_total;
@@ -1976,12 +2134,24 @@ uint64_t bp_vk_target_render(
                     tgt->img_scratch[i_total++] = inst;
                 }
             }
+            for (uint32_t i = 0; i < wi_total && i_total < BP_MAX_IMAGES_INST; i++) {
+                bool iov = (tgt->w_img_scratch[i].flags & BP_FLAG_OVERLAY) != 0;
+                if (iov == ov && bp_quad_band(tgt->w_img_scratch[i].flags) == b) {
+                    tgt->img_scratch[i_total++] = tgt->w_img_scratch[i];
+                }
+            }
             sl->i1 = i_total;
 
             sl->s0 = s_total;
             for (uint32_t i = 0; i < max_s && s_total < BP_MAX_STROKES; i++) {
                 bool iov = (strokes[i].meta[2] & BP_FLAG_OVERLAY) != 0;
                 if (iov == ov && bp_stroke_band(&strokes[i]) == b) tgt->stroke_scratch[s_total++] = strokes[i];
+            }
+            for (uint32_t i = 0; i < ws_total && s_total < BP_MAX_STROKES; i++) {
+                bool iov = (tgt->w_stroke_scratch[i].meta[2] & BP_FLAG_OVERLAY) != 0;
+                if (iov == ov && bp_stroke_band(&tgt->w_stroke_scratch[i]) == b) {
+                    tgt->stroke_scratch[s_total++] = tgt->w_stroke_scratch[i];
+                }
             }
             sl->s1 = s_total;
 
@@ -1992,6 +2162,11 @@ uint64_t bp_vk_target_render(
                     tgt->glyph_scratch, g_total, BP_MAX_GLYPHS,
                     tgt->clip_scratch, &total_clips, BP_CLIP_CAP, frame_clips, (int32_t)b);
                 g_total += wrote;
+            }
+            if (!ov && b == 0 && wg_total > 0) {
+                for (uint32_t i = 0; i < wg_total && g_total < BP_MAX_GLYPHS; i++) {
+                    tgt->glyph_scratch[g_total++] = tgt->w_glyph_scratch[i];
+                }
             }
             sl->g1 = g_total;
         }
@@ -2270,12 +2445,23 @@ typedef struct {
 static BpHeadlessSlot g_headless[BP_MAX_HEADLESS];
 static uint32_t g_headless_gen = 1;
 
-static uint64_t bp_hl_pack(uint32_t idx, uint32_t gen) { return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u); }
+static uint64_t bp_hl_pack(uint32_t idx, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)(BP_HEADLESS_HANDLE_TAG | (idx + 1u));
+}
 static BpVkTarget *bp_hl_get(uint64_t h) {
-    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu) - 1u;
+    uint32_t low = (uint32_t)(h & 0xFFFFFFFFu);
+    if (h == 0 || (low & BP_HEADLESS_HANDLE_TAG) == 0u) return NULL;
+    uint32_t idx = (low & ~BP_HEADLESS_HANDLE_TAG) - 1u;
     uint32_t gen = (uint32_t)(h >> 32);
-    if (h == 0 || idx >= BP_MAX_HEADLESS || g_headless[idx].gen != gen) return NULL;
+    if (idx >= BP_MAX_HEADLESS || g_headless[idx].gen != gen) return NULL;
     return g_headless[idx].tgt;
+}
+
+static BpVkTarget *bp_resolve_target(uint64_t win_h) {
+    if (win_h == 0) return NULL;
+    BpVkTarget *t = bp_hl_get(win_h);
+    if (t) return t;
+    return bp_wl_window_vk_target(win_h);
 }
 
 const uint8_t *blood_host_render_node(uint64_t *out_len) {
@@ -2307,9 +2493,11 @@ uint64_t blood_host_headless_open(uint32_t w_pt, uint32_t h_pt, float scale) {
 }
 
 void blood_host_headless_close(uint64_t h) {
-    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu) - 1u;
+    uint32_t low = (uint32_t)(h & 0xFFFFFFFFu);
+    if (h == 0 || (low & BP_HEADLESS_HANDLE_TAG) == 0u) return;
+    uint32_t idx = (low & ~BP_HEADLESS_HANDLE_TAG) - 1u;
     uint32_t gen = (uint32_t)(h >> 32);
-    if (h == 0 || idx >= BP_MAX_HEADLESS || g_headless[idx].gen != gen) return;
+    if (idx >= BP_MAX_HEADLESS || g_headless[idx].gen != gen) return;
     bp_vk_target_destroy(g_headless[idx].tgt);
     g_headless[idx].tgt = NULL;
     g_headless[idx].gen = 0;
@@ -2416,4 +2604,139 @@ uint32_t blood_host_headless_phys_width(uint64_t h) {
 uint32_t blood_host_headless_phys_height(uint64_t h) {
     BpVkTarget *t = bp_hl_get(h);
     return t ? t->height_px : 0u;
+}
+
+static bool bp_widget_rects_valid(float wx, float wy, float w, float h,
+                                  float clip_x, float clip_y, float clip_w, float clip_h) {
+    return isfinite(wx) && isfinite(wy) && isfinite(w) && isfinite(h) &&
+           w >= 0.0f && h >= 0.0f &&
+           isfinite(clip_x) && isfinite(clip_y) && isfinite(clip_w) && isfinite(clip_h) &&
+           clip_w >= 0.0f && clip_h >= 0.0f;
+}
+
+static bool bp_vk_target_ensure_widget_scratch(BpVkTarget *tgt) {
+    if (!tgt->w_quad_scratch) tgt->w_quad_scratch = calloc(BP_MAX_QUADS, sizeof(BpQuadInst));
+    if (!tgt->w_glyph_scratch) tgt->w_glyph_scratch = calloc(BP_MAX_GLYPHS, sizeof(BpGlyphInst));
+    if (!tgt->w_stroke_scratch) tgt->w_stroke_scratch = calloc(BP_MAX_STROKES, sizeof(BpStrokeInst));
+    if (!tgt->w_img_scratch) tgt->w_img_scratch = calloc(BP_MAX_IMAGES_INST, sizeof(BpImageInst));
+    return tgt->w_quad_scratch && tgt->w_glyph_scratch && tgt->w_stroke_scratch && tgt->w_img_scratch;
+}
+
+int32_t bp_vk_target_widget_mount(BpVkTarget *tgt, uint64_t widget_id, int32_t memfd_fd,
+                                  float wx, float wy, float w, float h,
+                                  float clip_x, float clip_y, float clip_w, float clip_h) {
+    if (!tgt || widget_id == 0u || memfd_fd < 0) return 0;
+    if (!bp_widget_rects_valid(wx, wy, w, h, clip_x, clip_y, clip_w, clip_h)) return 0;
+
+    int32_t seals = bp_host_w_memfd_get_seals(memfd_fd);
+    if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) return 0;
+
+    struct stat st;
+    if (fstat(memfd_fd, &st) != 0) return 0;
+    if (st.st_size < (off_t)sizeof(WidgetMemfdHeader) ||
+        (uint64_t)st.st_size > BP_WIDGET_MAX_MEMFD_BYTES) {
+        return 0;
+    }
+
+    BpMountedWidget *slot = NULL;
+    bool replacing = false;
+    for (uint32_t i = 0; i < BP_MAX_MOUNTED_WIDGETS; i++) {
+        if (tgt->widgets[i].active && tgt->widgets[i].widget_id == widget_id) {
+            slot = &tgt->widgets[i];
+            replacing = true;
+            break;
+        }
+    }
+    if (!slot) {
+        for (uint32_t i = 0; i < BP_MAX_MOUNTED_WIDGETS; i++) {
+            if (!tgt->widgets[i].active) {
+                slot = &tgt->widgets[i];
+                break;
+            }
+        }
+    }
+    if (!slot) return 0;
+
+    if (!bp_vk_target_ensure_widget_scratch(tgt)) return 0;
+
+    uint64_t ro = bp_host_w_memfd_map_ro(memfd_fd, (uint64_t)st.st_size);
+    if (ro == 0u) return 0;
+
+    if (replacing && slot->ro_handle != 0u) {
+        bp_host_w_memfd_unmap(slot->ro_handle);
+    } else if (!replacing) {
+        tgt->mounted_widget_count++;
+    }
+
+    slot->widget_id = widget_id;
+    slot->ro_handle = ro;
+    slot->wx = wx;
+    slot->wy = wy;
+    slot->w = w;
+    slot->h = h;
+    slot->clip_x = clip_x;
+    slot->clip_y = clip_y;
+    slot->clip_w = clip_w;
+    slot->clip_h = clip_h;
+    slot->allow_overlay = false;
+    slot->allow_external_images = false;
+    slot->active = true;
+    return 1;
+}
+
+int32_t bp_vk_target_widget_set_rect(BpVkTarget *tgt, uint64_t widget_id,
+                                     float wx, float wy, float w, float h,
+                                     float clip_x, float clip_y, float clip_w, float clip_h) {
+    if (!tgt || widget_id == 0u) return 0;
+    if (!bp_widget_rects_valid(wx, wy, w, h, clip_x, clip_y, clip_w, clip_h)) return 0;
+    for (uint32_t i = 0; i < BP_MAX_MOUNTED_WIDGETS; i++) {
+        BpMountedWidget *slot = &tgt->widgets[i];
+        if (slot->active && slot->widget_id == widget_id) {
+            slot->wx = wx;
+            slot->wy = wy;
+            slot->w = w;
+            slot->h = h;
+            slot->clip_x = clip_x;
+            slot->clip_y = clip_y;
+            slot->clip_w = clip_w;
+            slot->clip_h = clip_h;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t bp_vk_target_widget_unmount(BpVkTarget *tgt, uint64_t widget_id) {
+    if (!tgt || widget_id == 0u) return 0;
+    for (uint32_t i = 0; i < BP_MAX_MOUNTED_WIDGETS; i++) {
+        BpMountedWidget *slot = &tgt->widgets[i];
+        if (slot->active && slot->widget_id == widget_id) {
+            if (slot->ro_handle != 0u) {
+                bp_host_w_memfd_unmap(slot->ro_handle);
+            }
+            memset(slot, 0, sizeof(*slot));
+            if (tgt->mounted_widget_count > 0) tgt->mounted_widget_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t blood_host_widget_mount(uint64_t win_h, uint64_t widget_id, int32_t memfd_fd,
+                                float wx, float wy, float w, float h,
+                                float clip_x, float clip_y, float clip_w, float clip_h) {
+    BpVkTarget *t = bp_resolve_target(win_h);
+    return t ? bp_vk_target_widget_mount(t, widget_id, memfd_fd, wx, wy, w, h, clip_x, clip_y, clip_w, clip_h) : 0;
+}
+
+int32_t blood_host_widget_set_rect(uint64_t win_h, uint64_t widget_id,
+                                   float wx, float wy, float w, float h,
+                                   float clip_x, float clip_y, float clip_w, float clip_h) {
+    BpVkTarget *t = bp_resolve_target(win_h);
+    return t ? bp_vk_target_widget_set_rect(t, widget_id, wx, wy, w, h, clip_x, clip_y, clip_w, clip_h) : 0;
+}
+
+int32_t blood_host_widget_unmount(uint64_t win_h, uint64_t widget_id) {
+    BpVkTarget *t = bp_resolve_target(win_h);
+    return t ? bp_vk_target_widget_unmount(t, widget_id) : 0;
 }
