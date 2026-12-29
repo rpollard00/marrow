@@ -60,9 +60,10 @@ PI_BIN = sys.argv[1]
 ROAMD_BIN = sys.argv[2]
 TMP_ROOT = sys.argv[3]
 
-# ============================================================================
-# 1. Local Deterministic Mock OpenAI-Compatible SSE Server
-# ============================================================================
+WIRE_KIND_RESULT = 8
+WIRE_KIND_ERROR = 9
+CTRL_T = b"\x14"
+
 
 class MockState:
     def __init__(self):
@@ -233,10 +234,6 @@ MOCK_PORT = MOCK_SERVER.server_address[1]
 threading.Thread(target=MOCK_SERVER.serve_forever, daemon=True).start()
 
 
-# ============================================================================
-# 2. Isolated Environment & Mock MCP Fixture Helpers
-# ============================================================================
-
 def make_mcp_script(path, marker_path):
     code = f"""import sys, json
 with open({marker_path!r}, "w") as f:
@@ -299,10 +296,6 @@ def make_isolated_env(case_name):
     }
     return case_dir, home_dir, agent_dir, work_dir, env
 
-
-# ============================================================================
-# 3. Wire v6 + chord.sock + RFC 6455 WebSocket Helpers
-# ============================================================================
 
 def enc_varint(n):
     out = bytearray()
@@ -386,11 +379,11 @@ def decode_wire_error_or_result(buf):
     if flags & 0x40:
         slen, pos = dec_varint(buf, pos)
         pos += slen
-    if kind == 9:  # Error
+    if kind == WIRE_KIND_ERROR:
         cid, pos = dec_varint(buf, pos)
         slen, pos = dec_varint(buf, pos)
         return ("Error", cid, buf[pos : pos + slen].decode("utf-8", errors="replace"))
-    if kind == 8:  # Result
+    if kind == WIRE_KIND_RESULT:
         cid, pos = dec_varint(buf, pos)
         pflag, pos = dec_varint(buf, pos)
         if pflag == 0:
@@ -473,10 +466,6 @@ def ws_recv_server_frame(sock):
     return opcode, payload
 
 
-# ============================================================================
-# 4. Parity Test Cases (11 End-to-End Live Binary Checks)
-# ============================================================================
-
 def check_pi_no_tools_p0():
     MOCK_STATE.clear()
     _, _, _, work, env = make_isolated_env("pi_no_tools")
@@ -542,7 +531,6 @@ def check_pi_plugin_none_and_enabled_false_p0():
             }
         }, f)
 
-    # 1. `--plugin none` MUST suppress BOTH servers
     p1 = subprocess.run(
         [PI_BIN, "--plugin", "none", "--no-session", "-p", "hi"],
         cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
@@ -551,7 +539,6 @@ def check_pi_plugin_none_and_enabled_false_p0():
     assert not os.path.exists(marker_off), "enabled:false MCP launched under --plugin none!"
     assert not os.path.exists(marker_on), "active MCP launched despite --plugin none!"
 
-    # 2. Normal run MUST launch active_srv and NEVER launch enabled:false server
     p2 = subprocess.run(
         [PI_BIN, "--no-session", "-p", "hi"],
         cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
@@ -626,11 +613,9 @@ def check_pi_all_33_rpc_and_live_abort():
                     return rec, events
                 events.append(rec)
 
-        # 1. prompt (real turn)
         send({"id": "c1", "type": "prompt", "message": "hello live rpc"})
         r, evs = read_until_response("c1")
         assert r.get("success") is True, r
-        # Wait for agent_end from async/live prompt
         saw_end = any(e.get("type") == "agent_end" for e in evs)
         deadline = time.monotonic() + 5.0
         while not saw_end and time.monotonic() < deadline:
@@ -641,13 +626,11 @@ def check_pi_all_33_rpc_and_live_abort():
                     saw_end = True
         assert saw_end, "prompt did not emit agent_end"
 
-        # 2-5: get_state, get_messages, get_session_stats, get_last_assistant_text
         for cid, ctype in [("c2", "get_state"), ("c3", "get_messages"), ("c4", "get_session_stats"), ("c5", "get_last_assistant_text")]:
             send({"id": cid, "type": ctype})
             r, _ = read_until_response(cid)
             assert r.get("success") is True, (ctype, r)
 
-        # 6: get_entries + strict since cursor
         send({"id": "c6", "type": "get_entries"})
         r6, _ = read_until_response("c6")
         assert r6.get("success") is True, r6
@@ -659,7 +642,6 @@ def check_pi_all_33_rpc_and_live_abort():
         since_ids = [e["id"] for e in r6b["data"]["entries"]]
         assert user_entry_id not in since_ids and len(since_ids) >= 1, since_ids
 
-        # 7-12: models & thinking
         send({"id": "c7", "type": "get_available_models"})
         assert read_until_response("c7")[0]["success"] is True
         send({"id": "c8", "type": "cycle_model"})
@@ -675,7 +657,6 @@ def check_pi_all_33_rpc_and_live_abort():
         send({"id": "c12", "type": "set_thinking_level", "level": "low"})
         assert read_until_response("c12")[0]["success"] is True
 
-        # 13-26: policies, queues, bash, discovery
         for cid, payload in [
             ("c13", {"type": "set_steering_mode", "mode": "all"}),
             ("c14", {"type": "set_follow_up_mode", "mode": "all"}),
@@ -697,7 +678,6 @@ def check_pi_all_33_rpc_and_live_abort():
             rr, _ = read_until_response(cid)
             assert rr.get("success") is True, (cid, rr)
 
-        # 27-32: export_html, clone, fork, switch_session, compact (NothingToCompact), new_session
         send({"id": "c27", "type": "export_html", "outputPath": html_file})
         assert read_until_response("c27")[0]["success"] is True and os.path.isfile(html_file)
         send({"id": "c28", "type": "clone"})
@@ -713,11 +693,9 @@ def check_pi_all_33_rpc_and_live_abort():
         r_cmp = read_until_response("c32")[0]
         assert r_cmp["success"] is False and "Nothing to compact" in r_cmp.get("error", ""), r_cmp
 
-        # 33: LIVE streaming `abort` (<200ms!) against 2.0s delayed mock SSE stream
         send({"id": "c33_p", "type": "prompt", "message": "SLOW_ABORT"})
         r_start, _ = read_until_response("c33_p", timeout=3.0)
         assert r_start.get("success") is True, r_start
-        # Wait until first streaming chunk (`PART_ONE_`) arrives
         saw_chunk = False
         deadline = time.monotonic() + 3.0
         while not saw_chunk and time.monotonic() < deadline:
@@ -732,7 +710,6 @@ def check_pi_all_33_rpc_and_live_abort():
         abort_ms = (time.monotonic() - t_abort_0) * 1000.0
         assert r_ab.get("success") is True, r_ab
         assert abort_ms < 200.0, f"live RPC abort took {abort_ms:.1f}ms (expected <200ms)"
-        # Ensure agent_end settles quickly (well before the 2.0s mock server sleep!)
         saw_ab_end = any(e.get("type") == "agent_end" for e in ab_evs)
         while not saw_ab_end and (time.monotonic() - t_abort_0) < 0.8:
             line = read_line(timeout=0.05)
@@ -762,7 +739,6 @@ def check_pi_session_persistence_and_restore():
     assert p1.returncode == 0, p1.stderr
     assert os.path.isfile(sess_file) and os.path.getsize(sess_file) > 0
 
-    # Reopen WITHOUT --model or --thinking; verify alpha-one, low, and Turn 1 messages are restored!
     p2 = subprocess.run(
         [PI_BIN, "--mode", "rpc", "--session", sess_file],
         cwd=work, env=env,
@@ -783,7 +759,6 @@ def check_pi_durable_crash_replay():
     case_dir, _, _, work, env = make_isolated_env("pi_durable")
     db_path = os.path.join(case_dir, "durable.sqlite")
 
-    # Turn 1 completes cleanly into --durable SQLite WAL (with --no-session so ONLY SQLite holds history!)
     p1 = subprocess.run(
         [PI_BIN, "--durable", db_path, "--no-session", "-p", "DURABLE_MEMORY_TOKEN_42"],
         cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
@@ -791,7 +766,6 @@ def check_pi_durable_crash_replay():
     assert p1.returncode == 0, p1.stderr
     assert os.path.isfile(db_path)
 
-    # Simulate mid-stream SIGKILL crash on slow turn against same --durable DB
     crash_proc = subprocess.Popen(
         [PI_BIN, "--durable", db_path, "--no-session", "-p", "SLOW_ABORT"],
         cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -800,7 +774,6 @@ def check_pi_durable_crash_replay():
     crash_proc.kill()
     crash_proc.wait()
 
-    # Restart cleanly with same --durable DB -> must recover WAL cleanly AND replay Turn 1 context!
     MOCK_STATE.clear()
     p3 = subprocess.run(
         [PI_BIN, "--durable", db_path, "--no-session", "-p", "AFTER_CRASH_TURN"],
@@ -909,17 +882,14 @@ def check_roamd_chord_wire_place_chat_abort():
         s.settimeout(5.0)
         s.connect(chord_sock)
         try:
-            # 1. chord_ipc Hello (CBOR [7])
             ipc_send(s, 1, bytes([0x81, 0x07]))
             mtype, _ = ipc_recv(s)
             assert mtype == 1, f"expected IPC Hello, got {mtype}"
 
-            # 2. Wire v6 Hello
             ipc_send(s, 2, wire_hello("11111111-2222-4333-8444-555555555555"))
             mtype, payload = ipc_recv(s)
             assert mtype == 2 and wire_kind(payload) == 0, f"expected Wire Hello, got {mtype}/{payload[:4]!r}"
 
-            # 3. Hold places(1), things(2), chat(3), models(6)
             for hid, cname in [(1, "places"), (2, "things"), (3, "chat"), (6, "models")]:
                 ipc_send(s, 2, wire_hold(hid, cname))
                 mtype, payload = ipc_recv(s)
@@ -931,26 +901,22 @@ def check_roamd_chord_wire_place_chat_abort():
                     mt, pl = ipc_recv(s)
                     assert mt == 2
                     k = wire_kind(pl)
-                    if k in (8, 9):
+                    if k in (WIRE_KIND_RESULT, WIRE_KIND_ERROR):
                         kind_s, rcid, rbody = decode_wire_error_or_result(pl)
                         if rcid == cid:
                             return kind_s, rbody
 
-            # 4. places.create + things.create (conversation)
             k1, b1 = call_and_wait(1, 1, 1, {"method": "places.create", "id": "work", "name": "Work", "directory": hdir})
             assert k1 == "Result" and "work" in b1, (k1, b1)
             k2, b2 = call_and_wait(2, 2, 1, {"method": "things.create", "kind": "conversation", "title": "Parity Chat", "placeId": "work"})
             assert k2 == "Result" and "Parity Chat" in b2, (k2, b2)
 
-            # 5. Strict validation: bogus model.set -> invalid_model; method 99 -> unsupported_method
             k3, b3 = call_and_wait(3, 6, 1, {"method": "model.set", "model": "totally-bogus-999"})
             assert k3 == "Error" and "invalid_model" in b3, (k3, b3)
             k4, b4 = call_and_wait(4, 1, 99, {"method": "missing.example"})
             assert k4 == "Error" and "unsupported_method" in b4, (k4, b4)
 
-            # 6. Live streaming chat.send + non-blocking server.sock status + live Wire Abort!
             ipc_send(s, 2, wire_call(5, 3, 1, {"method": "chat.send", "prompt": "SLOW_ABORT"}))
-            # Wait for first streaming State delta
             saw_delta = False
             deadline = time.monotonic() + 3.0
             while not saw_delta and time.monotonic() < deadline:
@@ -959,19 +925,17 @@ def check_roamd_chord_wire_place_chat_abort():
                     saw_delta = True
             assert saw_delta, "did not receive live streaming delta from roamd"
 
-            # Parallel server.sock status MUST succeed immediately while streaming
             t_st = time.monotonic()
             st_resp = sock_cmd(server_sock, "status")
             st_ms = (time.monotonic() - t_st) * 1000.0
             assert st_resp.get("kind") == "running" and st_ms < 500.0, (st_resp, st_ms)
 
-            # Send Wire v6 Abort(5) -> settles well before 2.0s mock delay!
             t_ab = time.monotonic()
             ipc_send(s, 2, wire_abort(5))
             settled = False
             while time.monotonic() - t_ab < 1.2:
                 mt, pl = ipc_recv(s)
-                if mt == 2 and wire_kind(pl) in (8, 9):
+                if mt == 2 and wire_kind(pl) in (WIRE_KIND_RESULT, WIRE_KIND_ERROR):
                     _, rcid, _ = decode_wire_error_or_result(pl)
                     if rcid == 5:
                         settled = True
@@ -991,7 +955,6 @@ def check_roamd_spa_ws_wire_v6():
     hdir = os.path.join(base, "home")
     proc, port, env = start_roamd(rdir, hdir)
     try:
-        # 1. GET / SPA contract: zero Set-Cookie, localStorage["pi.sign-in"], pi-host Ready
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
             assert r.status == 200
             assert r.headers.get("Set-Cookie") is None
@@ -999,7 +962,6 @@ def check_roamd_spa_ws_wire_v6():
             assert '"pi.sign-in"' in html and "localStorage" in html, "missing pi.sign-in localStorage contract"
             assert 'addEventListener("pi-host"' in html and 'kind: "ready"' in html, "missing pi-host Ready handshake"
 
-        # 2. Single-use sign-in link redemption + 401 replay rejection
         link = sock_cmd(os.path.join(rdir, "server.sock"), "sign-in-link")
         tok = link["token"]
         req = urllib.request.Request(f"http://127.0.0.1:{port}/_pi-roam/signed-in", headers={"Authorization": f"Bearer {tok}"})
@@ -1012,7 +974,6 @@ def check_roamd_spa_ws_wire_v6():
         except urllib.error.HTTPError as e:
             assert e.code == 401, e.code
 
-        # 3. Live RFC 6455 WebSocket upgrade to /chord + exact Wire v6 Hello (no close 1002!)
         ws = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -1037,7 +998,6 @@ def check_roamd_spa_ws_wire_v6():
             hdr_text = hdr_buf.split(b"\r\n\r\n", 1)[0].decode("ascii")
             assert "101 " in hdr_text and expected_accept in hdr_text, hdr_text
 
-            # Send exact Wire v6 Hello (`00 06` + 16 raw UUID bytes)
             hello = wire_hello("99999999-2222-4333-8444-555555555555")
             assert hello[0] == 0x00 and hello[1] == 0x06
             ws.sendall(ws_encode_client_frame(2, hello))
@@ -1051,7 +1011,6 @@ def check_roamd_spa_ws_wire_v6():
 
 
 def check_pi_mcp_call_tool_policy_w01_p0():
-    # W01 P0 lock: mcp_call_tool MUST reject hidden servers, hidden tools, exact exclusions, and glob exclusions.
     scenarios = [
         ("hidden_srv", {"exposure": "hidden"}, []),
         ("hidden_tool", {"toolExposure": {"echo_tool": "hidden"}}, []),
@@ -1079,7 +1038,6 @@ def check_pi_mcp_call_tool_policy_w01_p0():
 
 
 def check_pi_global_settings_no_project_leak_w02_p0():
-    # W02 P0 lock: Ctrl+T in a trusted project directory MUST NOT copy project settings into global settings.json.
     import fcntl
     import pty
     import termios
@@ -1121,7 +1079,7 @@ def check_pi_global_settings_no_project_leak_w02_p0():
                 except OSError:
                     break
         drain(0.5)
-        os.write(m_fd, b"\x14")  # Ctrl+T
+        os.write(m_fd, CTRL_T)
         drain(0.5)
     finally:
         if proc.poll() is None:
@@ -1134,7 +1092,6 @@ def check_pi_global_settings_no_project_leak_w02_p0():
     assert saved_global.get("defaultModel") == "beta-two", f"Project defaultModel leaked globally: {saved_global}"
     assert saved_global.get("defaultTools") == ["read"], f"Project defaultTools leaked globally: {saved_global}"
 
-    # Verify clean sibling directory still uses beta-two and rejects write!
     MOCK_STATE.clear()
     p = subprocess.run(
         [PI_BIN, "--no-session", "-p", "TRIGGER_WRITE_TOOL"],

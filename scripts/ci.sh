@@ -40,8 +40,6 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# Detect whether this host has the full native toolchain + libs (e.g. CachyOS/Arch)
-# or needs to run inside scripts/dev-shell.sh (e.g. Ubuntu headless server).
 has_native_libs() {
     command -v blood >/dev/null 2>&1 \
         && command -v pkg-config >/dev/null 2>&1 \
@@ -61,7 +59,6 @@ fi
 
 START_MS="$(date +%s%3N)"
 
-# Step 0: Mechanical guardrails (<100ms, zero compiler cost, strict zero-stub mode).
 if [ -f "$ROOT/scripts/check-guardrails.py" ]; then
     python3 "$ROOT/scripts/check-guardrails.py" --strict
 fi
@@ -70,7 +67,6 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/blood"
 mkdir -p "$CACHE_DIR"
 DB_PATH="${BLOODPIE_CI_DB:-$CACHE_DIR/bloodpie-ci.k2}"
 
-# Compute target package list (changed + transitive dependents, or all).
 mapfile -t TARGET_PKGS < <(python3 - "$ROOT" "$MODE" "$BASE_REF" "$NO_GPU" <<'PY'
 import os, re, subprocess, sys
 
@@ -89,7 +85,6 @@ if mode == "all":
     print("\n".join(all_pkgs))
     sys.exit(0)
 
-# Collect changed files from base_ref..HEAD plus working tree + untracked files.
 changed = set()
 for cmd in [
     ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
@@ -104,12 +99,10 @@ for cmd in [
             if line:
                 changed.add(line)
 
-# Workspace-wide files trigger a full check.
 if any(f in ("workspace.blood", "scripts/compile-shaders.sh") for f in changed):
     print("\n".join(all_pkgs))
     sys.exit(0)
 
-# Map package name ("bloodpie.foo" / "foo") -> dir ("pkg/foo") and reverse deps.
 name_to_dir = {}
 deps_of = {}
 for p in all_pkgs:
@@ -137,7 +130,6 @@ for f in changed:
                 seeds.add(cand)
 
 if not seeds:
-    # No pkg/* changes (e.g. docs/scripts only) -> nothing heavy to rebuild.
     sys.exit(0)
 
 closure = set(seeds)
@@ -185,7 +177,6 @@ else
     T1="$(date +%s%3N)"
     echo "[ci] check: $((T1 - T0)) ms"
 
-    # Strict zero-warning lint gate across every target package.
     LINT_OUT="$(run_blood lint "${TARGET_PKGS[@]}" 2>&1)" || {
         echo "$LINT_OUT" >&2
         exit 1
