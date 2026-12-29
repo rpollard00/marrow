@@ -452,7 +452,7 @@ Exec=ribo %U
 Icon=ribo
 Terminal=false
 Categories=Development;IDE;
-StartupWMClass=ribo
+StartupWMClass=com.earendil.pi-roam
 EOF
 
 cat > "${SHARE_ICONS}/ribo.svg" <<'EOF'

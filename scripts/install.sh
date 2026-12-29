@@ -518,7 +518,7 @@ Exec=${appimage_dest} %U
 Icon=ribo
 Terminal=false
 Categories=Development;IDE;Utility;
-StartupWMClass=ribo
+StartupWMClass=com.earendil.pi-roam
 EOF
 
   write_shim() {
