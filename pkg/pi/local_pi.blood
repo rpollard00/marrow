@@ -1,13 +1,40 @@
-/// Local `pi-roam` daemon lifecycle: discovery (`pi-roam list --json` + XDG dir scan fallback),
+/// Local `roamd` / `pi-roam` daemon lifecycle: discovery (`roamd list --json` / `pi-roam list --json`
+/// + XDG dir scan fallback), `roamd` binary & `chord.sock` / `port.json` detection,
 /// login shell environment lookup, stale server PID detection (`/proc/<pid>/exe`),
 /// start/stop/restart runners, and the `LocalPiMachine` state machine.
 namespace bloodpie.pi
 
 pub const LOGIN_ENV_MARKER: str = "__PI_LOGIN_ENVIRONMENT__"
+pub const ROAMD_BIN_ENV: str = "BLOODPIE_ROAMD_BIN"
 pub const LOCAL_PI_START_TIMEOUT_NS: u64 = 60_000_000_000u64
 pub const LOCAL_PI_STOP_TIMEOUT_NS: u64 = 30_000_000_000u64
 pub const LOCAL_PI_LIST_TIMEOUT_NS: u64 = 10_000_000_000u64
 pub const LOGIN_ENV_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum DaemonKind {
+    Roamd
+    PiRoam
+}
+
+@derive(Eq, Show)
+pub struct ResolvedDaemonBin {
+    pub kind: DaemonKind
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct PortJsonInfo {
+    pub port: u16
+    pub pid: i64
+    pub host: str
+    pub origin: str
+    pub server_sock: Option<str>
+    pub chord_sock: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalPi {}
 
 @derive(Eq, Show)
 pub struct ListedLocalPi {
@@ -324,7 +351,195 @@ pub fn parse_roam_list_json(output: str) -> Vec<ListedLocalPi> fails { ListFailu
     out
 }
 
-/// Scans `$XDG_DATA_HOME/pi/pis/` as a fallback when `pi-roam list --json` is unavailable.
+/// Parses `roamd`'s `port.json` (`port`, `pid`, `host`, `origin`, `serverSock`, `chordSock`).
+pub fn parse_port_json(raw: str) -> PortJsonInfo fails { ListFailure } {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    let k = (try cur.kind()).ok() ?? fail .BadAnswer
+    if k != .Object { fail .BadAnswer }
+    let iter = cur
+    let port_opt: Option<u16> = .None
+    let pid_opt: Option<i64> = .None
+    let host_opt: Option<str> = .None
+    let origin_opt: Option<str> = .None
+    let server_sock: Option<str> = .None
+    let chord_sock: Option<str> = .None
+    while ((try iter.next_field()).ok() ?? fail .BadAnswer) is .Some(f) {
+        let key = f.key_str() ?? fail .BadAnswer
+        if key == "port" {
+            let vk = (try f.value.kind()).ok() ?? fail .BadAnswer
+            if vk != .Number { fail .BadAnswer }
+            let pv = (try f.value.as_i64()).ok() ?? fail .BadAnswer
+            if pv <= 0i64 || pv > 65_535i64 { fail .BadAnswer }
+            port_opt = .Some(pv.to_u16())
+        } else if key == "pid" {
+            let vk = (try f.value.kind()).ok() ?? fail .BadAnswer
+            if vk != .Number { fail .BadAnswer }
+            let pv = (try f.value.as_i64()).ok() ?? fail .BadAnswer
+            if pv <= 0i64 { fail .BadAnswer }
+            pid_opt = .Some(pv)
+        } else if key == "host" {
+            host_opt = bloodpie.core.decode_json_str(f.value).map { move d => d.text }
+        } else if key == "origin" {
+            origin_opt = bloodpie.core.decode_json_str(f.value).map { move d => d.text }
+        } else if key == "serverSock" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if ds.text.starts_with("/") && !ds.text.contains("\u{0}") {
+                    server_sock = .Some(ds.text)
+                }
+            }
+        } else if key == "chordSock" {
+            if bloodpie.core.decode_json_str(f.value) is .Some(ds) {
+                if ds.text.starts_with("/") && !ds.text.contains("\u{0}") {
+                    chord_sock = .Some(ds.text)
+                }
+            }
+        }
+    }
+    let port = port_opt ?? fail .BadAnswer
+    let pid = pid_opt ?? fail .BadAnswer
+    let host = host_opt ?? "127.0.0.1"
+    let origin = origin_opt ?? "http://$host:$port"
+    PortJsonInfo { port, pid, host, origin, server_sock, chord_sock }
+}
+
+/// Reads and parses `<dir>/port.json` written by native Blood `roamd`.
+pub fn LocalPi.read_port_json(dir: str) -> Option<PortJsonInfo> needs { std.sys.Fs } {
+    if dir.trim().is_empty() { return .None }
+    let clean = strip_trailing_slashes(dir)
+    let raw = (try std.sys.Fs.read_text("$clean/port.json")).ok() ?? return .None
+    (try parse_port_json(raw)).ok()
+}
+
+/// Detects `chord.sock` inside a Pi's data directory so `bloodpie` can take the native zero-WebKit
+/// `chord.sock` fast-path when talking to `roamd`.
+pub fn LocalPi.chord_sock_path(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.trim().is_empty() { return .None }
+    let clean = strip_trailing_slashes(dir)
+    let direct = "$clean/chord.sock"
+    if (try std.sys.Fs.exists(direct)).ok() ?? false {
+        return .Some(direct)
+    }
+    if LocalPi.read_port_json(clean) is .Some(info) {
+        if info.chord_sock is .Some(cs) {
+            if (try std.sys.Fs.exists(cs)).ok() ?? false {
+                return .Some(cs)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true when the Pi data directory exposes a live `chord.sock` socket.
+pub fn LocalPi.has_chord_sock(dir: str) -> bool needs { std.sys.Fs } {
+    LocalPi.chord_sock_path(dir).is_some()
+}
+
+priv fn is_file_bin_path(path: str) -> bool needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.contains("\u{0}") { return false }
+    if (try std.sys.Fs.stat(trimmed)) is .Ok(st) {
+        return st.kind == .File
+    }
+    false
+}
+
+priv fn lookup_env_pair(env_pairs: Option<Vec<(str, str)>>, key: str) -> Option<str> {
+    if env_pairs is .Some(pairs) {
+        for i in 0..pairs.len() {
+            if pairs[i].0 == key {
+                return .Some(pairs[i].1.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_in_path_env(path_env: Option<str>, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    let pv = path_env ?? return .None
+    let dirs = pv.split(":")
+    for i in 0..dirs.len() {
+        let d = dirs[i].trim()
+        if d.is_empty() { continue }
+        let cand = "${strip_trailing_slashes(d)}/$bin_name"
+        if is_file_bin_path(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Resolves the native Blood `roamd` binary using deterministic precedence:
+/// 1. `BLOODPIE_ROAMD_BIN` env override
+/// 2. Sibling `roamd` binary next to `self_exe` (`/proc/self/exe`)
+/// 3. `roamd` discovered on `PATH`
+pub fn resolve_roamd_bin_from(
+    roamd_env: Option<str>,
+    self_exe: Option<str>,
+    path_env: Option<str>
+) -> Option<str> needs { std.sys.Fs } {
+    if roamd_env is .Some(ev) {
+        let clean = ev.trim()
+        if is_file_bin_path(clean) {
+            return .Some(clean)
+        }
+    }
+    if self_exe is .Some(exe) {
+        if (try std.path.parent(exe)) is .Ok(dir) && !dir.is_empty() {
+            let sibling = "${strip_trailing_slashes(dir)}/roamd"
+            if is_file_bin_path(sibling) {
+                return .Some(sibling)
+            }
+        }
+    }
+    find_in_path_env(path_env, "roamd")
+}
+
+/// Resolves `roamd` using an optional environment pair list plus `/proc/self/exe`.
+pub fn resolve_roamd_bin(env_pairs: Option<Vec<(str, str)>>) -> Option<str> needs { std.sys.Fs } {
+    let roamd_env = lookup_env_pair(env_pairs, ROAMD_BIN_ENV)
+    let path_env = lookup_env_pair(env_pairs, "PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let self_exe = (try std.sys.Fs.read_link("/proc/self/exe")).ok()
+    resolve_roamd_bin_from(roamd_env, self_exe, .Some(path_env))
+}
+
+/// Resolves `roamd` using ambient `std.sys.Env` (`BLOODPIE_ROAMD_BIN`, `PATH`) and `/proc/self/exe`.
+pub fn resolve_roamd_bin_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let roamd_env = std.sys.Env.var(ROAMD_BIN_ENV)
+    let path_env = std.sys.Env.var("PATH")
+    let self_exe = (try std.sys.Fs.read_link("/proc/self/exe")).ok()
+    resolve_roamd_bin_from(roamd_env, self_exe, path_env)
+}
+
+/// Resolves the preferred local daemon binary (`roamd` if available, else upstream `pi-roam`).
+pub fn resolve_daemon_bin_from(
+    roamd_env: Option<str>,
+    self_exe: Option<str>,
+    path_env: Option<str>
+) -> ResolvedDaemonBin needs { std.sys.Fs } {
+    if resolve_roamd_bin_from(roamd_env, self_exe, path_env) is .Some(p) {
+        return ResolvedDaemonBin { kind: .Roamd, path: p }
+    }
+    if find_in_path_env(path_env, "pi-roam") is .Some(p) {
+        return ResolvedDaemonBin { kind: .PiRoam, path: p }
+    }
+    ResolvedDaemonBin { kind: .PiRoam, path: "pi-roam" }
+}
+
+/// Resolves the preferred local daemon binary using `env_pairs` and `/proc/self/exe`.
+pub fn resolve_daemon_bin(env_pairs: Option<Vec<(str, str)>>) -> ResolvedDaemonBin needs { std.sys.Fs } {
+    let roamd_env = lookup_env_pair(env_pairs, ROAMD_BIN_ENV)
+    let path_env = lookup_env_pair(env_pairs, "PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let self_exe = (try std.sys.Fs.read_link("/proc/self/exe")).ok()
+    resolve_daemon_bin_from(roamd_env, self_exe, .Some(path_env))
+}
+
+/// Builds arguments for native Blood `roamd <command> --dir <data_dir>`.
+pub fn build_roamd_args(data_dir: str, command: str) -> Vec<str> {
+    [command.clone(), "--dir", data_dir.clone()]
+}
+
+/// Scans `$XDG_DATA_HOME/pi/pis/` as a fallback when `roamd list --json` / `pi-roam list --json` is unavailable.
 pub fn scan_local_pi_dirs(xdg: XdgDirs) -> Vec<ListedLocalPi> needs { std.sys.Fs } {
     let root = "${xdg.data_home}/pi/pis"
     let entries = (try std.sys.Fs.list(root)).ok() ?? return []
@@ -335,8 +550,8 @@ pub fn scan_local_pi_dirs(xdg: XdgDirs) -> Vec<ListedLocalPi> needs { std.sys.Fs
         let dir = "$root/$name"
         let stat = (try std.sys.Fs.stat(dir)).ok() ?? continue
         if stat.kind != .Dir { continue }
-        let sock = "$dir/server.sock"
-        let has_sock = (try std.sys.Fs.exists(sock)).ok() ?? false
+        let has_sock = ((try std.sys.Fs.exists("$dir/server.sock")).ok() ?? false)
+            || ((try std.sys.Fs.exists("$dir/chord.sock")).ok() ?? false)
         let st = if has_sock { bloodpie.core.PiRunState.Unknown } else { bloodpie.core.PiRunState.Stopped }
         out.push(ListedLocalPi { name, state: st, data_dir: dir })
     }
@@ -355,10 +570,11 @@ pub fn format_env_entries(pairs: Vec<(str, str)>) -> Vec<str> {
     out
 }
 
-/// Discovers local Pis via `pi-roam list --json` using an optional login environment,
-/// falling back to XDG directory scan.
-pub fn discover_local_pis_with_env(xdg: XdgDirs, env_pairs: Option<Vec<(str, str)>>) -> Vec<ListedLocalPi> needs { std.sys.Process, std.sys.Fs } {
-    let cmd = std.sys.command("pi-roam")
+priv fn run_list_json_cmd(
+    bin: str,
+    env_pairs: Option<Vec<(str, str)>>
+) -> Option<Vec<ListedLocalPi>> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "list")
     std.sys.arg(mut cmd, "--json")
     std.sys.timeout(mut cmd, LOCAL_PI_LIST_TIMEOUT_NS)
@@ -371,8 +587,24 @@ pub fn discover_local_pis_with_env(xdg: XdgDirs, env_pairs: Option<Vec<(str, str
     let proc_out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if proc_out is .Some(out) {
         if (try parse_roam_list_json(out.stdout)) is .Ok(pis) {
-            return pis
+            return .Some(move pis)
         }
+    }
+    .None
+}
+
+/// Discovers local Pis via native `roamd list --json` (if installed) or upstream `pi-roam list --json`
+/// using an optional login environment, falling back to XDG directory scan.
+pub fn discover_local_pis_with_env(xdg: XdgDirs, env_pairs: Option<Vec<(str, str)>>) -> Vec<ListedLocalPi> needs { std.sys.Process, std.sys.Fs } {
+    if resolve_roamd_bin(env_pairs) is .Some(roamd_path) {
+        if run_list_json_cmd(roamd_path, env_pairs) is .Some(pis) {
+            if !pis.is_empty() {
+                return pis
+            }
+        }
+    }
+    if run_list_json_cmd("pi-roam", env_pairs) is .Some(pis) {
+        return pis
     }
     scan_local_pi_dirs(xdg)
 }
