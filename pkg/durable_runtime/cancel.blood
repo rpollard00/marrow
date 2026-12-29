@@ -1,0 +1,271 @@
+/// Bounded Cancel Escalation:
+/// `cancel_grace_ms` (cooperative cancel) -> `kill_process_group(SIGTERM)` ->
+/// `kill_grace_ms` -> `kill_process_group(SIGKILL)` -> detach + commit `.Aborted { forced: true }`.
+/// Guarantees `abort()` and `close()` always complete in bounded time.
+namespace bloodpie.durable_runtime
+
+@derive(Copy, Eq, Show)
+pub struct CancelPolicy {
+    pub cancel_grace_ms: u64
+    pub kill_grace_ms: u64
+    pub after_tool_timeout_ms: u64
+    pub poll_interval_ms: u64
+}
+
+pub fn CancelPolicy.default() -> CancelPolicy {
+    CancelPolicy {
+        cancel_grace_ms: 2000u64
+        kill_grace_ms: 1000u64
+        after_tool_timeout_ms: 5000u64
+        poll_interval_ms: 20u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CancelReport {
+    pub task_id: bloodpie.durable_core.TaskId
+    pub forced: bool
+    pub sent_sigterm: bool
+    pub sent_sigkill: bool
+    pub detached: bool
+    pub elapsed_ms: u64
+}
+
+/// Deterministic process simulator for testing all 3 cancel escalation paths
+/// (cooperative exit, SIGTERM exit, SIGTERM-ignoring -> SIGKILL + detach).
+@derive(Copy, Eq, Show)
+pub struct SimCancelTarget {
+    pub pid: u32
+    pub alive: bool
+    pub exit_after_cancel_ms: Option<u64>
+    pub ignores_sigterm: bool
+    pub exit_after_sigterm_ms: Option<u64>
+}
+
+priv fn plan_mark_cancelling(
+    move snap: bloodpie.durable_core.SnapshotView,
+    task_id: bloodpie.durable_core.TaskId,
+    now_ms: i64
+) -> Option<bloodpie.durable_core.CommitPlan> {
+    let plan = bloodpie.durable_core.plan_commit(move snap) { move rtx =>
+        let existing = rtx.get_task(task_id)
+        let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+        if existing is .Some(t) {
+            if !t.state.is_terminal() {
+                wtx.put_task(bloodpie.durable_core.TaskRecord {
+                    id: t.id
+                    conversation_id: t.conversation_id
+                    parent_task_id: t.parent_task_id
+                    kind: t.kind
+                    state: .Cancelling
+                    abort_requested: true
+                    background: t.background
+                    attempt: t.attempt
+                    max_attempts: t.max_attempts
+                    created_at_ms: t.created_at_ms
+                    updated_at_ms: now_ms
+                })
+            }
+        }
+        bloodpie.durable_core.WriteTx.finish(move wtx)
+    }
+    if plan.is_empty() { .None } else { .Some(plan) }
+}
+
+priv fn plan_commit_aborted(
+    move snap: bloodpie.durable_core.SnapshotView,
+    task_id: bloodpie.durable_core.TaskId,
+    forced: bool,
+    reason: str,
+    now_ms: i64
+) -> Option<bloodpie.durable_core.CommitPlan> {
+    let plan = bloodpie.durable_core.plan_commit(move snap) { move rtx =>
+        let existing = rtx.get_task(task_id)
+        let wtx = bloodpie.durable_core.ReadTx.into_write(move rtx)
+        if existing is .Some(t) {
+            if !t.state.is_terminal() {
+                wtx.put_task(bloodpie.durable_core.TaskRecord {
+                    id: t.id
+                    conversation_id: t.conversation_id
+                    parent_task_id: t.parent_task_id
+                    kind: t.kind
+                    state: .Terminal { outcome: .Aborted { forced, reason: reason.clone() } }
+                    abort_requested: true
+                    background: t.background
+                    attempt: t.attempt
+                    max_attempts: t.max_attempts
+                    created_at_ms: t.created_at_ms
+                    updated_at_ms: now_ms
+                })
+            }
+        }
+        bloodpie.durable_core.WriteTx.finish(move wtx)
+    }
+    if plan.is_empty() { .None } else { .Some(plan) }
+}
+
+/// Runs bounded cancel escalation against a real Linux process group using `bloodpie.pi_sys`
+/// (`kill_process_group(SIGTERM)` -> `kill_grace_ms` -> `kill_process_group(SIGKILL)` -> detach).
+pub fn escalate_cancel_live(
+    mut coord: CommitCoordinator,
+    task_id: bloodpie.durable_core.TaskId,
+    pgrp_opt: Option<u32>,
+    policy: CancelPolicy,
+    now_ms: i64
+) -> CancelReport
+    needs { bloodpie.durable_store.DurableStore, bloodpie.pi_sys.PiSysFfi, std.sys.Clock }
+    fails { RuntimeError }
+{
+    let snap0 = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail map_store_err(e)
+    }
+    if plan_mark_cancelling(move snap0, task_id, now_ms) is .Some(p0) {
+        let _ = coord.commit_one(p0, now_ms)?
+    }
+
+    let forced = false
+    let sent_sigterm = false
+    let sent_sigkill = false
+    let detached = false
+    let reason = "cancelled cooperatively"
+    let start_ns = std.sys.Clock.now()
+
+    if pgrp_opt is .Some(pgrp) {
+        // Phase 1: cooperative cancel grace window
+        let grace1_end = start_ns + policy.cancel_grace_ms * 1_000_000u64
+        while bloodpie.pi_sys.pid_is_alive(pgrp) && std.sys.Clock.now() < grace1_end {
+            let _ = std.sys.Clock.now()
+        }
+
+        // Phase 2: escalate to SIGTERM on process group
+        if bloodpie.pi_sys.pid_is_alive(pgrp) {
+            sent_sigterm = true
+            forced = true
+            reason = "terminated via SIGTERM"
+            let _ = (try bloodpie.pi_sys.kill_process_group(pgrp, bloodpie.pi_sys.SIGTERM)).ok()
+            let grace2_end = std.sys.Clock.now() + policy.kill_grace_ms * 1_000_000u64
+            while bloodpie.pi_sys.pid_is_alive(pgrp) && std.sys.Clock.now() < grace2_end {
+                let _ = std.sys.Clock.now()
+            }
+        }
+
+        // Phase 3: escalate to SIGKILL + detach
+        if bloodpie.pi_sys.pid_is_alive(pgrp) {
+            sent_sigkill = true
+            forced = true
+            detached = true
+            reason = "killed via SIGKILL and detached"
+            let _ = (try bloodpie.pi_sys.kill_process_group(pgrp, bloodpie.pi_sys.SIGKILL)).ok()
+        }
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    let final_ms = now_ms + elapsed_ms.to_i64()
+    let snap1 = match try bloodpie.durable_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail map_store_err(e)
+    }
+    if plan_commit_aborted(move snap1, task_id, forced, reason, final_ms) is .Some(p1) {
+        let _ = coord.commit_one(p1, final_ms)?
+    }
+
+    CancelReport {
+        task_id
+        forced
+        sent_sigterm
+        sent_sigkill
+        detached
+        elapsed_ms
+    }
+}
+
+/// Deterministic VM-safe bounded cancel escalation over `MemoryStoreState` + `SimCancelTarget`.
+pub fn escalate_cancel_sim(
+    mut coord: CommitCoordinator,
+    mut store: bloodpie.durable_store.MemoryStoreState,
+    mut fault: bloodpie.durable_store.FaultState,
+    task_id: bloodpie.durable_core.TaskId,
+    mut target: SimCancelTarget,
+    policy: CancelPolicy,
+    now_ms: i64
+) -> CancelReport fails { RuntimeError } {
+    let snap0 = store.snapshot()
+    if plan_mark_cancelling(move snap0, task_id, now_ms) is .Some(p0) {
+        coord.enqueue(p0)?
+        let _ = coord.flush_batch_vm(mut store, mut fault, now_ms)?
+    }
+
+    let elapsed_ms: u64 = 0u64
+    let forced = false
+    let sent_sigterm = false
+    let sent_sigkill = false
+    let detached = false
+    let reason = "cancelled cooperatively"
+
+    // Phase 1: cooperative grace
+    if target.alive {
+        match target.exit_after_cancel_ms {
+            .Some(d) => {
+                if d <= policy.cancel_grace_ms {
+                    elapsed_ms += d
+                    target.alive = false
+                } else {
+                    elapsed_ms += policy.cancel_grace_ms
+                }
+            }
+            .None => {
+                elapsed_ms += policy.cancel_grace_ms
+            }
+        }
+    }
+
+    // Phase 2: SIGTERM + kill_grace_ms
+    if target.alive {
+        sent_sigterm = true
+        forced = true
+        reason = "terminated via SIGTERM"
+        if !target.ignores_sigterm {
+            match target.exit_after_sigterm_ms {
+                .Some(d) => {
+                    if d <= policy.kill_grace_ms {
+                        elapsed_ms += d
+                        target.alive = false
+                    } else {
+                        elapsed_ms += policy.kill_grace_ms
+                    }
+                }
+                .None => {
+                    elapsed_ms += policy.kill_grace_ms
+                }
+            }
+        } else {
+            elapsed_ms += policy.kill_grace_ms
+        }
+    }
+
+    // Phase 3: SIGKILL + detach
+    if target.alive {
+        sent_sigkill = true
+        forced = true
+        detached = true
+        reason = "killed via SIGKILL and detached"
+        target.alive = false
+    }
+
+    let final_ms = now_ms + elapsed_ms.to_i64()
+    let snap1 = store.snapshot()
+    if plan_commit_aborted(move snap1, task_id, forced, reason, final_ms) is .Some(p1) {
+        coord.enqueue(p1)?
+        let _ = coord.flush_batch_vm(mut store, mut fault, final_ms)?
+    }
+
+    CancelReport {
+        task_id
+        forced
+        sent_sigterm
+        sent_sigkill
+        detached
+        elapsed_ms
+    }
+}
