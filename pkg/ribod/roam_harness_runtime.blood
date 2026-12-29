@@ -1,0 +1,740 @@
+/// Pure-Blood port of `apps/roam/plugins/harness/runtime.ts` and `pair.ts`:
+/// Durable open/resume/close lifecycle, permanent `closing` latch, `READY_MS` readiness
+/// bound (holding -> parts -> settings loop with re-check on change), `WorkerBusy` accounting
+/// across active runs and armed sleeps, reserved entry kinds, mention expansion deadline and
+/// image fitting, tool gating (`beforeTool` / `afterTool` / parked gate wake), `AppliedHolding`
+/// pair transitions across hand-over (`LOADING_MS`), restart model/compaction/sleep recovery,
+/// and caller cancellation semantics
+/// (parity with upstream `apps/roam/plugins/harness/test/runtime.test.ts`).
+namespace marrow.ribod
+
+pub const HARNESS_READY_MS: u64 = 10_000u64
+pub const HARNESS_LOADING_MS: u64 = 5_000u64
+pub const HARNESS_CLIENT_IDENTITY: str = "pi-roam"
+pub const HARNESS_STORAGE_OWNER: str = "pi.harness.durable"
+pub const HARNESS_INPUT_ENTRY: str = "pi.harness.input"
+
+@derive(Eq, Show)
+pub enum HarnessError {
+    Ended
+    Ending
+    NoSettings
+    InvalidArgs { message: str }
+    Forbidden { message: str }
+    NotReady { waiting: str }
+    NoConversation { key: str }
+    Cancelled
+}
+
+@derive(Eq, Show)
+pub enum GateDecision {
+    Allow
+    Park { gate_id: str }
+    Block { reason: str }
+    ToolUnavailable
+}
+
+@derive(Eq, Show)
+pub enum ParkedWakeOutcome {
+    Run
+    StillParked
+    ToolUnavailable
+}
+
+@derive(Eq, Show)
+pub enum MentionBlockKind {
+    Text { text: str }
+    Image { id: str, width: u64, height: u64, bytes: u64 }
+}
+
+@derive(Eq, Show)
+pub struct ImageLimitSpec {
+    pub max_width: u64 = 1024u64
+    pub max_height: u64 = 1024u64
+    pub max_bytes: u64 = 1_048_576u64
+    pub can_fit: bool = true
+}
+
+@derive(Eq, Show)
+pub struct FittedMentionResult {
+    pub blocks: Vec<MentionBlockKind> = []
+    pub notes: Vec<str> = []
+    pub changed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HarnessModelRef {
+    pub provider: str
+    pub model_id: str
+}
+
+@derive(Eq, Show)
+pub struct HarnessRunSettings {
+    pub default_model: Option<HarnessModelRef> = .None
+    pub thinking_level: str = "medium"
+    pub codemode_on: bool = false
+    pub max_output_tokens: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct HarnessConversationState {
+    pub key: str
+    pub is_main: bool = false
+    pub model: Option<HarnessModelRef> = .None
+    pub thinking_level: Option<str> = .None
+    pub location: Option<str> = .None
+    pub compaction_cleared: bool = false
+    pub allowlist: Option<Vec<str>> = .None
+    pub active_run: bool = false
+    pub queued_inputs: Vec<str> = []
+    pub held_gates: Vec<str> = []
+    pub offered_tools: Vec<str> = []
+    pub last_user_agent: str = ""
+}
+
+@derive(Eq, Show)
+pub struct HarnessSubmitDraft {
+    pub conversation_key: Option<str> = .None
+    pub text: str
+    pub request_id: str
+    pub author: str
+    pub when_busy: str = "steer"
+    pub entry_kind: Option<str> = .None
+    pub mention_blocks: Vec<MentionBlockKind> = []
+    pub expanded_text: Option<str> = .None
+    pub cancelled: bool = false
+    pub deadline_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct HarnessSubmitOutcome {
+    pub submission_id: str
+    pub conversation_key: str
+    pub placed_text: str
+    pub fitted_blocks: Vec<MentionBlockKind>
+    pub notes: Vec<str>
+    pub deadline_ms: u64
+    pub user_agent_suffix: str
+}
+
+@derive(Eq, Show)
+pub struct ParkedToolCall {
+    pub call_id: str
+    pub tool_name: str
+    pub gate_id: str
+    pub conversation_key: str
+}
+
+@derive(Eq, Show)
+pub struct HarnessHoldingRef {
+    pub id: u64
+    pub here_state: PairState
+    pub agent_state: PairState
+    pub codemode_on: bool = false
+}
+
+/// Pair state matching upstream `pairState({ here, agent })`.
+pub fn harness_pair_state(here_state: PairState, agent_state: PairState) -> PairState {
+    if here_state == .Live && agent_state == .Live {
+        return .Live
+    }
+    let here_usable = here_state == .Live || here_state == .Loading
+    let agent_usable = agent_state == .Live || agent_state == .Loading
+    if here_usable && agent_usable {
+        return .Loading
+    }
+    .Gone
+}
+
+/// Entry kinds forbidden on drawn inputs (Durable's own plus `pi.harness.input`).
+pub fn is_reserved_entry_kind(kind: str) -> bool {
+    kind == HARNESS_INPUT_ENTRY
+        || kind == "user"
+        || kind == "assistant"
+        || kind == "tool_result"
+        || kind == "compaction"
+        || kind == "reset"
+        || kind == "system"
+}
+
+/// Fits mention expansion blocks to the target model's image limits.
+/// Images that exceed limits are resized when `can_fit` is true, or omitted with a note.
+pub fn fit_mention_images(blocks: [MentionBlockKind], limits: ImageLimitSpec) -> FittedMentionResult {
+    let out: Vec<MentionBlockKind> = []
+    let notes: Vec<str> = []
+    let changed = false
+    for i in 0..blocks.len() {
+        match blocks[i].clone() {
+            .Text { text } => out.push(.Text { text: text }),
+            .Image { id, width, height, bytes } => {
+                let over = width > limits.max_width || height > limits.max_height || bytes > limits.max_bytes
+                if !over {
+                    out.push(.Image { id: id, width: width, height: height, bytes: bytes })
+                } else if !limits.can_fit {
+                    changed = true
+                    let note = "Image $id omitted: exceeds model limits."
+                    notes.push(note.clone())
+                    out.push(.Text { text: note })
+                } else {
+                    changed = true
+                    let nw = if width > limits.max_width { limits.max_width } else { width }
+                    let nh = if height > limits.max_height { limits.max_height } else { height }
+                    let nb = if bytes > limits.max_bytes { limits.max_bytes } else { bytes }
+                    out.push(.Image { id: id.clone(), width: nw, height: nh, bytes: nb })
+                    let note = "Image $id resized to ${nw}x${nh}."
+                    notes.push(note.clone())
+                    out.push(.Text { text: note })
+                }
+            }
+        }
+    }
+    FittedMentionResult { blocks: out, notes: notes, changed: changed }
+}
+
+/// Tracks `AppliedHolding` transitions across hand-over reloads (`LOADING_MS`).
+pub struct AppliedHoldingModel {
+    pub applied: Option<HarnessHoldingRef> = .None
+    pub loading_since_ms: Option<u64> = .None
+    pub loading_ms: u64 = HARNESS_LOADING_MS
+    pub closed: bool = false
+    pub released_watch_count: u64 = 0u64
+}
+
+pub fn AppliedHoldingModel.new(loading_ms: u64) -> AppliedHoldingModel {
+    AppliedHoldingModel { loading_ms: loading_ms }
+}
+
+pub fn AppliedHoldingModel.choose(
+    mut m: AppliedHoldingModel,
+    published: Option<HarnessHoldingRef>,
+    now_ms: u64,
+) -> Option<HarnessHoldingRef> {
+    if m.closed {
+        return .None
+    }
+    if published is .Some(pub_h) {
+        if harness_pair_state(pub_h.here_state.clone(), pub_h.agent_state.clone()) == .Live {
+            if m.applied.clone() is .Some(old) {
+                if old.id != pub_h.id {
+                    m.released_watch_count += 1u64
+                }
+            }
+            m.applied = .Some(pub_h.clone())
+            m.loading_since_ms = .None
+            return .Some(pub_h)
+        }
+    }
+    let .Some(cur) = m.applied.clone() else {
+        return .None
+    }
+    let state = harness_pair_state(cur.here_state.clone(), cur.agent_state.clone())
+    if state == .Live {
+        m.loading_since_ms = .None
+        return .Some(cur)
+    }
+    if state == .Gone {
+        m.applied = .None
+        m.loading_since_ms = .None
+        m.released_watch_count += 1u64
+        return .None
+    }
+    let since = match m.loading_since_ms {
+        .Some(t) => t,
+        .None => {
+            m.loading_since_ms = .Some(now_ms)
+            now_ms
+        }
+    }
+    if now_ms >= since && now_ms - since >= m.loading_ms {
+        m.applied = .None
+        m.loading_since_ms = .None
+        m.released_watch_count += 1u64
+        return .None
+    }
+    .Some(cur)
+}
+
+pub fn AppliedHoldingModel.update_applied_pair(
+    mut m: AppliedHoldingModel,
+    here_state: PairState,
+    agent_state: PairState,
+    now_ms: u64,
+) -> Option<HarnessHoldingRef> {
+    if m.applied.clone() is .Some(cur) {
+        m.applied = .Some(HarnessHoldingRef {
+            id: cur.id,
+            here_state: here_state.clone(),
+            agent_state: agent_state.clone(),
+            codemode_on: cur.codemode_on,
+        })
+    }
+    m.choose(.None, now_ms)
+}
+
+pub fn AppliedHoldingModel.close(mut m: AppliedHoldingModel) -> () {
+    if m.applied.is_some() {
+        m.released_watch_count += 1u64
+    }
+    m.applied = .None
+    m.loading_since_ms = .None
+    m.closed = true
+}
+
+/// Complete state machine for `apps/roam/plugins/harness/runtime.ts`.
+pub struct HarnessRuntimeModel {
+    pub session_id: str
+    pub durable_open: bool = false
+    pub durable_closed: bool = false
+    pub closing: bool = false
+    pub ended: bool = false
+    pub resumed: bool = false
+    pub active: bool = false
+    pub wake_at_ms: Option<u64> = .None
+    pub worker_stopped: bool = false
+    pub settings_known: bool = false
+    pub has_session_settings: bool = true
+    pub settings_version: u64 = 0u64
+    pub settings_applied_version: u64 = 0u64
+    pub main_conversation: str = "root"
+    pub run_settings: HarnessRunSettings = HarnessRunSettings {}
+    pub holding_published: bool = false
+    pub applied_holding: AppliedHoldingModel = AppliedHoldingModel.new(HARNESS_LOADING_MS)
+    pub parts_generation: u64 = 0u64
+    pub parts_ready_generation: u64 = 0u64
+    pub parts_closed: bool = false
+    pub effects_started: u64 = 0u64
+    pub effects_stopped: u64 = 0u64
+    pub always_installed: Vec<str> = []
+    pub held_kinds: Vec<str> = []
+    pub held_objects_released: u64 = 0u64
+    pub conversations: Map<str, HarnessConversationState> = Map.new()
+    pub parked_calls: Vec<ParkedToolCall> = []
+    pub reports: Vec<str> = []
+    pub late_hooks_dispatched: Vec<str> = []
+    pub submit_seq: u64 = 0u64
+    pub model_providers: Vec<str> = []
+    pub pending_provider_wait: bool = false
+    pub ready_rounds: u64 = 0u64
+    pub due_sleep_fired: bool = false
+}
+
+pub fn HarnessRuntimeModel.new(session_id: str) -> HarnessRuntimeModel {
+    let convs: Map<str, HarnessConversationState> = Map.new()
+    convs.insert("root", HarnessConversationState { key: "root", is_main: true })
+    HarnessRuntimeModel {
+        session_id: session_id.clone(),
+        conversations: convs,
+    }
+}
+
+pub fn HarnessRuntimeModel.is_over(m: HarnessRuntimeModel) -> bool {
+    m.closing || m.ended
+}
+
+pub fn HarnessRuntimeModel.worker_busy(m: HarnessRuntimeModel) -> u64 {
+    if m.active || m.wake_at_ms.is_some() {
+        return 1u64
+    }
+    0u64
+}
+
+pub fn HarnessRuntimeModel.open(mut m: HarnessRuntimeModel) -> () fails { HarnessError } {
+    if m.closing {
+        fail .Ending
+    }
+    if m.ended {
+        m.closing = true
+        m.durable_closed = true
+        m.worker_stopped = true
+        fail .Ending
+    }
+    m.durable_open = true
+    m.durable_closed = false
+    if !m.conversations.contains("root") {
+        m.conversations.insert("root", HarnessConversationState { key: "root", is_main: true })
+    }
+}
+
+pub fn HarnessRuntimeModel.end_work(mut m: HarnessRuntimeModel) -> () {
+    m.ended = true
+    m.closing = true
+    if m.durable_open && !m.durable_closed {
+        m.durable_closed = true
+    }
+    m.applied_holding.close()
+    if !m.parts_closed {
+        m.parts_closed = true
+        m.effects_stopped = m.effects_started
+    }
+    m.wake_at_ms = .None
+    m.worker_stopped = true
+    m.held_objects_released += m.held_kinds.len()
+    m.held_kinds.clear()
+}
+
+/// Restoring settings clears `ended`, NOT the permanent worker `closing` latch.
+pub fn HarnessRuntimeModel.restore_settings(mut m: HarnessRuntimeModel) -> () {
+    m.ended = false
+    m.settings_version += 1u64
+}
+
+pub fn HarnessRuntimeModel.try_stop_idle(mut m: HarnessRuntimeModel) -> bool {
+    if m.closing || m.active || m.wake_at_ms.is_some() {
+        return false
+    }
+    m.worker_stopped = true
+    m.durable_closed = true
+    true
+}
+
+pub fn HarnessRuntimeModel.publish_holding(
+    mut m: HarnessRuntimeModel,
+    h: HarnessHoldingRef,
+    now_ms: u64,
+) -> Option<HarnessHoldingRef> {
+    if m.is_over() {
+        return .None
+    }
+    m.holding_published = true
+    m.parts_generation += 1u64
+    let chosen = m.applied_holding.choose(.Some(h.clone()), now_ms)
+    if chosen.is_some() {
+        m.effects_started += 1u64
+    }
+    chosen
+}
+
+pub fn HarnessRuntimeModel.withdraw_holding(mut m: HarnessRuntimeModel) -> () {
+    m.held_objects_released += m.held_kinds.len()
+    m.held_kinds.clear()
+    m.applied_holding.applied = .None
+    m.applied_holding.loading_since_ms = .None
+    m.applied_holding.released_watch_count += 1u64
+    m.parts_generation += 1u64
+}
+
+pub fn HarnessRuntimeModel.add_model_provider(mut m: HarnessRuntimeModel, provider: str) -> () {
+    if !m.model_providers.contains(provider) {
+        m.model_providers.push(provider.clone())
+    }
+    m.parts_generation += 1u64
+    m.pending_provider_wait = true
+}
+
+pub fn HarnessRuntimeModel.set_always_installed(mut m: HarnessRuntimeModel, names: [str]) -> () {
+    if m.is_over() {
+        return
+    }
+    let next: Vec<str> = []
+    for i in 0..names.len() {
+        next.push(names[i].clone())
+    }
+    m.always_installed = next
+}
+
+pub fn HarnessRuntimeModel.dispatch_late_hook(mut m: HarnessRuntimeModel, hook_name: str) -> () {
+    if m.is_over() {
+        return
+    }
+    m.late_hooks_dispatched.push(hook_name.clone())
+}
+
+pub fn HarnessRuntimeModel.apply_part_ready(mut m: HarnessRuntimeModel) -> () {
+    m.parts_ready_generation = m.parts_generation
+    m.pending_provider_wait = false
+}
+
+pub fn HarnessRuntimeModel.apply_settings(mut m: HarnessRuntimeModel, model: Option<HarnessModelRef>) -> () {
+    m.settings_known = true
+    m.settings_version += 1u64
+    if model is .Some(mod_ref) {
+        m.run_settings.default_model = .Some(mod_ref.clone())
+        if m.conversations.lookup(m.main_conversation.clone()) is .Some(conv) {
+            let updated = conv
+            updated.model = .Some(mod_ref.clone())
+            m.conversations.insert(m.main_conversation.clone(), updated)
+        }
+    }
+    m.settings_applied_version = m.settings_version
+}
+
+/// Runs the bounded `READY_MS` loop: holding -> parts ready -> settings applied,
+/// looping if `parts_generation` or `settings_version` changes during either wait.
+pub fn HarnessRuntimeModel.await_ready(
+    mut m: HarnessRuntimeModel,
+    now_ms: u64,
+    start_ms: u64,
+    caller_cancelled: bool,
+) -> () fails { HarnessError } {
+    if caller_cancelled {
+        fail .Cancelled
+    }
+    if m.is_over() {
+        fail .Ended
+    }
+    if now_ms >= start_ms && now_ms - start_ms >= HARNESS_READY_MS {
+        let waiting = if !m.holding_published {
+            "the holding"
+        } else if m.parts_ready_generation != m.parts_generation {
+            "the parts"
+        } else {
+            "the settings"
+        }
+        m.reports.push("pi-roam harness: ${m.session_id}: $waiting not ready in ${HARNESS_READY_MS} ms")
+        return
+    }
+    if m.has_session_settings && !m.holding_published {
+        fail .NotReady { waiting: "the holding" }
+    }
+    loop (rounds: u64 = 0u64) {
+        if rounds >= 8u64 {
+            m.reports.push("pi-roam harness: ${m.session_id}: ready loop exceeded bound")
+            return
+        }
+        m.ready_rounds += 1u64
+        let gen = m.parts_generation
+        let ver = m.settings_version
+        if m.parts_ready_generation != m.parts_generation {
+            m.parts_ready_generation = m.parts_generation
+            m.pending_provider_wait = false
+        }
+        if m.settings_applied_version != m.settings_version {
+            m.settings_applied_version = m.settings_version
+        }
+        if m.parts_generation == gen && m.settings_version == ver {
+            break
+        }
+        continue(rounds + 1u64)
+    }
+}
+
+pub fn HarnessRuntimeModel.on_live(mut m: HarnessRuntimeModel, now_ms: u64, start_ms: u64) -> bool {
+    if m.is_over() {
+        return false
+    }
+    let ready_res = try m.await_ready(now_ms, start_ms, false)
+    if ready_res.is_err() {
+        return false
+    }
+    if m.is_over() {
+        return false
+    }
+    m.resumed = true
+    if m.wake_at_ms is .Some(wake) {
+        if now_ms >= wake {
+            m.due_sleep_fired = true
+            m.wake_at_ms = .None
+        }
+    }
+    true
+}
+
+pub fn HarnessRuntimeModel.set_sleep(mut m: HarnessRuntimeModel, wake_at_ms: u64) -> () {
+    if m.is_over() {
+        return
+    }
+    m.wake_at_ms = .Some(wake_at_ms)
+}
+
+pub fn HarnessRuntimeModel.fire_sleep_if_due(mut m: HarnessRuntimeModel, now_ms: u64) -> bool {
+    if !m.resumed || m.is_over() {
+        return false
+    }
+    let .Some(wake) = m.wake_at_ms else {
+        return false
+    }
+    if now_ms >= wake {
+        m.wake_at_ms = .None
+        m.due_sleep_fired = true
+        return true
+    }
+    false
+}
+
+pub fn HarnessRuntimeModel.restart_recover_conversation(
+    mut m: HarnessRuntimeModel,
+    key: str,
+    model_changed_while_down: Option<HarnessModelRef>,
+    compaction_cleared: bool,
+) -> () {
+    let conv = match m.conversations.lookup(key.clone()) {
+        .Some(c) => c,
+        .None => HarnessConversationState { key: key.clone() },
+    }
+    if model_changed_while_down is .Some(next_mod) {
+        conv.model = .Some(next_mod.clone())
+    }
+    if compaction_cleared {
+        conv.compaction_cleared = true
+        conv.model = m.run_settings.default_model.clone()
+        conv.thinking_level = .Some(m.run_settings.thinking_level.clone())
+    }
+    conv.last_user_agent = HARNESS_CLIENT_IDENTITY
+    m.conversations.insert(key.clone(), conv)
+    m.closing = false
+    m.worker_stopped = false
+    m.durable_closed = false
+    m.durable_open = true
+}
+
+pub fn HarnessRuntimeModel.submit(
+    mut m: HarnessRuntimeModel,
+    draft: HarnessSubmitDraft,
+    now_ms: u64,
+    limits: ImageLimitSpec,
+    lookup_ended_after: bool,
+) -> HarnessSubmitOutcome fails { HarnessError } {
+    if draft.cancelled {
+        fail .Cancelled
+    }
+    if draft.entry_kind is .Some(ek) {
+        if is_reserved_entry_kind(ek) {
+            fail .InvalidArgs { message: "harness: $ek is an entry kind the transcript draws itself" }
+        }
+    }
+    let deadline = if draft.deadline_ms > 0u64 { draft.deadline_ms } else { now_ms + HARNESS_READY_MS }
+    m.await_ready(now_ms, now_ms, draft.cancelled)?
+    if m.is_over() {
+        fail .Forbidden { message: "harness: this session's work ended" }
+    }
+    if draft.cancelled {
+        fail .Cancelled
+    }
+    let placed_text = match draft.expanded_text {
+        .Some(t) => t,
+        .None => draft.text.clone(),
+    }
+    if m.is_over() {
+        fail .Forbidden { message: "harness: this session's work ended" }
+    }
+    if !m.has_session_settings && draft.conversation_key.is_none() {
+        fail .InvalidArgs { message: "harness: no session's settings here: a send needs its conversation" }
+    }
+    if !m.settings_known && m.has_session_settings && m.ended {
+        fail .Forbidden { message: "harness: this session's work ended" }
+    }
+    let key = match draft.conversation_key.clone() {
+        .Some(k) => k,
+        .None => m.main_conversation.clone(),
+    }
+    if lookup_ended_after {
+        m.ended = true
+        m.closing = true
+    }
+    if m.is_over() {
+        fail .Forbidden { message: "harness: this session's work ended" }
+    }
+    let .Some(conv) = m.conversations.lookup(key.clone()) else {
+        fail .NoConversation { key: key.clone() }
+    }
+    let fitted = fit_mention_images(draft.mention_blocks.view_of(), limits)
+    if m.is_over() {
+        fail .Forbidden { message: "harness: this session's work ended" }
+    }
+    m.submit_seq += 1u64
+    let sub_id = "sub-${m.submit_seq}"
+    conv.queued_inputs.push(sub_id.clone())
+    conv.last_user_agent = HARNESS_CLIENT_IDENTITY
+    m.conversations.insert(key.clone(), conv)
+    HarnessSubmitOutcome {
+        submission_id: sub_id,
+        conversation_key: key,
+        placed_text: placed_text.clone(),
+        fitted_blocks: fitted.blocks,
+        notes: fitted.notes,
+        deadline_ms: deadline,
+        user_agent_suffix: HARNESS_CLIENT_IDENTITY,
+    }
+}
+
+pub fn HarnessRuntimeModel.evaluate_before_tool(
+    mut m: HarnessRuntimeModel,
+    conversation_key: str,
+    call_id: str,
+    tool_name: str,
+    gate_id: Option<str>,
+    hook_threw: bool,
+    kind_name: str,
+) -> GateDecision {
+    if hook_threw {
+        m.reports.push("beforeTool threw in $kind_name")
+        return .Block { reason: "beforeTool threw in $kind_name" }
+    }
+    let .Some(conv) = m.conversations.lookup(conversation_key.clone()) else {
+        return .ToolUnavailable
+    }
+    if gate_id is .Some(gid) {
+        if conv.held_gates.contains(gid) {
+            m.parked_calls.push(ParkedToolCall {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                gate_id: gid.clone(),
+                conversation_key: conversation_key.clone(),
+            })
+            return .Park { gate_id: gid.clone() }
+        }
+    }
+    if !conv.offered_tools.contains(tool_name) {
+        return .ToolUnavailable
+    }
+    .Allow
+}
+
+pub fn HarnessRuntimeModel.evaluate_after_tool(
+    mut m: HarnessRuntimeModel,
+    kind_name: str,
+    hook_threw: bool,
+    error_message: str,
+) -> bool {
+    if hook_threw {
+        m.reports.push("afterTool threw in $kind_name: $error_message")
+    }
+    true
+}
+
+pub fn HarnessRuntimeModel.release_gate(
+    mut m: HarnessRuntimeModel,
+    conversation_key: str,
+    gate_id: str,
+    also_remove_tool: Option<str>,
+) -> Vec<ParkedWakeOutcome> {
+    if m.conversations.lookup(conversation_key.clone()) is .Some(conv) {
+        let next_gates: Vec<str> = []
+        for i in 0..conv.held_gates.len() {
+            if conv.held_gates[i] != gate_id {
+                next_gates.push(conv.held_gates[i].clone())
+            }
+        }
+        conv.held_gates = next_gates
+        if also_remove_tool is .Some(rem_tool) {
+            let next_tools: Vec<str> = []
+            for i in 0..conv.offered_tools.len() {
+                if conv.offered_tools[i] != rem_tool {
+                    next_tools.push(conv.offered_tools[i].clone())
+                }
+            }
+            conv.offered_tools = next_tools
+        }
+        m.conversations.insert(conversation_key.clone(), conv)
+    }
+    let conv_offered: Vec<str> = match m.conversations.lookup(conversation_key.clone()) {
+        .Some(c) => c.offered_tools.clone(),
+        .None => [],
+    }
+    let outcomes: Vec<ParkedWakeOutcome> = []
+    let remaining: Vec<ParkedToolCall> = []
+    for i in 0..m.parked_calls.len() {
+        let call = m.parked_calls[i].clone()
+        if call.conversation_key != conversation_key || call.gate_id != gate_id {
+            remaining.push(call)
+            continue
+        }
+        if conv_offered.contains(call.tool_name) {
+            outcomes.push(.Run)
+        } else {
+            outcomes.push(.ToolUnavailable)
+        }
+    }
+    m.parked_calls = remaining
+    outcomes
+}

@@ -1,0 +1,504 @@
+/// Pure-Blood port of `apps/roam/plugins/subagents/{worker,agents,names,orphans,outcome,tasks,tool-gate}.ts`:
+/// subagent tool naming and `"main"` reservation, run ordering (`byWork`) and status grouping (`groupOf`),
+/// settled outcome extraction (`outcomeOf` / `ended` / `runFailureOf` input isolation),
+/// carrier task state machine (`setup` -> `deliver` -> `settled` -> `ask` -> `archive` -> `done`),
+/// `DeliveredDoc` per-sender deduplication of answers and `StopsDoc` counts, `Quiet` signal silencing
+/// only aborts, one-shot `reply` retry and unconditional archiving, missing-model unsent reporting,
+/// archived sender transcript delivery, `gatedTool` live/loading/refusal checks, orphan anchor cleanup,
+/// and synchronous restore clearing in `SubagentStopTracker`
+/// (parity with upstream `apps/roam/plugins/subagents/test/worker.test.ts`).
+namespace marrow.ribod
+
+pub const SUBAGENTS_NAMESPACE: str = "pi__subagents__tools"
+pub const SUBAGENT_MAIN_NAME: str = "main"
+pub const SUBAGENT_REPLY_TOOL: str = "reply"
+pub const SUBAGENT_QUIET_KEY: str = "quiet"
+pub const SUBAGENT_ASK_REPLY: str = "Call the reply tool with your result; your answer must be its arguments."
+pub const SUBAGENT_NO_CLOSING: str = "It left no closing message."
+pub const SUBAGENT_STOPPED_TEXT: str = "The user stopped this subagent."
+pub const SUBAGENT_NO_TIME: i64 = 0
+
+pub fn subagent_tool_name(action: str) -> str {
+    "${SUBAGENTS_NAMESPACE}__${action}"
+}
+
+/// `"main"` is reserved for the main agent and cannot be registered by a subagent.
+pub fn is_valid_subagent_name(name: str) -> bool {
+    let trimmed = name.trim()
+    trimmed.len() > 0u64 && trimmed != SUBAGENT_MAIN_NAME
+}
+
+pub fn subagent_can_spawn(caller_is_subagent: bool) -> bool {
+    !caller_is_subagent
+}
+
+pub fn subagent_send_allows_once() -> bool {
+    false
+}
+
+pub fn subagent_can_wait_for(caller_conv: str, target_conv: str) -> bool {
+    caller_conv != target_conv
+}
+
+@derive(Eq, Show)
+pub enum SubagentRunKind {
+    Busy
+    Failed
+    Stopped
+    Idle
+}
+
+@derive(Eq, Show)
+pub enum SubagentGroup {
+    Failed
+    Running
+    Done
+}
+
+@derive(Eq, Show)
+pub struct SubagentRowInfo {
+    pub conversation: str
+    pub name: str
+    pub run_kind: SubagentRunKind
+    pub last_activity_at: i64 = 0
+}
+
+pub fn subagent_group_of(run_kind: SubagentRunKind, last_activity_at: i64) -> SubagentGroup {
+    match run_kind {
+        .Failed => .Failed,
+        .Busy => .Running,
+        .Stopped => .Done,
+        .Idle => if last_activity_at == SUBAGENT_NO_TIME { .Running } else { .Done },
+    }
+}
+
+/// Sorts subagent rows running-first, then by newest `last_activity_at` first.
+pub fn sort_subagents_by_work(rows: [SubagentRowInfo]) -> Vec<SubagentRowInfo> {
+    let out: Vec<SubagentRowInfo> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].clone())
+    }
+    out.sort_by { a, b =>
+        let ab = if a.run_kind == .Busy { 1i64 } else { 0i64 }
+        let bb = if b.run_kind == .Busy { 1i64 } else { 0i64 }
+        if bb > ab {
+            return .Greater
+        }
+        if bb < ab {
+            return .Less
+        }
+        if b.last_activity_at > a.last_activity_at {
+            .Greater
+        } else if b.last_activity_at < a.last_activity_at {
+            .Less
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum SubagentOutcome {
+    Answered { text: str, reply_json: Option<str> }
+    Failed { text: str }
+    Stopped { text: str }
+}
+
+@derive(Eq, Show)
+pub struct SubagentReportAuthor {
+    pub kind: str
+    pub conversation: str
+    pub name: str
+    pub outcome: str
+}
+
+pub fn subagent_report_author(conversation: str, name: str, outcome: SubagentOutcome) -> SubagentReportAuthor {
+    let state = match outcome {
+        .Answered { .. } => "answered",
+        .Failed { .. } => "failed",
+        .Stopped { .. } => "stopped",
+    }
+    SubagentReportAuthor {
+        kind: "subagent",
+        conversation: conversation.clone(),
+        name: name.clone(),
+        outcome: state,
+    }
+}
+
+pub fn subagent_ended_outcome(reason: str, detail: Option<str>) -> SubagentOutcome {
+    if reason == "aborted" {
+        return .Stopped { text: SUBAGENT_STOPPED_TEXT }
+    }
+    let text = match detail {
+        .Some(d) => "Failed: $reason. $d",
+        .None => "Failed: $reason.",
+    }
+    .Failed { text: text }
+}
+
+pub fn subagent_not_sent_outcome(provider: str, model: str) -> SubagentOutcome {
+    .Failed {
+        text: "Failed: the model $model of provider $provider isn't available here; the task was not sent.",
+    }
+}
+
+@derive(Eq, Show)
+pub struct SettledSubagentInput {
+    pub submission_id: str
+    pub is_done: bool
+    pub answer_entry: u64 = 0u64
+    pub answer_text: str = ""
+    pub reply_json: Option<str> = .None
+    pub reason: str = ""
+    pub detail: Option<str> = .None
+    pub had_entry: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RunFailureRecord {
+    pub inputs: Vec<str> = []
+    pub detail: str = ""
+}
+
+/// Computes outcome matching upstream `outcomeOf`: `no_model` only pulls `runFailure.detail`
+/// when `settled.submission_id` is in `run_failure.inputs` (no cross-run leakage on replay).
+pub fn subagent_outcome_of(
+    settled: SettledSubagentInput,
+    run_failure: Option<RunFailureRecord>,
+) -> SubagentOutcome {
+    if settled.is_done {
+        let text = if settled.answer_text.trim().is_empty() {
+            SUBAGENT_NO_CLOSING
+        } else {
+            settled.answer_text.clone()
+        }
+        return .Answered { text: text, reply_json: settled.reply_json.clone() }
+    }
+    let detail: Option<str> = if settled.reason == "no_model" {
+        match run_failure {
+            .Some(f) if f.inputs.contains(settled.submission_id) => .Some(f.detail.clone()),
+            _ => .None,
+        }
+    } else {
+        settled.detail
+    }
+    subagent_ended_outcome(settled.reason, detail)
+}
+
+pub fn subagent_request_id(carrier_id: str, attempt: u64) -> str {
+    "subagent:$carrier_id:$attempt"
+}
+
+@derive(Eq, Show)
+pub struct DeliveredMark {
+    pub answer: u64 = 0u64
+    pub stops: u64 = 0u64
+}
+
+/// Pure-Blood model of `DeliveredDoc` keyed by sender (`"main"` or sender conversation id).
+pub struct DeliveredDocModel {
+    pub senders: Map<str, DeliveredMark> = Map.new()
+}
+
+pub fn DeliveredDocModel.new() -> DeliveredDocModel {
+    DeliveredDocModel {}
+}
+
+pub fn DeliveredDocModel.sender_key(from_conv: Option<str>) -> str {
+    match from_conv {
+        .Some(id) => id.clone(),
+        .None => SUBAGENT_MAIN_NAME,
+    }
+}
+
+pub fn DeliveredDocModel.mark_answered(mut d: DeliveredDocModel, sender: str, answer_entry: u64) -> () {
+    let cur = match d.senders.lookup(sender.clone()) {
+        .Some(m) => m,
+        .None => DeliveredMark {},
+    }
+    if answer_entry > cur.answer {
+        cur.answer = answer_entry
+    }
+    d.senders.insert(sender.clone(), cur)
+}
+
+/// Implements upstream `news(tx, to, sender, settled)` including `Quiet` signal semantics.
+pub fn DeliveredDocModel.news_for_sender(
+    mut d: DeliveredDocModel,
+    sender: str,
+    settled: SettledSubagentInput,
+    stops_count: u64,
+    quiet: bool,
+    run_failure: Option<RunFailureRecord>,
+) -> Option<SubagentOutcome> {
+    let stopped = !settled.is_done && settled.reason == "aborted"
+    if quiet && stopped {
+        return .None
+    }
+    let mark = match d.senders.lookup(sender.clone()) {
+        .Some(m) => m,
+        .None => DeliveredMark {},
+    }
+    if settled.is_done {
+        if settled.answer_entry <= mark.answer {
+            return .None
+        }
+        mark.answer = settled.answer_entry
+        d.senders.insert(sender.clone(), mark)
+        return .Some(subagent_outcome_of(settled, run_failure))
+    }
+    if settled.reason != "aborted" {
+        return .Some(subagent_outcome_of(settled, run_failure))
+    }
+    if !settled.had_entry {
+        return .None
+    }
+    if stops_count <= mark.stops {
+        return .None
+    }
+    mark.stops = stops_count
+    d.senders.insert(sender.clone(), mark)
+    .Some(subagent_outcome_of(settled, run_failure))
+}
+
+@derive(Eq, Show)
+pub enum CarrierDeliveryMode {
+    SteerRun
+    WriteTranscriptOnly
+}
+
+pub fn carrier_delivery_mode(sender_is_archived: bool) -> CarrierDeliveryMode {
+    if sender_is_archived {
+        return .WriteTranscriptOnly
+    }
+    .SteerRun
+}
+
+@derive(Eq, Show)
+pub enum CarrierPhase {
+    Setup
+    Deliver
+    Settled { attempt: u64 }
+    Ask
+    Archive { outcome: SubagentOutcome }
+    Done { outcome: Option<SubagentOutcome> }
+    Aborted
+}
+
+@derive(Eq, Show)
+pub struct CarrierTaskModel {
+    pub carrier_id: str
+    pub to_conv: str
+    pub name: str
+    pub from_conv: Option<str> = .None
+    pub first: bool = false
+    pub waits_reply: bool = false
+    pub waits_archive: bool = false
+    pub has_waiter: bool = false
+    pub phase: CarrierPhase = .Deliver
+    pub archived_called: bool = false
+    pub reported_to: Option<str> = .None
+    pub reported_outcome: Option<SubagentOutcome> = .None
+    pub delivery_mode: CarrierDeliveryMode = .SteerRun
+}
+
+pub fn CarrierTaskModel.new(
+    carrier_id: str,
+    to_conv: str,
+    name: str,
+    from_conv: Option<str>,
+    first: bool,
+    has_waiter: bool,
+    waits_reply: bool,
+    waits_archive: bool,
+) -> CarrierTaskModel {
+    let phase = if first { CarrierPhase.Setup } else { CarrierPhase.Deliver }
+    CarrierTaskModel {
+        carrier_id: carrier_id.clone(),
+        to_conv: to_conv.clone(),
+        name: name.clone(),
+        from_conv: from_conv.clone(),
+        first: first,
+        waits_reply: waits_reply,
+        waits_archive: waits_archive,
+        has_waiter: has_waiter,
+        phase: phase,
+    }
+}
+
+pub fn CarrierTaskModel.step_setup(
+    mut c: CarrierTaskModel,
+    model_provider: Option<str>,
+    model_id: Option<str>,
+    model_available: bool,
+    main_conv: str,
+    sender_archived: bool,
+) -> () {
+    if !model_available {
+        let prov = match model_provider { .Some(p) => p, .None => "unknown" }
+        let mid = match model_id { .Some(m) => m, .None => "unknown" }
+        let out = subagent_not_sent_outcome(prov, mid)
+        if c.has_waiter {
+            if c.waits_archive {
+                c.phase = .Archive { outcome: out }
+            } else {
+                c.phase = .Done { outcome: .Some(out) }
+            }
+        } else {
+            let dest = match c.from_conv.clone() { .Some(f) => f, .None => main_conv }
+            c.reported_to = .Some(dest)
+            c.reported_outcome = .Some(out)
+            c.delivery_mode = carrier_delivery_mode(sender_archived)
+            c.phase = .Done { outcome: .None }
+        }
+        return
+    }
+    c.phase = .Deliver
+}
+
+pub fn CarrierTaskModel.step_deliver(mut c: CarrierTaskModel, attempt: u64) -> () {
+    c.phase = .Settled { attempt: attempt }
+}
+
+pub fn CarrierTaskModel.step_settled(
+    mut c: CarrierTaskModel,
+    mut delivered: DeliveredDocModel,
+    settled: SettledSubagentInput,
+    stops_count: u64,
+    quiet: bool,
+    main_conv: str,
+    sender_archived: bool,
+    run_failure: Option<RunFailureRecord>,
+) -> DeliveredDocModel {
+    let attempt = match c.phase {
+        .Settled { attempt } => attempt,
+        _ => 1u64,
+    }
+    let sender = DeliveredDocModel.sender_key(c.from_conv.clone())
+    if c.has_waiter {
+        let outcome = subagent_outcome_of(settled.clone(), run_failure)
+        if settled.is_done {
+            delivered.mark_answered(sender, settled.answer_entry)
+        }
+        let needs_ask = c.waits_reply && attempt == 1u64 && match outcome.clone() {
+            .Answered { reply_json, .. } => reply_json.is_none(),
+            _ => false,
+        }
+        if needs_ask {
+            c.phase = .Ask
+        } else if c.waits_archive {
+            c.phase = .Archive { outcome: outcome }
+        } else {
+            c.phase = .Done { outcome: .Some(outcome) }
+        }
+        return delivered.clone()
+    }
+    let outcome_opt = delivered.news_for_sender(sender, settled, stops_count, quiet, run_failure)
+    if outcome_opt is .Some(out) {
+        let dest = match c.from_conv.clone() { .Some(f) => f, .None => main_conv }
+        c.reported_to = .Some(dest)
+        c.reported_outcome = .Some(out)
+        c.delivery_mode = carrier_delivery_mode(sender_archived)
+    }
+    c.phase = .Done { outcome: .None }
+    delivered.clone()
+}
+
+pub fn CarrierTaskModel.step_archive(mut c: CarrierTaskModel) -> () {
+    c.archived_called = true
+    let out: Option<SubagentOutcome> = match c.phase.clone() {
+        .Archive { outcome } => .Some(outcome),
+        _ => .None,
+    }
+    c.phase = .Done { outcome: out }
+}
+
+@derive(Eq, Show)
+pub enum GatedToolDecision {
+    Allow
+    WaitLoading
+    Refuse { reason: str }
+}
+
+/// Pure-Blood port of `apps/roam/plugins/subagents/tool-gate.ts`.
+pub fn check_gated_tool_call(
+    tool_name: str,
+    in_effect: bool,
+    ref_state: PairState,
+    has_use: bool,
+    switch_enabled: bool,
+) -> GatedToolDecision {
+    if ref_state == .Loading {
+        return .WaitLoading
+    }
+    if !in_effect {
+        return .Refuse { reason: "subagents: $tool_name comes from subagent tools no longer in effect" }
+    }
+    if ref_state != .Live || !has_use {
+        return .Refuse { reason: "subagents: $tool_name is no longer given here" }
+    }
+    if !switch_enabled {
+        return .Refuse { reason: "subagents: subagents are switched off here" }
+    }
+    .Allow
+}
+
+@derive(Eq, Show)
+pub struct AnchorRecord {
+    pub anchor_id: str
+    pub owned_conversation: Option<str> = .None
+}
+
+/// Pure-Blood port of `apps/roam/plugins/subagents/orphans.ts`.
+pub fn find_orphan_anchors(anchors: [AnchorRecord], known_names: Map<str, str>) -> Vec<str> {
+    let orphans: Vec<str> = []
+    for i in 0..anchors.len() {
+        let a = anchors[i].clone()
+        let is_orphan = match a.owned_conversation {
+            .None => true,
+            .Some(conv) => !known_names.contains(conv),
+        }
+        if is_orphan {
+            orphans.push(a.anchor_id)
+        }
+    }
+    orphans
+}
+
+/// Tracks stopped archived subagents with synchronous restore clearing (`worker.ts`).
+pub struct SubagentStopTracker {
+    pub stopped: Set<str> = Set.new()
+    pub stops_issued: Vec<str> = []
+    pub queues_emptied: Vec<str> = []
+}
+
+pub fn SubagentStopTracker.new() -> SubagentStopTracker {
+    SubagentStopTracker {}
+}
+
+pub fn SubagentStopTracker.on_restore(mut t: SubagentStopTracker, key: str) -> () {
+    let _ = t.stopped.remove(key)
+}
+
+pub fn SubagentStopTracker.on_archived(
+    mut t: SubagentStopTracker,
+    key: str,
+    still_archived_now: bool,
+    has_conversation_run: bool,
+) -> bool {
+    if t.stopped.contains(key) || !still_archived_now {
+        return false
+    }
+    let _ = t.stopped.insert(key.clone())
+    if has_conversation_run {
+        t.stops_issued.push(key.clone())
+    }
+    t.queues_emptied.push(key.clone())
+    true
+}
+
+pub fn SubagentStopTracker.on_harness_reset(mut t: SubagentStopTracker) -> () {
+    t.stopped = Set.new()
+}

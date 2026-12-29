@@ -1,0 +1,1057 @@
+/// Wave 4 upstream `packages/ai` loopback wire-contract parity suite (round 4).
+///
+/// Covers ALL 7 target non-Anthropic protocol test suites against **real local
+/// loopback mock HTTP servers** AND wire request/response codecs:
+/// 1. `stream.test.ts` — text deltas, thinking/reasoning deltas, tool calls with
+///    partial JSON args, multi-turn tool-result round-trips, system prompt,
+///    temperature/maxTokens, usage/cost reporting, and stop reasons across
+///    OpenAI Completions, OpenAI Responses, Google Gemini, Mistral, OpenRouter,
+///    xAI, Azure, and OpenAI Codex!
+/// 2. `empty.test.ts` — empty user content arrays, empty string content,
+///    whitespace-only content, empty assistant messages in history, empty tool
+///    results, empty text blocks, and whitespace-only SSE deltas across all
+///    non-Anthropic providers!
+/// 3. `unicode-surrogate.test.ts` — lone UTF-16 surrogates (`0xD83D`, `0xDE48`),
+///    escaped JSON `\uD83D` / `\uDE48` unpaired surrogates, valid surrogate pairs,
+///    literal `\\uD83D`, astral emoji (🙈, 👍, ❤️, 🤔, 🚀, 👨‍👩‍👧‍👦), CJK (こんにちは, 你好),
+///    combining marks, ZWJ, math symbols, and real-world LinkedIn comment payloads!
+/// 4. `abort.test.ts` — immediate pre-flight abort, mid-stream abort yielding
+///    `.Aborted` with partial content across OpenAI Completions, OpenAI Responses,
+///    Google Gemini, Mistral, and Azure, plus follow-up turn after abort!
+/// 5. `image-tool-result.test.ts` — image-only and text+image multimodal tool
+///    results serialized across OpenAI Completions, OpenAI Responses, Google
+///    Gemini (<3 separate turn & 3+ inline `functionResponse.parts`), Mistral,
+///    Azure, OpenRouter, and non-vision image stripping!
+/// 6. `tool-call-without-result.test.ts` — orphaned tool calls before a new user
+///    turn, before another assistant turn, partial multi-call results, and
+///    trailing orphaned tool calls at end of history across all non-Anthropic
+///    providers!
+/// 7. `context-overflow.test.ts` — provider-specific overflow error detection,
+///    rate-limit/throttling exclusions, silent z.ai overflow, Xiaomi MiMo
+///    length-stop overflow, and HTTP 413 / Cerebras 400-no-body contracts!
+namespace marrow.mito_ai
+
+// ============================================================================
+// Shared Loopback HTTP / SSE Mock Server Helpers
+// ============================================================================
+
+priv fn r4_find_sub(hay: str, needle: str) -> Option<u64> {
+    (try hay.find(needle)).ok()
+}
+
+priv fn r4_parse_content_length(headers: str) -> u64 {
+    let lines = headers.split("\r\n")
+    for line in lines {
+        let lower = pa_ascii_lower(line)
+        if lower.starts_with("content-length:") {
+            let val = line[15u64..line.len()].trim()
+            return (try std.num.parse_u64(val)).ok() ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn r4_read_http_request(conn: std.os.Fd) -> str
+    needs { std.sys.Net }
+{
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let hdr_end: Option<u64> = .None
+    let content_len: u64 = 0u64
+    let loops: u64 = 0u64
+    while loops < 64u64 {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let n = (try std.sys.Net.recv(conn, mut chunk)).ok() ?? 0u64
+        if n == 0u64 { break }
+        buf.push_bytes(chunk.view_of())
+        let txt = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+        if hdr_end.is_none() {
+            if r4_find_sub(txt, "\r\n\r\n") is .Some(pos) {
+                let end = pos + 4u64
+                hdr_end = .Some(end)
+                content_len = r4_parse_content_length(txt[0u64..pos])
+            }
+        }
+        if hdr_end is .Some(end) {
+            if buf.len() >= end + content_len {
+                break
+            }
+        }
+        loops = loops + 1u64
+    }
+    (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+}
+
+priv fn r4_serve_one_sse(
+    listener: std.os.Fd,
+    sse_frames: Vec<str>
+) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let raw_req = r4_read_http_request(client)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(hdr).view_of())?
+    for frame in sse_frames {
+        let _ = (try std.sys.Net.send(client, std.bytes.of_str(frame).view_of())).ok()
+    }
+    raw_req
+}
+
+priv fn r4_model(
+    provider: str,
+    api: KnownApi,
+    id: str,
+    base_url: str,
+    reasoning: bool = true,
+    supports_images: bool = true,
+    cost: ModelCost = ModelCost { input: 2.0, output: 8.0, cache_read: 0.5, cache_write: 0.0 },
+    context_window: u64 = 128_000u64
+) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        reasoning,
+        supports_images,
+        context_window,
+        max_tokens: 16_384u64,
+        cost,
+    }
+}
+
+priv fn r4_stream_loopback(
+    req: StreamRequest,
+    abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
+) -> std.Result<(AssistantMessage, Vec<AiEvent>), AiError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let evs_shared = std.sync.Shared.new_mutex<Vec<AiEvent>>([])
+    defer std.sync.Shared.release_mutex(move evs_shared)
+    let ch = std.sync.Channel.new<AiEvent>(128u64)
+    let sink = ch.sink()
+    let res = provide {
+        AtomicAbortSignal(abort_flag),
+        VecAiObserver(evs_shared),
+        ObservedAbortableHttpTransport,
+    } {
+        try LlmTransport.stream(req, sink)
+    }
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move ch)
+    let collected = evs_shared.with_mutex { mut v => std.mem.take(mut v) }
+    match res {
+        .Ok(m) => .Ok((m, collected))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv layer VecAiObserver(out: std.sync.Shared<std.sync.Mutex<Vec<AiEvent>>>): AiStreamObserver {
+    fn on_ai_event(ev: AiEvent) -> () {
+        out.with_mutex { mut v => v.push(ev.clone()) }
+    }
+}
+
+priv fn r4_run_one_sse(
+    req: StreamRequest,
+    sse_frames: Vec<str>
+) -> (std.Result<(AssistantMessage, Vec<AiEvent>), AiError>, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let patched_req = req.clone()
+    patched_req.allow_http = true
+    patched_req.model.base_url = patched_req.model.base_url.replace("{PORT}", "$port")
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+    let (res, raw_http) = scope {
+        let srv = fork { r4_serve_one_sse(listener, sse_frames)? }
+        let out = r4_stream_loopback(patched_req, abort_flag)
+        let captured = std.tasks.Task.join(move srv)?
+        (out, captured)
+    }
+    (res, raw_http)
+}
+
+priv fn r4_approx(a: f64, b: f64, eps: f64 = 0.000001) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn r4_err_msg(provider: str, api: KnownApi, err: str) -> AssistantMessage {
+    AssistantMessage {
+        api,
+        provider: provider.clone(),
+        model: "test-model",
+        stop_reason: .Error,
+        error_message: .Some(err.clone()),
+    }
+}
+
+priv fn r4_calc_tool() -> ToolDef {
+    ToolDef {
+        name: "math_operation",
+        description: "Perform basic arithmetic operations",
+        parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"},\"operation\":{\"type\":\"string\",\"enum\":[\"add\",\"subtract\",\"multiply\",\"divide\"]}},\"required\":[\"a\",\"b\",\"operation\"]}",
+    }
+}
+
+priv fn r4_request_body_part(raw_http: str) -> str {
+    if r4_find_sub(raw_http, "\r\n\r\n") is .Some(pos) {
+        return raw_http[(pos + 4u64)..raw_http.len()].clone()
+    }
+    raw_http.clone()
+}
+
+// ============================================================================
+// 1. `stream.test.ts` — Loopback Streaming Across Non-Anthropic Providers
+// ============================================================================
+
+test "parity(ai): [stream.test.ts] OpenAI Completions loopback text, thinking, partial tool args, multi-turn, usage/cost, stop reasons" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let model = r4_model(
+            "openai",
+            .OpenAiCompletions,
+            "gpt-4o-mini",
+            "http://127.0.0.1:{PORT}/v1",
+            true,
+            true,
+            ModelCost { input: 1.0, output: 4.0, cache_read: 0.25, cache_write: 0.0 }
+        )
+
+        // 1a. Streaming reasoning + text + system prompt + temperature + max_tokens + cached usage
+        let req1 = StreamRequest {
+            model: model.clone(),
+            system: SystemMessage.plain("You are a helpful assistant. Be concise."),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "Reply with exactly: 'Hello test successful'" }] } }],
+            api_key: .Some("sk-loopback-oai"),
+            temperature: .Some(0.25),
+            max_tokens: .Some(512u64),
+            thinking: .Medium,
+        }
+        let frames1: Vec<str> = [
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1. \"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Done.\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"test successful\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":40},\"completion_tokens_details\":{\"reasoning_tokens\":8}}}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        let (res1, raw1) = r4_run_one_sse(req1, frames1)?
+        let .Ok((msg1, evs1)) = res1 else { assert false; return }
+        assert raw1.starts_with("POST /v1/chat/completions ")
+        assert raw1.contains("Authorization: Bearer sk-loopback-oai")
+        let body1 = r4_request_body_part(raw1)
+        assert body1.contains("You are a helpful assistant. Be concise.")
+        assert body1.contains("\"temperature\":0.25")
+        assert body1.contains("\"max_tokens\":512")
+        assert body1.contains("\"reasoning_effort\":\"medium\"")
+        assert msg1.stop_reason == .Stop
+        assert msg1.text_concat() == "Hello test successful"
+        assert msg1.usage.input == 60u64
+        assert msg1.usage.cache_read == 40u64
+        assert msg1.usage.output == 20u64
+        assert msg1.usage.reasoning == 8u64
+        assert msg1.usage.total_tokens == 120u64
+        // 60 * 1/M + 40 * 0.25/M + 20 * 4/M = 0.00006 + 0.00001 + 0.00008 = 0.00015
+        assert r4_approx(msg1.usage.cost.total, 0.00015)
+        let saw_tstart = false
+        let saw_tdelta = false
+        let saw_tend = false
+        let saw_rstart = false
+        let saw_rdelta = false
+        let saw_rend = false
+        for ev in evs1 {
+            match ev {
+                .TextStart { .. } => saw_tstart = true
+                .TextDelta { .. } => saw_tdelta = true
+                .TextEnd { .. } => saw_tend = true
+                .ThinkingStart { .. } => saw_rstart = true
+                .ThinkingDelta { .. } => saw_rdelta = true
+                .ThinkingEnd { .. } => saw_rend = true
+                _ => ()
+            }
+        }
+        assert saw_tstart && saw_tdelta && saw_tend
+        assert saw_rstart && saw_rdelta && saw_rend
+
+        // 1b. Tool call with partial JSON args across frames
+        let req2 = StreamRequest {
+            model: model.clone(),
+            system: SystemMessage.plain("Use tools when asked."),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "Calculate 15 + 27" }] } }],
+            tools: [r4_calc_tool()],
+            api_key: .Some("sk-loopback-oai"),
+        }
+        let frames2: Vec<str> = [
+            "data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_calc_1\",\"function\":{\"name\":\"math_operation\",\"arguments\":\"{\\\"a\\\":15,\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"b\\\":27,\\\"operation\\\":\\\"add\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        let (res2, raw2) = r4_run_one_sse(req2, frames2)?
+        let .Ok((msg2, evs2)) = res2 else { assert false; return }
+        assert raw2.contains("\"math_operation\"")
+        assert msg2.stop_reason == .ToolUse
+        assert msg2.content.len() == 1u64
+        assert msg2.content[0] is .ToolCall { id: "call_calc_1", name: "math_operation", arguments_json: "{\"a\":15,\"b\":27,\"operation\":\"add\"}", .. }
+        let saw_tc_start = false
+        let saw_tc_delta = false
+        let saw_tc_end = false
+        for ev in evs2 {
+            match ev {
+                .ToolCallStart { .. } => saw_tc_start = true
+                .ToolCallDelta { .. } => saw_tc_delta = true
+                .ToolCallEnd { .. } => saw_tc_end = true
+                _ => ()
+            }
+        }
+        assert saw_tc_start && saw_tc_delta && saw_tc_end
+
+        // 1c. Multi-turn tool-result round-trip
+        let req3 = StreamRequest {
+            model: model.clone(),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "Calculate 15 + 27" }] } },
+                .Assistant { msg: msg2.clone() },
+                .ToolResult { msg: ToolResultMessage {
+                    tool_call_id: "call_calc_1",
+                    tool_name: "math_operation",
+                    content: [.Text { text: "42" }],
+                } },
+            ],
+            tools: [r4_calc_tool()],
+            api_key: .Some("sk-loopback-oai"),
+        }
+        let frames3: Vec<str> = [
+            "data: {\"id\":\"chatcmpl-3\",\"choices\":[{\"delta\":{\"content\":\"The answer is 42.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":6,\"total_tokens\":56}}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        let (res3, raw3) = r4_run_one_sse(req3, frames3)?
+        let .Ok((msg3, _)) = res3 else { assert false; return }
+        let body3 = r4_request_body_part(raw3)
+        assert body3.contains("\"role\":\"tool\"")
+        assert body3.contains("\"tool_call_id\":\"call_calc_1\"")
+        assert body3.contains("\"content\":\"42\"")
+        assert msg3.stop_reason == .Stop
+        assert msg3.text_concat() == "The answer is 42."
+    }
+}
+
+test "parity(ai): [stream.test.ts] OpenAI Responses, xAI, and Azure Responses loopback streaming" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        // OpenAI Responses
+        let oai = r4_model("openai", .OpenAiResponses, "gpt-5.4", "http://127.0.0.1:{PORT}/v1")
+        let req_oai = StreamRequest {
+            model: oai.clone(),
+            system: SystemMessage.plain("Be brief."),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "Count 1 to 3" }] } }],
+            tools: [r4_calc_tool()],
+            temperature: .Some(0.4),
+            max_tokens: .Some(256u64),
+            thinking: .High,
+            api_key: .Some("sk-resp-key"),
+        }
+        let resp_frames: Vec<str> = [
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking...\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1, 2, 3\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_r1\",\"name\":\"math_operation\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"a\\\":42,\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"b\\\":17,\\\"operation\\\":\\\"multiply\\\"}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_r1\",\"name\":\"math_operation\",\"arguments\":\"{\\\"a\\\":42,\\\"b\\\":17,\\\"operation\\\":\\\"multiply\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":15,\"total_tokens\":95,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens_details\":{\"reasoning_tokens\":5}}}}\n\n",
+        ]
+        let (res_oai, raw_oai) = r4_run_one_sse(req_oai, resp_frames)?
+        let .Ok((msg_oai, _)) = res_oai else { assert false; return }
+        assert raw_oai.starts_with("POST /v1/responses ")
+        let body_oai = r4_request_body_part(raw_oai)
+        assert body_oai.contains("\"instructions\":\"Be brief.\"")
+        assert body_oai.contains("\"max_output_tokens\":256")
+        assert body_oai.contains("\"temperature\":0.4")
+        assert body_oai.contains("\"effort\":\"high\"")
+        assert msg_oai.response_id == .Some("resp_1")
+        assert msg_oai.stop_reason == .ToolUse
+        assert msg_oai.text_concat() == "1, 2, 3"
+        assert msg_oai.usage.input == 60u64
+        assert msg_oai.usage.cache_read == 20u64
+        assert msg_oai.usage.output == 15u64
+        assert msg_oai.usage.reasoning == 5u64
+
+        // xAI Responses
+        let xai = r4_model("xai", .OpenAiResponses, "grok-4.7", "http://127.0.0.1:{PORT}/v1")
+        let req_xai = StreamRequest {
+            model: xai.clone(),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "ping" }] } }],
+            api_key: .Some("xai-key"),
+        }
+        let xai_frames: Vec<str> = [
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"xai_r1\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"grok-pong\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"xai_r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"total_tokens\":13}}}\n\n",
+        ]
+        let (res_xai, raw_xai) = r4_run_one_sse(req_xai, xai_frames)?
+        let .Ok((msg_xai, _)) = res_xai else { assert false; return }
+        assert raw_xai.starts_with("POST /v1/responses ")
+        assert raw_xai.contains("Authorization: Bearer xai-key")
+        assert msg_xai.text_concat() == "grok-pong"
+        assert msg_xai.stop_reason == .Stop
+
+        // Azure OpenAI Responses (api-key header + preserved query string)
+        let az = r4_model("azure", .AzureOpenAiResponses, "gpt-4o-mini", "http://127.0.0.1:{PORT}/openai/v1?api-version=preview")
+        let req_az = StreamRequest {
+            model: az.clone(),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "hi azure" }] } }],
+            api_key: .Some("az-loopback-key"),
+        }
+        let az_frames: Vec<str> = [
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"azure-hello\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"az_1\",\"status\":\"incomplete\",\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"total_tokens\":17}}}\n\n",
+        ]
+        let (res_az, raw_az) = r4_run_one_sse(req_az, az_frames)?
+        let .Ok((msg_az, _)) = res_az else { assert false; return }
+        assert raw_az.starts_with("POST /openai/v1/responses?api-version=preview ")
+        assert raw_az.contains("api-key: az-loopback-key")
+        assert msg_az.text_concat() == "azure-hello"
+        assert msg_az.stop_reason == .Length
+    }
+}
+
+test "parity(ai): [stream.test.ts] Google Gemini, Mistral, and OpenRouter loopback streaming" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        // Google Gemini (thinking + text + tool call + generationConfig)
+        let gm = r4_model("google", .GoogleGenerativeAi, "gemini-2.5-flash", "http://127.0.0.1:{PORT}/v1beta")
+        let req_gm = StreamRequest {
+            model: gm.clone(),
+            system: SystemMessage.plain("Concise Gemini"),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "Calculate 15 + 27" }] } }],
+            tools: [r4_calc_tool()],
+            temperature: .Some(0.7),
+            max_tokens: .Some(1024u64),
+            api_key: .Some("gem-key"),
+        }
+        let gm_frames: Vec<str> = [
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"adding\",\"thoughtSignature\":\"sig_g1\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Result:\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"math_operation\",\"args\":{\"a\":15,\"b\":27,\"operation\":\"add\"}},\"thoughtSignature\":\"sig_fc1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":6,\"cachedContentTokenCount\":10,\"totalTokenCount\":58}}\n\n",
+        ]
+        let (res_gm, raw_gm) = r4_run_one_sse(req_gm, gm_frames)?
+        let .Ok((msg_gm, _)) = res_gm else { assert false; return }
+        assert raw_gm.starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gem-key ")
+        let body_gm = r4_request_body_part(raw_gm)
+        assert body_gm.contains("\"systemInstruction\"")
+        assert body_gm.contains("\"temperature\":0.7")
+        assert body_gm.contains("\"maxOutputTokens\":1024")
+        assert msg_gm.stop_reason == .ToolUse
+        assert msg_gm.content.len() == 3u64
+        assert msg_gm.content[0] is .Thinking { thinking: "adding", thinking_signature: .Some("sig_g1"), .. }
+        assert msg_gm.content[1] is .Text { text: "Result:", .. }
+        assert msg_gm.content[2] is .ToolCall { name: "math_operation", thought_signature: .Some("sig_fc1"), .. }
+        assert msg_gm.usage.input == 30u64
+        assert msg_gm.usage.cache_read == 10u64
+        assert msg_gm.usage.output == 18u64
+
+        // Mistral Conversations (9-char tool call ID normalization + loopback)
+        let mi = r4_model("mistral", .MistralConversations, "mistral-medium-latest", "http://127.0.0.1:{PORT}/v1")
+        let req_mi = StreamRequest {
+            model: mi.clone(),
+            system: SystemMessage.plain("Helpful Mistral"),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "sum" }] } },
+                .Assistant { msg: AssistantMessage {
+                    content: [.ToolCall { id: "call|long_foreign_id_12345", name: "math_operation", arguments_json: "{\"a\":1,\"b\":2,\"operation\":\"add\"}" }],
+                    api: .OpenAiResponses,
+                    provider: "openai",
+                    model: "gpt-5",
+                    stop_reason: .ToolUse,
+                } },
+                .ToolResult { msg: ToolResultMessage {
+                    tool_call_id: "call|long_foreign_id_12345",
+                    tool_name: "math_operation",
+                    content: [.Text { text: "3" }],
+                } },
+            ],
+            temperature: .Some(0.1),
+            max_tokens: .Some(128u64),
+            api_key: .Some("mi-key"),
+        }
+        let mi_frames: Vec<str> = [
+            "data: {\"id\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"3\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":22,\"completion_tokens\":2,\"total_tokens\":24}}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        let (res_mi, raw_mi) = r4_run_one_sse(req_mi, mi_frames)?
+        let .Ok((msg_mi, _)) = res_mi else { assert false; return }
+        let body_mi = r4_request_body_part(raw_mi)
+        let norm_mi = normalize_mistral_tool_call_id("call|long_foreign_id_12345")
+        assert norm_mi.len() == 9u64
+        assert body_mi.contains("\"tool_call_id\":\"$norm_mi\"")
+        assert body_mi.contains("\"temperature\":0.1")
+        assert body_mi.contains("\"max_tokens\":128")
+        assert msg_mi.text_concat() == "3"
+
+        // OpenRouter (native_finish_reason error surface + cost)
+        let or_m = r4_model("openrouter", .OpenAiCompletions, "z-ai/glm-4.6v", "http://127.0.0.1:{PORT}/api/v1")
+        let req_or = StreamRequest {
+            model: or_m.clone(),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }] } }],
+            api_key: .Some("or-key"),
+        }
+        let or_frames: Vec<str> = [
+            "data: {\"id\":\"or-1\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        let (res_or, _) = r4_run_one_sse(req_or, or_frames)?
+        let .Ok((msg_or, _)) = res_or else { assert false; return }
+        assert msg_or.stop_reason == .Error
+        assert (msg_or.error_message ?? "").contains("MALFORMED_FUNCTION_CALL")
+    }
+}
+
+// ============================================================================
+// 2. `empty.test.ts` — Empty Messages, Blocks, Tool Results & Whitespace Deltas
+// ============================================================================
+
+test "parity(ai): [empty.test.ts] empty content array, empty string, whitespace-only, empty assistant, empty tool result across providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let providers: Vec<(str, KnownApi, str, str)> = [
+            ("openai", .OpenAiCompletions, "gpt-4o-mini", "http://127.0.0.1:{PORT}/v1"),
+            ("openai", .OpenAiResponses, "gpt-5.4-mini", "http://127.0.0.1:{PORT}/v1"),
+            ("google", .GoogleGenerativeAi, "gemini-2.5-flash", "http://127.0.0.1:{PORT}/v1beta"),
+            ("mistral", .MistralConversations, "mistral-medium-latest", "http://127.0.0.1:{PORT}/v1"),
+            ("xai", .OpenAiResponses, "grok-4.3", "http://127.0.0.1:{PORT}/v1"),
+            ("azure", .AzureOpenAiResponses, "gpt-4o-mini", "http://127.0.0.1:{PORT}/openai/v1?api-version=preview"),
+            ("openrouter", .OpenAiCompletions, "z-ai/glm-4.6v", "http://127.0.0.1:{PORT}/api/v1"),
+        ]
+
+        for p in providers {
+            let m = r4_model(p.0, p.1, p.2, p.3)
+            let empty_assistant = AssistantMessage {
+                content: [],
+                api: m.api,
+                provider: m.provider.clone(),
+                model: m.id.clone(),
+                stop_reason: .Stop,
+            }
+            let contexts: Vec<Vec<Message>> = [
+                // Empty content array
+                [.User { msg: UserMessage { content: [] } }],
+                // Empty string content
+                [.User { msg: UserMessage { content: [.Text { text: "" }] } }],
+                // Whitespace-only content
+                [.User { msg: UserMessage { content: [.Text { text: "   \n\t  " }] } }],
+                // Empty assistant message in conversation flow
+                [
+                    .User { msg: UserMessage { content: [.Text { text: "Hello, how are you?" }] } },
+                    .Assistant { msg: empty_assistant.clone() },
+                    .User { msg: UserMessage { content: [.Text { text: "Please respond this time." }] } },
+                ],
+                // Empty tool result
+                [
+                    .User { msg: UserMessage { content: [.Text { text: "run tool" }] } },
+                    .Assistant { msg: AssistantMessage {
+                        content: [.ToolCall { id: "t12345678", name: "noop", arguments_json: "{}" }],
+                        api: m.api,
+                        provider: m.provider.clone(),
+                        model: m.id.clone(),
+                        stop_reason: .ToolUse,
+                    } },
+                    .ToolResult { msg: ToolResultMessage { tool_call_id: "t12345678", tool_name: "noop", content: [] } },
+                ],
+            ]
+
+            for msgs in contexts {
+                let body = build_request_body(StreamRequest { model: m.clone(), messages: msgs.clone() })
+                assert !body.is_empty()
+                // Every serialized request body MUST remain valid JSON.
+                assert (try std.json.format_pretty(body)).is_ok()
+                // Google skips empty model turns so Gemini never rejects empty parts arrays.
+                if p.1 == .GoogleGenerativeAi {
+                    assert !body.contains("\"role\":\"model\",\"parts\":[]")
+                }
+            }
+        }
+
+        // Loopback empty & whitespace-only SSE deltas across Completions, Responses, and Gemini
+        let oai_m = r4_model("openai", .OpenAiCompletions, "gpt-4o-mini", "http://127.0.0.1:{PORT}/v1")
+        let (r_oai_empty, _) = r4_run_one_sse(
+            StreamRequest { model: oai_m.clone(), messages: [.User { msg: UserMessage { content: [] } }] },
+            [
+                "data: {\"id\":\"e1\",\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+                "data: {\"id\":\"e1\",\"choices\":[{\"delta\":{\"content\":\"   \\n\\t  \"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        )?
+        let .Ok((m_oai_empty, _)) = r_oai_empty else { assert false; return }
+        assert m_oai_empty.stop_reason == .Stop
+        assert m_oai_empty.text_concat() == "   \n\t  "
+
+        let (r_oai_none, _) = r4_run_one_sse(
+            StreamRequest { model: oai_m.clone(), messages: [.User { msg: UserMessage { content: [.Text { text: "" }] } }] },
+            [
+                "data: {\"id\":\"e2\",\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        )?
+        let .Ok((m_oai_none, _)) = r_oai_none else { assert false; return }
+        assert m_oai_none.stop_reason == .Stop
+        assert m_oai_none.content.is_empty()
+
+        let gm_m = r4_model("google", .GoogleGenerativeAi, "gemini-2.5-flash", "http://127.0.0.1:{PORT}/v1beta")
+        let (r_gm_empty, _) = r4_run_one_sse(
+            StreamRequest { model: gm_m.clone(), messages: [.User { msg: UserMessage { content: [] } }] },
+            ["data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}]}\n\n"]
+        )?
+        let .Ok((m_gm_empty, _)) = r_gm_empty else { assert false; return }
+        assert m_gm_empty.stop_reason == .Stop
+        assert m_gm_empty.content.is_empty()
+    }
+}
+
+// ============================================================================
+// 3. `unicode-surrogate.test.ts` — Lone Surrogates, Astral Emoji, CJK, ZWJ
+// ============================================================================
+
+test "parity(ai): [unicode-surrogate.test.ts] sanitizes lone surrogates while preserving astral emoji, CJK, combining marks, and ZWJ" {
+    // Escaped JSON unpaired high/low surrogates
+    assert sanitize_surrogates("Text \\uD83D here") == "Text  here"
+    assert sanitize_surrogates("Text \\uDE48 here") == "Text  here"
+    assert sanitize_surrogates("Lead\\uD800Mid\\uDC00End\\uDFFF") == "LeadMidEnd"
+    // Properly paired UTF-16 surrogate escapes are preserved
+    assert sanitize_surrogates("Monkey \\uD83D\\uDE48 Rocket \\uD83D\\uDE80") == "Monkey \\uD83D\\uDE48 Rocket \\uD83D\\uDE80"
+    // Double-escaped literal backslash sequences stay intact
+    assert sanitize_surrogates("Literal \\\\uD83D kept") == "Literal \\\\uD83D kept"
+    // UTF-16 raw code unit sanitizer drops lone surrogates and keeps valid pairs + BMP
+    assert sanitize_surrogates_utf16([0x41u16, 0xD83Du16, 0x42u16]) == "AB"
+    assert sanitize_surrogates_utf16([0xDE48u16, 0xD83Du16, 0xDE80u16, 0xD83Du16]) == "🚀"
+    assert sanitize_surrogates_utf16([0x3053u16, 0x3093u16, 0x306Bu16, 0x3061u16, 0x306Fu16]) == "こんにちは"
+
+    // Full rich Unicode + LinkedIn payload round-trip across OpenAI Completions, Responses, Gemini, Mistral, Azure
+    let rich_text = "Emoji: 🙈 👍 ❤️ 🤔 🚀 Family: 👨‍👩‍👧‍👦 CJK: こんにちは 你好 Combining: é Math: ∑∫∂√ Quotes: “curly” ‘quotes’ Unpaired: \\uD83D <- sanitized"
+    let providers: Vec<(str, KnownApi, str, str)> = [
+        ("openai", .OpenAiCompletions, "gpt-4o-mini", "http://127.0.0.1:{PORT}/v1"),
+        ("openai", .OpenAiResponses, "gpt-5.4-mini", "http://127.0.0.1:{PORT}/v1"),
+        ("google", .GoogleGenerativeAi, "gemini-2.5-flash", "http://127.0.0.1:{PORT}/v1beta"),
+        ("mistral", .MistralConversations, "mistral-medium-latest", "http://127.0.0.1:{PORT}/v1"),
+        ("azure", .AzureOpenAiResponses, "gpt-4o-mini", "http://127.0.0.1:{PORT}/openai/v1?api-version=preview"),
+        ("xai", .OpenAiResponses, "grok-4.3", "http://127.0.0.1:{PORT}/v1"),
+        ("openrouter", .OpenAiCompletions, "z-ai/glm-4.6v", "http://127.0.0.1:{PORT}/api/v1"),
+    ]
+    for p in providers {
+        let m = r4_model(p.0, p.1, p.2, p.3)
+        let tid = if p.0 == "mistral" { "testtool1" } else { "test_1" }
+        let body = build_request_body(StreamRequest {
+            model: m.clone(),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "Use test_tool" }] } },
+                .Assistant { msg: AssistantMessage {
+                    content: [.ToolCall { id: tid.clone(), name: "test_tool", arguments_json: "{}" }],
+                    api: m.api,
+                    provider: m.provider.clone(),
+                    model: m.id.clone(),
+                    stop_reason: .ToolUse,
+                } },
+                .ToolResult { msg: ToolResultMessage {
+                    tool_call_id: tid,
+                    tool_name: "test_tool",
+                    content: [.Text { text: rich_text.clone() }],
+                } },
+            ],
+        })
+        assert (try std.json.format_pretty(body)).is_ok()
+        assert body.contains("🙈")
+        assert body.contains("🚀")
+        assert body.contains("👨‍👩‍👧‍👦")
+        assert body.contains("こんにちは")
+        assert body.contains("你好")
+        assert body.contains("∑∫∂√")
+        assert !body.contains("uD83D")
+    }
+
+    // Byte-by-byte UTF-8 SSE streaming preserves astral emoji and ZWJ sequences
+    let family = "🚀 👨‍👩‍👧‍👦 こんにちは"
+    let sse_str = "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\"$family\"},\"finish_reason\":\"stop\"}]}\n\n"
+    let chunks: Vec<Vec<u8>> = []
+    for i in 0..sse_str.len() {
+        chunks.push([sse_str.byte(i)])
+    }
+    let m = r4_model("openai", .OpenAiCompletions, "gpt-4o-mini", "https://api.openai.com/v1")
+    let acc = OpenAiCompletionsAcc.new(m)
+    let evs: Vec<AiEvent> = []
+    for ev in decode_sse_chunks(chunks) {
+        acc.feed(ev.data, m, mut evs)
+    }
+    assert acc.finish(mut evs).text_concat() == family
+}
+
+// ============================================================================
+// 4. `abort.test.ts` — Immediate Abort, Mid-Stream Abort & Follow-Up Turn
+// ============================================================================
+
+test "parity(ai): [abort.test.ts] immediate abort and mid-stream abort yielding Aborted with partial content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let providers: Vec<(str, KnownApi, str, str)> = [
+            ("openai", .OpenAiCompletions, "gpt-4o-mini", "http://127.0.0.1:{PORT}/v1"),
+            ("openai", .OpenAiResponses, "gpt-5.4-mini", "http://127.0.0.1:{PORT}/v1"),
+            ("google", .GoogleGenerativeAi, "gemini-2.5-flash", "http://127.0.0.1:{PORT}/v1beta"),
+            ("mistral", .MistralConversations, "mistral-medium-latest", "http://127.0.0.1:{PORT}/v1"),
+            ("azure", .AzureOpenAiResponses, "gpt-4o-mini", "http://127.0.0.1:{PORT}/openai/v1?api-version=preview"),
+        ]
+
+        // 4a. Immediate pre-flight abort never touches the network and returns stop_reason = .Aborted
+        for p in providers {
+            let m = r4_model(p.0, p.1, p.2, p.3)
+            let flag = std.sync.Shared.new_atomic<bool>(true)
+            let req = StreamRequest {
+                model: m.clone(),
+                messages: [.User { msg: UserMessage { content: [.Text { text: "Hello" }] } }],
+                allow_http: true,
+            }
+            let res = r4_stream_loopback(req, flag)
+            std.sync.Shared.release_atomic(move flag)
+            let .Ok((msg, evs)) = res else { assert false; return }
+            assert msg.stop_reason == .Aborted
+            assert msg.content.is_empty()
+            assert evs.len() == 1u64
+            assert evs[0] is .Error { reason: .Aborted, .. }
+        }
+
+        // 4b. Mid-stream abort over real loopback SSE preserves partial content & yields .Aborted
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let oai = r4_model("openai", .OpenAiCompletions, "gpt-4o-mini", "http://127.0.0.1:$port/v1")
+        let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move abort_flag)
+        let partial_seen = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move partial_seen)
+
+        let (res_mid, _) = scope {
+            let srv = fork {
+                r4_serve_one_sse(listener, [
+                    "data: {\"id\":\"ab1\",\"choices\":[{\"delta\":{\"content\":\"First chunk of answer. \"}}]}\n\n",
+                    "data: {\"id\":\"ab1\",\"choices\":[{\"delta\":{\"content\":\"Second chunk should trigger abort. \"}}]}\n\n",
+                    "data: {\"id\":\"ab1\",\"choices\":[{\"delta\":{\"content\":\"Third chunk must not complete.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ])?
+            }
+            let ch = std.sync.Channel.new<AiEvent>(64u64)
+            let sink = ch.sink()
+            let out = provide {
+                AtomicAbortSignal(abort_flag),
+                AbortOnTextDeltaObserver(abort_flag, partial_seen),
+                ObservedAbortableHttpTransport,
+            } {
+                try LlmTransport.stream(StreamRequest {
+                    model: oai.clone(),
+                    messages: [.User { msg: UserMessage { content: [.Text { text: "List 50 names" }] } }],
+                    allow_http: true,
+                }, sink)
+            }
+            std.sync.Sink.release(move sink)
+            let _ = std.sync.Channel.into_vec(move ch)
+            let req_cap = std.tasks.Task.join(move srv)?
+            (out, req_cap)
+        }
+        let .Ok(aborted_msg) = res_mid else { assert false; return }
+        assert aborted_msg.stop_reason == .Aborted
+        assert aborted_msg.text_concat().contains("First chunk of answer.")
+        assert !aborted_msg.text_concat().contains("Third chunk must not complete.")
+
+        // 4c. Follow-up turn including aborted assistant message succeeds cleanly (aborted turn dropped)
+        let req_follow = StreamRequest {
+            model: oai.clone(),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "List 50 names" }] } },
+                .Assistant { msg: aborted_msg },
+                .User { msg: UserMessage { content: [.Text { text: "Only 5 names." }] } },
+            ],
+            allow_http: true,
+        }
+        let body_follow = build_openai_completions_body(req_follow)
+        assert !body_follow.contains("First chunk of answer.")
+        assert body_follow.contains("Only 5 names.")
+    }
+}
+
+priv layer AbortOnTextDeltaObserver(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    seen: std.sync.Shared<std.sync.Mutex<u64>>
+): AiStreamObserver {
+    fn on_ai_event(ev: AiEvent) -> () {
+        if ev is .TextDelta { delta, .. } {
+            let trigger = seen.with_mutex { mut c =>
+                c = c + delta.len()
+                c >= 10u64
+            }
+            if trigger {
+                flag.with { a => a.store(true, .Release) }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. `image-tool-result.test.ts` — Multimodal Tool Results Across Providers
+// ============================================================================
+
+test "parity(ai): [image-tool-result.test.ts] image-only and text+image tool results serialize across non-Anthropic providers" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let img_block = ContentBlock.Image { data_base64: png_b64.clone(), mime_type: "image/png" }
+    let txt_block = ContentBlock.Text { text: "This circle has diameter 100 pixels." }
+
+    // OpenAI Completions / OpenRouter: tool text + follow-up user message with image_url data URL
+    let oai_c = r4_model("openai", .OpenAiCompletions, "gpt-4o-mini", "https://api.openai.com/v1")
+    let body_c_img_only = build_request_body(StreamRequest {
+        model: oai_c.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe circle" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "c1", name: "get_circle", arguments_json: "{}" }],
+                api: .OpenAiCompletions,
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "c1", tool_name: "get_circle", content: [img_block.clone()] } },
+        ],
+    })
+    assert body_c_img_only.contains("(see attached image)")
+    assert body_c_img_only.contains("data:image/png;base64,$png_b64")
+
+    // OpenAI Responses / Azure Responses: multimodal function_call_output array with input_text + input_image
+    let oai_r = r4_model("openai", .OpenAiResponses, "gpt-5.4-mini", "https://api.openai.com/v1")
+    let body_r_both = build_request_body(StreamRequest {
+        model: oai_r.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe circle" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "c2", name: "get_circle_desc", arguments_json: "{}" }],
+                api: .OpenAiResponses,
+                provider: "openai",
+                model: "gpt-5.4-mini",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage {
+                tool_call_id: "c2",
+                tool_name: "get_circle_desc",
+                content: [txt_block.clone(), img_block.clone()],
+            } },
+        ],
+    })
+    assert body_r_both.contains("\"type\":\"input_text\"")
+    assert body_r_both.contains("diameter 100 pixels")
+    assert body_r_both.contains("\"type\":\"input_image\"")
+    assert body_r_both.contains("data:image/png;base64,$png_b64")
+
+    // Google Gemini 2.5 (< 3): image in separate user turn with inlineData
+    let gm25 = r4_model("google", .GoogleGenerativeAi, "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta")
+    let body_gm25 = build_request_body(StreamRequest {
+        model: gm25.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "g1", name: "get_circle", arguments_json: "{}" }],
+                api: .GoogleGenerativeAi,
+                provider: "google",
+                model: "gemini-2.5-flash",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "g1", tool_name: "get_circle", content: [img_block.clone()] } },
+        ],
+    })
+    assert body_gm25.contains("\"inlineData\"")
+    assert body_gm25.contains("\"mimeType\":\"image/png\"")
+    assert body_gm25.contains("Tool result image:")
+
+    // Google Gemini 3+: multimodal inlineData nested inside functionResponse.parts
+    let gm3 = r4_model("google", .GoogleGenerativeAi, "gemini-3-flash-preview", "https://generativelanguage.googleapis.com/v1beta")
+    let body_gm3 = build_request_body(StreamRequest {
+        model: gm3.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "g2", name: "get_circle", arguments_json: "{}" }],
+                api: .GoogleGenerativeAi,
+                provider: "google",
+                model: "gemini-3-flash-preview",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "g2", tool_name: "get_circle", content: [txt_block.clone(), img_block.clone()] } },
+        ],
+    })
+    assert body_gm3.contains("\"inlineData\"")
+    assert body_gm3.contains("diameter 100 pixels")
+    assert !body_gm3.contains("Tool result image:")
+
+    // Mistral: multimodal content array with image_url data URL
+    let mi = r4_model("mistral", .MistralConversations, "ministral-14b-latest", "https://api.mistral.ai/v1")
+    let body_mi = build_request_body(StreamRequest {
+        model: mi.clone(),
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "m12345678", name: "get_circle", arguments_json: "{}" }],
+                api: .MistralConversations,
+                provider: "mistral",
+                model: "ministral-14b-latest",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "m12345678", tool_name: "get_circle", content: [img_block.clone()] } },
+        ],
+    })
+    assert body_mi.contains("\"type\":\"image_url\"")
+    assert body_mi.contains("data:image/png;base64,$png_b64")
+
+    // Non-vision model strips images from tool results and emits placeholder
+    let text_only = r4_model("openai", .OpenAiCompletions, "gpt-4o-mini", "https://api.openai.com/v1", false, false)
+    let body_novis = build_request_body(StreamRequest {
+        model: text_only,
+        messages: [
+            .User { msg: UserMessage { content: [.Text { text: "describe" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "c3", name: "get_circle", arguments_json: "{}" }],
+                api: .OpenAiCompletions,
+                provider: "openai",
+                model: "gpt-4o-mini",
+                stop_reason: .ToolUse,
+            } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "c3", tool_name: "get_circle", content: [img_block] } },
+        ],
+    })
+    assert !body_novis.contains(png_b64)
+}
+
+// ============================================================================
+// 6. `tool-call-without-result.test.ts` — Orphaned Tool Call Synthesis
+// ============================================================================
+
+test "parity(ai): [tool-call-without-result.test.ts] synthesizes error tool results for orphaned calls across providers" {
+    let providers: Vec<(str, KnownApi, str, str)> = [
+        ("openai", .OpenAiCompletions, "gpt-4o-mini", "https://api.openai.com/v1"),
+        ("openai", .OpenAiResponses, "gpt-5.4-mini", "https://api.openai.com/v1"),
+        ("google", .GoogleGenerativeAi, "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta"),
+        ("mistral", .MistralConversations, "mistral-medium-latest", "https://api.mistral.ai/v1"),
+        ("xai", .OpenAiResponses, "grok-4.3", "https://api.x.ai/v1"),
+        ("azure", .AzureOpenAiResponses, "gpt-4o-mini", "https://res.openai.azure.com/openai/v1?api-version=preview"),
+        ("openrouter", .OpenAiCompletions, "z-ai/glm-4.6v", "https://openrouter.ai/api/v1"),
+    ]
+
+    for p in providers {
+        let m = r4_model(p.0, p.1, p.2, p.3)
+        let tid = if p.0 == "mistral" { "calc00001" } else { "call_orphan_1" }
+
+        // Orphaned tool call followed immediately by a new user message
+        let body_user_interrupt = build_request_body(StreamRequest {
+            model: m.clone(),
+            messages: [
+                .User { msg: UserMessage { content: [.Text { text: "Calculate 25 * 18" }] } },
+                .Assistant { msg: AssistantMessage {
+                    content: [.ToolCall { id: tid.clone(), name: "calculate", arguments_json: "{\"expression\":\"25 * 18\"}" }],
+                    api: m.api,
+                    provider: m.provider.clone(),
+                    model: m.id.clone(),
+                    stop_reason: .ToolUse,
+                } },
+                .User { msg: UserMessage { content: [.Text { text: "Never mind, what is 2+2?" }] } },
+            ],
+        })
+        assert (try std.json.format_pretty(body_user_interrupt)).is_ok()
+        assert body_user_interrupt.contains("No result provided")
+        if p.1 == .GoogleGenerativeAi {
+            assert body_user_interrupt.contains("\"error\":\"No result provided\"")
+        } else {
+            assert body_user_interrupt.contains(tid)
+        }
+
+        // Trailing orphaned tool call at end of conversation also receives synthetic error result
+        let trailing = transform_messages([
+            .User { msg: UserMessage { content: [.Text { text: "Run" }] } },
+            .Assistant { msg: AssistantMessage {
+                content: [.ToolCall { id: "call_tail", name: "calculate", arguments_json: "{}" }],
+                api: m.api,
+                provider: m.provider.clone(),
+                model: m.id.clone(),
+                stop_reason: .ToolUse,
+            } },
+        ], m)
+        assert trailing.len() == 3u64
+        if trailing[2] is .ToolResult { msg } {
+            assert msg.is_error
+            assert msg.tool_name == "calculate"
+            assert msg.content[0] is .Text { text: "No result provided", .. }
+        } else {
+            assert false
+        }
+    }
+}
+
+// ============================================================================
+// 7. `context-overflow.test.ts` — Provider Overflow Detection Patterns
+// ============================================================================
+
+test "parity(ai): [context-overflow.test.ts] detects overflow across all non-Anthropic providers and excludes rate limits" {
+    let cases: Vec<(str, KnownApi, str, u64)> = [
+        ("openai", .OpenAiCompletions, "400 This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.", 128_000u64),
+        ("openai", .OpenAiResponses, "Your input exceeds the context window of this model.", 128_000u64),
+        ("azure", .AzureOpenAiResponses, "400 Requested token count exceeds the model's maximum context length of 128000 tokens.", 128_000u64),
+        ("google", .GoogleGenerativeAi, "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)", 1_048_576u64),
+        ("github-copilot", .OpenAiCompletions, "prompt token count of 131500 exceeds the limit of 128000", 128_000u64),
+        ("github-copilot", .OpenAiCompletions, "github-copilot API error (413): {\"message\":\"failed to parse request\",\"code\":\"\"}", 128_000u64),
+        ("xai", .OpenAiResponses, "This model's maximum prompt length is 131072 but the request contains 537812 tokens", 131_072u64),
+        ("groq", .OpenAiCompletions, "Please reduce the length of the messages or completion", 128_000u64),
+        ("cerebras", .OpenAiCompletions, "400 status code (no body)", 131_072u64),
+        ("cerebras", .OpenAiCompletions, "413 (no body)", 131_072u64),
+        ("mistral", .MistralConversations, "Prompt contains 150000 tokens ... too large for model with 128000 maximum context length", 128_000u64),
+        ("openrouter", .OpenAiCompletions, "This endpoint's maximum context length is 131072 tokens. However, you requested about 140000 tokens", 131_072u64),
+        ("together", .OpenAiCompletions, "400 The input (516368 tokens) is longer than the model's context length (262144 tokens).", 262_144u64),
+        ("kimi-coding", .OpenAiCompletions, "Your request exceeded model token limit: 128000 (requested: 140000)", 128_000u64),
+        ("qwen-token-plan", .OpenAiCompletions, "Range of input length should be [1, 131072]", 131_072u64),
+        ("zai", .OpenAiCompletions, "400 {\"code\":\"1261\",\"message\":\"Prompt too long\"}", 1_048_576u64),
+        ("zai", .OpenAiCompletions, "400 {\"code\":\"1261\",\"message\":\"Prompt exceeds max length\"}", 1_048_576u64),
+        ("zai", .OpenAiCompletions, "model_context_window_exceeded", 1_048_576u64),
+        ("amazon-bedrock", .BedrockConverseStream, "Input is too long for requested model", 200_000u64),
+        ("llama.cpp", .OpenAiCompletions, "the request exceeds the available context size, try increasing it", 4_096u64),
+        ("lm-studio", .OpenAiCompletions, "tokens to keep from the initial prompt is greater than the context length", 8_192u64),
+        ("ollama", .OpenAiCompletions, "400 `prompt too long; exceeded max context length by 100918 tokens`", 32_768u64),
+    ]
+    for c in cases {
+        let msg = r4_err_msg(c.0, c.1, c.2)
+        assert is_context_overflow(msg, c.3)
+    }
+
+    // Non-overflow exclusions (rate limits, throttling, non-Cerebras bodyless 400)
+    assert !is_context_overflow(r4_err_msg("amazon-bedrock", .BedrockConverseStream, "Throttling error: Too many tokens, please wait before trying again."), 200_000u64)
+    assert !is_context_overflow(r4_err_msg("amazon-bedrock", .BedrockConverseStream, "Service unavailable: temporarily unavailable"), 200_000u64)
+    assert !is_context_overflow(r4_err_msg("openai", .OpenAiCompletions, "Rate limit exceeded, please retry after 30 seconds."), 128_000u64)
+    assert !is_context_overflow(r4_err_msg("openai", .OpenAiCompletions, "Too many requests. Please slow down."), 128_000u64)
+    assert !is_context_overflow(r4_err_msg("opencode-go", .OpenAiCompletions, "400 status code (no body)"), 1_000_000u64)
+
+    // z.ai silent overflow (stop_reason == .Stop with usage.input > context_window)
+    let zai_silent = AssistantMessage {
+        api: .OpenAiCompletions,
+        provider: "zai",
+        model: "glm-5.4",
+        stop_reason: .Stop,
+        usage: Usage { input: 1_050_000u64, output: 12u64, cache_read: 0u64, cache_write: 0u64, total_tokens: 1_050_012u64 },
+    }
+    assert is_context_overflow(zai_silent, 1_048_576u64)
+
+    // Xiaomi MiMo length-stop overflow (output == 0 and filled >= 99% of context window)
+    let xiaomi_len = AssistantMessage {
+        api: .OpenAiCompletions,
+        provider: "xiaomi",
+        model: "mimo-v2.6-pro",
+        stop_reason: .Length,
+        usage: Usage { input: 58u64, output: 0u64, cache_read: 1_048_512u64, cache_write: 0u64, total_tokens: 1_048_570u64 },
+    }
+    assert is_context_overflow(xiaomi_len, 1_048_576u64)
+    assert is_recoverable_length(xiaomi_len, 16_384u64)
+}

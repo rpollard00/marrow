@@ -1,0 +1,1908 @@
+/// Viewport layout engine and composable TUI primitives mirroring upstream
+/// `packages/tui/src/layout.ts` and `components/{box,container,text,spacer,padding,truncated-text,stack,scroll-view}.ts`:
+/// - `Text`, `Spacer`, `Padding`, `TruncatedText`, `Box`, `Container`
+/// - `VStack` / `HStack` deterministic grow/shrink/min_size/gap/visibility allocation
+/// - `ScrollView` follow-end, unused scroll delta chaining, proportional glyph scrollbar
+///   with active expanded thumb, auto-hide timer, reserved layout width, background
+///   preservation (`\x1b[0m\x1b]8;;\x07${bg}`), and #13255 content-anchored resize tracking
+/// - Sparse virtual line source for O(viewport) rendering of billion-row documents
+/// - Per-frame width-bounded `LayoutRenderCache` (#9549) and Kitty image boundary cropping
+namespace marrow.mito_tui
+
+// ---------------------------------------------------------------------------
+// Geometry & basic helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub struct LayoutRect {
+    pub x: i64 = 0i64
+    pub y: i64 = 0i64
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+}
+
+priv fn lb_intersect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    let x = if a.x > b.x { a.x } else { b.x }
+    let y = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x + a.width.to_i64()
+    let br = b.x + b.width.to_i64()
+    let right = if ar < br { ar } else { br }
+    let ab = a.y + a.height.to_i64()
+    let bb = b.y + b.height.to_i64()
+    let bottom = if ab < bb { ab } else { bb }
+    let w = if right > x { (right - x).to_u64() } else { 0u64 }
+    let h = if bottom > y { (bottom - y).to_u64() } else { 0u64 }
+    LayoutRect { x: x, y: y, width: w, height: h }
+}
+
+priv fn lb_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end <= s.len() { end } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn lb_repeat(s: str, n: u64) -> str {
+    if n == 0u64 || s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n {
+        out.push_str(s)
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn lb_strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                continue
+            } else if nxt == 0x5du8 || nxt == 0x5fu8 || nxt == 0x50u8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    if cb == 0x07u8 {
+                        i += 1u64
+                        break
+                    }
+                    if cb == 0x1bu8 && i + 1u64 < n && s.byte(i + 1u64) == 0x5cu8 {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn lb_strip_terminal_sequences(s: str) -> str {
+    lb_strip_ansi(s)
+}
+
+priv fn lb_trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0x20u8 {
+        end -= 1u64
+    }
+    lb_slice(s, 0u64, end)
+}
+
+priv fn lb_is_box_drawing_cp(cp: u32) -> bool {
+    (cp >= 0x2500u32 && cp <= 0x257fu32) || (cp >= 0x2580u32 && cp <= 0x259fu32)
+}
+
+priv fn lb_extract_anchor_text(line: str) -> str {
+    let plain = lb_strip_ansi(line)
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    for cp in plain.chars() {
+        if lb_is_box_drawing_cp(cp) { continue }
+        push_utf8_char(mut out, cp)
+    }
+    let s = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    lb_trim_end_spaces(s)
+}
+
+priv fn lb_has_non_whitespace(s: str) -> bool {
+    for cp in s.chars() {
+        if cp != 0x20u32 && cp != 0x09u32 && cp != 0x0du32 && cp != 0x0au32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lb_active_bg_ansi(prefix: str) -> str {
+    let last_bg = ""
+    let i = 0u64
+    let n = prefix.len()
+    while i < n {
+        if prefix.byte(i) == 0x1bu8 && i + 1u64 < n && prefix.byte(i + 1u64) == 0x5bu8 {
+            let start = i
+            i += 2u64
+            while i < n {
+                let cb = prefix.byte(i)
+                i += 1u64
+                if cb == 0x6du8 {
+                    let seq = lb_slice(prefix, start, i)
+                    let inner = lb_slice(seq, 2u64, seq.len() - 1u64)
+                    if inner == "0" || inner.is_empty() || inner == "49" {
+                        last_bg = ""
+                    } else if inner.starts_with("40") || inner.starts_with("41") || inner.starts_with("42")
+                        || inner.starts_with("43") || inner.starts_with("44") || inner.starts_with("45")
+                        || inner.starts_with("46") || inner.starts_with("47") || inner.starts_with("48")
+                        || inner.starts_with("100") || inner.starts_with("101") || inner.starts_with("102")
+                        || inner.starts_with("103") || inner.starts_with("104") || inner.starts_with("105")
+                        || inner.starts_with("106") || inner.starts_with("107")
+                    {
+                        last_bg = seq
+                    }
+                    break
+                }
+                if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    last_bg
+}
+
+priv fn lb_leading_ansi(s: str) -> (str, u64) {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 0x1bu8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                continue
+            } else if nxt == 0x5du8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    if cb == 0x07u8 { i += 1u64; break }
+                    if cb == 0x1bu8 && i + 1u64 < n && s.byte(i + 1u64) == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        break
+    }
+    (lb_slice(s, 0u64, i), i)
+}
+
+/// Slices a line by display columns `[start_col, start_col + width)` preserving ANSI sequences.
+priv fn lb_slice_by_column(line: str, start_col: u64, width: u64) -> str {
+    if width == 0u64 { return "" }
+    let end_col = start_col + width
+    let out = std.bytes.Bytes.new()
+    let col = 0u64
+    let i = 0u64
+    let n = line.len()
+    let active_sgr = std.bytes.Bytes.new()
+    let emitted_any = false
+    while i < n {
+        let b = line.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = line.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                let st = i
+                i += 2u64
+                while i < n {
+                    let cb = line.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                let seq = lb_slice(line, st, i)
+                if col < end_col {
+                    if col >= start_col {
+                        out.push_str(seq)
+                    } else {
+                        if seq == "\x1b[0m" || seq == "\x1b[m" {
+                            active_sgr.clear()
+                        } else {
+                            active_sgr.push_str(seq)
+                        }
+                    }
+                }
+                continue
+            } else if nxt == 0x5du8 || nxt == 0x5fu8 {
+                let st = i
+                i += 2u64
+                while i < n {
+                    let cb = line.byte(i)
+                    if cb == 0x07u8 { i += 1u64; break }
+                    if cb == 0x1bu8 && i + 1u64 < n && line.byte(i + 1u64) == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                if col >= start_col && col < end_col {
+                    out.push_str(lb_slice(line, st, i))
+                }
+                continue
+            }
+        }
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let ch_str = lb_slice(line, i, ch_end)
+        let cw = visible_width(ch_str)
+        if col >= end_col { break }
+        if col + cw <= start_col {
+            col += cw
+            i = ch_end
+            continue
+        }
+        if col < start_col && col + cw > start_col {
+            // Wide char straddling start_col: emit space for right half
+            if !emitted_any && !active_sgr.is_empty() {
+                let sgr_str = (try std.text.from_utf8_slice(active_sgr.view_of())).ok() ?? ""
+                out.push_str(sgr_str)
+                emitted_any = true
+            }
+            out.push_byte(0x20u8)
+            col += cw
+            i = ch_end
+            continue
+        }
+        if col + cw > end_col {
+            // Wide char straddling end_col: stop
+            break
+        }
+        if !emitted_any && !active_sgr.is_empty() {
+            let sgr_str = (try std.text.from_utf8_slice(active_sgr.view_of())).ok() ?? ""
+            out.push_str(sgr_str)
+            emitted_any = true
+        }
+        emitted_any = true
+        out.push_str(ch_str)
+        col += cw
+        i = ch_end
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn lb_grapheme_cell_range(line: str, target_col: u64) -> (u64, u64) {
+    let col = 0u64
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = line.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                i += 2u64
+                while i < n {
+                    let cb = line.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                continue
+            } else if nxt == 0x5du8 || nxt == 0x5fu8 {
+                i += 2u64
+                while i < n {
+                    let cb = line.byte(i)
+                    if cb == 0x07u8 { i += 1u64; break }
+                    if cb == 0x1bu8 && i + 1u64 < n && line.byte(i + 1u64) == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let cw = visible_width(lb_slice(line, i, ch_end))
+        if cw > 0u64 && target_col >= col && target_col < col + cw {
+            return (col, col + cw)
+        }
+        col += cw
+        i = ch_end
+    }
+    (target_col, target_col + 1u64)
+}
+
+priv fn lb_composite_line(
+    base: str,
+    overlay: str,
+    x: i64,
+    width: u64,
+    total_width: u64,
+) -> str {
+    if width == 0u64 || total_width == 0u64 { return base.clone() }
+    let start_col = if x < 0i64 { 0u64 } else { x.to_u64() }
+    if start_col >= total_width { return base.clone() }
+    let avail = total_width - start_col
+    let paint_w = if width < avail { width } else { avail }
+    let end_col = start_col + paint_w
+
+    let base_padded = if visible_width(base) < total_width {
+        "${base}${lb_repeat(" ", total_width - visible_width(base))}"
+    } else {
+        base.clone()
+    }
+    let ov_clipped = lb_slice_by_column(overlay, 0u64, paint_w)
+    let ov_w = visible_width(ov_clipped)
+    let ov_padded = if ov_w < paint_w {
+        "${ov_clipped}${lb_repeat(" ", paint_w - ov_w)}"
+    } else {
+        ov_clipped
+    }
+    let left = lb_slice_by_column(base_padded, 0u64, start_col)
+    let right = lb_slice_by_column(base_padded, end_col, total_width - end_col)
+    "${left}${ov_padded}${right}"
+}
+
+priv fn lb_replace_scrollbar_cell(
+    line: str,
+    column: u64,
+    total_width: u64,
+    replacement: str,
+    preserve_bg: bool,
+) -> str {
+    if is_image_line(line) { return line.clone() }
+    let (start, end) = lb_grapheme_cell_range(line, column)
+    let before = lb_slice_by_column(line, 0u64, start)
+    let target = lb_slice_by_column(line, start, end - start)
+    let after = if end < total_width { lb_slice_by_column(line, end, total_width - end) } else { "" }
+    let (target_prefix, _) = lb_leading_ansi(target)
+    let before_vw = visible_width(before)
+    let before_pad = if start > before_vw { lb_repeat(" ", start - before_vw) } else { "" }
+    let cell_pad_before = if column > start { lb_repeat(" ", column - start) } else { "" }
+    let cell_pad_after = if end > column + 1u64 { lb_repeat(" ", end - column - 1u64) } else { "" }
+    let bg_ansi = if preserve_bg { lb_active_bg_ansi(target_prefix) } else { "" }
+    let target_style = "\x1b[0m\x1b]8;;\x07${bg_ansi}"
+    "${before}${before_pad}${target_style}${cell_pad_before}${replacement}${cell_pad_after}${after}"
+}
+
+priv fn lb_wrap_and_pad_line(line: str, width: u64, pad_x: u64, bg_prefix: str, bg_suffix: str) -> Vec<str> {
+    let inner_w = if width > pad_x * 2u64 { width - pad_x * 2u64 } else { 1u64 }
+    let wrapped = wrap_text_with_ansi(line, inner_w)
+    let out: Vec<str> = []
+    let side = lb_repeat(" ", pad_x)
+    for wline in wrapped {
+        let vw = visible_width(wline)
+        let right_fill = if inner_w > vw { lb_repeat(" ", inner_w - vw) } else { "" }
+        let full = "${side}${wline}${right_fill}${side}"
+        if bg_prefix.is_empty() {
+            out.push(full)
+        } else {
+            out.push("${bg_prefix}${full}${bg_suffix}")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Basic composable primitives: Text, Spacer, Padding, TruncatedText, Box, Container
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Text {
+    pub content: str
+    pub padding_x: u64 = 0u64
+    pub padding_y: u64 = 0u64
+    pub bg_prefix: str = ""
+    pub bg_suffix: str = ""
+}
+
+pub fn Text.new(content: str, padding_x: u64, padding_y: u64) -> Text {
+    Text { content: content.clone(), padding_x: padding_x, padding_y: padding_y }
+}
+
+pub fn Text.with_bg(content: str, padding_x: u64, padding_y: u64, bg_prefix: str, bg_suffix: str) -> Text {
+    Text {
+        content: content.clone(),
+        padding_x: padding_x,
+        padding_y: padding_y,
+        bg_prefix: bg_prefix.clone(),
+        bg_suffix: bg_suffix.clone(),
+    }
+}
+
+pub fn Text.render(t: Text, width: u64) -> Vec<str> {
+    if width == 0u64 { return [] }
+    let out: Vec<str> = []
+    let blank_row = lb_repeat(" ", width)
+    let styled_blank = if t.bg_prefix.is_empty() { blank_row } else { "${t.bg_prefix}${blank_row}${t.bg_suffix}" }
+    for _ in 0..t.padding_y {
+        out.push(styled_blank.clone())
+    }
+    let parts: Vec<str> = []
+    for line in t.content.split("\n") {
+        parts.push(line.clone())
+    }
+    if parts.is_empty() {
+        parts.push("")
+    }
+    for line in parts {
+        let rows = lb_wrap_and_pad_line(line, width, t.padding_x, t.bg_prefix, t.bg_suffix)
+        for r in rows {
+            out.push(r.clone())
+        }
+    }
+    for _ in 0..t.padding_y {
+        out.push(styled_blank.clone())
+    }
+    out
+}
+
+@derive(Eq, Show, Copy)
+pub struct Spacer {
+    pub lines: u64 = 1u64
+}
+
+pub fn Spacer.new(lines: u64) -> Spacer {
+    Spacer { lines: lines }
+}
+
+pub fn Spacer.render(s: Spacer, _width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..s.lines {
+        out.push("")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TruncatedText {
+    pub content: str
+    pub ellipsis: str = "…"
+    pub padding_x: u64 = 0u64
+    pub padding_y: u64 = 0u64
+    pub pad: bool = false
+}
+
+pub fn TruncatedText.new(content: str, padding_x: u64, padding_y: u64) -> TruncatedText {
+    TruncatedText { content: content.clone(), padding_x: padding_x, padding_y: padding_y }
+}
+
+pub fn TruncatedText.render(t: TruncatedText, width: u64) -> Vec<str> {
+    if width == 0u64 { return [] }
+    let out: Vec<str> = []
+    let inner_w = if width > t.padding_x * 2u64 { width - t.padding_x * 2u64 } else { 0u64 }
+    let side = lb_repeat(" ", t.padding_x)
+    for _ in 0..t.padding_y {
+        out.push(lb_repeat(" ", width))
+    }
+    let truncated = truncate_to_width(t.content, inner_w, t.ellipsis, t.pad)
+    let line = "${side}${truncated}${side}"
+    if t.pad && visible_width(line) < width {
+        out.push("${line}${lb_repeat(" ", width - visible_width(line))}")
+    } else {
+        out.push(line)
+    }
+    for _ in 0..t.padding_y {
+        out.push(lb_repeat(" ", width))
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Padding {
+    pub top: u64 = 0u64
+    pub right: u64 = 0u64
+    pub bottom: u64 = 0u64
+    pub left: u64 = 0u64
+    pub child_lines: Vec<str> = []
+}
+
+pub fn Padding.render_lines(p: Padding, lines: Vec<str>, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let left_pad = lb_repeat(" ", p.left)
+    let right_pad = lb_repeat(" ", p.right)
+    let inner_w = if width > p.left + p.right { width - p.left - p.right } else { 0u64 }
+    let blank = lb_repeat(" ", width)
+    for _ in 0..p.top {
+        out.push(blank.clone())
+    }
+    for line in lines {
+        let clipped = if inner_w > 0u64 { lb_slice_by_column(line, 0u64, inner_w) } else { "" }
+        let vw = visible_width(clipped)
+        let fill = if inner_w > vw { lb_repeat(" ", inner_w - vw) } else { "" }
+        out.push("${left_pad}${clipped}${fill}${right_pad}")
+    }
+    for _ in 0..p.bottom {
+        out.push(blank.clone())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Box {
+    pub padding_x: u64 = 0u64
+    pub padding_y: u64 = 0u64
+    pub bg_prefix: str = ""
+    pub bg_suffix: str = ""
+    pub child_lines: Vec<str> = []
+}
+
+pub fn Box.new(padding_x: u64, padding_y: u64, bg_prefix: str, bg_suffix: str) -> Box {
+    Box {
+        padding_x: padding_x,
+        padding_y: padding_y,
+        bg_prefix: bg_prefix.clone(),
+        bg_suffix: bg_suffix.clone(),
+    }
+}
+
+pub fn Box.render_lines(b: Box, lines: Vec<str>, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let blank = lb_repeat(" ", width)
+    let styled_blank = if b.bg_prefix.is_empty() { blank } else { "${b.bg_prefix}${blank}${b.bg_suffix}" }
+    for _ in 0..b.padding_y {
+        out.push(styled_blank.clone())
+    }
+    let inner_w = if width > b.padding_x * 2u64 { width - b.padding_x * 2u64 } else { 0u64 }
+    let side = lb_repeat(" ", b.padding_x)
+    for line in lines {
+        let vw = visible_width(line)
+        let fill = if inner_w > vw { lb_repeat(" ", inner_w - vw) } else { "" }
+        let row = "${side}${line}${fill}${side}"
+        if b.bg_prefix.is_empty() {
+            out.push(row)
+        } else {
+            out.push("${b.bg_prefix}${row}${b.bg_suffix}")
+        }
+    }
+    for _ in 0..b.padding_y {
+        out.push(styled_blank.clone())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Container {
+    pub children: Vec<LayoutNode> = []
+}
+
+// ---------------------------------------------------------------------------
+// Stack & ScrollView configuration
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum StackBasis {
+    Auto
+    Fixed { size: u64 }
+}
+
+@derive(Eq, Show, Copy)
+pub enum HAlign {
+    Start
+    Center
+    End
+    Stretch
+}
+
+@derive(Eq, Show, Copy)
+pub enum ScrollbarMode {
+    Hidden
+    Auto
+    Always
+}
+
+@derive(Eq, Show)
+pub struct ScrollViewConfig {
+    pub follow_end: bool = false
+    pub primary: bool = false
+    pub overscroll_chain: bool = true
+    pub scrollbar: ScrollbarMode = .Hidden
+    pub track_prefix: str = "\x1b[90m"
+    pub track_suffix: str = "\x1b[39m"
+    pub thumb_prefix: str = "\x1b[37m"
+    pub thumb_suffix: str = "\x1b[39m"
+    pub scrollbar_hide_delay_ms: u64 = 1000u64
+}
+
+@derive(Eq, Show)
+pub struct StackEntry {
+    pub node: LayoutNode
+    pub basis: StackBasis = .Auto
+    pub grow: u64 = 0u64
+    pub shrink: u64 = 1u64
+    pub min_size: u64 = 0u64
+    pub visible: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SparseRow {
+    pub index: u64
+    pub text: str
+}
+
+/// Composable layout tree node. Every node carries a stable `id` used for render-cache
+/// reuse, render-count instrumentation, and #13255 scroll-anchor identity.
+@derive(Eq, Show)
+pub enum LayoutNode {
+    TextNode { id: u64, text: Text }
+    SpacerNode { id: u64, spacer: Spacer }
+    TruncatedTextNode { id: u64, widget: TruncatedText }
+    BoxNode { id: u64, bx: Box, children: Vec<LayoutNode> }
+    PaddingNode { id: u64, top: u64, right: u64, bottom: u64, left: u64, child: Vec<LayoutNode> }
+    ContainerNode { id: u64, children: Vec<LayoutNode>, prepend_lines: Vec<str>, style_prefix: str, style_suffix: str }
+    RawLinesNode { id: u64, lines: Vec<str>, style_prefix: str, style_suffix: str }
+    VirtualLinesNode { id: u64, total_len: u64, rows: Vec<SparseRow> }
+    VStackNode { id: u64, entries: Vec<StackEntry>, gap: u64 }
+    HStackNode { id: u64, entries: Vec<StackEntry>, gap: u64, align: HAlign }
+    ScrollNode { id: u64, child: Vec<LayoutNode>, config: ScrollViewConfig }
+}
+
+pub fn text_node(id: u64, content: str) -> LayoutNode {
+    .TextNode { id: id, text: Text.new(content, 0u64, 0u64) }
+}
+
+pub fn styled_text_node(id: u64, content: str, bg_prefix: str, bg_suffix: str) -> LayoutNode {
+    .TextNode { id: id, text: Text.with_bg(content, 0u64, 0u64, bg_prefix, bg_suffix) }
+}
+
+pub fn spacer_node(id: u64, lines: u64) -> LayoutNode {
+    .SpacerNode { id: id, spacer: Spacer.new(lines) }
+}
+
+pub fn raw_lines_node(id: u64, lines: Vec<str>) -> LayoutNode {
+    .RawLinesNode { id: id, lines: lines.clone(), style_prefix: "", style_suffix: "" }
+}
+
+pub fn stack_entry(node: LayoutNode) -> StackEntry {
+    StackEntry { node: node.clone() }
+}
+
+pub fn vstack_node(id: u64, entries: Vec<StackEntry>, gap: u64) -> LayoutNode {
+    .VStackNode { id: id, entries: entries.clone(), gap: gap }
+}
+
+pub fn hstack_node(id: u64, entries: Vec<StackEntry>, gap: u64, align: HAlign) -> LayoutNode {
+    .HStackNode { id: id, entries: entries.clone(), gap: gap, align: align }
+}
+
+pub fn scroll_node(id: u64, child: LayoutNode, config: ScrollViewConfig) -> LayoutNode {
+    .ScrollNode { id: id, child: [child.clone()], config: config.clone() }
+}
+
+pub fn layout_node_id(node: LayoutNode) -> u64 {
+    match node {
+        .TextNode { id, .. } => id
+        .SpacerNode { id, .. } => id
+        .TruncatedTextNode { id, .. } => id
+        .BoxNode { id, .. } => id
+        .PaddingNode { id, .. } => id
+        .ContainerNode { id, .. } => id
+        .RawLinesNode { id, .. } => id
+        .VirtualLinesNode { id, .. } => id
+        .VStackNode { id, .. } => id
+        .HStackNode { id, .. } => id
+        .ScrollNode { id, .. } => id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scroll anchor & state (#13255)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ScrollChildLineMeta {
+    pub path: Vec<u64>
+    pub row_in_child: u64
+    pub is_blank: bool
+    pub char_offset_before: u64
+    pub line_chars: u64
+}
+
+@derive(Eq, Show)
+pub struct ScrollAnchor {
+    pub path: Vec<u64>
+    pub is_blank: bool
+    pub blank_row_in_child: u64
+    pub char_offset: u64
+}
+
+priv fn same_path(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn anchor_at(metas: Vec<ScrollChildLineMeta>, row: u64) -> Option<ScrollAnchor> {
+    if row >= metas.len() { return .None }
+    let m = metas[row].clone()
+    .Some(ScrollAnchor {
+        path: m.path,
+        is_blank: m.is_blank,
+        blank_row_in_child: m.row_in_child,
+        char_offset: m.char_offset_before,
+    })
+}
+
+priv fn row_of_anchor(metas: Vec<ScrollChildLineMeta>, anchor: ScrollAnchor) -> Option<u64> {
+    let first_match: Option<u64> = .None
+    for i in 0..metas.len() {
+        let m = metas[i].clone()
+        if !same_path(m.path, anchor.path) { continue }
+        if anchor.is_blank {
+            if m.is_blank && m.row_in_child == anchor.blank_row_in_child {
+                return .Some(i)
+            }
+            if first_match.is_none() {
+                first_match = .Some(i)
+            }
+        } else if !m.is_blank {
+            if m.char_offset_before <= anchor.char_offset
+                && anchor.char_offset < m.char_offset_before + m.line_chars
+            {
+                return .Some(i)
+            }
+            if m.char_offset_before == anchor.char_offset {
+                return .Some(i)
+            }
+            if first_match.is_none() {
+                first_match = .Some(i)
+            }
+        }
+    }
+    first_match
+}
+
+@derive(Eq, Show)
+pub struct ScrollViewState {
+    pub scroll_top: u64 = 0u64
+    pub content_height: u64 = 0u64
+    pub viewport_height: u64 = 0u64
+    pub follow_end: bool = false
+    pub following_end: bool = false
+    pub follow_suppressed_at_end: bool = false
+    pub scrollbar: ScrollbarMode = .Hidden
+    pub scrollbar_active: bool = false
+    pub transient_scrollbar_visible: bool = false
+    pub hide_delay_ms: u64 = 1000u64
+    pub hide_elapsed_ms: u64 = 0u64
+    pub hide_timer_active: bool = false
+    pub last_content_width: u64 = 0u64
+    pub last_child_metas: Vec<ScrollChildLineMeta> = []
+    pub has_last_child_metas: bool = false
+    pub resize_anchor: Option<ScrollAnchor> = .None
+}
+
+pub fn ScrollViewState.new(config: ScrollViewConfig) -> ScrollViewState {
+    ScrollViewState {
+        follow_end: config.follow_end,
+        following_end: config.follow_end,
+        scrollbar: config.scrollbar,
+        hide_delay_ms: config.scrollbar_hide_delay_ms,
+    }
+}
+
+pub fn ScrollViewState.get_content_width(s: ScrollViewState, width: u64) -> u64 {
+    match s.scrollbar {
+        .Always if width > 1u64 => width - 1u64
+        _ => width
+    }
+}
+
+pub fn ScrollViewState.is_scrollbar_visible(s: ScrollViewState) -> bool {
+    match s.scrollbar {
+        .Always => s.viewport_height > 0u64
+        .Hidden => false
+        .Auto => s.content_height > s.viewport_height && s.transient_scrollbar_visible
+    }
+}
+
+pub fn ScrollViewState.set_scrollbar(mut s: ScrollViewState, mode: ScrollbarMode) {
+    if s.scrollbar == mode { return }
+    s.scrollbar = mode
+    match mode {
+        .Auto => {
+            if s.scrollbar_active {
+                s.mark_scrollbar_activity()
+            }
+        }
+        _ => {
+            s.transient_scrollbar_visible = false
+            s.hide_timer_active = false
+            s.hide_elapsed_ms = 0u64
+        }
+    }
+}
+
+priv fn ScrollViewState.mark_scrollbar_activity(mut s: ScrollViewState) {
+    if s.scrollbar != .Auto || s.content_height <= s.viewport_height { return }
+    s.transient_scrollbar_visible = true
+    s.hide_elapsed_ms = 0u64
+    s.hide_timer_active = !s.scrollbar_active
+}
+
+pub fn ScrollViewState.set_scrollbar_active(mut s: ScrollViewState, active: bool) {
+    if s.scrollbar_active == active { return }
+    s.scrollbar_active = active
+    s.mark_scrollbar_activity()
+}
+
+pub fn ScrollViewState.tick_ms(mut s: ScrollViewState, ms: u64) {
+    if !s.hide_timer_active { return }
+    s.hide_elapsed_ms += ms
+    if s.hide_elapsed_ms >= s.hide_delay_ms {
+        s.hide_timer_active = false
+        s.hide_elapsed_ms = 0u64
+        s.transient_scrollbar_visible = false
+    }
+}
+
+pub fn ScrollViewState.scroll_to(mut s: ScrollViewState, target: u64, disable_follow: bool) {
+    let max_top = if s.content_height > s.viewport_height {
+        s.content_height - s.viewport_height
+    } else {
+        0u64
+    }
+    let next = if target < max_top { target } else { max_top }
+    let next_suppressed = disable_follow && next == max_top
+    let next_following = !next_suppressed && s.follow_end && next == max_top
+    let moved = next != s.scroll_top
+    if moved { s.resize_anchor = .None }
+    s.scroll_top = next
+    s.following_end = next_following
+    s.follow_suppressed_at_end = next_suppressed
+    if moved { s.mark_scrollbar_activity() }
+}
+
+/// Scrolls by `delta` rows, returning the unused delta that did not fit.
+pub fn ScrollViewState.scroll_by(mut s: ScrollViewState, delta: i64) -> i64 {
+    if delta == 0i64 { return 0i64 }
+    let max_top = if s.content_height > s.viewport_height {
+        s.content_height - s.viewport_height
+    } else {
+        0u64
+    }
+    let start = if s.following_end { max_top } else { s.scroll_top }
+    let raw = start.to_i64() + delta
+    let clamped = if raw < 0i64 { 0i64 } else if raw > max_top.to_i64() { max_top.to_i64() } else { raw }
+    let moved = clamped - start.to_i64()
+    if moved != 0i64 { s.resize_anchor = .None }
+    s.scroll_top = clamped.to_u64()
+    s.following_end = s.follow_end && s.scroll_top == max_top
+    s.follow_suppressed_at_end = false
+    if moved != 0i64 { s.mark_scrollbar_activity() }
+    delta - moved
+}
+
+pub fn ScrollViewState.scroll_to_start(mut s: ScrollViewState) {
+    let fits = s.content_height <= s.viewport_height
+    let changed = s.scroll_top != 0u64 || s.following_end != (s.follow_end && fits)
+    s.scroll_top = 0u64
+    s.following_end = s.follow_end && fits
+    s.follow_suppressed_at_end = false
+    if changed {
+        s.resize_anchor = .None
+        s.mark_scrollbar_activity()
+    }
+}
+
+pub fn ScrollViewState.scroll_to_end(mut s: ScrollViewState) {
+    let max_top = if s.content_height > s.viewport_height {
+        s.content_height - s.viewport_height
+    } else {
+        0u64
+    }
+    let changed = s.scroll_top != max_top || s.following_end != s.follow_end
+    s.scroll_top = max_top
+    s.following_end = s.follow_end
+    s.follow_suppressed_at_end = false
+    if changed {
+        s.resize_anchor = .None
+        s.mark_scrollbar_activity()
+    }
+}
+
+priv fn ScrollViewState.update_layout(
+    mut s: ScrollViewState,
+    content_height: u64,
+    viewport_height: u64,
+    content_width: u64,
+    metas: Vec<ScrollChildLineMeta>,
+    has_metas: bool,
+) {
+    s.content_height = content_height
+    s.viewport_height = viewport_height
+    let max_top = if content_height > viewport_height { content_height - viewport_height } else { 0u64 }
+    let used_anchor: Option<ScrollAnchor> = .None
+
+    if s.following_end {
+        s.scroll_top = max_top
+    } else {
+        let top = s.scroll_top
+        if has_metas && s.has_last_child_metas && content_width != s.last_content_width {
+            let candidate: Option<ScrollAnchor> = match s.resize_anchor {
+                .Some(a) => .Some(a.clone())
+                .None => anchor_at(s.last_child_metas, top)
+            }
+            if candidate is .Some(a) {
+                if row_of_anchor(metas, a) is .Some(found_row) {
+                    top = found_row
+                    used_anchor = .Some(a)
+                }
+            }
+        }
+        s.scroll_top = if top < max_top { top } else { max_top }
+        if used_anchor.is_some() && s.scroll_top == max_top {
+            s.follow_suppressed_at_end = true
+        }
+    }
+    if s.scroll_top < max_top {
+        s.follow_suppressed_at_end = false
+    }
+    if s.follow_end && s.scroll_top == max_top && !s.follow_suppressed_at_end {
+        s.following_end = true
+    }
+
+    if s.following_end {
+        s.last_child_metas = []
+        s.has_last_child_metas = false
+        s.resize_anchor = .None
+    } else {
+        s.last_child_metas = metas.clone()
+        s.has_last_child_metas = has_metas
+        s.last_content_width = content_width
+        if used_anchor is .Some(a) {
+            s.resize_anchor = .Some(a)
+        } else if content_width == s.last_content_width {
+            // Keep anchor if unchanged width? Only clear on scroll/content mismatch.
+        }
+    }
+
+    if content_height <= viewport_height {
+        s.transient_scrollbar_visible = false
+        s.hide_timer_active = false
+        s.hide_elapsed_ms = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render cache (#9549) & runtime state
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CacheWidthEntry {
+    pub width: u64
+    pub lines: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CacheNodeEntry {
+    pub node_id: u64
+    pub widths: Vec<CacheWidthEntry>
+}
+
+@derive(Eq, Show)
+pub struct LayoutRenderCache {
+    pub entries: Vec<CacheNodeEntry> = []
+}
+
+pub fn LayoutRenderCache.new() -> LayoutRenderCache {
+    LayoutRenderCache {}
+}
+
+pub fn LayoutRenderCache.widths_for(c: LayoutRenderCache, node_id: u64) -> Vec<u64> {
+    for e in c.entries {
+        if e.node_id == node_id {
+            let out: Vec<u64> = []
+            for w in e.widths { out.push(w.width) }
+            return out
+        }
+    }
+    []
+}
+
+priv fn cache_get(c: LayoutRenderCache, node_id: u64, width: u64) -> Option<Vec<str>> {
+    for e in c.entries {
+        if e.node_id == node_id {
+            for w in e.widths {
+                if w.width == width {
+                    return .Some(w.lines.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cache_put(mut c: LayoutRenderCache, node_id: u64, width: u64, lines: Vec<str>) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].node_id == node_id {
+            for j in 0..c.entries[i].widths.len() {
+                if c.entries[i].widths[j].width == width {
+                    c.entries[i].widths[j].lines = lines.clone()
+                    return
+                }
+            }
+            c.entries[i].widths.push(CacheWidthEntry { width: width, lines: lines.clone() })
+            return
+        }
+    }
+    c.entries.push(CacheNodeEntry {
+        node_id: node_id,
+        widths: [CacheWidthEntry { width: width, lines: lines.clone() }],
+    })
+}
+
+@derive(Eq, Show, Copy)
+pub struct NodeRenderCount {
+    pub node_id: u64
+    pub count: u64
+}
+
+@derive(Eq, Show)
+pub struct ScrollEntry {
+    pub node_id: u64
+    pub state: ScrollViewState
+}
+
+pub struct LayoutRuntime {
+    pub render_counts: Vec<NodeRenderCount> = []
+    pub scroll_states: Vec<ScrollEntry> = []
+    pub kitty_registry: KittyImageRegistry = KittyImageRegistry.new()
+}
+
+pub fn LayoutRuntime.new() -> LayoutRuntime {
+    LayoutRuntime {}
+}
+
+pub fn LayoutRuntime.get_render_count(rt: LayoutRuntime, node_id: u64) -> u64 {
+    for rc in rt.render_counts {
+        if rc.node_id == node_id { return rc.count }
+    }
+    0u64
+}
+
+priv fn rt_inc_render_count(mut rt: LayoutRuntime, node_id: u64) {
+    for i in 0..rt.render_counts.len() {
+        if rt.render_counts[i].node_id == node_id {
+            rt.render_counts[i].count += 1u64
+            return
+        }
+    }
+    rt.render_counts.push(NodeRenderCount { node_id: node_id, count: 1u64 })
+}
+
+pub fn LayoutRuntime.get_scroll_state(rt: LayoutRuntime, node_id: u64) -> Option<ScrollViewState> {
+    for se in rt.scroll_states {
+        if se.node_id == node_id { return .Some(se.state.clone()) }
+    }
+    .None
+}
+
+pub fn LayoutRuntime.set_scroll_state(mut rt: LayoutRuntime, node_id: u64, state: ScrollViewState) {
+    for i in 0..rt.scroll_states.len() {
+        if rt.scroll_states[i].node_id == node_id {
+            rt.scroll_states[i].state = state.clone()
+            return
+        }
+    }
+    rt.scroll_states.push(ScrollEntry { node_id: node_id, state: state.clone() })
+}
+
+priv fn rt_get_or_init_scroll(mut rt: LayoutRuntime, node_id: u64, config: ScrollViewConfig) -> ScrollViewState {
+    if rt.get_scroll_state(node_id) is .Some(st) {
+        return st
+    }
+    let st = ScrollViewState.new(config)
+    rt.set_scroll_state(node_id, st)
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Stack size allocation (matching upstream `components/stack.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn allocate_stack_sizes(
+    entries: Vec<StackEntry>,
+    intrinsic: Vec<u64>,
+    available_opt: Option<u64>,
+    gap: u64,
+) -> Vec<u64> {
+    let n = entries.len()
+    let sizes: Vec<u64> = []
+    for i in 0..n {
+        let base = intrinsic[i]
+        let min_s = entries[i].min_size
+        sizes.push(if base > min_s { base } else { min_s })
+    }
+    let .Some(avail) = available_opt else { return sizes }
+    let gap_total = if n > 1u64 { (n - 1u64) * gap } else { 0u64 }
+    let budget = if avail > gap_total { avail - gap_total } else { 0u64 }
+    let used = 0u64
+    for s in sizes { used += s }
+
+    if used < budget {
+        let extra = budget - used
+        let total_grow = 0u64
+        for e in entries { total_grow += e.grow }
+        if total_grow > 0u64 {
+            let distributed = 0u64
+            let last_grow_idx = 0u64
+            for i in 0..n {
+                if entries[i].grow > 0u64 { last_grow_idx = i }
+            }
+            for i in 0..n {
+                if entries[i].grow == 0u64 { continue }
+                let share = if i == last_grow_idx {
+                    extra - distributed
+                } else {
+                    (extra * entries[i].grow) / total_grow
+                }
+                sizes[i] += share
+                distributed += share
+            }
+        }
+    } else if used > budget {
+        let deficit = used - budget
+        let remaining = deficit
+        let guard = 0u64
+        while remaining > 0u64 && guard < 16u64 {
+            guard += 1u64
+            let total_shrink_cap = 0u64
+            for i in 0..n {
+                if entries[i].shrink == 0u64 { continue }
+                let min_s = entries[i].min_size
+                if sizes[i] > min_s {
+                    total_shrink_cap += entries[i].shrink
+                }
+            }
+            if total_shrink_cap == 0u64 { break }
+            let reduced_any = false
+            for i in 0..n {
+                if remaining == 0u64 { break }
+                if entries[i].shrink == 0u64 { continue }
+                let min_s = entries[i].min_size
+                if sizes[i] <= min_s { continue }
+                let room = sizes[i] - min_s
+                let share = (remaining * entries[i].shrink) / total_shrink_cap
+                let take = if share == 0u64 { 1u64 } else { share }
+                let actual = if take < room { take } else { room }
+                let actual2 = if actual < remaining { actual } else { remaining }
+                sizes[i] -= actual2
+                remaining -= actual2
+                if actual2 > 0u64 { reduced_any = true }
+            }
+            if !reduced_any { break }
+        }
+    }
+    sizes
+}
+
+priv fn measure_intrinsic_min_height(node: LayoutNode, width: u64, mut rt: LayoutRuntime, mut cache: LayoutRenderCache, reuse: Option<LayoutRenderCache>) -> u64 {
+    match node {
+        .VStackNode { entries, gap, .. } => {
+            let sum = 0u64
+            let vis_count = 0u64
+            for e in entries {
+                if !e.visible { continue }
+                vis_count += 1u64
+                let h = match e.basis {
+                    .Fixed { size } => size
+                    .Auto => measure_intrinsic_min_height(e.node, width, mut rt, mut cache, reuse)
+                }
+                let eff = if h > e.min_size { h } else { e.min_size }
+                sum += eff
+            }
+            let gt = if vis_count > 1u64 { (vis_count - 1u64) * gap } else { 0u64 }
+            sum + gt
+        }
+        _ => render_cached_node(node, width, mut rt, mut cache, reuse).len()
+    }
+}
+
+priv fn render_cached_node(
+    node: LayoutNode,
+    width: u64,
+    mut rt: LayoutRuntime,
+    mut cache: LayoutRenderCache,
+    reuse: Option<LayoutRenderCache>,
+) -> Vec<str> {
+    let safe_w = if width < 1u64 { 1u64 } else { width }
+    let nid = layout_node_id(node)
+    if cache_get(cache, nid, safe_w) is .Some(lines) {
+        return lines
+    }
+    if reuse is .Some(r) {
+        if cache_get(r, nid, safe_w) is .Some(lines) {
+            cache_put(mut cache, nid, safe_w, lines)
+            return lines
+        }
+    }
+    rt_inc_render_count(mut rt, nid)
+    let lines = render_node_direct(node, safe_w, mut rt, mut cache, reuse)
+    cache_put(mut cache, nid, safe_w, lines)
+    lines
+}
+
+priv fn render_node_direct(
+    node: LayoutNode,
+    width: u64,
+    mut rt: LayoutRuntime,
+    mut cache: LayoutRenderCache,
+    reuse: Option<LayoutRenderCache>,
+) -> Vec<str> {
+    match node {
+        .TextNode { text, .. } => text.render(width)
+        .SpacerNode { spacer, .. } => spacer.render(width)
+        .TruncatedTextNode { widget, .. } => widget.render(width)
+        .RawLinesNode { lines, style_prefix, style_suffix, .. } => {
+            if style_prefix.is_empty() { return lines.clone() }
+            let out: Vec<str> = []
+            for l in lines { out.push("${style_prefix}${l}${style_suffix}") }
+            out
+        }
+        .BoxNode { bx, children, .. } => {
+            let inner_w = if width > bx.padding_x * 2u64 { width - bx.padding_x * 2u64 } else { 1u64 }
+            let all: Vec<str> = []
+            for ch in children {
+                for l in render_cached_node(ch, inner_w, mut rt, mut cache, reuse) {
+                    all.push(l.clone())
+                }
+            }
+            bx.render_lines(all, width)
+        }
+        .PaddingNode { top, right, bottom, left, child, .. } => {
+            let inner_w = if width > left + right { width - left - right } else { 1u64 }
+            let all: Vec<str> = []
+            for ch in child {
+                for l in render_cached_node(ch, inner_w, mut rt, mut cache, reuse) {
+                    all.push(l.clone())
+                }
+            }
+            Padding { top: top, right: right, bottom: bottom, left: left }.render_lines(all, width)
+        }
+        .ContainerNode { children, prepend_lines, style_prefix, style_suffix, .. } => {
+            let out: Vec<str> = []
+            for pl in prepend_lines { out.push(pl.clone()) }
+            for ch in children {
+                for l in render_cached_node(ch, width, mut rt, mut cache, reuse) {
+                    if style_prefix.is_empty() {
+                        out.push(l.clone())
+                    } else {
+                        out.push("${style_prefix}${l}${style_suffix}")
+                    }
+                }
+            }
+            out
+        }
+        .VirtualLinesNode { total_len, rows, .. } => {
+            // Only materialized if rendered directly; ScrollNode uses virtual path!
+            let out: Vec<str> = []
+            if total_len <= 1024u64 {
+                for i in 0..total_len {
+                    let found = ""
+                    for sr in rows {
+                        if sr.index == i { found = sr.text.clone(); break }
+                    }
+                    out.push(found)
+                }
+            }
+            out
+        }
+        .VStackNode { entries, gap, .. } => {
+            let out: Vec<str> = []
+            let first = true
+            for e in entries {
+                if !e.visible { continue }
+                if !first {
+                    for _ in 0..gap { out.push("") }
+                }
+                first = false
+                let lines = render_cached_node(e.node, width, mut rt, mut cache, reuse)
+                for l in lines { out.push(l.clone()) }
+                if lines.len() < e.min_size {
+                    for _ in lines.len()..e.min_size { out.push("") }
+                }
+            }
+            out
+        }
+        .HStackNode { entries, gap, .. } => {
+            let vis: Vec<StackEntry> = []
+            for e in entries {
+                if e.visible { vis.push(e.clone()) }
+            }
+            let intrinsic: Vec<u64> = []
+            for e in vis {
+                match e.basis {
+                    .Fixed { size } => intrinsic.push(size)
+                    .Auto => {
+                        let ls = render_cached_node(e.node, width, mut rt, mut cache, reuse)
+                        let mx = 0u64
+                        for l in ls {
+                            let vw = visible_width(l)
+                            if vw > mx { mx = vw }
+                        }
+                        intrinsic.push(mx)
+                    }
+                }
+            }
+            let widths = allocate_stack_sizes(vis, intrinsic, .Some(width), gap)
+            let cols: Vec<Vec<str>> = []
+            let max_h = 0u64
+            for i in 0..vis.len() {
+                if widths[i] == 0u64 {
+                    cols.push([])
+                    continue
+                }
+                let ls = render_cached_node(vis[i].node, widths[i], mut rt, mut cache, reuse)
+                if ls.len() > max_h { max_h = ls.len() }
+                cols.push(ls)
+            }
+            let out: Vec<str> = []
+            let gap_str = lb_repeat(" ", gap)
+            for r in 0..max_h {
+                let row_buf = std.bytes.Bytes.new()
+                for i in 0..vis.len() {
+                    if i > 0u64 { row_buf.push_str(gap_str) }
+                    if widths[i] == 0u64 { continue }
+                    let cell_line = if r < cols[i].len() { cols[i][r].clone() } else { "" }
+                    let clipped = lb_slice_by_column(cell_line, 0u64, widths[i])
+                    let vw = visible_width(clipped)
+                    row_buf.push_str(clipped)
+                    if vw < widths[i] {
+                        row_buf.push_str(lb_repeat(" ", widths[i] - vw))
+                    }
+                }
+                out.push((try std.text.from_utf8_slice(row_buf.view_of())).ok() ?? "")
+            }
+            out
+        }
+        .ScrollNode { child, config, .. } => {
+            if child.is_empty() { return [] }
+            let cw = match config.scrollbar {
+                .Always if width > 1u64 => width - 1u64
+                _ => width
+            }
+            let lines = render_cached_node(child[0], cw, mut rt, mut cache, reuse)
+            if cw == width {
+                lines
+            } else {
+                let out: Vec<str> = []
+                for l in lines { out.push("${l} ") }
+                out
+            }
+        }
+    }
+}
+
+priv fn collect_container_metas(
+    node: LayoutNode,
+    path_prefix: Vec<u64>,
+    width: u64,
+    mut rt: LayoutRuntime,
+    mut cache: LayoutRenderCache,
+    reuse: Option<LayoutRenderCache>,
+    mut out_lines: Vec<str>,
+    mut out_metas: Vec<ScrollChildLineMeta>,
+) -> bool {
+    match node {
+        .ContainerNode { children, prepend_lines, style_prefix, style_suffix, .. } => {
+            if !prepend_lines.is_empty() {
+                // Header/removed rows break 1:1 child line alignment (#13255)
+                for pl in prepend_lines { out_lines.push(pl.clone()) }
+                for ch in children {
+                    for l in render_cached_node(ch, width, mut rt, mut cache, reuse) {
+                        out_lines.push(if style_prefix.is_empty() { l.clone() } else { "${style_prefix}${l}${style_suffix}" })
+                    }
+                }
+                return false
+            }
+            let all_ok = true
+            for i in 0..children.len() {
+                let child_path = path_prefix.clone()
+                child_path.push(i)
+                child_path.push(layout_node_id(children[i]))
+                let ch = children[i].clone()
+                match ch {
+                    .ContainerNode { .. } => {
+                        let ok = collect_container_metas(ch, child_path, width, mut rt, mut cache, reuse, mut out_lines, mut out_metas)
+                        if !ok { all_ok = false }
+                    }
+                    _ => {
+                        let lines = render_cached_node(ch, width, mut rt, mut cache, reuse)
+                        let char_acc = 0u64
+                        for r in 0..lines.len() {
+                            let styled = if style_prefix.is_empty() { lines[r].clone() } else { "${style_prefix}${lines[r]}${style_suffix}" }
+                            let anchor_txt = lb_extract_anchor_text(styled)
+                            let is_blank = !lb_has_non_whitespace(anchor_txt)
+                            let lchars = 0u64
+                            for _ in anchor_txt.chars() { lchars += 1u64 }
+                            out_lines.push(styled)
+                            out_metas.push(ScrollChildLineMeta {
+                                path: child_path.clone(),
+                                row_in_child: r,
+                                is_blank: is_blank,
+                                char_offset_before: char_acc,
+                                line_chars: lchars,
+                            })
+                            char_acc += lchars
+                        }
+                    }
+                }
+            }
+            all_ok && out_metas.len() == out_lines.len()
+        }
+        _ => false
+    }
+}
+
+priv fn lookup_sparse_row(rows: Vec<SparseRow>, idx: u64) -> str {
+    for sr in rows {
+        if sr.index == idx { return sr.text.clone() }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Layout tree output & frame painting
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LayoutBoxResult {
+    pub node_id: u64
+    pub rect: LayoutRect
+    pub clip: LayoutRect
+    pub children: Vec<LayoutBoxResult>
+    pub lines: Vec<str>
+    pub has_lines: bool
+    pub is_scroll: bool
+    pub scroll_id: u64
+    pub virtual_total: u64
+    pub virtual_rows: Vec<SparseRow>
+    pub is_virtual: bool
+}
+
+pub struct LayoutFrame {
+    pub root: LayoutBoxResult
+    pub width: u64
+    pub height: u64
+    pub lines: Vec<str>
+    pub render_cache: LayoutRenderCache
+    pub runtime: LayoutRuntime
+}
+
+priv fn translate_box(mut bx: LayoutBoxResult, delta_y: i64) {
+    bx.rect.y += delta_y
+    for i in 0..bx.children.len() {
+        translate_box(mut bx.children[i], delta_y)
+    }
+}
+
+priv fn update_clips(mut bx: LayoutBoxResult, parent_clip: LayoutRect) {
+    bx.clip = lb_intersect(parent_clip, bx.rect)
+    for i in 0..bx.children.len() {
+        update_clips(mut bx.children[i], bx.clip)
+    }
+}
+
+priv fn layout_component(
+    node: LayoutNode,
+    x: i64,
+    y: i64,
+    width: u64,
+    height_opt: Option<u64>,
+    clip: LayoutRect,
+    mut rt: LayoutRuntime,
+    mut cache: LayoutRenderCache,
+    reuse: Option<LayoutRenderCache>,
+) -> LayoutBoxResult {
+    let safe_w = if width < 1u64 { 1u64 } else { width }
+    let nid = layout_node_id(node)
+
+    match node {
+        .ScrollNode { child, config, .. } => {
+            if child.is_empty() {
+                let vh = match height_opt { .Some(h) => h, .None => 0u64 }
+                let rect = LayoutRect { x: x, y: y, width: safe_w, height: vh }
+                return LayoutBoxResult {
+                    node_id: nid, rect: rect, clip: lb_intersect(clip, rect),
+                    children: [], lines: [], has_lines: false,
+                    is_scroll: true, scroll_id: nid, virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                }
+            }
+            let st = rt_get_or_init_scroll(mut rt, nid, config)
+            let prev_top = st.scroll_top
+            let content_w = st.get_content_width(safe_w)
+            let ch = child[0].clone()
+
+            if ch is .VirtualLinesNode { total_len, rows, .. } {
+                let vh = match height_opt { .Some(h) => h, .None => total_len }
+                st.update_layout(total_len, vh, content_w, [], false)
+                rt.set_scroll_state(nid, st)
+                let rect = LayoutRect { x: x, y: y, width: safe_w, height: vh }
+                let cclip = lb_intersect(clip, rect)
+                let child_box = LayoutBoxResult {
+                    node_id: layout_node_id(ch),
+                    rect: LayoutRect { x: x, y: y - st.scroll_top.to_i64(), width: content_w, height: total_len },
+                    clip: cclip,
+                    children: [], lines: [], has_lines: false,
+                    is_scroll: false, scroll_id: 0u64,
+                    virtual_total: total_len, virtual_rows: rows.clone(), is_virtual: true,
+                }
+                return LayoutBoxResult {
+                    node_id: nid, rect: rect, clip: cclip,
+                    children: [child_box], lines: [], has_lines: false,
+                    is_scroll: true, scroll_id: nid, virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                }
+            }
+
+            let content_lines: Vec<str> = []
+            let metas: Vec<ScrollChildLineMeta> = []
+            let has_metas = false
+            match ch {
+                .ContainerNode { .. } => {
+                    has_metas = collect_container_metas(ch, [], content_w, mut rt, mut cache, reuse, mut content_lines, mut metas)
+                    let content_h = content_lines.len()
+                    let vh = match height_opt { .Some(h) => h, .None => content_h }
+                    st.update_layout(content_h, vh, content_w, metas, has_metas)
+                    rt.set_scroll_state(nid, st)
+                    let rect = LayoutRect { x: x, y: y, width: safe_w, height: vh }
+                    let cclip = lb_intersect(clip, rect)
+                    let child_box = LayoutBoxResult {
+                        node_id: layout_node_id(ch),
+                        rect: LayoutRect { x: x, y: y - prev_top.to_i64(), width: content_w, height: content_h },
+                        clip: cclip,
+                        children: [],
+                        lines: content_lines.clone(),
+                        has_lines: true,
+                        is_scroll: false, scroll_id: 0u64,
+                        virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                    }
+                    translate_box(mut child_box, prev_top.to_i64() - st.scroll_top.to_i64())
+                    update_clips(mut child_box, cclip)
+                    LayoutBoxResult {
+                        node_id: nid, rect: rect, clip: cclip,
+                        children: [child_box],
+                        lines: content_lines, has_lines: false,
+                        is_scroll: true, scroll_id: nid,
+                        virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                    }
+                }
+                _ => {
+                    let child_box = layout_component(ch, x, y - prev_top.to_i64(), content_w, .None, clip, mut rt, mut cache, reuse)
+                    let content_h = child_box.rect.height
+                    let vh = match height_opt { .Some(h) => h, .None => content_h }
+                    st.update_layout(content_h, vh, content_w, [], false)
+                    rt.set_scroll_state(nid, st)
+                    let rect = LayoutRect { x: x, y: y, width: safe_w, height: vh }
+                    let cclip = lb_intersect(clip, rect)
+                    translate_box(mut child_box, prev_top.to_i64() - st.scroll_top.to_i64())
+                    update_clips(mut child_box, cclip)
+                    LayoutBoxResult {
+                        node_id: nid, rect: rect, clip: cclip,
+                        children: [child_box],
+                        lines: [], has_lines: false,
+                        is_scroll: true, scroll_id: nid,
+                        virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                    }
+                }
+            }
+        }
+        .VStackNode { entries, gap, .. } => {
+            let vis: Vec<StackEntry> = []
+            for e in entries { if e.visible { vis.push(e.clone()) } }
+            let intrinsic: Vec<u64> = []
+            for e in vis {
+                match e.basis {
+                    .Fixed { size } => intrinsic.push(size)
+                    .Auto => {
+                        let h = measure_intrinsic_min_height(e.node, safe_w, mut rt, mut cache, reuse)
+                        intrinsic.push(h)
+                    }
+                }
+            }
+            let sizes = allocate_stack_sizes(vis, intrinsic, height_opt, gap)
+            let gap_total = if vis.len() > 1u64 { (vis.len() - 1u64) * gap } else { 0u64 }
+            let natural_h = gap_total
+            for sz in sizes { natural_h += sz }
+            let alloc_h = match height_opt { .Some(h) => h, .None => natural_h }
+            let rect = LayoutRect { x: x, y: y, width: safe_w, height: alloc_h }
+            let cclip = lb_intersect(clip, rect)
+            let ch_boxes: Vec<LayoutBoxResult> = []
+            let cy = y
+            for i in 0..vis.len() {
+                let cb = layout_component(vis[i].node, x, cy, safe_w, .Some(sizes[i]), cclip, mut rt, mut cache, reuse)
+                ch_boxes.push(cb)
+                cy += sizes[i].to_i64() + gap.to_i64()
+            }
+            LayoutBoxResult {
+                node_id: nid, rect: rect, clip: cclip,
+                children: ch_boxes, lines: [], has_lines: false,
+                is_scroll: false, scroll_id: 0u64,
+                virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+            }
+        }
+        .HStackNode { entries, gap, align, .. } => {
+            let vis: Vec<StackEntry> = []
+            for e in entries { if e.visible { vis.push(e.clone()) } }
+            let intrinsic_w: Vec<u64> = []
+            for e in vis {
+                match e.basis {
+                    .Fixed { size } => intrinsic_w.push(size)
+                    .Auto => {
+                        let ls = render_cached_node(e.node, safe_w, mut rt, mut cache, reuse)
+                        let mx = 0u64
+                        for l in ls {
+                            let vw = visible_width(l)
+                            if vw > mx { mx = vw }
+                        }
+                        intrinsic_w.push(mx)
+                    }
+                }
+            }
+            let widths = allocate_stack_sizes(vis, intrinsic_w, .Some(safe_w), gap)
+            let intrinsic_h: Vec<u64> = []
+            for i in 0..vis.len() {
+                if widths[i] == 0u64 {
+                    intrinsic_h.push(0u64)
+                } else {
+                    let ls = render_cached_node(vis[i].node, widths[i], mut rt, mut cache, reuse)
+                    intrinsic_h.push(ls.len())
+                }
+            }
+            let natural_h = 0u64
+            for h in intrinsic_h { if h > natural_h { natural_h = h } }
+            let alloc_h = match height_opt { .Some(h) => h, .None => natural_h }
+            let rect = LayoutRect { x: x, y: y, width: safe_w, height: alloc_h }
+            let cclip = lb_intersect(clip, rect)
+            let ch_boxes: Vec<LayoutBoxResult> = []
+            let cx = x
+            for i in 0..vis.len() {
+                let cw = widths[i]
+                let nat_h = intrinsic_h[i]
+                let ch_h = match align {
+                    .Stretch => alloc_h
+                    _ => if nat_h < alloc_h { nat_h } else { alloc_h }
+                }
+                let cy = match align {
+                    .Center => y + ((alloc_h - ch_h) / 2u64).to_i64()
+                    .End => y + (alloc_h - ch_h).to_i64()
+                    _ => y
+                }
+                if cw == 0u64 {
+                    ch_boxes.push(LayoutBoxResult {
+                        node_id: layout_node_id(vis[i].node),
+                        rect: LayoutRect { x: cx, y: cy, width: 0u64, height: ch_h },
+                        clip: LayoutRect { x: cx, y: cy, width: 0u64, height: 0u64 },
+                        children: [], lines: [], has_lines: false,
+                        is_scroll: false, scroll_id: 0u64,
+                        virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+                    })
+                } else {
+                    ch_boxes.push(layout_component(vis[i].node, cx, cy, cw, .Some(ch_h), cclip, mut rt, mut cache, reuse))
+                }
+                cx += cw.to_i64() + gap.to_i64()
+            }
+            LayoutBoxResult {
+                node_id: nid, rect: rect, clip: cclip,
+                children: ch_boxes, lines: [], has_lines: false,
+                is_scroll: false, scroll_id: 0u64,
+                virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+            }
+        }
+        _ => {
+            let lines = render_cached_node(node, safe_w, mut rt, mut cache, reuse)
+            let alloc_h = match height_opt { .Some(h) => h, .None => lines.len() }
+            let rect = LayoutRect { x: x, y: y, width: safe_w, height: alloc_h }
+            LayoutBoxResult {
+                node_id: nid, rect: rect, clip: lb_intersect(clip, rect),
+                children: [], lines: lines, has_lines: true,
+                is_scroll: false, scroll_id: 0u64,
+                virtual_total: 0u64, virtual_rows: [], is_virtual: false,
+            }
+        }
+    }
+}
+
+priv fn paint_scrollbar(
+    bx: LayoutBoxResult,
+    scroll_node_config: Option<ScrollViewConfig>,
+    rt: LayoutRuntime,
+    mut screen: Vec<str>,
+    total_width: u64,
+) {
+    if !bx.is_scroll || bx.rect.width == 0u64 || bx.rect.height == 0u64 { return }
+    let .Some(st) = rt.get_scroll_state(bx.scroll_id) else { return }
+    if !st.is_scrollbar_visible() { return }
+    let content_h = if !bx.children.is_empty() { bx.children[0].rect.height } else { st.content_height }
+    let track_h = bx.rect.height
+    let min_thumb = if 2u64 < track_h { 2u64 } else { track_h }
+    let raw_thumb = if content_h == 0u64 { track_h } else { (track_h * track_h * 2u64 + content_h) / (content_h * 2u64) }
+    let thumb_h = if raw_thumb < min_thumb { min_thumb } else if raw_thumb > track_h { track_h } else { raw_thumb }
+    let max_top = if content_h > track_h { content_h - track_h } else { 0u64 }
+    let max_thumb_top = track_h - thumb_h
+    let thumb_off = if max_top == 0u64 { 0u64 } else { (st.scroll_top * max_thumb_top * 2u64 + max_top) / (max_top * 2u64) }
+    let col = (bx.rect.x + bx.rect.width.to_i64() - 1i64).to_u64()
+    if col.to_i64() < bx.clip.x || col.to_i64() >= bx.clip.x + bx.clip.width.to_i64() { return }
+
+    let (track_pre, track_suf, thumb_pre, thumb_suf) = match scroll_node_config {
+        .Some(c) => (c.track_prefix.clone(), c.track_suffix.clone(), c.thumb_prefix.clone(), c.thumb_suffix.clone())
+        .None => ("\x1b[90m", "\x1b[39m", "\x1b[37m", "\x1b[39m")
+    }
+    let preserve_bg = st.scrollbar != .Always
+    for off in 0..track_h {
+        let row_i = bx.rect.y + off.to_i64()
+        if row_i < bx.clip.y || row_i >= bx.clip.y + bx.clip.height.to_i64() { continue }
+        if row_i < 0i64 || row_i.to_u64() >= screen.len() { continue }
+        let row = row_i.to_u64()
+        let is_thumb = off >= thumb_off && off < thumb_off + thumb_h
+        let glyph = if is_thumb {
+            if st.scrollbar_active { "█" } else { "┃" }
+        } else {
+            "│"
+        }
+        let repl = if is_thumb {
+            "${thumb_pre}${glyph}${thumb_suf}"
+        } else {
+            "${track_pre}${glyph}${track_suf}"
+        }
+        screen[row] = lb_replace_scrollbar_cell(screen[row], col, total_width, repl, preserve_bg)
+    }
+}
+
+priv fn find_scroll_config(node: LayoutNode, target_id: u64) -> Option<ScrollViewConfig> {
+    match node {
+        .ScrollNode { id, child, config } => {
+            if id == target_id { return .Some(config.clone()) }
+            for ch in child {
+                if find_scroll_config(ch, target_id) is .Some(c) { return .Some(c.clone()) }
+            }
+            .None
+        }
+        .VStackNode { entries, .. } => {
+            for e in entries {
+                if find_scroll_config(e.node, target_id) is .Some(c) { return .Some(c.clone()) }
+            }
+            .None
+        }
+        .HStackNode { entries, .. } => {
+            for e in entries {
+                if find_scroll_config(e.node, target_id) is .Some(c) { return .Some(c.clone()) }
+            }
+            .None
+        }
+        .BoxNode { children, .. } => {
+            for ch in children {
+                if find_scroll_config(ch, target_id) is .Some(c) { return .Some(c.clone()) }
+            }
+            .None
+        }
+        .ContainerNode { children, .. } => {
+            for ch in children {
+                if find_scroll_config(ch, target_id) is .Some(c) { return .Some(c.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn paint_box(
+    bx: LayoutBoxResult,
+    root_node: LayoutNode,
+    rt: LayoutRuntime,
+    mut screen: Vec<str>,
+    total_width: u64,
+) {
+    let first_row = if bx.rect.y > bx.clip.y { bx.rect.y } else { bx.clip.y }
+    if first_row < 0i64 { first_row = 0i64 }
+    let r_end = bx.rect.y + bx.rect.height.to_i64()
+    let c_end = bx.clip.y + bx.clip.height.to_i64()
+    let s_end = screen.len().to_i64()
+    let last_row = if r_end < c_end { r_end } else { c_end }
+    if last_row > s_end { last_row = s_end }
+
+    if bx.is_virtual {
+        let row_i = first_row
+        while row_i < last_row {
+            let src_idx_i = row_i - bx.rect.y
+            if src_idx_i >= 0i64 {
+                let src_idx = src_idx_i.to_u64()
+                if src_idx < bx.virtual_total {
+                    let line = lookup_sparse_row(bx.virtual_rows, src_idx)
+                    let row = row_i.to_u64()
+                    if bx.rect.x == 0i64 && bx.rect.width >= total_width && screen[row].is_empty() {
+                        screen[row] = line
+                    } else {
+                        screen[row] = lb_composite_line(screen[row], line, bx.rect.x, bx.rect.width, total_width)
+                    }
+                }
+            }
+            row_i += 1i64
+        }
+    } else if bx.has_lines {
+        let row_i = first_row
+        while row_i < last_row {
+            let src_idx_i = row_i - bx.rect.y
+            if src_idx_i >= 0i64 {
+                let src_idx = src_idx_i.to_u64()
+                if src_idx < bx.lines.len() {
+                    let line = bx.lines[src_idx].clone()
+                    if get_kitty_image_metadata(line, rt.kitty_registry) is .Some(meta) {
+                        let clip_bottom = if s_end < c_end { s_end } else { c_end }
+                        let avail_rows = if clip_bottom > row_i { (clip_bottom - row_i).to_u64() } else { 0u64 }
+                        let vis_rows = if meta.rows < avail_rows { meta.rows } else { avail_rows }
+                        if vis_rows < meta.rows {
+                            line = crop_kitty_image_line(line, 0u64, vis_rows, rt.kitty_registry)
+                        }
+                    }
+                    let row = row_i.to_u64()
+                    if bx.rect.x == 0i64 && bx.rect.width >= total_width && (is_image_line(line) || screen[row].is_empty()) {
+                        screen[row] = line
+                    } else {
+                        screen[row] = lb_composite_line(screen[row], line, bx.rect.x, bx.rect.width, total_width)
+                    }
+                }
+            }
+            row_i += 1i64
+        }
+    }
+
+    for ch in bx.children {
+        paint_box(ch, root_node, rt, mut screen, total_width)
+    }
+
+    if bx.is_scroll {
+        let cfg = find_scroll_config(root_node, bx.scroll_id)
+        paint_scrollbar(bx, cfg, rt, mut screen, total_width)
+    }
+}
+
+/// Lays out and paints one frame, keeping only the cache entries actually read by this frame (#9549).
+pub fn render_layout_frame(
+    root: LayoutNode,
+    width: u64,
+    height: u64,
+    rt: LayoutRuntime,
+    reuse: Option<LayoutRenderCache>,
+) -> LayoutFrame {
+    let rt_local = LayoutRuntime {
+        render_counts: rt.render_counts.clone(),
+        scroll_states: rt.scroll_states.clone(),
+        kitty_registry: rt.kitty_registry.copy_registry(),
+    }
+    let cache = LayoutRenderCache.new()
+    let vp = LayoutRect { x: 0i64, y: 0i64, width: width, height: height }
+    let root_box = layout_component(root, 0i64, 0i64, width, .Some(height), vp, mut rt_local, mut cache, reuse)
+    let screen: Vec<str> = []
+    for _ in 0..height {
+        screen.push("")
+    }
+    paint_box(root_box, root, rt_local, mut screen, width)
+    LayoutFrame {
+        root: root_box,
+        width: width,
+        height: height,
+        lines: screen,
+        render_cache: cache,
+        runtime: rt_local,
+    }
+}

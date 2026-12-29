@@ -1,0 +1,1036 @@
+/// Host route admission, resolution, suspension, recovery, link handshake & close lifecycle,
+/// resolve spans, route pattern matching, AND host activation attempt lifecycle (`readyTimeout`
+/// pause/resume across migrations & parking, drain bounded by `closeTimeout`, declaration guards,
+/// given/grantable member checks, chunked eager migrations, followed-member gating, and cycle-safe
+/// depth-capped inert error snapshots).
+/// Models upstream `packages/chord/test/host/route.test.ts` (53 tests)
+/// and `packages/chord/test/host/attempt.test.ts` (64 tests).
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Route Pattern Matching & Route Registry (`host/route.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub pattern: str
+    pub params: Vec<(str, str)>
+    pub score: u64
+}
+
+priv fn split_route_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 {
+            if i > start {
+                out.push(path[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() {
+        out.push(path[start..bytes.len()].clone())
+    }
+    out
+}
+
+/// Matches `path` against `patterns` with precedence: exact literal > `:param` > `*` wildcard.
+pub fn match_route_pattern(patterns: [str], path: str) -> Option<RouteMatch> {
+    let p_segs = split_route_segments(path)
+    let best: Option<RouteMatch> = .None
+    for i in 0..patterns.len() {
+        let pat = patterns[i]
+        let pat_segs = split_route_segments(pat)
+        let params: Vec<(str, str)> = []
+        let score: u64 = 0u64
+        let matched = true
+        let j: u64 = 0u64
+        let k: u64 = 0u64
+        while j < pat_segs.len() {
+            let ps = pat_segs[j]
+            if ps == "*" {
+                // Wildcard consumes the rest of the path.
+                let tail_sb = std.bytes.Bytes.new()
+                for t in k..p_segs.len() {
+                    if t > k { tail_sb.push_str("/") }
+                    tail_sb.push_str(p_segs[t])
+                }
+                let tail = match try tail_sb.to_str() {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+                params.push(("*", move tail))
+                score += 1u64
+                k = p_segs.len()
+                j = pat_segs.len()
+                break
+            }
+            if k >= p_segs.len() { matched = false; break }
+            if ps.starts_with(":") {
+                let pname = ps[1u64..ps.len()].clone()
+                params.push((move pname, p_segs[k].clone()))
+                score += 10u64
+            } else if ps == p_segs[k] {
+                score += 100u64
+            } else {
+                matched = false
+                break
+            }
+            j += 1u64
+            k += 1u64
+        }
+        if matched && k == p_segs.len() {
+            let take = match best {
+                .None => true
+                .Some(b) => score > b.score
+            }
+            if take {
+                best = .Some(RouteMatch {
+                    pattern: pat.clone(),
+                    params: move params,
+                    score,
+                })
+            }
+        }
+    }
+    best
+}
+
+pub const ROUTE_HANDSHAKE_SILENCE_MS: u64 = 30000u64
+
+@derive(Copy, Eq, Show)
+pub enum RoutePhase {
+    Idle
+    Resolving
+    Connected
+    Failed
+    Suspended
+}
+
+@derive(Eq, Show)
+pub struct RouteHold {
+    pub hold_id: u64
+    pub principal_key: str
+    pub status: str
+    pub error: Option<str>
+    pub released: bool
+    pub refused: bool
+    pub peer_incarnation: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RouteSpan {
+    pub span_id: u64
+    pub address: str
+    pub outcome: str
+    pub linked_hold_id: u64
+}
+
+@derive(Eq, Show)
+pub struct RouteReport {
+    pub kind: str
+    pub address: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct RouteEntry {
+    pub address: str
+    pub kind: str
+    pub phase: RoutePhase
+    pub resolve_gen: u64
+    pub suspend_gen: u64
+    pub in_flight_resolve: bool
+    pub handshake_done: bool
+    pub link_started_ms: Option<u64>
+    pub peer_incarnation: Option<str>
+    pub holds: Vec<RouteHold>
+    pub refused_links: u64
+    pub resolve_count: u64
+    pub last_error: Option<str>
+    pub timer_scheduled: bool
+    pub opened_notified: bool
+}
+
+pub struct RouteRegistry {
+    pub loaded: bool
+    pub closed: bool
+    pub declared_kinds: Vec<str>
+    pub entries: Vec<RouteEntry>
+    priv entry_index: Map<str, u64>
+    pub reports: Vec<RouteReport>
+    pub spans: Vec<RouteSpan>
+    pub next_hold_id: u64
+    pub next_span_id: u64
+}
+
+pub fn RouteRegistry.new() -> RouteRegistry {
+    RouteRegistry {
+        loaded: false,
+        closed: false,
+        declared_kinds: [],
+        entries: [],
+        entry_index: Map.new(),
+        reports: [],
+        spans: [],
+        next_hold_id: 1u64,
+        next_span_id: 1u64,
+    }
+}
+
+priv fn RouteRegistry.rebuild_index(mut r: RouteRegistry) -> () {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0..r.entries.len() {
+        idx.insert(r.entries[i].address.clone(), i)
+    }
+    r.entry_index = move idx
+}
+
+priv fn RouteEntry.active_hold_count(e: RouteEntry) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..e.holds.len() {
+        if !e.holds[i].released { c += 1u64 }
+    }
+    c
+}
+
+/// Declares a route kind. Allowed ONLY before `load()`, and once per kind.
+pub fn RouteRegistry.declare_route(mut r: RouteRegistry, kind: str) -> Result<(), str> {
+    if r.loaded { return .Err("already_loaded") }
+    for i in 0..r.declared_kinds.len() {
+        if r.declared_kinds[i] == kind { return .Err("duplicate_kind:$kind") }
+    }
+    r.declared_kinds.push(kind.clone())
+    .Ok(())
+}
+
+pub fn RouteRegistry.mark_loaded(mut r: RouteRegistry) -> () {
+    r.loaded = true
+}
+
+/// Validates host address params (`kind:param1` requires non-empty param matching `kind`).
+pub fn RouteRegistry.validate_address(r: RouteRegistry, kind: str, param: str) -> Result<str, str> {
+    let known = false
+    for i in 0..r.declared_kinds.len() {
+        if r.declared_kinds[i] == kind { known = true; break }
+    }
+    if !known { return .Err("invalid/host_address") }
+    if param.is_empty() { return .Err("invalid/host_address") }
+    .Ok("$kind:$param")
+}
+
+/// Holds a route address for `principal_key`.
+/// - `authorize_ok` = false fails this hold `broken forbidden` without blocking other principals.
+/// - Runs ONE resolve per address, shared by all waiting holds.
+/// - A new hold on a failed address resolves again immediately (no timer).
+pub fn RouteRegistry.hold_route(
+    mut r: RouteRegistry,
+    kind: str,
+    param: str,
+    principal_key: str,
+    authorize_ok: bool,
+    authorize_error: Option<str>
+) -> Result<(u64, bool), str> {
+    if r.closed { return .Err("host_closed") }
+    let addr = match r.validate_address(kind, param) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let hold_id = r.next_hold_id
+    r.next_hold_id += 1u64
+    if !authorize_ok {
+        let msg = match authorize_error {
+            .Some(e) => e.clone()
+            .None => "forbidden"
+        }
+        let pos = match r.entry_index.lookup(addr) {
+            .Some(idx) => idx
+            .None => {
+                let p = r.entries.len()
+                r.entries.push(RouteEntry {
+                    address: addr.clone(),
+                    kind: kind.clone(),
+                    phase: .Idle,
+                    resolve_gen: 0u64,
+                    suspend_gen: 0u64,
+                    in_flight_resolve: false,
+                    handshake_done: false,
+                    link_started_ms: .None,
+                    peer_incarnation: .None,
+                    holds: [],
+                    refused_links: 0u64,
+                    resolve_count: 0u64,
+                    last_error: .None,
+                    timer_scheduled: false,
+                    opened_notified: false,
+                })
+                r.entry_index.insert(addr.clone(), p)
+                p
+            }
+        }
+        r.entries[pos].holds.push(RouteHold {
+            hold_id,
+            principal_key: principal_key.clone(),
+            status: "failed",
+            error: .Some(msg),
+            released: false,
+            refused: true,
+            peer_incarnation: .None,
+        })
+        return .Ok((hold_id, false))
+    }
+
+    match r.entry_index.lookup(addr) {
+        .Some(idx) => {
+            let started_resolve = false
+            if r.entries[idx].phase == .Failed || r.entries[idx].phase == .Idle {
+                r.entries[idx].phase = .Resolving
+                r.entries[idx].in_flight_resolve = true
+                r.entries[idx].resolve_gen += 1u64
+                r.entries[idx].resolve_count += 1u64
+                r.entries[idx].last_error = .None
+                started_resolve = true
+            }
+            let st = match r.entries[idx].phase {
+                .Connected => "live"
+                .Suspended => "suspended"
+                _ => "loading"
+            }
+            r.entries[idx].holds.push(RouteHold {
+                hold_id,
+                principal_key: principal_key.clone(),
+                status: st,
+                error: .None,
+                released: false,
+                refused: false,
+                peer_incarnation: match r.entries[idx].peer_incarnation {
+                    .Some(inc) => .Some(inc.clone())
+                    .None => .None
+                },
+            })
+            .Ok((hold_id, started_resolve))
+        }
+        .None => {
+            let pos = r.entries.len()
+            r.entries.push(RouteEntry {
+                address: addr.clone(),
+                kind: kind.clone(),
+                phase: .Resolving,
+                resolve_gen: 1u64,
+                suspend_gen: 0u64,
+                in_flight_resolve: true,
+                handshake_done: false,
+                link_started_ms: .None,
+                peer_incarnation: .None,
+                holds: [RouteHold {
+                    hold_id,
+                    principal_key: principal_key.clone(),
+                    status: "loading",
+                    error: .None,
+                    released: false,
+                    refused: false,
+                    peer_incarnation: .None,
+                }],
+                refused_links: 0u64,
+                resolve_count: 1u64,
+                last_error: .None,
+                timer_scheduled: false,
+                opened_notified: false,
+            })
+            r.entry_index.insert(addr.clone(), pos)
+            .Ok((hold_id, true))
+        }
+    }
+}
+
+/// Retries a previously refused hold on a route (`ref.retry()`).
+/// After `host.close()`, ends released without resolving anything.
+pub fn RouteRegistry.retry_refused_hold(mut r: RouteRegistry, address: str, hold_id: u64, authorize_now: bool) -> str {
+    let .Some(idx) = r.entry_index.lookup(address) else { return "not_found" }
+    let hidx: Option<u64> = .None
+    for i in 0..r.entries[idx].holds.len() {
+        if r.entries[idx].holds[i].hold_id == hold_id { hidx = .Some(i); break }
+    }
+    let .Some(hi) = hidx else { return "not_found" }
+    if r.closed {
+        r.entries[idx].holds[hi].released = true
+        r.entries[idx].holds[hi].status = "released"
+        return "released"
+    }
+    if authorize_now {
+        r.entries[idx].holds[hi].refused = false
+        r.entries[idx].holds[hi].error = .None
+        r.entries[idx].holds[hi].status = "loading"
+        if r.entries[idx].phase == .Idle || r.entries[idx].phase == .Failed {
+            r.entries[idx].phase = .Resolving
+            r.entries[idx].in_flight_resolve = true
+            r.entries[idx].resolve_gen += 1u64
+            r.entries[idx].resolve_count += 1u64
+        }
+        return "resolving"
+    }
+    "refused"
+}
+
+/// Completes an in-flight resolve with a link.
+/// - Refuses link if host is closed or address is still suspended (logs `refused` span, zero error report).
+/// - If link arrived already closed, fails waiting holders.
+/// - If suspension was lifted while resolve ran and holds remain, accepts the link!
+pub fn RouteRegistry.resolve_succeed(
+    mut r: RouteRegistry,
+    address: str,
+    resolve_gen: u64,
+    link_already_closed: bool,
+    now_ms: u64
+) -> str {
+    let .Some(idx) = r.entry_index.lookup(address) else { return "dropped" }
+    if r.entries[idx].resolve_gen != resolve_gen { return "stale" }
+    r.entries[idx].in_flight_resolve = false
+    if r.closed || r.entries[idx].phase == .Suspended {
+        r.entries[idx].refused_links += 1u64
+        let sid = r.next_span_id
+        r.next_span_id += 1u64
+        r.spans.push(RouteSpan {
+            span_id: sid,
+            address: address.clone(),
+            outcome: "refused",
+            linked_hold_id: if r.entries[idx].holds.len() > 0u64 { r.entries[idx].holds[0].hold_id } else { 0u64 },
+        })
+        return "refused"
+    }
+    if link_already_closed {
+        return r.resolve_fail(address, resolve_gen, "link_closed", false)
+    }
+    r.entries[idx].phase = .Connected
+    r.entries[idx].link_started_ms = .Some(now_ms)
+    r.entries[idx].handshake_done = false
+    r.entries[idx].last_error = .None
+    let sid = r.next_span_id
+    r.next_span_id += 1u64
+    r.spans.push(RouteSpan {
+        span_id: sid,
+        address: address.clone(),
+        outcome: "ok",
+        linked_hold_id: if r.entries[idx].holds.len() > 0u64 { r.entries[idx].holds[0].hold_id } else { 0u64 },
+    })
+    "connected"
+}
+
+/// Records handshake completion (`opened`), delivering peer `incarnation` BEFORE first call.
+pub fn RouteRegistry.complete_handshake(mut r: RouteRegistry, address: str, incarnation: str) -> bool {
+    let .Some(idx) = r.entry_index.lookup(address) else { return false }
+    if r.entries[idx].phase != .Connected { return false }
+    r.entries[idx].handshake_done = true
+    r.entries[idx].opened_notified = true
+    r.entries[idx].peer_incarnation = .Some(incarnation.clone())
+    for i in 0..r.entries[idx].holds.len() {
+        if !r.entries[idx].holds[i].released && !r.entries[idx].holds[i].refused {
+            r.entries[idx].holds[i].status = "live"
+            r.entries[idx].holds[i].peer_incarnation = .Some(incarnation.clone())
+        }
+    }
+    true
+}
+
+/// Checks if a connected link's peer remained silent past `ROUTE_HANDSHAKE_SILENCE_MS` (30 s).
+pub fn RouteRegistry.poll_handshake_silence(mut r: RouteRegistry, now_ms: u64) -> Vec<str> {
+    let timed_out: Vec<str> = []
+    for i in 0..r.entries.len() {
+        if r.entries[i].phase == .Connected && !r.entries[i].handshake_done {
+            match r.entries[i].link_started_ms {
+                .Some(start) => {
+                    if now_ms >= start && now_ms - start >= ROUTE_HANDSHAKE_SILENCE_MS {
+                        let addr = r.entries[i].address.clone()
+                        let rgen = r.entries[i].resolve_gen
+                        let _ = r.resolve_fail(addr, rgen, "handshake_timeout", false)
+                        timed_out.push(move addr)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    timed_out
+}
+
+/// Handles a resolve rejection (or synchronous throw, D176).
+/// - Settles ALL waiting holders BEFORE reporting `resolve_failed` (so `on_error` calling `suspend` leaves them suspended).
+/// - Schedules NO timer.
+/// - While still suspended: not reported, marked `refused` span, holders wait suspended.
+pub fn RouteRegistry.resolve_fail(
+    mut r: RouteRegistry,
+    address: str,
+    resolve_gen: u64,
+    error: str,
+    suspend_in_on_error: bool
+) -> str {
+    let .Some(idx) = r.entry_index.lookup(address) else { return "dropped" }
+    if r.entries[idx].resolve_gen != resolve_gen { return "stale" }
+    r.entries[idx].in_flight_resolve = false
+    r.entries[idx].timer_scheduled = false
+    if r.entries[idx].phase == .Suspended {
+        let sid = r.next_span_id
+        r.next_span_id += 1u64
+        r.spans.push(RouteSpan {
+            span_id: sid,
+            address: address.clone(),
+            outcome: "refused",
+            linked_hold_id: if r.entries[idx].holds.len() > 0u64 { r.entries[idx].holds[0].hold_id } else { 0u64 },
+        })
+        return "suspended"
+    }
+    // Settle all active holders first.
+    r.entries[idx].phase = .Failed
+    r.entries[idx].last_error = .Some(error.clone())
+    for i in 0..r.entries[idx].holds.len() {
+        if !r.entries[idx].holds[i].released && !r.entries[idx].holds[i].refused {
+            r.entries[idx].holds[i].status = "waiting"
+            r.entries[idx].holds[i].error = .Some(error.clone())
+        }
+    }
+    let sid = r.next_span_id
+    r.next_span_id += 1u64
+    r.spans.push(RouteSpan {
+        span_id: sid,
+        address: address.clone(),
+        outcome: "resolve_failed",
+        linked_hold_id: if r.entries[idx].holds.len() > 0u64 { r.entries[idx].holds[0].hold_id } else { 0u64 },
+    })
+    r.reports.push(RouteReport {
+        kind: "resolve_failed",
+        address: address.clone(),
+        message: error.clone(),
+    })
+    if suspend_in_on_error {
+        let _ = r.suspend_route(address)
+        return "suspended"
+    }
+    "failed"
+}
+
+/// Handles a link closing:
+/// - Before handshake: fails holders, NO re-resolve loop over dying worker.
+/// - After handshake: re-resolves at once ONCE if holds remain; otherwise idle.
+pub fn RouteRegistry.link_closed(mut r: RouteRegistry, address: str) -> str {
+    let .Some(idx) = r.entry_index.lookup(address) else { return "dropped" }
+    let had_hs = r.entries[idx].handshake_done
+    r.entries[idx].handshake_done = false
+    r.entries[idx].link_started_ms = .None
+    if !had_hs {
+        let rgen = r.entries[idx].resolve_gen
+        return r.resolve_fail(address, rgen, "closed_before_handshake", false)
+    }
+    if r.entries[idx].active_hold_count() == 0u64 {
+        r.entries[idx].phase = .Idle
+        return "idle"
+    }
+    if r.entries[idx].phase == .Suspended {
+        return "suspended"
+    }
+    r.entries[idx].phase = .Resolving
+    r.entries[idx].in_flight_resolve = true
+    r.entries[idx].resolve_gen += 1u64
+    r.entries[idx].resolve_count += 1u64
+    "re_resolving"
+}
+
+/// Suspends a route address (R1, Q3). Returns `true` if held, `false` if nobody holds it (nothing kept).
+pub fn RouteRegistry.suspend_route(mut r: RouteRegistry, address: str) -> bool {
+    let .Some(idx) = r.entry_index.lookup(address) else { return false }
+    if r.entries[idx].active_hold_count() == 0u64 {
+        return false
+    }
+    r.entries[idx].phase = .Suspended
+    r.entries[idx].suspend_gen += 1u64
+    for i in 0..r.entries[idx].holds.len() {
+        if !r.entries[idx].holds[i].released && !r.entries[idx].holds[i].refused {
+            r.entries[idx].holds[i].status = "suspended"
+        }
+    }
+    true
+}
+
+/// Lifts suspension or resolves a failed address immediately; unheld retry keeps nothing.
+pub fn RouteRegistry.retry_route(mut r: RouteRegistry, address: str) -> bool {
+    let .Some(idx) = r.entry_index.lookup(address) else { return false }
+    if r.entries[idx].active_hold_count() == 0u64 {
+        return false
+    }
+    if r.entries[idx].phase == .Suspended || r.entries[idx].phase == .Failed || r.entries[idx].phase == .Idle {
+        r.entries[idx].phase = .Resolving
+        r.entries[idx].in_flight_resolve = true
+        r.entries[idx].resolve_gen += 1u64
+        r.entries[idx].resolve_count += 1u64
+        r.entries[idx].last_error = .None
+        for i in 0..r.entries[idx].holds.len() {
+            if !r.entries[idx].holds[i].released && !r.entries[idx].holds[i].refused {
+                r.entries[idx].holds[i].status = "loading"
+                r.entries[idx].holds[i].error = .None
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Clears a failure and resolves a held address now; NEVER ends a suspension.
+pub fn RouteRegistry.recover_route(mut r: RouteRegistry, address: str) -> bool {
+    let .Some(idx) = r.entry_index.lookup(address) else { return false }
+    if r.entries[idx].active_hold_count() == 0u64 { return false }
+    if r.entries[idx].phase == .Suspended { return false }
+    if r.entries[idx].phase == .Failed {
+        return r.retry_route(address)
+    }
+    false
+}
+
+/// Releases a route holder. Last holder clears suspension and GCs failed/suspended/refused/closed state.
+pub fn RouteRegistry.release_holder(mut r: RouteRegistry, address: str, hold_id: u64) -> bool {
+    let .Some(idx) = r.entry_index.lookup(address) else { return false }
+    let found = false
+    for i in 0..r.entries[idx].holds.len() {
+        if r.entries[idx].holds[i].hold_id == hold_id && !r.entries[idx].holds[i].released {
+            r.entries[idx].holds[i].released = true
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    if r.entries[idx].active_hold_count() == 0u64 {
+        // GC route entry completely when last holder leaves.
+        let old_entries: Vec<RouteEntry> = std.mem.replace(mut r.entries, [])
+        let kept: Vec<RouteEntry> = []
+        let ei: u64 = 0u64
+        for e in move old_entries {
+            if ei != idx { kept.push(move e) }
+            ei += 1u64
+        }
+        r.entries = move kept
+        r.rebuild_index()
+    }
+    true
+}
+
+pub fn RouteRegistry.close_host(mut r: RouteRegistry) -> () {
+    r.closed = true
+}
+
+pub fn RouteRegistry.has_entry(r: RouteRegistry, address: str) -> bool {
+    r.entry_index.lookup(address).is_some()
+}
+
+// ============================================================================
+// 2. Host Activation Attempt Lifecycle (`host/attempt.test.ts`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AttemptFailKind {
+    Transient
+    Broken
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttemptState {
+    WaitingPrevTeardown
+    FactoryRunning
+    Migrating
+    Parked
+    Draining
+    Live
+    Failed
+    Ended
+}
+
+@derive(Eq, Show)
+pub struct AttemptSpan {
+    pub span_id: u64
+    pub attempt_id: u64
+    pub linked_prev_span: Option<u64>
+    pub outcome: str
+    pub park_duration_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct AttemptCall {
+    pub call_id: u64
+    pub method: str
+    pub is_grantable: bool
+    pub aborted: bool
+    pub rejected_error: Option<str>
+    pub finished: bool
+}
+
+pub struct AttemptLifecycle {
+    pub attempt_id: u64
+    pub is_local: bool
+    pub empty_params: bool
+    pub has_store: bool
+    pub state: AttemptState
+    pub ready_budget_ms: u64
+    pub ready_remaining_ms: u64
+    pub ready_paused: bool
+    pub ready_last_tick_ms: u64
+    pub close_timeout_ms: u64
+    pub drain_started_ms: Option<u64>
+    pub declared_docs: Vec<str>
+    pub granted_ticks: Vec<str>
+    pub known_ticks: Vec<str>
+    pub plain_members: Vec<str>
+    pub given_members: Vec<str>
+    pub migration_chunks_committed: u64
+    pub migration_chunks_total: u64
+    pub active_calls: Vec<AttemptCall>
+    pub next_call_id: u64
+    pub tx_allowed: bool
+    pub docs_readable: bool
+    pub dep_check_passed: bool
+    pub followed_query_loaded: bool
+    pub has_followers: bool
+    pub fail_kind: Option<AttemptFailKind>
+    pub fail_message: Option<str>
+    pub reports: Vec<str>
+    pub spans: Vec<AttemptSpan>
+    pub park_started_ms: Option<u64>
+    pub held_refs: u64
+    pub natives_closed: bool
+    pub reader_step_superseded: bool
+    pub readers_opened: u64
+}
+
+pub fn AttemptLifecycle.new(
+    attempt_id: u64,
+    is_local: bool,
+    empty_params: bool,
+    has_store: bool,
+    ready_timeout_ms: u64,
+    close_timeout_ms: u64,
+    now_ms: u64
+) -> AttemptLifecycle {
+    AttemptLifecycle {
+        attempt_id,
+        is_local,
+        empty_params,
+        has_store,
+        state: .FactoryRunning,
+        ready_budget_ms: ready_timeout_ms,
+        ready_remaining_ms: ready_timeout_ms,
+        ready_paused: false,
+        ready_last_tick_ms: now_ms,
+        close_timeout_ms,
+        drain_started_ms: .None,
+        declared_docs: [],
+        granted_ticks: [],
+        known_ticks: [],
+        plain_members: [],
+        given_members: [],
+        migration_chunks_committed: 0u64,
+        migration_chunks_total: 0u64,
+        active_calls: [],
+        next_call_id: 1u64,
+        tx_allowed: true,
+        docs_readable: true,
+        dep_check_passed: false,
+        followed_query_loaded: false,
+        has_followers: false,
+        fail_kind: .None,
+        fail_message: .None,
+        reports: [],
+        spans: [],
+        park_started_ms: .None,
+        held_refs: 0u64,
+        natives_closed: false,
+        reader_step_superseded: false,
+        readers_opened: 0u64,
+    }
+}
+
+priv fn AttemptLifecycle.consume_ready_budget(mut a: AttemptLifecycle, now_ms: u64) -> () {
+    if !a.ready_paused && now_ms > a.ready_last_tick_ms {
+        let elapsed = now_ms - a.ready_last_tick_ms
+        if elapsed >= a.ready_remaining_ms {
+            a.ready_remaining_ms = 0u64
+        } else {
+            a.ready_remaining_ms -= elapsed
+        }
+    }
+    a.ready_last_tick_ms = now_ms
+}
+
+/// Checks `readyTimeout`, abandoning as `Transient` if budget hit zero.
+pub fn AttemptLifecycle.poll_ready_timeout(mut a: AttemptLifecycle, now_ms: u64) -> bool {
+    if a.state == .Live || a.state == .Failed || a.state == .Ended { return false }
+    a.consume_ready_budget(now_ms)
+    if !a.ready_paused && a.ready_remaining_ms == 0u64 {
+        a.state = .Failed
+        a.fail_kind = .Some(.Transient)
+        a.fail_message = .Some("readyTimeout")
+        a.natives_closed = true
+        a.held_refs = 0u64
+        a.reports.push("ready_timeout")
+        return true
+    }
+    false
+}
+
+/// Pauses `readyTimeout` while migrating or parked.
+pub fn AttemptLifecycle.pause_ready_budget(mut a: AttemptLifecycle, now_ms: u64) -> () {
+    a.consume_ready_budget(now_ms)
+    a.ready_paused = true
+}
+
+/// Resumes `readyTimeout` with remaining budget left.
+pub fn AttemptLifecycle.resume_ready_budget(mut a: AttemptLifecycle, now_ms: u64) -> () {
+    a.ready_last_tick_ms = now_ms
+    a.ready_paused = false
+}
+
+/// Declares a document (valid ONLY while `FactoryRunning`, rejects duplicate name).
+pub fn AttemptLifecycle.declare_document(mut a: AttemptLifecycle, name: str) -> Result<(), str> {
+    if a.state != .FactoryRunning { return .Err("declaration_outside_factory") }
+    for i in 0..a.declared_docs.len() {
+        if a.declared_docs[i] == name { return .Err("duplicate_document:$name") }
+    }
+    a.declared_docs.push(name.clone())
+    .Ok(())
+}
+
+/// Declares `contribute` (R21: host-lifetime local empty-params objects ONLY).
+pub fn AttemptLifecycle.declare_contribute(a: AttemptLifecycle) -> Result<(), str> {
+    if a.state != .FactoryRunning { return .Err("declaration_outside_factory") }
+    if !a.is_local || !a.empty_params {
+        return .Err("contribute_requires_host_lifetime")
+    }
+    .Ok(())
+}
+
+/// Declares a SQLite table (P3: local + empty_params + host store required).
+pub fn AttemptLifecycle.declare_table(a: AttemptLifecycle) -> Result<(), str> {
+    if a.state != .FactoryRunning { return .Err("declaration_outside_factory") }
+    if !a.is_local || !a.empty_params || !a.has_store {
+        return .Err("table_requires_local_empty_params_store")
+    }
+    .Ok(())
+}
+
+/// Validates granted tick names (rejects unknown, plain member, or given member names).
+pub fn AttemptLifecycle.validate_granted_ticks(mut a: AttemptLifecycle, granted: [str]) -> Result<(), str> {
+    for i in 0..granted.len() {
+        let g = granted[i]
+        for j in 0..a.plain_members.len() {
+            if a.plain_members[j] == g {
+                a.state = .Failed
+                a.fail_kind = .Some(.Broken)
+                a.fail_message = .Some("granted_is_plain_member:$g")
+                return .Err("granted_is_plain_member:$g")
+            }
+        }
+        for j in 0..a.given_members.len() {
+            if a.given_members[j] == g {
+                a.state = .Failed
+                a.fail_kind = .Some(.Broken)
+                a.fail_message = .Some("granted_is_given_member:$g")
+                return .Err("granted_is_given_member:$g")
+            }
+        }
+        let known = false
+        for j in 0..a.known_ticks.len() {
+            if a.known_ticks[j] == g { known = true; break }
+        }
+        if !known {
+            a.state = .Failed
+            a.fail_kind = .Some(.Broken)
+            a.fail_message = .Some("unknown_tick:$g")
+            return .Err("unknown_tick:$g")
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(granted.len())
+    for i in 0..granted.len() { out.push(granted[i].clone()) }
+    a.granted_ticks = move out
+    .Ok(())
+}
+
+/// Starts an eager chunked migration, pausing `readyTimeout`.
+pub fn AttemptLifecycle.start_migration(mut a: AttemptLifecycle, total_chunks: u64, now_ms: u64) -> () {
+    a.pause_ready_budget(now_ms)
+    a.state = .Migrating
+    a.migration_chunks_total = total_chunks
+}
+
+pub fn AttemptLifecycle.commit_migration_chunk(mut a: AttemptLifecycle) -> () {
+    if a.migration_chunks_committed < a.migration_chunks_total {
+        a.migration_chunks_committed += 1u64
+    }
+}
+
+/// Fails a migration step `broken` while keeping committed chunks so retry resumes after them.
+pub fn AttemptLifecycle.fail_migration(mut a: AttemptLifecycle, msg: str) -> () {
+    a.state = .Failed
+    a.fail_kind = .Some(.Broken)
+    a.fail_message = .Some(msg.clone())
+    a.reports.push("migration_failed:$msg")
+}
+
+pub fn AttemptLifecycle.finish_migration(mut a: AttemptLifecycle, now_ms: u64) -> () {
+    a.resume_ready_budget(now_ms)
+    a.state = .FactoryRunning
+}
+
+/// Parks the attempt waiting on a dependency (pauses `readyTimeout`, zero backoff timer).
+pub fn AttemptLifecycle.park(mut a: AttemptLifecycle, now_ms: u64, linked_prev_span: Option<u64>) -> u64 {
+    a.pause_ready_budget(now_ms)
+    a.state = .Parked
+    a.park_started_ms = .Some(now_ms)
+    let sid = a.spans.len() + 1u64
+    a.spans.push(AttemptSpan {
+        span_id: sid,
+        attempt_id: a.attempt_id,
+        linked_prev_span,
+        outcome: "parked",
+        park_duration_ms: 0u64,
+    })
+    sid
+}
+
+/// Resumes from parked state once dependencies are satisfied (records park duration, links span).
+pub fn AttemptLifecycle.resume_from_park(mut a: AttemptLifecycle, now_ms: u64) -> u64 {
+    let dur = match a.park_started_ms {
+        .Some(start) => if now_ms >= start { now_ms - start } else { 0u64 }
+        .None => 0u64
+    }
+    if a.spans.len() > 0u64 {
+        let last = a.spans.len() - 1u64
+        a.spans[last].park_duration_ms = dur
+    }
+    a.park_started_ms = .None
+    a.dep_check_passed = true
+    a.resume_ready_budget(now_ms)
+    a.state = .FactoryRunning
+    dur
+}
+
+/// Opens a reader in the restart reader step only if the check was not superseded.
+pub fn AttemptLifecycle.try_open_reader(mut a: AttemptLifecycle) -> bool {
+    if a.reader_step_superseded { return false }
+    a.readers_opened += 1u64
+    true
+}
+
+/// Loads a `self.query` gated on followers (ERNDL-1242): paused when no follower exists.
+pub fn AttemptLifecycle.load_followed_query_if_needed(mut a: AttemptLifecycle) -> bool {
+    if !a.has_followers { return false }
+    a.followed_query_loaded = true
+    true
+}
+
+/// Dispatches a call on the attempt.
+/// - Rejects pre-aborted callers before running handler
+/// - Rejects revoked grantable methods with `forbidden` (NOT `invalid/member`)
+pub fn AttemptLifecycle.dispatch_call(
+    mut a: AttemptLifecycle,
+    method: str,
+    caller_aborted: bool,
+    is_grantable: bool,
+    is_granted: bool
+) -> Result<u64, str> {
+    if caller_aborted { return .Err("aborted") }
+    if a.state != .Live { return .Err("not_live") }
+    if is_grantable && !is_granted { return .Err("forbidden") }
+    let cid = a.next_call_id
+    a.next_call_id += 1u64
+    a.active_calls.push(AttemptCall {
+        call_id: cid,
+        method: method.clone(),
+        is_grantable,
+        aborted: false,
+        rejected_error: .None,
+        finished: false,
+    })
+    .Ok(cid)
+}
+
+/// Begins ending the attempt:
+/// - Rejects active callers at once & aborts them
+/// - Refuses new transactions immediately while documents remain readable until drain completes
+pub fn AttemptLifecycle.begin_end(mut a: AttemptLifecycle, now_ms: u64) -> () {
+    a.state = .Draining
+    a.drain_started_ms = .Some(now_ms)
+    a.tx_allowed = false
+    a.docs_readable = true
+    for i in 0..a.active_calls.len() {
+        if !a.active_calls[i].finished {
+            a.active_calls[i].aborted = true
+            a.active_calls[i].rejected_error = .Some("ending")
+        }
+    }
+}
+
+/// Polls drain completion or `closeTimeout` expiration.
+/// On timeout, detaches stuck handlers and releases `held_refs` + closes natives.
+pub fn AttemptLifecycle.poll_drain(mut a: AttemptLifecycle, now_ms: u64) -> str {
+    if a.state != .Draining { return "not_draining" }
+    let unfinished: u64 = 0u64
+    for i in 0..a.active_calls.len() {
+        if !a.active_calls[i].finished { unfinished += 1u64 }
+    }
+    if unfinished == 0u64 {
+        a.state = .Ended
+        a.natives_closed = true
+        a.docs_readable = false
+        a.held_refs = 0u64
+        return "drained"
+    }
+    match a.drain_started_ms {
+        .Some(start) => {
+            if now_ms >= start && now_ms - start >= a.close_timeout_ms {
+                a.state = .Ended
+                a.natives_closed = true
+                a.docs_readable = false
+                a.held_refs = 0u64
+                a.active_calls.clear()
+                a.reports.push("close_timeout")
+                return "timeout"
+            }
+        }
+        .None => {}
+    }
+    "draining"
+}
+
+/// Marks a keyed document's `initial()` schema failure — fails only that transaction, NOT the object.
+pub fn AttemptLifecycle.doc_initial_schema_failed(a: AttemptLifecycle, msg: str) -> Result<(), str> {
+    let _ = a
+    .Err("tx_failed:$msg")
+}
+
+/// Copies an error cause chain into inert text snapshots, safely handling deep chains (10,000+)
+/// and cycles without stack overflow or retaining live references.
+pub fn snapshot_error_chain(nodes: [(u64, str, Option<u64>)], root_id: u64, max_depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let visited: Map<u64, bool> = Map.new()
+    let id_map: Map<u64, u64> = Map.new()
+    for i in 0..nodes.len() {
+        let (nid, _, _) = nodes[i]
+        id_map.insert(nid, i)
+    }
+    let cur: Option<u64> = .Some(root_id)
+    let depth: u64 = 0u64
+    while depth < max_depth {
+        let .Some(cid) = cur else { break }
+        if visited.lookup(cid).is_some() {
+            out.push("[cycle:$cid]")
+            break
+        }
+        visited.insert(cid, true)
+        let .Some(idx) = id_map.lookup(cid) else { break }
+        let (_, text, next_opt) = nodes[idx]
+        out.push(text.clone())
+        cur = next_opt
+        depth += 1u64
+    }
+    if cur.is_some() && depth >= max_depth {
+        out.push("[truncated]")
+    }
+    out
+}

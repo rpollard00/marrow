@@ -1,0 +1,294 @@
+/// Pure deterministic render-pipeline helpers mirroring upstream
+/// `packages/tui/src/tui-main-screen.ts` & `tui.ts` for:
+/// - DEC 2026 chunked writes (`MAX_RENDER_WRITE_CHARS = 1_048_576`)
+/// - Cursor-marker extraction across scrollback + visible rows (no leak #9257)
+/// - Fake cursor rendering / suppression with hardware cursor & truncated end marker
+/// - OSC 133 stripping in regular main-screen mode
+/// - Median-cost adaptive frame scheduler (last 5 costs, 2x median, 16ms floor, view/input preemption)
+/// - Kitty image placement reserve/delete ordering helpers
+/// - Termux height-change resize policy & width-overflow crash dump diagnostics
+namespace marrow.mito_tui
+
+pub const MAX_RENDER_WRITE_CHARS: u64 = 1048576u64
+pub const MIN_FRAME_INTERVAL_MS: u64 = 16u64
+pub const MAIN_CURSOR_MARKER: str = "\x1b_pi:c\x07"
+pub const MAIN_FAKE_CURSOR_START: str = "\x1b[7m"
+pub const MAIN_FAKE_CURSOR_END: str = "\x1b[27m"
+
+priv fn re_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end <= s.len() { end } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Splits a synchronized ANSI render string into chunks each `<= max_chars` bytes,
+/// preserving byte-exact concatenation.
+pub fn split_bounded_writes(data: str, max_chars: u64) -> Vec<str> {
+    if data.is_empty() { return [] }
+    let limit = if max_chars == 0u64 { MAX_RENDER_WRITE_CHARS } else { max_chars }
+    if data.len() <= limit { return [data.clone()] }
+    let out: Vec<str> = []
+    let pos = 0u64
+    let n = data.len()
+    while pos < n {
+        let end = if pos + limit < n { pos + limit } else { n }
+        out.push(re_slice(data, pos, end))
+        pos = end
+    }
+    out
+}
+
+/// Wraps text as a fake cursor cell (`\x1b[7m<text>\x1b[27m`).
+pub fn render_fake_cursor(ch: str) -> str {
+    "${MAIN_FAKE_CURSOR_START}${ch}${MAIN_FAKE_CURSOR_END}"
+}
+
+@derive(Eq, Show, Copy)
+pub struct FakeCursorMode {
+    pub show_hardware_cursor: bool = false
+    pub is_focused_cursor_line: bool = false
+}
+
+/// Strips fake-cursor SGR (`\x1b[7m` / `\x1b[27m`) for focused rows when hardware cursor is shown,
+/// or omits incomplete fake cursors whose closing `\x1b[27m` was dropped by truncation.
+pub fn resolve_fake_cursor_line(line: str, mode: FakeCursorMode) -> str {
+    if mode.show_hardware_cursor && mode.is_focused_cursor_line {
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        let i = 0u64
+        let n = line.len()
+        while i < n {
+            if i + 4u64 <= n && re_slice(line, i, i + 4u64) == "\x1b[7m" {
+                i += 4u64
+                continue
+            }
+            if i + 5u64 <= n && re_slice(line, i, i + 5u64) == "\x1b[27m" {
+                i += 5u64
+                continue
+            }
+            out.push_byte(line.byte(i))
+            i += 1u64
+        }
+        return (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    }
+    // Omit unmatched opening \x1b[7m if truncation dropped its matching \x1b[27m
+    if line.contains("\x1b[7m") && !line.contains("\x1b[27m") {
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        let i = 0u64
+        let n = line.len()
+        while i < n {
+            if i + 4u64 <= n && re_slice(line, i, i + 4u64) == "\x1b[7m" {
+                i += 4u64
+                continue
+            }
+            out.push_byte(line.byte(i))
+            i += 1u64
+        }
+        return (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    }
+    line.clone()
+}
+
+@derive(Eq, Show)
+pub struct ExtractedCursorFrame {
+    pub lines: Vec<str>
+    pub cursor_row: Option<u64>
+    pub cursor_col_1based: Option<u64>
+    pub output: str
+}
+
+/// Strips ALL `CURSOR_MARKER` occurrences from every line (including offscreen/scrollback),
+/// determines cursor row/column from the bottom-most visible marker (first marker on that line),
+/// strips OSC 133 markers, and emits DEC 2026 synchronized output + `\x1b[<col>G`.
+pub fn prepare_main_screen_render(
+    raw_lines: Vec<str>,
+    term_rows: u64,
+    show_hardware_cursor: bool,
+) -> ExtractedCursorFrame {
+    let cleaned: Vec<str> = []
+    let vis_start = if raw_lines.len() > term_rows { raw_lines.len() - term_rows } else { 0u64 }
+    let found_row: Option<u64> = .None
+    let found_col: Option<u64> = .None
+
+    for r in 0..raw_lines.len() {
+        let no_osc = strip_osc133_markers(raw_lines[r])
+        let first_marker_pos = no_osc.find(MAIN_CURSOR_MARKER) catch { NotFound => no_osc.len() }
+        let has_marker = first_marker_pos < no_osc.len()
+        let line_clean = strip_cursor_markers(no_osc)
+        if has_marker && r >= vis_start {
+            let prefix = re_slice(no_osc, 0u64, first_marker_pos)
+            let col_1based = visible_width(prefix) + 1u64
+            found_row = .Some(r)
+            found_col = .Some(col_1based)
+        }
+        let resolved = resolve_fake_cursor_line(line_clean, FakeCursorMode {
+            show_hardware_cursor: show_hardware_cursor,
+            is_focused_cursor_line: has_marker && r >= vis_start,
+        })
+        cleaned.push(resolved)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(DEC_SYNC_BEGIN)
+    for r in 0..cleaned.len() {
+        if r > 0u64 { out.push_str("\r\n") }
+        out.push_str(cleaned[r])
+    }
+    if found_col is .Some(c1) {
+        out.push_str("\x1b[${c1}G")
+    }
+    out.push_str(DEC_SYNC_END)
+    let out_str = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    ExtractedCursorFrame {
+        lines: cleaned,
+        cursor_row: found_row,
+        cursor_col_1based: found_col,
+        output: out_str,
+    }
+}
+
+/// Adaptive frame scheduler matching upstream `TuiMainScreen`:
+/// spaces out content frames by `max(16, 2 * median(last 5 frame costs))`, while
+/// view-change and keyboard-input renders run at the 16ms minimum / immediate preemption.
+@derive(Eq, Show)
+pub struct AdaptiveFrameScheduler {
+    pub costs_ms: Vec<u64> = []
+    pub min_interval_ms: u64 = MIN_FRAME_INTERVAL_MS
+    pub pending_content: bool = false
+    pub pending_view_change: bool = false
+}
+
+pub fn AdaptiveFrameScheduler.new() -> AdaptiveFrameScheduler {
+    AdaptiveFrameScheduler {}
+}
+
+pub fn AdaptiveFrameScheduler.record_cost(mut s: AdaptiveFrameScheduler, cost_ms: u64) {
+    s.costs_ms.push(cost_ms)
+    if s.costs_ms.len() > 5u64 {
+        let next: Vec<u64> = []
+        for i in (s.costs_ms.len() - 5u64)..s.costs_ms.len() {
+            next.push(s.costs_ms[i])
+        }
+        s.costs_ms = next
+    }
+}
+
+pub fn AdaptiveFrameScheduler.median_cost_ms(s: AdaptiveFrameScheduler) -> u64 {
+    if s.costs_ms.is_empty() { return 0u64 }
+    let sorted: Vec<u64> = s.costs_ms.clone()
+    for i in 1..sorted.len() {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+    }
+    sorted[sorted.len() / 2u64]
+}
+
+pub fn AdaptiveFrameScheduler.content_interval_ms(s: AdaptiveFrameScheduler) -> u64 {
+    let doubled = s.median_cost_ms() * 2u64
+    if doubled > s.min_interval_ms { doubled } else { s.min_interval_ms }
+}
+
+pub fn AdaptiveFrameScheduler.request_content(mut s: AdaptiveFrameScheduler) -> u64 {
+    s.pending_content = true
+    if s.pending_view_change { s.min_interval_ms } else { s.content_interval_ms() }
+}
+
+pub fn AdaptiveFrameScheduler.request_view_change(mut s: AdaptiveFrameScheduler) -> u64 {
+    s.pending_view_change = true
+    s.min_interval_ms
+}
+
+pub fn AdaptiveFrameScheduler.next_delay_ms(s: AdaptiveFrameScheduler) -> u64 {
+    if s.pending_view_change { s.min_interval_ms } else { s.content_interval_ms() }
+}
+
+pub fn should_full_redraw_on_resize(
+    prev_width: u16,
+    prev_height: u16,
+    next_width: u16,
+    next_height: u16,
+    termux_version: str,
+) -> bool {
+    if prev_width != next_width { return true }
+    if prev_height != next_height {
+        if !termux_version.is_empty() {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Emits reserved-row clears followed by cursor-up placement for a Kitty image of `rows` rows.
+/// If `rows > viewport_rows`, skips cursor-up placement and emits the sequence directly (#4461).
+pub fn format_kitty_append_placement(
+    image_seq: str,
+    rows: u64,
+    viewport_rows: u64,
+    full_redraw: bool,
+) -> str {
+    if rows <= 1u64 || rows > viewport_rows {
+        return image_seq.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let up = rows - 1u64
+    if full_redraw {
+        for _ in 0..up {
+            out.push_str("\r\n")
+        }
+    } else {
+        out.push_str("\x1b[2K")
+        for _ in 0..up {
+            out.push_str("\r\n\x1b[2K")
+        }
+    }
+    out.push_str("\x1b[${up}A${image_seq}\x1b[${up}B")
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Formats a crash diagnostic report when a rendered line exceeds terminal width,
+/// returning `(error_message, crash_log_path)`.
+pub fn check_width_overflow(lines: Vec<str>, term_width: u64, log_dir: str) -> Result<(), str> {
+    for i in 0..lines.len() {
+        let vw = visible_width(strip_cursor_markers(lines[i]))
+        if vw > term_width {
+            let log_path = if log_dir.is_empty() {
+                "pi-tui-crash.log"
+            } else {
+                "${log_dir}/pi-tui-crash.log"
+            }
+            return .Err("Rendered line ${i} width ${vw} exceeds terminal width ${term_width}. Debug log: ${log_path}")
+        }
+    }
+    .Ok(())
+}
+
+/// Writes crash dump to `log_dir/pi-tui-crash.log`; preserves width error if writing fails (#10585).
+pub fn write_width_overflow_crash_dump(
+    lines: Vec<str>,
+    term_width: u64,
+    log_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    for i in 0..lines.len() {
+        let vw = visible_width(strip_cursor_markers(lines[i]))
+        if vw > term_width {
+            let log_path = "${log_dir}/pi-tui-crash.log"
+            let body = "Terminal width: ${term_width}\nLine ${i} width: ${vw}\n"
+            let res = try std.sys.write_text(log_path, body)
+            if res is .Ok(_) {
+                return .Err("Rendered line ${i} width ${vw} exceeds terminal width ${term_width}. Debug log: ${log_path}")
+            } else {
+                return .Err("Rendered line ${i} width ${vw} exceeds terminal width ${term_width}. Could not write debug log to ${log_path}")
+            }
+        }
+    }
+    .Ok(())
+}

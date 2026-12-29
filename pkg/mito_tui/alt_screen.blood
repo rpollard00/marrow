@@ -1,0 +1,1370 @@
+/// Alt-screen transcript engine mirroring upstream `packages/tui/src/tui-alt-screen.ts`
+/// and `alt-screen-search.ts`:
+/// - `find_alt_screen_search_matches`, `AltScreenSearchIndex`, `AltScreenSearchComponent`
+/// - `TuiAltScreenConfig` & `TuiAltScreenEmu` (lifecycle ordering, full-document print on leave,
+///   multiplexer mouse tracking, focus reporting, OSC 8 hyperlink click, OSC 52 / custom copy,
+///   cursor-marker stripping, fake-cursor selection inverse reapply, word/path/triple-click
+///   selection, grapheme-snapped selection, focus-loss hygiene, stacked flash messages,
+///   jump-to-end indicator centering, Kitty image crop/reuse/LRU/quota eviction, iTerm2 clearing,
+///   OSC 133 jump, keyboard & wheel routing with Alt multiplier & overlay gating)
+namespace marrow.mito_tui
+
+pub const ALT_CURSOR_MARKER: str = "\x1b_pi:c\x07"
+pub const ALT_FAKE_CURSOR_START: str = "\x1b[7m"
+pub const ALT_FAKE_CURSOR_END: str = "\x1b[27m"
+pub const ALT_OSC133_ZONE_START: str = "\x1b]133;A\x07"
+pub const KITTY_IMAGE_CACHE_MAX_COUNT: u64 = 16u64
+pub const KITTY_IMAGE_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn as_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end <= s.len() { end } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn as_repeat(s: str, count: u64) -> str {
+    if count == 0u64 || s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn as_lower_ascii(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5au32 { cp + 32u32 } else { cp }
+}
+
+priv fn as_is_ws(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0du32 || cp == 0x0au32
+}
+
+priv fn as_strip_ansi_and_markers(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                continue
+            } else if nxt == 0x5du8 || nxt == 0x5fu8 || nxt == 0x50u8 {
+                i += 2u64
+                while i < n {
+                    let cb = s.byte(i)
+                    if cb == 0x07u8 { i += 1u64; break }
+                    if cb == 0x1bu8 && i + 1u64 < n && s.byte(i + 1u64) == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Strips OSC 133 semantic prompt zone markers (`A`/`B`/`C`) from a line.
+pub fn strip_osc133_markers(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        if i + 6u64 <= n && as_slice(line, i, i + 6u64) == "\x1b]133;" {
+            let j = i + 6u64
+            while j < n {
+                if line.byte(j) == 0x07u8 {
+                    i = j + 1u64
+                    break
+                }
+                if line.byte(j) == 0x1bu8 && j + 1u64 < n && line.byte(j + 1u64) == 0x5cu8 {
+                    i = j + 2u64
+                    break
+                }
+                j += 1u64
+            }
+            if j >= n {
+                i = n
+            }
+            continue
+        }
+        out.push_byte(line.byte(i))
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn has_osc133_zone_start(line: str) -> bool {
+    line.contains("\x1b]133;A\x07") || line.contains("\x1b]133;A\x1b\\")
+}
+
+@derive(Eq, Show)
+pub struct MultiplexerEnv {
+    pub tmux: str = ""
+    pub zellij: str = ""
+    pub sty: str = ""
+    pub term: str = ""
+}
+
+/// Returns `true` when the environment represents a terminal multiplexer (tmux, Zellij, Screen).
+pub fn is_terminal_multiplexer(env: MultiplexerEnv) -> bool {
+    !env.tmux.is_empty()
+        || !env.zellij.is_empty()
+        || !env.sty.is_empty()
+        || env.term.starts_with("tmux")
+        || env.term.starts_with("screen")
+}
+
+/// Returns mouse tracking enable sequence: button-motion (`1002h`) in multiplexers, all-motion (`1003h`) directly.
+pub fn mouse_tracking_enable_seq(in_multiplexer: bool) -> str {
+    if in_multiplexer {
+        "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+    } else {
+        "\x1b[?1000h\x1b[?1003h\x1b[?1006h"
+    }
+}
+
+/// Returns mouse tracking disable sequence matching `mouse_tracking_enable_seq`.
+pub fn mouse_tracking_disable_seq(in_multiplexer: bool) -> str {
+    if in_multiplexer {
+        "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+    } else {
+        "\x1b[?1006l\x1b[?1003l\x1b[?1000l"
+    }
+}
+
+/// Returns whether right-click paste should fire for the given platform and `TERM_PROGRAM`.
+pub fn should_handle_right_click_paste(platform: str, term_program: str) -> bool {
+    if platform != "win32" { return false }
+    let tp = term_program
+    if tp == "vscode" || tp == "Tabby" || tp == "tabby" || tp == "VSCode" {
+        return false
+    }
+    true
+}
+
+/// Returns `base64` encoded OSC 52 clipboard sequence.
+pub fn encode_osc52_copy(text: str) -> str {
+    let encoded = base64_encode(std.bytes.of_str(text).view_of())
+    "\x1b]52;c;${encoded}\x07"
+}
+
+// ---------------------------------------------------------------------------
+// Alt-screen transcript search (matching `alt-screen-search.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub struct AltSearchSegment {
+    pub row: u64
+    pub start_col: u64
+    pub end_col: u64
+}
+
+@derive(Eq, Show)
+pub struct AltSearchMatch {
+    pub segments: Vec<AltSearchSegment>
+}
+
+@derive(Eq, Show, Copy)
+priv struct NormCharMap {
+    pub norm_cp: u32
+    pub row: u64
+    pub col_start: u64
+    pub col_end: u64
+}
+
+priv fn build_normalized_transcript_map(lines: Vec<str>) -> Vec<NormCharMap> {
+    let map: Vec<NormCharMap> = []
+    let prev_was_space = false
+    for row in 0..lines.len() {
+        if row > 0u64 {
+            // Row boundary acts as a single space separator unless already spaced
+            if !prev_was_space {
+                map.push(NormCharMap { norm_cp: 0x20u32, row: row - 1u64, col_start: 0u64, col_end: 0u64 })
+                prev_was_space = true
+            }
+        }
+        let plain = as_strip_ansi_and_markers(lines[row])
+        let col = 0u64
+        let i = 0u64
+        let n = plain.len()
+        while i < n {
+            let b = plain.byte(i)
+            let ch_len = if b < 0x80u8 { 1u64 }
+                else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+                else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+                else { 4u64 }
+            let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+            let ch_str = as_slice(plain, i, ch_end)
+            let cw = visible_width(ch_str)
+            let cp: u32 = if b < 0x80u8 {
+                b.to_u32()
+            } else if ch_end == i + 2u64 {
+                ((b & 0x1fu8).to_u32() << 6u32) | (plain.byte(i + 1u64) & 0x3fu8).to_u32()
+            } else if ch_end == i + 3u64 {
+                ((b & 0x0fu8).to_u32() << 12u32)
+                    | ((plain.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32)
+                    | (plain.byte(i + 2u64) & 0x3fu8).to_u32()
+            } else if ch_end == i + 4u64 {
+                ((b & 0x07u8).to_u32() << 18u32)
+                    | ((plain.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32)
+                    | ((plain.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32)
+                    | (plain.byte(i + 3u64) & 0x3fu8).to_u32()
+            } else {
+                0u32
+            }
+            if as_is_ws(cp) {
+                if !prev_was_space {
+                    map.push(NormCharMap { norm_cp: 0x20u32, row: row, col_start: col, col_end: col + cw })
+                    prev_was_space = true
+                }
+            } else {
+                prev_was_space = false
+                // Combining mark attaches to previous grapheme's column end without advancing column
+                let c_end = if cw == 0u64 && !map.is_empty() && map[map.len() - 1u64].row == row {
+                    map[map.len() - 1u64].col_end
+                } else {
+                    col + cw
+                }
+                let c_start = if cw == 0u64 && !map.is_empty() && map[map.len() - 1u64].row == row {
+                    map[map.len() - 1u64].col_end
+                } else {
+                    col
+                }
+                map.push(NormCharMap { norm_cp: as_lower_ascii(cp), row: row, col_start: c_start, col_end: c_end })
+            }
+            col += cw
+            i = ch_end
+        }
+    }
+    map
+}
+
+priv fn normalize_search_query(query: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let prev_ws = false
+    for cp in query.chars() {
+        if as_is_ws(cp) {
+            if !prev_ws && !out.is_empty() {
+                out.push(0x20u32)
+                prev_ws = true
+            }
+        } else {
+            prev_ws = false
+            out.push(as_lower_ascii(cp))
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == 0x20u32 {
+        match try out.pop() {
+            .Ok(_) => {}
+            .Err(_) => { break }
+        }
+    }
+    out
+}
+
+/// Finds normalized, case-insensitive matches across rendered transcript rows (stripping ANSI
+/// and collapsing runs of whitespace / newlines to a single space), mapping back to rendered columns.
+pub fn find_alt_screen_search_matches(lines: Vec<str>, query: str) -> Vec<AltSearchMatch> {
+    let q = normalize_search_query(query)
+    if q.is_empty() || lines.is_empty() { return [] }
+    let hay = build_normalized_transcript_map(lines)
+    if q.len() > hay.len() { return [] }
+    let results: Vec<AltSearchMatch> = []
+    let i = 0u64
+    let limit = hay.len() - q.len()
+    while i <= limit {
+        let matched = for k in 0..q.len() {
+            if hay[i + k].norm_cp != q[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let segs: Vec<AltSearchSegment> = []
+            for k in 0..q.len() {
+                let mc = hay[i + k]
+                // Skip normalized whitespace separators (matches upstream alt-screen-search.ts)
+                if mc.norm_cp == 0x20u32 {
+                    continue
+                }
+                if !segs.is_empty() && segs[segs.len() - 1u64].row == mc.row
+                    && segs[segs.len() - 1u64].end_col == mc.col_start
+                {
+                    let last = segs.len() - 1u64
+                    segs[last] = AltSearchSegment {
+                        row: mc.row,
+                        start_col: segs[last].start_col,
+                        end_col: mc.col_end,
+                    }
+                } else if !segs.is_empty() && segs[segs.len() - 1u64].row == mc.row
+                    && mc.col_start == segs[segs.len() - 1u64].end_col
+                {
+                    let last = segs.len() - 1u64
+                    segs[last] = AltSearchSegment {
+                        row: mc.row,
+                        start_col: segs[last].start_col,
+                        end_col: mc.col_end,
+                    }
+                } else {
+                    if mc.col_end > mc.col_start {
+                        segs.push(AltSearchSegment {
+                            row: mc.row,
+                            start_col: mc.col_start,
+                            end_col: mc.col_end,
+                        })
+                    }
+                }
+            }
+            if !segs.is_empty() {
+                results.push(AltSearchMatch { segments: segs })
+            }
+            i += q.len()
+        } else {
+            i += 1u64
+        }
+    }
+    results
+}
+
+@derive(Eq, Show)
+pub struct AltSearchResult {
+    pub changed: bool
+    pub matches: Vec<AltSearchMatch>
+}
+
+/// Cached transcript search index that avoids re-scanning until query or lines change.
+@derive(Eq, Show)
+pub struct AltScreenSearchIndex {
+    pub last_query: str = ""
+    pub last_lines: Vec<str> = []
+    pub cached_matches: Vec<AltSearchMatch> = []
+    pub initialized: bool = false
+}
+
+pub fn AltScreenSearchIndex.new() -> AltScreenSearchIndex {
+    AltScreenSearchIndex {}
+}
+
+priv fn same_lines(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn AltScreenSearchIndex.search(
+    mut idx: AltScreenSearchIndex,
+    lines: Vec<str>,
+    query: str,
+) -> AltSearchResult {
+    if idx.initialized && idx.last_query == query && same_lines(idx.last_lines, lines) {
+        return AltSearchResult { changed: false, matches: idx.cached_matches.clone() }
+    }
+    let m = find_alt_screen_search_matches(lines, query)
+    idx.last_query = query.clone()
+    idx.last_lines = lines.clone()
+    idx.cached_matches = m.clone()
+    idx.initialized = true
+    AltSearchResult { changed: true, matches: m }
+}
+
+/// 3-row bordered transcript search bar component with hit-testing for `↑ Shift+Enter · ↓ Enter`.
+@derive(Eq, Show)
+pub struct AltScreenSearchComponent {
+    pub query: str = ""
+    pub current_index: u64 = 0u64
+    pub total_matches: u64 = 0u64
+    pub hovered_direction: i64 = 0i64
+    pub last_width: u64 = 48u64
+    pub prev_start: u64 = 0u64
+    pub prev_end: u64 = 0u64
+    pub next_start: u64 = 0u64
+    pub next_end: u64 = 0u64
+}
+
+pub fn AltScreenSearchComponent.new() -> AltScreenSearchComponent {
+    AltScreenSearchComponent {}
+}
+
+pub fn AltScreenSearchComponent.handle_input(mut c: AltScreenSearchComponent, data: str) {
+    if data == "\x7f" || data == "\x08" {
+        if !c.query.is_empty() {
+            let end = c.query.len() - 1u64
+            while end > 0u64 && (c.query.byte(end) & 0xc0u8) == 0x80u8 {
+                end -= 1u64
+            }
+            c.query = as_slice(c.query, 0u64, end)
+        }
+    } else if !data.is_empty() && data.byte(0u64) >= 0x20u8 {
+        c.query = "${c.query}${data}"
+    }
+}
+
+pub fn AltScreenSearchComponent.set_result(mut c: AltScreenSearchComponent, idx: u64, total: u64) {
+    c.current_index = idx
+    c.total_matches = total
+}
+
+@derive(Eq, Show)
+pub struct SearchButtonStyle {
+    pub hover_prefix: str = ""
+    pub hover_suffix: str = ""
+    pub idle_prefix: str = ""
+    pub idle_suffix: str = ""
+}
+
+pub fn AltScreenSearchComponent.render_with_button_style(
+    mut c: AltScreenSearchComponent,
+    width: u64,
+    style: SearchButtonStyle,
+) -> Vec<str> {
+    c.last_width = width
+    let inner = if width > 2u64 { width - 2u64 } else { 0u64 }
+    let top = "┌${as_repeat("─", inner)}┐"
+
+    let mid_body = if c.query.is_empty() {
+        "\x1b[2m Find in transcript \x1b[22m"
+    } else if c.total_matches > 0u64 {
+        " ${c.query}\x1b[2m ${c.current_index + 1u64}/${c.total_matches} \x1b[22m"
+    } else {
+        " ${c.query}"
+    }
+    let mid_vw = visible_width(mid_body)
+    let mid_pad = if inner > mid_vw { as_repeat(" ", inner - mid_vw) } else { "" }
+    let middle = "│${mid_body}${mid_pad}│"
+
+    let prev_label = "↑ Shift+Enter"
+    let sep_label = " · "
+    let next_label = "↓ Enter"
+    let ctrl_plain = " ${prev_label}${sep_label}${next_label} "
+    let ctrl_vw = visible_width(ctrl_plain)
+    let left_dashes = if inner > ctrl_vw { inner - ctrl_vw } else { 0u64 }
+
+    let prev_col = 1u64 + left_dashes + 1u64
+    c.prev_start = prev_col
+    c.prev_end = prev_col + visible_width(prev_label)
+    let next_col = c.prev_end + visible_width(sep_label)
+    c.next_start = next_col
+    c.next_end = next_col + visible_width(next_label)
+
+    let prev_styled = if c.hovered_direction < 0i64 {
+        "${style.hover_prefix}${prev_label}${style.hover_suffix}"
+    } else if !style.idle_prefix.is_empty() {
+        "${style.idle_prefix}${prev_label}${style.idle_suffix}"
+    } else {
+        prev_label
+    }
+    let next_styled = if c.hovered_direction > 0i64 {
+        "${style.hover_prefix}${next_label}${style.hover_suffix}"
+    } else if !style.idle_prefix.is_empty() {
+        "${style.idle_prefix}${next_label}${style.idle_suffix}"
+    } else {
+        next_label
+    }
+    let bottom = "└${as_repeat("─", left_dashes)} ${prev_styled}${sep_label}${next_styled} ┘"
+    if visible_width(bottom) < width {
+        let extra = width - visible_width(bottom)
+        bottom = "└${as_repeat("─", left_dashes + extra)} ${prev_styled}${sep_label}${next_styled} ┘"
+    }
+    [top, middle, bottom]
+}
+
+pub fn AltScreenSearchComponent.render(mut c: AltScreenSearchComponent, width: u64) -> Vec<str> {
+    c.render_with_button_style(width, SearchButtonStyle {})
+}
+
+/// Hit-tests row 2 (`└─...─┘`) navigation controls. Returns `-1` (prev), `1` (next), or `0` (miss).
+pub fn AltScreenSearchComponent.get_navigation_direction_at(
+    c: AltScreenSearchComponent,
+    row: u64,
+    col: u64,
+) -> i64 {
+    if row != 2u64 { return 0i64 }
+    if col >= c.prev_start && col < c.prev_end { return -1i64 }
+    if col >= c.next_start && col < c.next_end { return 1i64 }
+    0i64
+}
+
+// ---------------------------------------------------------------------------
+// Selection, cursor-marker stripping & inverse highlighting
+// ---------------------------------------------------------------------------
+
+/// Strips internal `CURSOR_MARKER` (`\x1b_pi:c\x07`) from any rendered output line.
+pub fn strip_cursor_markers(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i = 0u64
+    let n = line.len()
+    let mlen = ALT_CURSOR_MARKER.len()
+    while i < n {
+        if i + mlen <= n && as_slice(line, i, i + mlen) == ALT_CURSOR_MARKER {
+            i += mlen
+            continue
+        }
+        out.push_byte(line.byte(i))
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Applies inverse video (`\x1b[7m ... \x1b[27m`) to columns `[start_col, end_col)` of `line`,
+/// stripping any internal cursor markers and reapplying `\x1b[7m` after SGR resets (`\x1b[0m`)
+/// or fake-cursor ends (`\x1b[27m`) inside the selected range.
+pub fn highlight_selection_line(line: str, start_col: u64, end_col: u64) -> str {
+    let clean = strip_cursor_markers(line)
+    if start_col >= end_col { return clean }
+    let out = std.bytes.Bytes.new()
+    let col = 0u64
+    let in_sel = false
+    let i = 0u64
+    let n = clean.len()
+    while i < n {
+        let b = clean.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = clean.byte(i + 1u64)
+            if nxt == 0x5bu8 {
+                let st = i
+                i += 2u64
+                while i < n {
+                    let cb = clean.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                let seq = as_slice(clean, st, i)
+                out.push_str(seq)
+                if in_sel && (seq == "\x1b[0m" || seq == "\x1b[m" || seq == "\x1b[27m") {
+                    out.push_str("\x1b[7m")
+                }
+                continue
+            } else if nxt == 0x5du8 || nxt == 0x5fu8 {
+                let st = i
+                i += 2u64
+                while i < n {
+                    let cb = clean.byte(i)
+                    if cb == 0x07u8 { i += 1u64; break }
+                    if cb == 0x1bu8 && i + 1u64 < n && clean.byte(i + 1u64) == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                out.push_str(as_slice(clean, st, i))
+                continue
+            }
+        }
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let ch_str = as_slice(clean, i, ch_end)
+        let cw = visible_width(ch_str)
+        if !in_sel && col >= start_col && col < end_col {
+            out.push_str("\x1b[7m")
+            in_sel = true
+        } else if in_sel && col >= end_col && cw > 0u64 {
+            out.push_str("\x1b[27m")
+            in_sel = false
+        }
+        out.push_str(ch_str)
+        col += cw
+        i = ch_end
+    }
+    if in_sel {
+        out.push_str("\x1b[27m")
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn is_word_or_path_char(cp: u32) -> bool {
+    if as_is_ws(cp) { return false }
+    // Coalesce path separators (`/`, `\`, `-`, `+`, `~`, `.`, `_`) for double-click selection
+    if (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x41u32 && cp <= 0x5au32)
+        || (cp >= 0x61u32 && cp <= 0x7au32)
+        || cp == 0x2fu32 || cp == 0x5cu32 || cp == 0x2du32
+        || cp == 0x2bu32 || cp == 0x7eu32 || cp == 0x2eu32
+        || cp == 0x5fu32 || cp >= 0x80u32
+    {
+        return true
+    }
+    false
+}
+
+/// Computes the `[start_col, end_col)` range of the word/path (or whitespace run) containing `col`.
+pub fn word_range_at_col(line: str, col: u64) -> (u64, u64) {
+    let plain = as_strip_ansi_and_markers(line)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let is_ws_vec: Vec<bool> = []
+    let is_word_vec: Vec<bool> = []
+    let cur_col = 0u64
+    let i = 0u64
+    let n = plain.len()
+    while i < n {
+        let b = plain.byte(i)
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let ch_str = as_slice(plain, i, ch_end)
+        let cw = visible_width(ch_str)
+        let cp: u32 = if b < 0x80u8 {
+            b.to_u32()
+        } else if ch_end == i + 2u64 {
+            ((b & 0x1fu8).to_u32() << 6u32) | (plain.byte(i + 1u64) & 0x3fu8).to_u32()
+        } else if ch_end == i + 3u64 {
+            ((b & 0x0fu8).to_u32() << 12u32)
+                | ((plain.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32)
+                | (plain.byte(i + 2u64) & 0x3fu8).to_u32()
+        } else if ch_end == i + 4u64 {
+            ((b & 0x07u8).to_u32() << 18u32)
+                | ((plain.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32)
+                | ((plain.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32)
+                | (plain.byte(i + 3u64) & 0x3fu8).to_u32()
+        } else {
+            0u32
+        }
+        if cw == 0u64 && !ends.is_empty() {
+            // Combining mark merges with previous grapheme
+            let _ = 0u64
+        } else {
+            starts.push(cur_col)
+            ends.push(cur_col + cw)
+            is_ws_vec.push(as_is_ws(cp))
+            is_word_vec.push(is_word_or_path_char(cp))
+        }
+        cur_col += cw
+        i = ch_end
+    }
+    if starts.is_empty() { return (col, col) }
+    let hit = starts.len() - 1u64
+    for idx in 0..starts.len() {
+        if col >= starts[idx] && col < ends[idx] {
+            hit = idx
+            break
+        }
+    }
+    let want_ws = is_ws_vec[hit]
+    let want_word = is_word_vec[hit]
+    let lo = hit
+    while lo > 0u64 && is_ws_vec[lo - 1u64] == want_ws && is_word_vec[lo - 1u64] == want_word {
+        lo -= 1u64
+    }
+    let hi = hit
+    while hi + 1u64 < starts.len() && is_ws_vec[hi + 1u64] == want_ws && is_word_vec[hi + 1u64] == want_word {
+        hi += 1u64
+    }
+    (starts[lo], ends[hi])
+}
+
+/// Extracts plain text across grapheme-snapped columns `[start_col, end_col)`.
+pub fn extract_plain_columns(line: str, start_col: u64, end_col: u64) -> str {
+    let plain = as_strip_ansi_and_markers(line)
+    if start_col >= end_col { return "" }
+    let out = std.bytes.Bytes.new()
+    let col = 0u64
+    let i = 0u64
+    let n = plain.len()
+    let last_included = false
+    while i < n {
+        let b = plain.byte(i)
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let ch_str = as_slice(plain, i, ch_end)
+        let cw = visible_width(ch_str)
+        if cw == 0u64 {
+            if last_included {
+                out.push_str(ch_str)
+            }
+            i = ch_end
+            continue
+        }
+        let g_start = col
+        let g_end = col + cw
+        // Snap wide characters if selection overlaps any part of them
+        if g_end > start_col && g_start < end_col {
+            out.push_str(ch_str)
+            last_included = true
+        } else {
+            last_included = false
+        }
+        col = g_end
+        i = ch_end
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Returns the OSC 8 hyperlink URL at display column `col`, if any (supports BEL and ST terminators).
+pub fn osc8_url_at_col(line: str, col: u64) -> Option<str> {
+    let cur_col = 0u64
+    let active_url = ""
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let nxt = line.byte(i + 1u64)
+            if nxt == 0x5du8 && i + 3u64 < n && line.byte(i + 2u64) == 0x38u8 && line.byte(i + 3u64) == 0x3bu8 {
+                let j = i + 4u64
+                while j < n && line.byte(j) != 0x3bu8 { j += 1u64 }
+                let url_start = j + 1u64
+                let url_end = url_start
+                let next_i = n
+                while url_end < n {
+                    if line.byte(url_end) == 0x07u8 {
+                        next_i = url_end + 1u64
+                        break
+                    }
+                    if line.byte(url_end) == 0x1bu8 && url_end + 1u64 < n && line.byte(url_end + 1u64) == 0x5cu8 {
+                        next_i = url_end + 2u64
+                        break
+                    }
+                    url_end += 1u64
+                }
+                active_url = as_slice(line, url_start, url_end)
+                i = next_i
+                continue
+            } else if nxt == 0x5bu8 {
+                i += 2u64
+                while i < n {
+                    let cb = line.byte(i)
+                    i += 1u64
+                    if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                }
+                continue
+            }
+        }
+        let ch_len = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let ch_end = if i + ch_len <= n { i + ch_len } else { n }
+        let cw = visible_width(as_slice(line, i, ch_end))
+        if cw > 0u64 && col >= cur_col && col < cur_col + cw {
+            return if active_url.is_empty() { .None } else { .Some(active_url) }
+        }
+        cur_col += cw
+        i = ch_end
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Kitty image LRU & byte-quota cache
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub struct KittyCacheEntry {
+    pub image_id: u32
+    pub decoded_bytes: u64
+    pub last_seen_tick: u64
+}
+
+@derive(Eq, Show)
+pub struct KittyImageCache {
+    pub entries: Vec<KittyCacheEntry> = []
+    pub tick: u64 = 0u64
+    pub max_count: u64 = KITTY_IMAGE_CACHE_MAX_COUNT
+    pub max_bytes: u64 = KITTY_IMAGE_CACHE_MAX_BYTES
+}
+
+pub fn KittyImageCache.new() -> KittyImageCache {
+    KittyImageCache {}
+}
+
+pub fn KittyImageCache.total_bytes(c: KittyImageCache) -> u64 {
+    let sum = 0u64
+    for e in c.entries { sum += e.decoded_bytes }
+    sum
+}
+
+pub fn KittyImageCache.contains(c: KittyImageCache, image_id: u32) -> bool {
+    for e in c.entries {
+        if e.image_id == image_id { return true }
+    }
+    false
+}
+
+/// Touches/inserts an image and returns delete sequences (`\x1b_Ga=d,d=I,i=<id>,q=2\x1b\\`)
+/// for any evicted offscreen images (count or byte quota exceeded).
+pub fn KittyImageCache.record_visible(
+    mut c: KittyImageCache,
+    image_id: u32,
+    decoded_bytes: u64,
+    active_ids: Vec<u32>,
+) -> Vec<str> {
+    c.tick += 1u64
+    let found = for i in 0..c.entries.len() {
+        if c.entries[i].image_id == image_id {
+            c.entries[i].last_seen_tick = c.tick
+            c.entries[i].decoded_bytes = decoded_bytes
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        c.entries.push(KittyCacheEntry {
+            image_id: image_id,
+            decoded_bytes: decoded_bytes,
+            last_seen_tick: c.tick,
+        })
+    }
+    let evicted: Vec<str> = []
+    while c.entries.len() > c.max_count || c.total_bytes() > c.max_bytes {
+        let best_idx: Option<u64> = .None
+        let best_tick = 0xffffffffffffffffu64
+        for i in 0..c.entries.len() {
+            let id = c.entries[i].image_id
+            let is_active = for aid in active_ids {
+                if aid == id { break true }
+            } else {
+                false
+            }
+            if is_active { continue }
+            if c.entries[i].last_seen_tick < best_tick {
+                best_tick = c.entries[i].last_seen_tick
+                best_idx = .Some(i)
+            }
+        }
+        let .Some(victim_i) = best_idx else { break }
+        let victim_id = c.entries[victim_i].image_id
+        evicted.push("\x1b_Ga=d,d=I,i=${victim_id},q=2\x1b\\")
+        let next: Vec<KittyCacheEntry> = []
+        for i in 0..c.entries.len() {
+            if i != victim_i { next.push(c.entries[i]) }
+        }
+        c.entries = next
+    }
+    evicted
+}
+
+// ---------------------------------------------------------------------------
+// Flash message queue
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct FlashEntry {
+    pub message: str
+    pub remaining_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct FlashQueue {
+    pub entries: Vec<FlashEntry> = []
+}
+
+pub fn FlashQueue.push(mut q: FlashQueue, message: str, duration_ms: u64) {
+    q.entries.push(FlashEntry { message: message.clone(), remaining_ms: duration_ms })
+}
+
+pub fn FlashQueue.tick_ms(mut q: FlashQueue, ms: u64) {
+    let kept: Vec<FlashEntry> = []
+    for e in q.entries {
+        if e.remaining_ms > ms {
+            kept.push(FlashEntry { message: e.message.clone(), remaining_ms: e.remaining_ms - ms })
+        }
+    }
+    q.entries = kept
+}
+
+// ---------------------------------------------------------------------------
+// TuiAltScreenEmu — faithful lifecycle, scroll, selection, search & routing
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub struct SelectionPos {
+    pub row: u64
+    pub col: u64
+}
+
+@derive(Eq, Show)
+pub struct AltScreenEvent {
+    pub kind: str
+    pub data: str
+}
+
+@derive(Eq, Show)
+pub struct TuiAltScreenConfig {
+    pub width: u64 = 80u64
+    pub height: u64 = 24u64
+    pub copy_on_select: bool = true
+    pub wheel_scroll_lines: u64 = 3u64
+    pub in_multiplexer: bool = false
+    pub scroll_to_end_label: str = ""
+    pub follow_end: bool = true
+}
+
+@derive(Eq, Show)
+pub struct TuiAltScreenEmu {
+    pub config: TuiAltScreenConfig
+    pub lines: Vec<str> = []
+    pub viewport_top: u64 = 0u64
+    pub is_following_output: bool = true
+    pub started: bool = false
+    pub kitty_active: bool = false
+    pub events: Vec<AltScreenEvent> = []
+    pub search_open: bool = false
+    pub search_query: str = ""
+    pub search_matches: Vec<AltSearchMatch> = []
+    pub search_current: u64 = 0u64
+    pub search_index: AltScreenSearchIndex = AltScreenSearchIndex.new()
+    pub selection_active: bool = false
+    pub selection_dragging: bool = false
+    pub selection_pressed: bool = false
+    pub selection_completed: bool = false
+    pub selection_start: SelectionPos = SelectionPos { row: 0u64, col: 0u64 }
+    pub selection_end: SelectionPos = SelectionPos { row: 0u64, col: 0u64 }
+    pub flash_queue: FlashQueue = FlashQueue {}
+    pub opened_urls: Vec<str> = []
+    pub copied_texts: Vec<str> = []
+    pub has_custom_copy: bool = false
+    pub custom_copy_result: Option<str> = .None
+    pub last_flash_duration_ms: u64 = 0u64
+    pub had_iterm2_visible: bool = false
+    pub kitty_cache: KittyImageCache = KittyImageCache.new()
+    pub overlays: OverlayManager = OverlayManager.new(.Some(0u64), 80u16, 24u16)
+    pub editor_inputs: Vec<str> = []
+    pub last_click_count: u64 = 0u64
+    pub last_click_row: u64 = 0u64
+    pub last_click_col: u64 = 0u64
+    pub has_last_click: bool = false
+    pub scrollbar_visible: bool = false
+    pub scrollbar_active: bool = false
+    pub scrollbar_always: bool = false
+}
+
+pub fn TuiAltScreenEmu.new(config: TuiAltScreenConfig) -> TuiAltScreenEmu {
+    let follow = config.follow_end
+    let w = config.width.to_u16()
+    let h = config.height.to_u16()
+    TuiAltScreenEmu {
+        config: config.clone(),
+        is_following_output: follow,
+        overlays: OverlayManager.new(.Some(0u64), w, h),
+    }
+}
+
+pub fn TuiAltScreenEmu.set_lines(mut t: TuiAltScreenEmu, lines: Vec<str>) {
+    t.lines = lines.clone()
+    let max_top = t.max_viewport_top()
+    if t.is_following_output {
+        t.viewport_top = max_top
+    } else if t.viewport_top > max_top {
+        t.viewport_top = max_top
+    }
+}
+
+pub fn TuiAltScreenEmu.max_viewport_top(t: TuiAltScreenEmu) -> u64 {
+    if t.lines.len() > t.config.height {
+        t.lines.len() - t.config.height
+    } else {
+        0u64
+    }
+}
+
+pub fn TuiAltScreenEmu.set_wheel_scroll_lines(mut t: TuiAltScreenEmu, n: u64) {
+    t.config.wheel_scroll_lines = if n < 1u64 { 1u64 } else { n }
+}
+
+pub fn TuiAltScreenEmu.flash(mut t: TuiAltScreenEmu, message: str, duration_ms: u64) {
+    t.last_flash_duration_ms = duration_ms
+    t.flash_queue.push(message, duration_ms)
+}
+
+/// Enters alt-screen, enables mouse/focus reporting, records `start` event, and renders initial frame.
+pub fn TuiAltScreenEmu.start(mut t: TuiAltScreenEmu) {
+    t.started = true
+    t.kitty_active = true
+    let enter = "\x1b[?1049h${mouse_tracking_enable_seq(t.config.in_multiplexer)}\x1b[?1004h\x1b[?2004h\x1b[>1u"
+    t.events.push(AltScreenEvent { kind: "write", data: enter })
+    t.events.push(AltScreenEvent { kind: "start", data: "" })
+    t.render_frame(true)
+}
+
+/// Restores Kitty keyboard protocol and disables mouse/focus tracking before calling `stop()`,
+/// then leaves alt-screen (`\x1b[?1049l`) and prints the full document scrollback in order.
+pub fn TuiAltScreenEmu.stop(mut t: TuiAltScreenEmu) {
+    if !t.started { return }
+    let disable = "\x1b[<u\x1b[?1004l${mouse_tracking_disable_seq(t.config.in_multiplexer)}\x1b[?2004l\x1b[?25h"
+    t.events.push(AltScreenEvent { kind: "write", data: disable })
+    t.events.push(AltScreenEvent { kind: "stop", data: "" })
+    let doc_buf = std.bytes.Bytes.new()
+    doc_buf.push_str("\x1b[?1049l")
+    for i in 0..t.lines.len() {
+        if i > 0u64 { doc_buf.push_str("\r\n") }
+        doc_buf.push_str(strip_osc133_markers(strip_cursor_markers(t.lines[i])))
+    }
+    let restore = (try std.text.from_utf8_slice(doc_buf.view_of())).ok() ?? "\x1b[?1049l"
+    t.events.push(AltScreenEvent { kind: "write", data: restore })
+    t.started = false
+    t.kitty_active = false
+}
+
+pub fn TuiAltScreenEmu.scroll_to_top(mut t: TuiAltScreenEmu) {
+    t.viewport_top = 0u64
+    t.is_following_output = t.config.follow_end && t.max_viewport_top() == 0u64
+}
+
+pub fn TuiAltScreenEmu.scroll_to_bottom(mut t: TuiAltScreenEmu) {
+    t.viewport_top = t.max_viewport_top()
+    t.is_following_output = t.config.follow_end
+}
+
+pub fn TuiAltScreenEmu.scroll_by(mut t: TuiAltScreenEmu, delta: i64) {
+    let max_top = t.max_viewport_top().to_i64()
+    let raw = t.viewport_top.to_i64() + delta
+    let clamped = if raw < 0i64 { 0i64 } else if raw > max_top { max_top } else { raw }
+    t.viewport_top = clamped.to_u64()
+    t.is_following_output = t.config.follow_end && t.viewport_top == max_top.to_u64()
+}
+
+pub fn TuiAltScreenEmu.page_step(t: TuiAltScreenEmu) -> i64 {
+    if t.config.height > 4u64 { (t.config.height - 4u64).to_i64() } else { 1i64 }
+}
+
+pub fn TuiAltScreenEmu.jump_to_prev_prompt(mut t: TuiAltScreenEmu) {
+    if t.viewport_top == 0u64 { return }
+    let r = t.viewport_top
+    while r > 0u64 {
+        r -= 1u64
+        if r < t.lines.len() && has_osc133_zone_start(t.lines[r]) {
+            t.viewport_top = r
+            t.is_following_output = false
+            return
+        }
+    }
+}
+
+pub fn TuiAltScreenEmu.jump_to_next_prompt(mut t: TuiAltScreenEmu) {
+    let max_top = t.max_viewport_top()
+    let r = t.viewport_top + 1u64
+    while r < t.lines.len() {
+        if has_osc133_zone_start(t.lines[r]) {
+            t.viewport_top = if r < max_top { r } else { max_top }
+            t.is_following_output = t.config.follow_end && t.viewport_top == max_top
+            return
+        }
+        r += 1u64
+    }
+    t.viewport_top = max_top
+    t.is_following_output = t.config.follow_end
+}
+
+pub fn TuiAltScreenEmu.viewport_lines(t: TuiAltScreenEmu) -> Vec<str> {
+    let out: Vec<str> = []
+    let h = t.config.height
+    for r in 0..h {
+        let doc_r = t.viewport_top + r
+        let line = if doc_r < t.lines.len() {
+            strip_osc133_markers(strip_cursor_markers(t.lines[doc_r]))
+        } else {
+            ""
+        }
+        let vw = visible_width(line)
+        let padded = if vw < t.config.width {
+            "${line}${as_repeat(" ", t.config.width - vw)}"
+        } else {
+            line
+        }
+        out.push(padded)
+    }
+    // Render centered jump-to-end indicator on last row when scrolled up (never overlapping scrollbar)
+    if t.config.follow_end && !t.is_following_output && !t.config.scroll_to_end_label.is_empty() && h > 0u64 {
+        let label = t.config.scroll_to_end_label
+        let lw = visible_width(label)
+        let avail_w = if t.scrollbar_always && t.config.width > 1u64 {
+            t.config.width - 1u64
+        } else {
+            t.config.width
+        }
+        let start_col = if avail_w > lw { (avail_w - lw) / 2u64 } else { 0u64 }
+        let clipped_lw = if lw < avail_w { lw } else { avail_w }
+        let last_row = h - 1u64
+        let clipped_label = if lw > avail_w {
+            extract_plain_columns(label, 0u64, avail_w)
+        } else {
+            label
+        }
+        let before = extract_plain_columns(out[last_row], 0u64, start_col)
+        let after = extract_plain_columns(out[last_row], start_col + clipped_lw, avail_w)
+        let tail = if t.scrollbar_always && t.config.width > 1u64 { "┃" } else { "" }
+        out[last_row] = "${before}${clipped_label}${after}${tail}"
+    }
+    // Overlay stacked flash messages right-aligned from top row
+    for fi in 0..t.flash_queue.entries.len() {
+        if fi >= h { break }
+        let msg = " ${t.flash_queue.entries[fi].message} "
+        let mw = visible_width(msg)
+        if mw <= t.config.width {
+            let keep = t.config.width - mw
+            out[fi] = "${extract_plain_columns(out[fi], 0u64, keep)}${msg}"
+        } else {
+            out[fi] = extract_plain_columns(msg, 0u64, t.config.width)
+        }
+    }
+    out
+}
+
+pub fn TuiAltScreenEmu.jump_to_end_hit(t: TuiAltScreenEmu, row0: u64, col0: u64) -> bool {
+    if !t.config.follow_end || t.is_following_output || t.config.scroll_to_end_label.is_empty() {
+        return false
+    }
+    if row0 + 1u64 != t.config.height { return false }
+    let avail_w = if t.scrollbar_always && t.config.width > 1u64 {
+        t.config.width - 1u64
+    } else {
+        t.config.width
+    }
+    if col0 >= avail_w { return false }
+    let lw = visible_width(t.config.scroll_to_end_label)
+    let start_col = if avail_w > lw { (avail_w - lw) / 2u64 } else { 0u64 }
+    let end_col = if start_col + lw < avail_w { start_col + lw } else { avail_w }
+    col0 >= start_col && col0 < end_col
+}
+
+pub fn TuiAltScreenEmu.has_active_selection(t: TuiAltScreenEmu) -> bool {
+    t.selection_active
+}
+
+pub fn TuiAltScreenEmu.selected_text(t: TuiAltScreenEmu) -> str {
+    if !t.selection_active { return "" }
+    let s = t.selection_start
+    let e = t.selection_end
+    let (lo, hi) = if s.row < e.row || (s.row == e.row && s.col <= e.col) {
+        (s, e)
+    } else {
+        (e, s)
+    }
+    let out = std.bytes.Bytes.new()
+    for r in lo.row..(hi.row + 1u64) {
+        if r >= t.lines.len() { break }
+        if r > lo.row { out.push_byte(10u8) }
+        let line = t.lines[r]
+        let c0 = if r == lo.row { lo.col } else { 0u64 }
+        let c1 = if r == hi.row { hi.col } else { visible_width(as_strip_ansi_and_markers(line)) }
+        out.push_str(extract_plain_columns(line, c0, c1))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn TuiAltScreenEmu.copy_active_selection(mut t: TuiAltScreenEmu) -> bool {
+    if !t.selection_active { return false }
+    let txt = t.selected_text()
+    if txt.is_empty() { return false }
+    if t.has_custom_copy {
+        match t.custom_copy_result {
+            .None => {
+                t.copied_texts.push(txt)
+                t.flash("Copied!", 2000u64)
+                return true
+            }
+            .Some("") => {
+                t.flash("Copy failed", 2000u64)
+                return false
+            }
+            .Some(err_msg) => {
+                t.flash(err_msg, 5000u64)
+                return false
+            }
+        }
+    }
+    let seq = encode_osc52_copy(txt)
+    t.events.push(AltScreenEvent { kind: "write", data: seq })
+    t.copied_texts.push(txt)
+    t.flash("Copied!", 2000u64)
+    true
+}
+
+pub fn TuiAltScreenEmu.handle_focus_event(mut t: TuiAltScreenEmu, focused: bool) {
+    if focused { return }
+    // Focus loss cancels an uncommitted drag selection without copying, never touches idle or completed selection
+    if t.selection_pressed && !t.selection_dragging {
+        t.selection_pressed = false
+        return
+    }
+    if t.selection_dragging {
+        t.selection_dragging = false
+        t.selection_pressed = false
+        t.selection_active = false
+        t.selection_completed = false
+        t.render_frame(false)
+    }
+}
+
+pub fn TuiAltScreenEmu.handle_wheel(mut t: TuiAltScreenEmu, button: u64) {
+    // Horizontal trackpad wheel (66/67) ignored
+    let base_dir = button & 3u64
+    if base_dir == 2u64 || base_dir == 3u64 { return }
+    let alt = (button & 8u64) != 0u64
+    let step = if alt { t.config.wheel_scroll_lines * 5u64 } else { t.config.wheel_scroll_lines }
+    let delta = if base_dir == 0u64 { -(step.to_i64()) } else { step.to_i64() }
+    t.scroll_by(delta)
+    t.render_frame(false)
+}
+
+pub fn TuiAltScreenEmu.handle_key(mut t: TuiAltScreenEmu, seq: str) {
+    // Ctrl+Shift+F (\x1b[102;6u) toggles transcript search
+    if seq == "\x1b[102;6u" {
+        t.search_open = !t.search_open
+        if t.search_open {
+            t.search_query = ""
+            t.search_matches = []
+            t.search_current = 0u64
+        }
+        return
+    }
+    if t.search_open {
+        if seq == "\x1b" {
+            t.search_open = false
+            return
+        }
+        if seq == "\x1b[103;6u" {
+            if !t.search_matches.is_empty() {
+                t.search_current = (t.search_current + 1u64) % t.search_matches.len()
+            }
+            return
+        }
+        if seq == "\x07" {
+            if !t.search_matches.is_empty() {
+                t.search_current = if t.search_current == 0u64 {
+                    t.search_matches.len() - 1u64
+                } else {
+                    t.search_current - 1u64
+                }
+            }
+            return
+        }
+        if seq == "\x1b[5~" {
+            t.scroll_by(-(t.page_step()))
+            return
+        }
+        if seq == "\x1b[6~" {
+            t.scroll_by(t.page_step())
+            return
+        }
+        t.search_query = "${t.search_query}${seq}"
+        let res = t.search_index.search(t.lines.clone(), t.search_query)
+        t.search_matches = res.matches
+        if !t.search_matches.is_empty() {
+            t.search_current = t.search_matches.len() - 1u64
+            t.is_following_output = false
+        }
+        return
+    }
+
+    // If a capturing overlay is focused, route viewport keys to it
+    if t.overlays.is_overlay_focused() {
+        return
+    }
+
+    // Ignore Kitty key releases (:3u)
+    if seq.ends_with(":3u") { return }
+
+    // PageUp / PageDown (legacy and Kitty CSI-u)
+    if seq == "\x1b[5~" || seq == "\x1b[57421u" || seq == "\x1b[7^" {
+        t.scroll_by(-(t.page_step()))
+        t.render_frame(false)
+        return
+    }
+    if seq == "\x1b[6~" || seq == "\x1b[57422u" || seq == "\x1b[8^" {
+        t.scroll_by(t.page_step())
+        t.render_frame(false)
+        return
+    }
+    // Ctrl+Home / Ctrl+End scroll transcript; unmodified Home/End route to editor (#10314)
+    if seq == "\x1b[1;5H" || seq == "\x1b[57423;5u" {
+        t.scroll_to_top()
+        t.render_frame(false)
+        return
+    }
+    if seq == "\x1b[1;5F" || seq == "\x1b[57424;5u" {
+        t.scroll_to_bottom()
+        t.render_frame(false)
+        return
+    }
+    // OSC 133 semantic prompt jumps
+    if seq == "\x1b[57419;6u" || seq == "\x1b[1;6A" {
+        t.jump_to_prev_prompt()
+        t.render_frame(false)
+        return
+    }
+    if seq == "\x1b[57420;6u" || seq == "\x1b[1;6B" {
+        t.jump_to_next_prompt()
+        t.render_frame(false)
+        return
+    }
+    t.editor_inputs.push(seq.clone())
+}
+
+pub fn TuiAltScreenEmu.render_frame(mut t: TuiAltScreenEmu, full: bool) {
+    let vp = t.viewport_lines()
+    let has_iterm2 = for l in vp {
+        if l.contains("\x1b]1337;File=") {
+            break true
+        }
+    } else {
+        false
+    }
+    let out = std.bytes.Bytes.new()
+    if full || (t.had_iterm2_visible && !has_iterm2) {
+        out.push_str("\x1b[2J")
+    }
+    t.had_iterm2_visible = has_iterm2
+
+    for r in 0..vp.len() {
+        let row_str = vp[r].clone()
+        if t.selection_active {
+            let doc_r = t.viewport_top + r
+            let s = t.selection_start
+            let e = t.selection_end
+            let (lo, hi) = if s.row < e.row || (s.row == e.row && s.col <= e.col) {
+                (s, e)
+            } else {
+                (e, s)
+            }
+            if doc_r >= lo.row && doc_r <= hi.row {
+                let c0 = if doc_r == lo.row { lo.col } else { 0u64 }
+                let c1 = if doc_r == hi.row { hi.col } else { visible_width(as_strip_ansi_and_markers(row_str)) }
+                row_str = highlight_selection_line(row_str, c0, c1)
+            }
+        }
+        out.push_str("\x1b[${r + 1u64};1H${row_str}")
+    }
+    let frame_str = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    t.events.push(AltScreenEvent { kind: "write", data: frame_str })
+}
+
+pub fn TuiAltScreenEmu.all_writes(t: TuiAltScreenEmu) -> str {
+    let buf = std.bytes.Bytes.new()
+    for ev in t.events {
+        if ev.kind == "write" { buf.push_str(ev.data) }
+    }
+    (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+}
+
+pub fn TuiAltScreenEmu.event_index(t: TuiAltScreenEmu, kind: str, substr: str) -> Option<u64> {
+    for i in 0..t.events.len() {
+        let ev = t.events[i]
+        if ev.kind == kind && (substr.is_empty() || ev.data.contains(substr)) {
+            return .Some(i)
+        }
+    }
+    .None
+}

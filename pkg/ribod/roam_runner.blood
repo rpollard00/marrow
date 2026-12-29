@@ -1,0 +1,817 @@
+/// Pure-Blood port of `apps/roam/plugins/runner/local-runner.ts` and `worker-process.ts`:
+/// session id boundary validation, per-session worker incarnation tracking, script start-set
+/// vs reported-runs rollout skipping (including queued revert re-ship), partial reload reverts,
+/// `excluded` updates without reload, lost-link recovery window (`RECOVERY_MS`), exponential
+/// crash backoff (`RETRY_MS`..`RETRY_MAX_MS`, reset after `FAILURES_MS`), grace kill escalation
+/// (`GRACE_MS`), outdated-code refusals, `endsWith`/`close` teardown without spurious crashes,
+/// and remove/stored abort handling
+/// (parity with upstream `apps/roam/plugins/runner/test/runner.test.ts`).
+namespace marrow.ribod
+
+pub const RUNNER_START_MS: u64 = 60_000u64
+pub const RUNNER_RECOVERY_MS: u64 = 60_000u64
+pub const RUNNER_RETRY_MS: u64 = 1_000u64
+pub const RUNNER_RETRY_MAX_MS: u64 = 600_000u64
+pub const RUNNER_FAILURES_MS: u64 = 3_600_000u64
+pub const WORKER_GRACE_MS: u64 = 5_000u64
+
+/// Matches upstream `/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/`.
+pub fn is_valid_runner_session_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    let first = id.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || (first >= 48u8 && first <= 57u8)
+    if !first_ok {
+        return false
+    }
+    for i in 1u64..n {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Exponential backoff: `min(RETRY_MS * 2^(count - 1), RETRY_MAX_MS)`.
+pub fn runner_retry_backoff_ms(failure_count: u64) -> u64 {
+    if failure_count <= 1u64 {
+        return RUNNER_RETRY_MS
+    }
+    let shift = failure_count - 1u64
+    let delay = RUNNER_RETRY_MS
+    for _ in 0u64..shift {
+        if delay >= RUNNER_RETRY_MAX_MS {
+            return RUNNER_RETRY_MAX_MS
+        }
+        delay = delay * 2u64
+        if delay >= RUNNER_RETRY_MAX_MS {
+            return RUNNER_RETRY_MAX_MS
+        }
+    }
+    delay
+}
+
+@derive(Eq, Show)
+pub struct PluginScriptRef {
+    pub name: str
+    pub dir: str
+    pub digest: str
+    pub failed_build: bool = false
+}
+
+@derive(Eq, Show)
+pub enum WorkerStatus {
+    Starting
+    Running
+    Stopping
+    Exited
+}
+
+@derive(Eq, Show)
+pub enum WorkerExit {
+    Clean
+    Lost { reason: str }
+    Crash { reason: str }
+}
+
+@derive(Eq, Show)
+pub enum RolloutHostOutcome {
+    Skipped
+    Reloaded { session: str, failed_plugins: Vec<str> }
+    Failed { session: str, error: str }
+    Stopped { session: str }
+}
+
+@derive(Eq, Show)
+pub enum WorkerReportKind {
+    Ready { incarnation: u64, failed_plugins: Vec<str> }
+    Reloaded { incarnation: u64, failed_plugins: Vec<str> }
+    Runs { incarnation: u64 }
+    Exited { incarnation: u64 }
+}
+
+@derive(Eq, Show)
+pub struct WorkerReportEvent {
+    pub session: str
+    pub kind: WorkerReportKind
+}
+
+@derive(Eq, Show)
+pub struct WorkerStateView {
+    pub session: str
+    pub status: str
+    pub pid: Option<u64> = .None
+    pub waiting: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct QueuedReload {
+    pub id: u64
+    pub scripts: Vec<PluginScriptRef>
+    pub settled: bool = false
+    pub outcome: Option<RolloutHostOutcome> = .None
+}
+
+pub fn same_script_set(a: [PluginScriptRef], b: [PluginScriptRef]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let found = false
+        for j in 0..b.len() {
+            if a[i].name == b[j].name
+                && a[i].dir == b[j].dir
+                && a[i].digest == b[j].digest
+                && a[i].failed_build == b[j].failed_build
+            {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a ready worker runs every requested script without any build failure.
+pub fn runs_all_scripts(running: [PluginScriptRef], requested: [PluginScriptRef]) -> bool {
+    for i in 0..requested.len() {
+        if requested[i].failed_build {
+            return false
+        }
+    }
+    same_script_set(running, requested)
+}
+
+priv fn same_str_list(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Strips script payload to digests/dirs/failed flags only (matching `startSetOf`).
+pub fn strip_to_start_set(scripts: [PluginScriptRef]) -> Vec<PluginScriptRef> {
+    let out: Vec<PluginScriptRef> = []
+    for i in 0..scripts.len() {
+        out.push(PluginScriptRef {
+            name: scripts[i].name.clone(),
+            dir: scripts[i].dir.clone(),
+            digest: scripts[i].digest.clone(),
+            failed_build: scripts[i].failed_build,
+        })
+    }
+    out
+}
+
+/// Pure-Blood model of `apps/roam/plugins/runner/worker-process.ts`.
+pub struct WorkerProcessModel {
+    pub session: str
+    pub pid: u64
+    pub incarnation: u64
+    pub status: WorkerStatus = .Starting
+    pub has_said_runs: bool = false
+    pub start_set: Vec<PluginScriptRef> = []
+    pub said_runs: Vec<PluginScriptRef> = []
+    pub excluded: Vec<str> = []
+    pub locked: bool = false
+    pub outdated: bool = false
+    pub exit: Option<WorkerExit> = .None
+    pub cause: Option<str> = .None
+    pub lost_by: Option<str> = .None
+    pub lost_decided: bool = false
+    pub grace_armed: bool = false
+    pub grace_deadline_ms: Option<u64> = .None
+    pub killed: bool = false
+    pub queued_reloads: Vec<QueuedReload> = []
+    pub reload_seq: u64 = 0u64
+    pub excluded_updates_sent: u64 = 0u64
+    pub reports: Vec<WorkerReportEvent> = []
+}
+
+pub fn WorkerProcessModel.new(
+    session: str,
+    pid: u64,
+    incarnation: u64,
+    scripts: [PluginScriptRef],
+    excluded: [str],
+) -> WorkerProcessModel {
+    let exc: Vec<str> = []
+    for i in 0..excluded.len() {
+        exc.push(excluded[i].clone())
+    }
+    WorkerProcessModel {
+        session: session.clone(),
+        pid: pid,
+        incarnation: incarnation,
+        start_set: strip_to_start_set(scripts),
+        excluded: exc,
+    }
+}
+
+pub fn WorkerProcessModel.is_alive(w: WorkerProcessModel) -> bool {
+    w.pid > 0u64 && w.exit.is_none()
+}
+
+pub fn WorkerProcessModel.runs_now(w: WorkerProcessModel, scripts: [PluginScriptRef]) -> bool {
+    if !w.has_said_runs {
+        return same_script_set(w.start_set.view_of(), scripts)
+    }
+    runs_all_scripts(w.said_runs.view_of(), scripts)
+}
+
+pub fn WorkerProcessModel.tell_excluded(mut w: WorkerProcessModel, excluded: [str]) -> bool {
+    if same_str_list(w.excluded.view_of(), excluded) {
+        return false
+    }
+    let next: Vec<str> = []
+    for i in 0..excluded.len() {
+        next.push(excluded[i].clone())
+    }
+    w.excluded = next
+    if w.exit.is_none() {
+        w.excluded_updates_sent += 1u64
+        return true
+    }
+    false
+}
+
+pub fn WorkerProcessModel.on_locked(mut w: WorkerProcessModel) -> () {
+    w.locked = true
+}
+
+pub fn WorkerProcessModel.on_outdated(mut w: WorkerProcessModel) -> () {
+    w.outdated = true
+    if w.cause.is_none() {
+        w.cause = .Some("can't run: Pi's code on disk changed since this server started; restart Pi")
+    }
+}
+
+pub fn WorkerProcessModel.on_ready(
+    mut w: WorkerProcessModel,
+    running: [PluginScriptRef],
+    failed_plugins: [str],
+) -> () {
+    if w.status == .Starting {
+        w.status = .Running
+    }
+    w.has_said_runs = true
+    w.said_runs = strip_to_start_set(running)
+    let failed: Vec<str> = []
+    for i in 0..failed_plugins.len() {
+        failed.push(failed_plugins[i].clone())
+    }
+    w.reports.push(WorkerReportEvent {
+        session: w.session.clone(),
+        kind: .Ready { incarnation: w.incarnation, failed_plugins: failed },
+    })
+}
+
+pub fn WorkerProcessModel.request_reload(
+    mut w: WorkerProcessModel,
+    scripts: [PluginScriptRef],
+    excluded: [str],
+) -> (bool, u64) {
+    let _ = w.tell_excluded(excluded)
+    let pending_count: u64 = 0u64
+    for i in 0..w.queued_reloads.len() {
+        if !w.queued_reloads[i].settled {
+            pending_count += 1u64
+        }
+    }
+    if pending_count == 0u64 && w.exit.is_none() && w.runs_now(scripts) {
+        if w.has_said_runs {
+            w.reports.push(WorkerReportEvent {
+                session: w.session.clone(),
+                kind: .Runs { incarnation: w.incarnation },
+            })
+        }
+        return (false, 0u64)
+    }
+    w.reload_seq += 1u64
+    let rid = w.reload_seq
+    w.queued_reloads.push(QueuedReload {
+        id: rid,
+        scripts: strip_to_start_set(scripts),
+    })
+    (true, rid)
+}
+
+pub fn WorkerProcessModel.complete_reload(
+    mut w: WorkerProcessModel,
+    reload_id: u64,
+    running: [PluginScriptRef],
+    failed_plugins: [str],
+) -> RolloutHostOutcome {
+    w.has_said_runs = true
+    w.said_runs = strip_to_start_set(running)
+    let failed: Vec<str> = []
+    for i in 0..failed_plugins.len() {
+        failed.push(failed_plugins[i].clone())
+    }
+    let outcome = RolloutHostOutcome.Reloaded {
+        session: w.session.clone(),
+        failed_plugins: failed.clone(),
+    }
+    for i in 0..w.queued_reloads.len() {
+        if w.queued_reloads[i].id == reload_id {
+            w.queued_reloads[i].settled = true
+            w.queued_reloads[i].outcome = .Some(outcome.clone())
+        }
+    }
+    w.reports.push(WorkerReportEvent {
+        session: w.session.clone(),
+        kind: .Reloaded { incarnation: w.incarnation, failed_plugins: failed },
+    })
+    outcome
+}
+
+pub fn WorkerProcessModel.fail_reload(
+    mut w: WorkerProcessModel,
+    reload_id: u64,
+    running: [PluginScriptRef],
+    error: str,
+) -> RolloutHostOutcome {
+    w.has_said_runs = true
+    w.said_runs = strip_to_start_set(running)
+    let outcome = RolloutHostOutcome.Failed {
+        session: w.session.clone(),
+        error: error.clone(),
+    }
+    for i in 0..w.queued_reloads.len() {
+        if w.queued_reloads[i].id == reload_id {
+            w.queued_reloads[i].settled = true
+            w.queued_reloads[i].outcome = .Some(outcome.clone())
+        }
+    }
+    outcome
+}
+
+pub fn WorkerProcessModel.ending_reload(mut w: WorkerProcessModel, reload_id: u64) -> RolloutHostOutcome {
+    let outcome = RolloutHostOutcome.Stopped { session: w.session.clone() }
+    for i in 0..w.queued_reloads.len() {
+        if w.queued_reloads[i].id == reload_id {
+            w.queued_reloads[i].settled = true
+            w.queued_reloads[i].outcome = .Some(outcome.clone())
+        }
+    }
+    outcome
+}
+
+pub fn WorkerProcessModel.stop(mut w: WorkerProcessModel, now_ms: u64) -> () {
+    if w.exit.is_some() || w.status == .Stopping {
+        return
+    }
+    w.status = .Stopping
+    if !w.grace_armed {
+        w.grace_armed = true
+        w.grace_deadline_ms = .Some(now_ms + WORKER_GRACE_MS)
+    }
+}
+
+pub fn WorkerProcessModel.on_link_gone(
+    mut w: WorkerProcessModel,
+    by_server: bool,
+    server_closing: bool,
+    now_ms: u64,
+) -> () {
+    if w.exit.is_some() {
+        return
+    }
+    if by_server && server_closing {
+        w.status = .Stopping
+    } else if w.status == .Running {
+        w.lost_by = .Some(if by_server { "server" } else { "worker" })
+        w.lost_decided = by_server
+    } else if by_server && w.status == .Starting {
+        if w.cause.is_none() {
+            w.cause = .Some("its link was lost (closed by the server)")
+        }
+    }
+    if !w.grace_armed {
+        w.grace_armed = true
+        w.grace_deadline_ms = .Some(now_ms + WORKER_GRACE_MS)
+    }
+}
+
+pub fn WorkerProcessModel.on_grace_timeout(mut w: WorkerProcessModel) -> () {
+    if w.exit.is_some() {
+        return
+    }
+    if w.lost_by.is_some() {
+        w.lost_decided = true
+    } else if w.status != .Stopping {
+        if w.cause.is_none() {
+            w.cause = .Some("its link closed and it did not exit within 5 s")
+        }
+    }
+    w.killed = true
+}
+
+pub fn WorkerProcessModel.on_start_timeout(mut w: WorkerProcessModel) -> () {
+    if w.exit.is_some() {
+        return
+    }
+    if w.cause.is_none() {
+        let within = "did not start within 60 s"
+        w.cause = .Some(
+            if w.locked {
+                within
+            } else {
+                "$within: the session's previous worker still holds the session's lock (it has not exited)"
+            },
+        )
+    }
+    w.killed = true
+}
+
+pub fn WorkerProcessModel.on_exit(
+    mut w: WorkerProcessModel,
+    code: Option<i32>,
+    signal: Option<str>,
+) -> WorkerExit {
+    let exit = if w.status == .Stopping {
+        if code == .Some(0) || signal.is_some() {
+            WorkerExit.Clean
+        } else {
+            let reason = match w.cause.clone() {
+                .Some(c) => c,
+                .None => match code {
+                    .Some(c) => "exited (code $c)",
+                    .None => "exited",
+                },
+            }
+            WorkerExit.Crash { reason: reason }
+        }
+    } else if w.status == .Running && (code == .Some(0) || w.lost_decided) {
+        let by = match w.lost_by.clone() {
+            .Some(b) => b,
+            .None => "worker",
+        }
+        WorkerExit.Lost { reason: "lost its link (closed by the $by)" }
+    } else {
+        let reason = match w.cause.clone() {
+            .Some(c) => c,
+            .None => match signal.clone() {
+                .Some(s) => "exited ($s)",
+                .None => match code {
+                    .Some(c) => "exited (code $c)",
+                    .None => "exited",
+                },
+            },
+        }
+        WorkerExit.Crash { reason: reason }
+    }
+    w.exit = .Some(exit.clone())
+    w.status = .Exited
+    w.grace_armed = false
+    w.grace_deadline_ms = .None
+    w.killed = true
+    w.reports.push(WorkerReportEvent {
+        session: w.session.clone(),
+        kind: .Exited { incarnation: w.incarnation },
+    })
+    let reload_out = match exit.clone() {
+        .Clean => RolloutHostOutcome.Stopped { session: w.session.clone() },
+        .Lost { reason } => RolloutHostOutcome.Failed { session: w.session.clone(), error: "runner: $reason" },
+        .Crash { reason } => RolloutHostOutcome.Failed { session: w.session.clone(), error: "runner: $reason" },
+    }
+    for i in 0..w.queued_reloads.len() {
+        if !w.queued_reloads[i].settled {
+            w.queued_reloads[i].settled = true
+            w.queued_reloads[i].outcome = .Some(reload_out.clone())
+        }
+    }
+    exit
+}
+
+pub struct RunnerSessionQueue {
+    pub session: str
+    pub pending: u64 = 0u64
+    pub worker: Option<WorkerProcessModel> = .None
+    pub forking: bool = false
+    pub failed: Option<str> = .None
+    pub retry_at_ms: Option<u64> = .None
+    pub failure_count: u64 = 0u64
+    pub last_failure_at_ms: Option<u64> = .None
+    pub recovered_at_ms: Option<u64> = .None
+    pub suspended: bool = false
+}
+
+pub fn RunnerSessionQueue.can_forget(q: RunnerSessionQueue) -> bool {
+    q.pending == 0u64 && q.worker.is_none() && q.failed.is_none() && q.recovered_at_ms.is_none()
+}
+
+/// Pure-Blood model of `apps/roam/plugins/runner/local-runner.ts`.
+pub struct LocalRunnerModel {
+    pub queues: Map<str, RunnerSessionQueue> = Map.new()
+    pub refused: Map<str, bool> = Map.new()
+    pub closing: bool = false
+    pub next_pid: u64 = 1000u64
+    pub next_incarnation: u64 = 1u64
+    pub recovered_routes: Vec<str> = []
+    pub retried_routes: Vec<str> = []
+    pub suspended_routes: Vec<str> = []
+    pub deleted_dirs: Vec<str> = []
+    pub reports: Vec<str> = []
+}
+
+pub fn LocalRunnerModel.new() -> LocalRunnerModel {
+    LocalRunnerModel {}
+}
+
+@derive(Eq, Show)
+pub enum RunnerError {
+    Closed
+    Unavailable { message: str }
+    InvalidSessionId { session: str }
+    Aborted
+}
+
+pub fn LocalRunnerModel.start_worker(
+    mut r: LocalRunnerModel,
+    session: str,
+    scripts: [PluginScriptRef],
+    excluded: [str],
+) -> u64 fails { RunnerError } {
+    if r.closing {
+        fail .Closed
+    }
+    let q = match r.queues.lookup(session.clone()) {
+        .Some(existing) => existing,
+        .None => RunnerSessionQueue { session: session.clone() },
+    }
+    if q.failed.clone() is .Some(reason) {
+        fail .Unavailable { message: "runner: session $session: worker $reason" }
+    }
+    let pid = r.next_pid
+    r.next_pid += 1u64
+    let inc = r.next_incarnation
+    r.next_incarnation += 1u64
+    let w = WorkerProcessModel.new(session.clone(), pid, inc, scripts, excluded)
+    q.worker = .Some(w)
+    q.forking = false
+    r.queues.insert(session.clone(), q)
+    inc
+}
+
+pub fn LocalRunnerModel.stop_session(mut r: LocalRunnerModel, session: str, now_ms: u64) -> () {
+    r.suspended_routes.push(session.clone())
+    let .Some(q) = r.queues.lookup(session.clone()) else {
+        return
+    }
+    q.suspended = true
+    r.recovered_routes.push(session.clone())
+    if q.worker.clone() is .Some(w) {
+        w.stop(now_ms)
+        q.worker = .Some(w)
+    }
+    r.queues.insert(session.clone(), q)
+}
+
+pub fn LocalRunnerModel.retry_session(mut r: LocalRunnerModel, session: str) -> () {
+    r.clear_failure(session.clone())
+    r.retried_routes.push(session.clone())
+}
+
+pub fn LocalRunnerModel.clear_failure(mut r: LocalRunnerModel, session: str) -> () {
+    let .Some(q) = r.queues.lookup(session.clone()) else {
+        return
+    }
+    r.refused.insert(session.clone(), false)
+    q.failed = .None
+    q.retry_at_ms = .None
+    q.failure_count = 0u64
+    q.last_failure_at_ms = .None
+    if q.can_forget() {
+        let _ = r.queues.remove(session.clone())
+    } else {
+        r.queues.insert(session.clone(), q)
+    }
+}
+
+pub fn LocalRunnerModel.record_worker_exit(
+    mut r: LocalRunnerModel,
+    session: str,
+    code: Option<i32>,
+    signal: Option<str>,
+    now_ms: u64,
+) -> WorkerExit {
+    let .Some(q) = r.queues.lookup(session.clone()) else {
+        return .Clean
+    }
+    let .Some(w) = q.worker.clone() else {
+        return .Clean
+    }
+    let exit = w.on_exit(code, signal)
+    let outdated = w.outdated
+    q.worker = .None
+    if outdated {
+        r.refused.insert(session.clone(), true)
+    }
+    match exit.clone() {
+        .Clean => {}
+        .Crash { reason } => {
+            q.failed = .Some(reason.clone())
+            r.reports.push("pi-roam runner: $session: worker $reason")
+            if !r.closing {
+                let count = match q.last_failure_at_ms {
+                    .Some(prev) if now_ms >= prev && now_ms - prev < RUNNER_FAILURES_MS => q.failure_count + 1u64,
+                    _ => 1u64,
+                }
+                q.failure_count = count
+                q.last_failure_at_ms = .Some(now_ms)
+                q.retry_at_ms = .Some(now_ms + runner_retry_backoff_ms(count))
+            }
+        }
+        .Lost { reason } => {
+            if !r.closing {
+                let within = match q.recovered_at_ms {
+                    .Some(at) => now_ms >= at && now_ms - at < RUNNER_RECOVERY_MS,
+                    .None => false,
+                }
+                if within {
+                    let msg = "$reason again within 60 s of the last"
+                    q.failed = .Some(msg.clone())
+                    r.reports.push("pi-roam runner: $session: worker $msg")
+                    let count = match q.last_failure_at_ms {
+                        .Some(prev) if now_ms >= prev && now_ms - prev < RUNNER_FAILURES_MS => q.failure_count + 1u64,
+                        _ => 1u64,
+                    }
+                    q.failure_count = count
+                    q.last_failure_at_ms = .Some(now_ms)
+                    q.retry_at_ms = .Some(now_ms + runner_retry_backoff_ms(count))
+                } else {
+                    q.recovered_at_ms = .Some(now_ms)
+                    r.reports.push("pi-roam runner: $session: worker $reason; its next start forks again")
+                }
+            }
+        }
+    }
+    if q.can_forget() {
+        let _ = r.queues.remove(session.clone())
+    } else {
+        r.queues.insert(session.clone(), q)
+    }
+    exit
+}
+
+pub fn LocalRunnerModel.remove_session(
+    mut r: LocalRunnerModel,
+    session: str,
+    aborted_before_begin: bool,
+    now_ms: u64,
+) -> bool fails { RunnerError } {
+    if !is_valid_runner_session_id(session) {
+        fail .InvalidSessionId { session: session.clone() }
+    }
+    if aborted_before_begin {
+        fail .Aborted
+    }
+    r.stop_session(session.clone(), now_ms)
+    r.deleted_dirs.push(session.clone())
+    true
+}
+
+pub fn LocalRunnerModel.filter_stored(
+    _r: LocalRunnerModel,
+    entries: [str],
+    aborted: bool,
+) -> Vec<str> fails { RunnerError } {
+    if aborted {
+        fail .Aborted
+    }
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if is_valid_runner_session_id(entries[i]) {
+            out.push(entries[i].clone())
+        }
+    }
+    out
+}
+
+pub fn LocalRunnerModel.pids(r: LocalRunnerModel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let keys = r.queues.keys_view()
+    for i in 0..keys.len() {
+        if r.queues.lookup(keys[i]) is .Some(q) {
+            if q.worker.clone() is .Some(w) {
+                if w.is_alive() {
+                    out.push(w.pid)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn runner_owned_keys(r: LocalRunnerModel) -> Vec<str> {
+    let out: Vec<str> = []
+    let kv = r.queues.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out
+}
+
+pub fn LocalRunnerModel.states(r: LocalRunnerModel) -> Vec<WorkerStateView> {
+    let out: Vec<WorkerStateView> = []
+    let keys = runner_owned_keys(r)
+    for i in 0..keys.len() {
+        let s = keys[i].clone()
+        if r.queues.lookup(s.clone()) is .Some(q) {
+            if q.failed.clone() is .Some(reason) {
+                out.push(WorkerStateView { session: s, status: "failed", reason: .Some(reason) })
+            } else if q.worker.clone() is .Some(w) {
+                let st = match w.status {
+                    .Starting => "starting",
+                    .Running => "running",
+                    .Stopping => "stopping",
+                    .Exited => "exited",
+                }
+                let waiting: Option<str> = if w.status == .Starting && !w.locked { .Some("lock") } else { .None }
+                out.push(WorkerStateView { session: s, status: st, pid: .Some(w.pid), waiting: waiting })
+            }
+        }
+    }
+    out
+}
+
+pub fn LocalRunnerModel.begin_close(mut r: LocalRunnerModel) -> () {
+    r.closing = true
+}
+
+pub fn LocalRunnerModel.close(mut r: LocalRunnerModel, now_ms: u64) -> () {
+    r.closing = true
+    let keys = runner_owned_keys(r)
+    for i in 0..keys.len() {
+        let s = keys[i].clone()
+        if r.queues.lookup(s.clone()) is .Some(q) {
+            r.recovered_routes.push(s.clone())
+            if q.worker.clone() is .Some(w) {
+                w.stop(now_ms)
+                let _ = w.on_exit(.Some(0), .None)
+                q.worker = .None
+            }
+            q.retry_at_ms = .None
+            if q.can_forget() {
+                let _ = r.queues.remove(s.clone())
+            } else {
+                r.queues.insert(s.clone(), q)
+            }
+        }
+    }
+}
+
+pub fn LocalRunnerModel.reload_all(
+    mut r: LocalRunnerModel,
+    scripts: [PluginScriptRef],
+    excluded: [str],
+) -> Vec<str> {
+    let keys = runner_owned_keys(r)
+    let shipped: Vec<str> = []
+    for i in 0..keys.len() {
+        let s = keys[i].clone()
+        if r.queues.lookup(s.clone()) is .Some(q) {
+            if q.failed.is_some() {
+                r.clear_failure(s.clone())
+                r.recovered_routes.push(s)
+            }
+        }
+    }
+    let keys2 = runner_owned_keys(r)
+    for i in 0..keys2.len() {
+        let s = keys2[i].clone()
+        if r.queues.lookup(s.clone()) is .Some(q) {
+            if q.worker.clone() is .Some(w) {
+                if w.status != .Stopping {
+                    let (did_ship, _) = w.request_reload(scripts, excluded)
+                    q.worker = .Some(w)
+                    r.queues.insert(s.clone(), q)
+                    if did_ship {
+                        shipped.push(s)
+                    }
+                }
+            }
+        }
+    }
+    shipped
+}

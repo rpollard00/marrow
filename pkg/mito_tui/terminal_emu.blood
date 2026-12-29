@@ -1,0 +1,573 @@
+/// Pure deterministic terminal emulator & protocol negotiation state machine
+/// mirroring upstream `packages/tui/src/terminal.ts` and `program-status.ts`:
+/// - `resolve_escape_timeout_ms` (`PI_TUI_ESC_TIMEOUT`, SSH 100ms, default 10ms)
+/// - `normalize_native_shift_enter_input` / `normalize_apple_terminal_input`
+/// - Kitty keyboard protocol query/activation + `modifyOtherKeys` fallback
+/// - OSC 7501 program status query, DA1 sentinel, restart safety, stop clear
+/// - Bracketed paste enable/disable & rewrapping, raw-mode tracking, resize routing
+/// - Split-sequence buffering & timeout replay, OSC 9;4 progress, sanitized OSC 0 title
+/// - Synchronized output (DEC 2026) helpers and `COLUMNS`/`LINES` dimension fallback
+namespace marrow.mito_tui
+
+pub const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: str = "\x1b]9;4;3\x07"
+pub const TERMINAL_PROGRESS_CLEAR_SEQUENCE: str = "\x1b]9;4;0\x07"
+pub const NATIVE_SHIFT_ENTER_SEQUENCE: str = "\x1b[13;2u"
+pub const PROGRAM_STATUS_QUERY: str = "\x1b]7501;?\x1b\\"
+pub const KITTY_KEYBOARD_PROTOCOL_QUERY: str = "\x1b[>7u\x1b[?u"
+pub const DEVICE_ATTRIBUTES_QUERY: str = "\x1b[c"
+pub const KEYBOARD_PROTOCOL_FRAGMENT_TIMEOUT_MS: u64 = 150u64
+pub const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10u64
+pub const DEFAULT_SSH_ESCAPE_TIMEOUT_MS: u64 = 100u64
+pub const BRACKETED_PASTE_ENABLE: str = "\x1b[?2004h"
+pub const BRACKETED_PASTE_DISABLE: str = "\x1b[?2004l"
+
+/// Environment snapshot consumed by `ProcessTerminalEmu` and timeout/dimension helpers.
+@derive(Eq, Show)
+pub struct TerminalEnvVars {
+    pub pi_tui_esc_timeout: Option<str> = .None
+    pub ssh_connection: Option<str> = .None
+    pub ssh_tty: Option<str> = .None
+    pub pi_program_status: Option<str> = .None
+    pub columns: Option<str> = .None
+    pub lines: Option<str> = .None
+    pub stdout_columns: Option<u16> = .None
+    pub stdout_rows: Option<u16> = .None
+}
+
+priv fn te_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let e = if end <= s.len() { end } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    for i in start..e {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn te_parse_positive_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc = 0u64
+    let seen = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        let d = (b - 0x30u8).to_u64()
+        acc = acc * 10u64 + d
+        seen = true
+    }
+    if !seen || acc == 0u64 { return .None }
+    .Some(acc)
+}
+
+priv fn te_parse_positive_u16(raw: str) -> Option<u16> {
+    let .Some(v) = te_parse_positive_u64(raw) else { return .None }
+    if v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+/// Resolves the escape-sequence reassembly timeout in milliseconds:
+/// `PI_TUI_ESC_TIMEOUT` (if valid positive integer), else `100` over SSH, else `10`.
+pub fn resolve_escape_timeout_ms(env: TerminalEnvVars) -> u64 {
+    if env.pi_tui_esc_timeout is .Some(raw) {
+        if te_parse_positive_u64(raw) is .Some(ms) {
+            return ms
+        }
+    }
+    let is_ssh = match env.ssh_connection {
+        .Some(v) => !v.is_empty()
+        .None => false
+    } || match env.ssh_tty {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+    if is_ssh {
+        return DEFAULT_SSH_ESCAPE_TIMEOUT_MS
+    }
+    DEFAULT_ESCAPE_TIMEOUT_MS
+}
+
+priv fn is_native_shift_enter_candidate(data: str) -> bool {
+    data == "\r" || data == "\x1b\r"
+}
+
+@derive(Eq, Show, Copy)
+pub struct ShiftEnterOptions {
+    pub detect: bool = false
+    pub shift_pressed: bool = false
+}
+
+/// Rewrites `\r` or `\x1b\r` to CSI-u Shift+Enter (`\x1b[13;2u`) when native Shift detection
+/// is enabled and Shift is pressed.
+pub fn normalize_native_shift_enter_input(
+    data: str,
+    options: ShiftEnterOptions,
+) -> str {
+    if options.detect && is_native_shift_enter_candidate(data) && options.shift_pressed {
+        return NATIVE_SHIFT_ENTER_SEQUENCE
+    }
+    data.clone()
+}
+
+/// Apple Terminal wrapper around `normalize_native_shift_enter_input`.
+pub fn normalize_apple_terminal_input(
+    data: str,
+    options: ShiftEnterOptions,
+) -> str {
+    normalize_native_shift_enter_input(data, options)
+}
+
+/// OSC 7501 program status payload.
+@derive(Eq, Show)
+pub struct ProgramStatus {
+    pub state: str
+    pub app: str = ""
+}
+
+pub fn format_program_status(status: ProgramStatus) -> str {
+    if status.app.is_empty() {
+        "\x1b]7501;state=${status.state}\x1b\\"
+    } else {
+        "\x1b]7501;state=${status.state}:app=${status.app}\x1b\\"
+    }
+}
+
+pub fn is_program_status_reply(seq: str) -> bool {
+    if !seq.starts_with("\x1b]7501;?") { return false }
+    seq == "\x1b]7501;?\x1b\\" || seq == "\x1b]7501;?\x07"
+}
+
+/// Replaces runs of C0/C1 control characters with a single ASCII space so a title
+/// cannot prematurely terminate an OSC sequence.
+pub fn replace_control_characters(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_ctrl = false
+    for cp in text.chars() {
+        let is_ctrl = cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+        if is_ctrl {
+            if !in_ctrl {
+                out.push_byte(0x20u8)
+                in_ctrl = true
+            }
+        } else {
+            in_ctrl = false
+            push_utf8_char(mut out, cp)
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Parsed reply from Kitty keyboard protocol negotiation query.
+@derive(Eq, Show, Copy)
+pub enum KeyboardProtocolNegotiationSequence {
+    KittyFlags { flags: u64 }
+    DeviceAttributes
+}
+
+pub fn parse_keyboard_protocol_negotiation_sequence(
+    sequence: str,
+) -> Option<KeyboardProtocolNegotiationSequence> {
+    let n = sequence.len()
+    if n < 4u64 || !sequence.starts_with("\x1b[?") {
+        return .None
+    }
+    let last = sequence.byte(n - 1u64)
+    if last == 0x75u8 {
+        // \x1b[?<digits>u
+        let digits = te_slice(sequence, 3u64, n - 1u64)
+        if digits.is_empty() { return .None }
+        let acc = 0u64
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b < 0x30u8 || b > 0x39u8 { return .None }
+            acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        }
+        return .Some(.KittyFlags { flags: acc })
+    }
+    if last == 0x63u8 {
+        // \x1b[?[\d;]*c
+        for i in 3..(n - 1u64) {
+            let b = sequence.byte(i)
+            if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x3bu8) {
+                return .None
+            }
+        }
+        return .Some(.DeviceAttributes)
+    }
+    .None
+}
+
+pub fn is_keyboard_protocol_negotiation_prefix(sequence: str) -> bool {
+    if sequence == "\x1b[" { return true }
+    if sequence.len() < 3u64 || !sequence.starts_with("\x1b[?") {
+        return false
+    }
+    for i in 3..sequence.len() {
+        let b = sequence.byte(i)
+        if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x3bu8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic `ProcessTerminal` emulation covering raw-mode lifecycle, Kitty/modifyOtherKeys
+/// negotiation, OSC 7501 program status, bracketed paste, synchronized output, resize callbacks,
+/// title sanitization, progress sequences, and stdin buffering with simulated timers.
+@derive(Eq, Show)
+pub struct ProcessTerminalEmu {
+    pub env: TerminalEnvVars = TerminalEnvVars {}
+    pub was_raw: bool = false
+    pub is_raw: bool = false
+    pub started: bool = false
+    pub kitty_protocol_active: bool = false
+    pub modify_other_keys_active: bool = false
+    pub keyboard_protocol_pushed: bool = false
+    pub pending_keyboard_protocol_da: u64 = 0u64
+    pub negotiation_buffer: str = ""
+    pub negotiation_timer_active: bool = false
+    pub negotiation_timer_elapsed_ms: u64 = 0u64
+    pub stdin_buffer: StdinBuffer = StdinBuffer.new()
+    pub stdin_timer_active: bool = false
+    pub stdin_timer_elapsed_ms: u64 = 0u64
+    pub progress_active: bool = false
+    pub program_status: Option<ProgramStatus> = .None
+    pub program_status_supported: bool = false
+    pub program_status_query_pending: bool = false
+    pub writes: Vec<str> = []
+    pub inputs: Vec<str> = []
+    pub resize_count: u64 = 0u64
+    pub last_resize_cols: u16 = 0u16
+    pub last_resize_rows: u16 = 0u16
+}
+
+pub fn ProcessTerminalEmu.new(env: TerminalEnvVars) -> ProcessTerminalEmu {
+    ProcessTerminalEmu { env: env.clone() }
+}
+
+pub fn ProcessTerminalEmu.columns(t: ProcessTerminalEmu) -> u16 {
+    if t.env.stdout_columns is .Some(c) {
+        if c > 0u16 { return c }
+    }
+    if t.env.columns is .Some(raw) {
+        if te_parse_positive_u16(raw) is .Some(c) { return c }
+    }
+    80u16
+}
+
+pub fn ProcessTerminalEmu.rows(t: ProcessTerminalEmu) -> u16 {
+    if t.env.stdout_rows is .Some(r) {
+        if r > 0u16 { return r }
+    }
+    if t.env.lines is .Some(raw) {
+        if te_parse_positive_u16(raw) is .Some(r) { return r }
+    }
+    24u16
+}
+
+pub fn ProcessTerminalEmu.write(mut t: ProcessTerminalEmu, data: str) {
+    t.writes.push(data.clone())
+}
+
+pub fn ProcessTerminalEmu.write_sync(mut t: ProcessTerminalEmu, data: str) {
+    t.writes.push("${DEC_SYNC_BEGIN}${data}${DEC_SYNC_END}")
+}
+
+pub fn ProcessTerminalEmu.start(mut t: ProcessTerminalEmu) {
+    t.started = true
+    t.is_raw = true
+    t.writes.push(BRACKETED_PASTE_ENABLE.clone())
+    t.query_and_enable_kitty_protocol()
+}
+
+/// Sends Kitty keyboard protocol (+ optional OSC 7501) + DA1 sentinel query.
+pub fn ProcessTerminalEmu.query_and_enable_kitty_protocol(mut t: ProcessTerminalEmu) {
+    t.stdin_buffer.clear()
+    t.stdin_timer_active = false
+    t.stdin_timer_elapsed_ms = 0u64
+    t.keyboard_protocol_pushed = true
+    t.pending_keyboard_protocol_da += 1u64
+    t.clear_negotiation_buffer()
+
+    let ps_override = t.env.pi_program_status
+    t.program_status_supported = match ps_override {
+        .Some("1") => true
+        _ => false
+    }
+    t.program_status_query_pending = match ps_override {
+        .Some("1") => false
+        .Some("0") => false
+        _ => true
+    }
+    let ps_query = if t.program_status_query_pending { PROGRAM_STATUS_QUERY } else { "" }
+    t.writes.push("${KITTY_KEYBOARD_PROTOCOL_QUERY}${ps_query}${DEVICE_ATTRIBUTES_QUERY}")
+    t.write_program_status()
+}
+
+priv fn ProcessTerminalEmu.clear_negotiation_buffer(mut t: ProcessTerminalEmu) {
+    t.negotiation_buffer = ""
+    t.negotiation_timer_active = false
+    t.negotiation_timer_elapsed_ms = 0u64
+}
+
+priv fn ProcessTerminalEmu.write_program_status(mut t: ProcessTerminalEmu) {
+    if t.program_status_supported {
+        if t.program_status is .Some(st) {
+            t.writes.push(format_program_status(st))
+        }
+    }
+}
+
+priv fn ProcessTerminalEmu.enable_modify_other_keys(mut t: ProcessTerminalEmu) {
+    if t.kitty_protocol_active || t.modify_other_keys_active { return }
+    t.writes.push("\x1b[>4;2m")
+    t.modify_other_keys_active = true
+}
+
+priv fn ProcessTerminalEmu.disable_modify_other_keys(mut t: ProcessTerminalEmu) {
+    if !t.modify_other_keys_active { return }
+    t.writes.push("\x1b[>4;0m")
+    t.modify_other_keys_active = false
+}
+
+priv fn ProcessTerminalEmu.handle_negotiation_seq(
+    mut t: ProcessTerminalEmu,
+    parsed: KeyboardProtocolNegotiationSequence,
+) -> bool {
+    t.clear_negotiation_buffer()
+    match parsed {
+        .DeviceAttributes => {
+            if t.pending_keyboard_protocol_da == 0u64 { return false }
+            t.pending_keyboard_protocol_da -= 1u64
+            if t.pending_keyboard_protocol_da == 0u64 {
+                t.program_status_query_pending = false
+            }
+            if !t.kitty_protocol_active {
+                t.enable_modify_other_keys()
+            }
+            true
+        }
+        .KittyFlags { flags } => {
+            if flags != 0u64 {
+                t.disable_modify_other_keys()
+                t.kitty_protocol_active = true
+            } else {
+                t.enable_modify_other_keys()
+            }
+            true
+        }
+    }
+}
+
+priv fn ProcessTerminalEmu.process_sequence(mut t: ProcessTerminalEmu, sequence: str) {
+    if is_program_status_reply(sequence) {
+        if t.program_status_query_pending {
+            t.program_status_query_pending = false
+            t.program_status_supported = true
+            t.write_program_status()
+        }
+        return
+    }
+
+    if !t.negotiation_buffer.is_empty() {
+        let combined = "${t.negotiation_buffer}${sequence}"
+        if parse_keyboard_protocol_negotiation_sequence(combined) is .Some(parsed) {
+            t.clear_negotiation_buffer()
+            let handled = t.handle_negotiation_seq(parsed)
+            if !handled {
+                t.inputs.push(combined)
+            }
+            return
+        }
+        if is_keyboard_protocol_negotiation_prefix(combined) {
+            t.negotiation_buffer = combined
+            t.negotiation_timer_active = true
+            t.negotiation_timer_elapsed_ms = 0u64
+            return
+        }
+        let flushed = t.negotiation_buffer.clone()
+        t.clear_negotiation_buffer()
+        t.inputs.push(flushed)
+    }
+
+    if parse_keyboard_protocol_negotiation_sequence(sequence) is .Some(parsed) {
+        let handled = t.handle_negotiation_seq(parsed)
+        if !handled {
+            t.inputs.push(sequence.clone())
+        }
+        return
+    }
+    if is_keyboard_protocol_negotiation_prefix(sequence) {
+        t.negotiation_buffer = sequence.clone()
+        t.negotiation_timer_active = true
+        t.negotiation_timer_elapsed_ms = 0u64
+        return
+    }
+    t.inputs.push(sequence.clone())
+}
+
+/// Feeds raw stdin bytes into the terminal's `StdinBuffer` and protocol negotiation router.
+pub fn ProcessTerminalEmu.send_stdin(mut t: ProcessTerminalEmu, data: str) {
+    let chunks = t.stdin_buffer.process(std.bytes.of_str(data).view_of())
+    if t.stdin_buffer.has_pending() {
+        t.stdin_timer_active = true
+        t.stdin_timer_elapsed_ms = 0u64
+    } else {
+        t.stdin_timer_active = false
+        t.stdin_timer_elapsed_ms = 0u64
+    }
+    for ch in chunks {
+        match ch {
+            .Data { seq } => t.process_sequence(seq)
+            .Paste { text } => t.inputs.push("\x1b[200~${text}\x1b[201~")
+        }
+    }
+}
+
+/// Advances simulated timers for `StdinBuffer` sequence flush and Kitty fragment replay.
+pub fn ProcessTerminalEmu.tick_ms(mut t: ProcessTerminalEmu, ms: u64) {
+    if t.stdin_timer_active {
+        t.stdin_timer_elapsed_ms += ms
+        let esc_timeout = resolve_escape_timeout_ms(t.env)
+        let seq_timeout = if esc_timeout > 50u64 { esc_timeout } else { 50u64 }
+        let threshold = if t.stdin_buffer.pending_str() == "\x1b" { esc_timeout } else { seq_timeout }
+        if t.stdin_timer_elapsed_ms >= threshold {
+            t.stdin_timer_active = false
+            t.stdin_timer_elapsed_ms = 0u64
+            let flushed = t.stdin_buffer.flush_timeout()
+            for ch in flushed {
+                match ch {
+                    .Data { seq } => t.process_sequence(seq)
+                    .Paste { text } => t.inputs.push("\x1b[200~${text}\x1b[201~")
+                }
+            }
+        }
+    }
+    if t.negotiation_timer_active {
+        t.negotiation_timer_elapsed_ms += ms
+        if t.negotiation_timer_elapsed_ms >= KEYBOARD_PROTOCOL_FRAGMENT_TIMEOUT_MS {
+            let buffered = t.negotiation_buffer.clone()
+            t.clear_negotiation_buffer()
+            if !buffered.is_empty() {
+                t.inputs.push(buffered)
+            }
+        }
+    }
+}
+
+pub fn ProcessTerminalEmu.trigger_resize(mut t: ProcessTerminalEmu, cols: u16, rows: u16) {
+    t.env.stdout_columns = .Some(cols)
+    t.env.stdout_rows = .Some(rows)
+    t.resize_count += 1u64
+    t.last_resize_cols = cols
+    t.last_resize_rows = rows
+}
+
+pub fn ProcessTerminalEmu.set_title(mut t: ProcessTerminalEmu, title: str) {
+    t.writes.push("\x1b]0;${replace_control_characters(title)}\x07")
+}
+
+pub fn ProcessTerminalEmu.set_progress(mut t: ProcessTerminalEmu, active: bool) {
+    if active {
+        t.progress_active = true
+        t.writes.push(TERMINAL_PROGRESS_ACTIVE_SEQUENCE.clone())
+    } else {
+        t.progress_active = false
+        t.writes.push(TERMINAL_PROGRESS_CLEAR_SEQUENCE.clone())
+    }
+}
+
+pub fn ProcessTerminalEmu.set_program_status(mut t: ProcessTerminalEmu, status: ProgramStatus) {
+    let st_copy = status.clone()
+    t.program_status = if st_copy.state == "clear" { .None } else { .Some(st_copy.clone()) }
+    if t.program_status_supported {
+        t.writes.push(format_program_status(st_copy))
+    }
+}
+
+pub fn ProcessTerminalEmu.move_by(mut t: ProcessTerminalEmu, lines: i64) {
+    if lines > 0i64 {
+        t.writes.push("\x1b[${lines}B")
+    } else if lines < 0i64 {
+        t.writes.push("\x1b[${-lines}A")
+    }
+}
+
+pub fn ProcessTerminalEmu.hide_cursor(mut t: ProcessTerminalEmu) {
+    t.writes.push("\x1b[?25l")
+}
+
+pub fn ProcessTerminalEmu.show_cursor(mut t: ProcessTerminalEmu) {
+    t.writes.push("\x1b[?25h")
+}
+
+pub fn ProcessTerminalEmu.clear_line(mut t: ProcessTerminalEmu) {
+    t.writes.push("\x1b[K")
+}
+
+pub fn ProcessTerminalEmu.clear_from_cursor(mut t: ProcessTerminalEmu) {
+    t.writes.push("\x1b[J")
+}
+
+pub fn ProcessTerminalEmu.clear_screen(mut t: ProcessTerminalEmu) {
+    t.writes.push("\x1b[2J\x1b[H")
+}
+
+pub fn ProcessTerminalEmu.restore_on_exit_sequence(t: ProcessTerminalEmu, before: str, after: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(before)
+    if t.progress_active {
+        out.push_str(TERMINAL_PROGRESS_CLEAR_SEQUENCE)
+    }
+    out.push_str(BRACKETED_PASTE_DISABLE)
+    if t.keyboard_protocol_pushed || t.kitty_protocol_active {
+        out.push_str("\x1b[<u")
+    }
+    if t.modify_other_keys_active {
+        out.push_str("\x1b[>4;0m")
+    }
+    out.push_str(after)
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn ProcessTerminalEmu.stop(mut t: ProcessTerminalEmu) {
+    if t.progress_active {
+        t.progress_active = false
+        t.writes.push(TERMINAL_PROGRESS_CLEAR_SEQUENCE.clone())
+    }
+    if t.program_status_supported && t.program_status.is_some() {
+        t.writes.push(format_program_status(ProgramStatus { state: "clear" }))
+    }
+    t.program_status_supported = false
+    t.program_status_query_pending = false
+    t.writes.push(BRACKETED_PASTE_DISABLE.clone())
+
+    let should_disable_kitty = t.keyboard_protocol_pushed || t.kitty_protocol_active
+    t.clear_negotiation_buffer()
+    if should_disable_kitty {
+        t.writes.push("\x1b[<u")
+        t.keyboard_protocol_pushed = false
+        t.kitty_protocol_active = false
+    }
+    t.disable_modify_other_keys()
+    t.stdin_buffer.clear()
+    t.stdin_timer_active = false
+    t.stdin_timer_elapsed_ms = 0u64
+    t.started = false
+    t.is_raw = t.was_raw
+}
+
+pub fn ProcessTerminalEmu.count_write(t: ProcessTerminalEmu, needle: str) -> u64 {
+    let count = 0u64
+    for w in t.writes {
+        if w == needle { count += 1u64 }
+    }
+    count
+}
+
+pub fn ProcessTerminalEmu.has_write(t: ProcessTerminalEmu, needle: str) -> bool {
+    t.count_write(needle) > 0u64
+}
+
+pub fn ProcessTerminalEmu.last_write(t: ProcessTerminalEmu) -> Option<str> {
+    if t.writes.is_empty() { .None } else { .Some(t.writes[t.writes.len() - 1u64].clone()) }
+}

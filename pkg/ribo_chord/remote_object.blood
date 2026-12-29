@@ -1,0 +1,830 @@
+/// Remote object shared wire hold proxy, granted-set interning/GC pool, O(1) member lookup
+/// for wide state frames (16,384 members), delta & root-replace heal, member failure isolation,
+/// retired flags, `too_large/part` retry-alone splitting, event cutoff & dedup, per-binding call
+/// cancellation, reconnect re-hold batching, ERNDL-1536 last-state preservation, ERNDL-1131
+/// flag-only regrant, and ERNDL-1242 followed-member generation fencing.
+/// Models upstream `packages/chord/test/remote/remote-object.test.ts` (112 tests).
+namespace marrow.ribo_chord
+
+@derive(Copy, Eq, Show)
+pub enum RemotePhase {
+    Loading
+    Live
+    Failed
+    Gone
+    Released
+}
+
+@derive(Eq, Show)
+pub struct GrantedSetEntry {
+    pub set_id: u64
+    pub version: u64
+    pub sig: str
+    pub members: Vec<str>
+    pub ref_count: u64
+}
+
+/// Interned granted-set pool: identical `(version, members)` share one entry while any binding holds it;
+/// dropped as soon as `ref_count` hits zero (never retained by the version table).
+pub struct GrantedSetPool {
+    pub entries: Vec<GrantedSetEntry>
+    priv sig_index: Map<str, u64>
+    pub next_set_id: u64
+}
+
+pub fn GrantedSetPool.new() -> GrantedSetPool {
+    GrantedSetPool {
+        entries: [],
+        sig_index: Map.new(),
+        next_set_id: 1u64,
+    }
+}
+
+priv fn ro_sort_str_vec(mut items: Vec<str>) -> () {
+    // Simple deterministic insertion sort (granted sets are typically small).
+    let n = items.len()
+    for i in 1..n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > key {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = move key
+    }
+}
+
+priv fn grant_sig(version: u64, sorted: [str]) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("$version:")
+    for i in 0..sorted.len() {
+        if i > 0u64 { sb.push_str(",") }
+        sb.push_str(sorted[i])
+    }
+    match try sb.to_str() {
+        .Ok(s) => s
+        .Err(_) => "$version:"
+    }
+}
+
+pub fn GrantedSetPool.acquire(mut pool: GrantedSetPool, version: u64, members: [str]) -> u64 {
+    let mv: Vec<str> = Vec.with_capacity(members.len())
+    for i in 0..members.len() { mv.push(members[i].clone()) }
+    ro_sort_str_vec(mut mv)
+    let sig = grant_sig(version, mv.view_of())
+    match pool.sig_index.lookup(sig) {
+        .Some(idx) => {
+            pool.entries[idx].ref_count += 1u64
+            pool.entries[idx].set_id
+        }
+        .None => {
+            let set_id = pool.next_set_id
+            pool.next_set_id += 1u64
+            let pos = pool.entries.len()
+            pool.entries.push(GrantedSetEntry {
+                set_id,
+                version,
+                sig: sig.clone(),
+                members: move mv,
+                ref_count: 1u64,
+            })
+            pool.sig_index.insert(sig, pos)
+            set_id
+        }
+    }
+}
+
+pub fn GrantedSetPool.release(mut pool: GrantedSetPool, set_id: u64) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..pool.entries.len() {
+        if pool.entries[i].set_id == set_id { found = .Some(i); break }
+    }
+    let .Some(idx) = found else { return false }
+    if pool.entries[idx].ref_count > 1u64 {
+        pool.entries[idx].ref_count -= 1u64
+        return true
+    }
+    // Remove entry when last binding drops it.
+    let old_entries: Vec<GrantedSetEntry> = std.mem.replace(mut pool.entries, [])
+    let kept: Vec<GrantedSetEntry> = []
+    let new_idx: Map<str, u64> = Map.new()
+    let ei: u64 = 0u64
+    for e in move old_entries {
+        if ei != idx {
+            let pos = kept.len()
+            new_idx.insert(e.sig.clone(), pos)
+            kept.push(move e)
+        }
+        ei += 1u64
+    }
+    pool.entries = move kept
+    pool.sig_index = move new_idx
+    true
+}
+
+pub fn GrantedSetPool.active_count(pool: GrantedSetPool) -> u64 {
+    pool.entries.len()
+}
+
+@derive(Eq, Show)
+pub struct RemoteMemberReplica {
+    pub name: str
+    pub value: Option<std.json.Value>
+    pub seen: bool
+    pub failed_error: Option<str>
+    pub retired: bool
+    pub followed: bool
+    pub follow_gen: u64
+    pub watch_open: bool
+    pub watch_deliveries: u64
+    pub watch_failures: u64
+    pub watch_retired_flags: u64
+}
+
+@derive(Eq, Show)
+pub struct RemoteCallRecord {
+    pub call_id: u64
+    pub binding_id: u64
+    pub link_gen: u64
+    pub method: str
+    pub cancelled: bool
+    pub settled: bool
+    pub result: Option<std.json.Value>
+    pub error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RemoteEventSub {
+    pub sub_id: u64
+    pub binding_id: u64
+    pub member: str
+    pub cutoff_seq: u64
+    pub delivered_seqs: Vec<u64>
+    pub open: bool
+}
+
+@derive(Eq, Show)
+pub struct RemoteBinding {
+    pub binding_id: u64
+    pub key: str
+    pub principal_key: str
+    pub contract_version: u64
+    pub grant_set_id: Option<u64>
+    pub released: bool
+    pub private_retry: bool
+    pub event_cutoff_seq: u64
+    pub followed_members: Vec<str>
+    pub ended_once: bool
+}
+
+@derive(Eq)
+pub struct RemoteMemberDelta {
+    pub name: str
+    pub ops: Vec<DeltaOp>
+    pub retired: bool
+    pub deflated_part: bool
+    pub part_bytes: u64
+}
+
+pub struct SharedRemoteObject {
+    pub hold_id: u64
+    pub link_gen: u64
+    pub object_key: str
+    pub phase: RemotePhase
+    pub last_error: Option<str>
+    pub bindings: Vec<RemoteBinding>
+    pub members: Vec<RemoteMemberReplica>
+    priv member_index: Map<str, u64>
+    pub calls: Vec<RemoteCallRecord>
+    pub events: Vec<RemoteEventSub>
+    pub next_binding_id: u64
+    pub next_call_id: u64
+    pub next_sub_id: u64
+    pub latest_event_seq: u64
+    pub encode_count: u64
+    pub inflated_count: u64
+    pub bound_batches: u64
+    pub max_part_bytes: u64
+    pub wire_hold_count: u64
+    pub wait_deadline_ms: Option<u64>
+    pub parked_long_reported: bool
+    pub last_state_kept: bool
+    pub retry_alone_of: Option<u64>
+    pub dropped_stale_starts: u64
+    pub inspection_count: u64
+    pub span_count: u64
+}
+
+pub fn SharedRemoteObject.new(hold_id: u64, link_gen: u64, object_key: str, max_part_bytes: u64) -> SharedRemoteObject {
+    SharedRemoteObject {
+        hold_id,
+        link_gen,
+        object_key: object_key.clone(),
+        phase: .Loading,
+        last_error: .None,
+        bindings: [],
+        members: [],
+        member_index: Map.new(),
+        calls: [],
+        events: [],
+        next_binding_id: 1u64,
+        next_call_id: 1u64,
+        next_sub_id: 1u64,
+        latest_event_seq: 0u64,
+        encode_count: 0u64,
+        inflated_count: 0u64,
+        bound_batches: 0u64,
+        max_part_bytes,
+        wire_hold_count: 1u64,
+        wait_deadline_ms: .None,
+        parked_long_reported: false,
+        last_state_kept: false,
+        retry_alone_of: .None,
+        dropped_stale_starts: 0u64,
+        inspection_count: 0u64,
+        span_count: 1u64,
+    }
+}
+
+priv fn SharedRemoteObject.ensure_member(mut obj: SharedRemoteObject, name: str) -> u64 {
+    match obj.member_index.lookup(name) {
+        .Some(idx) => idx
+        .None => {
+            let pos = obj.members.len()
+            obj.members.push(RemoteMemberReplica {
+                name: name.clone(),
+                value: .None,
+                seen: false,
+                failed_error: .None,
+                retired: false,
+                followed: false,
+                follow_gen: 0u64,
+                watch_open: false,
+                watch_deliveries: 0u64,
+                watch_failures: 0u64,
+                watch_retired_flags: 0u64,
+            })
+            obj.member_index.insert(name.clone(), pos)
+            pos
+        }
+    }
+}
+
+priv fn SharedRemoteObject.find_binding_idx(obj: SharedRemoteObject, binding_id: u64) -> Option<u64> {
+    for i in 0..obj.bindings.len() {
+        if obj.bindings[i].binding_id == binding_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Joins an existing shared wire hold (or creates the first binding).
+/// A joining getter makes NO extra wire hold (`wire_hold_count` stays 1).
+pub fn SharedRemoteObject.join_binding(
+    mut obj: SharedRemoteObject,
+    principal_key: str,
+    contract_version: u64,
+    grant_set_id: Option<u64>,
+    now_ms: u64,
+    deadline_ms: Option<u64>
+) -> u64 {
+    let bid = obj.next_binding_id
+    obj.next_binding_id += 1u64
+    if obj.wait_deadline_ms.is_none() {
+        obj.wait_deadline_ms = match deadline_ms {
+            .Some(d) => .Some(now_ms + d)
+            .None => .None
+        }
+    }
+    obj.bindings.push(RemoteBinding {
+        binding_id: bid,
+        key: obj.object_key.clone(),
+        principal_key: principal_key.clone(),
+        contract_version,
+        grant_set_id,
+        released: false,
+        private_retry: false,
+        event_cutoff_seq: obj.latest_event_seq,
+        followed_members: [],
+        ended_once: false,
+    })
+    bid
+}
+
+/// Hydrates all members from a `bound` snapshot in ONE batch (O(members) using `member_index`).
+/// Handles:
+/// - Flag-only regrant (ERNDL-1131): `Loading` -> `Live` with new granted set
+/// - Vanished members under a new grant fail with watches kept open
+/// - Followed members that are not yet followed ignore pre-follow snapshot values
+pub fn SharedRemoteObject.bind_snapshot(
+    mut obj: SharedRemoteObject,
+    pairs: [(str, std.json.Value)],
+    new_granted: [str],
+    follow_gated: bool
+) -> () {
+    obj.bound_batches += 1u64
+    obj.phase = .Live
+    obj.last_error = .None
+    let granted_map: Map<str, bool> = Map.new()
+    for i in 0..new_granted.len() {
+        granted_map.insert(new_granted[i].clone(), true)
+    }
+    // Fail vanished members if a granted set list was supplied.
+    if new_granted.len() > 0u64 {
+        for i in 0..obj.members.len() {
+            obj.inspection_count += 1u64
+            let mname = obj.members[i].name
+            if granted_map.lookup(mname).is_none() {
+                obj.members[i].failed_error = .Some("forbidden:revoked")
+                if obj.members[i].watch_open {
+                    obj.members[i].watch_failures += 1u64
+                }
+            }
+        }
+    }
+    for i in 0..pairs.len() {
+        obj.inspection_count += 1u64
+        let (mname, mval) = pairs[i]
+        let mi = obj.ensure_member(mname)
+        if follow_gated && !obj.members[mi].followed {
+            // Do not retain pre-follow value for unfollowed member.
+            continue
+        }
+        obj.members[mi].value = .Some(clone_json(mval))
+        obj.members[mi].seen = true
+        obj.members[mi].failed_error = .None
+        if obj.members[mi].watch_open {
+            obj.members[mi].watch_deliveries += 1u64
+        }
+    }
+}
+
+/// Applies member delta ops in O(entries) time using `member_index`.
+/// Returns `Err("too_large/part")` when a received part exceeds `max_part_bytes`.
+/// Skips inflating deflated parts for members nobody follows.
+pub fn SharedRemoteObject.apply_member_deltas(
+    mut obj: SharedRemoteObject,
+    deltas: [RemoteMemberDelta]
+) -> Result<u64, str> {
+    let applied: u64 = 0u64
+    obj.encode_count += 1u64
+    for i in 0..deltas.len() {
+        obj.inspection_count += 1u64
+        let d = deltas[i]
+        if d.part_bytes > obj.max_part_bytes {
+            return .Err("too_large/part")
+        }
+        let mi = obj.ensure_member(d.name)
+        // Skip inflating deflated parts for unfollowed members that are gated.
+        if d.deflated_part && !obj.members[mi].followed && obj.members[mi].follow_gen > 0u64 {
+            continue
+        }
+        if d.deflated_part {
+            obj.inflated_count += 1u64
+        }
+        let base: std.json.Value = match obj.members[mi].value {
+            .Some(v) => clone_json(v)
+            .None => .Null
+        }
+        let next_val = match try apply_batch(base, d.ops.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("delta_failed:$e")
+        }
+        obj.members[mi].value = .Some(move next_val)
+        obj.members[mi].seen = true
+        obj.members[mi].failed_error = .None
+        if d.retired {
+            obj.members[mi].retired = true
+            if obj.members[mi].watch_open {
+                obj.members[mi].watch_retired_flags += 1u64
+            }
+        }
+        if obj.members[mi].watch_open {
+            obj.members[mi].watch_deliveries += 1u64
+        }
+        applied += 1u64
+    }
+    .Ok(applied)
+}
+
+/// Delivers a member-scoped failure: isolates ONLY that replica (reads fail with it,
+/// watch stays open and gets a failure call, the link stays open).
+pub fn SharedRemoteObject.deliver_member_error(mut obj: SharedRemoteObject, member: str, error: str) -> () {
+    let mi = obj.ensure_member(member)
+    obj.members[mi].failed_error = .Some(error.clone())
+    if obj.members[mi].watch_open {
+        obj.members[mi].watch_failures += 1u64
+    }
+}
+
+/// Follows `member` for `binding_id`, bumping `follow_gen` to fence off earlier stale frames (ERNDL-1242).
+pub fn SharedRemoteObject.follow_member(mut obj: SharedRemoteObject, binding_id: u64, member: str) -> u64 {
+    let mi = obj.ensure_member(member)
+    obj.members[mi].follow_gen += 1u64
+    let gen = obj.members[mi].follow_gen
+    obj.members[mi].followed = true
+    obj.members[mi].watch_open = true
+    match obj.find_binding_idx(binding_id) {
+        .Some(bi) => {
+            let exists = false
+            for i in 0..obj.bindings[bi].followed_members.len() {
+                if obj.bindings[bi].followed_members[i] == member { exists = true; break }
+            }
+            if !exists {
+                obj.bindings[bi].followed_members.push(member.clone())
+            }
+        }
+        .None => {}
+    }
+    gen
+}
+
+/// Unfollows `member` for `binding_id`. Only marks the replica unfollowed when NO remaining
+/// unreleased binding follows it; clears last value of a failed unfollowed member.
+pub fn SharedRemoteObject.unfollow_member(mut obj: SharedRemoteObject, binding_id: u64, member: str) -> bool {
+    match obj.find_binding_idx(binding_id) {
+        .Some(bi) => {
+            let kept: Vec<str> = []
+            for i in 0..obj.bindings[bi].followed_members.len() {
+                if obj.bindings[bi].followed_members[i] != member {
+                    kept.push(obj.bindings[bi].followed_members[i].clone())
+                }
+            }
+            obj.bindings[bi].followed_members = move kept
+        }
+        .None => return false
+    }
+    let still_followed = false
+    for i in 0..obj.bindings.len() {
+        if obj.bindings[i].released { continue }
+        for j in 0..obj.bindings[i].followed_members.len() {
+            if obj.bindings[i].followed_members[j] == member { still_followed = true; break }
+        }
+        if still_followed { break }
+    }
+    match obj.member_index.lookup(member) {
+        .Some(mi) => {
+            if !still_followed {
+                obj.members[mi].followed = false
+                obj.members[mi].watch_open = false
+                // Drop last value and error of a failed unfollowed member.
+                if obj.members[mi].failed_error.is_some() {
+                    obj.members[mi].value = .None
+                    obj.members[mi].failed_error = .None
+                    obj.members[mi].seen = false
+                }
+            }
+        }
+        .None => {}
+    }
+    !still_followed
+}
+
+/// Applies a fresh start or root-replace for a followed member, fenced by `follow_gen`.
+/// Stale frames from an earlier `follow_gen` are dropped cleanly without mutating replica state.
+pub fn SharedRemoteObject.apply_fresh_start(
+    mut obj: SharedRemoteObject,
+    member: str,
+    frame_follow_gen: u64,
+    move value: std.json.Value
+) -> bool {
+    obj.inspection_count += 1u64
+    let mi = obj.ensure_member(member)
+    if !obj.members[mi].followed || frame_follow_gen != obj.members[mi].follow_gen {
+        obj.dropped_stale_starts += 1u64
+        return false
+    }
+    obj.members[mi].value = .Some(move value)
+    obj.members[mi].seen = true
+    obj.members[mi].failed_error = .None
+    if obj.members[mi].watch_open {
+        obj.members[mi].watch_deliveries += 1u64
+    }
+    true
+}
+
+/// Applies a fresh failure for a followed member, fenced by `follow_gen`.
+pub fn SharedRemoteObject.apply_fresh_failure(
+    mut obj: SharedRemoteObject,
+    member: str,
+    frame_follow_gen: u64,
+    error: str
+) -> bool {
+    let mi = obj.ensure_member(member)
+    if !obj.members[mi].followed || frame_follow_gen != obj.members[mi].follow_gen {
+        obj.dropped_stale_starts += 1u64
+        return false
+    }
+    obj.members[mi].failed_error = .Some(error.clone())
+    if obj.members[mi].watch_open {
+        obj.members[mi].watch_failures += 1u64
+    }
+    true
+}
+
+/// Starts a remote call for `binding_id` tagged with current `link_gen`.
+pub fn SharedRemoteObject.invoke_call(mut obj: SharedRemoteObject, binding_id: u64, method: str) -> u64 {
+    let cid = obj.next_call_id
+    obj.next_call_id += 1u64
+    obj.calls.push(RemoteCallRecord {
+        call_id: cid,
+        binding_id,
+        link_gen: obj.link_gen,
+        method: method.clone(),
+        cancelled: false,
+        settled: false,
+        result: .None,
+        error: .None,
+    })
+    cid
+}
+
+/// Completes a call only if its `link_gen` matches the current link (drops stale leftovers from dropped links).
+pub fn SharedRemoteObject.complete_call(
+    mut obj: SharedRemoteObject,
+    call_id: u64,
+    from_link_gen: u64,
+    move result: std.json.Value
+) -> bool {
+    for i in 0..obj.calls.len() {
+        if obj.calls[i].call_id == call_id {
+            if obj.calls[i].link_gen != from_link_gen || obj.calls[i].settled || obj.calls[i].cancelled {
+                return false
+            }
+            obj.calls[i].settled = true
+            obj.calls[i].result = .Some(move result)
+            return true
+        }
+    }
+    false
+}
+
+/// Subscribes `binding_id` to events on `member`, preserving its binding-local cutoff sequence.
+pub fn SharedRemoteObject.subscribe_event(mut obj: SharedRemoteObject, binding_id: u64, member: str) -> Option<u64> {
+    let .Some(bi) = obj.find_binding_idx(binding_id) else { return .None }
+    let sub_id = obj.next_sub_id
+    obj.next_sub_id += 1u64
+    let cutoff = obj.bindings[bi].event_cutoff_seq
+    obj.events.push(RemoteEventSub {
+        sub_id,
+        binding_id,
+        member: member.clone(),
+        cutoff_seq: cutoff,
+        delivered_seqs: [],
+        open: true,
+    })
+    .Some(sub_id)
+}
+
+/// Delivers event `seq` on `member` to every open subscription whose cutoff permits it, deduped per sub.
+pub fn SharedRemoteObject.deliver_event(mut obj: SharedRemoteObject, member: str, seq: u64) -> u64 {
+    if seq > obj.latest_event_seq {
+        obj.latest_event_seq = seq
+    }
+    let delivered: u64 = 0u64
+    for i in 0..obj.events.len() {
+        if !obj.events[i].open || obj.events[i].member != member { continue }
+        if seq <= obj.events[i].cutoff_seq { continue }
+        let dup = false
+        for j in 0..obj.events[i].delivered_seqs.len() {
+            if obj.events[i].delivered_seqs[j] == seq { dup = true; break }
+        }
+        if !dup {
+            obj.events[i].delivered_seqs.push(seq)
+            delivered += 1u64
+        }
+    }
+    delivered
+}
+
+/// Splits `binding_id` onto a private hold after `too_large/part`, preserving unseen members,
+/// last values, and open event subscriptions. The sibling remains on the original shared hold.
+pub fn SharedRemoteObject.split_too_large_part(
+    mut obj: SharedRemoteObject,
+    binding_id: u64,
+    new_hold_id: u64,
+    new_max_part_bytes: u64
+) -> Result<SharedRemoteObject, str> {
+    let .Some(bi) = obj.find_binding_idx(binding_id) else { return .Err("binding_not_found") }
+    let priv_obj = SharedRemoteObject.new(new_hold_id, obj.link_gen, obj.object_key.clone(), new_max_part_bytes)
+    priv_obj.retry_alone_of = .Some(obj.hold_id)
+    priv_obj.phase = obj.phase
+    priv_obj.latest_event_seq = obj.latest_event_seq
+    priv_obj.wait_deadline_ms = obj.wait_deadline_ms
+    // Move binding record.
+    let moved_binding = RemoteBinding {
+        binding_id: obj.bindings[bi].binding_id,
+        key: obj.bindings[bi].key.clone(),
+        principal_key: obj.bindings[bi].principal_key.clone(),
+        contract_version: obj.bindings[bi].contract_version,
+        grant_set_id: obj.bindings[bi].grant_set_id,
+        released: false,
+        private_retry: true,
+        event_cutoff_seq: obj.bindings[bi].event_cutoff_seq,
+        followed_members: [],
+        ended_once: false,
+    }
+    for j in 0..obj.bindings[bi].followed_members.len() {
+        moved_binding.followed_members.push(obj.bindings[bi].followed_members[j].clone())
+    }
+    priv_obj.bindings.push(move moved_binding)
+    // Preserve last known member values & unseen flags.
+    for i in 0..obj.members.len() {
+        let pos = priv_obj.members.len()
+        priv_obj.members.push(RemoteMemberReplica {
+            name: obj.members[i].name.clone(),
+            value: match obj.members[i].value {
+                .Some(v) => .Some(clone_json(v))
+                .None => .None
+            },
+            seen: obj.members[i].seen,
+            failed_error: match obj.members[i].failed_error {
+                .Some(e) => .Some(e.clone())
+                .None => .None
+            },
+            retired: obj.members[i].retired,
+            followed: obj.members[i].followed,
+            follow_gen: obj.members[i].follow_gen,
+            watch_open: obj.members[i].watch_open,
+            watch_deliveries: 0u64,
+            watch_failures: 0u64,
+            watch_retired_flags: 0u64,
+        })
+        priv_obj.member_index.insert(obj.members[i].name.clone(), pos)
+    }
+    // Move open event subscriptions owned by binding_id.
+    let old_events: Vec<RemoteEventSub> = std.mem.replace(mut obj.events, [])
+    let kept_events: Vec<RemoteEventSub> = []
+    for ev in move old_events {
+        if ev.binding_id == binding_id {
+            priv_obj.events.push(move ev)
+        } else {
+            kept_events.push(move ev)
+        }
+    }
+    obj.events = move kept_events
+    // Remove binding from shared object.
+    let old_bindings: Vec<RemoteBinding> = std.mem.replace(mut obj.bindings, [])
+    let kept_bindings: Vec<RemoteBinding> = []
+    let cur_bi: u64 = 0u64
+    for b in move old_bindings {
+        if cur_bi != bi { kept_bindings.push(move b) }
+        cur_bi += 1u64
+    }
+    obj.bindings = move kept_bindings
+    .Ok(move priv_obj)
+}
+
+/// Drops the current link:
+/// - In-flight calls fail `unavailable` (never resent!)
+/// - `Loading` stays `Loading` with no failure reported
+/// - `Failed` transitions to `Loading` to be re-held on next connect (race 19)
+/// - `wait_deadline_ms` is preserved across the drop
+pub fn SharedRemoteObject.drop_link(mut obj: SharedRemoteObject) -> u64 {
+    let failed_calls: u64 = 0u64
+    for i in 0..obj.calls.len() {
+        if !obj.calls[i].settled && !obj.calls[i].cancelled {
+            obj.calls[i].settled = true
+            obj.calls[i].error = .Some("unavailable")
+            failed_calls += 1u64
+        }
+    }
+    if obj.phase == .Failed || obj.phase == .Live {
+        obj.phase = .Loading
+    }
+    failed_calls
+}
+
+/// Re-holds all unreleased bindings on `new_link_gen` with a fresh `new_hold_id`,
+/// returning the list of followed member names to re-request.
+pub fn SharedRemoteObject.reconnect_rehold(mut obj: SharedRemoteObject, new_link_gen: u64, new_hold_id: u64) -> Vec<str> {
+    obj.link_gen = new_link_gen
+    obj.hold_id = new_hold_id
+    obj.phase = .Loading
+    obj.span_count += 1u64
+    let follow_set: Map<str, bool> = Map.new()
+    let follow_list: Vec<str> = []
+    for i in 0..obj.bindings.len() {
+        if obj.bindings[i].released { continue }
+        for j in 0..obj.bindings[i].followed_members.len() {
+            let m = obj.bindings[i].followed_members[j]
+            if follow_set.lookup(m).is_none() {
+                follow_set.insert(m.clone(), true)
+                follow_list.push(m.clone())
+            }
+        }
+    }
+    follow_list
+}
+
+/// Sends `retry` on the SAME hold (no release, no new hold).
+pub fn SharedRemoteObject.ref_retry(mut obj: SharedRemoteObject) -> bool {
+    if obj.phase != .Failed { return false }
+    obj.phase = .Loading
+    obj.last_error = .None
+    true
+}
+
+/// Marks the remote object failed (e.g. broken or rejected hold).
+pub fn SharedRemoteObject.mark_failed(mut obj: SharedRemoteObject, error: str) -> () {
+    obj.phase = .Failed
+    obj.last_error = .Some(error.clone())
+}
+
+/// Releases one binding:
+/// - Cancels ONLY that binding's calls (`released`); sibling calls keep running
+/// - Drops its event subscriptions and followed members
+/// - On last binding release, preserves last state snapshot (ERNDL-1536) and clears references for GC
+pub fn SharedRemoteObject.release_binding(mut obj: SharedRemoteObject, binding_id: u64) -> u64 {
+    let .Some(bi) = obj.find_binding_idx(binding_id) else { return 0u64 }
+    if obj.bindings[bi].released { return 0u64 }
+    obj.bindings[bi].released = true
+    obj.bindings[bi].ended_once = true
+    let followed_copy: Vec<str> = Vec.with_capacity(obj.bindings[bi].followed_members.len())
+    for i in 0..obj.bindings[bi].followed_members.len() {
+        followed_copy.push(obj.bindings[bi].followed_members[i].clone())
+    }
+    for i in 0..followed_copy.len() {
+        let _ = obj.unfollow_member(binding_id, followed_copy[i])
+    }
+    let cancelled: u64 = 0u64
+    for i in 0..obj.calls.len() {
+        if obj.calls[i].binding_id == binding_id && !obj.calls[i].settled && !obj.calls[i].cancelled {
+            obj.calls[i].cancelled = true
+            obj.calls[i].settled = true
+            obj.calls[i].error = .Some("released")
+            cancelled += 1u64
+        }
+    }
+    for i in 0..obj.events.len() {
+        if obj.events[i].binding_id == binding_id {
+            obj.events[i].open = false
+        }
+    }
+    let active: u64 = 0u64
+    for i in 0..obj.bindings.len() {
+        if !obj.bindings[i].released { active += 1u64 }
+    }
+    if active == 0u64 {
+        obj.last_state_kept = true
+        obj.phase = .Released
+        obj.calls.clear()
+        obj.events.clear()
+    }
+    cancelled
+}
+
+/// Terminal `gone`: ends EVERY binding sharing the hold exactly once, keeps last values,
+/// and rejects pending calls with the terminal reason.
+pub fn SharedRemoteObject.mark_gone(mut obj: SharedRemoteObject, reason: str) -> u64 {
+    obj.phase = .Gone
+    obj.last_error = .Some(reason.clone())
+    obj.last_state_kept = true
+    let ended: u64 = 0u64
+    for i in 0..obj.bindings.len() {
+        if !obj.bindings[i].ended_once {
+            obj.bindings[i].ended_once = true
+            obj.bindings[i].released = true
+            ended += 1u64
+        }
+    }
+    for i in 0..obj.calls.len() {
+        if !obj.calls[i].settled {
+            obj.calls[i].settled = true
+            obj.calls[i].error = .Some(reason.clone())
+        }
+    }
+    for i in 0..obj.events.len() {
+        obj.events[i].open = false
+    }
+    ended
+}
+
+/// Reads a member value: returns `Err(failed_error)` if failed, `Ok(.None)` if unseen (empty replica is NOT an error).
+pub fn SharedRemoteObject.read_member(obj: SharedRemoteObject, member: str) -> Result<Option<std.json.Value>, str> {
+    let .Some(mi) = obj.member_index.lookup(member) else { return .Ok(.None) }
+    match obj.members[mi].failed_error {
+        .Some(e) => .Err(e.clone())
+        .None => match obj.members[mi].value {
+            .Some(v) => .Ok(.Some(clone_json(v)))
+            .None => .Ok(.None)
+        }
+    }
+}
+
+pub fn SharedRemoteObject.active_binding_count(obj: SharedRemoteObject) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..obj.bindings.len() {
+        if !obj.bindings[i].released { c += 1u64 }
+    }
+    c
+}
+
+pub fn SharedRemoteObject.union_followed_members(obj: SharedRemoteObject) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..obj.members.len() {
+        if obj.members[i].followed {
+            out.push(obj.members[i].name.clone())
+        }
+    }
+    out
+}

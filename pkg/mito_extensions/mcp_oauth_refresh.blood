@@ -1,0 +1,717 @@
+/// MCP OAuth 2.1 token refresh coordination, issuer/redirect/scope validation,
+/// CIMD vs DCR client registration selection, and atomic credential persistence.
+/// Ported from upstream `packages/coding-agent/src/extensions/mcp/oauth.ts` and
+/// `packages/coding-agent/test/mcp-oauth-refresh.test.ts`.
+namespace marrow.mito_extensions
+
+pub const PI_OAUTH_CLIENT_METADATA_URL: str = "https://pi.dev/oauth/client.json"
+pub const DEFAULT_OAUTH_EXPIRY_SKEW_MS: u64 = 30_000u64
+pub const DEFAULT_REFRESH_BACKOFF_BASE_MS: u64 = 100u64
+pub const DEFAULT_REFRESH_BACKOFF_MAX_MS: u64 = 5_000u64
+
+@derive(Eq, Show)
+pub enum McpOAuthError {
+    SignInCancelled { detail: str }
+    IssuerMismatch { expected: str, actual: str }
+    RedirectUriMismatch { detail: str }
+    MetadataFetchFailed { status: u16, url: str, detail: str }
+    CimdUnsupported { detail: str }
+    LockTimeout { detail: str }
+    TokenRefreshFailed { detail: str }
+    InvalidTokenResponse { detail: str }
+    Io { detail: str }
+    Protocol { detail: str }
+}
+
+@derive(Eq, Show, Copy)
+pub enum McpClientRegistrationMode {
+    Auto
+    Cimd
+    Dcr
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthSettings {
+    pub client_registration: McpClientRegistrationMode = .Auto
+    pub client_name: Option<str> = .None
+    pub auth_server_metadata_url: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthServerCaps {
+    pub cimd: bool = false
+    pub iss_parameter: bool = false
+    pub issuer: str = ""
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthClientInfo {
+    pub client_id: str
+    pub client_secret: Option<str> = .None
+    pub client_name: Option<str> = .None
+    pub redirect_uris: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthTokens {
+    pub access_token: str
+    pub refresh_token: Option<str> = .None
+    pub token_type: str = "Bearer"
+    pub scope: Option<str> = .None
+    pub expires_at_ms: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthChallenge {
+    pub error: Option<str> = .None
+    pub scope: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct McpOAuthServerRecord {
+    pub server_key: str
+    pub server_url: str
+    pub issuer: Option<str> = .None
+    pub client_information: Option<McpOAuthClientInfo> = .None
+    pub tokens: Option<McpOAuthTokens> = .None
+}
+
+@derive(Eq, Show)
+pub enum McpOAuthClientSelection {
+    Dcr
+    Cimd { client_id: str, redirect_path: str, persist_client: bool }
+    Existing { client_id: str }
+}
+
+@derive(Eq, Show)
+pub enum McpOAuthRefreshOutcome {
+    ReusedToken { access_token: str }
+    Refreshed { tokens: McpOAuthTokens }
+}
+
+priv fn b64url_char(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        45u8
+    } else {
+        95u8
+    }
+}
+
+/// Encodes raw bytes as RFC 4648 base64url without `=` padding.
+pub fn encode_base64url_no_pad(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i + 3u64 <= n {
+        let b0 = data[i]
+        let b1 = data[i + 1u64]
+        let b2 = data[i + 2u64]
+        out.push_byte(b64url_char(b0 >> 2u8))
+        out.push_byte(b64url_char(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64url_char(((b1 & 0x0Fu8) << 2u8) | (b2 >> 6u8)))
+        out.push_byte(b64url_char(b2 & 0x3Fu8))
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let b0 = data[i]
+        out.push_byte(b64url_char(b0 >> 2u8))
+        out.push_byte(b64url_char((b0 & 0x03u8) << 4u8))
+    } else if rem == 2u64 {
+        let b0 = data[i]
+        let b1 = data[i + 1u64]
+        out.push_byte(b64url_char(b0 >> 2u8))
+        out.push_byte(b64url_char(((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64url_char((b1 & 0x0Fu8) << 2u8))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Computes the deterministic per-server CIMD identifier: base64url(SHA-256(server_url)[0..9]).
+pub fn compute_mcp_server_cimd_id(server_url: str) -> str needs { marrow.sys.PiSysFfi } fails { McpOAuthError } {
+    let input = std.bytes.of_str(server_url)
+    let digest = match try marrow.sys.sha256_bytes(input.view_of()) {
+        .Ok(d) => d
+        .Err(e) => fail .Protocol { detail: "SHA-256 failed for CIMD id: $e" }
+    }
+    if digest.len() < 9u64 {
+        fail .Protocol { detail: "SHA-256 digest shorter than 9 bytes" }
+    }
+    encode_base64url_no_pad(digest.view_of()[0u64..9u64])
+}
+
+/// Computes the CIMD document URL and callback path for an MCP server.
+pub fn mcp_cimd_endpoints(server_url: str, iss_parameter: bool) -> (str, str) needs { marrow.sys.PiSysFfi } fails { McpOAuthError } {
+    if iss_parameter {
+        return (PI_OAUTH_CLIENT_METADATA_URL, "/callback")
+    }
+    let id = compute_mcp_server_cimd_id(server_url)?
+    ("https://pi.dev/oauth/$id/client.json", "/callback/$id")
+}
+
+/// Checks whether stored tokens are expired (or will expire within `skew_ms`).
+pub fn is_oauth_token_expired(
+    tokens: McpOAuthTokens,
+    now_ms: u64,
+    skew_ms: u64 = DEFAULT_OAUTH_EXPIRY_SKEW_MS
+) -> bool {
+    let .Some(exp) = tokens.expires_at_ms else {
+        return false
+    }
+    now_ms + skew_ms >= exp
+}
+
+/// Computes retry backoff delay (ms) after a failed token refresh attempt,
+/// honoring an optional server `Retry-After` seconds hint.
+pub fn compute_refresh_retry_delay_ms(attempt: u64, retry_after_secs: Option<u64> = .None) -> u64 {
+    if retry_after_secs is .Some(secs) && secs > 0u64 {
+        let ms = secs * 1000u64
+        return if ms > DEFAULT_REFRESH_BACKOFF_MAX_MS { DEFAULT_REFRESH_BACKOFF_MAX_MS } else { ms }
+    }
+    let shift = if attempt > 6u64 { 6u64 } else { attempt }
+    let delay = DEFAULT_REFRESH_BACKOFF_BASE_MS << shift
+    if delay > DEFAULT_REFRESH_BACKOFF_MAX_MS { DEFAULT_REFRESH_BACKOFF_MAX_MS } else { delay }
+}
+
+/// Returns whether a 401 HTTP response should trigger a token refresh retry.
+pub fn should_retry_oauth_401(
+    status: u16,
+    attempt: u64,
+    max_retries: u64,
+    has_refresh_token: bool
+) -> bool {
+    status == 401u16 && has_refresh_token && attempt < max_retries
+}
+
+priv fn trim_trailing_slash_url(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Validates that an authorization response `iss` parameter matches the expected issuer.
+pub fn validate_oauth_issuer(
+    expected_issuer: str,
+    actual_iss: Option<str>,
+    require_iss: bool = true
+) -> Result<(), McpOAuthError> {
+    let exp = trim_trailing_slash_url(expected_issuer)
+    match actual_iss {
+        .None => {
+            if require_iss {
+                .Err(.IssuerMismatch { expected: exp, actual: "" })
+            } else {
+                .Ok(())
+            }
+        }
+        .Some(raw) => {
+            let act = trim_trailing_slash_url(raw)
+            if act == exp {
+                .Ok(())
+            } else {
+                .Err(.IssuerMismatch { expected: exp, actual: act })
+            }
+        }
+    }
+}
+
+/// Merges a step-up challenge scope into the existing granted scope without dropping
+/// previously granted scopes (order-preserving deduplication).
+pub fn merge_oauth_scopes(existing_scope: Option<str>, requested_scope: Option<str>) -> Option<str> {
+    let merged: Vec<str> = []
+    if existing_scope is .Some(ex) {
+        for tok in ex.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() && !merged.contains(t) {
+                merged.push(t)
+            }
+        }
+    }
+    if requested_scope is .Some(req) {
+        for tok in req.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() && !merged.contains(t) {
+                merged.push(t)
+            }
+        }
+    }
+    if merged.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(merged, " "))
+    }
+}
+
+/// Builds the upstream-compatible error for a failed authorization server metadata fetch (#10172).
+pub fn format_auth_server_metadata_error(url: str, status: u16) -> McpOAuthError {
+    .MetadataFetchFailed {
+        status,
+        url: url.clone(),
+        detail: "HTTP $status loading authorization server metadata from $url",
+    }
+}
+
+/// Resolves the authorization server metadata URL, preferring explicit settings override (#10172).
+pub fn resolve_auth_server_metadata_url(server_url: str, settings: McpOAuthSettings) -> str {
+    if settings.auth_server_metadata_url is .Some(custom) && !custom.trim().is_empty() {
+        return custom.trim().clone()
+    }
+    let base = trim_trailing_slash_url(server_url)
+    "$base/.well-known/oauth-authorization-server"
+}
+
+priv fn extract_url_origin_and_path(raw: str) -> Result<(str, str), McpOAuthError> {
+    let t = raw.trim()
+    let lower = marrow.mito_tools.ascii_to_lower(t)
+    let scheme_len = if lower.starts_with("http://") {
+        7u64
+    } else if lower.starts_with("https://") {
+        8u64
+    } else {
+        return .Err(.RedirectUriMismatch { detail: "Invalid redirect URI scheme: $t" })
+    }
+    let scheme = lower[0u64..scheme_len].clone()
+    let rest = t[scheme_len..t.len()].clone()
+    if (try rest.find("#")).ok() is .Some(h) {
+        rest = rest[0u64..h].clone()
+    }
+    if (try rest.find("?")).ok() is .Some(q) {
+        rest = rest[0u64..q].clone()
+    }
+    let authority = rest.clone()
+    let p = "/"
+    if (try rest.find("/")).ok() is .Some(s) {
+        authority = rest[0u64..s].clone()
+        p = rest[s..rest.len()].clone()
+    }
+    if authority.is_empty() {
+        return .Err(.RedirectUriMismatch { detail: "Invalid redirect URI host: $t" })
+    }
+    let origin = "$scheme${marrow.mito_tools.ascii_to_lower(authority)}"
+    .Ok((origin, p))
+}
+
+/// Validates that an authorization callback (or pasted redirect URL) arrived on the exact
+/// origin and path issued for this sign-in attempt (prevents mix-up attacks on shared callbacks).
+pub fn validate_redirect_uri(
+    expected_redirect_uri: str,
+    actual_redirect_uri: str,
+    pasted: bool
+) -> Result<(), McpOAuthError> {
+    let (exp_origin, exp_path) = match extract_url_origin_and_path(expected_redirect_uri) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let (act_origin, act_path) = match extract_url_origin_and_path(actual_redirect_uri) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    if exp_origin == act_origin && exp_path == act_path {
+        return .Ok(())
+    }
+    if pasted {
+        .Err(.RedirectUriMismatch {
+            detail: "Redirect URL does not match this sign-in's redirect URI ($expected_redirect_uri)",
+        })
+    } else {
+        .Err(.RedirectUriMismatch {
+            detail: "Authorization response arrived on another redirect URI ($act_origin$act_path, expected $exp_origin$exp_path)",
+        })
+    }
+}
+
+/// Selects client registration strategy (CIMD vs DCR vs keeping an existing registered client)
+/// matching upstream #10302 and #11426.
+pub fn select_client_registration(
+    server_url: str,
+    settings: McpOAuthSettings,
+    caps: McpOAuthServerCaps,
+    existing_client: Option<McpOAuthClientInfo>
+) -> Result<McpOAuthClientSelection, McpOAuthError> needs { marrow.sys.PiSysFfi } {
+    match settings.client_registration {
+        .Dcr => .Ok(.Dcr)
+        .Cimd => {
+            if !caps.cimd {
+                return .Err(.CimdUnsupported {
+                    detail: "Authorization server does not support Client ID Metadata Documents",
+                })
+            }
+            let (client_id, redirect_path) = match try mcp_cimd_endpoints(server_url, caps.iss_parameter) {
+                .Ok(pair) => pair
+                .Err(e) => return .Err(e.clone())
+            }
+            .Ok(.Cimd { client_id, redirect_path, persist_client: false })
+        }
+        .Auto => {
+            if existing_client is .Some(existing) && !existing.client_id.trim().is_empty() {
+                return .Ok(.Existing { client_id: existing.client_id.clone() })
+            }
+            if settings.client_name is .Some(cn) && !cn.trim().is_empty() {
+                return .Ok(.Dcr)
+            }
+            if !caps.cimd {
+                return .Ok(.Dcr)
+            }
+            let (client_id, redirect_path) = match try mcp_cimd_endpoints(server_url, caps.iss_parameter) {
+                .Ok(pair) => pair
+                .Err(e) => return .Err(e.clone())
+            }
+            .Ok(.Cimd { client_id, redirect_path, persist_client: false })
+        }
+    }
+}
+
+/// Prepares a stored record when switching client registration strategy:
+/// explicit CIMD drops any previously registered DCR `client_information` and its tokens
+/// so they are not refreshed with the wrong client.
+pub fn prepare_record_for_client_selection(
+    record: McpOAuthServerRecord,
+    selection: McpOAuthClientSelection
+) -> McpOAuthServerRecord {
+    match selection {
+        .Cimd { .. } => {
+            if record.client_information.is_some() {
+                McpOAuthServerRecord {
+                    server_key: record.server_key.clone(),
+                    server_url: record.server_url.clone(),
+                    issuer: record.issuer.clone(),
+                    client_information: .None,
+                    tokens: .None,
+                }
+            } else {
+                record.clone()
+            }
+        }
+        _ => record.clone()
+    }
+}
+
+priv fn mcp_oauth_lock_entry_name(server_key: str) -> str needs { marrow.sys.PiSysFfi } fails { McpOAuthError } {
+    let digest = match try marrow.sys.sha256_bytes(std.bytes.of_str(server_key).view_of()) {
+        .Ok(d) => d
+        .Err(e) => fail .Protocol { detail: "SHA-256 failed for lock path: $e" }
+    }
+    let slug = encode_base64url_no_pad(digest.view_of()[0u64..12u64])
+    "$slug.lock"
+}
+
+/// Computes the deterministic per-server refresh lock directory path inside `lock_dir`.
+pub fn mcp_oauth_lock_path(lock_dir: str, server_key: str) -> str needs { marrow.sys.PiSysFfi } fails { McpOAuthError } {
+    let name = mcp_oauth_lock_entry_name(server_key)?
+    std.path.join_in(std.path.host_flavor(), lock_dir, name)
+}
+
+/// Atomically attempts to acquire the cross-process refresh lock directory (`mkdir` with mode `0700`).
+/// Returns `.Ok(true)` if this caller acquired the lock, `.Ok(false)` if another holder owns it.
+pub fn try_acquire_refresh_lock(
+    lock_dir: str,
+    server_key: str
+) -> Result<bool, McpOAuthError> needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    let _ = (try std.sys.Fs.make_dir_all(lock_dir)).ok()
+    let lpath = match try mcp_oauth_lock_path(lock_dir, server_key) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match try std.sys.Fs.create_dir_mode(lpath, 0o700u32) {
+        .Ok(()) => .Ok(true)
+        .Err(io_err) => {
+            if io_err.kind == .Exists {
+                .Ok(false)
+            } else {
+                .Err(.Io { detail: "Failed to create OAuth refresh lock $lpath" })
+            }
+        }
+    }
+}
+
+/// Releases the cross-process refresh lock directory cleanly (leaving `lock_dir` empty).
+pub fn release_refresh_lock(lock_dir: str, server_key: str) -> () needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    let .Ok(lpath) = try mcp_oauth_lock_path(lock_dir, server_key) else { return }
+    let _ = (try std.sys.Fs.remove(lpath)).ok()
+}
+
+/// Checks whether a refresh lock is currently held for `server_key`.
+pub fn is_refresh_lock_held(lock_dir: str, server_key: str) -> bool needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    let .Ok(lpath) = try mcp_oauth_lock_path(lock_dir, server_key) else { return false }
+    (try std.sys.Fs.exists(lpath)).ok() ?? false
+}
+
+/// Waits for a held refresh lock to become available, aborting immediately with
+/// `McpOAuthError.SignInCancelled` if `is_cancelled` returns `true` while waiting.
+/// Returns `.Ok(())` with the lock acquired.
+pub fn acquire_refresh_lock_with_cancel(
+    lock_dir: str,
+    server_key: str,
+    max_polls: u64,
+    is_cancelled: () -> bool
+) -> Result<(), McpOAuthError> needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let attempt = 0u64
+    while attempt <= max_polls {
+        if is_cancelled() {
+            return .Err(.SignInCancelled { detail: "Sign-in cancelled while waiting for OAuth refresh lock" })
+        }
+        match try_acquire_refresh_lock(lock_dir, server_key) {
+            .Ok(true) => return .Ok(())
+            .Ok(false) => {
+                if attempt == max_polls {
+                    return .Err(.LockTimeout { detail: "Timed out waiting for OAuth refresh lock" })
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+                attempt += 1u64
+            }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Err(.LockTimeout { detail: "Timed out waiting for OAuth refresh lock" })
+}
+
+priv fn parse_u64_opt_field(c: std.json.Cursor, key: str) -> Option<u64> {
+    let fv = ext_j_field(c, key) ?? return .None
+    if ext_j_kind(fv) != .Number { return .None }
+    (try fv.as_u64()).ok()
+}
+
+priv fn encode_oauth_record_json(rec: McpOAuthServerRecord) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("serverKey", rec.server_key)
+        w.field_str("serverUrl", rec.server_url)
+        if rec.issuer is .Some(iss) {
+            w.field_str("issuer", iss)
+        }
+        if rec.client_information is .Some(ci) {
+            w.field_object("clientInformation") { mut w =>
+                w.field_str("client_id", ci.client_id)
+                if ci.client_secret is .Some(cs) {
+                    w.field_str("client_secret", cs)
+                }
+                if ci.client_name is .Some(cn) {
+                    w.field_str("client_name", cn)
+                }
+                if !ci.redirect_uris.is_empty() {
+                    w.field_array("redirect_uris") { mut w =>
+                        for u in ci.redirect_uris {
+                            w.str(u)
+                        }
+                    }
+                }
+            }
+        }
+        if rec.tokens is .Some(tok) {
+            w.field_object("tokens") { mut w =>
+                w.field_str("access_token", tok.access_token)
+                if tok.refresh_token is .Some(rt) {
+                    w.field_str("refresh_token", rt)
+                }
+                w.field_str("token_type", tok.token_type)
+                if tok.scope is .Some(sc) {
+                    w.field_str("scope", sc)
+                }
+                if tok.expires_at_ms is .Some(exp) {
+                    w.field_u64("expires_at_ms", exp)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn decode_oauth_record_cursor(cur: std.json.Cursor) -> Option<McpOAuthServerRecord> {
+    if ext_j_kind(cur) != .Object { return .None }
+    let .Some(server_key) = ext_j_fstr(cur, "serverKey") else { return .None }
+    let server_url = ext_j_fstr(cur, "serverUrl") ?? ""
+    let issuer = ext_j_fstr(cur, "issuer")
+    let client_information: Option<McpOAuthClientInfo> = .None
+    if ext_j_field(cur, "clientInformation") is .Some(ci) && ext_j_kind(ci) == .Object {
+        if ext_j_fstr(ci, "client_id") is .Some(cid) {
+            let redirect_uris: Vec<str> = []
+            if ext_j_field(ci, "redirect_uris") is .Some(rarr) && ext_j_kind(rarr) == .Array {
+                let it = rarr
+                while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+                    if ext_j_str(el) is .Some(u) {
+                        redirect_uris.push(u)
+                    }
+                }
+            }
+            client_information = .Some(McpOAuthClientInfo {
+                client_id: cid,
+                client_secret: ext_j_fstr(ci, "client_secret"),
+                client_name: ext_j_fstr(ci, "client_name"),
+                redirect_uris,
+            })
+        }
+    }
+    let tokens: Option<McpOAuthTokens> = .None
+    if ext_j_field(cur, "tokens") is .Some(t) && ext_j_kind(t) == .Object {
+        if ext_j_fstr(t, "access_token") is .Some(at) {
+            tokens = .Some(McpOAuthTokens {
+                access_token: at,
+                refresh_token: ext_j_fstr(t, "refresh_token"),
+                token_type: ext_j_fstr(t, "token_type") ?? "Bearer",
+                scope: ext_j_fstr(t, "scope"),
+                expires_at_ms: parse_u64_opt_field(t, "expires_at_ms"),
+            })
+        }
+    }
+    .Some(McpOAuthServerRecord {
+        server_key,
+        server_url,
+        issuer,
+        client_information,
+        tokens,
+    })
+}
+
+priv fn load_oauth_store_map(store_path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out = Map.new<str, str>()
+    if !((try std.sys.Fs.exists(store_path)).ok() ?? false) {
+        return out
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(store_path)
+    let .Some(raw) = raw_opt else { return out }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    if ext_j_kind(cur) != .Object { return out }
+    let it = cur
+    while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k.is_empty() { continue }
+        out.insert(k, ext_j_raw(f.value))
+    }
+    out
+}
+
+/// Atomically persists an MCP OAuth server credential record into `store_path`,
+/// preserving records for all other servers.
+pub fn save_mcp_oauth_record(
+    store_path: str,
+    record: McpOAuthServerRecord
+) -> Result<(), McpOAuthError> needs { std.sys.Fs } {
+    if (try std.path.parent_in(std.path.host_flavor(), store_path)) is .Ok(parent) && !parent.is_empty() {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+    }
+    let entries = load_oauth_store_map(store_path)
+    entries.insert(record.server_key.clone(), encode_oauth_record_json(record))
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        for k in entries.keys_view() {
+            if entries.lookup(k) is .Some(vraw) {
+                let _ = (try w.field_raw(k, vraw)).ok()
+            }
+        }
+    }
+    let payload = "${w.finish()}\n"
+    match try std.sys.Fs.write_atomic(store_path, std.bytes.of_str(payload).view_of()) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err(.Io { detail: "Failed to persist MCP OAuth credentials to $store_path: $e" })
+    }
+}
+
+/// Loads a stored MCP OAuth server credential record by `server_key`.
+pub fn load_mcp_oauth_record(
+    store_path: str,
+    server_key: str
+) -> Option<McpOAuthServerRecord> needs { std.sys.Fs } {
+    let entries = load_oauth_store_map(store_path)
+    let .Some(raw) = entries.lookup(server_key) else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    decode_oauth_record_cursor(std.json.Cursor.new(bytes))
+}
+
+/// Deletes a stored MCP OAuth server credential record by `server_key` atomically.
+pub fn delete_mcp_oauth_record(
+    store_path: str,
+    server_key: str
+) -> Result<bool, McpOAuthError> needs { std.sys.Fs } {
+    let entries = load_oauth_store_map(store_path)
+    if entries.remove(server_key).is_none() {
+        return .Ok(false)
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        for k in entries.keys_view() {
+            if entries.lookup(k) is .Some(vraw) {
+                let _ = (try w.field_raw(k, vraw)).ok()
+            }
+        }
+    }
+    let payload = "${w.finish()}\n"
+    match try std.sys.Fs.write_atomic(store_path, std.bytes.of_str(payload).view_of()) {
+        .Ok(()) => .Ok(true)
+        .Err(e) => .Err(.Io { detail: "Failed to update MCP OAuth credentials at $store_path: $e" })
+    }
+}
+
+/// Parameters for `coordinate_oauth_refresh` (named fields prevent transposing paths/tokens).
+@derive(Eq, Show)
+pub struct McpOAuthRefreshRequest {
+    pub store_path: str
+    pub lock_dir: str
+    pub server_key: str
+    pub rejected_access_token: str
+    pub max_polls: u64 = 10u64
+}
+
+/// Coordinates a cross-process OAuth token refresh for `req.server_key`:
+/// 1. Acquires the lock directory in `req.lock_dir` (honoring `is_cancelled`).
+/// 2. Always releases the lock on exit (success, reuse, or failure).
+/// 3. Reloads the credential store under the lock; if the stored `access_token` already
+///    differs from `req.rejected_access_token`, reuses it WITHOUT invoking `do_refresh`
+///    (prevents rotating refresh-token `invalid_grant` races across concurrent processes).
+/// 4. Otherwise invokes `do_refresh(refresh_token)`, preserves existing scope when the
+///    token response omits one, and atomically persists the rotated tokens.
+pub fn coordinate_oauth_refresh(
+    req: McpOAuthRefreshRequest,
+    is_cancelled: () -> bool,
+    do_refresh: (str) -> Result<McpOAuthTokens, McpOAuthError>
+) -> Result<McpOAuthRefreshOutcome, McpOAuthError> needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    match acquire_refresh_lock_with_cancel(req.lock_dir, req.server_key, req.max_polls, is_cancelled) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e.clone())
+    }
+    defer { release_refresh_lock(req.lock_dir, req.server_key) }
+
+    let .Some(record) = load_mcp_oauth_record(req.store_path, req.server_key) else {
+        return .Err(.TokenRefreshFailed { detail: "No stored OAuth credentials for ${req.server_key}" })
+    }
+    let .Some(current_tokens) = record.tokens else {
+        return .Err(.TokenRefreshFailed { detail: "No stored OAuth tokens for ${req.server_key}" })
+    }
+    if current_tokens.access_token != req.rejected_access_token {
+        return .Ok(.ReusedToken { access_token: current_tokens.access_token.clone() })
+    }
+    let .Some(refresh_tok) = current_tokens.refresh_token else {
+        return .Err(.TokenRefreshFailed { detail: "No refresh token available for ${req.server_key}" })
+    }
+    let next_raw = match do_refresh(refresh_tok) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let next_tokens = McpOAuthTokens {
+        access_token: next_raw.access_token.clone(),
+        refresh_token: if next_raw.refresh_token.is_some() { next_raw.refresh_token.clone() } else { current_tokens.refresh_token.clone() },
+        token_type: next_raw.token_type.clone(),
+        scope: if next_raw.scope.is_some() { next_raw.scope.clone() } else { current_tokens.scope.clone() },
+        expires_at_ms: next_raw.expires_at_ms,
+    }
+    let updated = McpOAuthServerRecord {
+        server_key: record.server_key.clone(),
+        server_url: record.server_url.clone(),
+        issuer: record.issuer.clone(),
+        client_information: record.client_information.clone(),
+        tokens: .Some(next_tokens.clone()),
+    }
+    match save_mcp_oauth_record(req.store_path, updated) {
+        .Ok(()) => .Ok(.Refreshed { tokens: next_tokens })
+        .Err(e) => .Err(e)
+    }
+}

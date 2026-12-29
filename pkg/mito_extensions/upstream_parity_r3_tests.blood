@@ -1,0 +1,833 @@
+/// Wave 1 Round 3 upstream parity tests for `marrow.mito_extensions`:
+/// - `mcp-oauth-refresh.test.ts` (via `mcp_oauth_refresh.blood`)
+/// - `package-manager.test.ts` (remaining GAP-OPEN cases)
+/// - `extensions-runner.test.ts` (remaining GAP-OPEN cases)
+/// - `llama-extension.test.ts` (cache persist/restore, SSE wait progression, dormant auth)
+/// - `subagent-extension.test.ts` (zero-exit model error, parallel evidence, virtual entry fallback)
+namespace marrow.mito_extensions
+
+// ---------------------------------------------------------------------------
+// mcp-oauth-refresh.test.ts
+// ---------------------------------------------------------------------------
+
+test "parity(extensions): [mcp-oauth-refresh.test.ts] refreshes once when several processes find the same token rejected" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mcp_oauth_once") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let store_path = "${tmp.path()}/auth.json"
+        let lock_dir = "${tmp.path()}/locks"
+        let server_key = "test::http://127.0.0.1:9999/mcp"
+
+        let initial = McpOAuthServerRecord {
+            server_key: server_key.clone(),
+            server_url: "http://127.0.0.1:9999/mcp",
+            issuer: .Some("http://127.0.0.1:9999"),
+            tokens: .Some(McpOAuthTokens {
+                access_token: "access-1",
+                refresh_token: .Some("refresh-1"),
+                scope: .Some("issues:read"),
+                expires_at_ms: .Some(1000u64),
+            }),
+        }
+        assert save_mcp_oauth_record(store_path, initial).is_ok()
+
+        let refresh_calls = 0u64
+        let req = McpOAuthRefreshRequest {
+            store_path: store_path.clone(),
+            lock_dir: lock_dir.clone(),
+            server_key: server_key.clone(),
+            rejected_access_token: "access-1",
+            max_polls: 10u64,
+        }
+        // First process acquires lock, sees stale access-1, rotates refresh-1 -> refresh-2 and saves access-2.
+        let r1 = coordinate_oauth_refresh(
+            req.clone(),
+            { => false },
+            { rt =>
+                assert rt == "refresh-1"
+                refresh_calls += 1u64
+                .Ok(McpOAuthTokens {
+                    access_token: "access-2",
+                    refresh_token: .Some("refresh-2"),
+                    expires_at_ms: .Some(999_000u64),
+                })
+            }
+        )
+        assert r1 == .Ok(.Refreshed {
+            tokens: McpOAuthTokens {
+                access_token: "access-2",
+                refresh_token: .Some("refresh-2"),
+                token_type: "Bearer",
+                scope: .Some("issues:read"),
+                expires_at_ms: .Some(999_000u64),
+            },
+        })
+
+        // Second & third processes find access-1 rejected too, but reload access-2 under lock and reuse it.
+        let r2 = coordinate_oauth_refresh(
+            req.clone(),
+            { => false },
+            { _rt =>
+                refresh_calls += 1u64
+                .Err(.TokenRefreshFailed { detail: "invalid_grant: reused rotating refresh token" })
+            }
+        )
+        let r3 = coordinate_oauth_refresh(
+            req,
+            { => false },
+            { _rt =>
+                refresh_calls += 1u64
+                .Err(.TokenRefreshFailed { detail: "invalid_grant: reused rotating refresh token" })
+            }
+        )
+        assert r2 == .Ok(.ReusedToken { access_token: "access-2" })
+        assert r3 == .Ok(.ReusedToken { access_token: "access-2" })
+        assert refresh_calls == 1u64
+
+        // Lock directory is completely clean after all processes finish.
+        let .Ok(entries) = try std.sys.Fs.list(lock_dir) else { assert false; return }
+        assert entries.is_empty()
+    }
+}
+
+test "parity(extensions): [mcp-oauth-refresh.test.ts] cancels a sign-in that waits for another process's refresh" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mcp_oauth_cancel") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let store_path = "${tmp.path()}/auth.json"
+        let lock_dir = "${tmp.path()}/locks"
+        let server_key = "test::http://127.0.0.1:9998/mcp"
+
+        let initial = McpOAuthServerRecord {
+            server_key: server_key.clone(),
+            server_url: "http://127.0.0.1:9998/mcp",
+            tokens: .Some(McpOAuthTokens {
+                access_token: "access-1",
+                refresh_token: .Some("refresh-1"),
+            }),
+        }
+        assert save_mcp_oauth_record(store_path, initial).is_ok()
+
+        // Another process holds the refresh lock.
+        assert try_acquire_refresh_lock(lock_dir, server_key) == .Ok(true)
+        assert is_refresh_lock_held(lock_dir, server_key)
+
+        let polls = 0u64
+        let refresh_invoked = false
+        let res = coordinate_oauth_refresh(
+            McpOAuthRefreshRequest {
+                store_path: store_path.clone(),
+                lock_dir: lock_dir.clone(),
+                server_key: server_key.clone(),
+                rejected_access_token: "access-1",
+                max_polls: 10u64,
+            },
+            { =>
+                polls += 1u64
+                polls >= 2u64
+            },
+            { _rt =>
+                refresh_invoked = true
+                .Err(.TokenRefreshFailed { detail: "should not refresh" })
+            }
+        )
+        assert match res {
+            .Err(.SignInCancelled { .. }) => true
+            _ => false
+        }
+        assert !refresh_invoked
+
+        // Original holder releases lock; lock directory is now empty.
+        release_refresh_lock(lock_dir, server_key)
+        assert !is_refresh_lock_held(lock_dir, server_key)
+        let .Ok(entries) = try std.sys.Fs.list(lock_dir) else { assert false; return }
+        assert entries.is_empty()
+    }
+}
+
+test "parity(extensions): [mcp-oauth-refresh.test.ts] waits for a running refresh to save the new tokens" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mcp_oauth_wait") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let store_path = "${tmp.path()}/auth.json"
+        let lock_dir = "${tmp.path()}/locks"
+        let server_key = "test::http://127.0.0.1:9997/mcp"
+
+        let initial = McpOAuthServerRecord {
+            server_key: server_key.clone(),
+            server_url: "http://127.0.0.1:9997/mcp",
+            tokens: .Some(McpOAuthTokens {
+                access_token: "access-1",
+                refresh_token: .Some("refresh-1"),
+                expires_at_ms: .Some(10_000u64),
+            }),
+        }
+        assert save_mcp_oauth_record(store_path, initial).is_ok()
+
+        // Also verify expiry skew and 401 retry/backoff helpers.
+        let .Some(loaded_init) = load_mcp_oauth_record(store_path, server_key) else { assert false; return }
+        let .Some(init_tok) = loaded_init.tokens else { assert false; return }
+        assert !is_oauth_token_expired(init_tok, 1_000u64, 5_000u64)
+        assert is_oauth_token_expired(init_tok, 6_000u64, 5_000u64)
+        assert should_retry_oauth_401(401u16, 0u64, 2u64, true)
+        assert !should_retry_oauth_401(401u16, 2u64, 2u64, true)
+        assert !should_retry_oauth_401(401u16, 0u64, 2u64, false)
+        assert !should_retry_oauth_401(500u16, 0u64, 2u64, true)
+        assert compute_refresh_retry_delay_ms(0u64) == 100u64
+        assert compute_refresh_retry_delay_ms(2u64) == 400u64
+        assert compute_refresh_retry_delay_ms(9u64) == 5_000u64
+        assert compute_refresh_retry_delay_ms(0u64, .Some(3u64)) == 3_000u64
+        assert compute_refresh_retry_delay_ms(0u64, .Some(99u64)) == 5_000u64
+
+        // Save another server alongside to prove atomic persistence preserves siblings.
+        assert save_mcp_oauth_record(store_path, McpOAuthServerRecord {
+            server_key: "other::https://other.example/mcp",
+            server_url: "https://other.example/mcp",
+            tokens: .Some(McpOAuthTokens { access_token: "other-token" }),
+        }).is_ok()
+
+        let res = coordinate_oauth_refresh(
+            McpOAuthRefreshRequest {
+                store_path: store_path.clone(),
+                lock_dir: lock_dir.clone(),
+                server_key: server_key.clone(),
+                rejected_access_token: "access-1",
+                max_polls: 5u64,
+            },
+            { => false },
+            { _rt =>
+                .Ok(McpOAuthTokens {
+                    access_token: "access-2",
+                    refresh_token: .Some("refresh-2"),
+                })
+            }
+        )
+        assert res.is_ok()
+        let .Some(saved) = load_mcp_oauth_record(store_path, server_key) else { assert false; return }
+        let .Some(saved_tok) = saved.tokens else { assert false; return }
+        assert saved_tok.access_token == "access-2"
+        assert saved_tok.refresh_token == .Some("refresh-2")
+
+        let .Some(other) = load_mcp_oauth_record(store_path, "other::https://other.example/mcp") else { assert false; return }
+        assert other.tokens is .Some(ot) && ot.access_token == "other-token"
+        assert delete_mcp_oauth_record(store_path, server_key) == .Ok(true)
+        assert load_mcp_oauth_record(store_path, server_key).is_none()
+        assert load_mcp_oauth_record(store_path, "other::https://other.example/mcp").is_some()
+    }
+}
+
+test "parity(extensions): [mcp-oauth-refresh.test.ts] validates issuer, preserves scopes, and formats metadata URL error" {
+    assert validate_oauth_issuer("https://auth.example/", .Some("https://auth.example")).is_ok()
+    assert match validate_oauth_issuer("https://auth.example", .Some("https://attacker.example")) {
+        .Err(.IssuerMismatch { expected, actual }) => expected == "https://auth.example" && actual == "https://attacker.example"
+        _ => false
+    }
+    assert validate_oauth_issuer("https://auth.example", .None, true).is_err()
+    assert validate_oauth_issuer("https://auth.example", .None, false).is_ok()
+
+    // Step-up scope preservation: issues:read + issues:write -> "issues:read issues:write"
+    assert merge_oauth_scopes(.None, .Some("issues:read")) == .Some("issues:read")
+    assert merge_oauth_scopes(.Some("issues:read"), .Some("issues:write")) == .Some("issues:read issues:write")
+    assert merge_oauth_scopes(.Some("issues:read issues:write"), .Some("issues:read admin")) == .Some("issues:read issues:write admin")
+    assert merge_oauth_scopes(.None, .None).is_none()
+
+    // Custom authServerMetadataUrl and HTTP 404 formatting (#10172).
+    let meta_url = resolve_auth_server_metadata_url(
+        "http://127.0.0.1:9000",
+        McpOAuthSettings { auth_server_metadata_url: .Some("http://127.0.0.1:9000/missing") }
+    )
+    assert meta_url == "http://127.0.0.1:9000/missing"
+    assert resolve_auth_server_metadata_url("http://127.0.0.1:9000/", McpOAuthSettings {})
+        == "http://127.0.0.1:9000/.well-known/oauth-authorization-server"
+    assert match format_auth_server_metadata_error(meta_url, 404u16) {
+        .MetadataFetchFailed { status, detail, .. } => status == 404u16 && detail.contains("HTTP 404 loading authorization server metadata")
+        _ => false
+    }
+}
+
+test "parity(extensions): [mcp-oauth-refresh.test.ts] selects CIMD vs DCR registration and validates redirect URIs (#10302, #11426)" {
+    provide { marrow.sys.PiSysFfi } {
+        let server_url = "http://127.0.0.1:8765/mcp"
+        let full_caps = McpOAuthServerCaps { cimd: true, iss_parameter: true }
+        let no_cimd_caps = McpOAuthServerCaps { cimd: false, iss_parameter: true }
+        let no_iss_caps = McpOAuthServerCaps { cimd: true, iss_parameter: false }
+
+        // 1. Explicit DCR even when server supports documents.
+        assert select_client_registration(
+            server_url,
+            McpOAuthSettings { client_registration: .Dcr },
+            full_caps,
+            .None
+        ) == .Ok(.Dcr)
+
+        // 2. Auto with iss parameter uses pi's shared document and does not persist client.
+        assert select_client_registration(server_url, McpOAuthSettings {}, full_caps, .None) == .Ok(.Cimd {
+            client_id: "https://pi.dev/oauth/client.json",
+            redirect_path: "/callback",
+            persist_client: false,
+        })
+
+        // 3. Auto without server CIMD support falls back to DCR.
+        assert select_client_registration(server_url, McpOAuthSettings {}, no_cimd_caps, .None) == .Ok(.Dcr)
+
+        // 4. Auto with explicit clientName registers dynamically with DCR.
+        assert select_client_registration(
+            server_url,
+            McpOAuthSettings { client_name: .Some("Marrow Test") },
+            full_caps,
+            .None
+        ) == .Ok(.Dcr)
+
+        // 5. Auto keeps an existing registered DCR client.
+        let existing_dcr = McpOAuthClientInfo { client_id: "client-1" }
+        assert select_client_registration(
+            server_url,
+            McpOAuthSettings {},
+            full_caps,
+            .Some(existing_dcr.clone())
+        ) == .Ok(.Existing { client_id: "client-1" })
+
+        // 6. Without iss parameter, uses per-server SHA-256[0..9] base64url document and callback path.
+        let .Ok(cid) = try compute_mcp_server_cimd_id(server_url) else { assert false; return }
+        assert cid.len() == 12u64
+        assert !cid.contains("=") && !cid.contains("+") && !cid.contains("/")
+        let .Ok(per_srv) = select_client_registration(
+            server_url,
+            McpOAuthSettings { client_registration: .Cimd },
+            no_iss_caps,
+            .None
+        ) else { assert false; return }
+        assert per_srv == .Cimd {
+            client_id: "https://pi.dev/oauth/$cid/client.json",
+            redirect_path: "/callback/$cid",
+            persist_client: false,
+        }
+
+        // 7. Switching to explicit CIMD drops stored DCR clientInformation and its tokens.
+        let stored_rec = McpOAuthServerRecord {
+            server_key: "test",
+            server_url: server_url.clone(),
+            client_information: .Some(existing_dcr),
+            tokens: .Some(McpOAuthTokens { access_token: "dcr-access" }),
+        }
+        let cleared = prepare_record_for_client_selection(stored_rec, per_srv)
+        assert cleared.client_information.is_none()
+        assert cleared.tokens.is_none()
+
+        // 8. Redirect URI validation rejects shared callback path (both live callback and pasted URL).
+        let expected_cb = "http://127.0.0.1:41234/callback/$cid"
+        assert validate_redirect_uri(expected_cb, "http://127.0.0.1:41234/callback/$cid?code=ok", false).is_ok()
+        assert match validate_redirect_uri(expected_cb, "http://127.0.0.1:41234/callback?code=mix", false) {
+            .Err(.RedirectUriMismatch { detail }) => detail.contains("arrived on another redirect URI")
+            _ => false
+        }
+        assert match validate_redirect_uri(expected_cb, "http://127.0.0.1:41234/callback?code=mix", true) {
+            .Err(.RedirectUriMismatch { detail }) => detail.contains("does not match this sign-in's redirect URI")
+            _ => false
+        }
+
+        // 9. Explicit CIMD fails instead of registering when server lacks CIMD support.
+        assert match select_client_registration(
+            server_url,
+            McpOAuthSettings { client_registration: .Cimd },
+            no_cimd_caps,
+            .None
+        ) {
+            .Err(.CimdUnsupported { detail }) => detail.contains("does not support Client ID Metadata Documents")
+            _ => false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// package-manager.test.ts (remaining GAP-OPEN cases)
+// ---------------------------------------------------------------------------
+
+test "parity(extensions): [package-manager.test.ts] respects nested .gitignore in skill dirs and stops recursion at SKILL.md" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pm_skill_gi") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let root = tmp.path()
+        let agent_dir = "$root/agent"
+        let pkg = "$root/skill-pkg"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg/skills/outer/nested")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg/skills/ignored-skill")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg/skills/group/keep-me")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg/skills/group/skip-me")).is_ok()
+        assert (try std.sys.Fs.write("$pkg/skills/.gitignore", std.bytes.of_str("ignored-skill/\ngroup/skip-me/\n"))).is_ok()
+        // Outer contains SKILL.md so recursion MUST stop and NOT emit outer/nested/SKILL.md.
+        assert (try std.sys.Fs.write("$pkg/skills/outer/SKILL.md", std.bytes.of_str("---\nname: outer\ndescription: outer\n---\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg/skills/outer/nested/SKILL.md", std.bytes.of_str("---\nname: nested\ndescription: nested\n---\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg/skills/ignored-skill/SKILL.md", std.bytes.of_str("---\nname: ig\ndescription: ig\n---\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg/skills/group/keep-me/SKILL.md", std.bytes.of_str("---\nname: keep\ndescription: keep\n---\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg/skills/group/skip-me/SKILL.md", std.bytes.of_str("---\nname: skip\ndescription: skip\n---\n"))).is_ok()
+        assert (try std.sys.Fs.write("$agent_dir/settings.json", std.bytes.of_str("{\"packages\":[\"$pkg\"]}\n"))).is_ok()
+
+        let res = discover_package_resources(agent_dir, root, false)
+        assert res.skills.len() == 2u64
+        assert res.skills[0].ends_with("/group/keep-me/SKILL.md")
+        assert res.skills[1].ends_with("/outer/SKILL.md")
+    }
+}
+
+test "parity(extensions): [package-manager.test.ts] supports pi manifest object filters, changelog-only auto-discovery, and multi-file subdirs" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pm_manifest_r3") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let root = tmp.path()
+        let agent_dir = "$root/agent"
+        let pkg_a = "$root/pkg-changelog-only"
+        let pkg_b = "$root/pkg-filtered"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+
+        // Package with pi.changelogPath only must still auto-discover convention directories.
+        assert (try std.sys.Fs.make_dir_all("$pkg_a/extensions/sub-with-index")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg_a/extensions/sub-no-index")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg_a/themes")).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/package.json", std.bytes.of_str("{\"name\":\"a\",\"pi\":{\"changelogPath\":\"./CHANGES.md\"}}\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/CHANGES.md", std.bytes.of_str("# Changes\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/extensions/top.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/extensions/sub-with-index/index.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/extensions/sub-with-index/helper.ts", std.bytes.of_str("export const h = 1"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/extensions/sub-no-index/helper.ts", std.bytes.of_str("export const h = 2"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_a/themes/dark.json", std.bytes.of_str("{}\n"))).is_ok()
+
+        // Package with explicit manifest arrays + package filter object disabling themes with [].
+        assert (try std.sys.Fs.make_dir_all("$pkg_b/ext")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg_b/prompts")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg_b/themes")).is_ok()
+        assert (try std.sys.Fs.write("$pkg_b/package.json", std.bytes.of_str("{\"name\":\"b\",\"pi\":{\"extensions\":[\"ext/*.ts\",\"!ext/skip.ts\"],\"prompts\":[\"prompts/*.md\"],\"themes\":[\"themes/*.json\"]}}\n"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_b/ext/keep.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_b/ext/skip.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_b/prompts/p1.md", std.bytes.of_str("prompt"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg_b/themes/t1.json", std.bytes.of_str("{}"))).is_ok()
+
+        assert (try std.sys.Fs.write(
+            "$agent_dir/settings.json",
+            std.bytes.of_str("{\"packages\":[\"$pkg_a\",{\"source\":\"$pkg_b\",\"themes\":[]}]}\n")
+        )).is_ok()
+
+        let res = discover_package_resources(agent_dir, root, false)
+        assert res.extensions.len() == 3u64
+        assert res.extensions[0].ends_with("/sub-with-index/index.ts")
+        assert res.extensions[1].ends_with("/top.ts")
+        assert res.extensions[2].ends_with("/ext/keep.ts")
+        assert res.prompts.len() == 1u64 && res.prompts[0].ends_with("/prompts/p1.md")
+        // pkg_b themes disabled via [], only pkg_a theme remains.
+        assert res.themes.len() == 1u64 && res.themes[0].ends_with("/themes/dark.json")
+    }
+}
+
+test "parity(extensions): [package-manager.test.ts] skips pinned npm updates and handles newer installed versions" {
+    assert parse_package_source("npm:@scope/pkg@1.2.3").pinned
+    assert parse_package_source("npm:foo@2.0.0").pinned
+    assert !parse_package_source("npm:foo@^1.2.3").pinned
+    assert !parse_package_source("npm:foo@latest").pinned
+    assert !parse_package_source("npm:@scope/pkg").pinned
+    assert parse_package_source("git:github.com/user/repo@v1.0.0").pinned
+    assert !parse_package_source("https://github.com/user/repo.git").pinned
+
+    assert compare_npm_versions("1.2.3", "1.2.3") == .Some(.Equal)
+    assert compare_npm_versions("2.0.0", "1.9.9") == .Some(.Greater)
+    assert compare_npm_versions("1.2.0", "1.10.0") == .Some(.Less)
+    assert should_skip_npm_update("npm:foo@1.0.0", "1.0.0", "2.0.0")
+    assert should_skip_npm_update("npm:foo", "1.2.3", "1.2.3")
+    assert should_skip_npm_update("npm:foo", "2.0.0", "1.9.0")
+    assert !should_skip_npm_update("npm:foo", "1.0.0", "1.2.0")
+
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pm_skip_pin") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let root = tmp.path()
+        let agent_dir = "$root/agent"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.write(
+            "$agent_dir/settings.json",
+            std.bytes.of_str("{\"packages\":[\"npm:pinned-pkg@1.2.3\",\"git:github.com/org/repo@deadbeef\"]}\n")
+        )).is_ok()
+        let .Ok(res) = update_packages(
+            .None,
+            agent_dir,
+            root,
+            PackageUpdateOptions { offline: false, include_project: false }
+        ) else { assert false; return }
+        assert res.ok
+        assert !res.changed
+        assert res.updated.is_empty()
+    }
+}
+
+test "parity(extensions): [package-manager.test.ts] supports scoped enable/disable deltas and symlinked local packages" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pm_scoped_toggle") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let root = tmp.path()
+        let agent_dir = "$root/agent"
+        let work_dir = "$root/work"
+        let pkg = "$root/real-pkg"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$work_dir/.pi")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$pkg/extensions")).is_ok()
+        assert (try std.sys.Fs.write("$pkg/extensions/a.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+        assert (try std.sys.Fs.write("$pkg/extensions/b.ts", std.bytes.of_str("export default function() {}"))).is_ok()
+
+        assert (try std.sys.Fs.write("$agent_dir/settings.json", std.bytes.of_str("{\"packages\":[\"$pkg\"]}\n"))).is_ok()
+        assert (try std.sys.Fs.write(
+            "$work_dir/.pi/settings.json",
+            std.bytes.of_str("{\"packages\":[{\"source\":\"$pkg\",\"autoload\":false,\"extensions\":[\"-extensions/a.ts\"]}]}\n")
+        )).is_ok()
+
+        let scoped = discover_package_resources_with_scope(agent_dir, work_dir, true)
+        assert scoped.extensions.len() == 2u64
+        let saw_a_disabled = false
+        let saw_b_enabled = false
+        for item in scoped.extensions {
+            if item.path.ends_with("/a.ts") {
+                saw_a_disabled = !item.enabled && item.scope == "project"
+            } else if item.path.ends_with("/b.ts") {
+                saw_b_enabled = item.enabled && item.scope == "user"
+            }
+        }
+        assert saw_a_disabled && saw_b_enabled
+
+        let active = discover_package_resources(agent_dir, work_dir, true)
+        assert active.extensions.len() == 1u64
+        assert active.extensions[0].ends_with("/b.ts")
+
+        // Removing a local package cleans settings.json while preserving the user's directory.
+        let .Ok(rm) = remove_package(pkg, .Global, agent_dir, work_dir) else { assert false; return }
+        assert rm.ok && rm.changed
+        assert (try std.sys.Fs.exists("$pkg/extensions/a.ts")).ok() ?? false
+        assert list_packages(agent_dir, work_dir, false).is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// extensions-runner.test.ts (remaining GAP-OPEN cases)
+// ---------------------------------------------------------------------------
+
+test "parity(extensions): [extensions-runner.test.ts] blocks rebound/shared reserved keys and warns on non-reserved multi-key" {
+    let kbs: Vec<ExtKeybindingEntry> = [
+        ExtKeybindingEntry { action: "app.interrupt", keys: ["ctrl+x"], reserved: true },
+        ExtKeybindingEntry { action: "app.model.cycleForward", keys: ["ctrl+p"], reserved: true },
+        ExtKeybindingEntry { action: "app.tools.expand", keys: ["ctrl+p"], reserved: false },
+        ExtKeybindingEntry { action: "app.clipboard.pasteImage", keys: ["alt+i", "ctrl+y"], reserved: false },
+    ]
+    let scs: Vec<ExtShortcutInfo> = [
+        ExtShortcutInfo { key: "ctrl+x", description: "rebound reserved", extension_path: "a.ts" },
+        ExtShortcutInfo { key: "ctrl+p", description: "shared reserved + non-reserved", extension_path: "a.ts" },
+        ExtShortcutInfo { key: "ctrl+y", description: "multi-key non-reserved", extension_path: "a.ts" },
+    ]
+    let res = resolve_extension_shortcuts(scs, kbs)
+    assert res.shortcuts.len() == 1u64
+    assert res.shortcuts[0].key == "ctrl+y"
+    let saw_conflict = false
+    let saw_override = false
+    for w in res.warnings {
+        if w.contains("conflicts with built-in") { saw_conflict = true }
+        if w.contains("overrides built-in shortcut for app.clipboard.pasteImage") { saw_override = true }
+    }
+    assert saw_conflict && saw_override
+}
+
+test "parity(extensions): [extensions-runner.test.ts] renderer lookup, unsubscribe safety, and tool_call/tool_result chaining" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("parity_runner_r3") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+
+        let ext1 = r#"
+export default function(pi: any) {
+  pi.registerMessageRenderer("my-type", () => null);
+  pi.registerEntryRenderer("my-entry", () => null);
+  pi.registerToolRenderer((_name: string, next: any) => next());
+  pi.registerMarkdownTransformer((md: string) => md + " one");
+  pi.on("tool_result", async (ev: any) => ({
+    content: [...ev.content, { type: "text", text: "ext1" }],
+    details: { source: "ext1" },
+  }));
+  pi.on("tool_call", async (ev: any) => {
+    if (ev.toolName === "danger") return { block: true, reason: "denied" };
+  });
+  pi.on("before_provider_headers", (ev: any) => {
+    ev.headers["X-Turn"] = "3";
+    throw new Error("header boom");
+  });
+  pi.on("project_trust", () => ({ trusted: "undecided", remember: true }));
+  pi.on("user_bash", async (ev: any) => {
+    if (ev.command === "bad") return { result: null };
+    if (ev.command === "ok") return { result: { output: "handled", exitCode: 0, cancelled: false, truncated: false } };
+  });
+  // Unsubscribe duplicate registrations independently & nested dispatch list isolation.
+  const log: string[] = [];
+  const shared = () => { log.push("shared"); };
+  const u1 = pi.on("sub_test", shared);
+  const uB = pi.on("sub_test", () => { log.push("B"); });
+  const u2 = pi.on("sub_test", shared);
+  u2();
+  u2();
+  pi.registerCommand("sub-run", {
+    handler: async (_a: string, ctx: any) => ctx.ui.notify(log.join(","), "info"),
+  });
+  pi.registerCommand("sub-drop", {
+    handler: async () => { u1(); uB(); },
+  });
+}
+"#
+        let ext2 = r#"
+export default function(pi: any) {
+  pi.registerMarkdownTransformer((md: string) => md + " two");
+  pi.on("tool_result", async (ev: any) => ({
+    content: [...ev.content, { type: "text", text: "ext2" }],
+    isError: true,
+  }));
+  pi.on("before_provider_headers", (ev: any) => {
+    ev.headers["X-Good"] = "yes";
+  });
+  pi.on("project_trust", () => ({ trusted: "no", remember: true }));
+}
+"#
+        let p1 = "$dir/01_one.ts"
+        let p2 = "$dir/02_two.ts"
+        assert (try std.sys.Fs.write(p1, std.bytes.of_str(ext1))).is_ok()
+        assert (try std.sys.Fs.write(p2, std.bytes.of_str(ext2))).is_ok()
+
+        let .Ok(host) = try ExtensionHost.start(dir) else { assert false; return }
+        let .Ok(loaded) = try host.load([p1, p2], dir, "$dir/agent", ExtCallOptions { cwd: dir.clone(), has_ui: true, mode: "tui" }) else {
+            host.shutdown()
+            assert false
+            return
+        }
+        assert loaded.errors.is_empty()
+
+        let .Ok(rend) = try host.get_renderers() else { host.shutdown(); assert false; return }
+        assert rend.message_renderers == ["my-type"]
+        assert rend.entry_renderers == ["my-entry"]
+        assert rend.tool_renderer_count == 1u64
+        assert rend.markdown_transformer_count == 2u64
+
+        let opts = ExtCallOptions { cwd: dir.clone(), has_ui: true, mode: "tui" }
+
+        // tool_result chaining preserves previous modifications on partial patches.
+        let .Ok(tr) = try host.emit_event(
+            "tool_result",
+            r#"{"toolName":"my_tool","content":[{"type":"text","text":"base"}],"details":{"initial":true},"isError":false}"#,
+            opts
+        ) else { host.shutdown(); assert false; return }
+        assert tr.payload_json.contains("ext1")
+        assert tr.payload_json.contains("ext2")
+        assert tr.payload_json.contains("\"source\":\"ext1\"")
+        assert tr.payload_json.contains("\"isError\":true")
+
+        // tool_call blocking.
+        let .Ok(tc) = try host.emit_event("tool_call", r#"{"toolName":"danger"}"#, opts) else { host.shutdown(); assert false; return }
+        assert tc.blocked && tc.reason == "denied"
+
+        // before_provider_headers isolates throwing handler and applies second handler.
+        let .Ok(hdr) = try host.emit_event("before_provider_headers", r#"{"headers":{"User-Agent":"marrow"}}"#, opts) else {
+            host.shutdown()
+            assert false
+            return
+        }
+        assert hdr.errors.len() == 1u64 && hdr.errors[0].error.contains("header boom")
+        assert hdr.payload_json.contains("\"X-Turn\":\"3\"")
+        assert hdr.payload_json.contains("\"X-Good\":\"yes\"")
+
+        // project_trust skips undecided and returns first yes/no decision.
+        let .Ok(pt) = try host.emit_event("project_trust", "{}", opts) else { host.shutdown(); assert false; return }
+        assert pt.action == "handled" && pt.payload_json.contains("\"trusted\":\"no\"")
+
+        // user_bash fails closed on invalid result and accepts valid result.
+        let .Ok(ub_bad) = try host.emit_event("user_bash", r#"{"command":"bad","excludeFromContext":false}"#, opts) else {
+            host.shutdown()
+            assert false
+            return
+        }
+        assert ub_bad.blocked && ub_bad.reason.contains("Invalid user_bash handler result")
+        let .Ok(ub_ok) = try host.emit_event("user_bash", r#"{"command":"ok","excludeFromContext":false}"#, opts) else {
+            host.shutdown()
+            assert false
+            return
+        }
+        assert !ub_ok.blocked && ub_ok.action == "handled"
+
+        // Duplicate unsubscribe safety.
+        assert (try host.emit_event("sub_test", "{}", opts)).is_ok()
+        let .Ok(c_log) = try host.exec_command("sub-run", "", opts) else { host.shutdown(); assert false; return }
+        assert c_log.notifications.len() == 1u64 && c_log.notifications[0].message == "shared,B"
+        assert (try host.exec_command("sub-drop", "", opts)).is_ok()
+        assert (try host.query_has_event_handlers("sub_test")) == .Ok(false)
+        assert (try host.emit_event("sub_test", "{}", opts)).is_ok()
+        let .Ok(c_log2) = try host.exec_command("sub-run", "", opts) else { host.shutdown(); assert false; return }
+        assert c_log2.notifications.len() == 1u64 && c_log2.notifications[0].message == "shared,B"
+
+        host.shutdown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// llama-extension.test.ts (remaining GAP-OPEN cases)
+// ---------------------------------------------------------------------------
+
+test "parity(extensions): [llama-extension.test.ts] persists and restores catalog cache with metadata retention" {
+    let catalog: Vec<LlamaModelInfo> = [
+        LlamaModelInfo { id: "qwen", status_value: "loaded", source: .Some("preset"), meta_n_ctx: .Some(65536u64) },
+        LlamaModelInfo { id: "kev", status_value: "sleeping", output_modalities: ["decisions"], meta_n_ctx: .Some(8192u64) },
+    ]
+    let think_map = Map.new<str, LlamaThinking>()
+    think_map.insert("qwen", LlamaThinking {
+        reasoning: true,
+        thinking_format: .Some("chat-template"),
+        uses_effort_kwargs: true,
+        has_level_map: true,
+        level_low: .Some("low"),
+        level_medium: .Some("medium"),
+        level_xhigh: .Some("xhigh"),
+    })
+    let .Ok((chat, cls)) = try build_llama_provider_models(
+        catalog,
+        "http://127.0.0.1:9931",
+        false,
+        Map.new<str, u64>(),
+        think_map
+    ) else { assert false; return }
+
+    let cache_json = serialize_llama_catalog_cache(chat, cls)
+    let .Ok(restored) = restore_llama_catalog_cache(cache_json) else { assert false; return }
+    assert restored.chat_models.len() == 1u64
+    assert restored.chat_models[0].id == "qwen"
+    assert restored.chat_models[0].context_window == 65536u64
+    assert restored.chat_models[0].thinking.level_xhigh == .Some("xhigh")
+    assert restored.classifiers.len() == 2u64
+
+    // Unloaded autoload preset retains cached context_window and thinking, overridden by --ctx-size.
+    let (cached_ctx, cached_think) = extract_llama_cached_metadata(restored)
+    let unloaded: Vec<LlamaModelInfo> = [
+        LlamaModelInfo { id: "qwen", status_value: "unloaded", source: .Some("preset"), context_length: .Some(128000u64) },
+    ]
+    let .Ok((u_chat, _)) = try build_llama_provider_models(unloaded, "http://127.0.0.1:9931", true, cached_ctx, cached_think) else {
+        assert false
+        return
+    }
+    assert u_chat[0].context_window == 65536u64
+    assert u_chat[0].thinking.reasoning
+
+    let overridden: Vec<LlamaModelInfo> = [
+        LlamaModelInfo {
+            id: "qwen",
+            status_value: "unloaded",
+            source: .Some("preset"),
+            status_args: ["llama-server", "--ctx-size", "32768"],
+            context_length: .Some(128000u64),
+        },
+    ]
+    let .Ok((o_chat, _)) = try build_llama_provider_models(overridden, "http://127.0.0.1:9931", true, cached_ctx, cached_think) else {
+        assert false
+        return
+    }
+    assert o_chat[0].context_window == 32768u64
+}
+
+test "parity(extensions): [llama-extension.test.ts] tracks SSE load/download wait progression and dormant auth" {
+    let sse_load = std.text.join([
+        "data: {\"model\":\"test-model\",\"event\":\"status_change\",\"data\":{\"status\":\"loading\",\"progress\":{\"stages\":[\"text_model\",\"mmproj_model\"],\"current\":\"text_model\",\"value\":0.5}}}",
+        "data: {\"model\":\"other\",\"event\":\"status_change\",\"data\":{\"status\":\"failed\"}}",
+        "data: {\"model\":\"test-model\",\"event\":\"status_change\",\"data\":{\"status\":\"loaded\"}}",
+    ], "\n")
+    let (status, progs, _) = parse_llama_sse_stream_progress(sse_load, "test-model")
+    assert status == .Some("loaded")
+    assert progs.len() == 1u64
+    assert progs[0].message == "Loading text model"
+    assert progs[0].ratio == .Some(0.25)
+
+    let sse_dl = std.text.join([
+        "data: {\"model\":\"owner/repo:Q4_K_M\",\"event\":\"download_progress\",\"data\":{\"progress\":{\"https://example/m.gguf\":{\"done\":512,\"total\":1024}}}}",
+        "data: {\"model\":\"owner/repo:Q4_K_M\",\"event\":\"download_finished\",\"data\":{}}",
+    ], "\n")
+    let (_, dl_progs, dl_done) = parse_llama_sse_stream_progress(sse_dl, "owner/repo:Q4_K_M")
+    assert dl_done
+    assert dl_progs.len() == 1u64
+    assert dl_progs[0].detail == .Some("512 B / 1.00 KiB")
+
+    // Dormant until configured; accepts LLAMA_BASE_URL ending in /v1.
+    assert resolve_llama_auth_config(.None, .None, .None, .None) == .Ok(.None)
+    let .Ok(.Some(env_auth)) = resolve_llama_auth_config(.None, .None, .Some("http://127.0.0.1:9931/v1"), .Some("env-secret")) else {
+        assert false
+        return
+    }
+    assert env_auth.api_key == "env-secret"
+    assert env_auth.base_url == "http://127.0.0.1:9931/v1"
+    assert env_auth.management_url == "http://127.0.0.1:9931"
+    assert env_auth.source == "LLAMA_BASE_URL"
+}
+
+// ---------------------------------------------------------------------------
+// subagent-extension.test.ts (remaining GAP-OPEN cases)
+// ---------------------------------------------------------------------------
+
+test "parity(extensions): [subagent-extension.test.ts] detects zero-exit model errors and classifies child outcomes" {
+    let jsonl = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider quota exceeded"}}"#
+    assert detect_subagent_zero_exit_model_error(jsonl) == .Some("provider quota exceeded")
+
+    let model_err = finalize_subagent_child_result("worker", "run", .Some(0i64), .None, "partial", "", jsonl, false)
+    assert model_err.status == .Failed
+    assert model_err.error_message == .Some("provider quota exceeded")
+    assert is_subagent_result_error([model_err.clone()])
+    assert format_subagent_rendered_summary(.Chain, [model_err], false).contains("0/1 steps")
+
+    let sig_err = finalize_subagent_child_result("worker", "kill", .None, .Some("SIGTERM"), "", "", "", false)
+    assert sig_err.status == .Failed
+    assert sig_err.termination_signal == .Some("SIGTERM")
+
+    let ok_child = finalize_subagent_child_result("worker", "ok", .Some(0i64), .None, "done", "", "", false)
+    assert ok_child.status == .Completed
+    assert !is_subagent_result_error([ok_child])
+}
+
+test "parity(extensions): [subagent-extension.test.ts] formats parallel evidence, pre-aborted batches, and virtual entry fallback" {
+    let tasks: Vec<SubagentTaskSpec> = [
+        SubagentTaskSpec { agent: "w1", task: "1" },
+        SubagentTaskSpec { agent: "w2", task: "2" },
+        SubagentTaskSpec { agent: "w3", task: "3" },
+    ]
+    let aborted = new_aborted_subagent_results(tasks)
+    assert aborted.len() == 3u64
+    assert is_subagent_result_error(aborted)
+    for r in aborted {
+        assert r.status == .Aborted
+        assert r.assistant_text.is_empty()
+    }
+    let ab_summary = format_subagent_rendered_summary(.Parallel, aborted, false)
+    assert ab_summary.contains("parallel 0/3 completed")
+    assert ab_summary.contains("aborted")
+
+    let mixed: Vec<SubagentSingleResult> = [
+        SubagentSingleResult { agent: "a", task: "t1", status: .Running },
+        SubagentSingleResult { agent: "b", task: "t2", status: .Pending },
+        SubagentSingleResult {
+            agent: "c",
+            task: "t3",
+            status: .Failed,
+            error_message: .Some("provider evidence"),
+            stderr: "stderr evidence",
+            assistant_text: "assistant evidence",
+        },
+        SubagentSingleResult { agent: "d", task: "t4", status: .Completed, assistant_text: "all good" },
+    ]
+    let expanded = format_subagent_rendered_summary(.Parallel, mixed, true)
+    assert expanded.contains("parallel 1/4 completed")
+    assert expanded.contains("[a] running")
+    assert expanded.contains("[b] pending")
+    assert expanded.contains("provider evidence")
+    assert expanded.contains("stderr evidence")
+    assert expanded.contains("assistant evidence")
+    assert expanded.contains("all good")
+
+    let (cmd_virt, args_virt) = build_subagent_spawn_invocation("B:/~BUN/root/pi.exe", ["--mode", "json"])
+    assert cmd_virt == "pi"
+    assert !args_virt.contains("B:/~BUN/root/pi.exe")
+    let (cmd_real, args_real) = build_subagent_spawn_invocation("/tmp/subagent-child.mjs", ["--mode", "json"])
+    assert cmd_real == "node"
+    assert args_real[0] == "/tmp/subagent-child.mjs"
+}
