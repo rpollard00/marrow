@@ -266,11 +266,11 @@ EOF
         local out_dir="$1"
         ensure_generated_assets
         echo "[release] Building mito (${MITO_ENTRY}, v${VERSION})..."
-        blood build "$MITO_ENTRY" -o "${out_dir}/mito"
+        blood build --release "$MITO_ENTRY" -o "${out_dir}/mito"
         echo "[release] Building ribod (${RIBOD_ENTRY}, v${VERSION})..."
-        blood build "$RIBOD_ENTRY" -o "${out_dir}/ribod"
+        blood build --release "$RIBOD_ENTRY" -o "${out_dir}/ribod"
         echo "[release] Building ribo (${RIBO_ENTRY}, v${VERSION})..."
-        blood build "$RIBO_ENTRY" -o "${out_dir}/ribo"
+        blood build --release "$RIBO_ENTRY" -o "${out_dir}/ribo"
         chmod 0755 "${out_dir}/mito" "${out_dir}/ribod" "${out_dir}/ribo"
     }
 
@@ -287,9 +287,9 @@ EOF
             "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
                 [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
                 [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
-                blood build '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
-                blood build '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
-                blood build '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
+                blood build --release '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
+                blood build --release '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
+                blood build --release '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
                 chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'"
             if [ "$COPY_BACK" -eq 1 ]; then
                 cp "${WORKSPACE_BIN_STAGE}/mito" "${WORKSPACE_BIN_STAGE}/ribod" "${WORKSPACE_BIN_STAGE}/ribo" "${BIN_STAGE}/"
