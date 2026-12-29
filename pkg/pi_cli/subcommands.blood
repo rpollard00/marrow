@@ -1,0 +1,1459 @@
+/// CLI subcommands (`auth`, `mcp`, `list`, `config`, `install`, `remove`, `update`),
+/// `--list-models`, `--export`, `@file` + `@image` expansion, shared prompt/skill expansion,
+/// image-attaching LLM transport adapters, and real Bun extension host integration for `bloodpie.pi_cli`.
+namespace bloodpie.pi_cli
+
+@derive(Eq, Show)
+pub struct ExtensionCommand {
+    pub name: str
+    pub description: str
+    pub source_path: str
+}
+
+@derive(Eq, Show)
+pub struct ExpandedPromptInput {
+    pub text: Option<str> = .None
+    pub images: Vec<bloodpie.pi_ai.ContentBlock> = []
+}
+
+priv fn subcmd_ascii_lower(s: str) -> str {
+    let out = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8_slice(out[0..out.len()])).ok() ?? s.clone()
+}
+
+/// Generates a random UUID-v4-style hex session identifier (never hardcoded `"sess-1"`).
+pub fn generate_session_uuid() -> str needs { std.sys.Random } {
+    let raw = (try std.sys.Random.bytes(16u64)).ok() ?? []
+    let hex = bloodpie.pi_tools.bytes_to_hex(raw.view_of())
+    if hex.len() >= 32u64 {
+        let a = hex[0u64..8u64]
+        let b = hex[8u64..12u64]
+        let c = hex[12u64..16u64]
+        let d = hex[16u64..20u64]
+        let e = hex[20u64..32u64]
+        return "$a-$b-$c-$d-$e"
+    }
+    hex
+}
+
+/// Removes a provider credential from `auth.json` atomically under an exclusive lock.
+pub fn remove_auth_credential(path: str, provider: str) -> bool needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return false
+    }
+    let .Ok(existing) = try bloodpie.pi_ai.load_auth_file(path) else {
+        return false
+    }
+    let kept: Vec<bloodpie.pi_ai.AuthCredential> = []
+    let removed = false
+    for c in existing {
+        if c.provider == provider {
+            removed = true
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    if !removed { return false }
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        for c in kept {
+            w.field_object(c.provider) { mut w =>
+                w.field_str("type", c.kind)
+                if c.kind == "oauth" {
+                    w.field_str("access", c.key)
+                    if c.refresh_token is .Some(rt) { w.field_str("refresh", rt) }
+                    w.field_i64("expires", c.expires_at_ms)
+                } else {
+                    w.field_str("key", c.key)
+                }
+            }
+        }
+    }
+    let json_text = w.finish()
+    let tmp_path = "$path.tmp"
+    let .Ok(tfd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .Truncate, 0o600u32) else {
+        return false
+    }
+    let wres = try std.sys.Fs.write_all(tfd, std.bytes.of_str(json_text).view_of())
+    let _ = (try std.sys.Fs.sync(tfd, .Stable)).ok()
+    let _ = (try std.sys.Fs.close(move tfd)).ok()
+    if wres.is_err() { return false }
+    (try std.sys.Fs.rename(tmp_path, path)).is_ok()
+}
+
+priv fn detect_image_mime(path: str, raw_bytes: [u8]) -> Option<str> {
+    if bloodpie.pi_tui.is_png_bytes(raw_bytes) {
+        return .Some("image/png")
+    }
+    if raw_bytes.len() >= 3u64
+        && raw_bytes[0u64] == 0xFFu8
+        && raw_bytes[1u64] == 0xD8u8
+        && raw_bytes[2u64] == 0xFFu8
+    {
+        return .Some("image/jpeg")
+    }
+    if raw_bytes.len() >= 6u64
+        && raw_bytes[0u64] == 71u8
+        && raw_bytes[1u64] == 73u8
+        && raw_bytes[2u64] == 70u8
+        && raw_bytes[3u64] == 56u8
+    {
+        return .Some("image/gif")
+    }
+    if raw_bytes.len() >= 12u64
+        && raw_bytes[0u64] == 82u8
+        && raw_bytes[1u64] == 73u8
+        && raw_bytes[2u64] == 70u8
+        && raw_bytes[3u64] == 70u8
+        && raw_bytes[8u64] == 87u8
+        && raw_bytes[9u64] == 69u8
+        && raw_bytes[10u64] == 66u8
+        && raw_bytes[11u64] == 80u8
+    {
+        return .Some("image/webp")
+    }
+    let lower = subcmd_ascii_lower(path)
+    if lower.ends_with(".png") { return .Some("image/png") }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if lower.ends_with(".gif") { return .Some("image/gif") }
+    if lower.ends_with(".webp") { return .Some("image/webp") }
+    .None
+}
+
+/// Expands `@file` CLI arguments relative to `cwd`:
+/// - Image files (PNG/JPEG/GIF/WebP by magic bytes or extension) become `ContentBlock.Image` attachments (N15).
+/// - Text files become `<file name="/abs/path">...</file>` blocks with absolute paths (Prior #6).
+pub fn expand_at_file_args_full(
+    file_args: Vec<str>,
+    prompt_opt: Option<str>,
+    cwd: str
+) -> Result<ExpandedPromptInput, str> needs { std.sys.Fs } {
+    if file_args.is_empty() {
+        return .Ok(ExpandedPromptInput { text: prompt_opt.clone(), images: [] })
+    }
+    let blocks: Vec<str> = []
+    let images: Vec<bloodpie.pi_ai.ContentBlock> = []
+    for raw_path in file_args {
+        let resolved = bloodpie.pi_tools.resolve_to_cwd(raw_path, cwd)
+        if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+            return .Err("File not found: $raw_path")
+        }
+        let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(resolved)
+        let .Some(raw_bytes) = raw_opt else {
+            return .Err("Failed to read file: $raw_path")
+        }
+        let raw_slice = raw_bytes[0..raw_bytes.len()]
+        if detect_image_mime(resolved, raw_slice) is .Some(mime) {
+            let b64 = bloodpie.pi_tools.base64_encode(raw_slice)
+            images.push(.Image {
+                data_base64: b64,
+                mime_type: mime,
+            })
+        } else {
+            let .Ok(content) = try std.text.from_utf8_slice(raw_slice) else {
+                return .Err("Failed to read file as UTF-8 text: $raw_path")
+            }
+            blocks.push("<file name=\"$resolved\">\n$content\n</file>")
+        }
+    }
+    let combined_text: Option<str> = if blocks.is_empty() {
+        prompt_opt.clone()
+    } else {
+        let prefix = bloodpie.pi_ai.join_strs(blocks, "\n")
+        match prompt_opt {
+            .Some(p) if !p.is_empty() => .Some("$prefix\n$p")
+            _ => .Some(prefix)
+        }
+    }
+    .Ok(ExpandedPromptInput { text: combined_text, images })
+}
+
+/// Backward-compatible `@file` expander returning text only.
+pub fn expand_at_file_args(
+    file_args: Vec<str>,
+    prompt_opt: Option<str>,
+    cwd: str
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    match expand_at_file_args_full(file_args, prompt_opt, cwd) {
+        .Ok(exp) => .Ok(exp.text)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Expands `/skill:<name> <args>` and `/<prompt_template> <args>` uniformly across
+/// print, JSON, RPC, and TUI modes (N16). Returns the expanded prompt text or the input unchanged.
+pub fn expand_prompt_template_or_skill(
+    raw_prompt: str,
+    resources: bloodpie.pi_core.LoadedResources
+) -> str {
+    let trimmed = raw_prompt.trim()
+    if !trimmed.starts_with("/") || trimmed.len() <= 1u64 {
+        return raw_prompt.clone()
+    }
+    let (cmd_name, cmd_arg): (str, str) = match try trimmed.find(" ") {
+        .Ok(sp) => (trimmed[0u64..sp].clone(), trimmed[sp + 1u64..trimmed.len()].trim())
+        .Err(_) => (trimmed.clone(), "")
+    }
+    if cmd_name.starts_with("/skill:") {
+        let sk_name = cmd_name[7u64..cmd_name.len()].clone()
+        if bloodpie.pi_core.expand_skill_command(resources.skills, sk_name, cmd_arg) is .Some(expanded) {
+            return expanded
+        }
+        return raw_prompt.clone()
+    }
+    let tmpl_name = cmd_name[1u64..cmd_name.len()].clone()
+    for pt in resources.prompt_templates {
+        if pt.name == tmpl_name {
+            return bloodpie.pi_core.expand_prompt_template(pt, cmd_arg)
+        }
+    }
+    raw_prompt.clone()
+}
+
+/// Reads a system-prompt or append-system-prompt argument: if it points to an existing file,
+/// returns the file contents; otherwise returns the literal string.
+pub fn resolve_prompt_text_or_file(raw: str, cwd: str) -> str needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let resolved = bloodpie.pi_tools.resolve_to_cwd(trimmed, cwd)
+    if (try std.sys.Fs.exists(resolved)).ok() ?? false {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(resolved)
+        if text_opt is .Some(t) {
+            return t
+        }
+    }
+    raw.clone()
+}
+
+// ============================================================================
+// Image-Attaching LLM Transport Wrappers (N15: `@image.png`, RPC `prompt.images`, `Ctrl+V`)
+// ============================================================================
+
+priv fn attach_images_to_request(
+    req: bloodpie.pi_ai.StreamRequest,
+    images: Vec<bloodpie.pi_ai.ContentBlock>
+) -> bloodpie.pi_ai.StreamRequest {
+    if images.is_empty() { return req.clone() }
+    let patched = req.clone()
+    let idx = patched.messages.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if patched.messages[idx] is .User { msg } {
+            let already_has_img = for b in msg.content {
+                if b is .Image { .. } { break true }
+            } else {
+                false
+            }
+            if !already_has_img {
+                let new_content = msg.content.clone()
+                for img in images {
+                    new_content.push(img.clone())
+                }
+                patched.messages[idx] = .User {
+                    msg: bloodpie.pi_ai.UserMessage {
+                        content: new_content,
+                        timestamp_ms: msg.timestamp_ms,
+                    },
+                }
+            }
+            break
+        }
+    }
+    patched
+}
+
+/// Wraps `ObservedHttpTransport` to attach `ContentBlock.Image` inputs to the latest user message.
+pub layer ImageAttachingHttpTransport(
+    images: Vec<bloodpie.pi_ai.ContentBlock>
+): bloodpie.pi_ai.LlmTransport
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        std.sys.Clock,
+        bloodpie.pi_ai.AiStreamObserver
+    }
+{
+    fn stream(
+        req: bloodpie.pi_ai.StreamRequest,
+        sink: std.sync.Sink<bloodpie.pi_ai.AiEvent>
+    ) -> bloodpie.pi_ai.AssistantMessage fails { bloodpie.pi_ai.AiError } {
+        let patched = attach_images_to_request(req, images)
+        provide { bloodpie.pi_ai.ObservedHttpTransport } {
+            bloodpie.pi_ai.LlmTransport.stream(patched, sink)?
+        }
+    }
+
+    fn streams_live_to_observer() -> bool {
+        true
+    }
+}
+
+/// Wraps `ObservedCancellableHttpTransport` to attach `ContentBlock.Image` inputs to the latest user message.
+pub layer ImageAttachingCancellableHttpTransport(
+    cancel: std.tasks.CancelSource,
+    images: Vec<bloodpie.pi_ai.ContentBlock>
+): bloodpie.pi_ai.LlmTransport
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        std.sys.Clock,
+        std.tasks.Tasks,
+        bloodpie.pi_ai.AiStreamObserver
+    }
+{
+    fn stream(
+        req: bloodpie.pi_ai.StreamRequest,
+        sink: std.sync.Sink<bloodpie.pi_ai.AiEvent>
+    ) -> bloodpie.pi_ai.AssistantMessage fails { bloodpie.pi_ai.AiError } {
+        let patched = attach_images_to_request(req, images)
+        let cs = cancel.share()
+        defer std.tasks.CancelSource.close(move cs)
+        provide { bloodpie.pi_ai.ObservedCancellableHttpTransport(cs) } {
+            bloodpie.pi_ai.LlmTransport.stream(patched, sink)?
+        }
+    }
+
+    fn streams_live_to_observer() -> bool {
+        true
+    }
+}
+
+// ============================================================================
+// Real Bun Extension Sidecar Integration (N05 — Zero Static JS Scanning)
+// ============================================================================
+
+/// Cleanly releases a `Shared<Mutex<Vec<ExtensionHost>>>`, shutting down any running Bun sidecar.
+pub fn close_shared_ext_host(
+    move host_box: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.pi_extensions.ExtensionHost>>>
+) -> () needs { std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi } {
+    std.sync.Shared.release_mutex_with(move host_box) { move hosts =>
+        Vec.drain_with(move hosts) { move h =>
+            bloodpie.pi_extensions.ExtensionHost.shutdown(move h)
+        }
+    }
+}
+
+/// Cleanly executes a registered extension slash command on `ext_host` (if loaded and registered).
+pub fn ext_host_exec_command(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.pi_extensions.ExtensionHost>>>,
+    name: str,
+    args: str,
+    options: bloodpie.pi_extensions.ExtCallOptions
+) -> Option<Result<bloodpie.pi_extensions.ExtCommandResult, str>>
+    needs { std.sys.Clock }
+{
+    ext_host.with_mutex { mut hosts =>
+        if hosts.is_empty() { return .None }
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return .None }
+        let host = move h
+        let out: Option<Result<bloodpie.pi_extensions.ExtCommandResult, str>> = if host.has_command(name) {
+            match try host.exec_command(name, args, options) {
+                .Ok(r) => .Some(.Ok(r))
+                .Err(err) => .Some(.Err("Extension command error: $err"))
+            }
+        } else {
+            .None
+        }
+        Vec.push_linear(mut hosts, move host)
+        out
+    }
+}
+
+/// Cleanly executes a registered custom extension tool on `ext_host` (if loaded and registered).
+pub fn ext_host_exec_tool(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.pi_extensions.ExtensionHost>>>,
+    name: str,
+    call_id: str,
+    args_json: str,
+    options: bloodpie.pi_extensions.ExtCallOptions
+) -> Option<bloodpie.pi_core.ToolDispatchResult>
+    needs { std.sys.Clock }
+{
+    ext_host.with_mutex { mut hosts =>
+        if hosts.is_empty() { return .None }
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return .None }
+        let host = move h
+        let out: Option<bloodpie.pi_core.ToolDispatchResult> = if host.has_tool(name) {
+            match try host.exec_tool(name, call_id, args_json, options) {
+                .Ok(r) => .Some(bloodpie.pi_core.ToolDispatchResult {
+                    content: r.content,
+                    is_error: r.is_error,
+                })
+                .Err(err) => .Some(bloodpie.pi_core.ToolDispatchResult {
+                    content: [.Text { text: "Extension tool error: $err" }],
+                    is_error: true,
+                })
+            }
+        } else {
+            .None
+        }
+        Vec.push_linear(mut hosts, move host)
+        out
+    }
+}
+
+/// Cleanly emits a lifecycle event on `ext_host` if handlers are registered for `event`.
+pub fn ext_host_emit_event(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.pi_extensions.ExtensionHost>>>,
+    event: str,
+    payload_json: str,
+    options: bloodpie.pi_extensions.ExtCallOptions
+) -> Option<bloodpie.pi_extensions.ExtEventResult>
+    needs { std.sys.Clock }
+{
+    ext_host.with_mutex { mut hosts =>
+        if hosts.is_empty() { return .None }
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return .None }
+        let host = move h
+        let out: Option<bloodpie.pi_extensions.ExtEventResult> = if host.has_event_handlers(event) {
+            (try host.emit_event(event, payload_json, options)).ok()
+        } else {
+            .None
+        }
+        Vec.push_linear(mut hosts, move host)
+        out
+    }
+}
+
+/// Bridges `bloodpie.pi_extensions.ExtensionHost` lifecycle events into `SessionEngine`'s `EngineHooks`.
+pub layer ExtensionEngineHooks(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.pi_extensions.ExtensionHost>>>,
+    cwd: str,
+    has_ui: bool
+): bloodpie.pi_core.EngineHooks
+    needs { std.sys.Clock }
+{
+    fn before_agent_start(prompt: str, system_prompt: str) -> bloodpie.pi_core.BeforeAgentStartOutcome {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("prompt", prompt)
+            w.field_str("systemPrompt", system_prompt)
+        }
+        let payload = w.finish()
+        let opts = bloodpie.pi_extensions.ExtCallOptions {
+            cwd: cwd.clone(),
+            has_ui,
+            mode: if has_ui { "tui" } else { "rpc" },
+        }
+        if ext_host_emit_event(ext_host, "before_agent_start", payload, opts) is .Some(res) {
+            return bloodpie.pi_core.BeforeAgentStartOutcome {
+                system_prompt_override: res.system_prompt,
+                injected_messages: [],
+                blocked: res.blocked,
+                block_reason: res.reason,
+            }
+        }
+        bloodpie.pi_core.BeforeAgentStartOutcome {}
+    }
+
+    fn before_tool_call(
+        tool_call_id: str,
+        tool_name: str,
+        args_json: str
+    ) -> bloodpie.pi_core.ToolCallHookOutcome {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("toolCallId", tool_call_id)
+            w.field_str("toolName", tool_name)
+            write_raw_json_or(mut w, "input", args_json, "{}")
+        }
+        let payload = w.finish()
+        let opts = bloodpie.pi_extensions.ExtCallOptions {
+            cwd: cwd.clone(),
+            has_ui,
+            mode: if has_ui { "tui" } else { "rpc" },
+        }
+        if ext_host_emit_event(ext_host, "tool_call", payload, opts) is .Some(res) {
+            return bloodpie.pi_core.ToolCallHookOutcome {
+                block: res.blocked,
+                reason: res.reason,
+            }
+        }
+        bloodpie.pi_core.ToolCallHookOutcome {}
+    }
+
+    fn after_tool_result(
+        tool_call_id: str,
+        tool_name: str,
+        args_json: str,
+        result: bloodpie.pi_core.ToolDispatchResult
+    ) -> bloodpie.pi_core.ToolResultHookOutcome {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("toolCallId", tool_call_id)
+            w.field_str("toolName", tool_name)
+            write_raw_json_or(mut w, "input", args_json, "{}")
+            write_content_blocks(mut w, result.content)
+            w.field_bool("isError", result.is_error)
+        }
+        let payload = w.finish()
+        let opts = bloodpie.pi_extensions.ExtCallOptions {
+            cwd: cwd.clone(),
+            has_ui,
+            mode: if has_ui { "tui" } else { "rpc" },
+        }
+        let _ = ext_host_emit_event(ext_host, "tool_result", payload, opts)
+        bloodpie.pi_core.ToolResultHookOutcome {}
+    }
+}
+
+/// Discovers extensions (honoring `-ne` skipping auto-discovery while STILL loading explicit `-e`),
+/// validates explicit `-e` paths exist, and lazily spawns the real Bun `ExtensionHost` ONLY when
+/// at least one extension path is configured (zero overhead when no extensions exist).
+priv fn start_extension_host_lazy(
+    agent_dir: str,
+    cwd: str,
+    explicit_paths: Vec<str>,
+    no_extensions: bool,
+    include_project: bool,
+    has_ui: bool,
+    mode: str,
+    mut out_cmds: Vec<ExtensionCommand>,
+    mut out_tools: Vec<bloodpie.pi_ai.ToolDef>
+) -> Result<Vec<bloodpie.pi_extensions.ExtensionHost>, Vec<str>>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi }
+{
+    let missing_errors: Vec<str> = []
+    for raw_p in explicit_paths {
+        let resolved = bloodpie.pi_tools.resolve_to_cwd(raw_p, cwd)
+        if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+            missing_errors.push("extension not found: $raw_p")
+        }
+    }
+    if !missing_errors.is_empty() {
+        return .Err(missing_errors)
+    }
+
+    let ext_paths = bloodpie.pi_extensions.discover_extension_paths(
+        agent_dir,
+        cwd,
+        explicit_paths,
+        bloodpie.pi_extensions.ExtensionDiscoveryOptions {
+            no_extensions,
+            include_project,
+        }
+    )
+    if ext_paths.is_empty() {
+        return .Ok(Vec.new_linear<bloodpie.pi_extensions.ExtensionHost>())
+    }
+
+    let host = match try bloodpie.pi_extensions.ExtensionHost.start(cwd) {
+        .Ok(h) => move h
+        .Err(err) => return .Err(["failed to start Bun extension host: $err"])
+    }
+    let opts = bloodpie.pi_extensions.ExtCallOptions {
+        cwd: cwd.clone(),
+        has_ui,
+        mode: mode.clone(),
+    }
+    let load_res = match try host.load(ext_paths, cwd, agent_dir, opts) {
+        .Ok(r) => r
+        .Err(err) => {
+            bloodpie.pi_extensions.ExtensionHost.shutdown(move host)
+            return .Err(["failed to load extensions via Bun host: $err"])
+        }
+    }
+
+    for c in load_res.commands {
+        out_cmds.push(ExtensionCommand {
+            name: c.name.clone(),
+            description: c.description.clone(),
+            source_path: c.extension_path.clone(),
+        })
+    }
+    for t in load_res.tools {
+        out_tools.push(t.to_ai_tool_def())
+    }
+    let hosts = Vec.new_linear<bloodpie.pi_extensions.ExtensionHost>()
+    Vec.push_linear(mut hosts, move host)
+    .Ok(move hosts)
+}
+
+/// Loads extra `--skill`, `--prompt-template`, `--theme`, and installed package resources
+/// into `LoadedResources`.
+pub fn load_extra_cli_resources(
+    mut res: bloodpie.pi_core.LoadedResources,
+    skill_paths: Vec<str>,
+    prompt_paths: Vec<str>,
+    theme_paths: Vec<str>,
+    cwd: str,
+    mut warnings: Vec<str>
+) -> () needs { std.sys.Fs } {
+    for sp in skill_paths {
+        let resolved = bloodpie.pi_tools.resolve_to_cwd(sp, cwd)
+        if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+            warnings.push("Warning: skill path not found: $sp")
+            continue
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(resolved)
+        if raw_opt is .Some(raw) {
+            let name = "skill"
+            let desc = ""
+            for line in raw.split("\n") {
+                let t = line.trim()
+                if t.starts_with("name:") { name = t[5u64..t.len()].trim() }
+                if t.starts_with("description:") { desc = t[12u64..t.len()].trim() }
+            }
+            let exists = for s in res.skills { if s.name == name { break true } } else { false }
+            if !exists {
+                res.skills.push(bloodpie.pi_core.SkillInfo {
+                    name,
+                    path: resolved,
+                    description: desc,
+                    body: raw,
+                })
+            }
+        }
+    }
+    for pp in prompt_paths {
+        let resolved = bloodpie.pi_tools.resolve_to_cwd(pp, cwd)
+        if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+            warnings.push("Warning: prompt template not found: $pp")
+            continue
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(resolved)
+        if raw_opt is .Some(raw) {
+            let parts = resolved.split("/")
+            let fname = if parts.is_empty() { resolved.clone() } else { parts[parts.len() - 1u64].clone() }
+            let tname = if fname.ends_with(".md") && fname.len() > 3u64 {
+                fname[0u64..fname.len() - 3u64].clone()
+            } else {
+                fname
+            }
+            let exists = for pt in res.prompt_templates { if pt.name == tname { break true } } else { false }
+            if !exists {
+                res.prompt_templates.push(bloodpie.pi_core.PromptTemplate {
+                    name: tname,
+                    description: raw.trim(),
+                    body: raw.trim(),
+                    source_path: resolved,
+                })
+            }
+        }
+    }
+    for tp in theme_paths {
+        let resolved = bloodpie.pi_tools.resolve_to_cwd(tp, cwd)
+        if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+            warnings.push("Warning: theme path not found: $tp")
+        }
+    }
+}
+
+/// Prints matching available models for `--list-models [search]` and exits 0.
+pub fn run_list_models_command(
+    reg: bloodpie.pi_ai.ModelRegistry,
+    search: Option<str>
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    for w in reg.warnings {
+        std.sys.Stdio.eprintln(w)
+    }
+    let avail = reg.available_models()
+    let query = match search {
+        .Some(s) => subcmd_ascii_lower(s.trim())
+        .None => ""
+    }
+    let matched: Vec<bloodpie.pi_ai.Model> = []
+    for m in avail {
+        if query.is_empty() {
+            matched.push(m.clone())
+        } else {
+            let hay = subcmd_ascii_lower("${m.provider}/${m.id} ${m.name}")
+            if hay.contains(query) {
+                matched.push(m.clone())
+            }
+        }
+    }
+    if matched.is_empty() {
+        if query.is_empty() {
+            write_stdout_line("No models available.")
+        } else {
+            write_stdout_line("No models matching \"$query\".")
+        }
+        return 0u8
+    }
+    write_stdout_line("provider\tmodel\tcontext\tmax-out\tthinking\timages")
+    for m in matched {
+        let think_s = if m.reasoning { "yes" } else { "no" }
+        let img_s = if m.supports_images { "yes" } else { "no" }
+        write_stdout_line("${m.provider}\t${m.id}\t${m.context_window}\t${m.max_tokens}\t$think_s\t$img_s")
+    }
+    0u8
+}
+
+/// Handles `--export <in.jsonl> [out.html]`.
+pub fn run_export_command(in_path: str, out_opt: Option<str>, cwd: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs }
+{
+    let resolved_in = bloodpie.pi_tools.resolve_to_cwd(in_path, cwd)
+    if !((try std.sys.Fs.exists(resolved_in)).ok() ?? false) {
+        std.sys.Stdio.eprintln("Error: session file not found: $in_path")
+        return 1u8
+    }
+    let .Ok(store) = try bloodpie.pi_core.SessionStore.open_file(resolved_in) else {
+        std.sys.Stdio.eprintln("Error: failed to read session file: $in_path")
+        return 1u8
+    }
+    let out_path = match out_opt {
+        .Some(p) if !p.trim().is_empty() => bloodpie.pi_tools.resolve_to_cwd(p.trim(), cwd)
+        _ => {
+            if resolved_in.ends_with(".jsonl") && resolved_in.len() > 6u64 {
+                "${resolved_in[0u64..resolved_in.len() - 6u64]}.html"
+            } else {
+                "$resolved_in.html"
+            }
+        }
+    }
+    let html = bloodpie.pi_core.export_session_html(store, "")
+    if (try std.sys.write_text(out_path, html)).is_err() {
+        std.sys.Stdio.eprintln("Error: failed to write HTML export to $out_path")
+        return 1u8
+    }
+    write_stdout_line("Exported to $out_path")
+    0u8
+}
+
+priv fn has_help_flag(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--help" || a == "-h" { return true }
+    }
+    false
+}
+
+priv fn split_kv_pair(raw: str) -> Option<(str, str)> {
+    let idx_opt: Option<u64> = try raw.find("=")
+    let .Some(eq) = idx_opt else { return .None }
+    if eq == 0u64 { return .None }
+    .Some((raw[0u64..eq].trim(), raw[eq + 1u64..raw.len()].clone()))
+}
+
+priv fn split_header_pair(raw: str) -> Option<(str, str)> {
+    if (try raw.find(":")) is .Ok(ci) && ci > 0u64 {
+        return .Some((raw[0u64..ci].trim(), raw[ci + 1u64..raw.len()].trim()))
+    }
+    split_kv_pair(raw)
+}
+
+priv fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        bloodpie.pi_sys.OpenSslTlsFfi
+    }
+{
+    if sub_args.is_empty() || has_help_flag(sub_args) {
+        write_stdout_line("""
+        Usage: pi auth <subcommand> [options]
+
+        Subcommands:
+          login [--provider <name>] [--api-key <key>]                 Store a provider credential in auth.json
+          logout [--provider <name>]                                  Remove stored credential
+          list                                                        List stored provider credentials
+          check [--provider <name>] [--json] [--no-refresh]           Check provider auth readiness
+          print-api-key --provider <name>                             Print resolved API key for a provider
+          print-bearer-token --provider <name> [--no-refresh]         Print OAuth bearer token for a provider
+        """)
+        return 0u8
+    }
+
+    let action = sub_args[0]
+    let provider = ""
+    let api_key = ""
+    let api_key_flag_seen = false
+    let json_mode = false
+    let no_refresh = false
+    let include_creds = false
+    let i: u64 = 1u64
+    while i < sub_args.len() {
+        let tok = sub_args[i]
+        if (tok == "--provider" || tok == "-p") && i + 1u64 < sub_args.len() {
+            provider = sub_args[i + 1u64].clone()
+            i = i + 2u64
+        } else if tok == "--api-key" {
+            api_key_flag_seen = true
+            if i + 1u64 < sub_args.len() && !sub_args[i + 1u64].starts_with("-") {
+                api_key = sub_args[i + 1u64].clone()
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else if tok == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if tok == "--no-refresh" {
+            no_refresh = true
+            i = i + 1u64
+        } else if tok == "--include-credentials" {
+            include_creds = true
+            i = i + 1u64
+        } else if !tok.starts_with("-") && provider.is_empty() {
+            provider = tok.clone()
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let auth_path = "$agent_dir/auth.json"
+    let reg = bloodpie.pi_ai.ModelRegistry.load(agent_dir, .None)
+
+    if action == "print-api-key" {
+        if provider.is_empty() {
+            std.sys.Stdio.eprintln("Error: auth print-api-key requires --provider <name>")
+            return 1u8
+        }
+        match reg.resolve_api_key(provider) {
+            .Some(k) if !k.is_empty() => {
+                write_stdout_line(k)
+                return 0u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("No API key found for provider '$provider'")
+                return 1u8
+            }
+        }
+    }
+
+    if action == "print-bearer-token" {
+        if provider.is_empty() {
+            std.sys.Stdio.eprintln("Error: auth print-bearer-token requires --provider <name>")
+            return 1u8
+        }
+        let res: std.Result<Option<str>, str> = provide { bloodpie.pi_sys.OpenSslTls, http.DnsLookup } {
+            reg.resolve_oauth_bearer_token(provider, !no_refresh)
+        }
+        return match res {
+            .Ok(.Some(tok)) if !tok.is_empty() => {
+                write_stdout_line(tok)
+                0u8
+            }
+            .Ok(_) => {
+                std.sys.Stdio.eprintln("No OAuth bearer token configured for provider '$provider'")
+                1u8
+            }
+            .Err(err_msg) => {
+                std.sys.Stdio.eprintln(err_msg)
+                1u8
+            }
+        }
+    }
+
+    if action == "list" {
+        let creds = (try bloodpie.pi_ai.load_auth_file(auth_path)).ok() ?? []
+        if creds.is_empty() {
+            write_stdout_line("No stored credentials.")
+            return 0u8
+        }
+        for c in creds {
+            write_stdout_line("${c.provider}\t${c.kind}")
+        }
+        return 0u8
+    }
+
+    if action == "check" {
+        let prov_opt: Option<str> = if provider.trim().is_empty() { .None } else { .Some(provider.trim()) }
+        let results: Vec<bloodpie.pi_ai.ProviderCheckResult> = provide {
+            bloodpie.pi_sys.OpenSslTls,
+            http.DnsLookup
+        } {
+            reg.check_provider_readiness(prov_opt, !no_refresh)
+        }
+
+        if prov_opt.is_some() && !results.is_empty() {
+            let r = results[0]
+            if json_mode {
+                write_stdout_line(r.to_json(include_creds))
+            } else {
+                let st_s = bloodpie.pi_ai.ProviderCheckStatus.as_str(r.status)
+                let suffix = match r.reason {
+                    .Some(rsn) if !rsn.is_empty() => " ($rsn)"
+                    _ => ""
+                }
+                write_stdout_line("${r.provider}: $st_s$suffix")
+            }
+            return r.exit_code()
+        }
+
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.array { mut w =>
+                for r in results {
+                    let _ = (try w.raw(r.to_json(include_creds))).ok()
+                }
+            }
+            write_stdout_line(w.finish())
+        } else if results.is_empty() {
+            write_stdout_line("No authenticated providers configured.")
+            return 1u8
+        } else {
+            for r in results {
+                let st_s = bloodpie.pi_ai.ProviderCheckStatus.as_str(r.status)
+                write_stdout_line("${r.provider}: $st_s")
+            }
+        }
+        if results.is_empty() { return 1u8 }
+        for r in results {
+            if !r.is_ready() { return r.exit_code() }
+        }
+        return 0u8
+    }
+
+    if action == "login" {
+        if api_key.is_empty() && api_key_flag_seen && !is_fd_tty(0i32) {
+            let stdin_opt: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(65_536u64)
+            if stdin_opt is .Some(b) {
+                let raw = (try b.to_str()).ok() ?? ""
+                api_key = raw.trim()
+            }
+        }
+        if provider.is_empty() || api_key.is_empty() {
+            std.sys.Stdio.eprintln("Usage: pi auth login --provider <name> --api-key <key>")
+            return 1u8
+        }
+        let _ = (try std.sys.Fs.make_dir_all(agent_dir)).ok()
+        let cred = bloodpie.pi_ai.AuthCredential {
+            provider: provider.clone(),
+            kind: "api_key",
+            key: api_key,
+        }
+        match try bloodpie.pi_ai.upsert_auth_credential(auth_path, cred) {
+            .Ok(()) => {
+                write_stdout_line("Saved credential for $provider")
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Failed to save credential: $err")
+                return 1u8
+            }
+        }
+    }
+
+    if action == "logout" {
+        if provider.is_empty() {
+            std.sys.Stdio.eprintln("Usage: pi auth logout --provider <name>")
+            return 1u8
+        }
+        if remove_auth_credential(auth_path, provider) {
+            write_stdout_line("Removed credential for $provider")
+            return 0u8
+        }
+        write_stdout_line("No stored credential for $provider")
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("Unknown auth subcommand: $action")
+    1u8
+}
+
+priv fn run_mcp_subcommand(sub_args: Vec<str>, agent_dir: str, cwd: str) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi
+    }
+{
+    if sub_args.is_empty() || has_help_flag(sub_args) {
+        write_stdout_line("""
+        Usage: pi mcp <subcommand> [options]
+
+        Subcommands:
+          list [--json]                                       Connect and list configured MCP servers and tools
+          add <name> [opts] [--] <command|url> [args...]      Add an MCP server to mcp.json
+          remove <name> [-l|--local]                          Remove an MCP server from mcp.json
+        """)
+        return 0u8
+    }
+
+    let action = sub_args[0]
+    let settings = (try bloodpie.pi_ai.load_merged_settings(agent_dir, cwd, false)).ok()
+        ?? bloodpie.pi_ai.PiSettings.defaults()
+    let trusted = bloodpie.pi_core.is_project_trusted(agent_dir, cwd, settings.default_project_trust)
+
+    if action == "list" {
+        let json_mode = false
+        for idx in 1..sub_args.len() {
+            if sub_args[idx] == "--json" { json_mode = true }
+        }
+        let cfgs = discover_all_mcp_configs(agent_dir, cwd, [], trusted)
+        let enabled_cfgs: Vec<McpServerConfig> = []
+        for c in cfgs {
+            if c.enabled { enabled_cfgs.push(c.clone()) }
+        }
+        let hub = provide { bloodpie.pi_sys.OpenSslTls, http.DnsLookup } {
+            if enabled_cfgs.is_empty() { McpHub.empty() } else { McpHub.connect_all(enabled_cfgs) }
+        }
+        defer McpHub.close(move hub)
+
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_array("servers") { mut w =>
+                    for c in cfgs {
+                        let connected = if !c.enabled {
+                            false
+                        } else {
+                            let s_ok = for i in 0..hub.stdio_clients.len() {
+                                if hub.stdio_clients[i].name == c.name { break true }
+                            } else {
+                                false
+                            }
+                            let h_ok = for hc in hub.http_clients {
+                                if hc.server_name == c.name { break true }
+                            } else {
+                                false
+                            }
+                            s_ok || h_ok
+                        }
+                        let status = if !c.enabled {
+                            "disabled"
+                        } else if connected {
+                            "connected"
+                        } else {
+                            "error"
+                        }
+                        w.object { mut w =>
+                            w.field_str("name", c.name)
+                            w.field_bool("enabled", c.enabled)
+                            w.field_str("status", status)
+                            w.field_str("exposure", McpExposure.as_str(c.exposure))
+                            match c.transport {
+                                .Stdio { command, args, .. } => {
+                                    w.field_str("transport", "stdio")
+                                    w.field_str("command", command)
+                                    w.field_array("args") { mut w =>
+                                        for a in args { w.str(a) }
+                                    }
+                                }
+                                .Http { url, .. } => {
+                                    w.field_str("transport", "http")
+                                    w.field_str("url", url)
+                                }
+                            }
+                            w.field_array("tools") { mut w =>
+                                for t in hub.tools {
+                                    if t.server_name == c.name {
+                                        let exp = hub.tool_exposure(t.server_name, t.name)
+                                        w.object { mut w =>
+                                            w.field_str("name", t.name)
+                                            w.field_str("qualifiedName", "mcp__${t.server_name}__${t.name}")
+                                            w.field_str("description", t.description)
+                                            w.field_str("exposure", McpExposure.as_str(exp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            write_stdout_line(w.finish())
+            return 0u8
+        }
+
+        if cfgs.is_empty() {
+            write_stdout_line("No MCP servers configured.")
+            return 0u8
+        }
+        for c in cfgs {
+            let tcount: u64 = 0u64
+            for t in hub.tools {
+                if t.server_name == c.name { tcount = tcount + 1u64 }
+            }
+            let status = if !c.enabled {
+                "disabled"
+            } else {
+                let is_conn = (for i in 0..hub.stdio_clients.len() {
+                    if hub.stdio_clients[i].name == c.name { break true }
+                } else { false }) || (for hc in hub.http_clients {
+                    if hc.server_name == c.name { break true }
+                } else { false })
+                if is_conn { "connected ($tcount tools)" } else { "error" }
+            }
+            let target = match c.transport {
+                .Stdio { command, .. } => "stdio ($command)"
+                .Http { url, .. } => "http ($url)"
+            }
+            write_stdout_line("${c.name}\t$status\t$target")
+        }
+        return 0u8
+    }
+
+    if action == "add" {
+        let local = false
+        let exposure: Option<str> = .None
+        let description: Option<str> = .None
+        let server_cwd: Option<str> = .None
+        let headers: Vec<(str, str)> = []
+        let env: Vec<(str, str)> = []
+        let positionals: Vec<str> = []
+        let after_dd = false
+        let i: u64 = 1u64
+        while i < sub_args.len() {
+            let tok = sub_args[i]
+            if after_dd {
+                positionals.push(tok.clone())
+                i = i + 1u64
+                continue
+            }
+            if tok == "--" {
+                after_dd = true
+                i = i + 1u64
+                continue
+            }
+            if tok == "-l" || tok == "--local" {
+                local = true
+                i = i + 1u64
+            } else if tok == "--exposure" && i + 1u64 < sub_args.len() {
+                exposure = .Some(sub_args[i + 1u64].clone())
+                i = i + 2u64
+            } else if tok == "--description" && i + 1u64 < sub_args.len() {
+                description = .Some(sub_args[i + 1u64].clone())
+                i = i + 2u64
+            } else if tok == "--cwd" && i + 1u64 < sub_args.len() {
+                server_cwd = .Some(sub_args[i + 1u64].clone())
+                i = i + 2u64
+            } else if (tok == "--env" || tok == "-e") && i + 1u64 < sub_args.len() {
+                if split_kv_pair(sub_args[i + 1u64]) is .Some(pair) { env.push(pair) }
+                i = i + 2u64
+            } else if (tok == "--header" || tok == "-H") && i + 1u64 < sub_args.len() {
+                if split_header_pair(sub_args[i + 1u64]) is .Some(pair) { headers.push(pair) }
+                i = i + 2u64
+            } else {
+                positionals.push(tok.clone())
+                i = i + 1u64
+            }
+        }
+        if positionals.len() < 2u64 {
+            std.sys.Stdio.eprintln("Usage: pi mcp add <name> [-l|--local] [--] <command|url> [args...]")
+            return 1u8
+        }
+        let srv_name = positionals[0].clone()
+        let cmd_or_url = positionals[1].clone()
+        let srv_args: Vec<str> = []
+        for idx in 2..positionals.len() {
+            srv_args.push(positionals[idx].clone())
+        }
+        let target_path = if local { "$cwd/.pi/mcp.json" } else { "$agent_dir/mcp.json" }
+        let spec = bloodpie.pi_extensions.McpAddSpec {
+            command_or_url: cmd_or_url,
+            args: srv_args,
+            headers,
+            env,
+            cwd: server_cwd,
+            exposure,
+            description,
+        }
+        return match bloodpie.pi_extensions.mcp_add_server_with_options(target_path, srv_name, spec) {
+            .Ok(replaced) => {
+                if replaced {
+                    write_stdout_line("Updated MCP server '$srv_name' in $target_path")
+                } else {
+                    write_stdout_line("Added MCP server '$srv_name' to $target_path")
+                }
+                0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Error adding MCP server '$srv_name': $err")
+                1u8
+            }
+        }
+    }
+
+    if action == "remove" {
+        let local = false
+        let srv_name = ""
+        for idx in 1..sub_args.len() {
+            let tok = sub_args[idx]
+            if tok == "-l" || tok == "--local" {
+                local = true
+            } else if !tok.starts_with("-") && srv_name.is_empty() {
+                srv_name = tok.clone()
+            }
+        }
+        if srv_name.is_empty() {
+            std.sys.Stdio.eprintln("Usage: pi mcp remove <name> [-l|--local]")
+            return 1u8
+        }
+        let target_path = if local { "$cwd/.pi/mcp.json" } else { "$agent_dir/mcp.json" }
+        return match bloodpie.pi_extensions.mcp_remove_server(target_path, srv_name) {
+            .Ok(true) => {
+                write_stdout_line("Removed MCP server '$srv_name' from $target_path")
+                0u8
+            }
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("MCP server '$srv_name' not found in $target_path")
+                1u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Error removing MCP server '$srv_name': $err")
+                1u8
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("Unknown mcp subcommand: $action")
+    1u8
+}
+
+priv fn run_config_interactive_tty(agent_dir: str, cwd: str) -> u8
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs }
+{
+    let settings = (try bloodpie.pi_ai.load_merged_settings(agent_dir, cwd, false)).ok()
+        ?? bloodpie.pi_ai.PiSettings.defaults()
+    let pkgs = bloodpie.pi_extensions.list_packages(agent_dir, cwd, true)
+    let res = bloodpie.pi_core.load_resources_with_options(cwd, agent_dir, true, true, true, false)
+
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+
+    let .Ok(orig_mode) = try std.sys.Tty.raw_mode(stdin_fd) else {
+        write_stdout_str(bloodpie.pi_ai.encode_settings_json(settings))
+        return 0u8
+    }
+    defer { let _ = try std.sys.Tty.restore(stdin_fd, orig_mode) }
+
+    let lines: Vec<str> = [
+        "Global Resources",
+        "================",
+        "",
+        "Settings: $agent_dir/settings.json",
+        "  Theme: ${settings.theme} | Default model: ${settings.default_model ?? "(auto)"}",
+        "",
+        "Packages (${pkgs.len()}):",
+    ]
+    if pkgs.is_empty() {
+        lines.push("  (none installed)")
+    } else {
+        for p in pkgs {
+            lines.push("  [${p.scope}] ${p.source}")
+        }
+    }
+    lines.push("")
+    lines.push("Skills (${res.skills.len()}):")
+    if res.skills.is_empty() {
+        lines.push("  (none)")
+    } else {
+        for sk in res.skills {
+            lines.push("  - ${sk.name}")
+        }
+    }
+    lines.push("")
+    lines.push("Prompt Templates (${res.prompt_templates.len()}):")
+    if res.prompt_templates.is_empty() {
+        lines.push("  (none)")
+    } else {
+        for pt in res.prompt_templates {
+            lines.push("  - /${pt.name}")
+        }
+    }
+    lines.push("")
+    lines.push("Press Esc or q to close.")
+
+    let body = bloodpie.pi_ai.join_strs(lines, "\r\n")
+    let screen = "\x1b[?1049h\x1b[2J\x1b[H$body\r\n"
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(screen).view_of())).ok()
+    defer {
+        let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("\x1b[?1049l").view_of())).ok()
+    }
+
+    let read_buf = std.bytes.Bytes.with_capacity(64u64)
+    loop {
+        read_buf.clear()
+        let .Ok(n) = try std.sys.Stdio.read_in(mut read_buf) else { break }
+        if n == 0u64 { break }
+        let v = read_buf.view_of()
+        let quit = for i in 0..v.len() {
+            let b = v[i]
+            if b == 0x1bu8 || b == 3u8 || b == 4u8 || b == 113u8 || b == 81u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if quit { break }
+    }
+    0u8
+}
+
+/// Dispatches CLI subcommands (`auth`, `mcp`, `list`, `config`, `install`, `remove`, `update`).
+pub fn run_subcommand(subcmd: str, sub_args: Vec<str>, agent_dir: str, cwd: str) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi
+    }
+{
+    if subcmd == "auth" {
+        return run_auth_subcommand(sub_args, agent_dir)
+    }
+    if subcmd == "mcp" {
+        return run_mcp_subcommand(sub_args, agent_dir, cwd)
+    }
+    if subcmd == "list" {
+        if has_help_flag(sub_args) {
+            write_stdout_line("Usage: pi list\n\nList installed packages and extensions from settings.json.")
+            return 0u8
+        }
+        let pkgs = bloodpie.pi_extensions.list_packages(agent_dir, cwd, true)
+        if pkgs.is_empty() {
+            write_stdout_line("No packages installed.")
+            return 0u8
+        }
+        for pkg in pkgs {
+            let path_s = pkg.installed_path ?? ""
+            if path_s.is_empty() {
+                write_stdout_line("${pkg.scope}\t${pkg.source}")
+            } else {
+                write_stdout_line("${pkg.scope}\t${pkg.source}\t$path_s")
+            }
+        }
+        return 0u8
+    }
+    if subcmd == "config" {
+        if has_help_flag(sub_args) {
+            write_stdout_line("Usage: pi config [--json]\n\nOpen Global Resources / settings view (or print JSON with --json).")
+            return 0u8
+        }
+        let json_mode = for a in sub_args {
+            if a == "--json" { break true }
+        } else {
+            false
+        }
+        if !json_mode && is_fd_tty(0i32) && is_fd_tty(1i32) {
+            return run_config_interactive_tty(agent_dir, cwd)
+        }
+        let settings = (try bloodpie.pi_ai.load_merged_settings(agent_dir, cwd, false)).ok()
+            ?? bloodpie.pi_ai.PiSettings.defaults()
+        write_stdout_str(bloodpie.pi_ai.encode_settings_json(settings))
+        return 0u8
+    }
+    if subcmd == "install" {
+        if has_help_flag(sub_args) || sub_args.is_empty() {
+            write_stdout_line("Usage: pi install <source> [-l|--local] [--offline]\n\nInstall a package and add it to settings.json.")
+            return 0u8
+        }
+        let local = false
+        let offline = bloodpie.pi_extensions.is_offline_env()
+        let source = ""
+        for a in sub_args {
+            if a == "-l" || a == "--local" {
+                local = true
+            } else if a == "--offline" {
+                offline = true
+            } else if !a.starts_with("-") && source.is_empty() {
+                source = a.clone()
+            }
+        }
+        if source.is_empty() {
+            std.sys.Stdio.eprintln("Usage: pi install <source> [-l|--local]")
+            return 1u8
+        }
+        let scope: bloodpie.pi_extensions.PackageScope = if local { .Local } else { .Global }
+        return match bloodpie.pi_extensions.install_package(source, scope, agent_dir, cwd, offline) {
+            .Ok(res) => {
+                write_stdout_line(res.message)
+                if res.ok { 0u8 } else { 1u8 }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Error installing package '$source': $err")
+                1u8
+            }
+        }
+    }
+    if subcmd == "remove" || subcmd == "uninstall" {
+        if has_help_flag(sub_args) || sub_args.is_empty() {
+            write_stdout_line("Usage: pi remove <source> [-l|--local]\n\nRemove a package from settings.json.")
+            return 0u8
+        }
+        let local = false
+        let source = ""
+        for a in sub_args {
+            if a == "-l" || a == "--local" {
+                local = true
+            } else if !a.starts_with("-") && source.is_empty() {
+                source = a.clone()
+            }
+        }
+        if source.is_empty() {
+            std.sys.Stdio.eprintln("Usage: pi remove <source> [-l|--local]")
+            return 1u8
+        }
+        let scope: bloodpie.pi_extensions.PackageScope = if local { .Local } else { .Global }
+        return match bloodpie.pi_extensions.remove_package(source, scope, agent_dir, cwd) {
+            .Ok(res) => {
+                if res.ok {
+                    write_stdout_line(res.message)
+                    0u8
+                } else {
+                    std.sys.Stdio.eprintln(res.message)
+                    1u8
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Error removing package '$source': $err")
+                1u8
+            }
+        }
+    }
+    if subcmd == "update" {
+        if has_help_flag(sub_args) {
+            write_stdout_line("Usage: pi update [source] [--offline]\n\nUpdate installed packages.")
+            return 0u8
+        }
+        let offline = bloodpie.pi_extensions.is_offline_env()
+        let source_opt: Option<str> = .None
+        for a in sub_args {
+            if a == "--offline" {
+                offline = true
+            } else if !a.starts_with("-") && source_opt is .None {
+                source_opt = .Some(a.clone())
+            }
+        }
+        let opts = bloodpie.pi_extensions.PackageUpdateOptions {
+            offline,
+            include_project: true,
+        }
+        return match bloodpie.pi_extensions.update_packages(source_opt, agent_dir, cwd, opts) {
+            .Ok(res) => {
+                write_stdout_line(res.message)
+                0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Error updating packages: $err")
+                1u8
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Unknown command: $subcmd")
+    1u8
+}

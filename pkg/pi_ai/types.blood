@@ -80,6 +80,43 @@ pub fn ThinkingLevel.parse(s: str) -> Option<ThinkingLevel> {
     .None
 }
 
+/// Returns the supported thinking levels for `model` matching upstream `pi`:
+/// - Non-reasoning models support only `[.Off]`.
+/// - OpenAI Completions / Custom / standard providers support `[.Off, .Minimal, .Low, .Medium, .High]`.
+/// - Anthropic Messages and OpenAI Responses reasoning models additionally support `.XHigh` / `.Max`.
+pub fn supported_thinking_levels(model: Model) -> Vec<ThinkingLevel> {
+    if !model.reasoning {
+        return [.Off]
+    }
+    match model.api {
+        .AnthropicMessages => [.Off, .Minimal, .Low, .Medium, .High, .Max]
+        .OpenAiResponses | .OpenAiCodexResponses | .AzureOpenAiResponses => [.Off, .Minimal, .Low, .Medium, .High, .XHigh]
+        _ => [.Off, .Minimal, .Low, .Medium, .High]
+    }
+}
+
+/// Clamps `lvl` to the nearest supported `ThinkingLevel` for `model`:
+/// - Non-reasoning models always clamp to `.Off`.
+/// - Unsupported high levels (e.g. `.Max` / `.XHigh` on `openai-completions` or custom providers)
+///   clamp down to `.High`.
+pub fn clamp_thinking_for_model(model: Model, lvl: ThinkingLevel) -> ThinkingLevel {
+    if !model.reasoning {
+        return .Off
+    }
+    let supported = supported_thinking_levels(model)
+    for s in supported {
+        if s == lvl { return lvl }
+    }
+    match lvl {
+        .Max => {
+            for s in supported { if s == .XHigh { return .XHigh } }
+            .High
+        }
+        .XHigh => .High
+        other => other
+    }
+}
+
 @derive(Eq, Show, Copy)
 pub enum StopReason {
     Stop
@@ -295,6 +332,33 @@ pub enum AiError {
     Config { detail: str }
 }
 
+/// Cooperative abort signal service (defaults to `NoopAbortSignal` so callers without
+/// cancellation need no extra `provide` boilerplate).
+pub shareable service AbortSignal default NoopAbortSignal {
+    fn is_aborted() -> bool
+}
+
+/// Default no-op `AbortSignal` layer (never aborted).
+pub layer NoopAbortSignal: AbortSignal {
+    fn is_aborted() -> bool {
+        false
+    }
+}
+
+/// `AbortSignal` layer backed by a shared atomic boolean flag.
+pub layer AtomicAbortSignal(flag: std.sync.Shared<std.sync.Atomic<bool>>): AbortSignal {
+    fn is_aborted() -> bool {
+        flag.with { a => a.load(.Acquire) }
+    }
+}
+
+/// `AbortSignal` layer backed by a `std.tasks.CancelSource`.
+pub layer CancelAbortSignal(src: std.tasks.CancelSource): AbortSignal {
+    fn is_aborted() -> bool {
+        src.is_cancelled()
+    }
+}
+
 /// Real-time incremental observer for streaming `AiEvent`s (zero buffering lag).
 pub service AiStreamObserver {
     fn on_ai_event(ev: AiEvent) -> ()
@@ -332,7 +396,7 @@ priv fn run_scripted_stream(
     state: std.sync.Shared<std.sync.Mutex<ScriptedResponses>>,
     req: StreamRequest,
     sink: std.sync.Sink<AiEvent>
-) -> AssistantMessage needs { AiStreamObserver } fails { AiError } {
+) -> AssistantMessage needs { AiStreamObserver, AbortSignal } fails { AiError } {
     let events_opt: Option<Vec<AiEvent>> = state.with_mutex { mut g =>
         g.captured_requests.push(req.clone())
         if g.cursor < g.turns.len() {
@@ -357,7 +421,25 @@ priv fn run_scripted_stream(
         stop_reason: .Stop,
     }
     for ev in events {
+        if AbortSignal.is_aborted() {
+            final_msg.stop_reason = .Aborted
+            final_msg.error_message = .Some("Operation aborted")
+            let err_ev = AiEvent.Error { reason: .Aborted, message: final_msg.clone() }
+            AiStreamObserver.on_ai_event(err_ev.clone())
+            let _ = sink.try_send(err_ev)
+            return final_msg
+        }
         match ev {
+            .TextDelta { delta, .. } => {
+                if final_msg.content.is_empty() {
+                    final_msg.content.push(.Text { text: delta.clone() })
+                } else {
+                    let prev_blk = final_msg.content[0].clone()
+                    if prev_blk is .Text { text, text_signature } {
+                        final_msg.content[0] = .Text { text: "$text$delta", text_signature }
+                    }
+                }
+            }
             .Done { message, .. } => final_msg = message.clone()
             .Error { message, .. } => final_msg = message.clone()
             _ => ()
@@ -371,7 +453,7 @@ priv fn run_scripted_stream(
 /// Deterministic `LlmTransport` layer backed by a shared `ScriptedResponses` queue.
 pub layer ScriptedTransport(state: std.sync.Shared<std.sync.Mutex<ScriptedResponses>>): LlmTransport {
     fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
-        provide { NoopAiObserver } {
+        provide { NoopAiObserver, NoopAbortSignal } {
             run_scripted_stream(state, req, sink)?
         }
     }
@@ -385,6 +467,36 @@ pub layer ScriptedTransport(state: std.sync.Shared<std.sync.Mutex<ScriptedRespon
 /// inline for every scripted `AiEvent` with zero buffering lag.
 pub layer ObservedScriptedTransport(state: std.sync.Shared<std.sync.Mutex<ScriptedResponses>>): LlmTransport
     needs { AiStreamObserver }
+{
+    fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
+        provide { NoopAbortSignal } {
+            run_scripted_stream(state, req, sink)?
+        }
+    }
+
+    fn streams_live_to_observer() -> bool {
+        true
+    }
+}
+
+/// Abort-aware deterministic `LlmTransport` layer honoring `AbortSignal` between streamed events.
+pub layer AbortableScriptedTransport(state: std.sync.Shared<std.sync.Mutex<ScriptedResponses>>): LlmTransport
+    needs { AbortSignal }
+{
+    fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
+        provide { NoopAiObserver } {
+            run_scripted_stream(state, req, sink)?
+        }
+    }
+
+    fn streams_live_to_observer() -> bool {
+        false
+    }
+}
+
+/// Live-observed, abort-aware deterministic `LlmTransport` layer honoring `AbortSignal`.
+pub layer ObservedAbortableScriptedTransport(state: std.sync.Shared<std.sync.Mutex<ScriptedResponses>>): LlmTransport
+    needs { AiStreamObserver, AbortSignal }
 {
     fn stream(req: StreamRequest, sink: std.sync.Sink<AiEvent>) -> AssistantMessage fails { AiError } {
         run_scripted_stream(state, req, sink)?
