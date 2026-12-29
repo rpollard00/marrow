@@ -1727,11 +1727,17 @@ priv fn make_upgrade_test_tarball(
     std.sys.Fs.make_dir_all(bin_dir)?
 
     let mito_path = std.path.join(bin_dir, "mito")
+    let ribo_path = std.path.join(bin_dir, "ribo")
+    let ribod_path = std.path.join(bin_dir, "ribod")
     std.sys.Fs.write(mito_path, std.bytes.of_str(mito_body))?
+    std.sys.Fs.write(ribo_path, std.bytes.of_str("#!/bin/sh\necho ribo $version_tag\n"))?
+    std.sys.Fs.write(ribod_path, std.bytes.of_str("#!/bin/sh\necho ribod $version_tag\n"))?
 
     let chmod_cmd = std.sys.command("chmod")
     std.sys.arg(mut chmod_cmd, "0755")
     std.sys.arg(mut chmod_cmd, mito_path)
+    std.sys.arg(mut chmod_cmd, ribo_path)
+    std.sys.arg(mut chmod_cmd, ribod_path)
     let _ = std.sys.Process.run(chmod_cmd)?
 
     let archive_path = std.path.join(work_dir, "marrow-$version_tag.tar.gz")
@@ -1959,5 +1965,142 @@ test "Wave H2a: loopback HTTP mito upgrade check, tarball install, list, rollbac
         assert std.sys.Fs.read_link(std.path.join(bin_dir, "mito"))? == std.path.join(marrow_home, "current/bin/mito")
         let run_mito = std.sys.Process.run(std.sys.command(std.path.join(bin_dir, "mito")))?
         assert run_mito.stdout.trim() == "mito 0.1.0"
+    }
+}
+
+priv fn serve_delayed_loopback_http(
+    listener: std.os.Fd,
+    body: Vec<u8>,
+    delay_ms: i64
+) -> u64
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+
+    let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = std.sys.Net.recv(conn, mut req_buf)?
+
+    let _ = (try std.tasks.sleep(std.time.millis(delay_ms))).ok()
+
+    let resp = std.bytes.Bytes.with_capacity(256u64)
+    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    resp.push_bytes(body.view_of())
+    std.sys.Net.send(conn, resp.view_of())?
+    1u64
+}
+
+test "P1 fix: TUI /upgrade check is non-blocking against 500 ms delayed server and rejects concurrent duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let manifest = marrow.update.ReleaseManifest {
+            version: "0.2.0"
+            channel: .Stable
+            published_at: "2026-12-29T08:00:00Z"
+            notes: "Delayed server test release"
+            tarball: .None
+            appimage: .None
+        }
+        let manifest_bytes = std.bytes.of_str(marrow.update.encode_manifest_json(manifest))
+
+        let init_st = marrow.mito_tui.TuiState.new("beta-two", "lab", "/tmp")
+        let tui_box = std.sync.Shared.new_mutex(marrow.mito_tui.TuiSession.new(move init_st, 80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tui_box)
+
+        let req_ch = std.sync.Channel.new<TuiUpgradeReq>(4u64)
+        defer std.sync.Channel.release(move req_ch)
+        let done_ch = std.sync.Channel.new<UpgradeOutcome>(4u64)
+        defer std.sync.Channel.release(move done_ch)
+
+        let clean_env: Map<str, str> = Map.new()
+        let (dispatch_ms, served) = scope {
+            let srv = fork { serve_delayed_loopback_http(listener, manifest_bytes, 500i64)? }
+            let worker = fork { mito_upgrade_worker_loop(req_ch, done_ch) }
+
+            let d_ms = provide { UpgradeTestEnv(clean_env) } {
+                let in_flight = false
+                let t0 = std.perf.now_ns()
+                let started = dispatch_tui_slash_upgrade(
+                    "check --url http://127.0.0.1:$port/latest-linux.json",
+                    "0.1.0",
+                    req_ch,
+                    mut in_flight,
+                    tui_box
+                )
+                let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                assert started
+                assert in_flight
+                assert elapsed_ms < 100u64
+
+                // Duplicate `/upgrade` while in flight MUST be rejected without launching a second request.
+                let dup = dispatch_tui_slash_upgrade(
+                    "check --url http://127.0.0.1:$port/latest-linux.json",
+                    "0.1.0",
+                    req_ch,
+                    mut in_flight,
+                    tui_box
+                )
+                assert !dup
+                assert in_flight
+
+                // TUI remains responsive to typing/rendering while the 500 ms HTTP request is in flight!
+                let editor_text: str = tui_box.with_mutex { mut sess =>
+                    let _ = sess.feed_bytes(std.bytes.of_str("still responsive").view_of())
+                    let _ = sess.paint()
+                    sess.state.editor.text()
+                }
+                assert editor_text == "still responsive"
+
+                // Before the 500 ms server replies, non-blocking poll returns false cleanly.
+                assert !poll_tui_upgrade_done(done_ch, mut in_flight, tui_box)
+                assert in_flight
+
+                // Wait on the real completion channel event (zero sleep in test), then exercise poll_tui_upgrade_done.
+                let completed = match try done_ch.recv() {
+                    .Ok(outcome) => outcome
+                    .Err(_) => {
+                        assert false
+                        UpgradeOutcome { exit_code: 1u8, message: "channel closed", is_error: true }
+                    }
+                }
+                let total_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                assert total_ms >= 450u64
+                assert done_ch.try_send(completed).is_ok()
+                assert poll_tui_upgrade_done(done_ch, mut in_flight, tui_box)
+                assert !in_flight
+                elapsed_ms
+            }
+
+            let _ = req_ch.try_send(.Shutdown)
+            let _ = std.tasks.Task.join(move worker)
+            let n = std.tasks.Task.join(move srv)?
+            (d_ms, n)
+        }
+
+        assert dispatch_ms < 100u64
+        assert served == 1u64
+
+        let notices: Vec<str> = tui_box.with_mutex { sess =>
+            let out: Vec<str> = []
+            for item in sess.state.transcript {
+                if item is .SystemNotice { text, .. } {
+                    out.push(text.clone())
+                }
+            }
+            out
+        }
+        assert notices.contains("Checking for Marrow updates...")
+        assert notices.contains("An upgrade check/install is already in progress.")
+        let saw_available = for msg in notices {
+            if msg.contains("Update available: v0.1.0 -> v0.2.0") { break true }
+        } else {
+            false
+        }
+        assert saw_available
     }
 }

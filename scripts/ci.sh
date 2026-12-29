@@ -156,11 +156,24 @@ else
     echo "[ci] K2 cache: $DB_PATH"
 
     NEED_DBUS=0
+    NEED_RIBO_GEN=0
     for p in "${TARGET_PKGS[@]}"; do
         case "$p" in
-            pkg/ribo_host|pkg/ribo|pkg/ribo_desktop) NEED_DBUS=1 ;;
+            pkg/ribo_host|pkg/ribo) NEED_DBUS=1; NEED_RIBO_GEN=1 ;;
+            pkg/ribo_desktop) NEED_DBUS=1 ;;
         esac
     done
+
+    if [ "$NEED_RIBO_GEN" -eq 1 ]; then
+        if [ ! -f "$ROOT/pkg/ribo_host/protocols/xdg-shell-client-protocol.h" ]; then
+            echo "[ci] Generating missing Wayland protocol headers..."
+            "$ROOT/scripts/gen-protocols.sh"
+        fi
+        if [ ! -f "$ROOT/pkg/ribo_host/shaders/spv/quad.vert.spv" ]; then
+            echo "[ci] Compiling missing SPIR-V shaders..."
+            "$ROOT/scripts/compile-shaders.sh"
+        fi
+    fi
 
     run_blood() {
         if [ "$NEED_DBUS" -eq 1 ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then

@@ -77,12 +77,42 @@ marrow_home="$(expand_abs_path "$marrow_home")"
 bin_dir="$(expand_abs_path "$bin_dir")"
 apps_dir="$(expand_abs_path "$apps_dir")"
 xdg_data_home="$(expand_abs_path "$xdg_data_home")"
-requested_version="${requested_version#v}"
 
 fail() {
   printf '\nmarrow install: %s\n' "$1" >&2
   exit 1
 }
+
+# Strips at most ONE optional leading v/V, then strictly validates SemVer 2.0.0.
+# Sets `validated_semver` on success; exits via `fail` on empty, "v", "..", "/", or whitespace.
+validate_semver_var() {
+  raw="$1"
+  label="$2"
+  case "$raw" in
+    "" | *[[:space:]]* | */* | *\\* | *..* )
+      fail "refusing invalid SemVer ${label}: ${raw}"
+      ;;
+  esac
+  case "$raw" in
+    v*) validated_semver="${raw#v}" ;;
+    V*) validated_semver="${raw#V}" ;;
+    *)  validated_semver="$raw" ;;
+  esac
+  [ -n "$validated_semver" ] || fail "refusing empty SemVer ${label} (raw: ${raw})"
+  case "$validated_semver" in
+    */* | *\\* | *..* | *[[:space:]]* )
+      fail "refusing unsafe SemVer ${label}: ${validated_semver}"
+      ;;
+  esac
+  if ! printf '%s\n' "$validated_semver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+    fail "refusing invalid SemVer ${label}: ${validated_semver}"
+  fi
+}
+
+if [ -n "$requested_version" ]; then
+  validate_semver_var "$requested_version" "MARROW_VERSION"
+  requested_version="$validated_semver"
+fi
 
 # ANSI progress and Marrow cellular banner stay on stderr so `curl | sh` stays clean.
 interactive=false
@@ -143,16 +173,54 @@ backoff() {
   [ "$2" -lt 4 ] && sleep "$((1 << ($2 - 1)))"
 }
 
+is_loopback_http_url() {
+  case "$1" in
+    http://127.0.0.1:* | http://127.0.0.1/* | http://127.0.0.1 | \
+    http://localhost:* | http://localhost/* | http://localhost | \
+    "http://[::1]:"* | "http://[::1]/"* | "http://[::1]" )
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 fetch() {
   url="$1"
   out="$2"
   accept="${3:-*/*}"
+  https_only=1
+  case "$url" in
+    https://*)
+      https_only=1
+      ;;
+    http://*)
+      if is_loopback_http_url "$url"; then
+        https_only=0
+      else
+        printf 'marrow install: refusing insecure non-HTTPS URL: %s\n' "$url" >&2
+        return 1
+      fi
+      ;;
+    *)
+      printf 'marrow install: refusing unsupported URL scheme: %s\n' "$url" >&2
+      return 1
+      ;;
+  esac
+
   if command -v curl >/dev/null 2>&1; then
     attempt=1
     while :; do
       code=0
-      status="$(curl -sSL -H "Accept: ${accept}" -H "User-Agent: marrow-installer/0.1" -w '%{http_code}' "$url" -o "$out")" || code=$?
+      if [ "$https_only" -eq 1 ]; then
+        status="$(curl -sSL --proto '=https' --proto-redir '=https' -H "Accept: ${accept}" -H "User-Agent: marrow-installer/0.1" -w '%{http_code}' "$url" -o "$out")" || code=$?
+      else
+        status="$(curl -sSL --proto '=http,https' --proto-redir '=http,https' -H "Accept: ${accept}" -H "User-Agent: marrow-installer/0.1" -w '%{http_code}' "$url" -o "$out")" || code=$?
+      fi
       case "$code:$status" in 0:2??) return 0 ;; esac
+      # Do not retry protocol/redirect blocks (e.g., HTTPS->HTTP downgrade) or malformed URLs.
+      case "$code" in 1 | 3) break ;; esac
       backoff "$status" "$attempt" || break
       attempt=$((attempt + 1))
     done
@@ -162,9 +230,23 @@ fetch() {
       *) printf 'GET %s returned HTTP %s\n' "$url" "$status" >&2; return 1 ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
-    if wget -q --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
-      rm -f "$out.headers"
-      return 0
+    if [ "$https_only" -eq 1 ]; then
+      if wget --help 2>&1 | grep -q -- '--https-only'; then
+        if wget -q --https-only --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
+          rm -f "$out.headers"
+          return 0
+        fi
+      else
+        if wget -q --max-redirect=0 --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
+          rm -f "$out.headers"
+          return 0
+        fi
+      fi
+    else
+      if wget -q --server-response --header="Accept: ${accept}" --header="User-Agent: marrow-installer/0.1" "$url" -O "$out" 2>"$out.headers"; then
+        rm -f "$out.headers"
+        return 0
+      fi
     fi
     if grep -q ' 404 ' "$out.headers" 2>/dev/null; then
       rm -f "$out.headers"
@@ -359,10 +441,8 @@ fi
 
 version="$(parse_manifest_field "$manifest_file" "" "version")"
 [ -n "$version" ] || fail "release manifest is missing version"
-version="${version#v}"
-case "$version" in
-  */* | *..* | *\\*) fail "refusing unsafe version string in manifest: ${version}" ;;
-esac
+validate_semver_var "$version" "version in manifest"
+version="$validated_semver"
 
 if [ -n "$requested_version" ] && [ "$version" != "$requested_version" ]; then
   fail "manifest version (${version}) does not match requested MARROW_VERSION (${requested_version})"
@@ -473,16 +553,24 @@ else
   fi
   [ -n "$src_root" ] || fail "archive is missing bin/ directory"
 
-  found_bin=0
+  for req_bin in mito ribo ribod; do
+    [ -f "${src_root}/bin/${req_bin}" ] || fail "archive is missing required binary: bin/${req_bin}"
+    chmod 0755 "${src_root}/bin/${req_bin}"
+  done
   for b in "${src_root}"/bin/*; do
     if [ -f "$b" ]; then
       chmod 0755 "$b"
-      found_bin=1
     fi
   done
-  [ "$found_bin" -eq 1 ] || fail "archive bin/ directory contains no binaries"
 
+  [ -n "$version" ] || fail "refusing empty version before installing"
   target_dir="${versions_dir}/${version}"
+  case "$target_dir" in
+    "" | "/" | "$versions_dir" | "${versions_dir}/" | */ )
+      fail "refusing unsafe target directory: ${target_dir}"
+      ;;
+  esac
+  [ "$target_dir" != "$versions_dir" ] || fail "refusing to overwrite versions directory: ${target_dir}"
   rm -rf "$target_dir"
   mv "$src_root" "$target_dir"
   rm -rf "$staging"

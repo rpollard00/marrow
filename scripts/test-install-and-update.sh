@@ -8,8 +8,13 @@ cd "$ROOT"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/marrow-e2e-install.XXXXXX")"
 SERVER_PID=""
+TLS_SERVER_PID=""
 
 cleanup() {
+    if [ -n "$TLS_SERVER_PID" ]; then
+        kill "$TLS_SERVER_PID" 2>/dev/null || true
+        wait "$TLS_SERVER_PID" 2>/dev/null || true
+    fi
     if [ -n "$SERVER_PID" ]; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
@@ -110,9 +115,14 @@ BASE_URL="http://127.0.0.1:${PORT}"
 
 echo "[smoke] Local loopback release mirror running at ${BASE_URL}"
 
-# Check scripts/release.sh --dry-run works cleanly
+# Check scripts/release.sh --dry-run works cleanly (stable and nightly)
 bash "$ROOT/scripts/release.sh" --dry-run --version 0.1.0 >/dev/null
-echo "[smoke] PASS: scripts/release.sh --dry-run"
+NIGHTLY_DRY="$(bash "$ROOT/scripts/release.sh" --channel nightly --dry-run --version 0.2.0-nightly.1)"
+printf '%s\n' "$NIGHTLY_DRY" | grep -Eq 'base_url:[[:space:]]+https://github.com/rpollard00/marrow/releases/download/nightly$'
+printf '%s\n' "$NIGHTLY_DRY" | grep -Eq 'publish:.*nightly'
+NIGHTLY_PUB_DRY="$(bash "$ROOT/scripts/release.sh" --channel nightly --publish --dry-run --version 0.2.0-nightly.1)"
+printf '%s\n' "$NIGHTLY_PUB_DRY" | grep -Eq 'publish:.*nightly'
+echo "[smoke] PASS: scripts/release.sh --dry-run (stable + nightly tag alignment)"
 
 # Build v0.1.0 and v0.2.0 releases using scripts/release.sh
 make_mock_release "0.1.0"
@@ -220,5 +230,145 @@ fi
 AFTER_AI_SHA="$(sha256sum "${AI_APPS}/Ribo.AppImage" | awk '{print $1}')"
 [ "$ORIG_AI_SHA" = "$AFTER_AI_SHA" ]
 echo "[smoke] PASS: tampered AppImage SHA-256 rejected cleanly without mutating Ribo.AppImage"
+
+# 6. P0 regression: manifest with "version":"v" and "version":"../escape" MUST fail cleanly WITHOUT deleting versions/!
+python3 - "${SRV_DIR}/v0.2.0/latest-linux.json" "${SRV_DIR}/bad-v.json" "${SRV_DIR}/bad-escape.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    base = json.load(f)
+for out_path, bad_ver in ((sys.argv[2], "v"), (sys.argv[3], "../escape")):
+    doc = dict(base)
+    doc["version"] = bad_ver
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+        f.write("\n")
+PY
+
+for bad_manifest in "bad-v.json" "bad-escape.json"; do
+    if MARROW_UPDATE_URL="${BASE_URL}/${bad_manifest}" \
+       MARROW_HOME="$M_HOME" \
+       MARROW_BIN_DIR="$M_BIN" \
+       XDG_DATA_HOME="$M_SHARE" \
+       NO_COLOR=1 \
+       sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
+        echo "FAIL: unsafe manifest ${bad_manifest} unexpectedly succeeded!" >&2
+        exit 1
+    fi
+    [ "$(readlink "${M_HOME}/current")" = "versions/0.2.0" ]
+    [ -x "${M_HOME}/versions/0.1.0/bin/mito" ]
+    [ -x "${M_HOME}/versions/0.2.0/bin/mito" ]
+    [ -x "${M_HOME}/versions/0.2.0/bin/ribo" ]
+    [ -x "${M_HOME}/versions/0.2.0/bin/ribod" ]
+done
+echo "[smoke] PASS: unsafe manifest versions ('v' and '../escape') rejected cleanly without wiping versions/"
+
+# 7. P1 regression: incomplete tarball containing only bin/ribo MUST fail cleanly without mutating current!
+INC_STAGE="${TMP_ROOT}/incomplete-0.8.8"
+mkdir -p "${INC_STAGE}/marrow-v0.8.8-linux-x86_64/bin"
+cat > "${INC_STAGE}/marrow-v0.8.8-linux-x86_64/bin/ribo" <<'EOF'
+#!/bin/sh
+echo "ribo 0.8.8"
+EOF
+chmod 0755 "${INC_STAGE}/marrow-v0.8.8-linux-x86_64/bin/ribo"
+INC_TB="${SRV_DIR}/marrow-v0.8.8-incomplete.tar.gz"
+tar -czf "$INC_TB" -C "$INC_STAGE" "marrow-v0.8.8-linux-x86_64"
+INC_SHA="$(sha256sum "$INC_TB" | awk '{print $1}')"
+INC_SIZE="$(wc -c < "$INC_TB" | tr -d '[:space:]')"
+python3 - "${SRV_DIR}/incomplete.json" "${BASE_URL}/marrow-v0.8.8-incomplete.tar.gz" "$INC_SHA" "$INC_SIZE" <<'PY'
+import json, sys
+out_path, url, sha, size = sys.argv[1:5]
+doc = {
+    "version": "0.8.8",
+    "channel": "stable",
+    "published_at": "2026-12-30T00:00:00Z",
+    "notes": "Incomplete tarball test",
+    "tarball": {"url": url, "sha256": sha, "size": int(size)},
+    "appimage": None,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+PY
+
+if MARROW_UPDATE_URL="${BASE_URL}/incomplete.json" \
+   MARROW_HOME="$M_HOME" \
+   MARROW_BIN_DIR="$M_BIN" \
+   XDG_DATA_HOME="$M_SHARE" \
+   NO_COLOR=1 \
+   sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
+    echo "FAIL: incomplete tarball (missing mito/ribod) unexpectedly succeeded!" >&2
+    exit 1
+fi
+[ "$(readlink "${M_HOME}/current")" = "versions/0.2.0" ]
+[ ! -e "${M_HOME}/versions/0.8.8" ]
+echo "[smoke] PASS: incomplete tarball (only ribo) rejected cleanly without mutating current"
+
+# 8. P1 regression: block non-loopback http:// AND HTTPS->HTTP redirect downgrades!
+grep -q -- "--proto '=https' --proto-redir '=https'" "$ROOT/scripts/install.sh"
+
+if MARROW_UPDATE_URL="http://example.com/latest-linux.json" \
+   MARROW_HOME="$M_HOME" \
+   MARROW_BIN_DIR="$M_BIN" \
+   XDG_DATA_HOME="$M_SHARE" \
+   NO_COLOR=1 \
+   sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
+    echo "FAIL: non-loopback http:// URL unexpectedly succeeded!" >&2
+    exit 1
+fi
+
+if command -v openssl >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+    TLS_CERT="${TMP_ROOT}/loopback.crt"
+    TLS_KEY="${TMP_ROOT}/loopback.key"
+    TLS_PORT_FILE="${TMP_ROOT}/tls.port"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$TLS_KEY" -out "$TLS_CERT" -days 1 \
+        -subj "/CN=127.0.0.1" \
+        -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+
+    python3 - "$TLS_CERT" "$TLS_KEY" "$TLS_PORT_FILE" "${BASE_URL}/latest-linux.json" <<'PY' &
+import http.server, socketserver, ssl, sys
+
+cert, key, port_file, target_http = sys.argv[1:5]
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", target_http)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+httpd = socketserver.TCPServer(("127.0.0.1", 0), RedirectHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+with open(port_file, "w", encoding="utf-8") as f:
+    f.write(str(httpd.server_address[1]))
+httpd.serve_forever()
+PY
+    TLS_SERVER_PID=$!
+
+    for _ in $(seq 1 50); do
+        [ -s "$TLS_PORT_FILE" ] && break
+        sleep 0.05
+    done
+    [ -s "$TLS_PORT_FILE" ] || { echo "FAIL: local TLS redirect server failed to start" >&2; exit 1; }
+    TLS_PORT="$(cat "$TLS_PORT_FILE")"
+
+    if CURL_CA_BUNDLE="$TLS_CERT" \
+       MARROW_UPDATE_URL="https://127.0.0.1:${TLS_PORT}/downgrade.json" \
+       MARROW_HOME="$M_HOME" \
+       MARROW_BIN_DIR="$M_BIN" \
+       XDG_DATA_HOME="$M_SHARE" \
+       NO_COLOR=1 \
+       sh "$ROOT/scripts/install.sh" >/dev/null 2>&1; then
+        echo "FAIL: HTTPS -> HTTP redirect downgrade unexpectedly succeeded!" >&2
+        exit 1
+    fi
+    echo "[smoke] PASS: non-loopback HTTP & live TLS HTTPS->HTTP redirect downgrade refused cleanly"
+else
+    echo "[smoke] PASS: non-loopback HTTP refused & --proto-redir '=https' verified"
+fi
 
 echo "[smoke] ALL INSTALL + UPDATE SMOKE CHECKS PASSED!"

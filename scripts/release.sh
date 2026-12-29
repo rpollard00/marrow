@@ -67,6 +67,12 @@ if [ -z "$VERSION" ]; then
     fi
 fi
 VERSION="${VERSION#v}"
+VERSION="${VERSION#V}"
+
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+    echo "release.sh: --version must be valid SemVer (got: '$VERSION')" >&2
+    exit 2
+fi
 
 if [ -z "$CHANNEL" ]; then
     case "$VERSION" in
@@ -80,6 +86,12 @@ case "$CHANNEL" in
     *) echo "release.sh: --channel must be stable or nightly (got: $CHANNEL)" >&2; exit 2 ;;
 esac
 
+if [ "$CHANNEL" = "nightly" ]; then
+    RELEASE_TAG="nightly"
+else
+    RELEASE_TAG="v${VERSION}"
+fi
+
 if [ -n "$NOTES_FILE" ]; then
     [ -f "$NOTES_FILE" ] || { echo "release.sh: notes file not found: $NOTES_FILE" >&2; exit 1; }
     NOTES="$(cat "$NOTES_FILE")"
@@ -90,7 +102,7 @@ if [ -z "$NOTES" ]; then
 fi
 
 if [ -z "$BASE_URL" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
+    BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
 fi
 BASE_URL="${BASE_URL%/}"
 
@@ -163,7 +175,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     appimage:  $( [ "$SKIP_APPIMAGE" -eq 1 ] && echo "<skipped>" || echo "${APPIMAGE_PATH}" )
     manifest:  ${MANIFEST_PATH}
     checksums: ${SUMS_PATH}
-  publish:     $( [ "$PUBLISH" -eq 1 ] && echo "gh release create v${VERSION}" || echo "no (local build only)" )
+  publish:     $( [ "$PUBLISH" -eq 1 ] && { [ "$CHANNEL" = "nightly" ] && echo "gh release create/upload ${RELEASE_TAG} --prerelease --clobber" || echo "gh release create ${RELEASE_TAG}"; } || echo "no (local build only; tag: ${RELEASE_TAG})" )
 EOF
     exit 0
 fi
@@ -177,7 +189,32 @@ has_native_build_env() {
 
 mkdir -p "$OUT_ABS"
 STAGE_DIR="$(mktemp -d "${OUT_ABS}/.stage-XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+WORKSPACE_BIN_STAGE=""
+VERSION_BLOOD="$ROOT/pkg/marrow_update/version.blood"
+VERSION_BACKUP=""
+
+cleanup() {
+    if [ -n "$VERSION_BACKUP" ] && [ -f "$VERSION_BACKUP" ]; then
+        cp "$VERSION_BACKUP" "$VERSION_BLOOD"
+        rm -f "$VERSION_BACKUP"
+        VERSION_BACKUP=""
+    fi
+    if [ -n "$WORKSPACE_BIN_STAGE" ] && [ -d "$WORKSPACE_BIN_STAGE" ]; then
+        rm -rf "$WORKSPACE_BIN_STAGE"
+    fi
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
+    fi
+}
+trap cleanup EXIT
+
+restore_version_blood() {
+    if [ -n "$VERSION_BACKUP" ] && [ -f "$VERSION_BACKUP" ]; then
+        cp "$VERSION_BACKUP" "$VERSION_BLOOD"
+        rm -f "$VERSION_BACKUP"
+        VERSION_BACKUP=""
+    fi
+}
 
 BIN_STAGE="${STAGE_DIR}/bin"
 mkdir -p "$BIN_STAGE"
@@ -202,30 +239,61 @@ if [ "$SKIP_BUILD" -eq 1 ]; then
     copy_prebuilt ribod ribod roamd
     copy_prebuilt ribo ribo bloodpie
 else
+    if [ -f "$VERSION_BLOOD" ]; then
+        VERSION_BACKUP="$(mktemp "${TMPDIR:-/tmp}/marrow-version-blood.XXXXXX")"
+        cp "$VERSION_BLOOD" "$VERSION_BACKUP"
+        cat > "$VERSION_BLOOD" <<EOF
+/// Authoritative Marrow release version propagated into \`mito\`, \`ribo\`, and \`ribod\`.
+/// Temporarily overridden during \`scripts/release.sh --version <VERSION>\` builds.
+namespace marrow.update
+
+pub const MARROW_VERSION: str = "${VERSION}"
+EOF
+    fi
+
+    ensure_generated_assets() {
+        if [ ! -f "$ROOT/pkg/ribo_host/protocols/xdg-shell-client-protocol.h" ]; then
+            echo "[release] Generating missing Wayland protocol headers..."
+            "$ROOT/scripts/gen-protocols.sh"
+        fi
+        if [ ! -f "$ROOT/pkg/ribo_host/shaders/spv/quad.vert.spv" ]; then
+            echo "[release] Compiling missing SPIR-V shaders..."
+            "$ROOT/scripts/compile-shaders.sh"
+        fi
+    }
+
     build_inside_env() {
-        local out_rel="$1"
-        echo "[release] Building mito (${MITO_ENTRY})..."
-        blood build "$MITO_ENTRY" -o "${out_rel}/mito"
-        echo "[release] Building ribod (${RIBOD_ENTRY})..."
-        blood build "$RIBOD_ENTRY" -o "${out_rel}/ribod"
-        echo "[release] Building ribo (${RIBO_ENTRY})..."
-        blood build "$RIBO_ENTRY" -o "${out_rel}/ribo"
-        chmod 0755 "${out_rel}/mito" "${out_rel}/ribod" "${out_rel}/ribo"
+        local out_dir="$1"
+        ensure_generated_assets
+        echo "[release] Building mito (${MITO_ENTRY}, v${VERSION})..."
+        blood build "$MITO_ENTRY" -o "${out_dir}/mito"
+        echo "[release] Building ribod (${RIBOD_ENTRY}, v${VERSION})..."
+        blood build "$RIBOD_ENTRY" -o "${out_dir}/ribod"
+        echo "[release] Building ribo (${RIBO_ENTRY}, v${VERSION})..."
+        blood build "$RIBO_ENTRY" -o "${out_dir}/ribo"
+        chmod 0755 "${out_dir}/mito" "${out_dir}/ribod" "${out_dir}/ribo"
     }
 
     if [ "$IN_CONTAINER" -eq 0 ] && ! has_native_build_env; then
         if command -v docker >/dev/null 2>&1 && docker image inspect "${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}" >/dev/null 2>&1; then
             REL_BIN_STAGE="${BIN_STAGE#"$ROOT"/}"
+            COPY_BACK=0
             if [ "$REL_BIN_STAGE" = "$BIN_STAGE" ]; then
-                echo "release.sh: --out-dir must be inside workspace when building via scripts/dev-shell.sh" >&2
-                exit 1
+                WORKSPACE_BIN_STAGE="$(mktemp -d "$ROOT/.release-stage-XXXXXX")"
+                REL_BIN_STAGE="${WORKSPACE_BIN_STAGE#"$ROOT"/}"
+                COPY_BACK=1
             fi
             echo "[release] Native libs unavailable on host; building inside scripts/dev-shell.sh..."
             "$ROOT/scripts/dev-shell.sh" "set -euo pipefail
+                [ -f pkg/ribo_host/protocols/xdg-shell-client-protocol.h ] || ./scripts/gen-protocols.sh
+                [ -f pkg/ribo_host/shaders/spv/quad.vert.spv ] || ./scripts/compile-shaders.sh
                 blood build '${MITO_ENTRY}' -o '${REL_BIN_STAGE}/mito'
                 blood build '${RIBOD_ENTRY}' -o '${REL_BIN_STAGE}/ribod'
                 blood build '${RIBO_ENTRY}' -o '${REL_BIN_STAGE}/ribo'
                 chmod 0755 '${REL_BIN_STAGE}/mito' '${REL_BIN_STAGE}/ribod' '${REL_BIN_STAGE}/ribo'"
+            if [ "$COPY_BACK" -eq 1 ]; then
+                cp "${WORKSPACE_BIN_STAGE}/mito" "${WORKSPACE_BIN_STAGE}/ribod" "${WORKSPACE_BIN_STAGE}/ribo" "${BIN_STAGE}/"
+            fi
         else
             echo "release.sh: blood + Arch GPU dev libraries not found and Docker image unavailable" >&2
             exit 1
@@ -233,6 +301,8 @@ else
     else
         build_inside_env "$BIN_STAGE"
     fi
+
+    restore_version_blood
 fi
 
 # Generate desktop entry and cellular SVG icon for Ribo.
@@ -416,10 +486,17 @@ if [ "$PUBLISH" -eq 1 ]; then
     if [ "$HAS_APPIMAGE" -eq 1 ]; then
         UPLOAD_FILES+=("${APPIMAGE_PATH}")
     fi
-    GH_FLAGS=(--repo "${REPO}" --title "Marrow v${VERSION}" --notes "${NOTES}")
     if [ "$CHANNEL" = "nightly" ]; then
-        GH_FLAGS+=(--prerelease)
+        if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "[release] Updating rolling ${RELEASE_TAG} release on ${REPO} via gh release upload --clobber..."
+            gh release upload "${RELEASE_TAG}" "${UPLOAD_FILES[@]}" --repo "${REPO}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${REPO}" --title "Marrow v${VERSION} (nightly)" --notes "${NOTES}" --prerelease
+        else
+            echo "[release] Creating rolling ${RELEASE_TAG} release on ${REPO} via gh release create..."
+            gh release create "${RELEASE_TAG}" "${UPLOAD_FILES[@]}" --repo "${REPO}" --title "Marrow v${VERSION} (nightly)" --notes "${NOTES}" --prerelease
+        fi
+    else
+        echo "[release] Publishing ${RELEASE_TAG} to ${REPO} via gh release create..."
+        gh release create "${RELEASE_TAG}" "${UPLOAD_FILES[@]}" --repo "${REPO}" --title "Marrow v${VERSION}" --notes "${NOTES}"
     fi
-    echo "[release] Publishing v${VERSION} to ${REPO} via gh release create..."
-    gh release create "v${VERSION}" "${UPLOAD_FILES[@]}" "${GH_FLAGS[@]}"
 fi
