@@ -1,0 +1,865 @@
+/// Single-process native Blood `roamd` server daemon (`bloodpie.roam_daemon`):
+/// - Opens unified `server/store.sqlite` WAL co-tenanting `chord_*`, `durable_*`,
+///   `roam_things_fts`, `roam_sign_ins`, and `roam_sign_in_links`
+/// - Enforces fail-closed `/etc/pi` policy check at startup before binding sockets
+/// - Ensures default `"home"` Place
+/// - Binds `server.sock` (`0600`, `SO_PEERCRED`), `chord.sock` (`0600`, `SO_PEERCRED`),
+///   and loopback HTTP/WS `127.0.0.1:<port>`
+/// - Atomically writes `port.json` (`tmp` + `fsync` + `rename`) and notifies `--ready-fd`
+/// - Runs a single nonblocking `poll()` event loop across all 3 listeners and active clients
+/// - Cleanly removes `port.json`, unlinks sockets, and closes stores on shutdown
+namespace bloodpie.roam_daemon
+
+@derive(Eq, Show)
+pub struct DaemonOptions {
+    pub data_dir: str
+    pub home_dir: str
+    pub port: u16 = 0u16
+    pub policy_path: Option<str> = .None
+    pub ready_fd: Option<i32> = .None
+    pub expected_uid: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum HttpClientMode {
+    Http
+    WebSocket
+}
+
+priv struct HttpClientSlot {
+    fd: i32
+    mode: HttpClientMode
+    recv_buf: Vec<u8>
+    ws_frag_op: u8
+    ws_frag_buf: Vec<u8>
+    session: Option<ChordSession>
+}
+
+priv linear struct ChordIpcSlot {
+    conn: bloodpie.chord_ipc.ChordUnixConn
+    session: ChordSession
+}
+
+pub linear struct RoamDaemon {
+    pub data_dir: str
+    pub server_sock_path: str
+    pub chord_sock_path: str
+    pub port_json_path: str
+    pub port: u16
+    pub pid: i32
+    pub expected_uid: u32
+    pub incarnation: str
+    pub stop_requested: bool
+    pub chord_store: bloodpie.roam_chord.ChordStore
+    pub durable_store: bloodpie.durable_store.SqliteDurableStore
+    pub coordinator: bloodpie.durable_runtime.CommitCoordinator
+    pub admission: bloodpie.roam_things.RoamAdmission
+    pub plugins: Vec<bloodpie.roam_plugins.PluginMeta>
+    pub radius_config: Option<bloodpie.roam_radius.RadiusConfig>
+    priv http_fd: i32
+    priv server_sock_fd: i32
+    priv chord_listener: bloodpie.chord_ipc.ChordUnixListener
+    priv http_clients: Vec<HttpClientSlot>
+    priv chord_clients: Vec<ChordIpcSlot>
+    priv next_link_id: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Generates a random RFC 4122 UUID v4 string using OpenSSL CSPRNG (`bloodpie.pi_sys.random_bytes`).
+pub fn mint_uuid_v4() -> str
+    needs { bloodpie.pi_sys.PiSysFfi }
+    fails { DaemonError }
+{
+    let raw = match try bloodpie.pi_sys.random_bytes(16u64) {
+        .Ok(b) => b
+        .Err(e) => fail .Io { msg: "OpenSSL CSPRNG failed: $e" }
+    }
+    raw[6] = (raw[6] & 0x0fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        out.push_byte(hex_nibble((raw[i] >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(raw[i] & 0x0fu8))
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .Io { msg: "uuid utf-8 encoding failed" }
+    }
+}
+
+/// Loads admin policy fail-closed:
+/// - If `policy_path` is explicitly provided, it MUST exist and pass strict permission + closed-schema checks.
+/// - If `policy_path` is `.None`, loads `/etc/pi` if present (still failing closed if `/etc/pi` is invalid/insecure).
+pub fn load_startup_policy(policy_path: Option<str>) -> bloodpie.roam_auth.AdminPolicy
+    needs { std.sys.Fs, bloodpie.pi_sys.PiSysFfi }
+    fails { DaemonError }
+{
+    match policy_path {
+        .Some(p) => {
+            let st = match try std.sys.Fs.lstat(p) {
+                .Ok(s) => s
+                .Err(e) => fail .Policy { err: .IoError { path: p.clone(), msg: "$e" } }
+            }
+            if st.kind == .Dir {
+                match try bloodpie.roam_auth.load_admin_policy_dir(p) {
+                    .Ok(pol) => pol
+                    .Err(e) => fail .Policy { err: e }
+                }
+            } else {
+                match try bloodpie.roam_auth.load_admin_policy_file(p) {
+                    .Ok(pol) => pol
+                    .Err(e) => fail .Policy { err: e }
+                }
+            }
+        }
+        .None => {
+            match try bloodpie.roam_auth.load_admin_policy_dir("/etc/pi") {
+                .Ok(pol) => pol
+                .Err(e) => fail .Policy { err: e }
+            }
+        }
+    }
+}
+
+priv fn format_port_json(port: u16, pid: i32, server_sock: str, chord_sock: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("port", port.to_u64())
+        w.field_i64("pid", pid.to_i64())
+        w.field_str("host", "127.0.0.1")
+        w.field_str("origin", "http://127.0.0.1:$port")
+        w.field_str("serverSock", server_sock)
+        w.field_str("chordSock", chord_sock)
+    }
+    let out = w.finish()
+    out.push("\n")
+    out
+}
+
+priv fn make_dir_0700(path: str) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { DaemonError }
+{
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(()) => {}
+        .Err(e) => fail .Io { msg: "mkdir $path failed: $e" }
+    }
+    let rc = RoamNetFfi.chmod(std.bytes.of_str(path).view_of(), 0o700u32)
+    if rc < 0 {
+        fail .Io { msg: "chmod 0700 $path failed (errno ${net_errno(rc)})" }
+    }
+}
+
+/// Starts a live single-process `RoamDaemon` instance.
+pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
+    needs {
+        std.sys.Fs,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        RoamNetFfi
+    }
+    fails { DaemonError }
+{
+    if options.data_dir.trim().is_empty() || !options.data_dir.starts_with("/") {
+        fail .InvalidArg { msg: "--dir must be an absolute path" }
+    }
+
+    // 1. Fail-closed `/etc/pi` policy check BEFORE touching sockets or `port.json`.
+    let policy = load_startup_policy(options.policy_path)?
+
+    let data_dir = std.path.normalize(options.data_dir)
+    let home_dir = if !options.home_dir.is_empty() && options.home_dir.starts_with("/") {
+        std.path.normalize(options.home_dir)
+    } else {
+        data_dir.clone()
+    }
+    let server_dir = std.path.join(data_dir, "server")
+    let db_path = std.path.join(server_dir, "store.sqlite")
+    let server_sock_path = std.path.join(data_dir, "server.sock")
+    let chord_sock_path = std.path.join(data_dir, "chord.sock")
+    let port_json_path = std.path.join(data_dir, "port.json")
+
+    // 2. Ensure `0700` data directory layout (required by `bloodpie.pi` `SO_PEERCRED` check).
+    make_dir_0700(data_dir)?
+    make_dir_0700(server_dir)?
+
+    let now_ms = RoamNetFfi.wall_ms()
+    let pid = RoamNetFfi.getpid()
+    let expected_uid = options.expected_uid ?? RoamNetFfi.geteuid()
+    let incarnation = mint_uuid_v4()?
+    let sip_key = match try bloodpie.roam_auth.random_sip_key() {
+        .Ok(k) => k
+        .Err(e) => fail .Auth { err: e }
+    }
+
+    // 3. Open unified `server/store.sqlite` co-tenanting `chord_*`, `roam_things_fts`,
+    //    `roam_sign_ins`, `roam_sign_in_links`, and all 13 `durable_*` STRICT tables.
+    let chord_store = match try bloodpie.roam_chord.ChordStore.open(db_path, true) {
+        .Ok(s) => s
+        .Err(e) => fail .Chord { err: e }
+    }
+
+    match try bloodpie.roam_things.init_roam_things_store(mut chord_store) {
+        .Ok(()) => {}
+        .Err(e) => {
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+
+    match try bloodpie.roam_auth.init_sign_ins_table(chord_store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Auth { err: e }
+        }
+    }
+
+    match try bloodpie.roam_auth.init_sign_in_links_table(chord_store.db) {
+        .Ok(()) => {}
+        .Err(e) => {
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Auth { err: e }
+        }
+    }
+
+    let durable_store = match try bloodpie.durable_store.SqliteDurableStore.open(db_path, "", now_ms) {
+        .Ok(ds) => ds
+        .Err(e) => {
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Durable { err: e }
+        }
+    }
+
+    // Ensure default "home" Place exists idempotently.
+    match try bloodpie.roam_things.ensure_default_home_place(mut chord_store, home_dir, now_ms) {
+        .Ok(_) => {}
+        .Err(e) => {
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+
+    // Configure RoamAdmission with policy and default local owner role.
+    let srv_cfg = bloodpie.roam_things.RoamServerConfig.default_for_dir("roamd", data_dir, home_dir)
+    let admission = match try bloodpie.roam_things.RoamAdmission.new(move srv_cfg, move policy) {
+        .Ok(a) => a
+        .Err(e) => {
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Things { err: e }
+        }
+    }
+    let _ = admission.set_role("owner", .Owner)
+
+    // 4. Bind `server.sock` (0600), `chord.sock` (0600), and loopback TCP HTTP/WS.
+    let server_sock_fd = match try unix_listen_0600(server_sock_path) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    let chord_listener = match try bloodpie.chord_ipc.ChordUnixListener.bind(chord_sock_path) {
+        .Ok(l) => l
+        .Err(e) => {
+            RoamNetFfi.close(server_sock_fd)
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail .Ipc { err: e }
+        }
+    }
+
+    let (http_fd, bound_port) = match try tcp_listen_loopback(options.port) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            bloodpie.chord_ipc.ChordUnixListener.close(move chord_listener)
+            RoamNetFfi.close(server_sock_fd)
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    // 5. Write `port.json` atomically (`tmp` + `fsync` + `rename`).
+    let port_json = format_port_json(bound_port, pid, server_sock_path, chord_sock_path)
+    match try write_file_atomic(data_dir, "port.json", port_json, 0o600u32) {
+        .Ok(()) => {}
+        .Err(e) => {
+            RoamNetFfi.close(http_fd)
+            bloodpie.chord_ipc.ChordUnixListener.close(move chord_listener)
+            RoamNetFfi.close(server_sock_fd)
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+            bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+            bloodpie.roam_chord.ChordStore.close(move chord_store)
+            fail e
+        }
+    }
+
+    // 6. Optional `--ready-fd <fd>` readiness notification.
+    if options.ready_fd is .Some(rfd) {
+        if rfd >= 0 {
+            let ready_line = "{\"port\":$bound_port,\"pid\":$pid}\n"
+            let _ = RoamNetFfi.write_fd(rfd, std.bytes.of_str(ready_line).view_of())
+        }
+    }
+
+    let coordinator = bloodpie.durable_runtime.CommitCoordinator.with_lease(
+        "roamd:$pid",
+        bloodpie.durable_core.FenceToken.new(1u64),
+        30_000,
+        bloodpie.durable_core.CommitSeq.new(0u64)
+    )
+
+    RoamDaemon {
+        data_dir,
+        server_sock_path,
+        chord_sock_path,
+        port_json_path,
+        port: bound_port,
+        pid,
+        expected_uid,
+        incarnation,
+        stop_requested: false,
+        chord_store: move chord_store,
+        durable_store: move durable_store,
+        coordinator,
+        admission,
+        plugins: [],
+        radius_config: .None,
+        http_fd,
+        server_sock_fd,
+        chord_listener: move chord_listener,
+        http_clients: [],
+        chord_clients: Vec.new_linear<ChordIpcSlot>(),
+        next_link_id: 1u64,
+        sip_key,
+    }
+}
+
+priv fn read_line_with_timeout(fd: i32, timeout_ms: i32) -> Option<str> needs { RoamNetFfi } {
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    loop () {
+        match read_socket_timed(fd, 4096u64, timeout_ms) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                let done = for i in 0..chunk.len() {
+                    if chunk[i] == 10u8 {
+                        break true
+                    }
+                    acc.push_byte(chunk[i])
+                    if acc.len() > MAX_SERVER_SOCK_LINE_BYTES {
+                        return .None
+                    }
+                } else {
+                    false
+                }
+                if done { break }
+                continue()
+            }
+            .Err(_) => break
+        }
+    }
+    if acc.is_empty() { return .None }
+    (try acc.to_str()).ok()
+}
+
+priv fn trim_front_bytes(buf: Vec<u8>, n: u64) -> Vec<u8> {
+    if n >= buf.len() { return [] }
+    buf.slice(n, buf.len())
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) -> () {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn handle_ws_buffer(
+    mut client: HttpClientSlot,
+    incarnation: str,
+    mut chord_store: bloodpie.roam_chord.ChordStore,
+    mut admission: bloodpie.roam_things.RoamAdmission,
+    now_ms: i64
+) -> bool
+    needs { RoamNetFfi, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+{
+    loop () {
+        if client.recv_buf.is_empty() { return true }
+        let dec = decode_ws_frame(
+            client.recv_buf.view_of(),
+            true,
+            bloodpie.roam_chord.DEFAULT_MAX_PART_BYTES
+        )
+        match move dec {
+            .Incomplete => return true
+            .Error { msg: _ } => {
+                let close_payload: Vec<u8> = [0x03u8, 0xeau8] // 1002 protocol error
+                let frame = encode_ws_server_frame(WS_OP_CLOSE, close_payload.view_of())
+                let _ = write_socket_all(client.fd, frame.view_of(), 1000)
+                return false
+            }
+            .Frame { frame, consumed } => {
+                client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
+                if frame.opcode == WS_OP_CLOSE {
+                    let reply = encode_ws_server_frame(WS_OP_CLOSE, frame.payload.view_of())
+                    let _ = write_socket_all(client.fd, reply.view_of(), 1000)
+                    return false
+                }
+                if frame.opcode == WS_OP_PING {
+                    let reply = encode_ws_server_frame(WS_OP_PONG, frame.payload.view_of())
+                    if write_socket_all(client.fd, reply.view_of(), 2000).is_err() {
+                        return false
+                    }
+                    continue()
+                }
+                if frame.opcode == WS_OP_PONG {
+                    continue()
+                }
+
+                // Handle binary/text/continuation frames
+                let complete_op: u8 = if frame.opcode == WS_OP_CONT {
+                    append_bytes(mut client.ws_frag_buf, frame.payload.view_of())
+                    if !frame.fin { continue() }
+                    let op = client.ws_frag_op
+                    client.ws_frag_op = 0u8
+                    op
+                } else if !frame.fin {
+                    client.ws_frag_op = frame.opcode
+                    client.ws_frag_buf.clear()
+                    append_bytes(mut client.ws_frag_buf, frame.payload.view_of())
+                    continue()
+                } else {
+                    client.ws_frag_buf = move frame.payload
+                    frame.opcode
+                }
+
+                let msg_bytes = std.mem.replace(mut client.ws_frag_buf, [])
+                if complete_op == WS_OP_BINARY {
+                    if (try bloodpie.roam_chord.decode_wire_envelope(msg_bytes.view_of())) is .Ok(env) {
+                        let sess_opt = std.mem.replace(mut client.session, .None)
+                        if sess_opt is .Some(sess) {
+                            let replies = handle_chord_wire_envelope(
+                                mut sess,
+                                env,
+                                incarnation,
+                                mut chord_store,
+                                mut admission,
+                                now_ms
+                            )
+                            client.session = .Some(move sess)
+                            for ri in 0..replies.len() {
+                                if (try bloodpie.roam_chord.encode_wire_envelope(replies[ri])) is .Ok(raw) {
+                                    let ws_out = encode_ws_server_frame(WS_OP_BINARY, raw.view_of())
+                                    if write_socket_all(client.fd, ws_out.view_of(), 2000).is_err() {
+                                        return false
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let close_payload: Vec<u8> = [0x03u8, 0xeau8]
+                        let cf = encode_ws_server_frame(WS_OP_CLOSE, close_payload.view_of())
+                        let _ = write_socket_all(client.fd, cf.view_of(), 1000)
+                        return false
+                    }
+                }
+                continue()
+            }
+        }
+    }
+}
+
+priv fn handle_http_client_event(
+    mut client: HttpClientSlot,
+    d_port: u16,
+    d_plugins: u64,
+    d_incarnation: str,
+    d_sip_key: std.crypto.SipKey,
+    mut next_link_id: u64,
+    mut chord_store: bloodpie.roam_chord.ChordStore,
+    mut admission: bloodpie.roam_things.RoamAdmission,
+    now_ms: i64
+) -> bool
+    needs { RoamNetFfi, bloodpie.sqlite_wal.SqlSys, bloodpie.pi_sys.PiSysFfi }
+{
+    match read_socket_nonblocking(client.fd, 65_536u64) {
+        .Ok(.Some(chunk)) => {
+            if chunk.is_empty() { return false }
+            append_bytes(mut client.recv_buf, chunk.view_of())
+        }
+        .Ok(.None) => return true
+        .Err(_) => return false
+    }
+
+    if client.mode == .WebSocket {
+        return handle_ws_buffer(mut client, d_incarnation, mut chord_store, mut admission, now_ms)
+    }
+
+    let parsed = parse_http_request(client.recv_buf.view_of(), d_sip_key)
+    match move parsed {
+        .Incomplete => true
+        .Malformed { reason } => {
+            let resp = build_http_response(400u16, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"$reason\"}")
+            let _ = write_socket_all(client.fd, resp.view_of(), 1000)
+            false
+        }
+        .Ready { req, consumed } => {
+            let outcome = dispatch_http_request(req, chord_store, d_port, d_plugins, now_ms)
+            match move outcome {
+                .ReplyAndClose { response_bytes } => {
+                    let _ = write_socket_all(client.fd, response_bytes.view_of(), 2000)
+                    false
+                }
+                .UpgradeWebSocket { response_bytes, auth } => {
+                    if write_socket_all(client.fd, response_bytes.view_of(), 2000).is_err() {
+                        return false
+                    }
+                    let lid = next_link_id
+                    next_link_id += 1u64
+                    let sess = match try ChordSession.new(lid, auth.principal.person) {
+                        .Ok(s) => s
+                        .Err(_) => return false
+                    }
+                    client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
+                    client.mode = .WebSocket
+                    client.session = .Some(move sess)
+                    handle_ws_buffer(mut client, d_incarnation, mut chord_store, mut admission, now_ms)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_chord_ipc_slot_readable(
+    mut slot: ChordIpcSlot,
+    incarnation: str,
+    mut chord_store: bloodpie.roam_chord.ChordStore,
+    mut admission: bloodpie.roam_things.RoamAdmission,
+    now_ms: i64
+) -> bool
+    needs {
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi
+    }
+{
+    let msg = slot.conn.recv(50) catch {
+        bloodpie.chord_ipc.IpcError.TimedOut => return true
+        bloodpie.chord_ipc.IpcError.Closed
+            | bloodpie.chord_ipc.IpcError.PeerCredMismatch
+            | bloodpie.chord_ipc.IpcError.AddressInUse
+            | bloodpie.chord_ipc.IpcError.FrameTooLarge
+            | bloodpie.chord_ipc.IpcError.Protocol { .. }
+            | bloodpie.chord_ipc.IpcError.InvalidFd
+            | bloodpie.chord_ipc.IpcError.MissingFd
+            | bloodpie.chord_ipc.IpcError.UnexpectedFd
+            | bloodpie.chord_ipc.IpcError.ChordCodec { .. }
+            | bloodpie.chord_ipc.IpcError.Errno { .. } => return false
+    }
+    match msg {
+        .Hello { caps } => {
+            let agreed = caps & bloodpie.chord_ipc.DEFAULT_CAPS
+            if (try slot.conn.send(.Hello { caps: agreed })).is_err() { return false }
+            true
+        }
+        .Ping { seq } => {
+            if (try slot.conn.send(.Pong { seq })).is_err() { return false }
+            true
+        }
+        .Pong { seq: _ } => true
+        .ChordFrame { frame } => {
+            let env = bloodpie.roam_chord.WireEnvelope.plain(frame.clone())
+            let replies = handle_chord_wire_envelope(
+                mut slot.session,
+                env,
+                incarnation,
+                mut chord_store,
+                mut admission,
+                now_ms
+            )
+            for i in 0..replies.len() {
+                let rframe = replies[i].frame.clone()
+                if (try slot.conn.send(.ChordFrame { frame: move rframe })).is_err() { return false }
+            }
+            true
+        }
+        .WidgetAttach { widget_id, width: _, height: _, memfd_fd } => {
+            let wid = widget_id.clone()
+            let mapped: Option<bloodpie.roam_widgets.WidgetMemfdReader> = try bloodpie.chord_ipc.map_attached_widget(memfd_fd)
+            bloodpie.chord_ipc.close_fd(memfd_fd)
+            match move mapped {
+                .Some(reader) => {
+                    let seq = reader.read_seq()
+                    bloodpie.roam_widgets.WidgetMemfdReader.close(move reader)
+                    if (try slot.conn.send(.WidgetReady { widget_id: wid, seq })).is_err() { return false }
+                    true
+                }
+                .None => true
+            }
+        }
+        .WidgetReady { widget_id: _, seq: _ } => true
+    }
+}
+
+/// Runs a single nonblocking `poll()` iteration over HTTP/WS, `server.sock`, `chord.sock`,
+/// and all active client connections. Returns `true` if the daemon should keep running.
+pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
+    needs {
+        RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi
+    }
+{
+    if d.stop_requested || RoamNetFfi.stop_requested() != 0 {
+        d.stop_requested = true
+        return false
+    }
+
+    let http_count = d.http_clients.len()
+    let chord_count = d.chord_clients.len()
+    let total_fds = 3u64 + http_count + chord_count
+    let fds: Vec<i32> = Vec.with_capacity(total_fds)
+    fds.push(d.http_fd)
+    fds.push(d.server_sock_fd)
+    fds.push(d.chord_listener.fd())
+    for i in 0..http_count {
+        fds.push(d.http_clients[i].fd)
+    }
+    for j in 0..chord_count {
+        fds.push(d.chord_clients[j].conn.fd())
+    }
+
+    let revents: Vec<u32> = Vec.filled(total_fds, 0u32)
+    let rc = RoamNetFfi.poll_fds(
+        fds.view_of(),
+        mut revents.items.slice_mut(0u64, total_fds),
+        timeout_ms
+    )
+    if rc <= 0 {
+        if RoamNetFfi.stop_requested() != 0 {
+            d.stop_requested = true
+            return false
+        }
+        return !d.stop_requested
+    }
+
+    let now_ms = RoamNetFfi.wall_ms()
+
+    // 1. Accept new HTTP/WS connections
+    if (revents[0] & POLL_EVENT_READ) != 0u32 {
+        loop () {
+            let out_fd: Vec<i32> = [-1]
+            let arc = RoamNetFfi.tcp_accept(d.http_fd, mut out_fd.items.slice_mut(0u64, 1u64))
+            if arc < 0 { break }
+            d.http_clients.push(HttpClientSlot {
+                fd: out_fd[0],
+                mode: .Http,
+                recv_buf: [],
+                ws_frag_op: 0u8,
+                ws_frag_buf: [],
+                session: .None,
+            })
+            continue()
+        }
+    }
+
+    // 2. Accept and serve `server.sock` commands (with strict `SO_PEERCRED` UID enforcement)
+    if (revents[1] & POLL_EVENT_READ) != 0u32 {
+        let radius_sid: Option<str> = match d.radius_config {
+            .Some(cfg) => if cfg.enabled { .Some(cfg.server_id.clone()) } else { .None }
+            .None => .None
+        }
+        loop () {
+            let accepted = try accept_server_sock_peercred(d.server_sock_fd, d.expected_uid)
+            match accepted {
+                .Ok(.Some((cfd, _, _))) => {
+                    if read_line_with_timeout(cfd, 1000) is .Some(line) {
+                        let resp = dispatch_server_sock_command(
+                            line,
+                            d.chord_store,
+                            d.port,
+                            d.pid,
+                            radius_sid,
+                            now_ms
+                        )
+                        let _ = write_socket_all(cfd, std.bytes.of_str(resp.json_line).view_of(), 2000)
+                        if resp.should_stop {
+                            d.stop_requested = true
+                        }
+                    }
+                    RoamNetFfi.close(cfd)
+                    continue()
+                }
+                .Ok(.None) => break
+                .Err(.PeerCredMismatch) => continue()
+                .Err(_) => break
+            }
+        }
+    }
+
+    // 3. Accept new `chord.sock` local IPC connections (with `SO_PEERCRED` UID enforcement)
+    if (revents[2] & POLL_EVENT_READ) != 0u32 {
+        match try d.chord_listener.accept_expecting_uid(50, d.expected_uid) {
+            .Ok(conn) => {
+                let lid = d.next_link_id
+                d.next_link_id += 1u64
+                match try ChordSession.new(lid, "owner") {
+                    .Ok(sess) => {
+                        d.chord_clients.push_linear(ChordIpcSlot { conn: move conn, session: move sess })
+                    }
+                    .Err(_) => bloodpie.chord_ipc.ChordUnixConn.close(move conn)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    // 4. Service existing HTTP/WS clients
+    if http_count > 0u64 {
+        let old_clients = std.mem.replace(mut d.http_clients, [])
+        let plugins_len = d.plugins.len()
+        let h_idx: u64 = 0u64
+        old_clients.drain_with { move slot =>
+            let ev = if h_idx < http_count { revents[3u64 + h_idx] } else { 0u32 }
+            h_idx += 1u64
+            if ev == 0u32 {
+                d.http_clients.push(move slot)
+            } else if (ev & POLL_EVENT_READ) != 0u32 {
+                let alive = handle_http_client_event(
+                    mut slot,
+                    d.port,
+                    plugins_len,
+                    d.incarnation,
+                    d.sip_key,
+                    mut d.next_link_id,
+                    mut d.chord_store,
+                    mut d.admission,
+                    now_ms
+                )
+                if alive {
+                    d.http_clients.push(move slot)
+                } else {
+                    RoamNetFfi.close(slot.fd)
+                }
+            } else {
+                RoamNetFfi.close(slot.fd)
+            }
+        }
+    }
+
+    // 5. Service existing `chord.sock` IPC clients (linear Vec drain_with)
+    if chord_count > 0u64 {
+        let old_ipc = std.mem.replace(mut d.chord_clients, Vec.new_linear<ChordIpcSlot>())
+        let idx: u64 = 0u64
+        old_ipc.drain_with { move slot =>
+            let ev = if idx < chord_count { revents[3u64 + http_count + idx] } else { 0u32 }
+            idx += 1u64
+            if ev == 0u32 {
+                d.chord_clients.push_linear(move slot)
+            } else if (ev & POLL_EVENT_READ) != 0u32 {
+                let alive = handle_chord_ipc_slot_readable(
+                    mut slot,
+                    d.incarnation,
+                    mut d.chord_store,
+                    mut d.admission,
+                    now_ms
+                )
+                if alive {
+                    d.chord_clients.push_linear(move slot)
+                } else {
+                    let ChordIpcSlot { conn, session: _ } = move slot
+                    bloodpie.chord_ipc.ChordUnixConn.close(move conn)
+                }
+            } else {
+                let ChordIpcSlot { conn, session: _ } = move slot
+                bloodpie.chord_ipc.ChordUnixConn.close(move conn)
+            }
+        }
+    }
+
+    !d.stop_requested && RoamNetFfi.stop_requested() == 0
+}
+
+/// Runs the daemon event loop until `stop` is received on `server.sock` or `SIGTERM`/`SIGINT` arrives.
+pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
+    needs {
+        RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi
+    }
+{
+    while d.step(50) {}
+}
+
+/// Gracefully shuts down `RoamDaemon`, removing `port.json`, unlinking sockets,
+/// and closing all connections and SQLite stores cleanly.
+pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
+    needs {
+        RoamNetFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.sqlite_wal.SqlSys
+    }
+{
+    let RoamDaemon {
+        data_dir: _,
+        server_sock_path,
+        chord_sock_path: _,
+        port_json_path,
+        port: _,
+        pid: _,
+        expected_uid: _,
+        incarnation: _,
+        stop_requested: _,
+        chord_store,
+        durable_store,
+        coordinator: _,
+        admission: _,
+        plugins: _,
+        radius_config: _,
+        http_fd,
+        server_sock_fd,
+        chord_listener,
+        http_clients,
+        chord_clients,
+        next_link_id: _,
+        sip_key: _,
+    } = move d
+
+    // Remove `port.json` first so observers immediately see shutdown.
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(port_json_path).view_of())
+
+    for i in 0..http_clients.len() {
+        RoamNetFfi.close(http_clients[i].fd)
+    }
+    chord_clients.drain_with { move slot =>
+        let ChordIpcSlot { conn, session: _ } = move slot
+        bloodpie.chord_ipc.ChordUnixConn.close(move conn)
+    }
+
+    RoamNetFfi.close(http_fd)
+    RoamNetFfi.close(server_sock_fd)
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
+    bloodpie.chord_ipc.ChordUnixListener.close(move chord_listener)
+
+    bloodpie.durable_store.SqliteDurableStore.close(move durable_store)
+    bloodpie.roam_chord.ChordStore.close(move chord_store)
+}

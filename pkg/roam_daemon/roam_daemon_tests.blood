@@ -1,0 +1,592 @@
+/// End-to-end live integration and security tests for `bloodpie.roam_daemon` (`roamd`).
+namespace bloodpie.roam_daemon
+
+priv fn http_raw_exchange(port: u16, req_text: str, timeout_ms: i32) -> str
+    needs { RoamNetFfi }
+    fails { DaemonError }
+{
+    let out_fd: Vec<i32> = [-1]
+    let rc = RoamNetFfi.tcp_connect(port, timeout_ms, mut out_fd.items.slice_mut(0u64, 1u64))
+    if rc < 0 {
+        fail .Io { msg: "tcp_connect port $port failed (errno ${net_errno(rc)})" }
+    }
+    let fd = out_fd[0]
+    defer RoamNetFfi.close(fd)
+
+    match write_socket_all(fd, std.bytes.of_str(req_text).view_of(), timeout_ms) {
+        .Ok(()) => {}
+        .Err(code) => fail .Io { msg: "http write failed (errno $code)" }
+    }
+
+    let acc = std.bytes.Bytes.with_capacity(1024u64)
+    loop () {
+        match read_socket_timed(fd, 8192u64, timeout_ms) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                acc.push_bytes(chunk.view_of())
+                continue()
+            }
+            .Err(_) => break
+        }
+    }
+    match try acc.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .Protocol { msg: "non-utf8 HTTP response" }
+    }
+}
+
+priv fn http_body_of(raw_resp: str) -> str {
+    match try raw_resp.find("\r\n\r\n") {
+        .Ok(pos) => raw_resp[(pos + 4u64)..raw_resp.len()].clone()
+        .Err(_) => ""
+    }
+}
+
+priv fn http_headers_of(raw_resp: str) -> str {
+    match try raw_resp.find("\r\n\r\n") {
+        .Ok(pos) => raw_resp[0..pos].clone()
+        .Err(_) => raw_resp.clone()
+    }
+}
+
+priv fn json_get_str_field(json_text: str, field_name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field_name)).ok() ?? return .None
+    let ds = bloodpie.core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn json_get_u64_field(json_text: str, field_name: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field_name)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn read_one_ws_server_frame(fd: i32, mut rx_buf: Vec<u8>, timeout_ms: i32) -> WsFrame
+    needs { RoamNetFfi }
+    fails { DaemonError }
+{
+    loop () {
+        match decode_ws_frame(rx_buf.view_of(), false, bloodpie.roam_chord.DEFAULT_MAX_PART_BYTES) {
+            .Frame { frame, consumed } => {
+                rx_buf = trim_front_bytes(rx_buf, consumed)
+                return frame
+            }
+            .Error { msg } => fail .Protocol { msg }
+            .Incomplete => {
+                match read_socket_timed(fd, 8192u64, timeout_ms) {
+                    .Ok(chunk) => {
+                        if chunk.is_empty() {
+                            fail .Io { msg: "unexpected EOF waiting for WebSocket frame" }
+                        }
+                        append_bytes(mut rx_buf, chunk.view_of())
+                        continue()
+                    }
+                    .Err(code) => fail .Io { msg: "ws read failed (errno $code)" }
+                }
+            }
+        }
+    }
+}
+
+test "RFC 6455 Section 1.3 Sec-WebSocket-Accept OpenSSL SHA-1 golden vector" {
+    provide { RoamNetFfi } {
+        let accept = compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")?
+        assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    }
+}
+
+test "CLI argument parsing covers start, status, stop, list --json, and --version" {
+    provide { std.sys.Host } {
+        assert parse_cli_args(["--version"])? == .Version
+        assert parse_cli_args(["status", "--dir", "/tmp/pi-a"])? == .Status { dir: "/tmp/pi-a" }
+        assert parse_cli_args(["stop", "--dir", "/tmp/pi-a"])? == .Stop { dir: "/tmp/pi-a" }
+        assert parse_cli_args(["list", "--json", "--dir", "/tmp/pis"])? == .List {
+            json: true,
+            dir: .Some("/tmp/pis"),
+        }
+        assert parse_cli_args([
+            "start", "--dir", "/tmp/pi-a", "--port", "4123", "--policy", "/etc/pi/pi.json", "--ready-fd", "7",
+        ])? == .Start {
+            dir: "/tmp/pi-a",
+            port: 4123u16,
+            policy: .Some("/etc/pi/pi.json"),
+            ready_fd: .Some(7),
+        }
+        assert (try parse_cli_args(["start", "--bogus"])).is_err()
+        assert (try parse_cli_args(["unknown-cmd"])).is_err()
+    }
+}
+
+test "fail-closed /etc/pi policy rejects unknown keys, insecure perms, and missing files before socket bind" {
+    provide {
+        std.sys.Host,
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("roamd-pol-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        // 1. Unknown key in JSONC policy -> fail-closed before creating sockets/port.json
+        let bad_dir = std.path.join(root, "d-unknown")
+        let bad_pol = std.path.join(root, "bad-unknown.json")
+        std.sys.write_text(bad_pol, "{\n  // comment\n  \"unknownAdminField\": true\n}\n")?
+        assert RoamNetFfi.chmod(std.bytes.of_str(bad_pol).view_of(), 0o600u32) == 0
+
+        let r1 = try RoamDaemon.start(DaemonOptions {
+            data_dir: bad_dir.clone(),
+            home_dir: root.clone(),
+            port: 0u16,
+            policy_path: .Some(bad_pol),
+            ready_fd: .None,
+            expected_uid: .None,
+        })
+        match move r1 {
+            .Ok(d) => {
+                RoamDaemon.close(move d)
+                assert false
+            }
+            .Err(e) => {
+                assert e is .Policy { err: .UnknownKey { .. } }
+            }
+        }
+        assert !((try std.sys.Fs.exists(std.path.join(bad_dir, "port.json"))).ok() ?? false)
+        assert !((try std.sys.Fs.exists(std.path.join(bad_dir, "server.sock"))).ok() ?? false)
+
+        // 2. World-writable policy file (0666) -> fail-closed InsecurePermissions
+        let perm_dir = std.path.join(root, "d-perms")
+        let perm_pol = std.path.join(root, "world-writable.json")
+        std.sys.write_text(perm_pol, "{\"plugins\":{\"ownFolder\":true}}\n")?
+        assert RoamNetFfi.chmod(std.bytes.of_str(perm_pol).view_of(), 0o666u32) == 0
+
+        let r2 = try RoamDaemon.start(DaemonOptions {
+            data_dir: perm_dir.clone(),
+            home_dir: root.clone(),
+            port: 0u16,
+            policy_path: .Some(perm_pol),
+            ready_fd: .None,
+            expected_uid: .None,
+        })
+        match move r2 {
+            .Ok(d) => {
+                RoamDaemon.close(move d)
+                assert false
+            }
+            .Err(e) => {
+                assert e is .Policy { err: .InsecurePermissions { .. } }
+            }
+        }
+        assert !((try std.sys.Fs.exists(std.path.join(perm_dir, "port.json"))).ok() ?? false)
+
+        // 3. Explicit --policy pointing to nonexistent path -> fail-closed IoError
+        let miss_dir = std.path.join(root, "d-missing")
+        let r3 = try RoamDaemon.start(DaemonOptions {
+            data_dir: miss_dir,
+            home_dir: root.clone(),
+            port: 0u16,
+            policy_path: .Some(std.path.join(root, "does-not-exist.json")),
+            ready_fd: .None,
+            expected_uid: .None,
+        })
+        match move r3 {
+            .Ok(d) => {
+                RoamDaemon.close(move d)
+                assert false
+            }
+            .Err(e) => {
+                assert e is .Policy { err: .IoError { .. } }
+            }
+        }
+
+        // 4. Valid 0600 JSONC policy -> starts cleanly and shuts down cleanly
+        let ok_dir = std.path.join(root, "d-valid")
+        let ok_pol = std.path.join(root, "valid.json")
+        std.sys.write_text(ok_pol, "{\n  // valid admin policy\n  \"plugins\": { \"ownFolder\": true, },\n}\n")?
+        assert RoamNetFfi.chmod(std.bytes.of_str(ok_pol).view_of(), 0o600u32) == 0
+
+        let d4 = RoamDaemon.start(DaemonOptions {
+            data_dir: ok_dir.clone(),
+            home_dir: root.clone(),
+            port: 0u16,
+            policy_path: .Some(ok_pol),
+            ready_fd: .None,
+            expected_uid: .None,
+        })?
+        let d4_port = d4.port
+        let had_port_json = (try std.sys.Fs.exists(std.path.join(ok_dir, "port.json"))).ok() ?? false
+        RoamDaemon.close(move d4)
+        assert d4_port > 0u16
+        assert had_port_json
+        assert !std.sys.Fs.exists(std.path.join(ok_dir, "port.json"))?
+    }
+}
+
+test "server.sock rejects mismatched SO_PEERCRED UID" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("roamd-uid-")?
+        defer { let _ = try tmp.close() }
+        let sock_path = std.path.join(tmp.path(), "server.sock")
+
+        let lfd = unix_listen_0600(sock_path)?
+        defer {
+            RoamNetFfi.close(lfd)
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(sock_path).view_of())
+        }
+        assert (file_mode_bits(sock_path)? & 0o777u32) == 0o600u32
+
+        let my_uid = RoamNetFfi.geteuid()
+        let wrong_uid = my_uid + 1u32
+
+        // Connect as current user; server expects wrong_uid -> MUST fail PeerCredMismatch!
+        let cfd_out: Vec<i32> = [-1]
+        let cuid_out: Vec<u32> = [0u32]
+        let cpid_out: Vec<i32> = [-1]
+        let crc = RoamNetFfi.unix_connect(
+            std.bytes.of_str(sock_path).view_of(),
+            my_uid,
+            mut cfd_out.items.slice_mut(0u64, 1u64),
+            mut cuid_out.items.slice_mut(0u64, 1u64),
+            mut cpid_out.items.slice_mut(0u64, 1u64)
+        )
+        assert crc == 0
+        defer RoamNetFfi.close(cfd_out[0])
+
+        let acc = try accept_server_sock_peercred(lfd, wrong_uid)
+        assert acc is .Err(.PeerCredMismatch)
+    }
+}
+
+test "end-to-end live roamd: server.sock, port.json, /health, /_pi-roam/signed-in, /chord WS v6, chord.sock, and clean stop" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        bloodpie.sqlite_wal.SqlSys,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.chord_ipc.ChordSockFfi,
+        bloodpie.roam_widgets.WidgetFfi
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("roamd-e2e-")?
+        defer { let _ = try tmp.close() }
+        let root_path = tmp.path()
+        let data_dir = std.path.join(root_path, "my-pi")
+        let my_uid = RoamNetFfi.geteuid()
+
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+        let chord_sock = std.path.join(data_dir, "chord.sock")
+        let port_json_path = std.path.join(data_dir, "port.json")
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+
+        // Run the live nonblocking poll() daemon loop in a background task!
+        scope {
+            let srv_task = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: data_dir.clone(),
+                    home_dir: root_path.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = ready_ch.send(daemon.port)
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(0u16)
+                    }
+                }
+            }
+            errdefer {
+                let _ = (try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 1000)).ok()
+                let _ = std.tasks.Task.join(move srv_task)
+            }
+
+            let port = match try ready_ch.recv() {
+                .Ok(p) => p
+                .Err(_) => 0u16
+            }
+            assert port > 0u16
+            assert std.sys.Fs.exists(std.path.join(data_dir, "server/store.sqlite"))?
+            assert std.sys.Fs.exists(port_json_path)?
+            assert (file_mode_bits(server_sock)? & 0o777u32) == 0o600u32
+            assert (file_mode_bits(chord_sock)? & 0o777u32) == 0o600u32
+
+            // Verify atomic `port.json`
+            let port_json_raw = std.sys.Fs.read_text(port_json_path)?
+            assert json_get_u64_field(port_json_raw, "port") == .Some(port.to_u64())
+            assert json_get_str_field(port_json_raw, "origin") == .Some("http://127.0.0.1:$port")
+
+            // 1. `server.sock` `status` + `places` + `sign-in-link`
+            let st_raw = server_sock_exchange(server_sock, "{\"kind\":\"status\"}", my_uid, 3000)?
+            assert json_get_str_field(st_raw, "kind") == .Some("running")
+            assert json_get_u64_field(st_raw, "port") == .Some(port.to_u64())
+            assert json_get_u64_field(st_raw, "places") == .Some(1u64)
+
+            let places_raw = server_sock_exchange(
+                server_sock,
+                "{\"kind\":\"command\",\"name\":\"places\"}",
+                my_uid,
+                3000
+            )?
+            assert places_raw.contains("\"kind\":\"answer\"")
+            assert places_raw.contains("\"id\":\"home\"")
+
+            // Verify `roamd list --json --dir <data_dir>` reports v:1 and running
+            let list_out = build_list_json(.Some(data_dir.clone()))
+            assert list_out.contains("\"v\":1")
+            assert list_out.contains("\"state\":\"running\"")
+
+            let link_raw = server_sock_exchange(
+                server_sock,
+                "{\"kind\":\"command\",\"name\":\"sign-in-link\"}",
+                my_uid,
+                3000
+            )?
+            assert json_get_str_field(link_raw, "kind") == .Some("answer")
+            let link_url = json_get_str_field(link_raw, "value") ?? ""
+            let link_token = json_get_str_field(link_raw, "token") ?? ""
+            assert !link_url.is_empty() && !link_token.is_empty()
+            assert link_url.starts_with("http://127.0.0.1:$port/_pi-roam/sign-in/owner/#")
+            assert link_url.ends_with(link_token)
+
+            // 2. `GET /health`
+            let health_resp = http_raw_exchange(
+                port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                3000
+            )?
+            let health_hdrs = http_headers_of(health_resp)
+            let health_body = http_body_of(health_resp)
+            assert health_hdrs.starts_with("HTTP/1.1 200 OK")
+            assert !health_hdrs.contains("Set-Cookie") && !health_hdrs.contains("set-cookie")
+            assert health_body.contains("\"ok\":true")
+            assert json_get_u64_field(health_body, "places") == .Some(1u64)
+            assert json_get_u64_field(health_body, "things") == .Some(0u64)
+
+            // 3. `GET /_pi-roam/signed-in` rejects unauthenticated & Cookie-only requests (zero cookies!)
+            let unauth_resp = http_raw_exchange(
+                port,
+                "GET /_pi-roam/signed-in HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nCookie: pi_session=forged\r\nConnection: close\r\n\r\n",
+                3000
+            )?
+            assert http_headers_of(unauth_resp).starts_with("HTTP/1.1 401")
+            assert !http_headers_of(unauth_resp).contains("Set-Cookie")
+
+            // 4. `GET /_pi-roam/signed-in?token=<owner_link_token>` redeems 10-min single-use owner link -> session token
+            let redeem_resp = http_raw_exchange(
+                port,
+                "GET /_pi-roam/signed-in?token=$link_token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                3000
+            )?
+            let redeem_hdrs = http_headers_of(redeem_resp)
+            let redeem_body = http_body_of(redeem_resp)
+            assert redeem_hdrs.starts_with("HTTP/1.1 200 OK")
+            assert !redeem_hdrs.contains("Set-Cookie") && !redeem_hdrs.contains("set-cookie")
+            assert redeem_body.contains("\"signedIn\":true")
+            assert redeem_body.contains("\"redeemed\":true")
+            let session_token = json_get_str_field(redeem_body, "token") ?? ""
+            assert !session_token.is_empty()
+            assert session_token.contains(".")
+
+            // Single-use replay of the same owner link token MUST fail!
+            let replay_resp = http_raw_exchange(
+                port,
+                "GET /_pi-roam/signed-in?token=$link_token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                3000
+            )?
+            assert http_headers_of(replay_resp).starts_with("HTTP/1.1 401")
+
+            // Verify redeemed bearer token works on `GET /_pi-roam/signed-in`
+            let bearer_resp = http_raw_exchange(
+                port,
+                "GET /_pi-roam/signed-in HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $session_token\r\nConnection: close\r\n\r\n",
+                3000
+            )?
+            assert http_headers_of(bearer_resp).starts_with("HTTP/1.1 200 OK")
+            assert !http_headers_of(bearer_resp).contains("Set-Cookie")
+
+            // 5. Real RFC 6455 WebSocket upgrade on `/chord` using `Sec-WebSocket-Protocol: pi-roam, pi.token.<token>`
+            let ws_fd_out: Vec<i32> = [-1]
+            assert RoamNetFfi.tcp_connect(port, 3000, mut ws_fd_out.items.slice_mut(0u64, 1u64)) == 0
+            let ws_fd = ws_fd_out[0]
+            {
+                defer RoamNetFfi.close(ws_fd)
+                let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+                let upgrade_req = "GET /chord HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: pi-roam, pi.token.$session_token\r\n\r\n"
+                assert write_socket_all(ws_fd, std.bytes.of_str(upgrade_req).view_of(), 3000).is_ok()
+
+                // Read 101 upgrade response headers
+                let rx_buf: Vec<u8> = []
+                let hdr_end_pos: u64 = 0u64
+                let delim = std.bytes.of_str("\r\n\r\n")
+                loop () {
+                    if find_subslice(rx_buf.view_of(), delim.view_of()) is .Some(p) {
+                        hdr_end_pos = p
+                        break
+                    }
+                    let chunk = match read_socket_timed(ws_fd, 4096u64, 3000) {
+                        .Ok(c) => c
+                        .Err(_) => { assert false; break }
+                    }
+                    append_bytes(mut rx_buf, chunk.view_of())
+                    continue()
+                }
+                let up_hdrs = std.text.from_utf8_slice(rx_buf[0..hdr_end_pos])?
+                rx_buf = trim_front_bytes(rx_buf, hdr_end_pos + 4u64)
+
+                assert up_hdrs.starts_with("HTTP/1.1 101 Switching Protocols")
+                assert up_hdrs.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                assert up_hdrs.contains("Sec-WebSocket-Protocol: pi-roam")
+                // Security invariant: NEVER echo `pi.token.*` or set cookies!
+                assert !up_hdrs.contains("pi.token.")
+                assert !up_hdrs.contains(session_token)
+                assert !up_hdrs.contains("Set-Cookie")
+
+                // Binary Wire v6 Hello -> Hello
+                let client_uuid = "12345678-1234-4123-8123-123456789abc"
+                let hello_bytes = bloodpie.roam_chord.encode_wire_envelope(
+                    bloodpie.roam_chord.WireEnvelope.plain(.Hello {
+                        protocol: bloodpie.roam_chord.PROTOCOL_VERSION,
+                        incarnation: client_uuid,
+                        calls: .Some(100u64),
+                    })
+                )?
+                let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+                let ws_hello = encode_ws_client_frame(WS_OP_BINARY, hello_bytes.view_of(), mask)
+                assert write_socket_all(ws_fd, ws_hello.view_of(), 3000).is_ok()
+
+                let reply1 = read_one_ws_server_frame(ws_fd, mut rx_buf, 3000)?
+                assert reply1.opcode == WS_OP_BINARY
+                let env1 = bloodpie.roam_chord.decode_wire_envelope(reply1.payload.view_of())?
+                assert env1.frame is .Hello { protocol: 6u64, .. }
+
+                // Binary Wire v6 Ping -> Pong
+                let ping_bytes = bloodpie.roam_chord.encode_wire_envelope(
+                    bloodpie.roam_chord.WireEnvelope.plain(.Ping)
+                )?
+                let ws_ping = encode_ws_client_frame(WS_OP_BINARY, ping_bytes.view_of(), mask)
+                assert write_socket_all(ws_fd, ws_ping.view_of(), 3000).is_ok()
+
+                let reply2 = read_one_ws_server_frame(ws_fd, mut rx_buf, 3000)?
+                assert reply2.opcode == WS_OP_BINARY
+                let env2 = bloodpie.roam_chord.decode_wire_envelope(reply2.payload.view_of())?
+                assert env2.frame == .Pong
+
+                // Binary Wire v6 Hold("things") -> Bound, Call(create) -> State + Result, Ack
+                let hold_bytes = bloodpie.roam_chord.encode_wire_envelope(
+                    bloodpie.roam_chord.WireEnvelope.plain(.Hold {
+                        hold: 1u64,
+                        contract_type: "things",
+                        version: 1u64,
+                        fingerprint: "0123456789abcdef",
+                        params: bloodpie.roam_chord.Part.from_str("{}", false),
+                        address_kind: "local",
+                        address_params_json: "{}",
+                        principal_json: .None,
+                        incarnation: .None,
+                        chain: [],
+                        limit: .None,
+                        follows: .None,
+                        rebind: false,
+                    })
+                )?
+                let ws_hold = encode_ws_client_frame(WS_OP_BINARY, hold_bytes.view_of(), mask)
+                assert write_socket_all(ws_fd, ws_hold.view_of(), 3000).is_ok()
+
+                let reply3 = read_one_ws_server_frame(ws_fd, mut rx_buf, 3000)?
+                let env3 = bloodpie.roam_chord.decode_wire_envelope(reply3.payload.view_of())?
+                assert env3.frame is .Bound { .. }
+
+                // Send Ack for Bound
+                let ack_bytes = bloodpie.roam_chord.encode_wire_envelope(
+                    bloodpie.roam_chord.WireEnvelope.plain(.Ack { events: .None })
+                )?
+                let ws_ack = encode_ws_client_frame(WS_OP_BINARY, ack_bytes.view_of(), mask)
+                assert write_socket_all(ws_fd, ws_ack.view_of(), 3000).is_ok()
+
+                // Send Call to create a Thing over `/chord`
+                let call_bytes = bloodpie.roam_chord.encode_wire_envelope(
+                    bloodpie.roam_chord.WireEnvelope.plain(.Call {
+                        call_id: 7u64,
+                        hold: 1u64,
+                        method: 1u64,
+                        old: false,
+                        payload: .Some(bloodpie.roam_chord.Payload {
+                            body: bloodpie.roam_chord.Part.from_str("{\"id\":\"t1\",\"title\":\"Hello Roamd\"}", false),
+                            segments: [],
+                        }),
+                    })
+                )?
+                let ws_call = encode_ws_client_frame(WS_OP_BINARY, call_bytes.view_of(), mask)
+                assert write_socket_all(ws_fd, ws_call.view_of(), 3000).is_ok()
+
+                let reply4 = read_one_ws_server_frame(ws_fd, mut rx_buf, 3000)?
+                let env4 = bloodpie.roam_chord.decode_wire_envelope(reply4.payload.view_of())?
+                assert env4.frame is .State { .. }
+
+                let reply5 = read_one_ws_server_frame(ws_fd, mut rx_buf, 3000)?
+                let env5 = bloodpie.roam_chord.decode_wire_envelope(reply5.payload.view_of())?
+                assert env5.frame is .Result { call_id: 7u64, .. }
+            }
+
+            // Confirm Thing created via `/chord` is visible on `/health` and `server.sock` `things`
+            let h2 = http_body_of(http_raw_exchange(
+                port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n",
+                3000
+            )?)
+            assert json_get_u64_field(h2, "things") == .Some(1u64)
+
+            let things_raw = server_sock_exchange(
+                server_sock,
+                "{\"kind\":\"command\",\"name\":\"things\"}",
+                my_uid,
+                3000
+            )?
+            assert things_raw.contains("Hello Roamd")
+
+            // 6. `chord.sock` local IPC round-trip (Hello caps + Ping/Pong + Wire v6 ChordFrame)
+            {
+                let ipc_conn = bloodpie.chord_ipc.ChordUnixConn.connect_expecting_uid(chord_sock, my_uid)?
+                defer bloodpie.chord_ipc.ChordUnixConn.close(move ipc_conn)
+                let agreed = ipc_conn.handshake_client(bloodpie.chord_ipc.DEFAULT_CAPS, 3000)?
+                assert agreed == bloodpie.chord_ipc.DEFAULT_CAPS
+
+                ipc_conn.send(.Ping { seq: 99u64 })?
+                let pong = ipc_conn.recv(3000)?
+                assert pong == .Pong { seq: 99u64 }
+
+                ipc_conn.send(.ChordFrame { frame: .Ping })?
+                let cf_reply = ipc_conn.recv(3000)?
+                assert cf_reply == .ChordFrame { frame: .Pong }
+            }
+
+            // 7. Clean `stop` via `server.sock` shuts down daemon and removes `port.json`
+            let stop_raw = server_sock_exchange(
+                server_sock,
+                "{\"kind\":\"command\",\"name\":\"stop\"}",
+                my_uid,
+                3000
+            )?
+            assert stop_raw.contains("\"kind\":\"answer\"")
+
+            let _ = std.tasks.Task.join(move srv_task)
+        }
+
+        // Verify clean shutdown removed `port.json`, `server.sock`, and `chord.sock`
+        assert !std.sys.Fs.exists(port_json_path)?
+        assert !std.sys.Fs.exists(server_sock)?
+        assert !std.sys.Fs.exists(chord_sock)?
+    }
+}
