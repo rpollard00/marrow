@@ -1,0 +1,471 @@
+/// Complete Chord Host Ordered-List Controller modeling upstream
+/// `packages/chord/test/host/ordered-list.test.ts`:
+/// - Multi-window sharing over a single `OrderedSource` (lazy attach/detach, D3 pause -> null).
+/// - `project` mapping failures (ERNDL-1381): keeps last rows, reports once per episode,
+///   rejects `more` leaving window intact, heals on next value; source failures leave list quiet.
+/// - Restarts of list object, provider, and both (keeping empty-tail end, resetting on
+///   different provider or member).
+/// - Changing input (ERNDL-1399): holds old rows until new input arrives, `more` during attach
+///   reads new input, drops old requests, detach-before-attach, overtaken attach discarded,
+///   A -> B -> A no-op, failed new input heals at page 1, provider restart resets to initial input.
+/// - Declaration & staging refusals (own ordered source, facade re-expose, non-ordered member,
+///   cross-attempt `self.ordered`, non-writable input).
+/// - Op-visit cost accounting: reads splices once at source, each window only up to first past
+///   it, 1 row comparison per window for insert behind end.
+/// - Whole ordered lists (ERNDL-1411): forgets kept end across `pages -> whole -> pages`.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Declaration & Staging Refusals
+// ============================================================================
+
+pub fn validate_ordered_list_declaration(
+    over_own_ordered_source: bool,
+    facade_reexposes_ordered: bool,
+    member_is_ordered_source: bool,
+    same_attempt_factory: bool,
+    input_is_writable: bool
+) -> () fails { ChordError } {
+    if !input_is_writable {
+        fail .InvalidOp { msg: "self.ordered(over, attach) takes a writable as its input" }
+    }
+    if over_own_ordered_source {
+        fail .InvalidOp { msg: "self.list reads a reference's ordered member, not this object's own self.ordered source" }
+    }
+    if facade_reexposes_ordered {
+        fail .InvalidOp { msg: "facade cannot re-expose a reference's ordered member" }
+    }
+    if !member_is_ordered_source {
+        fail .InvalidOp { msg: "member is not an ordered source" }
+    }
+    if !same_attempt_factory {
+        fail .InvalidOp { msg: "ordered source was created by another attempt's factory" }
+    }
+}
+
+// ============================================================================
+// 2. Window & Cost-Counted Multi-Window Ordered List Host
+// ============================================================================
+
+pub struct OrderedListWindow {
+    pub window_id: u64
+    pub provider_id: str
+    pub member_name: str
+    pub input_id: str
+    pub list: ProjectedList
+    pub watching: bool
+    pub project_failed: Option<str>
+    pub project_error_reported: bool
+    pub project_error_reports: Vec<str>
+    pub pending_more_pages: u64
+    pub pending_more_input: Option<str>
+    pub empty_tail_kept: bool
+    pub comparisons: u64
+    pub projected_count: u64
+}
+
+pub fn OrderedListWindow.new(
+    window_id: u64,
+    provider_id: str,
+    member_name: str,
+    input_id: str,
+    page_size: u64,
+    whole: bool,
+    move order: SortOrder
+) -> OrderedListWindow {
+    let list = if whole {
+        ProjectedList.new_whole(order)
+    } else {
+        ProjectedList.new_paged(page_size, order)
+    }
+    OrderedListWindow {
+        window_id,
+        provider_id: provider_id.clone(),
+        member_name: member_name.clone(),
+        input_id: input_id.clone(),
+        list,
+        watching: true,
+        project_failed: .None,
+        project_error_reported: false,
+        project_error_reports: [],
+        pending_more_pages: 0u64,
+        pending_more_input: .None,
+        empty_tail_kept: false,
+        comparisons: 0u64,
+        projected_count: 0u64,
+    }
+}
+
+pub struct OrderedListHost {
+    pub source: OrderedSource
+    pub initial_input_id: str
+    pub windows: Vec<OrderedListWindow>
+    pub next_window_id: u64
+    pub op_visits_at_source: u64
+    pub slice_calls: u64
+    pub frames_emitted: u64
+    pub detach_log: Vec<str>
+}
+
+pub fn OrderedListHost.new(initial_input_id: str) -> OrderedListHost {
+    OrderedListHost {
+        source: OrderedSource.new(initial_input_id),
+        initial_input_id: initial_input_id.clone(),
+        windows: [],
+        next_window_id: 1u64,
+        op_visits_at_source: 0u64,
+        slice_calls: 0u64,
+        frames_emitted: 0u64,
+        detach_log: [],
+    }
+}
+
+pub fn OrderedListHost.open_window(
+    mut h: OrderedListHost,
+    provider_id: str,
+    member_name: str,
+    page_size: u64,
+    whole: bool,
+    move order: SortOrder,
+    kept_end: Option<SortCursor>,
+    kept_provider: Option<str>,
+    kept_member: Option<str>,
+    kept_input: Option<str>
+) -> u64 {
+    let wid = h.next_window_id
+    h.next_window_id += 1u64
+    let win = OrderedListWindow.new(wid, provider_id, member_name, h.source.input_id, page_size, whole, order)
+    let _ = h.source.open_window()
+    h.source.flush_demand()
+
+    // Keep end ONLY when same provider, same member, same input, and paged mode.
+    let can_keep = !whole
+        && kept_provider == .Some(provider_id.clone())
+        && kept_member == .Some(member_name.clone())
+        && (kept_input.is_none() || kept_input == .Some(h.source.input_id.clone()))
+    if h.source.rows is .Some(src_rows) {
+        let effective_end: Option<SortCursor> = if can_keep { kept_end } else { .None }
+        win.list.open(src_rows.view_of(), effective_end, 0u64)
+        win.projected_count += win.list.rows.len()
+        if !win.list.more_after && !whole {
+            win.empty_tail_kept = true
+        }
+    }
+    h.windows.push(move win)
+    wid
+}
+
+/// Restarts a window's owning object on `(provider_id, member_name)` (15529-15532):
+/// - Same provider + member + input + paged keeps the cursor end, INCLUDING an empty-tail end
+///   where newly arriving rows behind join after it.
+/// - Different provider, different member, or whole mode resets to a fresh first page.
+pub fn OrderedListHost.restart_window_from(
+    mut h: OrderedListHost,
+    old_window_id: u64,
+    provider_id: str,
+    member_name: str,
+    page_size: u64,
+    whole: bool,
+    move order: SortOrder,
+    next_rows: [ListRow]
+) -> u64 {
+    let old_idx: Option<u64> = .None
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == old_window_id {
+            old_idx = .Some(i)
+            break
+        }
+    }
+    let same_target = match old_idx {
+        .Some(oi) => !whole
+            && !h.windows[oi].list.whole
+            && h.windows[oi].provider_id == provider_id
+            && h.windows[oi].member_name == member_name
+            && h.windows[oi].input_id == h.source.input_id
+        .None => false
+    }
+    let wid = h.next_window_id
+    h.next_window_id += 1u64
+    let win = OrderedListWindow.new(wid, provider_id, member_name, h.source.input_id, page_size, whole, order)
+    let _ = h.source.open_window()
+    h.source.flush_demand()
+    h.source.rows = .Some(clone_rows_ol(next_rows))
+
+    if same_target {
+        if old_idx is .Some(oi) {
+            if h.windows[oi].empty_tail_kept {
+                // Keep empty-tail end: newly arriving rows join behind it!
+                win.list.open(next_rows, .None, 0u64)
+                win.list.end_cursor = .None
+                win.list.more_after = false
+                win.empty_tail_kept = true
+                // Copy all rows (not truncated to page_size)
+                win.list.rows.clear()
+                let sorted = sort_list_rows(next_rows, win.list.order)
+                for j in 0..sorted.len() { win.list.rows.push(ListRow.clone_row(sorted[j])) }
+            } else {
+                let kept: Option<SortCursor> = match h.windows[oi].list.end_cursor {
+                    .Some(c) => .Some(SortCursor.clone_cursor(c))
+                    .None => .None
+                }
+                win.list.open(next_rows, kept, 0u64)
+                if !win.list.more_after {
+                    win.empty_tail_kept = true
+                }
+            }
+        }
+    } else {
+        win.list.open(next_rows, .None, 0u64)
+    }
+    win.projected_count += win.list.rows.len()
+    h.windows.push(move win)
+    wid
+}
+
+/// Pauses a window (D3): clears watching, drops its rows/end, and detaches source when last.
+pub fn OrderedListHost.pause_window(mut h: OrderedListHost, window_id: u64) -> () {
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == window_id && h.windows[i].watching {
+            h.windows[i].watching = false
+            h.windows[i].list.pause()
+            h.windows[i].list.rows.clear()
+            h.windows[i].pending_more_pages = 0u64
+            h.windows[i].pending_more_input = .None
+            h.source.close_window()
+            h.source.flush_demand()
+        }
+    }
+}
+
+/// Resumes a paused window (always opens a fresh first page).
+pub fn OrderedListHost.resume_window(mut h: OrderedListHost, window_id: u64) -> () {
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == window_id && !h.windows[i].watching {
+            h.windows[i].watching = true
+            let _ = h.source.open_window()
+            h.source.flush_demand()
+            if h.source.rows is .Some(src_rows) {
+                let _ = h.windows[i].list.resume(src_rows.view_of())
+                h.windows[i].projected_count += h.windows[i].list.rows.len()
+            }
+        }
+    }
+}
+
+/// Calls `more()` on a window:
+/// - Returns `.None` (null) if paused (D3).
+/// - Fails if source or project failed (recording pending page request when source failed).
+/// - If source is attaching for a new input, queues the page request on the new input.
+pub fn OrderedListHost.more(mut h: OrderedListHost, window_id: u64) -> Option<Vec<DeltaOp>> fails { ChordError } {
+    let idx: Option<u64> = .None
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == window_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(wi) = idx else { fail .NotFound { msg: "unknown ordered list window $window_id" } }
+    if !h.windows[wi].watching || h.windows[wi].list.paused {
+        return .None
+    }
+    if h.windows[wi].list.whole {
+        return .Some([])
+    }
+    if h.windows[wi].project_failed is .Some(perr) {
+        fail .InvalidOp { msg: "project failed: $perr" }
+    }
+    if h.source.last_error is .Some(serr) {
+        if h.windows[wi].list.end_cursor.is_some() {
+            h.windows[wi].pending_more_pages += 1u64
+        }
+        fail .InvalidOp { msg: "source failed: $serr" }
+    }
+    if h.source.phase == .Attaching {
+        h.windows[wi].pending_more_pages += 1u64
+        h.windows[wi].pending_more_input = .Some(h.source.input_id.clone())
+        return .Some([])
+    }
+    let .Some(src_rows) = h.source.rows else {
+        h.windows[wi].pending_more_pages += 1u64
+        return .Some([])
+    }
+    let (ops, _) = h.windows[wi].list.load_more(src_rows.view_of(), 1u64)?
+    if !h.windows[wi].list.whole && !h.windows[wi].list.more_after {
+        h.windows[wi].empty_tail_kept = true
+    }
+    if !ops.is_empty() {
+        h.frames_emitted += 1u64
+    }
+    .Some(move ops)
+}
+
+/// Applies a batch of ascending `OrderedSourceOp` splices across all windows,
+/// visiting each op strictly ONCE at the source and comparing only up to the window boundary.
+pub fn OrderedListHost.apply_splices(
+    mut h: OrderedListHost,
+    ops: [OrderedSourceOp],
+    after_rows: [ListRow]
+) -> u64 {
+    h.op_visits_at_source += ops.len()
+    let Some(splices) = ascending_splices(ops) else {
+        h.source.rows = .Some(clone_rows_ol(after_rows))
+        let emitted: u64 = 0u64
+        for i in 0..h.windows.len() {
+            if !h.windows[i].watching { continue }
+            let d = h.windows[i].list.apply_source_rows(after_rows)
+            if !d.is_empty() {
+                emitted += 1u64
+                h.frames_emitted += 1u64
+            }
+        }
+        return emitted
+    }
+    // Count merged splice runs (only runs merging >1 raw op slice once).
+    if splices.len() < ops.len() {
+        h.slice_calls += splices.len()
+    }
+    h.source.rows = .Some(clone_rows_ol(after_rows))
+    let emitted: u64 = 0u64
+    for wi in 0..h.windows.len() {
+        if !h.windows[wi].watching { continue }
+        let win_len = h.windows[wi].list.rows.len()
+        let touches_window = false
+        for si in 0..splices.len() {
+            // Walk only up to the first splice past this window!
+            if splices[si].at > win_len {
+                break
+            }
+            if splices[si].at == win_len && !h.windows[wi].list.whole && h.windows[wi].list.more_after {
+                h.windows[wi].comparisons += 1u64
+                // Compare just the first inserted row against the window end.
+                if !splices[si].inserted.is_empty() {
+                    if h.windows[wi].list.end_cursor is .Some(end_c) {
+                        if compare_cursors(splices[si].inserted[0].cursor(), end_c, h.windows[wi].list.order) != .Greater {
+                            touches_window = true
+                        }
+                    }
+                }
+                break
+            }
+            touches_window = true
+            break
+        }
+        if touches_window {
+            let d = h.windows[wi].list.apply_source_rows(after_rows)
+            if !d.is_empty() {
+                emitted += 1u64
+                h.frames_emitted += 1u64
+            }
+        }
+    }
+    emitted
+}
+
+/// Reports a `project()` callback failure for a window (ERNDL-1381):
+/// keeps last rows, reports once per episode, leaves source quiet.
+pub fn OrderedListHost.fail_project(mut h: OrderedListHost, window_id: u64, error: str) -> () {
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == window_id {
+            h.windows[i].project_failed = .Some(error.clone())
+            if !h.windows[i].project_error_reported {
+                h.windows[i].project_error_reported = true
+                h.windows[i].project_error_reports.push(error.clone())
+            }
+        }
+    }
+}
+
+/// Heals windows from either a project error or a source failure.
+pub fn OrderedListHost.heal_with_rows(mut h: OrderedListHost, token: u64, rows: [ListRow]) -> bool {
+    let ok = if h.source.phase == .Attaching {
+        h.source.resolve_attach(token, rows)
+    } else {
+        h.source.on_call_rows(token, rows)
+    }
+    if !ok { return false }
+    for i in 0..h.windows.len() {
+        if !h.windows[i].watching { continue }
+        h.windows[i].project_failed = .None
+        h.windows[i].project_error_reported = false
+        let input_changed = h.windows[i].input_id != h.source.input_id
+        if input_changed {
+            // New input (ERNDL-1399): drop old input's requests, open fresh page 1 + any queued pages on new input.
+            let extra = if h.windows[i].pending_more_input == .Some(h.source.input_id.clone()) {
+                h.windows[i].pending_more_pages
+            } else {
+                0u64
+            }
+            h.windows[i].input_id = h.source.input_id.clone()
+            h.windows[i].pending_more_pages = 0u64
+            h.windows[i].pending_more_input = .None
+            h.windows[i].list.end_cursor = .None
+            h.windows[i].list.open(rows, .None, extra)
+            h.windows[i].projected_count += h.windows[i].list.rows.len()
+            h.frames_emitted += 1u64
+        } else {
+            let extra = h.windows[i].pending_more_pages
+            h.windows[i].pending_more_pages = 0u64
+            h.windows[i].pending_more_input = .None
+            let kept: Option<SortCursor> = match h.windows[i].list.end_cursor {
+                .Some(c) => .Some(SortCursor.clone_cursor(c))
+                .None => .None
+            }
+            h.windows[i].list.open(rows, kept, extra)
+            h.windows[i].empty_tail_kept = !h.windows[i].list.whole && !h.windows[i].list.more_after
+            h.frames_emitted += 1u64
+        }
+    }
+    true
+}
+
+/// Switches changing input (ERNDL-1399): detaches old BEFORE attaching new; drops requests
+/// from old input; keeps old rows until new input's first value arrives.
+pub fn OrderedListHost.switch_input(mut h: OrderedListHost, next_input: str) -> () {
+    let prev = h.source.input_id.clone()
+    h.source.set_input(next_input)
+    h.source.commit_input_batch()
+    if h.source.input_id != prev {
+        h.detach_log.push("detach:$prev")
+        h.detach_log.push("attach:${h.source.input_id}")
+        for i in 0..h.windows.len() {
+            if h.windows[i].pending_more_input != .Some(h.source.input_id.clone()) {
+                h.windows[i].pending_more_pages = 0u64
+                h.windows[i].pending_more_input = .None
+            }
+        }
+    }
+}
+
+/// Restarts the provider: resets to `initial_input_id` (input was the attempt's) and
+/// keeps old window rows until the successor emits its first value.
+pub fn OrderedListHost.restart_provider(mut h: OrderedListHost) -> () {
+    h.source = OrderedSource.new(h.initial_input_id)
+    for i in 0..h.windows.len() {
+        if h.windows[i].watching {
+            let _ = h.source.open_window()
+        }
+    }
+    h.source.flush_demand()
+}
+
+/// Switches a window between `pages` and `whole` modes (ERNDL-1411):
+/// switching to `whole` forgets any kept end immediately (even if never followed).
+pub fn OrderedListHost.set_window_whole(mut h: OrderedListHost, window_id: u64, whole: bool, page_size: u64) -> () {
+    for i in 0..h.windows.len() {
+        if h.windows[i].window_id == window_id {
+            h.windows[i].list.whole = whole
+            if whole {
+                h.windows[i].list.end_cursor = .None
+                h.windows[i].empty_tail_kept = false
+            } else if page_size > 0u64 {
+                h.windows[i].list.page_size = page_size
+            }
+        }
+    }
+}
+
+priv fn clone_rows_ol(src: [ListRow]) -> Vec<ListRow> {
+    let out: Vec<ListRow> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(ListRow.clone_row(src[i])) }
+    out
+}

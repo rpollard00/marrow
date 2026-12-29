@@ -1,0 +1,1022 @@
+/// Complete Chord Host Admission Engine modeling upstream
+/// `packages/chord/test/host/admission.test.ts`:
+/// - Tick-closure expansion (D149, D153 Q8), lazy version tick indexing, >60-tick fast-path
+///   listing comparison, grant-set refcounted GC, and version teardown.
+/// - Iterative (stack-safe) plain-JSON deep equality (`-0` == `0`, `__proto__` own keys,
+///   5,000+ depth) and object-identity read memoization with walk counting.
+/// - Full declaration validation (`admit` / `admission` / local-type / factory-step rules).
+/// - Watch table (2.2), denial message equality & details (slice 15 §2), ended-reference
+///   fail-closed semantics & denial retention (ERNDL-1536), spared calls across readmission
+///   / denial / reload / drain timeout, source & admitted-type reload rehearsal (2.5),
+///   abort first-cause preservation, and followed-member leases (ERNDL-1242).
+namespace marrow.ribo_chord
+
+// ============================================================================
+// Internal clone helpers
+// ============================================================================
+
+priv fn adm_clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn adm_clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+priv fn adm_clone_opt_json(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .Some(x) => .Some(clone_json(x))
+        .None => .None
+    }
+}
+
+priv fn adm_clone_opt_msg(m: Option<DenialMessage>) -> Option<DenialMessage> {
+    match m {
+        .Some(x) => .Some(DenialMessage.clone_msg(x))
+        .None => .None
+    }
+}
+
+priv fn adm_has_str(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+priv fn adm_push_unique(mut list: Vec<str>, item: str) -> () {
+    if !adm_has_str(list.view_of(), item) {
+        list.push(item.clone())
+    }
+}
+
+// ============================================================================
+// 1. Iterative Stack-Safe Decision JSON Equality (`-0` == `0`, `__proto__`, depth 5,000+)
+// ============================================================================
+
+priv fn adm_norm_num_text(text: str) -> str {
+    if text == "-0" || text == "-0.0" { return "0" }
+    text.clone()
+}
+
+/// Iterative deep equality for plain JSON values that handles 5,000+ nesting levels
+/// without risking call-stack overflow, normalizes `-0` == `0`, and treats `__proto__`
+/// strictly as an ordinary own key.
+pub fn deep_json_equal_iter(a: std.json.Value, b: std.json.Value) -> bool {
+    let stack_a: Vec<std.json.Value> = [clone_json(a)]
+    let stack_b: Vec<std.json.Value> = [clone_json(b)]
+    while !stack_a.is_empty() {
+        let va = stack_a.pop() catch { NotFound { .. } => return false }
+        let vb = stack_b.pop() catch { NotFound { .. } => return false }
+        match (va, vb) {
+            (.Null, .Null) => {}
+            (.Bool { value: ba }, .Bool { value: bb }) => {
+                if ba != bb { return false }
+            }
+            (.Number { value: na }, .Number { value: nb }) => {
+                if adm_norm_num_text(na.text) != adm_norm_num_text(nb.text) { return false }
+            }
+            (.Str { value: sa }, .Str { value: sb }) => {
+                if sa != sb { return false }
+            }
+            (.List { items: ia }, .List { items: ib }) => {
+                if ia.len() != ib.len() { return false }
+                for i in 0..ia.len() {
+                    stack_a.push(clone_json(ia[i]))
+                    stack_b.push(clone_json(ib[i]))
+                }
+            }
+            (.Object { keys: ka, values: va_vals }, .Object { keys: kb, values: vb_vals }) => {
+                if ka.len() != kb.len() { return false }
+                // Key-order independent comparison for own keys (including `__proto__`).
+                for i in 0..ka.len() {
+                    let found: Option<u64> = .None
+                    for j in 0..kb.len() {
+                        if kb[j] == ka[i] {
+                            found = .Some(j)
+                            break
+                        }
+                    }
+                    let .Some(bj) = found else { return false }
+                    stack_a.push(clone_json(va_vals[i]))
+                    stack_b.push(clone_json(vb_vals[bj]))
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Checks whether an object's keys match `expected_keys` in exact insertion order
+/// (rest copy preserves own key order).
+pub fn object_key_order_matches(v: std.json.Value, expected_keys: [str]) -> bool {
+    match v {
+        .Object { keys, values: _ } => {
+            if keys.len() != expected_keys.len() { return false }
+            for i in 0..keys.len() {
+                if keys[i] != expected_keys[i] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+// ============================================================================
+// 2. Tick Closure Table & Lazy Index (D149, D153 Q8, >60-tick fast path)
+// ============================================================================
+
+pub const TICK_FAST_PATH_THRESHOLD: u64 = 60u64
+
+@derive(Eq, Show)
+pub struct TickDef {
+    pub name: str
+    pub gives: Vec<str>
+}
+
+pub struct ContractTickTable {
+    pub version_id: str
+    pub defs: Vec<TickDef>
+    pub members: Vec<str>
+    /// Built lazily ONLY when a decision lists at least one non-empty grant name.
+    pub index_built: bool
+    priv tick_index: std.Map<str, u64>
+    /// Interned closure sets keyed by canonical listing signature (`tick1\0tick2...`).
+    pub closure_sets: Vec<(u64, Vec<str>, Vec<str>, u64)>
+    pub next_closure_id: u64
+    pub closure_expansions: u64
+    pub alive: bool
+}
+
+pub fn ContractTickTable.new(version_id: str, defs: [TickDef], members: [str]) -> ContractTickTable {
+    let copied_defs: Vec<TickDef> = Vec.with_capacity(defs.len())
+    for i in 0..defs.len() {
+        copied_defs.push(TickDef {
+            name: defs[i].name.clone(),
+            gives: adm_clone_strs(defs[i].gives.view_of()),
+        })
+    }
+    ContractTickTable {
+        version_id: version_id.clone(),
+        defs: move copied_defs,
+        members: adm_clone_strs(members),
+        index_built: false,
+        tick_index: std.Map.new(),
+        closure_sets: [],
+        next_closure_id: 1u64,
+        closure_expansions: 0u64,
+        alive: true,
+    }
+}
+
+priv fn ContractTickTable.ensure_index(mut t: ContractTickTable) -> () {
+    if t.index_built { return }
+    let idx: std.Map<str, u64> = std.Map.new()
+    for i in 0..t.defs.len() {
+        idx.insert(t.defs[i].name.clone(), i)
+    }
+    t.tick_index = move idx
+    t.index_built = true
+}
+
+/// Validates that every listed name is a declared tick (NOT a member name or unknown name).
+pub fn ContractTickTable.validate_listing(mut t: ContractTickTable, listed: [str]) -> () fails { ChordError } {
+    if listed.is_empty() { return }
+    t.ensure_index()
+    for i in 0..listed.len() {
+        let name = listed[i]
+        if !t.tick_index.contains_str(name) {
+            if adm_has_str(t.members.view_of(), name) {
+                fail .InvalidOp { msg: "member '$name' is not a tick; grant the tick that gives it" }
+            }
+            fail .InvalidOp { msg: "unknown tick: '$name'" }
+        }
+    }
+}
+
+/// Expands the transitive closure of `listed` ticks and all members they give.
+/// Returns sorted deduplicated closure names.
+pub fn ContractTickTable.expand_closure(mut t: ContractTickTable, listed: [str]) -> Vec<str> fails { ChordError } {
+    if listed.is_empty() { return [] }
+    t.validate_listing(listed)?
+    t.closure_expansions += 1u64
+
+    let closure: Vec<str> = []
+    let queue: Vec<str> = []
+    for i in 0..listed.len() {
+        if !adm_has_str(closure.view_of(), listed[i]) {
+            closure.push(listed[i].clone())
+            queue.push(listed[i].clone())
+        }
+    }
+    while !queue.is_empty() {
+        let cur = queue.pop() catch { NotFound { .. } => break }
+        if t.tick_index.lookup(cur) is .Some(di) {
+            let gives = t.defs[di].gives.view_of()
+            for j in 0..gives.len() {
+                let target = gives[j]
+                if !adm_has_str(closure.view_of(), target) {
+                    closure.push(target.clone())
+                    if t.tick_index.contains_str(target) {
+                        queue.push(target.clone())
+                    }
+                }
+            }
+        }
+    }
+    closure.sort()
+    closure
+}
+
+/// Interns a closure set for `listed` ticks, returning `(closure_id, sorted_closure)`.
+/// For >60 ticks, matches an existing closure by canonical listing equality WITHOUT re-expanding!
+pub fn ContractTickTable.intern_listing(
+    mut t: ContractTickTable,
+    listed: [str]
+) -> (u64, Vec<str>) fails { ChordError } {
+    if listed.is_empty() {
+        return (0u64, [])
+    }
+    let norm_listing = normalize_granted_ticks(listed)
+    if norm_listing.len() > TICK_FAST_PATH_THRESHOLD {
+        for i in 0..t.closure_sets.len() {
+            if t.closure_sets[i].1 == norm_listing {
+                t.closure_sets[i].3 += 1u64
+                return (t.closure_sets[i].0, adm_clone_strs(t.closure_sets[i].2.view_of()))
+            }
+        }
+    }
+    let expanded = t.expand_closure(norm_listing.view_of())?
+    for i in 0..t.closure_sets.len() {
+        if t.closure_sets[i].2 == expanded {
+            t.closure_sets[i].3 += 1u64
+            return (t.closure_sets[i].0, adm_clone_strs(t.closure_sets[i].2.view_of()))
+        }
+    }
+    let id = t.next_closure_id
+    t.next_closure_id += 1u64
+    let ret = adm_clone_strs(expanded.view_of())
+    t.closure_sets.push((id, move norm_listing, move expanded, 1u64))
+    (id, move ret)
+}
+
+/// Releases a refcount on an interned closure set; GCs sets whose refcount drops to 0.
+pub fn ContractTickTable.release_closure(mut t: ContractTickTable, closure_id: u64) -> () {
+    if closure_id == 0u64 { return }
+    let kept: Vec<(u64, Vec<str>, Vec<str>, u64)> = []
+    for i in 0..t.closure_sets.len() {
+        if t.closure_sets[i].0 == closure_id {
+            if t.closure_sets[i].3 > 1u64 {
+                kept.push((
+                    t.closure_sets[i].0,
+                    adm_clone_strs(t.closure_sets[i].1.view_of()),
+                    adm_clone_strs(t.closure_sets[i].2.view_of()),
+                    t.closure_sets[i].3 - 1u64,
+                ))
+            }
+        } else {
+            kept.push((
+                t.closure_sets[i].0,
+                adm_clone_strs(t.closure_sets[i].1.view_of()),
+                adm_clone_strs(t.closure_sets[i].2.view_of()),
+                t.closure_sets[i].3,
+            ))
+        }
+    }
+    t.closure_sets = move kept
+}
+
+/// Drops all grant-set tables and index when a contract version is retired.
+pub fn ContractTickTable.retire_version(mut t: ContractTickTable) -> () {
+    t.closure_sets.clear()
+    t.tick_index.clear()
+    t.index_built = false
+    t.alive = false
+}
+
+pub fn ContractTickTable.active_closure_count(t: ContractTickTable) -> u64 {
+    t.closure_sets.len()
+}
+
+/// Semantic signature of what each tick gives (used to prevent reload rehearsal when
+/// tick names stay the same but a tick grants a different member set).
+pub fn ContractTickTable.gives_signature(t: ContractTickTable) -> str {
+    let parts: Vec<str> = []
+    for i in 0..t.defs.len() {
+        let g = adm_clone_strs(t.defs[i].gives.view_of())
+        g.sort()
+        parts.push("${t.defs[i].name}=${std.text.join(g, ",")}")
+    }
+    parts.sort()
+    std.text.join(parts, ";")
+}
+
+// ============================================================================
+// 3. Decision Memoization & Walk Counting
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DecisionReadResult {
+    pub verdict_id: u64
+    pub closure_id: u64
+    pub granted: Vec<str>
+    pub denied: bool
+    pub denial_reason: Option<str>
+    pub denial_message: Option<DenialMessage>
+    pub rebuilt: bool
+    pub walked: bool
+}
+
+/// Caches the last decision verdict by object id (0 walks on repeated same object id)
+/// and compares structurally by iterative deep equality + tick closure equality on new objects.
+/// Re-entrant reads during walk counting never clobber the outer read's cached verdict.
+pub struct DecisionReader {
+    pub last_object_id: u64
+    pub last_verdict_id: u64
+    pub last_closure_id: u64
+    pub last_listing: Vec<str>
+    pub last_granted: Vec<str>
+    pub last_data: Option<std.json.Value>
+    pub last_denied: bool
+    pub last_reason: Option<str>
+    pub last_message: Option<DenialMessage>
+    pub next_verdict_id: u64
+    pub walk_count: u64
+    pub has_last: bool
+    priv reentrant_depth: u64
+}
+
+pub fn DecisionReader.new() -> DecisionReader {
+    DecisionReader {
+        last_object_id: 0u64,
+        last_verdict_id: 0u64,
+        last_closure_id: 0u64,
+        last_listing: [],
+        last_granted: [],
+        last_data: .None,
+        last_denied: false,
+        last_reason: .None,
+        last_message: .None,
+        next_verdict_id: 1u64,
+        walk_count: 0u64,
+        has_last: false,
+        reentrant_depth: 0u64,
+    }
+}
+
+pub fn DecisionReader.read(
+    mut r: DecisionReader,
+    object_id: u64,
+    decision: AdmissionDecision,
+    mut ticks: ContractTickTable
+) -> DecisionReadResult fails { ChordError } {
+    // Fast path: identical decision object id -> 0 walks, same verdict.
+    if r.has_last && object_id != 0u64 && object_id == r.last_object_id {
+        return DecisionReadResult {
+            verdict_id: r.last_verdict_id,
+            closure_id: r.last_closure_id,
+            granted: adm_clone_strs(r.last_granted.view_of()),
+            denied: r.last_denied,
+            denial_reason: adm_clone_opt_str(r.last_reason),
+            denial_message: adm_clone_opt_msg(r.last_message),
+            rebuilt: false,
+            walked: false,
+        }
+    }
+
+    r.walk_count += 1u64
+    match decision {
+        .Deny { reason, message } => {
+            if message is .Some(m) {
+                if !is_valid_denial_message(m) {
+                    fail .InvalidOp { msg: "invalid denial message" }
+                }
+            }
+            let same_deny = r.has_last
+                && r.last_denied
+                && r.last_reason == .Some(reason.clone())
+                && r.last_message == message
+            if same_deny {
+                if r.reentrant_depth == 0u64 {
+                    r.last_object_id = object_id
+                }
+                return DecisionReadResult {
+                    verdict_id: r.last_verdict_id,
+                    closure_id: 0u64,
+                    granted: [],
+                    denied: true,
+                    denial_reason: .Some(reason.clone()),
+                    denial_message: adm_clone_opt_msg(message),
+                    rebuilt: false,
+                    walked: true,
+                }
+            }
+            if r.last_closure_id != 0u64 {
+                ticks.release_closure(r.last_closure_id)
+            }
+            let vid = r.next_verdict_id
+            r.next_verdict_id += 1u64
+            r.has_last = true
+            r.last_object_id = object_id
+            r.last_verdict_id = vid
+            r.last_closure_id = 0u64
+            r.last_listing.clear()
+            r.last_granted.clear()
+            r.last_data = .None
+            r.last_denied = true
+            r.last_reason = .Some(reason.clone())
+            r.last_message = adm_clone_opt_msg(message)
+            DecisionReadResult {
+                verdict_id: vid,
+                closure_id: 0u64,
+                granted: [],
+                denied: true,
+                denial_reason: .Some(reason.clone()),
+                denial_message: adm_clone_opt_msg(message),
+                rebuilt: true,
+                walked: true,
+            }
+        }
+        .Allow { granted, data } => {
+            let norm_list = normalize_granted_ticks(granted.view_of())
+            let data_same = match (r.last_data, data) {
+                (.None, .None) => true
+                (.Some(a), .Some(b)) => deep_json_equal_iter(a, b)
+                _ => false
+            }
+            let listing_same = r.has_last && !r.last_denied && r.last_listing == norm_list
+            if listing_same && data_same {
+                if r.reentrant_depth == 0u64 {
+                    r.last_object_id = object_id
+                }
+                return DecisionReadResult {
+                    verdict_id: r.last_verdict_id,
+                    closure_id: r.last_closure_id,
+                    granted: adm_clone_strs(r.last_granted.view_of()),
+                    denied: false,
+                    denial_reason: .None,
+                    denial_message: .None,
+                    rebuilt: false,
+                    walked: true,
+                }
+            }
+            // Keep unchanged listing's granted closure when only admission data changes!
+            let next_cid = r.last_closure_id
+            let next_granted: Vec<str> = []
+            if listing_same {
+                next_granted = adm_clone_strs(r.last_granted.view_of())
+            } else {
+                let (cid, expanded) = ticks.intern_listing(norm_list.view_of())?
+                if r.last_closure_id != 0u64 {
+                    ticks.release_closure(r.last_closure_id)
+                }
+                next_cid = cid
+                next_granted = move expanded
+            }
+            let vid = r.next_verdict_id
+            r.next_verdict_id += 1u64
+            r.has_last = true
+            r.last_object_id = object_id
+            r.last_verdict_id = vid
+            r.last_closure_id = next_cid
+            r.last_listing = move norm_list
+            r.last_granted = adm_clone_strs(next_granted.view_of())
+            r.last_data = adm_clone_opt_json(data)
+            r.last_denied = false
+            r.last_reason = .None
+            r.last_message = .None
+            DecisionReadResult {
+                verdict_id: vid,
+                closure_id: next_cid,
+                granted: move next_granted,
+                denied: false,
+                denial_reason: .None,
+                denial_message: .None,
+                rebuilt: true,
+                walked: true,
+            }
+        }
+    }
+}
+
+/// Executes a re-entrant inner read while preserving the outer reader's kept verdict.
+pub fn DecisionReader.read_preserving_outer(
+    mut r: DecisionReader,
+    outer_object_id: u64,
+    outer_decision: AdmissionDecision,
+    inner_object_id: u64,
+    inner_decision: AdmissionDecision,
+    mut ticks: ContractTickTable
+) -> (DecisionReadResult, DecisionReadResult) fails { ChordError } {
+    r.reentrant_depth += 1u64
+    let inner_res = r.read(inner_object_id, inner_decision, mut ticks)?
+    r.reentrant_depth -= 1u64
+    let outer_res = r.read(outer_object_id, outer_decision, mut ticks)?
+    (outer_res, inner_res)
+}
+
+// ============================================================================
+// 4. Declaration & Factory-Step Validation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AdmitDeclarationKind {
+    Get
+    Derive
+    Constant
+    Query
+    Other
+}
+
+pub fn validate_admission_declaration(
+    is_local: bool,
+    contract_has_admission: bool,
+    serve_has_admit: bool
+) -> () fails { ChordError } {
+    if is_local && (contract_has_admission || serve_has_admit) {
+        fail .InvalidOp { msg: "local types cannot declare admission or admit" }
+    }
+    if contract_has_admission && !serve_has_admit {
+        fail .InvalidOp { msg: "contract with admission requires an admit handler" }
+    }
+    if !contract_has_admission && serve_has_admit {
+        fail .InvalidOp { msg: "admit handler supplied for contract without admission" }
+    }
+}
+
+pub fn validate_admit_step_declaration(kind: AdmitDeclarationKind, is_decision: bool) -> () fails { ChordError } {
+    match kind {
+        .Get => {}
+        .Derive => {}
+        .Constant => {}
+        .Query => {}
+        .Other => fail .InvalidOp { msg: "declaration not allowed inside admit (only get, derive, constant, query)" }
+    }
+    if !is_decision {
+        fail .InvalidOp { msg: "admit must yield an Allow or Deny decision" }
+    }
+}
+
+pub fn validate_admitted_factory_step(declares_job: bool) -> () fails { ChordError } {
+    if declares_job {
+        fail .InvalidOp { msg: "jobs are not allowed inside an admitted object factory" }
+    }
+}
+
+// ============================================================================
+// 5. Full Admission Lifecycle Engine (watch table, ERNDL-1536, spared calls, reloads)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CallOutcomeKind {
+    Running
+    Answered
+    RejectedUnavailable
+    RejectedForbidden
+    EndedByObject
+    EndedByDrainTimeout
+    EndedByReloadRetry
+}
+
+@derive(Eq, Show)
+pub struct AdmissionCall {
+    pub call_id: u64
+    pub attempt_gen: u64
+    pub committed: bool
+    pub spared_by_readmission: bool
+    pub within_drain: bool
+    pub outcome: CallOutcomeKind
+    pub denial_message: Option<DenialMessage>
+    pub error_reason: Option<str>
+    pub ctx_retained: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReloadOutcome {
+    Rehearsed
+    SkippedDenied
+    SkippedTicksChanged
+    SkippedFingerprintChanged
+    StagedDeniedNoFactory
+    ParkedNewDep
+}
+
+pub struct AdmissionEngine {
+    pub principal: str
+    pub attempt_gen: u64
+    pub reader: DecisionReader
+    pub holder_state: HolderViewState
+    pub factory_runs: u64
+    pub last_factory_error: Option<str>
+    pub failed_allowed_verdict_id: Option<u64>
+    pub last_reexposed_value: Option<std.json.Value>
+    pub ref_last_value_kept: bool
+    pub ref_grant_kept: bool
+    pub derive_computes_while_denied: u64
+    pub watch_failure_count: u64
+    pub denial_visible_before_teardown: bool
+    pub teardown_done: bool
+    pub presence_listed: bool
+    pub linger_active: bool
+    pub object_ended: bool
+    pub native_open_in_flight: bool
+    pub native_closes: u64
+    pub abort_cause: Option<str>
+    pub active_requests: Vec<str>
+    pub sealed_requests: Vec<str>
+    pub followed_member_leases: Vec<str>
+    pub calls: Vec<AdmissionCall>
+    pub source_contract_version: u64
+    pub source_accepts_bump: bool
+    pub source_parked: bool
+    pub source_removed: bool
+    pub ticks_gives_sig: str
+    pub fingerprint: str
+    pub draining: bool
+    pub last_denial_message: Option<DenialMessage>
+    pub last_denial_reason: Option<str>
+}
+
+pub fn AdmissionEngine.new(principal: str, fingerprint: str, ticks_gives_sig: str) -> AdmissionEngine {
+    AdmissionEngine {
+        principal: principal.clone(),
+        attempt_gen: 0u64,
+        reader: DecisionReader.new(),
+        holder_state: .Loading,
+        factory_runs: 0u64,
+        last_factory_error: .None,
+        failed_allowed_verdict_id: .None,
+        last_reexposed_value: .None,
+        ref_last_value_kept: false,
+        ref_grant_kept: false,
+        derive_computes_while_denied: 0u64,
+        watch_failure_count: 0u64,
+        denial_visible_before_teardown: false,
+        teardown_done: false,
+        presence_listed: false,
+        linger_active: false,
+        object_ended: false,
+        native_open_in_flight: false,
+        native_closes: 0u64,
+        abort_cause: .None,
+        active_requests: [],
+        sealed_requests: [],
+        followed_member_leases: [],
+        calls: [],
+        source_contract_version: 1u64,
+        source_accepts_bump: false,
+        source_parked: false,
+        source_removed: false,
+        ticks_gives_sig: ticks_gives_sig.clone(),
+        fingerprint: fingerprint.clone(),
+        draining: false,
+        last_denial_message: .None,
+        last_denial_reason: .None,
+    }
+}
+
+pub fn AdmissionEngine.add_request(mut e: AdmissionEngine, req: str) -> () {
+    adm_push_unique(mut e.active_requests, req)
+}
+
+pub fn AdmissionEngine.follow_member_for_decision(mut e: AdmissionEngine, member: str) -> () {
+    adm_push_unique(mut e.followed_member_leases, member)
+}
+
+pub fn AdmissionEngine.set_reexposed_value(mut e: AdmissionEngine, v: std.json.Value) -> () {
+    e.last_reexposed_value = .Some(clone_json(v))
+    e.ref_last_value_kept = true
+    e.ref_grant_kept = true
+}
+
+pub fn AdmissionEngine.start_call(mut e: AdmissionEngine, call_id: u64, within_drain: bool) -> () {
+    e.calls.push(AdmissionCall {
+        call_id,
+        attempt_gen: e.attempt_gen,
+        committed: false,
+        spared_by_readmission: false,
+        within_drain,
+        outcome: .Running,
+        denial_message: .None,
+        error_reason: .None,
+        ctx_retained: true,
+    })
+}
+
+/// Marks a call's transaction as committed (only when the transaction actually mutated state).
+pub fn AdmissionEngine.commit_call(mut e: AdmissionEngine, call_id: u64, changed_state: bool) -> () {
+    if !changed_state { return }
+    for i in 0..e.calls.len() {
+        if e.calls[i].call_id == call_id && e.calls[i].outcome == .Running {
+            e.calls[i].committed = true
+        }
+    }
+}
+
+/// Resolves a settled call and drops its `ctx` reference (watch table GC).
+pub fn AdmissionEngine.settle_call(mut e: AdmissionEngine, call_id: u64) -> () {
+    for i in 0..e.calls.len() {
+        if e.calls[i].call_id == call_id {
+            if e.calls[i].outcome == .Running {
+                e.calls[i].outcome = .Answered
+            }
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+/// Records the first abort cause (subsequent causes never overwrite the first).
+pub fn AdmissionEngine.record_abort(mut e: AdmissionEngine, cause: str) -> () {
+    if e.abort_cause.is_none() {
+        e.abort_cause = .Some(cause.clone())
+    }
+}
+
+/// Evaluates and applies a new admission decision, returning whether a transition occurred.
+pub fn AdmissionEngine.apply(
+    mut e: AdmissionEngine,
+    object_id: u64,
+    decision: AdmissionDecision,
+    mut ticks: ContractTickTable,
+    factory_fails_with: Option<str>
+) -> bool fails { ChordError } {
+    if e.object_ended { return false }
+    let res = e.reader.read(object_id, decision, mut ticks)?
+    if !res.rebuilt {
+        return false
+    }
+
+    // Any decision change while a native open is in flight abandons & closes it.
+    if e.native_open_in_flight {
+        e.native_open_in_flight = false
+        e.native_closes += 1u64
+        e.record_abort("decision_changed")
+    }
+
+    // A lingering object with no holders ends immediately on any decision change.
+    if e.linger_active {
+        e.end_object("decision_changed")
+        return true
+    }
+
+    if res.denied {
+        // Keep re-exposed value & refs; emit watch failure only ONCE per denial episode.
+        let was_denied = e.holder_state == .FailedDenied
+        e.holder_state = .FailedDenied
+        e.denial_visible_before_teardown = true
+        e.teardown_done = false
+        e.presence_listed = false
+        e.last_denial_reason = adm_clone_opt_str(res.denial_reason)
+        e.last_denial_message = adm_clone_opt_msg(res.denial_message)
+        if !was_denied {
+            e.watch_failure_count += 1u64
+        }
+        e.seal_requests()
+        for i in 0..e.calls.len() {
+            if e.calls[i].outcome == .Running {
+                if e.calls[i].committed || e.calls[i].spared_by_readmission {
+                    // Past seal fence or spared: answers with its result!
+                    e.calls[i].outcome = .Answered
+                    e.calls[i].ctx_retained = false
+                } else {
+                    e.calls[i].outcome = .RejectedForbidden
+                    e.calls[i].error_reason = .Some("revoked")
+                    e.calls[i].denial_message = adm_clone_opt_msg(res.denial_message)
+                    e.calls[i].ctx_retained = false
+                    e.record_abort("revoked")
+                }
+            }
+        }
+        e.attempt_gen += 1u64
+        return true
+    }
+
+    // Allowed decision: check if factory previously failed for THIS exact verdict id.
+    if e.failed_allowed_verdict_id is .Some(fvid) {
+        if fvid == res.verdict_id {
+            return false
+        }
+    }
+
+    // Seal uncommitted calls from previous bound attempt; committed & spared calls answer!
+    if e.holder_state == .Bound || e.draining {
+        e.seal_requests()
+        for i in 0..e.calls.len() {
+            if e.calls[i].outcome == .Running {
+                if e.calls[i].committed || e.calls[i].spared_by_readmission {
+                    e.calls[i].outcome = .Answered
+                    e.calls[i].ctx_retained = false
+                } else {
+                    e.calls[i].outcome = .RejectedUnavailable
+                    e.calls[i].error_reason = .Some("readmitted")
+                    e.calls[i].ctx_retained = false
+                    e.record_abort("readmitted")
+                }
+            }
+        }
+    }
+
+    e.attempt_gen += 1u64
+    e.factory_runs += 1u64
+    e.last_denial_message = .None
+    e.last_denial_reason = .None
+    if factory_fails_with is .Some(ferr) {
+        e.holder_state = .FailedBroken
+        e.last_factory_error = .Some(ferr.clone())
+        e.failed_allowed_verdict_id = .Some(res.verdict_id)
+        e.presence_listed = false
+        return true
+    }
+    e.holder_state = .Bound
+    e.last_factory_error = .None
+    e.failed_allowed_verdict_id = .None
+    e.presence_listed = true
+    e.teardown_done = true
+    e.denial_visible_before_teardown = false
+    e.sealed_requests.clear()
+    true
+}
+
+/// Ends an admission reference source (ERNDL-1536): fails closed in the same flush.
+pub fn AdmissionEngine.on_reference_ended(mut e: AdmissionEngine, reason: str) -> () {
+    e.holder_state = .FailedDenied
+    e.denial_visible_before_teardown = true
+    e.presence_listed = false
+    e.last_denial_reason = .Some(reason.clone())
+    e.watch_failure_count += 1u64
+    e.seal_requests()
+    for i in 0..e.calls.len() {
+        if e.calls[i].outcome == .Running && !e.calls[i].committed {
+            e.calls[i].outcome = .RejectedForbidden
+            e.calls[i].error_reason = .Some("source_ended")
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+/// Marks a live failure on the admission source; seals readers and parks `FailedWaiting`.
+/// Does NOT retry a factory-broken object when the source flaps back up.
+pub fn AdmissionEngine.on_source_failed(mut e: AdmissionEngine) -> () {
+    e.source_parked = true
+    if e.holder_state == .FailedBroken {
+        return
+    }
+    e.holder_state = .FailedWaiting
+    e.presence_listed = false
+    e.seal_requests()
+    for i in 0..e.calls.len() {
+        if e.calls[i].outcome == .Running && !e.calls[i].committed && !e.calls[i].spared_by_readmission {
+            e.calls[i].outcome = .RejectedUnavailable
+            e.calls[i].error_reason = .Some("source_failed")
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+/// Reloads the admission source contract version:
+/// - Contract bump WITH `accepts` seals nothing.
+/// - Contract bump WITHOUT `accepts` seals readers until code follows.
+pub fn AdmissionEngine.on_source_contract_bump(mut e: AdmissionEngine, new_version: u64, accepts: bool) -> bool {
+    e.source_contract_version = new_version
+    e.source_accepts_bump = accepts
+    if accepts {
+        return false
+    }
+    e.on_source_failed()
+    true
+}
+
+pub fn AdmissionEngine.on_source_removed(mut e: AdmissionEngine) -> () {
+    e.source_removed = true
+    e.on_source_failed()
+}
+
+pub fn AdmissionEngine.on_source_served_again(mut e: AdmissionEngine) -> bool {
+    if !e.source_removed && !e.source_parked { return false }
+    e.source_removed = false
+    e.source_parked = false
+    if e.holder_state == .FailedWaiting {
+        e.holder_state = .Bound
+        e.presence_listed = true
+        e.attempt_gen += 1u64
+        e.factory_runs += 1u64
+        return true
+    }
+    false
+}
+
+/// Reloads the admitted type (2.5):
+/// - Skips factory on staging denial.
+/// - Refuses rehearsal when fingerprint OR tick `gives` signature changed.
+/// - Parks after commit when a newly admitted branch adds a missing dependency.
+pub fn AdmissionEngine.reload_type(
+    mut e: AdmissionEngine,
+    new_fingerprint: str,
+    new_ticks_sig: str,
+    staging_denied: bool,
+    new_branch_missing_dep: bool
+) -> ReloadOutcome {
+    if staging_denied {
+        e.holder_state = .FailedDenied
+        e.presence_listed = false
+        return .StagedDeniedNoFactory
+    }
+    if new_branch_missing_dep {
+        e.holder_state = .FailedWaiting
+        e.presence_listed = false
+        return .ParkedNewDep
+    }
+    let same_fp = e.fingerprint == new_fingerprint
+    let same_sig = e.ticks_gives_sig == new_ticks_sig
+    e.fingerprint = new_fingerprint.clone()
+    e.ticks_gives_sig = new_ticks_sig.clone()
+    if !same_sig {
+        return .SkippedTicksChanged
+    }
+    if !same_fp {
+        return .SkippedFingerprintChanged
+    }
+    if e.holder_state == .FailedDenied {
+        return .SkippedDenied
+    }
+    e.factory_runs += 1u64
+    .Rehearsed
+}
+
+/// Marks a running call as spared by a readmission (it keeps running until answered,
+/// object end, drain timeout, or reload retry).
+pub fn AdmissionEngine.spare_call(mut e: AdmissionEngine, call_id: u64) -> () {
+    for i in 0..e.calls.len() {
+        if e.calls[i].call_id == call_id && e.calls[i].outcome == .Running {
+            e.calls[i].spared_by_readmission = true
+        }
+    }
+}
+
+/// Applies drain timeout or reload retry to spared calls.
+pub fn AdmissionEngine.on_drain_timeout(mut e: AdmissionEngine) -> () {
+    e.draining = false
+    for i in 0..e.calls.len() {
+        if e.calls[i].outcome == .Running && !e.calls[i].within_drain {
+            e.calls[i].outcome = .EndedByDrainTimeout
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+pub fn AdmissionEngine.on_reload_retry_failed_successor(mut e: AdmissionEngine) -> () {
+    for i in 0..e.calls.len() {
+        if e.calls[i].outcome == .Running && e.calls[i].spared_by_readmission {
+            e.calls[i].outcome = .EndedByReloadRetry
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+priv fn AdmissionEngine.seal_requests(mut e: AdmissionEngine) -> () {
+    for i in 0..e.active_requests.len() {
+        adm_push_unique(mut e.sealed_requests, e.active_requests[i])
+    }
+}
+
+pub fn AdmissionEngine.end_object(mut e: AdmissionEngine, cause: str) -> () {
+    e.object_ended = true
+    e.presence_listed = false
+    e.record_abort(cause)
+    e.active_requests.clear()
+    e.sealed_requests.clear()
+    e.followed_member_leases.clear()
+    for i in 0..e.calls.len() {
+        if e.calls[i].outcome == .Running {
+            e.calls[i].outcome = .EndedByObject
+            e.calls[i].ctx_retained = false
+        }
+    }
+}
+
+pub fn AdmissionEngine.retained_ctx_count(e: AdmissionEngine) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..e.calls.len() {
+        if e.calls[i].ctx_retained { n += 1u64 }
+    }
+    n
+}
+
+pub fn AdmissionEngine.find_call_outcome(e: AdmissionEngine, call_id: u64) -> Option<CallOutcomeKind> {
+    for i in 0..e.calls.len() {
+        if e.calls[i].call_id == call_id { return .Some(e.calls[i].outcome) }
+    }
+    .None
+}
+
+pub fn AdmissionEngine.tick_derive_while_denied(mut e: AdmissionEngine) -> () {
+    if e.holder_state == .FailedDenied {
+        e.derive_computes_while_denied += 1u64
+    }
+}

@@ -1034,3 +1034,405 @@ pub fn DurableHarness.abort_compaction_keep_queued(
     }
     .Ok(true)
 }
+
+// ---------------------------------------------------------------------------
+// Wave 5 Compaction Live Status, Summarization Classifier, Migrations & Edits
+// ---------------------------------------------------------------------------
+
+priv const COMPACTION_LIVE_DOC_KIND: str = "durable.compaction_live"
+
+@derive(Eq, Show, std.Json)
+pub struct CompactionLiveRetry {
+    pub from_ms: i64
+    pub at_ms: i64
+    pub error: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompactionLiveEntry {
+    pub task_id: marrow.cyto_core.TaskId
+    pub trigger: CompactionTrigger
+    pub blocking: bool
+    pub attempt: u32
+    pub retry: Option<CompactionLiveRetry>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompactionLiveState {
+    pub compactions: Vec<CompactionLiveEntry>
+    pub compaction_failure: Option<CompactionFailureRecord>
+    pub run_turns: u32
+}
+
+pub fn CompactionLiveState.empty() -> CompactionLiveState {
+    CompactionLiveState {
+        compactions: []
+        compaction_failure: .None
+        run_turns: 0u32
+    }
+}
+
+priv fn cmp_compaction_live_by_tid(a: CompactionLiveEntry, b: CompactionLiveEntry) -> Ordering {
+    if a.task_id.raw < b.task_id.raw { return .Less }
+    if a.task_id.raw > b.task_id.raw { return .Greater }
+    .Equal
+}
+
+priv fn find_compaction_live_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, CompactionLiveState)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, CompactionLiveState)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == COMPACTION_LIVE_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<CompactionLiveState>(doc.value_json)) is .Ok(st) {
+                        found = .Some((doc.clone(), st))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Lists active compaction live status entries sorted in ascending `TaskId` order (`harness-compaction.test.ts`).
+pub fn DurableHarness.get_compaction_live_state(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> CompactionLiveState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_compaction_live_doc(snap, conv_id) {
+        .Some((_, st)) => st
+        .None => CompactionLiveState.empty()
+    }
+}
+
+/// Adds or updates a compaction task's live status entry, maintaining `TaskId` ascending order.
+pub fn DurableHarness.upsert_compaction_live(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    entry: CompactionLiveEntry,
+    now_ms: i64
+) -> CompactionLiveState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at, st) = match find_compaction_live_doc(snap, conv_id) {
+        .Some((d, prev)) => (d.id, d.version + 1u32, d.created_at, prev)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), CompactionLiveState.empty())
+    }
+    let next_list: Vec<CompactionLiveEntry> = []
+    let replaced = false
+    for i in 0..st.compactions.len() {
+        if st.compactions[i].task_id == entry.task_id {
+            next_list.push(entry.clone())
+            replaced = true
+        } else {
+            next_list.push(st.compactions[i].clone())
+        }
+    }
+    if !replaced { next_list.push(entry.clone()) }
+    next_list.sort_by { a, b => cmp_compaction_live_by_tid(a, b) }
+    let next_st = CompactionLiveState {
+        compactions: next_list
+        compaction_failure: st.compaction_failure
+        run_turns: st.run_turns
+    }
+    let json = std.json.encode(next_st)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: COMPACTION_LIVE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    next_st
+}
+
+/// Removes a compaction task's live status in ONE atomic commit:
+/// - `succeeded == true`: clears `compaction_failure`
+/// - `error_opt is .Some(err)`: records `compaction_failure` (never recorded on abort!)
+/// - `succeeded == false && error_opt is .None`: abort — preserves existing failure state.
+pub fn DurableHarness.finish_compaction_live(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    task_id: marrow.cyto_core.TaskId,
+    trigger: CompactionTrigger,
+    succeeded: bool,
+    error_opt: Option<str>,
+    now_ms: i64
+) -> CompactionLiveState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at, st) = match find_compaction_live_doc(snap, conv_id) {
+        .Some((d, prev)) => (d.id, d.version + 1u32, d.created_at, prev)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), CompactionLiveState.empty())
+    }
+    let next_list: Vec<CompactionLiveEntry> = []
+    for i in 0..st.compactions.len() {
+        if st.compactions[i].task_id != task_id {
+            next_list.push(st.compactions[i].clone())
+        }
+    }
+    let next_failure: Option<CompactionFailureRecord> = if succeeded {
+        .None
+    } else if error_opt is .Some(err) {
+        .Some(CompactionFailureRecord {
+            conversation_id: conv_id
+            trigger
+            error: err.clone()
+            recorded_at_ms: now_ms
+        })
+    } else {
+        st.compaction_failure
+    }
+    let next_st = CompactionLiveState {
+        compactions: next_list
+        compaction_failure: next_failure
+        run_turns: st.run_turns
+    }
+    let json = std.json.encode(next_st)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: COMPACTION_LIVE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    next_st
+}
+
+@derive(Eq, Show)
+pub struct PinnedCompactionRequest {
+    pub model_key: str
+    pub thinking_level: str
+    pub timeout_ms: u64
+    pub cache_retention: str
+    pub max_tokens: Option<u64>
+    pub has_tools: bool
+}
+
+/// Constructs a compaction request pinned to the model/settings at start (no `maxTokens`, no tools).
+pub fn build_pinned_compaction_request(
+    model_key: str,
+    thinking_level: str,
+    timeout_ms: u64
+) -> PinnedCompactionRequest {
+    PinnedCompactionRequest {
+        model_key: model_key.clone()
+        thinking_level: thinking_level.clone()
+        timeout_ms
+        cache_retention: "none"
+        max_tokens: .None
+        has_tools: false
+    }
+}
+
+@derive(Eq, Show)
+pub enum SummarizationResponse {
+    Text { text: str }
+    LengthStop { partial: str }
+    ToolCall { name: str }
+    Error { message: str, retryable: bool }
+}
+
+@derive(Eq, Show)
+pub enum SummarizationClassification {
+    Ok { summary: str }
+    Retry { error: str, next_attempt: u32 }
+    Failed { reason: str, message: str }
+}
+
+/// Classifies a summarization response matching upstream `harness-compaction.test.ts`:
+/// retries up to 2 retries (3 total attempts) on retryable errors; fails with exact messages otherwise.
+pub fn classify_summarization_response(
+    resp: SummarizationResponse,
+    attempt: u32,
+    max_retries: u32
+) -> SummarizationClassification {
+    match resp {
+        .Text { text } => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                .Failed { reason: "model_error", message: "Summarization produced no text" }
+            } else {
+                .Ok { summary: trimmed }
+            }
+        }
+        .LengthStop { partial: _ } => {
+            .Failed { reason: "model_error", message: "Summarization hit the token limit; the summary is incomplete" }
+        }
+        .ToolCall { name: _ } => {
+            .Failed { reason: "model_error", message: "Summarization attempted to call a tool" }
+        }
+        .Error { message, retryable } => {
+            if retryable && attempt <= max_retries {
+                .Retry { error: message.clone(), next_attempt: attempt + 1u32 }
+            } else {
+                .Failed { reason: "model_error", message: "Summarization failed: $message" }
+            }
+        }
+    }
+}
+
+/// Formats the run failure detail when a blocking compaction fails or is aborted.
+pub fn format_blocking_compaction_run_error(aborted: bool, error: str) -> str {
+    if aborted { "Compaction was aborted" } else { "Compaction failed: $error" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackgroundCompactionGate {
+    pub has_active_compaction: bool
+    pub has_cut: bool
+    pub blocking_ran_in_generation: bool
+}
+
+/// Evaluates whether a background compaction may start in the current generation.
+pub fn can_start_background_compaction(
+    config: ResolvedCompactionSettings,
+    used_tokens: u64,
+    gate: BackgroundCompactionGate
+) -> bool {
+    if !config.enabled || config.background_tokens == 0u64 { return false }
+    if gate.has_active_compaction || !gate.has_cut || gate.blocking_ran_in_generation { return false }
+    used_tokens >= config.background_tokens
+}
+
+@derive(Eq, Show)
+pub struct LegacyLiveCompactionV1 {
+    pub task_id: u64
+    pub reason: str
+    pub blocking: bool
+    pub attempt: u32
+    pub retry_at_ms: Option<i64>
+    pub retry_from_ms: Option<i64>
+    pub retry_error: Option<str>
+}
+
+/// Migrates legacy `pi.live` compaction state v1/v2/v3 -> v4 (`harness-compaction.test.ts`):
+/// - v1 `reason` -> `trigger`
+/// - v2 missing `run_turns` -> `0`
+/// - v3 retry missing `from_ms` -> `from_ms = at_ms`.
+pub fn migrate_live_compaction_to_v4(
+    items: Vec<LegacyLiveCompactionV1>,
+    run_turns_opt: Option<u32>,
+    failure_opt: Option<CompactionFailureRecord>
+) -> CompactionLiveState {
+    let compactions: Vec<CompactionLiveEntry> = []
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        let trig: CompactionTrigger = if it.reason == "threshold" {
+            .Threshold { blocking: it.blocking }
+        } else if it.reason == "overflow" {
+            .Overflow
+        } else {
+            .Manual
+        }
+        let retry_opt: Option<CompactionLiveRetry> = match it.retry_at_ms {
+            .Some(at) => .Some(CompactionLiveRetry {
+                from_ms: it.retry_from_ms ?? at
+                at_ms: at
+                error: it.retry_error ?? ""
+            })
+            .None => .None
+        }
+        compactions.push(CompactionLiveEntry {
+            task_id: marrow.cyto_core.TaskId.new(it.task_id)
+            trigger: trig
+            blocking: it.blocking
+            attempt: it.attempt
+            retry: retry_opt
+        })
+    }
+    compactions.sort_by { a, b => cmp_compaction_live_by_tid(a, b) }
+    CompactionLiveState {
+        compactions
+        compaction_failure: failure_opt.clone()
+        run_turns: run_turns_opt ?? 0u32
+    }
+}
+
+@derive(Eq, Show)
+pub enum ContextEditAction {
+    Omit
+    Replace { replacement_payload_json: str }
+}
+
+@derive(Eq, Show)
+pub struct ContextContributionEdit {
+    pub target_entry_id: marrow.cyto_core.RecordId
+    pub action: ContextEditAction
+}
+
+/// Applies `omit` / `replace` context contribution edits (including those carried by older
+/// head markers in the active range) before compaction cut selection and summarization.
+pub fn apply_context_contribution_edits(
+    entries: Vec<marrow.cyto_core.EntryRecord>,
+    edits: Vec<ContextContributionEdit>
+) -> Vec<CompactionCandidateInput> {
+    let out: Vec<CompactionCandidateInput> = []
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let omitted = false
+        let payload = e.payload_json.clone()
+        for j in 0..edits.len() {
+            if edits[j].target_entry_id == e.id {
+                match edits[j].action.clone() {
+                    .Omit => {
+                        omitted = true
+                    }
+                    .Replace { replacement_payload_json } => {
+                        omitted = false
+                        payload = replacement_payload_json
+                    }
+                }
+            }
+        }
+        let edited_entry = marrow.cyto_core.EntryRecord {
+            id: e.id
+            conversation_id: e.conversation_id
+            parent_id: e.parent_id
+            is_head: e.is_head
+            commit_seq: e.commit_seq
+            kind: e.kind
+            payload_json: payload
+        }
+        out.push(CompactionCandidateInput {
+            entry: edited_entry
+            omitted
+            is_error_or_aborted: false
+        })
+    }
+    out
+}

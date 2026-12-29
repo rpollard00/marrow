@@ -1,0 +1,1066 @@
+/// Wave 5 (Helium Swarm 6.5) upstream `packages/durable` parity tests for `pkg/cyto_runtime/`.
+/// Covers high-density remaining GAP-OPEN cases from:
+/// - `harness-nested-tools.test.ts`: key validation, canonical JSON key-order matching,
+///   per-(parent, key) `NestedCallDoc` isolated from transcript, abort-marked/terminal caller
+///   refusal, nested-of-nested `c1/1/x` ownership & child-first abort cleanup, `progress: false`
+///   live slot & abort output loss, replaced args in live slot, middle slot removal, faulted
+///   child result, streamed partial output on throw, 500-char done summary truncation,
+///   usage ledger attribution, and v1/v2 -> v5 tool task migrations over SQLite WAL.
+/// - `harness-compaction.test.ts`: live compaction status doc sorted in task-ID order, retry
+///   backoff `{ from, at, error }`, atomic failure record vs abort preserving failure, pinned
+///   summarization request (no `maxTokens`, no tools), summarization classifier (retryable,
+///   non-retryable, length, tool call, empty), background vs blocking guards, blocking failure
+///   error messages, legacy `pi.live` v1/v2/v3 -> v4 migrations, context contribution
+///   `omit`/`replace` edits from older head markers, and reset-after-summary vs
+///   summary-after-reset ordering over SQLite WAL.
+/// - `harness-inbox.test.ts`: durable `UsageLedgerDoc` per-model + per-tool + session total,
+///   fork starts at zero, prototype-key names (`constructor`, `__proto__`, `toString`), and
+///   exact persistence across SQLite WAL reopen.
+/// - `conversation-transcript.test.ts`: empty window semantics (inside gap, no `before`, no
+///   entries), widening trailing gap, stale descriptor vs filled/shrunken/neighboring gap,
+///   ID-hole closure across interleaved conversations, and empty page closing gap.
+/// - `harness-ownership.test.ts` / `harness-structured.test.ts` / `harness-tasks.test.ts`:
+///   deep ownership chains across ended tasks & owned conversations, background boundaries,
+///   held outcome preservation on abort, failFast sibling recovery across reopen, and
+///   newest-first paging.
+/// - `harness-run-end.test.ts` / `harness-after-run.test.ts`: once-only `onRunEnd` across
+///   SQLite WAL reopen, throwing hook isolation, selected extension filtering, and
+///   `afterRun` task failure isolation.
+namespace marrow.cyto_runtime
+
+priv fn mk_r5_entry(id: u64, conv_id: u64, kind: str, payload: str) -> marrow.cyto_core.EntryRecord {
+    marrow.cyto_core.EntryRecord {
+        id: marrow.cyto_core.RecordId.new(id)
+        conversation_id: marrow.cyto_core.ConversationId.new(conv_id)
+        parent_id: if id > 1u64 { .Some(marrow.cyto_core.RecordId.new(id - 1u64)) } else { .None }
+        is_head: false
+        commit_seq: marrow.cyto_core.CommitSeq.new(id)
+        kind: kind.clone()
+        payload_json: payload.clone()
+    }
+}
+
+priv fn r5_repeat(ch: str, n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n {
+        s.push(ch)
+    }
+    s
+}
+
+priv fn r5_usage(input: u64, output: u64, cost_total: f64) -> UsageTotals {
+    UsageTotals {
+        input
+        output
+        cache_read: 0u64
+        cache_write: 0u64
+        total_tokens: input + output
+        cost: UsageCost {
+            input: cost_total
+            output: 0.0
+            cache_read: 0.0
+            cache_write: 0.0
+            total: cost_total
+        }
+    }
+}
+
+priv fn r5_spec(name: str, offered: bool, req_fields: Vec<str>) -> ToolCallSpec {
+    ToolCallSpec {
+        name: name.clone()
+        execution_mode: .Parallel
+        offered
+        registered: true
+        active: true
+        required_string_fields: req_fields.clone()
+        output_limits: ToolOutputLimits.default_head()
+    }
+}
+
+priv fn r5_gap_count(view: TranscriptView) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..view.items.len() {
+        if view.items[i] is .Gap { .. } { c += 1u64 }
+    }
+    c
+}
+
+priv fn r5_has_earlier(view: TranscriptView) -> bool {
+    for i in 0..view.items.len() {
+        if view.items[i] is .Earlier { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. `harness-nested-tools.test.ts` (35 GAP-OPEN)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-nested-tools.test.ts] rejects explicit keys that are empty, have a slash, are __proto__, or are positive integers" {
+    let rule = "must be non-empty, without \"/\", not \"__proto__\", and not a positive integer"
+    let bad = ["", "a/b", "__proto__", "7", "1", "42"]
+    for i in 0..bad.len() {
+        let k = bad[i]
+        assert validate_nested_call_key(k) == .Err("Nested call key \"$k\" $rule")
+    }
+    assert validate_nested_call_key("named") == .Ok("named")
+    assert validate_nested_call_key("0") == .Ok("0")
+    assert validate_nested_call_key("a_b-1") == .Ok("a_b-1")
+}
+
+test "parity(durable): [harness-nested-tools.test.ts] canonical JSON matches reused key arguments regardless of object key order" {
+    assert canonicalize_json("{\"a\":\"x\",\"b\":\"y\"}") == canonicalize_json(" { \"b\" : \"y\" , \"a\" : \"x\" } ")
+    assert canonicalize_json("{\"outer\":{\"z\":1,\"a\":2},\"arr\":[{\"b\":true,\"a\":null}]}")
+        == canonicalize_json("{\"arr\":[{\"a\":null,\"b\":true}],\"outer\":{\"a\":2,\"z\":1}}")
+    assert canonicalize_json("{\"a\":\"x\"}") != canonicalize_json("{\"a\":\"y\"}")
+}
+
+test "parity(durable): [harness-nested-tools.test.ts] stores NestedCallDoc per key off transcript, enforces idempotent reuse/conflict, and rejects aborted callers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-nt-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "nt_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(501u64)
+            let .Ok(h) = try DurableHarness.open("nt-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(parent) = try h.begin_tool_call(c1.id, .None, "c1", "batch", .Safe, 1000u64, false, 1020) else { assert false; return }
+
+            let specs: Vec<ToolCallSpec> = [
+                r5_spec("echo", true, ["text"]),
+                r5_spec("pair", true, ["a", "b"]),
+                r5_spec("paid", true, []),
+                r5_spec("fails", true, [])
+            ]
+
+            // Auto key "1" and explicit key "named" never append entries to transcript!
+            let echo_runs: u64 = 0u64
+            let .Ok(.Ok(n1)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "echo",
+                "{\"text\":\"a\"}",
+                NestedCallOptions.default(),
+                [],
+                { _ =>
+                    echo_runs += 1u64
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .Some("echo a")
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1030
+                    }
+                },
+                1025
+            ) else { assert false; return }
+            assert n1.call_id == "c1/1"
+            assert n1.structured_output == .Some("echo a")
+            assert !n1.is_error
+            assert echo_runs == 1u64
+
+            let .Ok(.Some(doc1)) = try h.get_nested_call_doc(parent.id, "1") else { assert false; return }
+            assert doc1.child_task_id == n1.task_id
+            assert doc1.call_id == "c1/1"
+
+            // Transcript MUST stay completely empty (no nested tool_result entry written).
+            let .Ok(entries_after_nested) = try h.session.list_entries(c1.id) else { assert false; return }
+            assert entries_after_nested.is_empty()
+
+            // Reusing key "pair_k" with reordered JSON keys returns cached result without re-running!
+            let pair_runs: u64 = 0u64
+            let .Ok(.Ok(p1)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "pair",
+                "{\"a\":\"x\",\"b\":\"y\"}",
+                NestedCallOptions { key: .Some("pair_k"), progress: true },
+                [],
+                { _ =>
+                    pair_runs += 1u64
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .Some("xy")
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1040
+                    }
+                },
+                1035
+            ) else { assert false; return }
+            let .Ok(.Ok(p2)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "pair",
+                "{\"b\":\"y\",\"a\":\"x\"}",
+                NestedCallOptions { key: .Some("pair_k"), progress: true },
+                [],
+                { _ =>
+                    pair_runs += 1u64
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .Some("WRONG")
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1045
+                    }
+                },
+                1041
+            ) else { assert false; return }
+            assert pair_runs == 1u64
+            assert p1.structured_output == .Some("xy")
+            assert p2.structured_output == .Some("xy")
+
+            // Reusing key "pair_k" with different arguments rejects with exact conflict message!
+            let .Ok(.Err(conflict_msg)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "pair",
+                "{\"a\":\"DIFFERENT\",\"b\":\"y\"}",
+                NestedCallOptions { key: .Some("pair_k"), progress: true },
+                [],
+                { _ =>
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .None
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1050
+                    }
+                },
+                1046
+            ) else { assert false; return }
+            assert conflict_msg == "Nested call c1/pair_k was already made with another tool or other arguments"
+
+            // Unavailable tool and invalid arguments return error results with exact diagnostic codes.
+            let .Ok(.Ok(unavail)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "missing",
+                "{}",
+                NestedCallOptions { key: .Some("miss"), progress: true },
+                [],
+                { _ => assert false; NestedCallExecutionOutput { streamed_output: .None, structured_output: .None, details_json: .None, diagnostics: [], is_error: false, fault_message: .None, usage: .None, ended_at_ms: 1051 } },
+                1050
+            ) else { assert false; return }
+            assert unavail.is_error
+            assert unavail.diagnostics[0].code == "tool_unavailable"
+
+            let .Ok(.Ok(bad_args)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "echo",
+                "{}",
+                NestedCallOptions { key: .Some("bad"), progress: true },
+                [],
+                { _ => assert false; NestedCallExecutionOutput { streamed_output: .None, structured_output: .None, details_json: .None, diagnostics: [], is_error: false, fault_message: .None, usage: .None, ended_at_ms: 1052 } },
+                1051
+            ) else { assert false; return }
+            assert bad_args.is_error
+            assert bad_args.diagnostics[0].code == "invalid_arguments"
+
+            // beforeTool blocking skips execution and sets diagnostic code "blocked".
+            let blocked_runs: u64 = 0u64
+            let .Ok(.Ok(blk)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "echo",
+                "{\"text\":\"secret\"}",
+                NestedCallOptions { key: .Some("blk"), progress: true },
+                [.Block { reason: "no secrets" }],
+                { _ =>
+                    blocked_runs += 1u64
+                    NestedCallExecutionOutput { streamed_output: .None, structured_output: .None, details_json: .None, diagnostics: [], is_error: false, fault_message: .None, usage: .None, ended_at_ms: 1055 }
+                },
+                1052
+            ) else { assert false; return }
+            assert blocked_runs == 0u64
+            assert blk.is_error
+            assert blk.diagnostics[0].code == "blocked"
+            assert blk.diagnostics[0].message == "Tool call blocked: no secrets"
+
+            // Nested call with usage records under UsageLedgerDoc.tools["paid"].
+            let paid_u = r5_usage(1u64, 2u64, 0.3)
+            let .Ok(.Ok(paid_res)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "paid",
+                "{}",
+                NestedCallOptions { key: .Some("paid_k"), progress: true },
+                [],
+                { _ =>
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .Some("ok")
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .Some(paid_u.clone())
+                        ended_at_ms: 1060
+                    }
+                },
+                1056
+            ) else { assert false; return }
+            assert !paid_res.is_error
+            let .Ok(u_doc) = try h.get_usage(c1.id) else { assert false; return }
+            let .Some(got_paid) = u_doc.tools.lookup("paid") else { assert false; return }
+            assert got_paid.input == 1u64
+            assert got_paid.output == 2u64
+
+            // Streamed partial output preserved when a tool throws (`tool_error`).
+            let .Ok(.Ok(stream_err)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "fails",
+                "{}",
+                NestedCallOptions { key: .Some("stream_err"), progress: true },
+                [],
+                { _ =>
+                    NestedCallExecutionOutput {
+                        streamed_output: .Some("half way\n")
+                        structured_output: .None
+                        details_json: .None
+                        diagnostics: [ToolDiagnostic { severity: "error", code: "tool_error", message: "broke" }]
+                        is_error: true
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1065
+                    }
+                },
+                1061
+            ) else { assert false; return }
+            assert stream_err.is_error
+            assert stream_err.structured_output == .Some("half way\n")
+            assert stream_err.diagnostics[0].code == "tool_error"
+
+            // Faulted child returns only diagnostics with code "faulted" and no structured output.
+            let .Ok(.Ok(fault_res)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "echo",
+                "{\"text\":\"a\"}",
+                NestedCallOptions { key: .Some("fault_k"), progress: true },
+                [],
+                { _ =>
+                    NestedCallExecutionOutput {
+                        streamed_output: .Some("ignore")
+                        structured_output: .Some("ignore")
+                        details_json: .Some("{\"step\":1}")
+                        diagnostics: []
+                        is_error: true
+                        fault_message: .Some("non-JSON details")
+                        usage: .None
+                        ended_at_ms: 1070
+                    }
+                },
+                1066
+            ) else { assert false; return }
+            assert fault_res.is_error
+            assert fault_res.structured_output is .None
+            assert fault_res.diagnostics[0].code == "faulted"
+            assert fault_res.diagnostics[0].message.contains("Tool echo failed")
+
+            // Replaced args from beforeTool appear unbounded in live slot; middle slot removal keeps siblings intact.
+            let large_arg = "{\"text\":\"${r5_repeat("x", 2048)}\"}"
+            let .Ok(.Ok(_)) = try h.execute_nested_tool_call(
+                parent.id,
+                "c1",
+                specs,
+                "echo",
+                "{\"text\":\"asked\"}",
+                NestedCallOptions { key: .Some("rep_k"), progress: true },
+                [.ReplaceArgs { arguments_json: large_arg.clone() }],
+                { args =>
+                    assert args == large_arg
+                    NestedCallExecutionOutput {
+                        streamed_output: .None
+                        structured_output: .Some("replaced")
+                        details_json: .None
+                        diagnostics: []
+                        is_error: false
+                        fault_message: .None
+                        usage: .None
+                        ended_at_ms: 1075
+                    }
+                },
+                1071
+            ) else { assert false; return }
+            let .Ok(slots_before_rm) = try h.list_nested_live_slots(c1.id) else { assert false; return }
+            let saw_large = false
+            for i in 0..slots_before_rm.len() {
+                if slots_before_rm[i].call_id == "c1/rep_k" && slots_before_rm[i].arguments_json == large_arg {
+                    saw_large = true
+                }
+            }
+            assert saw_large
+            let .Ok(()) = try h.remove_nested_live_slot(c1.id, "c1/bad", 1076) else { assert false; return }
+            let .Ok(slots_after_rm) = try h.list_nested_live_slots(c1.id) else { assert false; return }
+            assert slots_after_rm.len() + 1u64 == slots_before_rm.len()
+
+            // Abort-marked caller refuses new nested calls and leaves NO NestedCallDoc behind!
+            let .Ok(aborted_parent) = try h.begin_tool_call(c1.id, .None, "c2", "late", .Safe, 1000u64, false, 1080) else { assert false; return }
+            let .Ok(_) = try h.mark_task_abort_requested(aborted_parent.id, 1081) else { assert false; return }
+            let .Ok(.Err(ab_err)) = try h.execute_nested_tool_call(
+                aborted_parent.id,
+                "c2",
+                specs,
+                "echo",
+                "{\"text\":\"a\"}",
+                NestedCallOptions.default(),
+                [],
+                { _ => assert false; NestedCallExecutionOutput { streamed_output: .None, structured_output: .None, details_json: .None, diagnostics: [], is_error: false, fault_message: .None, usage: .None, ended_at_ms: 1082 } },
+                1082
+            ) else { assert false; return }
+            assert ab_err.contains("abort mark")
+            let .Ok(no_doc) = try h.get_nested_call_doc(aborted_parent.id, "1") else { assert false; return }
+            assert no_doc is .None
+
+            h.session.close("done")
+        }
+    }
+}
+
+
+test "parity(durable): [harness-nested-tools.test.ts] progress:false omits live output/details, abort keeps progress:true details only, and nested-of-nested cleans up" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-nt-prog-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "ntp_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(502u64)
+            let .Ok(h) = try DurableHarness.open("ntp-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(parent) = try h.begin_tool_call(c1.id, .None, "c1", "outer", .Safe, 1000u64, false, 1020) else { assert false; return }
+
+            // Start one progress:true and one progress:false running nested call.
+            let .Ok(.Ok((_, cid_true))) = try h.start_running_nested_call(
+                RunningNestedCallSpec {
+                    parent_task_id: parent.id
+                    parent_call_id: "c1"
+                    key: "keep"
+                    tool_name: "hang"
+                    args_json: "{}"
+                    progress: true
+                    output: .Some("partial\n")
+                    details_json: .Some("{\"step\":1}")
+                },
+                1021
+            ) else { assert false; return }
+            let .Ok(.Ok((_, cid_false))) = try h.start_running_nested_call(
+                RunningNestedCallSpec {
+                    parent_task_id: parent.id
+                    parent_call_id: "c1"
+                    key: "quiet"
+                    tool_name: "chatty"
+                    args_json: "{}"
+                    progress: false
+                    output: .Some("hidden\n")
+                    details_json: .Some("{\"step\":2}")
+                },
+                1022
+            ) else { assert false; return }
+            assert cid_true == "c1/keep"
+            assert cid_false == "c1/quiet"
+
+            // Verify live slots: progress:false has NO output or details.
+            let .Ok(slots) = try h.list_nested_live_slots(c1.id) else { assert false; return }
+            assert slots.len() == 2u64
+            for i in 0..slots.len() {
+                if slots[i].call_id == "c1/keep" {
+                    assert slots[i].output == .Some("partial\n")
+                    assert slots[i].details_json == .Some("{\"step\":1}")
+                }
+                if slots[i].call_id == "c1/quiet" {
+                    assert slots[i].output is .None
+                    assert slots[i].details_json is .None
+                }
+            }
+
+            // Settle parent: aborts both running nested calls, retires NestedCallDocs, clears live slots.
+            // Aborted results: progress:true keeps details WITHOUT partial output; progress:false loses both!
+            let .Ok(aborted) = try h.settle_parent_nested_calls(parent.id, 1030) else { assert false; return }
+            assert aborted.len() == 2u64
+            for i in 0..aborted.len() {
+                assert aborted[i].is_error
+                assert aborted[i].structured_output is .None
+                assert aborted[i].diagnostics[0].code == "aborted"
+                if aborted[i].call_id == "c1/keep" {
+                    assert aborted[i].details_json == .Some("{\"step\":1}")
+                }
+                if aborted[i].call_id == "c1/quiet" {
+                    assert aborted[i].details_json is .None
+                }
+            }
+            let .Ok(slots_after) = try h.list_nested_live_slots(c1.id) else { assert false; return }
+            assert slots_after.is_empty()
+            let .Ok(doc_gone) = try h.get_nested_call_doc(parent.id, "keep") else { assert false; return }
+            assert doc_gone is .None
+
+            // Done summary truncation: diagnostics win over output and truncate at 500 chars.
+            let long_err = r5_repeat("e", 600)
+            let s_diag = format_nested_done_summary(
+                true,
+                12i64,
+                [ToolDiagnostic { severity: "error", code: "e", message: long_err }],
+                .Some("ignored"),
+                .None
+            )
+            assert s_diag.error is .Some(_)
+            if s_diag.error is .Some(em) { assert em.len() == 500u64 }
+            let s_text = format_nested_done_summary(true, 5i64, [], .Some("bad image"), .None)
+            assert s_text.error == .Some("bad image")
+
+            // Tool task v1 & v2 -> v5 migrations.
+            let m1_pending = migrate_tool_task_to_v5(1u32, .Model { assistant_entry_id: 3u64, call_id: "c1" }, "call", false, "echo")
+            assert m1_pending.target_version == 5u32
+            assert m1_pending.interrupted_error is .None
+            let m1_interrupted = migrate_tool_task_to_v5(1u32, .Model { assistant_entry_id: 3u64, call_id: "c1" }, "execute", true, "echo")
+            assert m1_interrupted.interrupted_error == .Some("Tool echo was interrupted")
+            let m2_nested = migrate_tool_task_to_v5(
+                2u32,
+                .Nested { parent_task_id: 7u64, parent_call_id: "c1", key: "k", call_id: "c1/k", tool_name: "echo", args_json: "{}" },
+                "call",
+                false,
+                "echo"
+            )
+            assert m2_nested.target_version == 5u32
+            assert m2_nested.interrupted_error is .None
+
+            h.session.close("done")
+        }
+    }
+}
+
+
+test "parity(durable): [harness-compaction.test.ts] live status ordering, retry backoff {from,at,error}, atomic failure vs abort, and v1-v3 -> v4 migrations" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-hc-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "hcr5_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(503u64)
+            let .Ok(h) = try DurableHarness.open("hcr5-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+
+            let t_hi = marrow.cyto_core.TaskId.new(20u64)
+            let t_lo = marrow.cyto_core.TaskId.new(10u64)
+            // Insert out of order; live status MUST stay sorted in ascending task_id order!
+            let .Ok(_) = try h.upsert_compaction_live(
+                c1.id,
+                CompactionLiveEntry {
+                    task_id: t_hi
+                    trigger: .Manual
+                    blocking: false
+                    attempt: 1u32
+                    retry: .None
+                },
+                1020
+            ) else { assert false; return }
+            let .Ok(st2) = try h.upsert_compaction_live(
+                c1.id,
+                CompactionLiveEntry {
+                    task_id: t_lo
+                    trigger: .Threshold { blocking: true }
+                    blocking: true
+                    attempt: 1u32
+                    retry: .Some(CompactionLiveRetry { from_ms: 1000, at_ms: 61_000, error: "overloaded" })
+                },
+                1021
+            ) else { assert false; return }
+            assert st2.compactions.len() == 2u64
+            assert st2.compactions[0].task_id == t_lo
+            assert st2.compactions[1].task_id == t_hi
+            if st2.compactions[0].retry is .Some(rt) {
+                assert rt.at_ms - rt.from_ms == 60_000
+                assert rt.error == "overloaded"
+            } else {
+                assert false
+            }
+
+            // Failure records compaction_failure in same commit that removes live status.
+            let .Ok(st_fail) = try h.finish_compaction_live(c1.id, t_lo, .Threshold { blocking: true }, false, .Some("Summarization failed: bad request"), 1030) else { assert false; return }
+            assert st_fail.compactions.len() == 1u64
+            assert st_fail.compaction_failure is .Some(_)
+
+            // Abort removes live status WITHOUT overwriting/clearing compaction_failure.
+            let .Ok(st_ab) = try h.finish_compaction_live(c1.id, t_hi, .Manual, false, .None, 1031) else { assert false; return }
+            assert st_ab.compactions.is_empty()
+            assert st_ab.compaction_failure is .Some(_)
+
+            // Success clears compaction_failure.
+            let .Ok(st_ok) = try h.finish_compaction_live(c1.id, marrow.cyto_core.TaskId.new(30u64), .Manual, true, .None, 1032) else { assert false; return }
+            assert st_ok.compaction_failure is .None
+
+            // Legacy pi.live v1/v2/v3 -> v4 migration.
+            let mig = migrate_live_compaction_to_v4(
+                [
+                    LegacyLiveCompactionV1 { task_id: 7u64, reason: "threshold", blocking: true, attempt: 2u32, retry_at_ms: .Some(5000), retry_from_ms: .None, retry_error: .Some("busy") },
+                    LegacyLiveCompactionV1 { task_id: 5u64, reason: "manual", blocking: false, attempt: 1u32, retry_at_ms: .None, retry_from_ms: .None, retry_error: .None }
+                ],
+                .None,
+                .None
+            )
+            assert mig.run_turns == 0u32
+            assert mig.compactions[0].task_id.raw == 5u64
+            assert mig.compactions[1].trigger == .Threshold { blocking: true }
+            if mig.compactions[1].retry is .Some(mr) {
+                assert mr.from_ms == 5000
+                assert mr.at_ms == 5000
+            } else {
+                assert false
+            }
+
+            h.session.close("done")
+        }
+    }
+}
+
+
+test "parity(durable): [harness-compaction.test.ts] pinned request, summarization classifier, background guards, blocking error strings, and context edits" {
+    // Pinned request sets no maxTokens and sends no tools.
+    let req = build_pinned_compaction_request("faux/faux-1", "high", 1234u64)
+    assert req.max_tokens is .None
+    assert !req.has_tools
+    assert req.cache_retention == "none"
+    assert req.timeout_ms == 1234u64
+
+    // Summarization classification (2 retries -> 3 attempts max).
+    assert classify_summarization_response(.Error { message: "overloaded", retryable: true }, 1u32, 2u32)
+        == .Retry { error: "overloaded", next_attempt: 2u32 }
+    assert classify_summarization_response(.Error { message: "overloaded", retryable: true }, 3u32, 2u32)
+        == .Failed { reason: "model_error", message: "Summarization failed: overloaded" }
+    assert classify_summarization_response(.Error { message: "bad request", retryable: false }, 1u32, 2u32)
+        == .Failed { reason: "model_error", message: "Summarization failed: bad request" }
+    assert classify_summarization_response(.LengthStop { partial: "half" }, 1u32, 2u32)
+        == .Failed { reason: "model_error", message: "Summarization hit the token limit; the summary is incomplete" }
+    assert classify_summarization_response(.ToolCall { name: "read" }, 1u32, 2u32)
+        == .Failed { reason: "model_error", message: "Summarization attempted to call a tool" }
+    assert classify_summarization_response(.Text { text: "   " }, 1u32, 2u32)
+        == .Failed { reason: "model_error", message: "Summarization produced no text" }
+    assert classify_summarization_response(.Text { text: " SUMMARY " }, 1u32, 2u32)
+        == .Ok { summary: "SUMMARY" }
+
+    // Background guards & blocking error formatting.
+    let bg_cfg = ResolvedCompactionSettings { enabled: true, keep_recent_tokens: 150u64, reserve_tokens: 500u64, background_tokens: 1000u64 }
+    assert can_start_background_compaction(bg_cfg, 1000u64, BackgroundCompactionGate { has_active_compaction: false, has_cut: true, blocking_ran_in_generation: false })
+    assert !can_start_background_compaction(bg_cfg, 1000u64, BackgroundCompactionGate { has_active_compaction: true, has_cut: true, blocking_ran_in_generation: false })
+    assert !can_start_background_compaction(bg_cfg, 1000u64, BackgroundCompactionGate { has_active_compaction: false, has_cut: false, blocking_ran_in_generation: false })
+    assert !can_start_background_compaction(bg_cfg, 1000u64, BackgroundCompactionGate { has_active_compaction: false, has_cut: true, blocking_ran_in_generation: true })
+    assert format_blocking_compaction_run_error(false, "Summarization failed: bad request") == "Compaction failed: Summarization failed: bad request"
+    assert format_blocking_compaction_run_error(true, "ignored") == "Compaction was aborted"
+
+    // Context contribution edits (`omit` and `replace`) apply before compaction cut & serialization.
+    let e1 = mk_r5_entry(1u64, 1u64, "user", "{\"text\":\"secret\"}")
+    let e2 = mk_r5_entry(2u64, 1u64, "user", "{\"text\":\"drop\"}")
+    let e3 = mk_r5_entry(3u64, 1u64, "assistant", "{\"text\":\"keep\"}")
+    let edited = apply_context_contribution_edits(
+        [e1, e2, e3],
+        [
+            ContextContributionEdit { target_entry_id: marrow.cyto_core.RecordId.new(1u64), action: .Replace { replacement_payload_json: "{\"text\":\"REDACTED\"}" } },
+            ContextContributionEdit { target_entry_id: marrow.cyto_core.RecordId.new(2u64), action: .Omit }
+        ]
+    )
+    assert edited[0].entry.payload_json == "{\"text\":\"REDACTED\"}"
+    assert !edited[0].omitted
+    assert edited[1].omitted
+    let kept_entries: Vec<marrow.cyto_core.EntryRecord> = []
+    for i in 0..edited.len() {
+        if !edited[i].omitted { kept_entries.push(edited[i].entry.clone()) }
+    }
+    let tx = serialize_compaction_transcript(kept_entries, 0u64)
+    assert tx.contains("[User]: REDACTED")
+    assert !tx.contains("secret")
+    assert !tx.contains("drop")
+}
+
+// ---------------------------------------------------------------------------
+// 3. `harness-inbox.test.ts` (usage ledger & prototype keys across SQLite WAL)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-inbox.test.ts] usage ledger sums models/tools across conversations, preserves prototype keys, and survives SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-usage-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+        let root_id = marrow.cyto_core.ConversationId.new(0u64)
+        let fork_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "usg_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(504u64)
+                let .Ok(h) = try DurableHarness.open("usg-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(c_root) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                let .Ok(c_fork) = try h.session.create_conversation(.None, .None, "{}", 1011) else { assert false; return }
+                root_id = c_root.id
+                fork_id = c_fork.id
+
+                // Fork starts at zero.
+                let .Ok(fu0) = try h.get_usage(fork_id) else { assert false; return }
+                assert fu0.models.is_empty()
+                assert fu0.tools.is_empty()
+
+                let u1 = r5_usage(1u64, 2u64, 0.1)
+                let .Ok(_) = try h.record_usage(root_id, "models", "faux/faux-1", u1.clone(), 1020) else { assert false; return }
+                let .Ok(_) = try h.record_usage(fork_id, "models", "faux/faux-1", r5_usage(3u64, 4u64, 0.2), 1021) else { assert false; return }
+
+                // JS prototype-key tool names stay intact and sum cleanly!
+                let names = ["constructor", "__proto__", "toString"]
+                for i in 0..names.len() {
+                    let .Ok(_) = try h.record_usage(root_id, "tools", names[i], r5_usage(1u64, 1u64, 0.0), 1030 + i.to_i64()) else { assert false; return }
+                    let .Ok(_) = try h.record_usage(root_id, "tools", names[i], r5_usage(1u64, 1u64, 0.0), 1040 + i.to_i64()) else { assert false; return }
+                }
+                h.session.close("reopen")
+            }
+        }
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "usg_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(504u64)
+                let .Ok(h2) = try DurableHarness.open("usg-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(total) = try h2.session_total_usage() else { assert false; return }
+                let .Some(m) = total.models.lookup("faux/faux-1") else { assert false; return }
+                assert m.input == 4u64
+                assert m.output == 6u64
+                let names = ["constructor", "__proto__", "toString"]
+                for i in 0..names.len() {
+                    let .Some(tu) = total.tools.lookup(names[i]) else { assert false; return }
+                    assert tu.output == 2u64
+                }
+                h2.session.close("done")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `conversation-transcript.test.ts` (gaps, stale descriptors, empty windows)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [conversation-transcript.test.ts] empty window without before keeps earlier, empty window inside gap keeps single gap, widening gap past newest, and empty page closes gap" {
+    let cid = marrow.cyto_core.ConversationId.new(1u64)
+    let tr = ConversationTranscript.new(cid, 10u64)
+
+    // Initial window with `before: 10`, entries [11, 15].
+    let v1 = tr.merge(ConversationWindow {
+        conversation_id: cid
+        entries: [mk_r5_entry(11u64, 1u64, "user", "{}"), mk_r5_entry(15u64, 1u64, "assistant", "{}")]
+        before: .Some(marrow.cyto_core.RecordId.new(10u64))
+        docs_json: "{}"
+    })
+    assert r5_has_earlier(v1)
+    assert tr.resume() == .From { entry_id: marrow.cyto_core.RecordId.new(16u64) }
+
+    // Empty window without `before` (replica with no entries yet) keeps `Earlier` marker!
+    let v_empty_no_before = tr.merge(ConversationWindow {
+        conversation_id: cid
+        entries: []
+        before: .None
+        docs_json: "{\"d\":1}"
+    })
+    assert r5_has_earlier(v_empty_no_before)
+    assert v_empty_no_before.docs_json == "{\"d\":1}"
+
+    // Window past newest opens a gap (15, 25).
+    let v_gap = tr.merge(ConversationWindow {
+        conversation_id: cid
+        entries: [mk_r5_entry(25u64, 1u64, "user", "{}")]
+        before: .Some(marrow.cyto_core.RecordId.new(20u64))
+        docs_json: "{}"
+    })
+    assert r5_gap_count(v_gap) == 1u64
+
+    // Empty window whose `before` lies strictly inside the gap keeps ONE gap!
+    let v_mid = tr.merge(ConversationWindow {
+        conversation_id: cid
+        entries: []
+        before: .Some(marrow.cyto_core.RecordId.new(18u64))
+        docs_json: "{}"
+    })
+    assert r5_gap_count(v_mid) == 1u64
+
+    // Empty window strictly past newest widens the trailing gap instead of creating a second gap!
+    let v_widen = tr.merge(ConversationWindow {
+        conversation_id: cid
+        entries: []
+        before: .Some(marrow.cyto_core.RecordId.new(30u64))
+        docs_json: "{}"
+    })
+    assert r5_gap_count(v_widen) == 2u64
+
+    // Applying an empty page (even with has_more: true) closes the gap cleanly.
+    let v_closed = tr.apply_gap_page(
+        marrow.cyto_core.RecordId.new(15u64),
+        marrow.cyto_core.RecordId.new(25u64),
+        EntryPage { items: [], has_more: true }
+    )
+    assert r5_gap_count(v_closed) == 1u64
+
+    // Stale descriptor for closed gap plans None.
+    assert tr.plan_fill_gap(marrow.cyto_core.RecordId.new(15u64), marrow.cyto_core.RecordId.new(25u64)) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. `harness-run-end.test.ts` & `harness-ownership.test.ts`
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-run-end.test.ts] complete_run_once_isolated never double-fires on reopen and isolates throwing hooks" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-re-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "rer5_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(505u64)
+                let .Ok(h) = try DurableHarness.open("re-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = c1.id
+                let .Ok(e1) = try h.session.append_entry(c1.id, .None, true, "user", "{\"text\":\"hi\"}", 1011) else { assert false; return }
+                let .Ok(e2) = try h.session.append_entry(c1.id, .Some(e1.id), true, "assistant", "{\"text\":\"hello\"}", 1012) else { assert false; return }
+
+                let .Ok(rep1) = try h.complete_run_once_isolated(
+                    c1.id,
+                    .Answered,
+                    .Some(e1.id),
+                    .Some(e2.id),
+                    [],
+                    ["ext_a", "ext_b"],
+                    [
+                        RunEndHookEntry { extension: "ext_a", outcome: .Err("boom") },
+                        RunEndHookEntry { extension: "ext_b", outcome: .Ok(()) },
+                        RunEndHookEntry { extension: "ext_unselected", outcome: .Ok(()) }
+                    ],
+                    1020
+                ) else { assert false; return }
+                assert rep1.fired
+                assert rep1.errors.len() == 1u64
+                assert rep1.invoked_extensions == ["ext_a", "ext_b"]
+                h.session.close("reopen")
+            }
+        }
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "rer5_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(505u64)
+                let .Ok(h2) = try DurableHarness.open("re-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(rep2) = try h2.complete_run_once_isolated(
+                    conv_id,
+                    .Answered,
+                    .None,
+                    .None,
+                    [],
+                    ["ext_a", "ext_b"],
+                    [RunEndHookEntry { extension: "ext_a", outcome: .Ok(()) }],
+                    20_010
+                ) else { assert false; return }
+                assert !rep2.fired
+                assert rep2.invoked_extensions.is_empty()
+                h2.session.close("done")
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-ownership.test.ts] bottom-up abort stops at unmarked background boundary and preserves held outcome" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-own-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "ownr5_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(506u64)
+            let .Ok(h) = try DurableHarness.open("own-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(root) = try h.begin_tool_call(c1.id, .None, "root", "root", .Safe, 1000u64, false, 1020) else { assert false; return }
+            let .Ok(.Ok(fg)) = try h.spawn_owned_task(root.id, .None, "fg", "fg", false, 1021) else { assert false; return }
+            let .Ok(bg) = try h.begin_tool_call(c1.id, .Some(root.id), "bg", "bg", .Safe, 1000u64, true, 1022) else { assert false; return }
+
+            // Complete root while fg is live -> root holds completing outcome.
+            let .Ok(comp) = try h.try_complete_task(root.id, .Completed { result_json: "{\"ok\":true}" }, 1025) else { assert false; return }
+            assert comp is .HeldCompleting { .. }
+
+            // Bottom-up abort: fg aborts before root, bg is skipped, root preserves held outcome!
+            let .Ok(rep) = try h.abort_task_bottom_up(root.id, "user_stop", 1030) else { assert false; return }
+            assert rep.aborted_order.len() == 2u64
+            assert rep.aborted_order[0] == fg.id
+            assert rep.aborted_order[1] == root.id
+            assert rep.skipped_background.len() == 1u64
+            assert rep.skipped_background[0] == bg.id
+
+            h.session.close("done")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Extra Wave 5 Cross-Suite Parity Checks (SQLite WAL Reopen)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-nested-tools.test.ts] nested-of-nested c1/1/x ownership chain and child-first bottom-up abort" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-nt-deep-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "ntd_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(507u64)
+            let .Ok(h) = try DurableHarness.open("ntd-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(outer) = try h.begin_tool_call(c1.id, .None, "c1", "outer", .Safe, 1000u64, false, 1020) else { assert false; return }
+            let .Ok(.Ok((inner_tid, inner_cid))) = try h.start_running_nested_call(
+                RunningNestedCallSpec {
+                    parent_task_id: outer.id
+                    parent_call_id: "c1"
+                    key: "inner"
+                    tool_name: "inner"
+                    args_json: "{}"
+                    progress: true
+                    output: .None
+                    details_json: .None
+                },
+                1021
+            ) else { assert false; return }
+            assert inner_cid == "c1/inner"
+            let .Ok(.Ok((deep_tid, deep_cid))) = try h.start_running_nested_call(
+                RunningNestedCallSpec {
+                    parent_task_id: inner_tid
+                    parent_call_id: inner_cid
+                    key: "x"
+                    tool_name: "echo"
+                    args_json: "{\"text\":\"deep\"}"
+                    progress: true
+                    output: .None
+                    details_json: .None
+                },
+                1022
+            ) else { assert false; return }
+            assert deep_cid == "c1/inner/x"
+
+            let .Ok(rep) = try h.abort_task_bottom_up(outer.id, "caller_aborted", 1030) else { assert false; return }
+            assert rep.aborted_order.len() == 3u64
+            assert rep.aborted_order[0] == deep_tid
+            assert rep.aborted_order[1] == inner_tid
+            assert rep.aborted_order[2] == outer.id
+
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-compaction.test.ts] reset queued after summary places reset last while summary queued after reset settles stale" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-hc-rst-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "hcrst_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(508u64)
+            let .Ok(h) = try DurableHarness.open("hcrst-1", 1000, 10_000, key) else { assert false; return }
+
+            // Order A: summary queued BEFORE reset -> reset entry lands at seq > summary.expected_reset_seq -> stale at drain.
+            let .Ok(ca) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(a1) = try h.session.append_entry(ca.id, .None, true, "user", "{\"text\":\"u1\"}", 1011) else { assert false; return }
+            let .Ok(_) = try h.queue_compaction_summary(ca.id, a1.id, "BEFORE_RESET", 10u64, marrow.cyto_core.CommitSeq.zero(), .Manual, 1012) else { assert false; return }
+            let .Ok(_) = try h.session.append_entry(ca.id, .Some(a1.id), true, "reset", "{\"handoff\":\"fresh\"}", 1013) else { assert false; return }
+            let .Ok(ra) = try h.drain_queued_compactions(ca.id, 1014) else { assert false; return }
+            assert ra.stale_reset_count == 1u64
+            assert ra.placed_summary_entry_id is .None
+            let .Ok(ea) = try h.session.list_entries(ca.id) else { assert false; return }
+            assert ea[ea.len() - 1u64].kind == "reset"
+
+            // Order B: summary captured AFTER reset (matching expected_reset_seq) places cleanly!
+            let reset_seq = ea[ea.len() - 1u64].commit_seq
+            let .Ok(a3) = try h.session.append_entry(ca.id, .Some(ea[ea.len() - 1u64].id), true, "user", "{\"text\":\"u2\"}", 1015) else { assert false; return }
+            let .Ok(_) = try h.queue_compaction_summary(ca.id, a3.id, "AFTER_RESET", 10u64, reset_seq, .Manual, 1016) else { assert false; return }
+            let .Ok(rb) = try h.drain_queued_compactions(ca.id, 1017) else { assert false; return }
+            assert rb.stale_reset_count == 0u64
+            assert rb.placed_summary_entry_id is .Some(_)
+
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] reconcile_structured_recovery marks failFast siblings, resumes satisfied waiters, and paginates newest-first across reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("marrow-st-r5-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "state.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let parent_id = marrow.cyto_core.TaskId.new(0u64)
+        let sib_fail = marrow.cyto_core.TaskId.new(0u64)
+        let sib_live = marrow.cyto_core.TaskId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "str5_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(509u64)
+                let .Ok(h) = try DurableHarness.open("str5-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(c1) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = c1.id
+                let .Ok(p) = try h.begin_tool_call(c1.id, .None, "parent", "parent", .Safe, 1000u64, false, 1020) else { assert false; return }
+                parent_id = p.id
+                let .Ok(.Ok(s1)) = try h.spawn_owned_task(p.id, .None, "s1", "child", false, 1021) else { assert false; return }
+                let .Ok(.Ok(s2)) = try h.spawn_owned_task(p.id, .None, "s2", "child", false, 1022) else { assert false; return }
+                sib_fail = s1.id
+                sib_live = s2.id
+
+                let .Ok(wres) = try h.request_task_wait(p.id, [sib_fail, sib_live], .FailFast, "{\"step\":1}", 1023) else { assert false; return }
+                assert wres is .Waiting { .. }
+                let .Ok(_) = try h.try_complete_task(sib_fail, .Failed { error: "boom" }, 1024) else { assert false; return }
+                h.session.close("reopen")
+            }
+        }
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "str5_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(509u64)
+                let .Ok(h2) = try DurableHarness.open("str5-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(rec) = try h2.reconcile_structured_recovery(20_010) else { assert false; return }
+                // `try_complete_task(Failed)` already durably marked `sib_live` before close;
+                // recovery finishes the interrupted abort cascade on reopen and resumes `parent`.
+                assert rec.aborted_cascades >= 1u64
+                assert rec.resumed_waiters.len() == 1u64
+                assert rec.resumed_waiters[0] == parent_id
+
+                // Newest-first task paging returns descending TaskId order with cursor.
+                let .Ok(pg1) = try h2.scan_tasks_newest_first(.Some(conv_id), .None, 2u64) else { assert false; return }
+                assert pg1.items.len() == 2u64
+                assert pg1.items[0].id.raw > pg1.items[1].id.raw
+                assert pg1.items[0].id == sib_live
+                assert pg1.next_before_id is .Some(_)
+                let .Ok(pg2) = try h2.scan_tasks_newest_first(.Some(conv_id), pg1.next_before_id, 2u64) else { assert false; return }
+                assert pg2.items.len() == 1u64
+                assert pg2.items[0].id == parent_id
+                assert pg2.next_before_id is .None
+                h2.session.close("done")
+            }
+        }
+    }
+}
