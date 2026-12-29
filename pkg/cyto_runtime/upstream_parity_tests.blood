@@ -1,0 +1,1597 @@
+/// Wave 4A upstream `packages/durable` parity tests for `cyto_store` & `cyto_runtime`.
+/// Exercises real SQLite WAL persistence, crash/close/reopen recovery, schema migrations,
+/// prefix isolation, JSONL export/import, DurableSession (documents/forks/retention/tails/watches),
+/// DurableHarness (inbox/submit_in_commit/tool gates+parks+hooks/task graph+ownership/restartLimit/
+/// run-end+after-run/compaction checkpoints), and high-throughput SQLite WAL commit performance.
+namespace marrow.cyto_runtime
+
+priv fn make_test_db_path(tag: str) -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    "/tmp/bloodpie-w4a-${tag}-${ts}.db"
+}
+
+priv fn cleanup_test_db(path: str) -> () needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).ok()
+    let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+    let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+}
+
+// ---------------------------------------------------------------------------
+// 1. SQLite Store Conformance (`sqlite-storage`, `sqlite-migrations`, `store-storage`)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [sqlite-storage.test.ts] batch atomic read/write rollback, optimistic seq guard, and delta base enforcement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("atomic-batch")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let doc_id = marrow.cyto_core.DocumentId.new(200u64)
+        let conv_id = marrow.cyto_core.ConversationId.new(10u64)
+
+        {
+            let .Ok(store) = try marrow.cyto_store.SqliteDurableStore.open(path, "at_", 1000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move store)
+            let .Ok(fence) = try store.acquire_lease("w1", 1000, 10_000) else { assert false; return }
+
+            // 1. Optimistic sequence mismatch rolls back cleanly without advancing seq.
+            let .Ok(s0) = try store.snapshot() else { assert false; return }
+            let p_conv = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                    id: conv_id
+                    owner_conversation_id: .None
+                    owner_task_id: .None
+                    run_epoch: marrow.cyto_core.RunEpoch.zero()
+                    active_submission: .None
+                    budget: marrow.cyto_core.TurnBudget.default()
+                    usage: marrow.cyto_core.TurnUsage.zero()
+                    meta_json: "{}"
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let bad_seq = try store.read_write_batch(
+                marrow.cyto_store.BatchCommitRequest {
+                    fence_token: fence
+                    owner_id: "w1"
+                    now_ms: 1010
+                    lease_ttl_ms: 10_000
+                    plans: [p_conv.clone()]
+                },
+                .Some(marrow.cyto_core.CommitSeq.new(99u64)),
+                true
+            )
+            assert bad_seq is .Err(.InvalidRequest { .. })
+            let .Ok(after_bad) = try store.snapshot() else { assert false; return }
+            assert after_bad.seq == marrow.cyto_core.CommitSeq.zero()
+            assert after_bad.conversations.lookup(conv_id) is .None
+
+            // 2. Plan #2 fails delta-without-base -> Plan #1 (conversation) AND seq roll back atomically!
+            let p_delta_no_base = marrow.cyto_core.plan_commit(move after_bad) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_id
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 2u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"v\":2}"
+                    },
+                    true,
+                    "{\"op\":\"set\"}"
+                )
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let fail_batch = try store.read_write_batch(
+                marrow.cyto_store.BatchCommitRequest {
+                    fence_token: fence
+                    owner_id: "w1"
+                    now_ms: 1020
+                    lease_ttl_ms: 10_000
+                    plans: [p_conv.clone(), p_delta_no_base]
+                },
+                .Some(marrow.cyto_core.CommitSeq.zero()),
+                true
+            )
+            assert fail_batch is .Err(.InvalidRequest { .. })
+            let .Ok(after_rb) = try store.snapshot() else { assert false; return }
+            assert after_rb.seq == marrow.cyto_core.CommitSeq.zero()
+            assert after_rb.conversations.lookup(conv_id) is .None
+            assert after_rb.documents.lookup(doc_id) is .None
+
+            // 3. Valid base commit followed by delta commit, then new base + reclaim superseded revisions.
+            let p_base = marrow.cyto_core.plan_commit(move after_rb) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_id
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 1u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"v\":1}"
+                    },
+                    false,
+                    "{\"v\":1}"
+                )
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(r1) = try store.read_write_batch(
+                marrow.cyto_store.BatchCommitRequest {
+                    fence_token: fence
+                    owner_id: "w1"
+                    now_ms: 1030
+                    lease_ttl_ms: 10_000
+                    plans: [p_conv, p_base]
+                },
+                .Some(marrow.cyto_core.CommitSeq.zero()),
+                true
+            ) else { assert false; return }
+            assert r1.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+
+            let .Ok(s2) = try store.snapshot() else { assert false; return }
+            let p_delta_ok = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_id
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 2u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"v\":2}"
+                    },
+                    true,
+                    "{\"op\":\"inc\"}"
+                )
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(r2) = try store.read_write_batch(
+                marrow.cyto_store.BatchCommitRequest {
+                    fence_token: fence
+                    owner_id: "w1"
+                    now_ms: 1040
+                    lease_ttl_ms: 10_000
+                    plans: [p_delta_ok]
+                },
+                .Some(marrow.cyto_core.CommitSeq.new(1u64)),
+                true
+            ) else { assert false; return }
+            assert r2.new_seq == marrow.cyto_core.CommitSeq.new(2u64)
+
+            // Write a newer base at seq 3 and reclaim revisions older than latest base.
+            let .Ok(s3) = try store.snapshot() else { assert false; return }
+            let p_base2 = marrow.cyto_core.plan_commit(move s3) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_id
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 3u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"v\":3}"
+                    },
+                    false,
+                    "{\"v\":3}"
+                )
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try store.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: fence
+                owner_id: "w1"
+                now_ms: 1050
+                lease_ttl_ms: 10_000
+                plans: [p_base2]
+            }) else { assert false; return }
+
+            let .Ok(revs_before) = try store.document_revisions(doc_id) else { assert false; return }
+            assert revs_before.len() == 3u64
+
+            let .Ok(reclaimed) = try store.reclaim_superseded_revisions(fence, "w1", 1060, 10_000) else { assert false; return }
+            assert reclaimed == 2u64
+            let .Ok(ckpt) = try store.wal_checkpoint_truncate() else { assert false; return }
+            assert ckpt.busy == 0
+        }
+
+        // Reopen and confirm latest base survived WAL truncation cleanly.
+        {
+            let .Ok(reopened) = try marrow.cyto_store.SqliteDurableStore.open(path, "at_", 2000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move reopened)
+            let .Ok(revs_after) = try reopened.document_revisions(doc_id) else { assert false; return }
+            assert revs_after.len() == 1u64
+            assert !revs_after[0].is_delta
+            assert revs_after[0].version == 3u32
+            assert revs_after[0].content_json == "{\"v\":3}"
+        }
+    }
+}
+
+test "parity(durable): [sqlite-storage.test.ts] multi-prefix isolation in a single SQLite WAL database across reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("prefix-iso")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let cid = marrow.cyto_core.ConversationId.new(5u64)
+
+        {
+            let .Ok(alpha) = try marrow.cyto_store.SqliteDurableStore.open(path, "alpha_", 1000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move alpha)
+            let .Ok(beta) = try marrow.cyto_store.SqliteDurableStore.open(path, "beta_", 1000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move beta)
+
+            let .Ok(cnt_a) = try alpha.table_count() else { assert false; return }
+            let .Ok(cnt_b) = try beta.table_count() else { assert false; return }
+            assert cnt_a == 13
+            assert cnt_b == 13
+
+            // Both namespaces acquire independent fence token 1 concurrently without blocking each other!
+            let .Ok(fa) = try alpha.acquire_lease("owner-alpha", 1000, 10_000) else { assert false; return }
+            let .Ok(fb) = try beta.acquire_lease("owner-beta", 1000, 10_000) else { assert false; return }
+            assert fa == marrow.cyto_core.FenceToken.new(1u64)
+            assert fb == marrow.cyto_core.FenceToken.new(1u64)
+
+            let .Ok(sa) = try alpha.snapshot() else { assert false; return }
+            let pa = marrow.cyto_core.plan_commit(move sa) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.append_entry(marrow.cyto_core.EntryDraft {
+                    id: marrow.cyto_core.RecordId.new(10u64)
+                    conversation_id: cid
+                    parent_id: .None
+                    is_head: true
+                    kind: "user"
+                    payload_json: "{\"ns\":\"alpha\"}"
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try alpha.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: fa
+                owner_id: "owner-alpha"
+                now_ms: 1010
+                lease_ttl_ms: 10_000
+                plans: [pa]
+            }) else { assert false; return }
+
+            let .Ok(sb) = try beta.snapshot() else { assert false; return }
+            assert sb.seq == marrow.cyto_core.CommitSeq.zero()
+            assert sb.entries.lookup(marrow.cyto_core.RecordId.new(10u64)) is .None
+
+            let pb = marrow.cyto_core.plan_commit(move sb) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.append_entry(marrow.cyto_core.EntryDraft {
+                    id: marrow.cyto_core.RecordId.new(10u64)
+                    conversation_id: cid
+                    parent_id: .None
+                    is_head: true
+                    kind: "user"
+                    payload_json: "{\"ns\":\"beta\"}"
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try beta.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: fb
+                owner_id: "owner-beta"
+                now_ms: 1020
+                lease_ttl_ms: 10_000
+                plans: [pb]
+            }) else { assert false; return }
+        }
+
+        // Reopen both namespaces and confirm complete isolation.
+        {
+            let .Ok(alpha2) = try marrow.cyto_store.SqliteDurableStore.open(path, "alpha_", 2000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move alpha2)
+            let .Ok(beta2) = try marrow.cyto_store.SqliteDurableStore.open(path, "beta_", 2000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move beta2)
+
+            let .Ok(sa2) = try alpha2.snapshot() else { assert false; return }
+            let .Ok(sb2) = try beta2.snapshot() else { assert false; return }
+            let .Some(ea) = sa2.entries.lookup(marrow.cyto_core.RecordId.new(10u64)) else { assert false; return }
+            let .Some(eb) = sb2.entries.lookup(marrow.cyto_core.RecordId.new(10u64)) else { assert false; return }
+            assert ea.payload_json == "{\"ns\":\"alpha\"}"
+            assert eb.payload_json == "{\"ns\":\"beta\"}"
+        }
+    }
+}
+
+test "parity(durable): [sqlite-migrations.test.ts] v1 -> v2 -> v3 migrations, JSON-string normalization, NUL/lone-surrogate rollback, and newer-version rejection" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("migrations")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        // 1. Seed a v2 database with JSON-encoded indexed strings (including an escaped backslash and a lone surrogate).
+        {
+            let .Ok(s_init) = try marrow.cyto_store.SqliteDurableStore.open(path, "mig_", 1000) else { assert false; return }
+            marrow.cyto_store.SqliteDurableStore.close(move s_init)
+
+            let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { assert false; return }
+            defer marrow.cyto_sqlite.Db.close(move db)
+            assert (try db.exec("INSERT INTO mig_durable_schema (version, applied_at_ms) VALUES (2, 1000);")).is_ok()
+            assert (try db.exec("INSERT INTO mig_tasks (id, conversation_id, parent_task_id, kind, status, abort_requested, background, record) VALUES (10, 2, NULL, '\"tool\\\\call\"', 'pending', 0, 0, '{}');")).is_ok()
+            // Bad row containing encoded lone surrogate \uD800
+            assert (try db.exec("INSERT INTO mig_submissions (id, conversation_id, request_id, run_epoch, status, record) VALUES (11, 2, '\"bad\\uD800req\"', 1, 'queued', '{}');")).is_ok()
+        }
+
+        // 2. Migration must REFUSE the lone surrogate and roll back mig_tasks untouched!
+        {
+            match try marrow.cyto_store.SqliteDurableStore.open_migrated(path, "mig_", 1100) {
+                .Ok(bad_s) => {
+                    marrow.cyto_store.SqliteDurableStore.close(move bad_s)
+                    assert false
+                    return
+                }
+                .Err(.Corruption { .. }) => ()
+                .Err(_) => { assert false; return }
+            }
+
+            // Verify version is still 2 and mig_tasks.kind was rolled back untouched!
+            let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { assert false; return }
+            defer marrow.cyto_sqlite.Db.close(move db)
+            let .Ok(sel) = try db.prepare("SELECT kind FROM mig_tasks WHERE id = 10;") else { assert false; return }
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            assert (try sel.step()) == .Ok(.Row)
+            assert (try sel.col_text(0)) == .Ok("\"tool\\\\call\"")
+
+            // Fix the bad submission row to a valid quoted string and retry migration!
+            assert (try db.exec("UPDATE mig_submissions SET request_id = '\"req-ok\"' WHERE id = 11;")).is_ok()
+        }
+
+        // 3. Retry migration succeeds: v2 -> v3 unquotes strings (with escaped backslash preserved) and is idempotent!
+        {
+            let .Ok(store) = try marrow.cyto_store.SqliteDurableStore.open(path, "mig_", 1200) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move store)
+            let .Ok(rep) = try store.migrate_schema(1200) else { assert false; return }
+            assert rep.initial_version == 2u32
+            assert rep.final_version == 3u32
+            assert rep.migrations_applied == 1u32
+            assert rep.strings_normalized == 2u64
+
+            // Second migration call is a clean idempotent no-op.
+            let .Ok(rep2) = try store.migrate_schema(1300) else { assert false; return }
+            assert rep2.initial_version == 3u32
+            assert rep2.final_version == 3u32
+            assert rep2.migrations_applied == 0u32
+        }
+
+        // open_migrated on an already-migrated v3 DB succeeds cleanly.
+        {
+            let .Ok(m_store) = try marrow.cyto_store.SqliteDurableStore.open_migrated(path, "mig_", 1350) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move m_store)
+            let .Ok(ver) = try m_store.schema_version() else { assert false; return }
+            assert ver == marrow.cyto_store.CURRENT_SCHEMA_VERSION
+        }
+
+        // Verify unquoted values in raw SQLite table.
+        {
+            let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { assert false; return }
+            defer marrow.cyto_sqlite.Db.close(move db)
+            {
+                let .Ok(sel) = try db.prepare("SELECT kind FROM mig_tasks WHERE id = 10;") else { assert false; return }
+                defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                assert (try sel.step()) == .Ok(.Row)
+                assert (try sel.col_text(0)) == .Ok("tool\\call")
+            }
+            {
+                let .Ok(sel) = try db.prepare("SELECT request_id FROM mig_submissions WHERE id = 11;") else { assert false; return }
+                defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                assert (try sel.step()) == .Ok(.Row)
+                assert (try sel.col_text(0)) == .Ok("req-ok")
+            }
+            // 4. Reject a database newer than portable core (version 99).
+            assert (try db.exec("INSERT INTO mig_durable_schema (version, applied_at_ms) VALUES (99, 1400);")).is_ok()
+        }
+
+        match try marrow.cyto_store.SqliteDurableStore.open_migrated(path, "mig_", 1500) {
+            .Ok(newer_s) => {
+                marrow.cyto_store.SqliteDurableStore.close(move newer_s)
+                assert false
+                return
+            }
+            .Err(.Corruption { .. }) => ()
+            .Err(_) => { assert false; return }
+        }
+    }
+}
+
+test "parity(durable): [store-storage.test.ts] JSONL export/import round-trip preserves history, heads, retired docs, revisions, wakes, and raises ID allocator" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path_a = make_test_db_path("jsonl-src")
+        let path_b = make_test_db_path("jsonl-dst")
+        cleanup_test_db(path_a)
+        cleanup_test_db(path_b)
+        defer cleanup_test_db(path_a)
+        defer cleanup_test_db(path_b)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(40u64)
+        let doc_live = marrow.cyto_core.DocumentId.new(44u64)
+        let doc_ret = marrow.cyto_core.DocumentId.new(45u64)
+        let exported: str = ""
+
+        {
+            let .Ok(src) = try marrow.cyto_store.SqliteDurableStore.open(path_a, "src_", 1000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move src)
+            let .Ok(fence) = try src.acquire_lease("src-w", 1000, 10_000) else { assert false; return }
+            let .Ok(ns) = try marrow.cyto_core.MemoNamespace.parse("app.state") else { assert false; return }
+            let .Ok(s0) = try src.snapshot() else { assert false; return }
+            let p1 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                    id: conv_id
+                    owner_conversation_id: .None
+                    owner_task_id: .None
+                    run_epoch: marrow.cyto_core.RunEpoch.new(2u64)
+                    active_submission: .None
+                    budget: marrow.cyto_core.TurnBudget.default()
+                    usage: marrow.cyto_core.TurnUsage.zero()
+                    meta_json: "{\"name\":\"export-test\"}"
+                })
+                wtx.append_entry(marrow.cyto_core.EntryDraft {
+                    id: marrow.cyto_core.RecordId.new(41u64)
+                    conversation_id: conv_id
+                    parent_id: .None
+                    is_head: true
+                    kind: "user"
+                    payload_json: "{\"text\":\"hello export\"}"
+                })
+                wtx.put_task(marrow.cyto_core.TaskRecord {
+                    id: marrow.cyto_core.TaskId.new(42u64)
+                    conversation_id: conv_id
+                    parent_task_id: .None
+                    kind: .Generation { model_id: "m1", turn_index: 1u32, phase: .Preparing }
+                    state: .WaitingTimer { wake_at_ms: 9000 }
+                    abort_requested: false
+                    background: false
+                    attempt: 1u32
+                    max_attempts: 3u32
+                    created_at_ms: 1000
+                    updated_at_ms: 1000
+                })
+                wtx.put_task(marrow.cyto_core.TaskRecord {
+                    id: marrow.cyto_core.TaskId.new(43u64)
+                    conversation_id: conv_id
+                    parent_task_id: .Some(marrow.cyto_core.TaskId.new(42u64))
+                    kind: .ToolCall { call_id: "c1", tool_name: "bash", replay: .Unsafe, cancel_grace_ms: 1000u64, phase: .Executing }
+                    state: .WaitingSignal { signal_key: "sig:approve" }
+                    abort_requested: false
+                    background: false
+                    attempt: 1u32
+                    max_attempts: 3u32
+                    created_at_ms: 1000
+                    updated_at_ms: 1000
+                })
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_live
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 1u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"body\":\"v1\"}"
+                    },
+                    false,
+                    "{\"body\":\"v1\"}"
+                )
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_ret
+                        kind: "ephemeral"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 1u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"old\":true}"
+                    },
+                    false,
+                    "{\"old\":true}"
+                )
+                wtx.put_memo(ns, "cursor", "{\"pos\":7}")
+                wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
+                    id: marrow.cyto_core.OutboxId.new(80u64)
+                    kind: .RunEnded
+                    conversation_id: conv_id
+                    payload_json: "{\"ok\":true}"
+                    created_at_ms: 1000
+                    delivered_at_ms: .None
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try src.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: fence
+                owner_id: "src-w"
+                now_ms: 1010
+                lease_ttl_ms: 10_000
+                plans: [p1]
+            }) else { assert false; return }
+
+            let .Ok(s1) = try src.snapshot() else { assert false; return }
+            let p2 = marrow.cyto_core.plan_commit(move s1) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.retire_document(doc_ret)
+                wtx.put_document(
+                    marrow.cyto_core.DocumentRecord {
+                        id: doc_live
+                        kind: "notes"
+                        family: false
+                        key: ""
+                        scope: .Conversation { conversation_id: conv_id }
+                        version: 2u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"body\":\"v2\"}"
+                    },
+                    true,
+                    "{\"patch\":\"v2\"}"
+                )
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try src.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: fence
+                owner_id: "src-w"
+                now_ms: 1020
+                lease_ttl_ms: 10_000
+                plans: [p2]
+            }) else { assert false; return }
+
+            let .Ok(jl) = try src.export_jsonl() else { assert false; return }
+            exported = jl
+        }
+
+        // Import into fresh destination store with a DIFFERENT table prefix!
+        {
+            let .Ok(dst) = try marrow.cyto_store.SqliteDurableStore.open(path_b, "dst_", 2000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move dst)
+            let .Ok(dfence) = try dst.acquire_lease("dst-w", 2000, 10_000) else { assert false; return }
+
+            // Corrupted JSONL must fail cleanly without mutating store.
+            let bad_imp = try dst.import_jsonl("{not-valid-json\n", dfence, "dst-w", 2005, 10_000)
+            assert bad_imp is .Err(.Corruption { .. })
+
+            let .Ok(imp) = try dst.import_jsonl(exported, dfence, "dst-w", 2010, 10_000) else { assert false; return }
+            assert imp.conversations == 1u64
+            assert imp.entries == 1u64
+            assert imp.tasks == 2u64
+            assert imp.documents == 2u64
+            assert imp.document_revisions == 3u64
+            assert imp.memos == 1u64
+            assert imp.outbox == 1u64
+            assert imp.final_next_id > 80u64
+
+            // Allocator must return strictly > every imported ID (80)!
+            let .Ok(new_id) = try dst.allocate_id("entry") else { assert false; return }
+            assert new_id > 80u64
+        }
+
+        // Reopen destination store and verify every restored artifact & mechanical index!
+        {
+            let .Ok(dst2) = try marrow.cyto_store.SqliteDurableStore.open(path_b, "dst_", 3000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move dst2)
+
+            let .Ok(snap) = try dst2.snapshot() else { assert false; return }
+            let .Some(ent) = snap.entries.lookup(marrow.cyto_core.RecordId.new(41u64)) else { assert false; return }
+            assert ent.is_head
+            assert ent.payload_json == "{\"text\":\"hello export\"}"
+            let .Some(d_ret) = snap.documents.lookup(doc_ret) else { assert false; return }
+            assert d_ret.retired_at is .Some(_)
+            let .Some(d_live) = snap.documents.lookup(doc_live) else { assert false; return }
+            assert d_live.version == 2u32
+            assert snap.memos.get_cloned_str("app.state:cursor") == .Some("{\"pos\":7}")
+
+            let .Ok(revs) = try dst2.document_revisions(doc_live) else { assert false; return }
+            assert revs.len() == 2u64
+            let .Ok(wakes) = try dst2.due_wakes(9500, 10u64) else { assert false; return }
+            assert wakes.len() == 1u64 && wakes[0].task_id == marrow.cyto_core.TaskId.new(42u64)
+            let .Ok(waiters) = try dst2.signal_waiters("sig:approve") else { assert false; return }
+            assert waiters.len() == 1u64 && waiters[0].task_id == marrow.cyto_core.TaskId.new(43u64)
+            let .Ok(outbox) = try dst2.pending_outbox(10u64) else { assert false; return }
+            assert outbox.len() == 1u64 && outbox[0].id == marrow.cyto_core.OutboxId.new(80u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Durable Session Layer (`session-documents`, `session-forks`, `retention`, `tails`, `observers`)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [session-documents.test.ts] document base creation, absent read non-creation, delta patching, retire/recreate, and SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("sess-docs")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let recreated_id = marrow.cyto_core.DocumentId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sd_", 1000) } {
+                let .Ok(sess) = try DurableSession.open("sd-1", 1000, 10_000) else { assert false; return }
+                let .Ok(conv) = try sess.create_conversation(.None, .None, "{\"title\":\"docs\"}", 1010) else { assert false; return }
+                conv_id = conv.id
+                let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+
+                // Reading an absent document never creates one.
+                let .Ok(absent) = try sess.get_document("plan", scope, "", 1020) else { assert false; return }
+                assert absent is .None
+
+                let .Ok(d1) = try sess.put_document("plan", false, "", scope, "{\"step\":1}", 1030) else { assert false; return }
+                assert d1.version == 1u32
+
+                let .Ok(d2) = try sess.patch_document(d1.id, "{\"op\":\"step\",\"val\":2}", "{\"step\":2}", 1040) else { assert false; return }
+                assert d2.id == d1.id
+                assert d2.version == 2u32
+
+                let .Ok(d3) = try sess.recreate_document("plan", false, "", scope, "{\"step\":100}", 1050) else { assert false; return }
+                assert d3.id != d1.id
+                assert d3.version == 1u32
+                recreated_id = d3.id
+
+                let .Ok(active_only) = try sess.list_documents(.Some("plan"), .Some(scope), false) else { assert false; return }
+                assert active_only.len() == 1u64
+                assert active_only[0].id == recreated_id
+
+                let .Ok(with_retired) = try sess.list_documents(.Some("plan"), .Some(scope), true) else { assert false; return }
+                assert with_retired.len() == 2u64
+            }
+        }
+
+        // Reopen fresh SQLite WAL session and verify state survived cleanly.
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sd_", 20_000) } {
+                let .Ok(sess2) = try DurableSession.open("sd-2", 20_000, 10_000) else { assert false; return }
+                let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+                let .Ok(found_opt) = try sess2.get_document("plan", scope, "", 20_010) else { assert false; return }
+                let .Some(found) = found_opt else { assert false; return }
+                assert found.id == recreated_id
+                assert found.value_json == "{\"step\":100}"
+            }
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] deterministic atomic session forking with independent branch lineage and as-of vs current document copies" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("sess-forks")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let src_id = marrow.cyto_core.ConversationId.new(0u64)
+        let fork_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "fk_", 1000) } {
+                let .Ok(sess) = try DurableSession.open("fk-1", 1000, 10_000) else { assert false; return }
+                let .Ok(src) = try sess.create_conversation(.None, .None, "{\"branch\":\"main\"}", 1010) else { assert false; return }
+                src_id = src.id
+                let conv_scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: src_id }
+
+                // Session-scoped doc and Task-scoped doc must NEVER be copied into the fork!
+                let .Ok(_) = try sess.put_document("global.cfg", false, "", .Session, "{\"g\":1}", 1015) else { assert false; return }
+                let .Ok(_) = try sess.put_document("task.state", false, "", .Task { task_id: marrow.cyto_core.TaskId.new(777u64) }, "{\"t\":1}", 1016) else { assert false; return }
+
+                // E1 -> E2 + doc_at_fork
+                let .Ok(e1) = try sess.append_entry(src_id, .None, true, "user", "{\"m\":1}", 1020) else { assert false; return }
+                let .Ok(doc_early) = try sess.put_document("memo", false, "early", conv_scope, "{\"at\":\"early\"}", 1025) else { assert false; return }
+                let .Ok(e2) = try sess.append_entry(src_id, .Some(e1.id), true, "assistant", "{\"m\":2}", 1030) else { assert false; return }
+
+                // After fork point: E3, a new doc created strictly after E2, and retire doc_early!
+                let .Ok(e3) = try sess.append_entry(src_id, .Some(e2.id), true, "user", "{\"m\":3}", 1040) else { assert false; return }
+                let .Ok(_) = try sess.put_document("memo", false, "late", conv_scope, "{\"at\":\"late\"}", 1045) else { assert false; return }
+                let .Ok(_) = try sess.retire_document(doc_early.id, 1050) else { assert false; return }
+
+                // Reject invisible/non-existent fork point before admission, leaving session usable.
+                let bad_fork = try sess.fork_conversation(ForkOptions {
+                    source_conversation_id: src_id
+                    fork_at_entry_id: .Some(marrow.cyto_core.RecordId.new(999_999u64))
+                    fork_at_seq: .None
+                    doc_mode: .AsOfForkPoint
+                    meta_json: ""
+                }, 1055)
+                assert bad_fork is .Err(.InvalidState { .. })
+
+                // Fork as-of E2: copies E1..E2 and doc_early (alive at E2), excluding E3, doc_late, Session/Task docs!
+                let .Ok(fres) = try sess.fork_conversation(ForkOptions {
+                    source_conversation_id: src_id
+                    fork_at_entry_id: .Some(e2.id)
+                    fork_at_seq: .None
+                    doc_mode: .AsOfForkPoint
+                    meta_json: ""
+                }, 1060) else { assert false; return }
+                fork_id = fres.fork_conversation_id
+                assert fres.copied_entries == 2u64
+                assert fres.copied_documents == 1u64
+
+                // Verify independent branch lineage: remapped parent_id points to forked E1, NOT original E1!
+                let .Some(fork_e1_id) = fres.entry_id_map.lookup(e1.id) else { assert false; return }
+                let .Some(fork_e2_id) = fres.entry_id_map.lookup(e2.id) else { assert false; return }
+                assert fork_e1_id != e1.id
+                assert fork_e2_id != e2.id
+
+                // Append a divergent entry on the fork branch and another on main.
+                let .Ok(_) = try sess.append_entry(fork_id, .Some(fork_e2_id), true, "user", "{\"m\":\"fork-diverged\"}", 1070) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(src_id, .Some(e3.id), true, "assistant", "{\"m\":4}", 1080) else { assert false; return }
+            }
+        }
+
+        // Reopen SQLite WAL and verify independent branch lineages & as-of doc copy!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "fk_", 20_000) } {
+                let .Ok(sess2) = try DurableSession.open("fk-2", 20_000, 10_000) else { assert false; return }
+                let .Ok(main_ents) = try sess2.list_entries(src_id) else { assert false; return }
+                let .Ok(fork_ents) = try sess2.list_entries(fork_id) else { assert false; return }
+                assert main_ents.len() == 4u64
+                assert fork_ents.len() == 3u64
+                assert fork_ents[0].parent_id is .None
+                assert fork_ents[1].parent_id == .Some(fork_ents[0].id)
+                assert fork_ents[2].parent_id == .Some(fork_ents[1].id)
+                assert fork_ents[2].payload_json == "{\"m\":\"fork-diverged\"}"
+
+                let fork_scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: fork_id }
+                let .Ok(fork_docs) = try sess2.list_documents(.None, .Some(fork_scope), false) else { assert false; return }
+                assert fork_docs.len() == 1u64
+                assert fork_docs[0].key == "early"
+                assert fork_docs[0].value_json == "{\"at\":\"early\"}"
+            }
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] cache eviction, watch pinning, and transparent SQLite reload" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("sess-ret")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "rt_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("rt-1", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 16u64 })
+
+            // Immediate eviction with ttl_ms == 0 for unpinned document, then transparent reload from SQLite!
+            let .Ok(d_unpinned) = try sess.put_document("cache.item", false, "a", .Session, "{\"x\":42}", 1010) else { assert false; return }
+            assert !sess.is_document_cached(d_unpinned.id)
+            assert sess.evictions_performed >= 1u64
+
+            let .Ok(reloaded) = try sess.get_document("cache.item", .Session, "a", 1020) else { assert false; return }
+            assert reloaded is .Some(_)
+            assert sess.cache_misses == 1u64
+
+            // Attach watch to doc B -> pinned while watch is active even with ttl_ms == 0!
+            let .Ok(w_id) = try sess.attach_watch(.DocumentAddress { kind: "cache.item", scope: .Session, key: "b" }) else { assert false; return }
+            let .Ok(d_pinned) = try sess.put_document("cache.item", false, "b", .Session, "{\"pinned\":true}", 1030) else { assert false; return }
+            assert sess.is_document_cached(d_pinned.id)
+
+            // Detach watch -> evicts immediately!
+            assert sess.detach_watch(w_id)
+            let evicted = sess.evict_expired(1040)
+            assert evicted == 1u64
+            assert !sess.is_document_cached(d_pinned.id)
+        }
+    }
+}
+
+test "parity(durable): [session-conversation-tails.test.ts] bounded tail slicing and marker-anchored tails across reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("sess-tails")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tl_", 1000) } {
+                let .Ok(sess) = try DurableSession.open("tl-1", 1000, 10_000) else { assert false; return }
+                let .Ok(conv) = try sess.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                let .Ok(e1) = try sess.append_entry(conv_id, .None, true, "user", "{\"i\":1}", 1020) else { assert false; return }
+                let .Ok(e2) = try sess.append_entry(conv_id, .Some(e1.id), true, "assistant", "{\"i\":2}", 1030) else { assert false; return }
+                let .Ok(m1) = try sess.append_entry(conv_id, .Some(e2.id), true, "compaction_summary", "{\"summary\":\"s1\"}", 1040) else { assert false; return }
+                let .Ok(e3) = try sess.append_entry(conv_id, .Some(m1.id), true, "user", "{\"i\":3}", 1050) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_id, .Some(e3.id), true, "assistant", "{\"i\":4}", 1060) else { assert false; return }
+            }
+        }
+
+        // Reopen and verify tail slices.
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tl_", 20_000) } {
+                let .Ok(sess2) = try DurableSession.open("tl-2", 20_000, 10_000) else { assert false; return }
+                let .Ok(tail2) = try sess2.get_tail(conv_id, 2u64) else { assert false; return }
+                assert tail2.entries.len() == 2u64
+                assert tail2.entries[0].payload_json == "{\"i\":3}"
+                assert tail2.entries[1].payload_json == "{\"i\":4}"
+
+                let .Ok(since_m) = try sess2.get_tail_since_marker(conv_id, "compaction_summary") else { assert false; return }
+                assert since_m.len() == 3u64
+                assert since_m[0].kind == "compaction_summary"
+                assert since_m[2].payload_json == "{\"i\":4}"
+            }
+        }
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] post-commit watch notifications, folding, idempotent detach, and close settlement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("sess-obs")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "ob_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("ob-1", 1000, 10_000) else { assert false; return }
+            let .Ok(w_addr) = try sess.attach_watch(.DocumentAddress { kind: "counter", scope: .Session, key: "k" }) else { assert false; return }
+            let .Ok(w_det) = try sess.attach_watch(.All) else { assert false; return }
+
+            let .Ok(d) = try sess.put_document("counter", false, "k", .Session, "{\"n\":1}", 1010) else { assert false; return }
+            for step in 2..6u32 {
+                let .Ok(_) = try sess.patch_document(d.id, "{\"n\":$step}", "{\"n\":$step}", 1010 + step.to_i64()) else { assert false; return }
+            }
+
+            // Folding collapses 5 consecutive updates on the same DocumentId into 1 latest revision!
+            let folded = sess.poll_watch_folded(w_addr)
+            assert folded.len() == 1u64
+            match folded[0].clone() {
+                .DocumentChanged { version, value_json, retired, .. } => {
+                    assert version == 5u32
+                    assert value_json == "{\"n\":5}"
+                    assert !retired
+                }
+                _ => { assert false; return }
+            }
+
+            // Detach w_det idempotently; it receives nothing more (not even SessionClosed).
+            assert sess.detach_watch(w_det)
+            assert !sess.detach_watch(w_det)
+
+            // Recreate notifies w_addr across retirement + fresh incarnation in one commit.
+            let .Ok(_) = try sess.recreate_document("counter", false, "k", .Session, "{\"n\":99}", 1050) else { assert false; return }
+            let rec_evs = sess.poll_watch_events(w_addr)
+            assert rec_evs.len() == 2u64
+            assert rec_evs[0] is .DocumentChanged { retired: true, .. }
+            assert rec_evs[1] is .DocumentChanged { retired: false, .. }
+
+            // Close publishes SessionClosed to active w_addr and rejects subsequent writes.
+            sess.close("shutdown")
+            let close_evs = sess.poll_watch_events(w_addr)
+            assert close_evs.len() == 1u64
+            assert close_evs[0] is .SessionClosed { .. }
+            assert sess.poll_watch_events(w_det).is_empty()
+
+            let after_close = try sess.put_document("counter", false, "k", .Session, "{\"n\":100}", 1060)
+            assert after_close is .Err(.InvalidState { .. })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Harness Orchestration (inbox, tool gates/parks/hooks, ownership, restartLimit, after-run, compaction)
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-inbox.test.ts] FIFO inbox queueing, steer vs follow-up boundaries, OnePerRun vs All, and reopen persistence" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("inbox")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ib_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(1u64)
+                let .Ok(h) = try DurableHarness.open("ib-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                // Idle submit starts run immediately.
+                let .Ok(r0) = try h.submit_in_commit(conv_id, .UserMessage, "start", .Some("req-0"), 1020, []) else { assert false; return }
+                assert r0.started_run
+                assert r0.submission.status == .Placed
+
+                // Busy conversation queues Write, Steer, FollowUp #1, FollowUp #2, FollowUp #3 in strict FIFO order.
+                let .Ok(r_w) = try h.submit_in_commit(conv_id, .Write, "note-1", .None, 1030, []) else { assert false; return }
+                let .Ok(r_s) = try h.submit_in_commit(conv_id, .Steer, "steer-1", .None, 1040, []) else { assert false; return }
+                let .Ok(r_f1) = try h.submit_in_commit(conv_id, .FollowUp, "follow-1", .None, 1050, []) else { assert false; return }
+                let .Ok(r_f2) = try h.submit_in_commit(conv_id, .FollowUp, "follow-2", .None, 1060, []) else { assert false; return }
+                let .Ok(r_f3) = try h.submit_in_commit(conv_id, .FollowUp, "follow-3", .None, 1070, []) else { assert false; return }
+                assert !r_w.started_run && !r_s.started_run && !r_f1.started_run && !r_f2.started_run && !r_f3.started_run
+
+                // Post-tools boundary places Write before Steer, holding all 3 FollowUps!
+                let .Ok(pt) = try h.drain_post_tools_boundary(conv_id, 1080) else { assert false; return }
+                assert pt.placed_writes.len() == 1u64
+                assert pt.placed_steers.len() == 1u64
+                assert pt.remaining_queued == 3u64
+            }
+        }
+
+        // Reopen SQLite WAL and verify all 3 FollowUps survived in FIFO order!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ib_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(2u64)
+                let .Ok(h2) = try DurableHarness.open("ib-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(q) = try h2.list_queued_submissions(conv_id) else { assert false; return }
+                assert q.len() == 3u64
+                assert q[0].id.raw < q[1].id.raw && q[1].id.raw < q[2].id.raw
+
+                // Final boundary with OnePerRun places follow-1 only, leaving 2 queued.
+                let .Ok(f1) = try h2.drain_final_boundary(conv_id, .OnePerRun, 2010) else { assert false; return }
+                assert f1.started_successor_run
+                assert f1.placed_follow_ups.len() == 1u64
+                assert f1.placed_follow_ups[0] == q[0].id
+                assert f1.remaining_queued == 2u64
+
+                // Final boundary with All places remaining 2 follow-ups in one successor run.
+                let .Ok(f2) = try h2.drain_final_boundary(conv_id, .All, 2020) else { assert false; return }
+                assert f2.started_successor_run
+                assert f2.placed_follow_ups.len() == 2u64
+                assert f2.placed_follow_ups[0] == q[1].id
+                assert f2.placed_follow_ups[1] == q[2].id
+                assert f2.remaining_queued == 0u64
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-submit-in-commit.test.ts] atomic submit_in_commit with extra ops, request-ID dedup, and failed-run inbox policies" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("submit-commit")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sc_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(3u64)
+                let .Ok(h) = try DurableHarness.open("sc-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                let extra_doc = marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(900u64)
+                    kind: "host.audit"
+                    family: false
+                    key: "adm-1"
+                    scope: .Conversation { conversation_id: conv_id }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                    retired_at: .None
+                    value_json: "{\"admitted\":true}"
+                }
+
+                // Atomic submit + extra host write op in one commit.
+                let .Ok(r1) = try h.submit_in_commit(
+                    conv_id,
+                    .UserMessage,
+                    "run-1",
+                    .Some("dedup-key-1"),
+                    1020,
+                    [.PutDocument { doc: extra_doc, is_delta: false, content_json: "{\"admitted\":true}" }]
+                ) else { assert false; return }
+                assert r1.started_run
+                assert !r1.deduplicated
+
+                // Duplicate request_id returns existing submission without creating duplicates!
+                let .Ok(r_dup) = try h.submit_in_commit(conv_id, .UserMessage, "run-1-again", .Some("dedup-key-1"), 1025, []) else { assert false; return }
+                assert r_dup.deduplicated
+                assert r_dup.submission.id == r1.submission.id
+
+                // Queue 1 Write + 1 FollowUp while busy, then simulate failed run with KeepQueued.
+                let .Ok(_) = try h.submit_in_commit(conv_id, .Write, "keep-write", .None, 1030, []) else { assert false; return }
+                let .Ok(_) = try h.submit_in_commit(conv_id, .FollowUp, "keep-follow", .None, 1040, []) else { assert false; return }
+                let .Ok(fr_keep) = try h.handle_failed_run_inbox(conv_id, .KeepQueued, 1050) else { assert false; return }
+                assert fr_keep.kept_queued == 2u64
+            }
+        }
+
+        // Reopen SQLite WAL: both queued items survived failed run! Test Withdraw policy (keeps Write, withdraws FollowUp).
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sc_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(4u64)
+                let .Ok(h2) = try DurableHarness.open("sc-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(audit_opt) = try h2.session.get_document("host.audit", .Conversation { conversation_id: conv_id }, "adm-1", 2005) else { assert false; return }
+                assert audit_opt is .Some(_)
+
+                let .Ok(q_before) = try h2.list_queued_submissions(conv_id) else { assert false; return }
+                assert q_before.len() == 2u64
+
+                let .Ok(fr_wd) = try h2.handle_failed_run_inbox(conv_id, .Withdraw, 2010) else { assert false; return }
+                assert fr_wd.preserved_writes == 1u64
+                assert fr_wd.withdrawn_submissions.len() == 1u64
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-gates.test.ts] approval gates, durable park/resume across SQLite crash/reopen, invalid_park, and after-tool hooks" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("tool-parks")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let tool_id = marrow.cyto_core.TaskId.new(0u64)
+        let deadline_tool_id = marrow.cyto_core.TaskId.new(0u64)
+
+        // Phase 1: Start tool call, evaluate gates -> parks durably awaiting external approval signal!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tp_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(5u64)
+                let .Ok(h) = try DurableHarness.open("tp-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                let .Ok(t1) = try h.begin_tool_call(conv_id, .None, "call-1", "bash", .Unsafe, 2000u64, false, 1020) else { assert false; return }
+                tool_id = t1.id
+
+                // Gate 1 allows, Gate 2 parks on signal "approve:call-1" with durable checkpoint.
+                let .Ok(g_out) = try h.evaluate_tool_gates(
+                    tool_id,
+                    [
+                        .Allow,
+                        .Park {
+                            signal_key: .Some("approve:call-1")
+                            deadline_ms: .Some(5000)
+                            checkpoint_json: "{\"cmd\":\"rm -rf build\"}"
+                        }
+                    ],
+                    1030
+                ) else { assert false; return }
+                assert g_out is .Parked { .. }
+                assert h.wakes.sleeping_signal_count() == 1u64
+
+                // Also test invalid_park (neither signal nor deadline) fails cleanly!
+                let .Ok(t_bad) = try h.begin_tool_call(conv_id, .None, "call-bad", "bash", .Safe, 1000u64, false, 1035) else { assert false; return }
+                let .Ok(g_bad) = try h.evaluate_tool_gates(
+                    t_bad.id,
+                    [.Park { signal_key: .None, deadline_ms: .None, checkpoint_json: "{}" }],
+                    1036
+                ) else { assert false; return }
+                assert g_bad is .InvalidPark { .. }
+
+                // Create a second parked tool whose deadline will expire after reopen.
+                let .Ok(t_dl) = try h.begin_tool_call(conv_id, .None, "call-dl", "write", .Unsafe, 1000u64, false, 1040) else { assert false; return }
+                deadline_tool_id = t_dl.id
+                let .Ok(g_dl) = try h.evaluate_tool_gates(
+                    deadline_tool_id,
+                    [.Park { signal_key: .None, deadline_ms: .Some(1500), checkpoint_json: "{\"file\":\"a.txt\"}" }],
+                    1045
+                ) else { assert false; return }
+                assert g_dl is .Parked { .. }
+            }
+        }
+
+        // Phase 2: Full SQLite WAL reopen -> hydrate WakeDaemon -> resume approved tool, verify checkpoint,
+        // reject re-parking on consumed key, run after_tool hook, and verify deadline closes late answers!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tp_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(6u64)
+                let .Ok(h2) = try DurableHarness.open("tp-2", 20_000, 10_000, key) else { assert false; return }
+
+                // WakeDaemon hydrated both sleeping tasks from SQLite with 0 worker state!
+                assert h2.wakes.signal_waiters("approve:call-1").len() == 1u64
+                assert h2.wakes.sleeping_timer_count() == 1u64
+
+                // Resume call-1 with approval!
+                let .Ok(resumed) = try h2.resume_parked_tool(
+                    tool_id,
+                    .Signal { key: "approve:call-1" },
+                    .Some(true),
+                    "{\"approved_by\":\"reese\"}",
+                    2010
+                ) else { assert false; return }
+                match resumed {
+                    .Resumed { checkpoint_json, resume_payload_json, gate_phase } => {
+                        assert checkpoint_json == "{\"cmd\":\"rm -rf build\"}"
+                        assert resume_payload_json == "{\"approved_by\":\"reese\"}"
+                        assert gate_phase
+                    }
+                    _ => { assert false; return }
+                }
+
+                // Re-parking on the exact signal key that already woke this call must fail with invalid_park!
+                let .Ok(repark) = try h2.park_tool_call(tool_id, .Some("approve:call-1"), .None, "{}", 2015) else { assert false; return }
+                assert repark is .Err(_)
+
+                // Finish tool with after_tool hook replacing output & setting terminate_round = true!
+                let .Ok(fin) = try h2.finish_tool_call(
+                    tool_id,
+                    "{\"raw\":\"ok\"}",
+                    false,
+                    { _, _ => .Replace { output_json: "{\"sanitized\":\"done\"}", terminate_round: true } },
+                    2020
+                ) else { assert false; return }
+                assert fin.final_output_json == "{\"sanitized\":\"done\"}"
+                assert fin.terminate_round
+                assert !fin.blocked
+
+                // Deadline-expired tool settles DeadlineExpired and rejects late approval as AlreadyClosed!
+                let .Ok(dl_res) = try h2.resume_parked_tool(deadline_tool_id, .Deadline, .None, "{}", 2030) else { assert false; return }
+                assert dl_res is .DeadlineExpired
+                let .Ok(late_ans) = try h2.resume_parked_tool(deadline_tool_id, .Signal { key: "late" }, .Some(true), "{}", 2040) else { assert false; return }
+                assert late_ans is .AlreadyClosed { .. }
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-ownership.test.ts] task graph, deep ownership cancellation barrier across ended tasks & child conversations, idle scopes, and handover" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("ownership")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let root_conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let child_conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let target_conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let root_task_id = marrow.cyto_core.TaskId.new(0u64)
+        let fg_leaf_id = marrow.cyto_core.TaskId.new(0u64)
+        let bg_task_id = marrow.cyto_core.TaskId.new(0u64)
+        let handover_tid = marrow.cyto_core.TaskId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ow_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(7u64)
+                let .Ok(h) = try DurableHarness.open("ow-1", 1000, 10_000, key) else { assert false; return }
+
+                let .Ok(root_conv) = try h.session.create_conversation(.None, .None, "{\"role\":\"root\"}", 1010) else { assert false; return }
+                root_conv_id = root_conv.id
+                let .Ok(target_conv) = try h.session.create_conversation(.None, .None, "{\"role\":\"target\"}", 1011) else { assert false; return }
+                target_conv_id = target_conv.id
+
+                // Root task -> Ended intermediate task -> Owned child conversation -> Foreground leaf + Background task!
+                let .Ok(rt) = try h.begin_tool_call(root_conv_id, .None, "root", "orchestrator", .Safe, 1000u64, false, 1020) else { assert false; return }
+                root_task_id = rt.id
+
+                let .Ok(mid) = try h.begin_tool_call(root_conv_id, .Some(root_task_id), "mid", "spawner", .Safe, 1000u64, false, 1025) else { assert false; return }
+                let .Ok(child_conv) = try h.session.create_conversation(.Some(root_conv_id), .Some(mid.id), "{\"role\":\"child\"}", 1030) else { assert false; return }
+                child_conv_id = child_conv.id
+
+                // Mark intermediate task Completed (ended!) — ownership MUST still cascade through it!
+                let .Ok(_) = try h.finish_tool_call(mid.id, "{\"spawned\":true}", false, { _, _ => .Keep }, 1035) else { assert false; return }
+
+                // Completed owner failure cascade must be a no-op!
+                let .Ok(noop_casc) = try h.cascade_owner_failure(mid.id, "should-not-run", 1036) else { assert false; return }
+                assert noop_casc.cancelled_tasks.is_empty()
+
+                let .Ok(leaf) = try h.begin_tool_call(child_conv_id, .None, "leaf", "worker", .Safe, 1000u64, false, 1040) else { assert false; return }
+                fg_leaf_id = leaf.id
+                let .Ok(bg) = try h.begin_tool_call(child_conv_id, .None, "bg", "daemon", .Safe, 1000u64, true, 1045) else { assert false; return }
+                bg_task_id = bg.id
+
+                // Queue 1 user submission + 1 write in child_conv while busy.
+                let .Ok(_) = try h.submit_in_commit(child_conv_id, .UserMessage, "child-queued-msg", .None, 1050, []) else { assert false; return }
+                let .Ok(_) = try h.submit_in_commit(child_conv_id, .Write, "child-queued-write", .None, 1055, []) else { assert false; return }
+
+                // Root conversation is BUSY because of foreground leaf below the ended intermediate task!
+                let .Ok(snap_busy) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                assert is_conversation_busy(snap_busy, root_conv_id)
+                assert !is_scope_idle(snap_busy, root_conv_id)
+
+                // Single atomic cancellation barrier cascades from root -> through ended mid -> into child_conv!
+                let .Ok(casc) = try h.cascade_cancel(root_task_id, false, "user_stop", 1060) else { assert false; return }
+                assert casc.cancelled_tasks.len() == 2u64
+                assert casc.skipped_background_tasks.len() == 1u64
+                assert casc.skipped_background_tasks[0] == bg_task_id
+                assert casc.withdrawn_submissions.len() == 1u64
+                assert casc.preserved_writes == 1u64
+
+                // Now root_conv scope is IDLE (background task does NOT hold parent idle scope)!
+                let .Ok(snap_idle) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                assert is_scope_idle(snap_idle, root_conv_id)
+
+                // Test task handover/reassignment to target_conv!
+                let .Ok(ht) = try h.begin_tool_call(root_conv_id, .None, "move-me", "worker", .Safe, 1000u64, false, 1070) else { assert false; return }
+                handover_tid = ht.id
+                let .Ok(moved) = try h.handover_task(handover_tid, target_conv_id, .None, 1075) else { assert false; return }
+                assert moved.conversation_id == target_conv_id
+            }
+        }
+
+        // Reopen SQLite WAL and verify cascade abort, background survival, and task handover persisted!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ow_", 2000) } {
+                let .Ok(snap2) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Some(leaf_after) = snap2.tasks.lookup(fg_leaf_id) else { assert false; return }
+                assert leaf_after.state is .Terminal { outcome: .Aborted { .. } }
+                let .Some(bg_after) = snap2.tasks.lookup(bg_task_id) else { assert false; return }
+                assert !bg_after.state.is_terminal()
+                let .Some(ho_after) = snap2.tasks.lookup(handover_tid) else { assert false; return }
+                assert ho_after.conversation_id == target_conv_id
+                assert is_conversation_busy(snap2, target_conv_id)
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-restart-failure.test.ts] restartLimit charging across crashes without double-charging clean parks or clean closes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("restart-lim")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let running_tid = marrow.cyto_core.TaskId.new(501u64)
+        let parked_sig_tid = marrow.cyto_core.TaskId.new(502u64)
+        let parked_tmr_tid = marrow.cyto_core.TaskId.new(503u64)
+        let conv_id = marrow.cyto_core.ConversationId.new(500u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "rl_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(8u64)
+                let .Ok(h) = try DurableHarness.open("rl-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(s0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let p = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(marrow.cyto_core.TaskRecord {
+                        id: running_tid
+                        conversation_id: conv_id
+                        parent_task_id: .None
+                        kind: .Generation { model_id: "m1", turn_index: 1u32, phase: .Streaming }
+                        state: .Running
+                        abort_requested: false
+                        background: false
+                        attempt: 1u32
+                        max_attempts: 3u32
+                        created_at_ms: 1000
+                        updated_at_ms: 1000
+                    })
+                    wtx.put_task(marrow.cyto_core.TaskRecord {
+                        id: parked_sig_tid
+                        conversation_id: conv_id
+                        parent_task_id: .None
+                        kind: .ToolCall { call_id: "p1", tool_name: "ask", replay: .Safe, cancel_grace_ms: 1000u64, phase: .Executing }
+                        state: .WaitingSignal { signal_key: "user:reply" }
+                        abort_requested: false
+                        background: false
+                        attempt: 1u32
+                        max_attempts: 3u32
+                        created_at_ms: 1000
+                        updated_at_ms: 1000
+                    })
+                    wtx.put_task(marrow.cyto_core.TaskRecord {
+                        id: parked_tmr_tid
+                        conversation_id: conv_id
+                        parent_task_id: .None
+                        kind: .ToolCall { call_id: "p2", tool_name: "sleep", replay: .Safe, cancel_grace_ms: 1000u64, phase: .Executing }
+                        state: .WaitingTimer { wake_at_ms: 99_000 }
+                        abort_requested: false
+                        background: false
+                        attempt: 1u32
+                        max_attempts: 3u32
+                        created_at_ms: 1000
+                        updated_at_ms: 1000
+                    })
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let .Ok(_) = try h.session.coord.commit_one(p, 1010) else { assert false; return }
+
+                // Clean close does NOT charge restart_limit!
+                let .Ok(clean_rep) = try h.reconcile_restart_limit(2u32, true, 1020) else { assert false; return }
+                assert clean_rep.charged_tasks == 0u64
+                assert clean_rep.clean_close_resumed == 1u64
+                assert clean_rep.preserved_parked == 2u64
+
+                // Put task back to Running before simulating Crash #1.
+                let .Ok(s1) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Some(rt1) = s1.tasks.lookup(running_tid) else { assert false; return }
+                assert rt1.attempt == 1u32
+                let p_run = marrow.cyto_core.plan_commit(move s1) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(marrow.cyto_core.TaskRecord {
+                        id: rt1.id
+                        conversation_id: rt1.conversation_id
+                        parent_task_id: rt1.parent_task_id
+                        kind: rt1.kind.clone()
+                        state: .Running
+                        abort_requested: false
+                        background: false
+                        attempt: rt1.attempt
+                        max_attempts: rt1.max_attempts
+                        created_at_ms: rt1.created_at_ms
+                        updated_at_ms: 1030
+                    })
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let .Ok(_) = try h.session.coord.commit_one(p_run, 1030) else { assert false; return }
+            }
+        }
+
+        // Crash #1 reopen: charges running_tid to attempt 2 (within limit 2 -> Pending), parked tasks untouched!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "rl_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(9u64)
+                let .Ok(h2) = try DurableHarness.open("rl-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(c1) = try h2.reconcile_restart_limit(2u32, false, 20_010) else { assert false; return }
+                assert c1.charged_tasks == 1u64
+                assert c1.failed_at_limit == 0u64
+                assert c1.preserved_parked == 2u64
+
+                // Restart running_tid, then crash again (#2 -> exceeds limit 2)!
+                let .Ok(s2) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Some(rt2) = s2.tasks.lookup(running_tid) else { assert false; return }
+                assert rt2.attempt == 2u32
+                let p_run2 = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(marrow.cyto_core.TaskRecord {
+                        id: rt2.id
+                        conversation_id: rt2.conversation_id
+                        parent_task_id: rt2.parent_task_id
+                        kind: rt2.kind.clone()
+                        state: .Running
+                        abort_requested: false
+                        background: false
+                        attempt: rt2.attempt
+                        max_attempts: rt2.max_attempts
+                        created_at_ms: rt2.created_at_ms
+                        updated_at_ms: 20_020
+                    })
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let .Ok(_) = try h2.session.coord.commit_one(p_run2, 20_020) else { assert false; return }
+            }
+        }
+
+        // Crash #2 reopen: running_tid exceeds restart_limit -> Failed("restart_limit"); parked tasks STILL attempt 1!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "rl_", 40_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(10u64)
+                let .Ok(h3) = try DurableHarness.open("rl-3", 40_000, 10_000, key) else { assert false; return }
+                let .Ok(c2) = try h3.reconcile_restart_limit(2u32, false, 40_010) else { assert false; return }
+                assert c2.charged_tasks == 1u64
+                assert c2.failed_at_limit == 1u64
+                assert c2.preserved_parked == 2u64
+
+                let .Ok(sf) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Some(rt_f) = sf.tasks.lookup(running_tid) else { assert false; return }
+                assert rt_f.state == .Terminal { outcome: .Failed { error: "restart_limit" } }
+                let .Some(ps) = sf.tasks.lookup(parked_sig_tid) else { assert false; return }
+                assert ps.attempt == 1u32 && ps.state.is_sleeping()
+                let .Some(pt) = sf.tasks.lookup(parked_tmr_tid) else { assert false; return }
+                assert pt.attempt == 1u32 && pt.state.is_sleeping()
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-after-run.test.ts] guaranteed run-end and after-run task lifecycle across SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("after-run")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let after_tid = marrow.cyto_core.TaskId.new(0u64)
+        let run_end_calls: u64 = 0u64
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ar_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(11u64)
+                let .Ok(h) = try DurableHarness.open("ar-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+                let .Ok(sub_res) = try h.submit_in_commit(conv_id, .UserMessage, "hello", .None, 1020, []) else { assert false; return }
+
+                let .Ok(comp) = try h.complete_run_with_hooks(
+                    conv_id,
+                    .Answered,
+                    sub_res.placed_entry_id,
+                    sub_res.placed_entry_id,
+                    [AfterRunTaskSpec { call_id: "ar-1", tool_name: "post_index", replay: .Safe }],
+                    { _ => run_end_calls += 1u64 },
+                    1030
+                ) else { assert false; return }
+                match comp {
+                    .AwaitingAfterRunTasks { spawned_tasks, .. } => {
+                        assert spawned_tasks.len() == 1u64
+                        after_tid = spawned_tasks[0]
+                    }
+                    _ => { assert false; return }
+                }
+                // run-end MUST NOT have fired yet while after-run task is pending!
+                assert run_end_calls == 0u64
+                let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                assert is_conversation_busy(snap, conv_id)
+            }
+        }
+
+        // Reopen SQLite WAL: conversation is STILL busy; complete after-run task and settle!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "ar_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(12u64)
+                let .Ok(h2) = try DurableHarness.open("ar-2", 20_000, 10_000, key) else { assert false; return }
+
+                let .Ok(not_yet) = try h2.settle_after_run_if_ready(conv_id, { _ => run_end_calls += 1u64 }, 2005) else { assert false; return }
+                assert not_yet is .None
+                assert run_end_calls == 0u64
+
+                let .Ok(_) = try h2.finish_tool_call(after_tid, "{\"indexed\":true}", false, { _, _ => .Keep }, 2010) else { assert false; return }
+
+                let .Ok(settled_opt) = try h2.settle_after_run_if_ready(conv_id, { _ => run_end_calls += 1u64 }, 2020) else { assert false; return }
+                let .Some(settled) = settled_opt else { assert false; return }
+                assert settled.reason == .Answered
+                assert run_end_calls == 1u64
+
+                // Second call is idempotent (never double-fires run-end!).
+                let .Ok(second) = try h2.settle_after_run_if_ready(conv_id, { _ => run_end_calls += 1u64 }, 2025) else { assert false; return }
+                assert second is .None
+                assert run_end_calls == 1u64
+
+                // Outbox holds durable RunEnded event and conversation is now idle!
+                let .Ok(outbox) = try marrow.cyto_store.DurableStore.pending_outbox(10u64) else { assert false; return }
+                assert outbox.len() == 1u64
+                assert outbox[0].kind == .RunEnded
+                let .Ok(snap_final) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                assert is_scope_idle(snap_final, conv_id)
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-compaction.test.ts] compaction cut rules, stale-reset rejection, furthest-cut wins, and SQLite reopen context replay" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("compact")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let cut_eid = marrow.cyto_core.RecordId.new(0u64)
+        let raw_count_before_reopen: u64 = 0u64
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "cp_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(13u64)
+                let .Ok(h) = try DurableHarness.open("cp-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                let .Ok(e1) = try h.session.append_entry(conv_id, .None, true, "user", "{\"text\":\"first question with enough text\"}", 1020) else { assert false; return }
+                let .Ok(e2) = try h.session.append_entry(conv_id, .Some(e1.id), true, "assistant", "{\"text\":\"calling tool now\"}", 1030) else { assert false; return }
+                let .Ok(e3) = try h.session.append_entry(conv_id, .Some(e2.id), true, "tool_result", "{\"output\":\"very large tool output payload that should never be cut on\"}", 1040) else { assert false; return }
+                let .Ok(e4) = try h.session.append_entry(conv_id, .Some(e3.id), true, "user", "{\"text\":\"follow up prompt after tool\"}", 1050) else { assert false; return }
+                let .Ok(e5) = try h.session.append_entry(conv_id, .Some(e4.id), true, "display_only", "{\"banner\":\"ignored by cut budget\"}", 1060) else { assert false; return }
+                let .Ok(_) = try h.session.append_entry(conv_id, .Some(e5.id), true, "assistant", "{\"text\":\"final recent answer\"}", 1070) else { assert false; return }
+
+                let .Ok(entries) = try h.session.list_entries(conv_id) else { assert false; return }
+                let cut_opt = compute_compaction_cut(entries, 12u64)
+                let .Some(cut) = cut_opt else { assert false; return }
+                // Must cut at e4 ("user") — NEVER at e5 ("display_only") or e3 ("tool_result")!
+                assert cut == e4.id
+                cut_eid = cut
+
+                let .Ok(snap_pre) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Ok(c_res) = try h.commit_compaction_checkpoint(
+                    conv_id,
+                    cut_eid,
+                    "Summary of earlier turn and tool call",
+                    12u64,
+                    snap_pre.seq,
+                    1080
+                ) else { assert false; return }
+                assert c_res is .Committed { .. }
+
+                // Shallower cut (e2 < e4) loses to existing further cut!
+                let .Ok(shallower) = try h.commit_compaction_checkpoint(
+                    conv_id,
+                    e2.id,
+                    "Older summary",
+                    12u64,
+                    snap_pre.seq,
+                    1085
+                ) else { assert false; return }
+                match shallower {
+                    .SupersededByFurtherCut { existing_cut_entry_id } => assert existing_cut_entry_id == cut_eid
+                    _ => { assert false; return }
+                }
+
+                let .Ok(all_ents) = try h.session.list_entries(conv_id) else { assert false; return }
+                raw_count_before_reopen = all_ents.len()
+                // Raw history is preserved (6 original entries + 1 compaction_summary = 7).
+                assert raw_count_before_reopen == 7u64
+            }
+        }
+
+        // Reopen SQLite WAL and verify compacted context replay + stale-reset rejection!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "cp_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(14u64)
+                let .Ok(h2) = try DurableHarness.open("cp-2", 20_000, 10_000, key) else { assert false; return }
+                let .Ok(snap2) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let replayed = assemble_compacted_context(snap2, conv_id)
+                // [compaction_summary, e4, e5, e6]
+                assert replayed.len() == 4u64
+                assert replayed[0].kind == "compaction_summary"
+                assert replayed[1].id == cut_eid
+
+                // Append a reset entry, then attempt stale compaction expecting seq before reset -> StaleReset!
+                let seq_before_reset = snap2.seq
+                let .Ok(r_ent) = try h2.session.append_entry(conv_id, .None, true, "reset", "{\"handoff\":\"fresh\"}", 2010) else { assert false; return }
+                let .Ok(stale) = try h2.commit_compaction_checkpoint(
+                    conv_id,
+                    r_ent.id,
+                    "stale summary",
+                    12u64,
+                    seq_before_reset,
+                    2020
+                ) else { assert false; return }
+                assert stale is .StaleReset
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Performance Check: High-Throughput SQLite WAL Group Commits
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [sqlite-commit.test.ts] performance: high-throughput group-committed SQLite WAL durable commits" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let path = make_test_db_path("perf-commit")
+        cleanup_test_db(path)
+        defer cleanup_test_db(path)
+
+        let conv_id = marrow.cyto_core.ConversationId.new(100u64)
+        let total_entries: u64 = 200u64
+        let start_ns = std.sys.Clock.now()
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "pf_", 1000) } {
+                let .Ok(coord) = try CommitCoordinator.open("perf-writer", 1000, 30_000) else { assert false; return }
+
+                // Queue 200 durable entry plans and flush via group commit (4 atomic WAL batches <= 64 plans each!).
+                let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                for i in 0..total_entries {
+                    let eid = marrow.cyto_core.RecordId.new(1000u64 + i)
+                    let pid: Option<marrow.cyto_core.RecordId> = if i == 0u64 { .None } else { .Some(marrow.cyto_core.RecordId.new(999u64 + i)) }
+                    let plan = marrow.cyto_core.CommitPlan {
+                        base_seq: snap.seq
+                        commit_class: .Durable
+                        ops: [.AppendEntry {
+                            entry: marrow.cyto_core.EntryDraft {
+                                id: eid
+                                conversation_id: conv_id
+                                parent_id: pid
+                                is_head: i + 1u64 == total_entries
+                                kind: "user"
+                                payload_json: "{\"seq\":$i,\"body\":\"durable throughput payload\"}"
+                            }
+                        }]
+                        touched_convs: [conv_id]
+                        touched_docs: []
+                    }
+                    assert (try coord.enqueue(plan)).is_ok()
+                }
+                let .Ok(batches) = try coord.flush_all(1050) else { assert false; return }
+                assert batches.len() == 4u64
+                assert coord.total_plans_committed == total_entries
+            }
+        }
+
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        // 200 group-committed SQLite WAL durable records must finish well under 2000ms (typically <50ms in native Blood).
+        assert elapsed_ms < 2000u64
+
+        // Reopen SQLite WAL and verify all 200 records are durably persisted!
+        {
+            let .Ok(verify) = try marrow.cyto_store.SqliteDurableStore.open(path, "pf_", 2000) else { assert false; return }
+            defer marrow.cyto_store.SqliteDurableStore.close(move verify)
+            let .Ok(snap_v) = try verify.snapshot() else { assert false; return }
+            assert snap_v.entries.len() == total_entries
+            assert snap_v.seq == marrow.cyto_core.CommitSeq.new(4u64)
+        }
+    }
+}

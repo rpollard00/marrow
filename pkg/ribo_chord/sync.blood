@@ -1,0 +1,1185 @@
+/// Host Backoff Scheduling, Ordered Windows, Admission Seal-Time Call Refusal,
+/// and Gzip-Compressed JSONL Outbox/Snapshot Sync Replication with Checksum & Seq Continuity.
+/// Matches upstream `packages/chord/test/host/{backoff,ordered-window,admission}.test.ts`
+/// and `packages/chord/test/sync/{lines,sync}.test.ts`.
+namespace marrow.ribo_chord
+
+pub const INITIAL_BACKOFF_MS: u64 = 1000u64
+pub const MAX_BACKOFF_MS: u64 = 60000u64
+pub const SYNC_LOG_VERSION: u64 = 2u64
+
+// ============================================================================
+// Exponential Backoff Scheduler (`host/backoff.test.ts`)
+// ============================================================================
+
+priv struct BackoffEntry {
+    identity: str
+    delay_ms: u64
+    deadline_ms: Option<u64>
+    fired: bool
+}
+
+/// Exponential backoff scheduler matching upstream `packages/chord/src/host/backoff.ts`:
+/// - First failure opens a 1,000 ms window, doubling up to 60,000 ms (`1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s`).
+/// - `skip()` ends a running window without firing `due` and keeps the doubled delay.
+/// - `delete()` forgets the identity so the next failure starts over at 1,000 ms.
+/// - `ended()` keeps a running window and drops an already-passed window.
+pub struct Backoff {
+    priv entries: Vec<BackoffEntry>
+}
+
+pub fn Backoff.new() -> Backoff {
+    Backoff { entries: [] }
+}
+
+priv fn Backoff.find_idx(b: Backoff, identity: str) -> Option<u64> {
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity == identity { return .Some(i) }
+    }
+    .None
+}
+
+/// Records a failure for `identity` at `now_ms`, returning the opened window duration in ms.
+pub fn Backoff.failed(mut b: Backoff, identity: str, now_ms: u64) -> u64 {
+    match b.find_idx(identity) {
+        .Some(idx) => {
+            let next_delay = b.entries[idx].delay_ms * 2u64
+            let capped = if next_delay > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { next_delay }
+            b.entries[idx].delay_ms = capped
+            b.entries[idx].deadline_ms = .Some(now_ms + capped)
+            b.entries[idx].fired = false
+            capped
+        }
+        .None => {
+            b.entries.push(BackoffEntry {
+                identity: identity.clone(),
+                delay_ms: INITIAL_BACKOFF_MS,
+                deadline_ms: .Some(now_ms + INITIAL_BACKOFF_MS),
+                fired: false,
+            })
+            INITIAL_BACKOFF_MS
+        }
+    }
+}
+
+/// Returns the running window's deadline (`retryAt`) if active at `now_ms`, else `.None`.
+pub fn Backoff.until(b: Backoff, identity: str, now_ms: u64) -> Option<u64> {
+    let .Some(idx) = b.find_idx(identity) else { return .None }
+    match b.entries[idx].deadline_ms {
+        .Some(dl) => if now_ms < dl { .Some(dl) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Backoff.waiting(b: Backoff, identity: str, now_ms: u64) -> bool {
+    b.until(identity, now_ms).is_some()
+}
+
+/// Collects and marks fired all identities whose backoff window ended at or before `now_ms`.
+pub fn Backoff.poll_due(mut b: Backoff, now_ms: u64) -> Vec<str> {
+    let due: Vec<str> = []
+    for i in 0..b.entries.len() {
+        if !b.entries[i].fired {
+            if b.entries[i].deadline_ms is .Some(dl) {
+                if now_ms >= dl {
+                    b.entries[i].fired = true
+                    b.entries[i].deadline_ms = .None
+                    due.push(b.entries[i].identity.clone())
+                }
+            }
+        }
+    }
+    due
+}
+
+/// Ends any running window without firing `due`, preserving the current delay progression.
+pub fn Backoff.skip(mut b: Backoff, identity: str) -> () {
+    if b.find_idx(identity) is .Some(idx) {
+        b.entries[idx].deadline_ms = .None
+        b.entries[idx].fired = true
+    }
+}
+
+/// Removes `identity` completely so the next failure restarts at `INITIAL_BACKOFF_MS` (1,000 ms).
+pub fn Backoff.delete(mut b: Backoff, identity: str) -> () {
+    let next: Vec<BackoffEntry> = []
+    for i in 0..b.entries.len() {
+        if b.entries[i].identity != identity {
+            next.push(BackoffEntry {
+                identity: b.entries[i].identity.clone(),
+                delay_ms: b.entries[i].delay_ms,
+                deadline_ms: b.entries[i].deadline_ms,
+                fired: b.entries[i].fired,
+            })
+        }
+    }
+    b.entries = move next
+}
+
+/// Keeps a running window; drops a passed window so the next failure restarts at 1,000 ms.
+pub fn Backoff.ended(mut b: Backoff, identity: str, now_ms: u64) -> () {
+    if !b.waiting(identity, now_ms) {
+        b.delete(identity)
+    }
+}
+
+pub fn Backoff.clear(mut b: Backoff) -> () {
+    b.entries.clear()
+}
+
+pub fn Backoff.active_timer_count(b: Backoff, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..b.entries.len() {
+        if b.entries[i].deadline_ms is .Some(dl) {
+            if now_ms < dl && !b.entries[i].fired { n += 1u64 }
+        }
+    }
+    n
+}
+
+// ============================================================================
+// Ordered Window (`host/ordered-window.test.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub struct OrderedRow {
+    pub sort_key: str
+    pub value: std.json.Value
+}
+
+pub fn OrderedRow.clone_row(r: OrderedRow) -> OrderedRow {
+    OrderedRow { sort_key: r.sort_key.clone(), value: clone_json(r.value) }
+}
+
+/// Page-bounded window over an ascending ordered source:
+/// - Tracks `end_sort_key` (`None` when showing all rows) and exact `more_after`.
+/// - Clips updates to rows `<= end_sort_key`; changes strictly past the window emit zero ops.
+pub struct OrderedWindow {
+    pub page_size: u64
+    pub whole: bool
+    pub end_sort_key: Option<str>
+    pub rows: Vec<OrderedRow>
+    pub more_after: bool
+}
+
+pub fn OrderedWindow.new_pages(page_size: u64) -> OrderedWindow {
+    OrderedWindow {
+        page_size,
+        whole: false,
+        end_sort_key: .None,
+        rows: [],
+        more_after: false,
+    }
+}
+
+pub fn OrderedWindow.new_whole() -> OrderedWindow {
+    OrderedWindow {
+        page_size: 0u64,
+        whole: true,
+        end_sort_key: .None,
+        rows: [],
+        more_after: false,
+    }
+}
+
+pub fn OrderedWindow.to_json(w: OrderedWindow) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.with_capacity(w.rows.len())
+    for i in 0..w.rows.len() {
+        arr.push(clone_json(w.rows[i].value))
+    }
+    let ks: Vec<str> = ["rows", "moreAfter"]
+    let vs: Vec<std.json.Value> = [.List { items: move arr.items }, .Bool { value: w.more_after }]
+    .Object { keys: move ks.items, values: move vs.items }
+}
+
+/// Opens the window on an ascending `source_rows` slice, optionally preserving a prior `kept_end`
+/// plus `asked_pages` extra pages.
+pub fn OrderedWindow.open(
+    mut w: OrderedWindow,
+    source_rows: [OrderedRow],
+    kept_end: Option<str>,
+    asked_pages: u64
+) -> () {
+    w.rows.clear()
+    if w.whole {
+        for i in 0..source_rows.len() {
+            w.rows.push(OrderedRow.clone_row(source_rows[i]))
+        }
+        w.end_sort_key = .None
+        w.more_after = false
+        return
+    }
+    let take_count: u64 = match kept_end {
+        .None => w.page_size * (1u64 + asked_pages)
+        .Some(end_k) => {
+            let upto: u64 = 0u64
+            while upto < source_rows.len() && source_rows[upto].sort_key <= end_k {
+                upto += 1u64
+            }
+            upto + asked_pages * w.page_size
+        }
+    }
+    let limit = if take_count < source_rows.len() { take_count } else { source_rows.len() }
+    for i in 0..limit {
+        w.rows.push(OrderedRow.clone_row(source_rows[i]))
+    }
+    if limit < source_rows.len() {
+        w.more_after = true
+        w.end_sort_key = if limit > 0u64 { .Some(source_rows[limit - 1u64].sort_key.clone()) } else { kept_end }
+    } else {
+        w.more_after = false
+        w.end_sort_key = .None
+    }
+}
+
+/// Reconciles the window against updated ascending `source_rows`, clipping to `end_sort_key`.
+/// Returns minimal `DeltaOp`s over `{ rows, moreAfter }` (empty if all changes fell past the window!).
+pub fn OrderedWindow.on_source_changed(mut w: OrderedWindow, source_rows: [OrderedRow]) -> Vec<DeltaOp> {
+    let before_json = w.to_json()
+    let next_rows: Vec<OrderedRow> = []
+    let next_more = false
+    if w.whole || w.end_sort_key.is_none() {
+        for i in 0..source_rows.len() {
+            next_rows.push(OrderedRow.clone_row(source_rows[i]))
+        }
+        next_more = false
+    } else if w.end_sort_key is .Some(end_k) {
+        for i in 0..source_rows.len() {
+            if source_rows[i].sort_key <= end_k {
+                next_rows.push(OrderedRow.clone_row(source_rows[i]))
+            } else {
+                next_more = true
+                break
+            }
+        }
+    }
+
+    // Fast path: if identical rows and more_after, copy/emit nothing!
+    if next_more == w.more_after && next_rows.len() == w.rows.len() {
+        let same = for i in 0..next_rows.len() {
+            if next_rows[i] != w.rows[i] { break false }
+        } else { true }
+        if same { return [] }
+    }
+
+    w.rows = move next_rows
+    w.more_after = next_more
+    let after_json = w.to_json()
+    diff_revisions(before_json, after_json)
+}
+
+/// Advances the window by one page (`more()`).
+pub fn OrderedWindow.load_more(mut w: OrderedWindow, source_rows: [OrderedRow]) -> Vec<DeltaOp> {
+    if !w.more_after || w.whole { return [] }
+    let before_json = w.to_json()
+    let target = w.rows.len() + w.page_size
+    let limit = if target < source_rows.len() { target } else { source_rows.len() }
+    w.rows.clear()
+    for i in 0..limit {
+        w.rows.push(OrderedRow.clone_row(source_rows[i]))
+    }
+    if limit < source_rows.len() {
+        w.more_after = true
+        w.end_sort_key = .Some(source_rows[limit - 1u64].sort_key.clone())
+    } else {
+        w.more_after = false
+        w.end_sort_key = .None
+    }
+    diff_revisions(before_json, w.to_json())
+}
+
+// ============================================================================
+// Host Admission Call Windows & Seal-Time Call Refusal (`host/admission.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum AttemptPhase {
+    Loading
+    Live { admitted_value_json: str, granted: TickMask }
+    Sealing { reason: str }
+    Denied { reason: str }
+    Waiting { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostCallStatus {
+    Running
+    Cancelled
+    Completed
+}
+
+@derive(Copy)
+priv struct HostCallSlot {
+    call_id: u64
+    status: HostCallStatus
+}
+
+/// Admitted object attempt enforcing ordered call windows, seal-time call refusal,
+/// in-flight call cancellation on denial/revocation, and reactive re-evaluation.
+pub struct AdmittedAttempt {
+    pub object_id: str
+    pub phase: AttemptPhase
+    pub max_in_flight: u64
+    pub build_count: u64
+    priv calls: Vec<HostCallSlot>
+}
+
+pub fn AdmittedAttempt.new(object_id: str, max_in_flight: u64) -> AdmittedAttempt {
+    AdmittedAttempt {
+        object_id: object_id.clone(),
+        phase: .Loading,
+        max_in_flight,
+        build_count: 0u64,
+        calls: [],
+    }
+}
+
+pub fn AdmittedAttempt.running_call_count(a: AdmittedAttempt) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..a.calls.len() {
+        if a.calls[i].status == .Running { n += 1u64 }
+    }
+    n
+}
+
+pub fn AdmittedAttempt.admit_live(mut a: AdmittedAttempt, admitted_value_json: str, granted: TickMask) -> () {
+    a.phase = .Live { admitted_value_json: admitted_value_json.clone(), granted }
+    a.build_count += 1u64
+}
+
+/// Admits a new call against the ordered call window and current phase:
+/// - `Loading`: refused `not_ready`
+/// - `Sealing` / `Denied`: refused `forbidden` (seal-time refusal!)
+/// - `Waiting`: refused `unavailable`
+/// - Call window full: refused `unavailable` (`call_window_full`)
+pub fn AdmittedAttempt.begin_call(mut a: AdmittedAttempt, call_id: u64) -> Result<(), WireErrorEnvelope> {
+    match a.phase {
+        .Loading => return .Err(wire_error_from_chord("not_ready", .None, "${a.object_id}: loading")),
+        .Sealing { reason } => return .Err(wire_error_from_chord("forbidden", .Some("sealed"), reason)),
+        .Denied { reason } => return .Err(wire_error_from_chord("forbidden", .Some("denied"), reason)),
+        .Waiting { reason } => return .Err(wire_error_from_chord("unavailable", .Some("waiting"), reason)),
+        .Live { admitted_value_json: _, granted: _ } => {}
+    }
+    if a.running_call_count() >= a.max_in_flight {
+        return .Err(wire_error_from_chord("unavailable", .Some("call_window"), "call window exhausted"))
+    }
+    a.calls.push(HostCallSlot { call_id, status: .Running })
+    .Ok(())
+}
+
+/// Completes a call if it is still `Running` (not cancelled by seal/revocation).
+pub fn AdmittedAttempt.finish_call(mut a: AdmittedAttempt, call_id: u64) -> bool {
+    for i in 0..a.calls.len() {
+        if a.calls[i].call_id == call_id {
+            if a.calls[i].status == .Running {
+                a.calls[i].status = .Completed
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Seals the attempt on denial/revocation, cancelling every in-flight call and refusing all subsequent calls.
+pub fn AdmittedAttempt.seal_and_deny(mut a: AdmittedAttempt, reason: str) -> Vec<u64> {
+    let cancelled: Vec<u64> = []
+    for i in 0..a.calls.len() {
+        if a.calls[i].status == .Running {
+            a.calls[i].status = .Cancelled
+            cancelled.push(a.calls[i].call_id)
+        }
+    }
+    a.phase = .Denied { reason: reason.clone() }
+    cancelled
+}
+
+/// Re-evaluates admission decision when an admission source updates:
+/// - Equal `(admitted_value_json, granted)` -> no rebuild, calls stay running!
+/// - Changed value or grant -> seals old in-flight calls and rebuilds with new value/grant.
+/// - Denied -> seals and cancels all in-flight calls.
+pub fn AdmittedAttempt.on_decision_update(
+    mut a: AdmittedAttempt,
+    next_decision: Option<(str, TickMask)>,
+    deny_reason: str
+) -> (bool, Vec<u64>) {
+    match next_decision {
+        .None => {
+            let cancelled = a.seal_and_deny(deny_reason)
+            (false, cancelled)
+        }
+        .Some((next_val, next_granted)) => {
+            if a.phase is .Live { admitted_value_json, granted } {
+                if admitted_value_json == next_val && granted == next_granted {
+                    return (false, [])
+                }
+            }
+            let cancelled: Vec<u64> = []
+            for i in 0..a.calls.len() {
+                if a.calls[i].status == .Running {
+                    a.calls[i].status = .Cancelled
+                    cancelled.push(a.calls[i].call_id)
+                }
+            }
+            a.admit_live(next_val, next_granted)
+            (true, cancelled)
+        }
+    }
+}
+
+// ============================================================================
+// Compressed JSONL Outbox Sync & Snapshot Chain (`sync/lines.test.ts` & `sync.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct OutboxLogEntry {
+    pub seq: i64
+    pub next_id: i64
+    pub writes: Vec<str>
+}
+
+/// Encodes one version-2 JSONL outbox log line (terminated by `\n`).
+pub fn encode_sync_log_line(entry: OutboxLogEntry) -> str {
+    let ws: Vec<std.json.Value> = Vec.with_capacity(entry.writes.len())
+    for i in 0..entry.writes.len() {
+        ws.push(.Str { value: entry.writes[i].clone() })
+    }
+    let ks: Vec<str> = ["v", "seq", "nextId", "writes"]
+    let vs: Vec<std.json.Value> = [
+        std.json.Value.from_u64(SYNC_LOG_VERSION),
+        std.json.Value.from_i64(entry.seq),
+        std.json.Value.from_i64(entry.next_id),
+        .List { items: move ws.items },
+    ]
+    let obj: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    let line = obj.encode()
+    line.push("\n")
+    line
+}
+
+/// Decodes and validates one version-2 JSONL outbox log line.
+pub fn decode_sync_log_line(line: str, line_no: u64) -> OutboxLogEntry fails { ChordError } {
+    let root = match try std.json.Value.parse(line) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "log line $line_no: $e" }
+    }
+    let .Object { keys, values } = root else {
+        fail .Protocol { msg: "log line $line_no: expected JSON object" }
+    }
+    let .Some(.Number { value: vnum }) = json_obj_get(keys, values, "v") else {
+        fail .Protocol { msg: "log line $line_no: missing version 'v'" }
+    }
+    let v_opt: Option<u64> = try std.num.parse_u64(vnum.text)
+    if v_opt != .Some(SYNC_LOG_VERSION) {
+        fail .Protocol { msg: "log line $line_no: unsupported log version ${vnum.text}" }
+    }
+    let .Some(.Number { value: snum }) = json_obj_get(keys, values, "seq") else {
+        fail .Protocol { msg: "log line $line_no: missing seq" }
+    }
+    let seq_opt: Option<i64> = try std.num.parse_i64(snum.text)
+    let .Some(seq) = seq_opt else {
+        fail .Protocol { msg: "log line $line_no: invalid seq" }
+    }
+    let .Some(.Number { value: nnum }) = json_obj_get(keys, values, "nextId") else {
+        fail .Protocol { msg: "log line $line_no: missing nextId" }
+    }
+    let nid_opt: Option<i64> = try std.num.parse_i64(nnum.text)
+    let .Some(next_id) = nid_opt else {
+        fail .Protocol { msg: "log line $line_no: invalid nextId" }
+    }
+    let .Some(.List { items: witems }) = json_obj_get(keys, values, "writes") else {
+        fail .Protocol { msg: "log line $line_no: missing writes array" }
+    }
+    let writes: Vec<str> = Vec.with_capacity(witems.len())
+    for i in 0..witems.len() {
+        let .Str { value: ws } = witems[i] else {
+            fail .Protocol { msg: "log line $line_no: write entry must be string" }
+        }
+        writes.push(ws.clone())
+    }
+    OutboxLogEntry { seq, next_id, writes: move writes }
+}
+
+/// Encodes a batch of outbox entries as gzip-compressed JSONL (starts with RFC 1952 `0x1f 0x8b`).
+pub fn encode_sync_batch_gzip(entries: [OutboxLogEntry]) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..entries.len() {
+        raw.push_str(encode_sync_log_line(entries[i]))
+    }
+    std.compress.gzip.compress(raw.view_of())
+}
+
+/// Decodes a gzip-compressed JSONL batch split across arbitrary chunk sizes,
+/// enforcing complete newline-terminated lines and strictly increasing `seq`.
+pub fn decode_sync_batch_gzip_chunked(chunks: [Vec<u8>]) -> Vec<OutboxLogEntry> fails { ChordError } {
+    let dec = std.compress.gzip.Decoder.new()
+    let plain: Vec<u8> = []
+    for i in 0..chunks.len() {
+        let slice = chunks[i].view_of()
+        let off: u64 = 0u64
+        while off < slice.len() {
+            let step_res = try dec.push_bounded(slice[off..slice.len()], 65536u64, mut plain)
+            let .Ok((consumed, _)) = step_res else {
+                fail .DecompressFailed { msg: "gzip stream decode failed" }
+            }
+            if consumed == 0u64 { break }
+            off += consumed
+        }
+    }
+    match try dec.finish(mut plain) {
+        .Ok(_) => {}
+        .Err(e) => fail .DecompressFailed { msg: "gzip stream finish failed: $e" }
+    }
+    let text = match try std.text.from_utf8_slice(plain.view_of()) {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidUtf8
+    }
+    decode_sync_jsonl(text)?
+}
+
+pub fn decode_sync_batch_gzip(gz_bytes: [u8]) -> Vec<OutboxLogEntry> fails { ChordError } {
+    let plain = match try std.compress.gzip.decompress(gz_bytes, DEFAULT_MAX_DECODED_BYTES) {
+        .Ok(b) => b
+        .Err(e) => fail .DecompressFailed { msg: "gzip decompress failed: $e" }
+    }
+    let text = match try std.text.from_utf8_slice(plain.view_of()) {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidUtf8
+    }
+    decode_sync_jsonl(text)?
+}
+
+priv fn decode_sync_jsonl(text: str) -> Vec<OutboxLogEntry> fails { ChordError } {
+    if text.is_empty() { return [] }
+    let out: Vec<OutboxLogEntry> = []
+    let prev_seq: Option<i64> = .None
+    let line_no: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            line_no += 1u64
+            let line = text[start..i]
+            let entry = decode_sync_log_line(line, line_no)?
+            if prev_seq is .Some(ps) {
+                if entry.seq <= ps {
+                    fail .Protocol { msg: "log line $line_no: seq ${entry.seq} does not increase after $ps" }
+                }
+            }
+            prev_seq = .Some(entry.seq)
+            out.push(move entry)
+            start = i + 1u64
+        }
+    }
+    if start < text.len() {
+        let next_line = line_no + 1u64
+        fail .Protocol { msg: "batch body ends inside log line $next_line" }
+    }
+    out
+}
+
+/// Reads outbox rows with `seq > after_seq` up to `limit` directly from a `ChordStore`.
+pub fn read_store_outbox(store: ChordStore, after_seq: i64, limit: i64) -> Vec<OutboxLogEntry>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let r = try {
+        let st = store.db.prepare(
+            "SELECT seq, next_id, writes FROM chord_outbox WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2;"
+        )?
+        defer st.finalize()
+        st.bind_i64(1, after_seq)?
+        st.bind_i64(2, limit)?
+        let raw_rows: Vec<(i64, i64, str)> = []
+        while st.step()? == .Row {
+            raw_rows.push((st.col_i64(0), st.col_i64(1), st.col_text(2)?))
+        }
+        raw_rows
+    }
+    let rows = match r {
+        .Ok(rs) => rs
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    let out: Vec<OutboxLogEntry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let (seq, next_id, wjson) = rows[i]
+        let parsed = match try std.json.Value.parse(wjson) {
+            .Ok(v) => v
+            .Err(e) => fail .InvalidJson { msg: "outbox writes json: $e" }
+        }
+        let .List { items } = parsed else {
+            fail .Protocol { msg: "outbox writes must be JSON array" }
+        }
+        let writes: Vec<str> = Vec.with_capacity(items.len())
+        for j in 0..items.len() {
+            if items[j] is .Str { value: s } { writes.push(s.clone()) }
+        }
+        out.push(OutboxLogEntry { seq, next_id, writes: move writes })
+    }
+    out
+}
+
+// ============================================================================
+// Gzipped Store Snapshot Archive Export/Import with Checksum & Seq Verification
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SnapshotManifest {
+    pub last_seq: i64
+    pub next_id: i64
+    pub table_count: u64
+    pub doc_count: u64
+    pub rev_count: u64
+    pub checksum: str
+}
+
+/// Exports the full state of a `ChordStore` (`chord_tables`, `chord_documents`, `chord_revisions`,
+/// `chord_meta`) as a gzip-compressed JSONL archive with an FNV-64 integrity checksum manifest.
+pub fn export_chord_snapshot_gzip(store: ChordStore) -> Vec<u8>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let (last_seq, next_id) = store.read_persisted_meta()?
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    let table_count: u64 = 0u64
+    let doc_count: u64 = 0u64
+    let rev_count: u64 = 0u64
+
+    let t_res = try {
+        let st = store.db.prepare("SELECT name, definition FROM chord_tables ORDER BY name ASC;")?
+        defer st.finalize()
+        let rows: Vec<(str, str)> = []
+        while st.step()? == .Row {
+            rows.push((st.col_text(0)?, st.col_text(1)?))
+        }
+        rows
+    }
+    let tables = match t_res {
+        .Ok(xs) => xs
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    for i in 0..tables.len() {
+        let (tname, tdef) = tables[i]
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("kind", "table")
+        w.field_str("name", tname)
+        w.field_str("definition", tdef)
+        w.end_object()
+        body.push_str(w.finish())
+        body.push_byte(10u8)
+        table_count += 1u64
+    }
+
+    let d_res = try {
+        let st = store.db.prepare(
+            "SELECT id, owner, namespace, kind, key, history, created_at,
+                    CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END, COALESCE(retired_at, 0),
+                    revision, version, fingerprint,
+                    CASE WHEN host IS NULL THEN 1 ELSE 0 END, COALESCE(host, '')
+             FROM chord_documents ORDER BY id ASC;"
+        )?
+        defer st.finalize()
+        let lines: Vec<str> = []
+        while st.step()? == .Row {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("kind", "doc")
+            w.field_i64("id", st.col_i64(0))
+            w.field_str("owner", st.col_text(1)?)
+            w.field_str("namespace", st.col_text(2)?)
+            w.field_str("docKind", st.col_text(3)?)
+            w.field_str("key", st.col_text(4)?)
+            w.field_str("history", st.col_text(5)?)
+            w.field_i64("createdAt", st.col_i64(6))
+            if st.col_i64(7) == 1 {
+                w.field_null("retiredAt")
+            } else {
+                w.field_i64("retiredAt", st.col_i64(8))
+            }
+            w.field_i64("revision", st.col_i64(9))
+            w.field_i64("version", st.col_i64(10))
+            w.field_str("fingerprint", st.col_text(11)?)
+            if st.col_i64(12) == 1 {
+                w.field_null("host")
+            } else {
+                w.field_str("host", st.col_text(13)?)
+            }
+            w.end_object()
+            lines.push(w.finish())
+        }
+        lines
+    }
+    let doc_lines = match d_res {
+        .Ok(xs) => xs
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    for i in 0..doc_lines.len() {
+        body.push_str(doc_lines[i])
+        body.push_byte(10u8)
+        doc_count += 1u64
+    }
+
+    let r_res = try {
+        let st = store.db.prepare(
+            "SELECT document_id, seq, kind, version, content
+             FROM chord_revisions ORDER BY seq ASC, document_id ASC;"
+        )?
+        defer st.finalize()
+        let lines: Vec<str> = []
+        while st.step()? == .Row {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("kind", "rev")
+            w.field_i64("documentId", st.col_i64(0))
+            w.field_i64("seq", st.col_i64(1))
+            w.field_str("revKind", st.col_text(2)?)
+            w.field_i64("version", st.col_i64(3))
+            w.field_str("content", st.col_text(4)?)
+            w.end_object()
+            lines.push(w.finish())
+        }
+        lines
+    }
+    let rev_lines = match r_res {
+        .Ok(xs) => xs
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    for i in 0..rev_lines.len() {
+        body.push_str(rev_lines[i])
+        body.push_byte(10u8)
+        rev_count += 1u64
+    }
+
+    let body_str = match try body.to_str() {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidUtf8
+    }
+    let checksum = contract_hash64(body_str)
+
+    let full = std.bytes.Bytes.with_capacity(body_str.len() + 160u64)
+    let mw = std.json.Writer.new()
+    mw.begin_object()
+    mw.field_str("kind", "manifest")
+    mw.field_i64("lastSeq", last_seq)
+    mw.field_i64("nextId", next_id)
+    mw.field_u64("tableCount", table_count)
+    mw.field_u64("docCount", doc_count)
+    mw.field_u64("revCount", rev_count)
+    mw.field_str("checksum", checksum)
+    mw.end_object()
+    full.push_str(mw.finish())
+    full.push_byte(10u8)
+    full.push_str(body_str)
+    std.compress.gzip.compress(full.view_of())
+}
+
+/// Imports a gzipped snapshot archive into a `ChordStore`, verifying the manifest FNV-64 checksum,
+/// record counts, and `seq <= last_seq` continuity before committing atomically.
+pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> SnapshotManifest
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let plain = match try std.compress.gzip.decompress(gz_bytes, DEFAULT_MAX_DECODED_BYTES) {
+        .Ok(b) => b
+        .Err(e) => fail .DecompressFailed { msg: "snapshot gzip decompress failed: $e" }
+    }
+    let text = match try std.text.from_utf8_slice(plain.view_of()) {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidUtf8
+    }
+    let nl_opt: Option<u64> = try text.find("\n")
+    let .Some(nl) = nl_opt else {
+        fail .Protocol { msg: "snapshot archive missing manifest newline" }
+    }
+    let manifest_line = text[0..nl]
+    let payload_body = text[(nl + 1u64)..text.len()]
+
+    let mroot = match try std.json.Value.parse(manifest_line) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "snapshot manifest json: $e" }
+    }
+    let .Object { keys: mk, values: mv } = mroot else {
+        fail .Protocol { msg: "snapshot manifest must be JSON object" }
+    }
+    let .Some(.Str { value: mkind }) = json_obj_get(mk, mv, "kind") else {
+        fail .Protocol { msg: "snapshot manifest missing kind" }
+    }
+    if mkind != "manifest" {
+        fail .Protocol { msg: "snapshot must begin with manifest line" }
+    }
+    let last_seq = require_i64_field(mk, mv, "lastSeq")?
+    let next_id = require_i64_field(mk, mv, "nextId")?
+    let table_count = require_u64_field(mk, mv, "tableCount")?
+    let doc_count = require_u64_field(mk, mv, "docCount")?
+    let rev_count = require_u64_field(mk, mv, "revCount")?
+    let .Some(.Str { value: expected_cs }) = json_obj_get(mk, mv, "checksum") else {
+        fail .Protocol { msg: "snapshot manifest missing checksum" }
+    }
+
+    let actual_cs = contract_hash64(payload_body)
+    if actual_cs != expected_cs {
+        fail .Protocol { msg: "snapshot checksum mismatch: expected $expected_cs, got $actual_cs" }
+    }
+
+    match try dest.db.begin_immediate() {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+
+    let seen_tables: u64 = 0u64
+    let seen_docs: u64 = 0u64
+    let seen_revs: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..payload_body.len() {
+        if payload_body.byte(i) != 10u8 { continue }
+        let line = payload_body[start..i]
+        start = i + 1u64
+        let v_res = try std.json.Value.parse(line)
+        let .Ok(.Object { keys, values }) = v_res else {
+            dest.db.rollback()
+            fail .Protocol { msg: "invalid snapshot record line" }
+        }
+        let .Some(.Str { value: rkind }) = json_obj_get(keys, values, "kind") else {
+            dest.db.rollback()
+            fail .Protocol { msg: "snapshot record missing kind" }
+        }
+        if rkind == "table" {
+            let .Some(.Str { value: tname }) = json_obj_get(keys, values, "name") else {
+                dest.db.rollback()
+                fail .Protocol { msg: "table record missing name" }
+            }
+            let .Some(.Str { value: tdef }) = json_obj_get(keys, values, "definition") else {
+                dest.db.rollback()
+                fail .Protocol { msg: "table record missing definition" }
+            }
+            let r = try {
+                let st = dest.db.prepare("INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?1, ?2);")?
+                defer st.finalize()
+                st.bind_text(1, tname)?
+                st.bind_text(2, tdef)?
+                let _ = st.step()?
+            }
+            if r.is_err() {
+                dest.db.rollback()
+                fail .Storage { msg: "failed importing table $tname" }
+            }
+            seen_tables += 1u64
+        } else if rkind == "doc" {
+            let id = match try require_i64_field(keys, values, "id") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let owner = match try require_str_field(keys, values, "owner") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let ns = match try require_str_field(keys, values, "namespace") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let dkind = match try require_str_field(keys, values, "docKind") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let dkey = match try require_str_field(keys, values, "key") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let hist = match try require_str_field(keys, values, "history") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let cat = match try require_i64_field(keys, values, "createdAt") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let rev = match try require_i64_field(keys, values, "revision") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let ver = match try require_i64_field(keys, values, "version") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let fp = match try require_str_field(keys, values, "fingerprint") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let retired_opt: Option<i64> = match json_obj_get(keys, values, "retiredAt") {
+                .Some(.Number { value: n }) => try std.num.parse_i64(n.text)
+                _ => .None
+            }
+            let host_opt: Option<str> = match json_obj_get(keys, values, "host") {
+                .Some(.Str { value: s }) => .Some(s)
+                _ => .None
+            }
+            let r = try {
+                let st = dest.db.prepare(
+                    "INSERT INTO chord_documents (id, owner, namespace, kind, key, history, created_at, retired_at, meta, revision, version, fingerprint, host)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12);"
+                )?
+                defer st.finalize()
+                st.bind_i64(1, id)?
+                st.bind_text(2, owner)?
+                st.bind_text(3, ns)?
+                st.bind_text(4, dkind)?
+                st.bind_text(5, dkey)?
+                st.bind_text(6, hist)?
+                st.bind_i64(7, cat)?
+                match retired_opt {
+                    .Some(rt) => st.bind_i64(8, rt)?
+                    .None => st.bind_null(8)?
+                }
+                st.bind_i64(9, rev)?
+                st.bind_i64(10, ver)?
+                st.bind_text(11, fp)?
+                match host_opt {
+                    .Some(h) => st.bind_text(12, h)?
+                    .None => st.bind_null(12)?
+                }
+                let _ = st.step()?
+            }
+            if r.is_err() {
+                dest.db.rollback()
+                fail .Storage { msg: "failed importing document $id" }
+            }
+            seen_docs += 1u64
+        } else if rkind == "rev" {
+            let doc_id = match try require_i64_field(keys, values, "documentId") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let seq = match try require_i64_field(keys, values, "seq") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            if seq > last_seq {
+                dest.db.rollback()
+                fail .Protocol { msg: "revision seq $seq exceeds manifest lastSeq $last_seq" }
+            }
+            let rk = match try require_str_field(keys, values, "revKind") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let ver = match try require_i64_field(keys, values, "version") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let content = match try require_str_field(keys, values, "content") {
+                .Ok(v) => v
+                .Err(e) => { dest.db.rollback(); fail e }
+            }
+            let r = try {
+                let st = dest.db.prepare(
+                    "INSERT INTO chord_revisions (document_id, seq, kind, version, content) VALUES (?1, ?2, ?3, ?4, ?5);"
+                )?
+                defer st.finalize()
+                st.bind_i64(1, doc_id)?
+                st.bind_i64(2, seq)?
+                st.bind_text(3, rk)?
+                st.bind_i64(4, ver)?
+                st.bind_text(5, content)?
+                let _ = st.step()?
+            }
+            if r.is_err() {
+                dest.db.rollback()
+                fail .Storage { msg: "failed importing revision ($doc_id, $seq)" }
+            }
+            seen_revs += 1u64
+        }
+    }
+
+    if seen_tables != table_count || seen_docs != doc_count || seen_revs != rev_count {
+        dest.db.rollback()
+        fail .Protocol { msg: "snapshot record count mismatch" }
+    }
+
+    let meta_res = try {
+        let st = dest.db.prepare("UPDATE chord_meta SET last_seq = ?1, next_id = ?2 WHERE singleton = 1;")?
+        defer st.finalize()
+        st.bind_i64(1, last_seq)?
+        st.bind_i64(2, next_id)?
+        let _ = st.step()?
+        dest.db.commit()?
+    }
+    match meta_res {
+        .Ok(_) => {
+            dest.last_seq = last_seq
+            dest.next_id = next_id
+            SnapshotManifest { last_seq, next_id, table_count, doc_count, rev_count, checksum: expected_cs }
+        }
+        .Err(e) => {
+            dest.db.rollback()
+            fail .Storage { msg: "$e" }
+        }
+    }
+}
+
+priv fn require_i64_field(keys: buf<str>, values: buf<std.json.Value>, name: str) -> i64 fails { ChordError } {
+    let .Some(.Number { value: n }) = json_obj_get(keys, values, name) else {
+        fail .Protocol { msg: "missing integer field '$name'" }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(n.text)
+    let .Some(v) = parsed else { fail .Protocol { msg: "invalid integer field '$name'" } }
+    v
+}
+
+priv fn require_u64_field(keys: buf<str>, values: buf<std.json.Value>, name: str) -> u64 fails { ChordError } {
+    let .Some(.Number { value: n }) = json_obj_get(keys, values, name) else {
+        fail .Protocol { msg: "missing u64 field '$name'" }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(n.text)
+    let .Some(v) = parsed else { fail .Protocol { msg: "invalid u64 field '$name'" } }
+    v
+}
+
+priv fn require_str_field(keys: buf<str>, values: buf<std.json.Value>, name: str) -> str fails { ChordError } {
+    let .Some(.Str { value: s }) = json_obj_get(keys, values, name) else {
+        fail .Protocol { msg: "missing string field '$name'" }
+    }
+    s
+}
+
+// ============================================================================
+// Remote Sync History & Snapshot Chain Resolution (`sync/sync.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SyncBatchSlot {
+    pub after: i64
+    pub to: i64
+    pub device: str
+    pub folded: bool
+    pub archive: bool
+}
+
+pub fn SyncBatchSlot.clone_slot(s: SyncBatchSlot) -> SyncBatchSlot {
+    SyncBatchSlot {
+        after: s.after,
+        to: s.to,
+        device: s.device.clone(),
+        folded: s.folded,
+        archive: s.archive,
+    }
+}
+
+pub struct RemoteListing {
+    pub batches: Vec<SyncBatchSlot>
+    pub snapshots: Vec<i64>
+}
+
+@derive(Eq, Show)
+pub struct RemoteHistoryPlan {
+    pub snapshot: Option<i64>
+    pub batches: Vec<SyncBatchSlot>
+    pub head: i64
+}
+
+pub fn remote_head(listing: RemoteListing) -> i64 {
+    let max_seq: i64 = 0
+    for i in 0..listing.snapshots.len() {
+        if listing.snapshots[i] > max_seq { max_seq = listing.snapshots[i] }
+    }
+    for i in 0..listing.batches.len() {
+        if listing.batches[i].to > max_seq { max_seq = listing.batches[i].to }
+    }
+    max_seq
+}
+
+/// Resolves the minimal snapshot + contiguous batch chain to restore an empty copy (`local_head == .None`)
+/// or continue an existing copy from `local_head` (including from inside a batch).
+pub fn resolve_remote_history(listing: RemoteListing, local_head: Option<i64>) -> RemoteHistoryPlan fails { ChordError } {
+    let head = remote_head(listing)
+    if head == 0 {
+        return RemoteHistoryPlan { snapshot: .None, batches: [], head: 0 }
+    }
+
+    // Sort batches by `after` ascending
+    let sorted: Vec<SyncBatchSlot> = Vec.with_capacity(listing.batches.len())
+    for i in 0..listing.batches.len() {
+        sorted.push(SyncBatchSlot.clone_slot(listing.batches[i]))
+    }
+    sorted.sort_by { a, b =>
+        if a.after < b.after { .Less } else if a.after > b.after { .Greater } else { .Equal }
+    }
+
+    match local_head {
+        .Some(cur) => {
+            if cur >= head {
+                return RemoteHistoryPlan { snapshot: .None, batches: [], head }
+            }
+            // Find the batch containing `cur` (after <= cur < to) and walk contiguous chain to `head`.
+            let chain: Vec<SyncBatchSlot> = []
+            let pos = cur
+            let started = false
+            for i in 0..sorted.len() {
+                let s = sorted[i]
+                if !started {
+                    if s.after <= cur && cur < s.to {
+                        chain.push(SyncBatchSlot.clone_slot(s))
+                        pos = s.to
+                        started = true
+                    }
+                } else if s.after == pos {
+                    chain.push(SyncBatchSlot.clone_slot(s))
+                    pos = s.to
+                }
+            }
+            if !started || pos != head {
+                fail .NotFound { msg: "history unavailable from seq $cur to $head" }
+            }
+            RemoteHistoryPlan { snapshot: .None, batches: move chain, head }
+        }
+        .None => {
+            // Fresh restore: prefer the newest archive slot if it is newer than the newest snapshot!
+            let newest_snap: Option<i64> = .None
+            for i in 0..listing.snapshots.len() {
+                let sv = listing.snapshots[i]
+                match newest_snap {
+                    .Some(prev) => if sv > prev { newest_snap = .Some(sv) }
+                    .None => newest_snap = .Some(sv)
+                }
+            }
+            let newest_archive_idx: Option<u64> = .None
+            for i in 0..sorted.len() {
+                if sorted[i].archive {
+                    newest_archive_idx = .Some(i)
+                }
+            }
+            if newest_archive_idx is .Some(aidx) {
+                let arch_to = sorted[aidx].to
+                let use_archive = match newest_snap {
+                    .Some(sv) => arch_to > sv
+                    .None => true
+                }
+                if use_archive {
+                    let chain: Vec<SyncBatchSlot> = [SyncBatchSlot.clone_slot(sorted[aidx])]
+                    let pos = arch_to
+                    for i in (aidx + 1u64)..sorted.len() {
+                        if sorted[i].after == pos {
+                            chain.push(SyncBatchSlot.clone_slot(sorted[i]))
+                            pos = sorted[i].to
+                        }
+                    }
+                    if pos != head {
+                        fail .NotFound { msg: "discontinuous archive chain ending at $pos (head=$head)" }
+                    }
+                    return RemoteHistoryPlan { snapshot: .None, batches: move chain, head }
+                }
+            }
+            let start_seq = newest_snap ?? 0
+            let chain: Vec<SyncBatchSlot> = []
+            let pos = start_seq
+            for i in 0..sorted.len() {
+                if sorted[i].after == pos {
+                    chain.push(SyncBatchSlot.clone_slot(sorted[i]))
+                    pos = sorted[i].to
+                }
+            }
+            if pos != head {
+                fail .NotFound { msg: "discontinuous batch chain from $start_seq ending at $pos (head=$head)" }
+            }
+            RemoteHistoryPlan { snapshot: newest_snap, batches: move chain, head }
+        }
+    }
+}

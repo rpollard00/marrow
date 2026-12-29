@@ -1,0 +1,1278 @@
+/// SQLite store conformance extensions:
+/// - Multi-version schema migration runner (`v1 -> v2 -> v3`, rollback on failure, newer-version rejection)
+/// - Atomic multi-plan read/write batch transactions with optimistic sequence & delta-base guards
+/// - Prefix isolation verification, revision history & retired revision reclamation, WAL checkpointing
+/// - Lossless JSONL export/import round-trip raising ID allocator strictly above imported IDs.
+namespace marrow.cyto_store
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub struct MigrationReport {
+    pub initial_version: u32
+    pub final_version: u32
+    pub migrations_applied: u32
+    pub strings_normalized: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalCheckpointResult {
+    pub busy: i64
+    pub log_frames: i64
+    pub checkpointed_frames: i64
+}
+
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub conversations: u64
+    pub entries: u64
+    pub tasks: u64
+    pub submissions: u64
+    pub documents: u64
+    pub document_revisions: u64
+    pub memos: u64
+    pub outbox: u64
+    pub max_id_seen: u64
+    pub final_next_id: u64
+    pub final_seq: marrow.cyto_core.CommitSeq
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ExportRecord {
+    Meta { schema_version: u32, next_id: u64, next_seq: u64 }
+    Conversation { record: marrow.cyto_core.ConversationRecord }
+    Entry { record: marrow.cyto_core.EntryRecord }
+    Task { record: marrow.cyto_core.TaskRecord }
+    Submission { record: marrow.cyto_core.SubmissionRecord }
+    Document { record: marrow.cyto_core.DocumentRecord }
+    DocumentRevision { rev: marrow.cyto_core.DocumentRevision }
+    Memo { full_key: str, value_json: str }
+    Outbox { event: marrow.cyto_core.OutboxEvent }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 65u8 + 10u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 97u8 + 10u8).to_u32()) }
+    .None
+}
+
+/// Checks a raw JSON-encoded string literal for forbidden `\u0000` (NUL) or lone
+/// surrogate escapes (`\uD800`..`\uDFFF`), while permitting escaped backslashes (`\\uD800`).
+priv fn contains_forbidden_json_escape(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == 92u8 {
+            if i + 1u64 >= n { return false }
+            let next = raw.byte(i + 1u64)
+            if next == 92u8 {
+                // Escaped literal backslash: skip both bytes.
+                i += 2u64
+                continue
+            }
+            if next == 117u8 && i + 5u64 < n {
+                let d0 = hex_val(raw.byte(i + 2u64))
+                let d1 = hex_val(raw.byte(i + 3u64))
+                let d2 = hex_val(raw.byte(i + 4u64))
+                let d3 = hex_val(raw.byte(i + 5u64))
+                if d0 is .Some(h0) && d1 is .Some(h1) && d2 is .Some(h2) && d3 is .Some(h3) {
+                    let code = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                    if code == 0u32 {
+                        return true
+                    }
+                    if code >= 0xD800u32 && code <= 0xDFFFu32 {
+                        // Reject lone surrogates (either high not followed by low, or unmatched low).
+                        if code >= 0xDC00u32 {
+                            return true
+                        }
+                        let has_low = false
+                        if i + 11u64 < n && raw.byte(i + 6u64) == 92u8 && raw.byte(i + 7u64) == 117u8 {
+                            let l0 = hex_val(raw.byte(i + 8u64))
+                            let l1 = hex_val(raw.byte(i + 9u64))
+                            let l2 = hex_val(raw.byte(i + 10u64))
+                            let l3 = hex_val(raw.byte(i + 11u64))
+                            if l0 is .Some(a) && l1 is .Some(b) && l2 is .Some(c) && l3 is .Some(d) {
+                                let low = (a << 12u32) | (b << 8u32) | (c << 4u32) | d
+                                if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                                    has_low = true
+                                    i += 12u64
+                                    continue
+                                }
+                            }
+                        }
+                        if !has_low {
+                            return true
+                        }
+                    }
+                }
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes a legacy v2 JSON-encoded indexed string to plain text, rejecting NUL bytes
+/// and lone surrogates cleanly. Returns `(normalized_value, was_changed)`.
+priv fn normalize_v2_indexed_string(kind: str, raw: str, allow_empty: bool) -> (str, bool) fails { StoreError } {
+    if raw.len() >= 2u64 && raw.byte(0u64) == 34u8 && raw.byte(raw.len() - 1u64) == 34u8 {
+        if contains_forbidden_json_escape(raw) {
+            fail .Corruption { msg: "forbidden NUL or lone surrogate in $kind during v3 migration" }
+        }
+        let decoded = match try std.json.decode<str>(raw) {
+            .Ok(s) => s
+            .Err(e) => fail .Corruption { msg: "invalid JSON string in $kind during v3 migration: $e" }
+        }
+        match try marrow.cyto_core.validate_identity(kind, decoded, allow_empty) {
+            .Ok(()) => ()
+            .Err(e) => fail .Corruption { msg: "invalid identity in $kind: $e" }
+        }
+        return (decoded, true)
+    }
+    match try marrow.cyto_core.validate_identity(kind, raw, allow_empty) {
+        .Ok(()) => ()
+        .Err(e) => fail .Corruption { msg: "invalid identity in $kind: $e" }
+    }
+    (raw.clone(), false)
+}
+
+priv fn read_max_schema_version(db: marrow.cyto_sqlite.Db, s: SqliteSchema) -> u32
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let sel = prep_sql(db, "SELECT COALESCE(MAX(version), 0) FROM ${s.durable_schema};")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+    if step_stmt(sel)? == .Row {
+        let v = sel.col_i64(0)
+        if v < 0 {
+            fail .Corruption { msg: "negative schema version: $v" }
+        }
+        v.to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Returns the highest applied schema version recorded in `durable_schema`.
+pub fn SqliteDurableStore.schema_version(store: SqliteDurableStore) -> u32
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        read_max_schema_version(st.db, st.schema)?
+    }
+}
+
+/// Runs idempotent forward schema migrations (`v1 -> v2 -> v3`) atomically under the store's prefix.
+/// Rejects databases newer than `CURRENT_SCHEMA_VERSION` and rolls back completely on any failure.
+pub fn SqliteDurableStore.migrate_schema(store: SqliteDurableStore, now_ms: i64) -> MigrationReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        let p = s.prefix
+
+        exec_sql(db, "BEGIN IMMEDIATE;")?
+        errdefer db.rollback()
+
+        let initial_ver = read_max_schema_version(db, s)?
+        if initial_ver > CURRENT_SCHEMA_VERSION {
+            fail .Corruption { msg: "database schema version $initial_ver is newer than supported version $CURRENT_SCHEMA_VERSION" }
+        }
+
+        let cur_ver = initial_ver
+        let applied: u32 = 0u32
+        let normalized: u64 = 0u64
+
+        // v1 -> v2: ensure sleeping task indexes & wake/signal tables exist cleanly under prefix.
+        if cur_ver < 2u32 {
+            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_status ON ${s.tasks} (status, id);")?
+            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_parent ON ${s.tasks} (parent_task_id, id);")?
+            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_wakes_due ON ${s.durable_wakes} (wake_at_ms ASC, task_id ASC);")?
+            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_signal_waits_task ON ${s.durable_signal_waits} (task_id);")?
+            {
+                let ins = prep_sql(db, "INSERT OR REPLACE INTO ${s.durable_schema} (version, applied_at_ms) VALUES (2, ?1);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                bind_i64(ins, 1, now_ms)?
+                let _ = step_stmt(ins)?
+            }
+            cur_ver = 2u32
+            applied += 1u32
+        }
+
+        // v2 -> v3: normalize JSON-encoded indexed strings (tasks.kind, submissions.request_id,
+        // documents.kind, documents.key_value) to plain text, rejecting NUL / lone surrogates atomically.
+        if cur_ver < 3u32 {
+            // 1. tasks.kind
+            let task_updates: Vec<(i64, str)> = []
+            {
+                let sel = prep_sql(db, "SELECT id, kind FROM ${s.tasks};")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                while step_stmt(sel)? == .Row {
+                    let tid = sel.col_i64(0)
+                    let raw = col_text(sel, 1)?
+                    let (plain, changed) = normalize_v2_indexed_string("task.kind", raw, false)?
+                    if changed {
+                        task_updates.push((tid, plain))
+                    }
+                }
+            }
+            for i in 0..task_updates.len() {
+                let (tid, plain) = task_updates[i].clone()
+                let upd = prep_sql(db, "UPDATE ${s.tasks} SET kind = ?1 WHERE id = ?2;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                bind_text(upd, 1, plain)?
+                bind_i64(upd, 2, tid)?
+                let _ = step_stmt(upd)?
+                normalized += 1u64
+            }
+
+            // 2. submissions.request_id (nullable)
+            let sub_updates: Vec<(i64, str)> = []
+            {
+                let sel = prep_sql(db, "SELECT id, request_id FROM ${s.submissions} WHERE request_id IS NOT NULL;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                while step_stmt(sel)? == .Row {
+                    let sid = sel.col_i64(0)
+                    let raw = col_text(sel, 1)?
+                    let (plain, changed) = normalize_v2_indexed_string("submission.request_id", raw, false)?
+                    if changed {
+                        sub_updates.push((sid, plain))
+                    }
+                }
+            }
+            for i in 0..sub_updates.len() {
+                let (sid, plain) = sub_updates[i].clone()
+                let upd = prep_sql(db, "UPDATE ${s.submissions} SET request_id = ?1 WHERE id = ?2;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                bind_text(upd, 1, plain)?
+                bind_i64(upd, 2, sid)?
+                let _ = step_stmt(upd)?
+                normalized += 1u64
+            }
+
+            // 3. documents.kind & documents.key_value
+            let doc_updates: Vec<(i64, str, str)> = []
+            {
+                let sel = prep_sql(db, "SELECT id, kind, key_value FROM ${s.documents};")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                while step_stmt(sel)? == .Row {
+                    let did = sel.col_i64(0)
+                    let raw_kind = col_text(sel, 1)?
+                    let raw_key = col_text(sel, 2)?
+                    let (plain_kind, ch_k) = normalize_v2_indexed_string("document.kind", raw_kind, false)?
+                    let (plain_key, ch_v) = normalize_v2_indexed_string("document.key", raw_key, true)?
+                    if ch_k || ch_v {
+                        doc_updates.push((did, plain_kind, plain_key))
+                    }
+                }
+            }
+            for i in 0..doc_updates.len() {
+                let (did, pk, pv) = doc_updates[i].clone()
+                let upd = prep_sql(db, "UPDATE ${s.documents} SET kind = ?1, key_value = ?2 WHERE id = ?3;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                bind_text(upd, 1, pk)?
+                bind_text(upd, 2, pv)?
+                bind_i64(upd, 3, did)?
+                let _ = step_stmt(upd)?
+                normalized += 1u64
+            }
+
+            {
+                let ins = prep_sql(db, "INSERT OR REPLACE INTO ${s.durable_schema} (version, applied_at_ms) VALUES (3, ?1);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                bind_i64(ins, 1, now_ms)?
+                let _ = step_stmt(ins)?
+            }
+            cur_ver = 3u32
+            applied += 1u32
+        }
+
+        exec_sql(db, "COMMIT;")?
+        MigrationReport {
+            initial_version: initial_ver
+            final_version: cur_ver
+            migrations_applied: applied
+            strings_normalized: normalized
+        }
+    }
+}
+
+/// Opens a `SqliteDurableStore` at `(path, prefix)` and automatically runs schema
+/// migrations up to `CURRENT_SCHEMA_VERSION`, rejecting databases newer than supported.
+pub fn SqliteDurableStore.open_migrated(path: str, prefix: str, now_ms: i64) -> SqliteDurableStore
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { StoreError }
+{
+    let store = SqliteDurableStore.open(path, prefix, now_ms)?
+    match try store.migrate_schema(now_ms) {
+        .Ok(_) => move store
+        .Err(e) => {
+            SqliteDurableStore.close(move store)
+            fail e
+        }
+    }
+}
+
+/// Executes an atomic multi-plan read/write batch transaction:
+/// - Verifies monotonic fence ownership first
+/// - Optionally checks `expected_seq` against persisted `durable_metadata.next_seq`
+/// - Validates indexed identities (rejecting NUL bytes) and optionally requires a base revision before any delta
+/// - Rolls back ALL plans, rows, and sequence allocation atomically on any failure.
+pub fn SqliteDurableStore.read_write_batch(
+    store: SqliteDurableStore,
+    req: BatchCommitRequest,
+    expected_seq: Option<marrow.cyto_core.CommitSeq>,
+    require_base_for_delta: bool
+) -> BatchCommitResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+
+        exec_sql(db, "BEGIN IMMEDIATE;")?
+        verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms)?
+        errdefer db.rollback()
+
+        let cur_seq: i64 = 0
+        let next_id: i64 = 2
+        {
+            let sel = prep_sql(db, "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            if step_stmt(sel)? == .Row {
+                next_id = sel.col_i64(0)
+                cur_seq = sel.col_i64(1)
+            } else {
+                fail .Corruption { msg: "missing durable_metadata singleton row" }
+            }
+        }
+
+        if expected_seq is .Some(exp) {
+            if cur_seq.to_u64() != exp.raw {
+                fail .InvalidRequest { msg: "optimistic sequence mismatch: expected ${exp.raw}, actual $cur_seq" }
+            }
+        }
+
+        let new_seq_i64 = cur_seq + 1
+        let new_seq = marrow.cyto_core.CommitSeq.new(new_seq_i64.to_u64())
+        {
+            let upd = prep_sql(db, "UPDATE ${s.durable_metadata} SET next_seq = ?1 WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+            bind_i64(upd, 1, new_seq_i64)?
+            let _ = step_stmt(upd)?
+        }
+
+        let delta = marrow.cyto_core.CommitDelta.empty(new_seq, req.fence_token)
+
+        for p_idx in 0..req.plans.len() {
+            let plan = req.plans[p_idx].clone()
+            for o_idx in 0..plan.ops.len() {
+                match plan.ops[o_idx].clone() {
+                    .PutConversation { conv } => {
+                        let cid = conv.id
+                        let rec_json = std.json.encode(conv)
+                        register_record_id(db, s, cid.raw.to_i64(), "conversation")?
+                        bump_next_id(db, s, cid.raw.to_i64() + 1)?
+                        let ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.conversations} (id, owner_conversation_id, owner_task_id, run_epoch, record) VALUES (?1, ?2, ?3, ?4, ?5);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                        bind_i64(ins, 1, cid.raw.to_i64())?
+                        match conv.owner_conversation_id {
+                            .Some(oc) => bind_i64(ins, 2, oc.raw.to_i64())?
+                            .None => bind_null(ins, 2)?
+                        }
+                        match conv.owner_task_id {
+                            .Some(ot) => bind_i64(ins, 3, ot.raw.to_i64())?
+                            .None => bind_null(ins, 3)?
+                        }
+                        bind_i64(ins, 4, conv.run_epoch.raw.to_i64())?
+                        bind_text(ins, 5, rec_json)?
+                        let _ = step_stmt(ins)?
+                        delta.conversations_changed.push(cid)
+                    }
+                    .AppendEntry { entry } => {
+                        match try marrow.cyto_core.validate_identity("entry.kind", entry.kind, false) {
+                            .Ok(()) => ()
+                            .Err(e) => fail .InvalidRequest { msg: "$e" }
+                        }
+                        let eid = entry.id
+                        let rec = marrow.cyto_core.EntryRecord {
+                            id: eid
+                            conversation_id: entry.conversation_id
+                            parent_id: entry.parent_id
+                            is_head: entry.is_head
+                            commit_seq: new_seq
+                            kind: entry.kind
+                            payload_json: entry.payload_json
+                        }
+                        let rec_json = std.json.encode(rec)
+                        register_record_id(db, s, eid.raw.to_i64(), "entry")?
+                        bump_next_id(db, s, eid.raw.to_i64() + 1)?
+                        let ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.entries} (id, conversation_id, head, commit_seq, record) VALUES (?1, ?2, ?3, ?4, ?5);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                        bind_i64(ins, 1, eid.raw.to_i64())?
+                        bind_i64(ins, 2, entry.conversation_id.raw.to_i64())?
+                        if entry.is_head { bind_i64(ins, 3, 1)? } else { bind_null(ins, 3)? }
+                        bind_i64(ins, 4, new_seq_i64)?
+                        bind_text(ins, 5, rec_json)?
+                        let _ = step_stmt(ins)?
+                        delta.entries_appended.push(eid)
+                    }
+                    .PutTask { task } => {
+                        let tid = task.id
+                        let cid = task.conversation_id
+                        let kind_name = task.kind.kind_name()
+                        let status_str = task.state.status_str()
+                        let abort_int: i64 = if task.abort_requested { 1 } else { 0 }
+                        let bg_int: i64 = if task.background { 1 } else { 0 }
+                        let rec_json = std.json.encode(task)
+
+                        register_record_id(db, s, tid.raw.to_i64(), "task")?
+                        bump_next_id(db, s, tid.raw.to_i64() + 1)?
+                        {
+                            let ins = prep_sql(
+                                db,
+                                "INSERT OR REPLACE INTO ${s.tasks} (id, conversation_id, parent_task_id, kind, status, abort_requested, background, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);"
+                            )?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                            bind_i64(ins, 1, tid.raw.to_i64())?
+                            bind_i64(ins, 2, cid.raw.to_i64())?
+                            match task.parent_task_id {
+                                .Some(pt) => bind_i64(ins, 3, pt.raw.to_i64())?
+                                .None => bind_null(ins, 3)?
+                            }
+                            bind_text(ins, 4, kind_name)?
+                            bind_text(ins, 5, status_str)?
+                            bind_i64(ins, 6, abort_int)?
+                            bind_i64(ins, 7, bg_int)?
+                            bind_text(ins, 8, rec_json)?
+                            let _ = step_stmt(ins)?
+                        }
+                        match task.state.wake_at_ms() {
+                            .Some(wake_at_ms) => {
+                                let w_ins = prep_sql(
+                                    db,
+                                    "INSERT OR REPLACE INTO ${s.durable_wakes} (wake_at_ms, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                                )?
+                                defer marrow.cyto_sqlite.Stmt.finalize(move w_ins)
+                                bind_i64(w_ins, 1, wake_at_ms)?
+                                bind_i64(w_ins, 2, tid.raw.to_i64())?
+                                bind_i64(w_ins, 3, cid.raw.to_i64())?
+                                let _ = step_stmt(w_ins)?
+                                delta.wakes_added.push(marrow.cyto_core.WakeEntry { wake_at_ms, task_id: tid, conversation_id: cid })
+                            }
+                            .None => {
+                                let w_del = prep_sql(db, "DELETE FROM ${s.durable_wakes} WHERE task_id = ?1;")?
+                                defer marrow.cyto_sqlite.Stmt.finalize(move w_del)
+                                bind_i64(w_del, 1, tid.raw.to_i64())?
+                                let _ = step_stmt(w_del)?
+                                if db.changes() > 0 { delta.wakes_removed.push(tid) }
+                            }
+                        }
+                        {
+                            let s_del = prep_sql(db, "DELETE FROM ${s.durable_signal_waits} WHERE task_id = ?1;")?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move s_del)
+                            bind_i64(s_del, 1, tid.raw.to_i64())?
+                            let _ = step_stmt(s_del)?
+                            let removed_sig = db.changes() > 0
+                            match task.state.signal_key() {
+                                .Some(signal_key) => {
+                                    let s_ins = prep_sql(
+                                        db,
+                                        "INSERT OR REPLACE INTO ${s.durable_signal_waits} (signal_key, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                                    )?
+                                    defer marrow.cyto_sqlite.Stmt.finalize(move s_ins)
+                                    bind_text(s_ins, 1, signal_key)?
+                                    bind_i64(s_ins, 2, tid.raw.to_i64())?
+                                    bind_i64(s_ins, 3, cid.raw.to_i64())?
+                                    let _ = step_stmt(s_ins)?
+                                    delta.signal_waits_added.push(marrow.cyto_core.SignalWaitEntry { signal_key, task_id: tid, conversation_id: cid })
+                                }
+                                .None => {
+                                    if removed_sig { delta.signal_waits_removed.push(tid) }
+                                }
+                            }
+                        }
+                        delta.tasks_changed.push(tid)
+                    }
+                    .PutSubmission { sub } => {
+                        if sub.request_id is .Some(rid) {
+                            match try marrow.cyto_core.validate_identity("submission.request_id", rid, false) {
+                                .Ok(()) => ()
+                                .Err(e) => fail .InvalidRequest { msg: "$e" }
+                            }
+                        }
+                        let sid = sub.id
+                        let rec_json = std.json.encode(sub)
+                        register_record_id(db, s, sid.raw.to_i64(), "submission")?
+                        bump_next_id(db, s, sid.raw.to_i64() + 1)?
+                        let ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.submissions} (id, conversation_id, request_id, run_epoch, status, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                        bind_i64(ins, 1, sid.raw.to_i64())?
+                        bind_i64(ins, 2, sub.conversation_id.raw.to_i64())?
+                        match sub.request_id {
+                            .Some(rid) => bind_text(ins, 3, rid)?
+                            .None => bind_null(ins, 3)?
+                        }
+                        bind_i64(ins, 4, sub.run_epoch.raw.to_i64())?
+                        bind_text(ins, 5, sub.status.status_str())?
+                        bind_text(ins, 6, rec_json)?
+                        let _ = step_stmt(ins)?
+                        delta.submissions_changed.push(sid)
+                    }
+                    .PutDocument { doc, is_delta, content_json } => {
+                        match try marrow.cyto_core.validate_identity("document.kind", doc.kind, false) {
+                            .Ok(()) => ()
+                            .Err(e) => fail .InvalidRequest { msg: "$e" }
+                        }
+                        match try marrow.cyto_core.validate_identity("document.key", doc.key, true) {
+                            .Ok(()) => ()
+                            .Err(e) => fail .InvalidRequest { msg: "$e" }
+                        }
+                        let did = doc.id
+                        if require_base_for_delta && is_delta {
+                            let has_base = false
+                            {
+                                let chk = prep_sql(
+                                    db,
+                                    "SELECT 1 FROM ${s.document_revisions} WHERE document_id = ?1 AND kind = 'base' LIMIT 1;"
+                                )?
+                                defer marrow.cyto_sqlite.Stmt.finalize(move chk)
+                                bind_i64(chk, 1, did.raw.to_i64())?
+                                if step_stmt(chk)? == .Row {
+                                    has_base = true
+                                }
+                            }
+                            if !has_base {
+                                fail .InvalidRequest { msg: "missing base revision for delta document ${did.raw}" }
+                            }
+                        }
+                        let rec_json = std.json.encode(doc)
+                        register_record_id(db, s, did.raw.to_i64(), "document")?
+                        bump_next_id(db, s, did.raw.to_i64() + 1)?
+                        {
+                            let ins = prep_sql(
+                                db,
+                                "INSERT OR REPLACE INTO ${s.documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
+                            )?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                            bind_i64(ins, 1, did.raw.to_i64())?
+                            bind_text(ins, 2, doc.kind)?
+                            bind_i64(ins, 3, if doc.family { 1 } else { 0 })?
+                            bind_text(ins, 4, doc.key)?
+                            bind_text(ins, 5, doc.scope.kind_str())?
+                            bind_i64(ins, 6, doc.scope.owner_id_u64().to_i64())?
+                            bind_i64(ins, 7, doc.created_at.raw.to_i64())?
+                            match doc.retired_at {
+                                .Some(rseq) => bind_i64(ins, 8, rseq.raw.to_i64())?
+                                .None => bind_null(ins, 8)?
+                            }
+                            bind_text(ins, 9, rec_json)?
+                            let _ = step_stmt(ins)?
+                        }
+                        {
+                            let rev = prep_sql(
+                                db,
+                                "INSERT OR REPLACE INTO ${s.document_revisions} (document_id, seq, kind, version, content) VALUES (?1, ?2, ?3, ?4, ?5);"
+                            )?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move rev)
+                            bind_i64(rev, 1, did.raw.to_i64())?
+                            bind_i64(rev, 2, new_seq_i64)?
+                            bind_text(rev, 3, if is_delta { "delta" } else { "base" })?
+                            bind_i64(rev, 4, doc.version.to_i64())?
+                            bind_text(rev, 5, content_json)?
+                            let _ = step_stmt(rev)?
+                        }
+                        delta.documents_changed.push(did)
+                    }
+                    .RetireDocument { id } => {
+                        let existing_raw: Option<str> = .None
+                        {
+                            let sel = prep_sql(db, "SELECT record FROM ${s.documents} WHERE id = ?1;")?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                            bind_i64(sel, 1, id.raw.to_i64())?
+                            if step_stmt(sel)? == .Row {
+                                existing_raw = .Some(col_text(sel, 0)?)
+                            }
+                        }
+                        if existing_raw is .Some(raw) {
+                            let existing = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw) {
+                                .Ok(v) => v
+                                .Err(e) => fail .Corruption { msg: "retire doc decode: $e" }
+                            }
+                            let retired = marrow.cyto_core.DocumentRecord {
+                                id: existing.id
+                                kind: existing.kind
+                                family: existing.family
+                                key: existing.key
+                                scope: existing.scope
+                                version: existing.version
+                                created_at: existing.created_at
+                                retired_at: .Some(new_seq)
+                                value_json: existing.value_json
+                            }
+                            let retired_json = std.json.encode(retired)
+                            let upd = prep_sql(db, "UPDATE ${s.documents} SET retired_at = ?1, record = ?2 WHERE id = ?3;")?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                            bind_i64(upd, 1, new_seq_i64)?
+                            bind_text(upd, 2, retired_json)?
+                            bind_i64(upd, 3, id.raw.to_i64())?
+                            let _ = step_stmt(upd)?
+                            delta.documents_changed.push(id)
+                        }
+                    }
+                    .PutMemo { full_key, value_json } => {
+                        let existing_id: Option<i64> = .None
+                        {
+                            let sel = prep_sql(db, "SELECT id FROM ${s.documents} WHERE kind = ?1 AND key_value = ?2;")?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                            bind_text(sel, 1, MEMO_DOC_KIND)?
+                            bind_text(sel, 2, full_key)?
+                            if step_stmt(sel)? == .Row {
+                                existing_id = .Some(sel.col_i64(0))
+                            }
+                        }
+                        match existing_id {
+                            .Some(mid) => {
+                                let upd = prep_sql(db, "UPDATE ${s.documents} SET record = ?1 WHERE id = ?2;")?
+                                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                                bind_text(upd, 1, value_json)?
+                                bind_i64(upd, 2, mid)?
+                                let _ = step_stmt(upd)?
+                            }
+                            .None => {
+                                let mid = next_id
+                                next_id += 1
+                                bump_next_id(db, s, next_id)?
+                                register_record_id(db, s, mid, "document")?
+                                let ins = prep_sql(
+                                    db,
+                                    "INSERT INTO ${s.documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?1, ?2, 1, ?3, 'session', 0, ?4, NULL, ?5);"
+                                )?
+                                defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                                bind_i64(ins, 1, mid)?
+                                bind_text(ins, 2, MEMO_DOC_KIND)?
+                                bind_text(ins, 3, full_key)?
+                                bind_i64(ins, 4, new_seq_i64)?
+                                bind_text(ins, 5, value_json)?
+                                let _ = step_stmt(ins)?
+                            }
+                        }
+                    }
+                    .EnqueueOutbox { event } => {
+                        let oid = event.id
+                        register_record_id(db, s, oid.raw.to_i64(), "outbox")?
+                        bump_next_id(db, s, oid.raw.to_i64() + 1)?
+                        let ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.durable_outbox} (id, kind, conversation_id, payload, created_at_ms, delivered_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                        bind_i64(ins, 1, oid.raw.to_i64())?
+                        bind_text(ins, 2, event.kind.kind_str())?
+                        bind_i64(ins, 3, event.conversation_id.raw.to_i64())?
+                        bind_text(ins, 4, event.payload_json)?
+                        bind_i64(ins, 5, event.created_at_ms)?
+                        match event.delivered_at_ms {
+                            .Some(d) => bind_i64(ins, 6, d)?
+                            .None => bind_null(ins, 6)?
+                        }
+                        let _ = step_stmt(ins)?
+                        delta.outbox_enqueued.push(oid)
+                    }
+                    .EmitSignal { signal_key, payload_json: _ } => {
+                        delta.signals_emitted.push(move signal_key)
+                    }
+                }
+            }
+        }
+
+        exec_sql(db, "COMMIT;")?
+        BatchCommitResult { delta, new_seq }
+    }
+}
+
+/// Lists all persisted base & delta revisions for a document in ascending `seq` order.
+pub fn SqliteDurableStore.document_revisions(
+    store: SqliteDurableStore,
+    doc_id: marrow.cyto_core.DocumentId
+) -> Vec<marrow.cyto_core.DocumentRevision>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        let sel = prep_sql(
+            db,
+            "SELECT document_id, seq, kind, version, content FROM ${s.document_revisions} WHERE document_id = ?1 ORDER BY seq ASC;"
+        )?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        bind_i64(sel, 1, doc_id.raw.to_i64())?
+        let out: Vec<marrow.cyto_core.DocumentRevision> = []
+        while step_stmt(sel)? == .Row {
+            let kind = col_text(sel, 2)?
+            out.push(marrow.cyto_core.DocumentRevision {
+                document_id: marrow.cyto_core.DocumentId.new(sel.col_i64(0).to_u64())
+                seq: marrow.cyto_core.CommitSeq.new(sel.col_i64(1).to_u64())
+                is_delta: kind == "delta"
+                version: sel.col_i64(3).to_u32()
+                content_json: col_text(sel, 4)?
+            })
+        }
+        out
+    }
+}
+
+/// Reclaims superseded delta revisions strictly older than the latest base revision
+/// (or retired document revisions), keeping every active base intact.
+pub fn SqliteDurableStore.reclaim_superseded_revisions(
+    store: SqliteDurableStore,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        exec_sql(db, "BEGIN IMMEDIATE;")?
+        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
+        errdefer db.rollback()
+
+        let del = prep_sql(
+            db,
+            "DELETE FROM ${s.document_revisions} WHERE seq < (
+                SELECT COALESCE(MAX(r2.seq), -1)
+                FROM ${s.document_revisions} r2
+                WHERE r2.document_id = ${s.document_revisions}.document_id AND r2.kind = 'base'
+            );"
+        )?
+        defer marrow.cyto_sqlite.Stmt.finalize(move del)
+        let _ = step_stmt(del)?
+        let reclaimed = db.changes()
+        exec_sql(db, "COMMIT;")?
+        if reclaimed > 0 { reclaimed.to_u64() } else { 0u64 }
+    }
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the SQLite WAL file.
+pub fn SqliteDurableStore.wal_checkpoint_truncate(store: SqliteDurableStore) -> WalCheckpointResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let sel = prep_sql(db, "PRAGMA wal_checkpoint(TRUNCATE);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        if step_stmt(sel)? == .Row {
+            WalCheckpointResult {
+                busy: sel.col_i64(0)
+                log_frames: sel.col_i64(1)
+                checkpointed_frames: sel.col_i64(2)
+            }
+        } else {
+            WalCheckpointResult { busy: 0, log_frames: 0, checkpointed_frames: 0 }
+        }
+    }
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let total: u64 = 0u64
+    for i in 0..lines.len() {
+        total += lines[i].len() + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_str(lines[i])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Exports the full prefixed SQLite durable store (metadata, conversations, entries,
+/// tasks, submissions, documents, revisions, memos, and outbox) as deterministic JSONL.
+pub fn SqliteDurableStore.export_jsonl(store: SqliteDurableStore) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        let lines: Vec<str> = []
+
+        let ver = read_max_schema_version(db, s)?
+        let next_id: u64 = 2u64
+        let next_seq: u64 = 0u64
+        {
+            let sel = prep_sql(db, "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            if step_stmt(sel)? == .Row {
+                next_id = sel.col_i64(0).to_u64()
+                next_seq = sel.col_i64(1).to_u64()
+            }
+        }
+        lines.push(std.json.encode(ExportRecord.Meta { schema_version: ver, next_id, next_seq }))
+
+        {
+            let sel = prep_sql(db, "SELECT record FROM ${s.conversations} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let raw = col_text(sel, 0)?
+                let rec = match try std.json.decode<marrow.cyto_core.ConversationRecord>(raw) {
+                    .Ok(v) => v
+                    .Err(e) => fail .Corruption { msg: "export conversation decode: $e" }
+                }
+                lines.push(std.json.encode(ExportRecord.Conversation { record: rec }))
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT record FROM ${s.entries} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let raw = col_text(sel, 0)?
+                let rec = match try std.json.decode<marrow.cyto_core.EntryRecord>(raw) {
+                    .Ok(v) => v
+                    .Err(e) => fail .Corruption { msg: "export entry decode: $e" }
+                }
+                lines.push(std.json.encode(ExportRecord.Entry { record: rec }))
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT record FROM ${s.tasks} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let raw = col_text(sel, 0)?
+                let rec = match try std.json.decode<marrow.cyto_core.TaskRecord>(raw) {
+                    .Ok(v) => v
+                    .Err(e) => fail .Corruption { msg: "export task decode: $e" }
+                }
+                lines.push(std.json.encode(ExportRecord.Task { record: rec }))
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT record FROM ${s.submissions} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let raw = col_text(sel, 0)?
+                let rec = match try std.json.decode<marrow.cyto_core.SubmissionRecord>(raw) {
+                    .Ok(v) => v
+                    .Err(e) => fail .Corruption { msg: "export submission decode: $e" }
+                }
+                lines.push(std.json.encode(ExportRecord.Submission { record: rec }))
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT kind, key_value, record FROM ${s.documents} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let kind = col_text(sel, 0)?
+                let key_val = col_text(sel, 1)?
+                let raw = col_text(sel, 2)?
+                if kind == MEMO_DOC_KIND {
+                    lines.push(std.json.encode(ExportRecord.Memo { full_key: key_val, value_json: raw }))
+                } else {
+                    let rec = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw) {
+                        .Ok(v) => v
+                        .Err(e) => fail .Corruption { msg: "export document decode: $e" }
+                    }
+                    lines.push(std.json.encode(ExportRecord.Document { record: rec }))
+                }
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT document_id, seq, kind, version, content FROM ${s.document_revisions} ORDER BY document_id ASC, seq ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let rkind = col_text(sel, 2)?
+                let rev = marrow.cyto_core.DocumentRevision {
+                    document_id: marrow.cyto_core.DocumentId.new(sel.col_i64(0).to_u64())
+                    seq: marrow.cyto_core.CommitSeq.new(sel.col_i64(1).to_u64())
+                    is_delta: rkind == "delta"
+                    version: sel.col_i64(3).to_u32()
+                    content_json: col_text(sel, 4)?
+                }
+                lines.push(std.json.encode(ExportRecord.DocumentRevision { rev }))
+            }
+        }
+
+        {
+            let sel = prep_sql(db, "SELECT id, kind, conversation_id, payload, created_at_ms, delivered_at_ms FROM ${s.durable_outbox} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let kind_str = col_text(sel, 1)?
+                // Check if delivered_at_ms is non-null by reading via a separate query or SQLite NULL check.
+                let oid = marrow.cyto_core.OutboxId.new(sel.col_i64(0).to_u64())
+                let cid = marrow.cyto_core.ConversationId.new(sel.col_i64(2).to_u64())
+                let payload = col_text(sel, 3)?
+                let created = sel.col_i64(4)
+                let deliv_raw = sel.col_i64(5)
+                let delivered: Option<i64> = if deliv_raw > 0 { .Some(deliv_raw) } else { .None }
+                let ev = marrow.cyto_core.OutboxEvent {
+                    id: oid
+                    kind: parse_outbox_kind(kind_str)
+                    conversation_id: cid
+                    payload_json: payload
+                    created_at_ms: created
+                    delivered_at_ms: delivered
+                }
+                lines.push(std.json.encode(ExportRecord.Outbox { event: ev }))
+            }
+        }
+
+        join_lines(lines)
+    }
+}
+
+/// Imports a JSONL archive atomically into a `SqliteDurableStore` under fence ownership.
+/// Validates all lines before mutating SQLite, rebuilds wake/signal indexes mechanically,
+/// preserves head entries & retired documents & revision history, and raises `next_id`
+/// strictly above every imported ID so future allocations never collide.
+pub fn SqliteDurableStore.import_jsonl(
+    store: SqliteDurableStore,
+    jsonl: str,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> ImportReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let records: Vec<ExportRecord> = []
+    let raw_lines = jsonl.split("\n")
+    for i in 0..raw_lines.len() {
+        let trimmed = raw_lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let rec = match try std.json.decode<ExportRecord>(trimmed) {
+            .Ok(r) => r
+            .Err(e) => fail .Corruption { msg: "import jsonl line $i decode failed: $e" }
+        }
+        records.push(move rec)
+    }
+
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+
+        exec_sql(db, "BEGIN IMMEDIATE;")?
+        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
+        errdefer db.rollback()
+
+        let cur_next_id: u64 = 2u64
+        let cur_seq: u64 = 0u64
+        {
+            let sel = prep_sql(db, "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            if step_stmt(sel)? == .Row {
+                cur_next_id = sel.col_i64(0).to_u64()
+                cur_seq = sel.col_i64(1).to_u64()
+            }
+        }
+
+        let max_id: u64 = 0u64
+        let max_seq: u64 = cur_seq
+        let imported_next_id: u64 = cur_next_id
+        for i in 0..records.len() {
+            match records[i].clone() {
+                .Meta { next_id, .. } => if next_id > imported_next_id { imported_next_id = next_id }
+                .Conversation { record } => if record.id.raw > max_id { max_id = record.id.raw }
+                .Entry { record } => if record.id.raw > max_id { max_id = record.id.raw }
+                .Task { record } => if record.id.raw > max_id { max_id = record.id.raw }
+                .Submission { record } => if record.id.raw > max_id { max_id = record.id.raw }
+                .Document { record } => if record.id.raw > max_id { max_id = record.id.raw }
+                .DocumentRevision { rev } => if rev.document_id.raw > max_id { max_id = rev.document_id.raw }
+                .Memo { .. } => ()
+                .Outbox { event } => if event.id.raw > max_id { max_id = event.id.raw }
+            }
+        }
+        let conv_cnt: u64 = 0u64
+        let entry_cnt: u64 = 0u64
+        let task_cnt: u64 = 0u64
+        let sub_cnt: u64 = 0u64
+        let doc_cnt: u64 = 0u64
+        let rev_cnt: u64 = 0u64
+        let memo_cnt: u64 = 0u64
+        let outbox_cnt: u64 = 0u64
+        let memo_alloc: u64 = if max_id + 1u64 > cur_next_id { max_id + 1u64 } else { cur_next_id }
+
+        for i in 0..records.len() {
+            match records[i].clone() {
+                .Meta { schema_version, next_id, next_seq } => {
+                    if schema_version > CURRENT_SCHEMA_VERSION {
+                        fail .Corruption { msg: "import archive schema version $schema_version exceeds supported $CURRENT_SCHEMA_VERSION" }
+                    }
+                    if next_id > imported_next_id { imported_next_id = next_id }
+                    if next_seq > max_seq { max_seq = next_seq }
+                }
+                .Conversation { record } => {
+                    let cid = record.id.raw
+                    if cid > max_id { max_id = cid }
+                    register_record_id(db, s, cid.to_i64(), "conversation")?
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.conversations} (id, owner_conversation_id, owner_task_id, run_epoch, record) VALUES (?1, ?2, ?3, ?4, ?5);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, cid.to_i64())?
+                    match record.owner_conversation_id {
+                        .Some(oc) => bind_i64(ins, 2, oc.raw.to_i64())?
+                        .None => bind_null(ins, 2)?
+                    }
+                    match record.owner_task_id {
+                        .Some(ot) => bind_i64(ins, 3, ot.raw.to_i64())?
+                        .None => bind_null(ins, 3)?
+                    }
+                    bind_i64(ins, 4, record.run_epoch.raw.to_i64())?
+                    bind_text(ins, 5, std.json.encode(record))?
+                    let _ = step_stmt(ins)?
+                    conv_cnt += 1u64
+                }
+                .Entry { record } => {
+                    let eid = record.id.raw
+                    if eid > max_id { max_id = eid }
+                    if record.commit_seq.raw > max_seq { max_seq = record.commit_seq.raw }
+                    register_record_id(db, s, eid.to_i64(), "entry")?
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.entries} (id, conversation_id, head, commit_seq, record) VALUES (?1, ?2, ?3, ?4, ?5);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, eid.to_i64())?
+                    bind_i64(ins, 2, record.conversation_id.raw.to_i64())?
+                    if record.is_head { bind_i64(ins, 3, 1)? } else { bind_null(ins, 3)? }
+                    bind_i64(ins, 4, record.commit_seq.raw.to_i64())?
+                    bind_text(ins, 5, std.json.encode(record))?
+                    let _ = step_stmt(ins)?
+                    entry_cnt += 1u64
+                }
+                .Task { record } => {
+                    let tid = record.id.raw
+                    let cid = record.conversation_id.raw
+                    if tid > max_id { max_id = tid }
+                    register_record_id(db, s, tid.to_i64(), "task")?
+                    {
+                        let ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.tasks} (id, conversation_id, parent_task_id, kind, status, abort_requested, background, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                        bind_i64(ins, 1, tid.to_i64())?
+                        bind_i64(ins, 2, cid.to_i64())?
+                        match record.parent_task_id {
+                            .Some(pt) => bind_i64(ins, 3, pt.raw.to_i64())?
+                            .None => bind_null(ins, 3)?
+                        }
+                        bind_text(ins, 4, record.kind.kind_name())?
+                        bind_text(ins, 5, record.state.status_str())?
+                        bind_i64(ins, 6, if record.abort_requested { 1 } else { 0 })?
+                        bind_i64(ins, 7, if record.background { 1 } else { 0 })?
+                        bind_text(ins, 8, std.json.encode(record))?
+                        let _ = step_stmt(ins)?
+                    }
+                    if record.state.wake_at_ms() is .Some(wake_at_ms) {
+                        let w_ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.durable_wakes} (wake_at_ms, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move w_ins)
+                        bind_i64(w_ins, 1, wake_at_ms)?
+                        bind_i64(w_ins, 2, tid.to_i64())?
+                        bind_i64(w_ins, 3, cid.to_i64())?
+                        let _ = step_stmt(w_ins)?
+                    }
+                    if record.state.signal_key() is .Some(signal_key) {
+                        let s_ins = prep_sql(
+                            db,
+                            "INSERT OR REPLACE INTO ${s.durable_signal_waits} (signal_key, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                        )?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move s_ins)
+                        bind_text(s_ins, 1, signal_key)?
+                        bind_i64(s_ins, 2, tid.to_i64())?
+                        bind_i64(s_ins, 3, cid.to_i64())?
+                        let _ = step_stmt(s_ins)?
+                    }
+                    task_cnt += 1u64
+                }
+                .Submission { record } => {
+                    let sid = record.id.raw
+                    if sid > max_id { max_id = sid }
+                    register_record_id(db, s, sid.to_i64(), "submission")?
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.submissions} (id, conversation_id, request_id, run_epoch, status, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, sid.to_i64())?
+                    bind_i64(ins, 2, record.conversation_id.raw.to_i64())?
+                    match record.request_id {
+                        .Some(rid) => bind_text(ins, 3, rid)?
+                        .None => bind_null(ins, 3)?
+                    }
+                    bind_i64(ins, 4, record.run_epoch.raw.to_i64())?
+                    bind_text(ins, 5, record.status.status_str())?
+                    bind_text(ins, 6, std.json.encode(record))?
+                    let _ = step_stmt(ins)?
+                    sub_cnt += 1u64
+                }
+                .Document { record } => {
+                    let did = record.id.raw
+                    if did > max_id { max_id = did }
+                    if record.created_at.raw > max_seq { max_seq = record.created_at.raw }
+                    if record.retired_at is .Some(rseq) {
+                        if rseq.raw > max_seq { max_seq = rseq.raw }
+                    }
+                    register_record_id(db, s, did.to_i64(), "document")?
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, did.to_i64())?
+                    bind_text(ins, 2, record.kind)?
+                    bind_i64(ins, 3, if record.family { 1 } else { 0 })?
+                    bind_text(ins, 4, record.key)?
+                    bind_text(ins, 5, record.scope.kind_str())?
+                    bind_i64(ins, 6, record.scope.owner_id_u64().to_i64())?
+                    bind_i64(ins, 7, record.created_at.raw.to_i64())?
+                    match record.retired_at {
+                        .Some(rseq) => bind_i64(ins, 8, rseq.raw.to_i64())?
+                        .None => bind_null(ins, 8)?
+                    }
+                    bind_text(ins, 9, std.json.encode(record))?
+                    let _ = step_stmt(ins)?
+                    doc_cnt += 1u64
+                }
+                .DocumentRevision { rev } => {
+                    if rev.document_id.raw > max_id { max_id = rev.document_id.raw }
+                    if rev.seq.raw > max_seq { max_seq = rev.seq.raw }
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.document_revisions} (document_id, seq, kind, version, content) VALUES (?1, ?2, ?3, ?4, ?5);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, rev.document_id.raw.to_i64())?
+                    bind_i64(ins, 2, rev.seq.raw.to_i64())?
+                    bind_text(ins, 3, if rev.is_delta { "delta" } else { "base" })?
+                    bind_i64(ins, 4, rev.version.to_i64())?
+                    bind_text(ins, 5, rev.content_json)?
+                    let _ = step_stmt(ins)?
+                    rev_cnt += 1u64
+                }
+                .Memo { full_key, value_json } => {
+                    let existing_id: Option<i64> = .None
+                    {
+                        let sel = prep_sql(db, "SELECT id FROM ${s.documents} WHERE kind = ?1 AND key_value = ?2;")?
+                        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+                        bind_text(sel, 1, MEMO_DOC_KIND)?
+                        bind_text(sel, 2, full_key)?
+                        if step_stmt(sel)? == .Row {
+                            existing_id = .Some(sel.col_i64(0))
+                        }
+                    }
+                    match existing_id {
+                        .Some(mid) => {
+                            let upd = prep_sql(db, "UPDATE ${s.documents} SET record = ?1 WHERE id = ?2;")?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                            bind_text(upd, 1, value_json)?
+                            bind_i64(upd, 2, mid)?
+                            let _ = step_stmt(upd)?
+                        }
+                        .None => {
+                            if memo_alloc <= max_id { memo_alloc = max_id + 1u64 }
+                            let mid = memo_alloc
+                            memo_alloc += 1u64
+                            if mid > max_id { max_id = mid }
+                            register_record_id(db, s, mid.to_i64(), "document")?
+                            let ins = prep_sql(
+                                db,
+                                "INSERT INTO ${s.documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?1, ?2, 1, ?3, 'session', 0, ?4, NULL, ?5);"
+                            )?
+                            defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                            bind_i64(ins, 1, mid.to_i64())?
+                            bind_text(ins, 2, MEMO_DOC_KIND)?
+                            bind_text(ins, 3, full_key)?
+                            bind_i64(ins, 4, max_seq.to_i64())?
+                            bind_text(ins, 5, value_json)?
+                            let _ = step_stmt(ins)?
+                        }
+                    }
+                    memo_cnt += 1u64
+                }
+                .Outbox { event } => {
+                    let oid = event.id.raw
+                    if oid > max_id { max_id = oid }
+                    register_record_id(db, s, oid.to_i64(), "outbox")?
+                    let ins = prep_sql(
+                        db,
+                        "INSERT OR REPLACE INTO ${s.durable_outbox} (id, kind, conversation_id, payload, created_at_ms, delivered_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                    )?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                    bind_i64(ins, 1, oid.to_i64())?
+                    bind_text(ins, 2, event.kind.kind_str())?
+                    bind_i64(ins, 3, event.conversation_id.raw.to_i64())?
+                    bind_text(ins, 4, event.payload_json)?
+                    bind_i64(ins, 5, event.created_at_ms)?
+                    match event.delivered_at_ms {
+                        .Some(d) => bind_i64(ins, 6, d)?
+                        .None => bind_null(ins, 6)?
+                    }
+                    let _ = step_stmt(ins)?
+                    outbox_cnt += 1u64
+                }
+            }
+        }
+
+        let final_next_id = imported_next_id
+        if max_id + 1u64 > final_next_id {
+            final_next_id = max_id + 1u64
+        }
+        {
+            let upd = prep_sql(db, "UPDATE ${s.durable_metadata} SET next_id = ?1, next_seq = ?2 WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+            bind_i64(upd, 1, final_next_id.to_i64())?
+            bind_i64(upd, 2, max_seq.to_i64())?
+            let _ = step_stmt(upd)?
+        }
+
+        exec_sql(db, "COMMIT;")?
+        ImportReport {
+            conversations: conv_cnt
+            entries: entry_cnt
+            tasks: task_cnt
+            submissions: sub_cnt
+            documents: doc_cnt
+            document_revisions: rev_cnt
+            memos: memo_cnt
+            outbox: outbox_cnt
+            max_id_seen: max_id
+            final_next_id
+            final_seq: marrow.cyto_core.CommitSeq.new(max_seq)
+        }
+    }
+}

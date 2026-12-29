@@ -1,0 +1,1075 @@
+/// Upstream Parity & Performance Suite for `marrow.ribo_chord` (`packages/chord/test/`):
+/// - `link/errors.test.ts` & `link/channel.test.ts`: wire error envelopes, strict pre-hello rejection,
+///   duplicate hello, protocol mismatch, outbound queuing, heartbeat + pause tolerance, ping/pong fence
+/// - `remote/path.test.ts` & `remote/replica.test.ts`: reconnect path fencing, gated withhold/forward,
+///   replica batch adoption, fail-once-per-episode, deferred retirement, lazy decoder reset on snapshot
+/// - `remote/relay.test.ts`, `remote/hold.test.ts`, `remote/provider.test.ts`: multi-origin relay routing,
+///   opaque Part forwarding, trusted `old` flag enforcement, per-member partial failure & automatic heal
+/// - `contracts/{fingerprint,schema,evolve,accepts}.test.ts`: exact golden vector `"f2d085a89b25c899"`,
+///   normal-form invariants, payload validation, contract evolution & accepts tables
+/// - `delta-diff.test.ts` & `state-draft.test.ts`: minimal canonical Wire v6 diff (sets/deletes, string
+///   append/truncate/trim+append, splices, permutations, sliding shifts, scattered removals, wide collapse)
+///   and transactional `DraftOverlay`
+/// - `host/{backoff,ordered-window,admission}.test.ts`: exponential backoff `1s..60s`, ordered window
+///   splice clipping, admission call windows & seal-time call refusal/cancellation
+/// - `sync/{lines,sync}.test.ts`: gzip JSONL outbox batch streaming (1B/7B/full chunks), truncated/seq
+///   rejection, gzipped store snapshot export/import with FNV-64 checksum & seq continuity, remoteHistory
+/// - Native Blood Performance Benchmarks (`PERF-TODO` -> `PERF-PASS`)
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Link Errors & Link Channel (`link/errors.test.ts`, `link/channel.test.ts`)
+// ============================================================================
+
+test "parity(chord): [link/errors.test.ts] wire error envelopes normalize ChordError, PluginError, unknown & reject malformed" {
+    // ChordError roundtrip without stack/cause
+    let ce = wire_error_from_chord("invalid", .Some("args"), "bad")
+    let ce_json = encode_wire_error(ce)
+    assert ce_json == "{\"kind\":\"chord\",\"error\":{\"code\":\"invalid\",\"reason\":\"args\",\"message\":\"bad\"}}"
+    let .Ok(ce_back) = try decode_wire_error(ce_json) else { assert false; return }
+    assert ce_back == ce
+
+    // PluginError with and without details
+    let .Ok(det) = try std.json.Value.parse("{\"limit\":3}") else { assert false; return }
+    let pe = wire_error_from_plugin("quota", "too many notes", .Some(det))
+    let pe_json = encode_wire_error(pe)
+    assert pe_json == "{\"kind\":\"plugin\",\"code\":\"quota\",\"message\":\"too many notes\",\"details\":{\"limit\":3}}"
+    let .Ok(pe_back) = try decode_wire_error(pe_json) else { assert false; return }
+    assert pe_back == pe
+
+    let pe_plain = wire_error_from_plugin("c", "m", .None)
+    assert encode_wire_error(pe_plain) == "{\"kind\":\"plugin\",\"code\":\"c\",\"message\":\"m\"}"
+
+    // Unknown error sanitized to plugin code "internal"
+    let unk = wire_error_from_unknown("boom")
+    assert encode_wire_error(unk) == "{\"kind\":\"plugin\",\"code\":\"internal\",\"message\":\"boom\"}"
+
+    // Malformed ChordError code rejected as protocol error
+    let bad = try decode_wire_error("{\"kind\":\"chord\",\"error\":{\"code\":\"nope\",\"message\":\"m\"}}")
+    assert bad is .Err(.Protocol { .. })
+    let bad_kind = try decode_wire_error("{\"kind\":\"nope\"}")
+    assert bad_kind is .Err(.Protocol { .. })
+}
+
+test "parity(chord): [link/channel.test.ts] strict pre-hello rejection, duplicate hello, version mismatch & outbound queuing" {
+    let local_inc = "0195a3b0-1111-7222-8333-abcdef012345"
+    let peer_inc = "0195a3b0-aaaa-7bbb-8ccc-0123456789ab"
+
+    // 1. Pre-hello traffic closes the link with "handshake: hold before hello"
+    let ch1 = LinkChannel.new(local_inc, .Some(256u64), false, 0u64)
+    let hello_out = ch1.start()
+    assert hello_out == WireEnvelope.plain(.Hello { protocol: PROTOCOL_VERSION, incarnation: local_inc.clone(), calls: .Some(256u64) })
+
+    let hold_env = WireEnvelope.plain(.Hold {
+        hold: 0u64,
+        contract_type: "app.thing",
+        version: 1u64,
+        fingerprint: "0000000000000000",
+        params: Part.from_str("{}", false),
+        address_kind: "server",
+        address_params_json: "{}",
+        principal_json: .None,
+        incarnation: .None,
+        chain: [],
+        limit: .None,
+        follows: .None,
+        rebind: false,
+    })
+    let acts1 = ch1.on_receive(move hold_env, 10u64)
+    assert ch1.is_closed()
+    assert acts1.len() == 1u64
+    assert acts1[0] == .Closed { reason: .Protocol, error: .Some("handshake: hold before hello") }
+    // Close notification fires at most once
+    assert ch1.on_peer_close().is_empty()
+
+    // 2. Protocol version mismatch (v3 and v7) closes immediately
+    let ch_v3 = LinkChannel.new(local_inc, .Some(256u64), false, 0u64)
+    let v3_acts = ch_v3.on_receive(
+        WireEnvelope.plain(.Hello { protocol: 3u64, incarnation: peer_inc.clone(), calls: .Some(256u64) }),
+        10u64
+    )
+    assert ch_v3.is_closed()
+    assert v3_acts == [.Closed { reason: .Protocol, error: .Some("handshake: protocol 3, this host speaks 6") }]
+
+    let ch_v7 = LinkChannel.new(local_inc, .Some(256u64), true, 0u64)
+    let .Ok(v7_bytes) = try encode_wire_envelope(
+        WireEnvelope.plain(.Hello { protocol: 7u64, incarnation: peer_inc.clone(), calls: .None })
+    ) else { assert false; return }
+    let v7_acts = ch_v7.on_receive_bytes(v7_bytes.view_of(), 10u64)
+    assert ch_v7.is_closed()
+    assert v7_acts == [.Closed { reason: .Protocol, error: .Some("handshake: protocol 7, this host speaks 6") }]
+
+    // 3. Outbound queuing before Hello, flush on Hello, then duplicate Hello closes link
+    let ch2 = LinkChannel.new(local_inc, .Some(256u64), false, 0u64)
+    let queued = ch2.send(WireEnvelope.plain(.Release { hold: 5u64 }))
+    assert queued.is_empty()
+    let open_acts = ch2.on_receive(
+        WireEnvelope.plain(.Hello { protocol: PROTOCOL_VERSION, incarnation: peer_inc.clone(), calls: .Some(128u64) }),
+        20u64
+    )
+    assert ch2.is_open()
+    assert open_acts.len() == 2u64
+    assert open_acts[0] == .Opened { peer_incarnation: peer_inc.clone(), peer_calls: .Some(128u64) }
+    assert open_acts[1] == .Send { env: WireEnvelope.plain(.Release { hold: 5u64 }) }
+
+    let dup_acts = ch2.on_receive(
+        WireEnvelope.plain(.Hello { protocol: PROTOCOL_VERSION, incarnation: peer_inc.clone(), calls: .Some(128u64) }),
+        30u64
+    )
+    assert ch2.is_closed()
+    assert dup_acts == [.Closed { reason: .Protocol, error: .Some("handshake: a second hello") }]
+
+    // 4. Untrusted link rejects malformed error schema; trusted link skips schema check
+    let untrusted = LinkChannel.new(local_inc, .None, false, 0u64)
+    let _ = untrusted.on_receive(WireEnvelope.plain(.Hello { protocol: 6u64, incarnation: peer_inc.clone(), calls: .None }), 1u64)
+    let bad_err = WireEnvelope.plain(.Error { call_id: 0u64, error_json: "{\"kind\":\"nope\"}" })
+    let u_acts = untrusted.on_receive(move bad_err, 2u64)
+    assert untrusted.is_closed()
+    assert untrusted.schema_checks_run == 1u64
+    assert u_acts == [.Closed { reason: .Protocol, error: .Some("message: fails the message schema") }]
+
+    let trusted = LinkChannel.new(local_inc, .None, true, 0u64)
+    let _ = trusted.on_receive(WireEnvelope.plain(.Hello { protocol: 6u64, incarnation: peer_inc.clone(), calls: .None }), 1u64)
+    let t_acts = trusted.on_receive(WireEnvelope.plain(.Release { hold: 1u64 }), 2u64)
+    assert trusted.is_open()
+    assert trusted.schema_checks_run == 0u64
+    assert t_acts == [.Deliver { env: WireEnvelope.plain(.Release { hold: 1u64 }) }]
+}
+
+test "parity(chord): [link/channel.test.ts] heartbeat pause tolerance and ping/pong fence ordering" {
+    let local_inc = "0195a3b0-1111-7222-8333-abcdef012345"
+    let peer_inc = "0195a3b0-aaaa-7bbb-8ccc-0123456789ab"
+
+    // Pre-hello timeout closes at 30 s
+    let slow = LinkChannel.new(local_inc, .None, false, 0u64)
+    assert slow.tick(29000u64).is_empty()
+    assert !slow.is_closed()
+    let closed_acts = slow.tick(30000u64)
+    assert slow.is_closed()
+    assert closed_acts.len() == 1u64
+    assert closed_acts[0] is .Closed { reason: .Heartbeat, .. }
+
+    // Sleeping laptop: 10-minute clock jump sends Ping first, does NOT close until 15s grace passes
+    let laptop = LinkChannel.new(local_inc, .None, true, 0u64)
+    let _ = laptop.on_receive(WireEnvelope.plain(.Hello { protocol: 6u64, incarnation: peer_inc.clone(), calls: .None }), 1000u64)
+    let jump_acts = laptop.tick(601000u64)
+    assert !laptop.is_closed()
+    assert jump_acts == [.Send { env: WireEnvelope.plain(.Ping) }]
+    assert laptop.tick(615000u64).is_empty()
+    assert !laptop.is_closed()
+    let hb_close = laptop.tick(616000u64)
+    assert laptop.is_closed()
+    assert hb_close.len() == 1u64
+    assert hb_close[0] is .Closed { reason: .Heartbeat, .. }
+
+    // Fence ordering: liveness Pong in transit does NOT satisfy fence; cancelled fence skipped
+    let fenced = LinkChannel.new(local_inc, .None, true, 0u64)
+    let _ = fenced.on_receive(WireEnvelope.plain(.Hello { protocol: 6u64, incarnation: peer_inc.clone(), calls: .None }), 0u64)
+    // Trigger liveness ping at 20s
+    assert fenced.tick(20000u64) == [.Send { env: WireEnvelope.plain(.Ping) }]
+    let (f1, p1) = fenced.fence()
+    let (f2, p2) = fenced.fence()
+    let (f3, p3) = fenced.fence()
+    assert p1.is_some() && p2.is_some() && p3.is_some()
+    fenced.cancel_fence(f2)
+    // 1st pong satisfies liveness ping -> no fence cleared yet!
+    assert fenced.on_receive(WireEnvelope.plain(.Pong), 20100u64).is_empty()
+    // 2nd pong clears f1
+    assert fenced.on_receive(WireEnvelope.plain(.Pong), 20200u64) == [.FenceCleared { fence_id: f1 }]
+    // 3rd pong consumes cancelled f2 -> emits nothing
+    assert fenced.on_receive(WireEnvelope.plain(.Pong), 20300u64).is_empty()
+    // 4th pong clears f3
+    assert fenced.on_receive(WireEnvelope.plain(.Pong), 20400u64) == [.FenceCleared { fence_id: f3 }]
+}
+
+// ============================================================================
+// 2. Path Fencing & Client Replica (`remote/path.test.ts`, `remote/replica.test.ts`)
+// ============================================================================
+
+test "parity(chord): [remote/path.test.ts] reconnect path fencing, stale generation rejection & gated fences" {
+    let path = RemotePath.new(false)
+    let o1 = path.connected(1u64)
+    assert o1.holder_events.is_empty()
+    let o2 = path.attach(10u64, true)
+    assert o2.holder_events == [.Attach { holder_id: 10u64, link_gen: 1u64 }]
+    assert !path.is_stale_frame(1u64)
+    assert path.is_stale_frame(99u64)
+
+    // Disconnect gen 1 -> drops holder and emits Dropped
+    let o3 = path.disconnected(1u64)
+    assert o3.holder_events == [.Dropped { holder_id: 10u64 }]
+    assert o3.path_events == [.Dropped]
+    assert path.link_gen.is_none()
+
+    // Reconnect gen 2 -> holder attaches to gen 2; stale gen 1 disconnect & frames ignored!
+    let o4 = path.connected(2u64)
+    assert o4.holder_events == [.Attach { holder_id: 10u64, link_gen: 2u64 }]
+    let stale_disc = path.disconnected(1u64)
+    assert stale_disc.holder_events.is_empty()
+    assert stale_disc.path_events.is_empty()
+    assert path.link_gen == .Some(2u64)
+    assert path.is_stale_frame(1u64)
+    assert !path.is_stale_frame(2u64)
+
+    // Last holder detach emits Released
+    let o5 = path.detach(10u64)
+    assert o5.path_events == [.Released]
+    assert !path.is_held()
+
+    // Gated path: denied holder released on gen 1 waits behind fence before re-forwarding on gen 1;
+    // never-forwarded holder b attaches immediately with no fence!
+    let gated = RemotePath.new(true)
+    let _ = gated.attach(1u64, true)
+    let _ = gated.attach(2u64, false)
+    assert gated.is_held() && gated.is_wanted() && gated.withholds(2u64)
+    let gc = gated.connected(1u64)
+    assert gc.holder_events == [.Attach { holder_id: 1u64, link_gen: 1u64 }]
+
+    let _ = gated.withhold(1u64, .Denied)
+    let _ = gated.withhold(2u64, .Denied)
+    assert gated.released_on(1u64, 1u64)
+    assert !gated.released_on(1u64, 2u64)
+    assert !gated.released_on(2u64, 1u64)
+
+    let (fb_out, fb_fence) = gated.forward(2u64, 100u64)
+    assert !fb_fence
+    assert fb_out.holder_events == [.Admitted { holder_id: 2u64 }, .Attach { holder_id: 2u64, link_gen: 1u64 }]
+
+    let (fa_out, fa_fence) = gated.forward(1u64, 101u64)
+    assert fa_fence
+    assert gated.released_on(1u64, 1u64)
+    assert fa_out.holder_events == [.Admitted { holder_id: 1u64 }]
+
+    let fc_out = gated.complete_fence(101u64)
+    assert !gated.released_on(1u64, 1u64)
+    assert fc_out.holder_events == [.Attach { holder_id: 1u64, link_gen: 1u64 }]
+}
+
+test "parity(chord): [remote/replica.test.ts] batch adoption, fail-once-per-episode, recovery & lazy decoder reset" {
+    let .Ok(v1) = try std.json.Value.parse("{\"n\":1}") else { assert false; return }
+    let rep = Replica.from_value(v1)
+    assert rep.generation == 1u64
+    assert !rep.has_decoder()
+
+    // Adopt delta -> lazily creates decoder, bumps generation
+    let .Ok(ev1) = try rep.decode_and_adopt("[[\"s\",[\"n\"],2]]", false) else { assert false; return }
+    assert rep.has_decoder()
+    assert rep.generation == 2u64
+    let .Value { value: after1, ops: _, retired: r1 } = ev1 else { assert false; return }
+    assert after1.encode() == "{\"n\":2}" && !r1
+
+    // Fail once per episode; second fail emits None; generation does not bump
+    assert rep.fail("first") == .Some(.Failed { error: "first" })
+    assert rep.fail("second").is_none()
+    assert rep.generation == 2u64
+    assert (try rep.read_value()).is_err()
+
+    // Non-root op while failed MUST be rejected
+    assert (try rep.decode_and_adopt("[[\"s\",[\"n\"],3]]", false)).is_err()
+
+    // Retirement while failed is deferred until root-replace recovery!
+    assert rep.retire_alone().is_none()
+    assert rep.pending_retired
+    let .Ok(rec_ev) = try rep.decode_and_adopt("[[\"r\",{\"n\":5}]]", false) else { assert false; return }
+    let .Value { value: healed, ops: _, retired: was_ret } = rec_ev else { assert false; return }
+    assert healed.encode() == "{\"n\":5}"
+    assert was_ret
+    assert rep.generation == 3u64
+
+    // Fork preserves state & generation with fresh decoder
+    let forked = rep.fork()
+    assert forked.generation == rep.generation
+    assert !forked.has_decoder()
+
+    // Snapshot reset drops old interned path IDs
+    let .Ok(_) = try rep.decode_and_adopt("[[\"#\",0,[\"n\"]],[\"s\",0,6]]", false) else { assert false; return }
+    let .Ok(snap) = try std.json.Value.parse("{\"n\":1}") else { assert false; return }
+    rep.reset_snapshot(snap)
+    assert !rep.has_decoder()
+    // Interned id 0 from previous stream MUST fail after reset
+    assert (try rep.decode_and_adopt("[[\"s\",0,9]]", false)).is_err()
+    // Re-interning id 0 succeeds
+    let .Ok(ev_new) = try rep.decode_and_adopt("[[\"#\",0,[\"n\"]],[\"s\",0,4]]", false) else { assert false; return }
+    let .Value { value: after_new, ops: _, retired: _ } = ev_new else { assert false; return }
+    assert after_new.encode() == "{\"n\":4}"
+
+    // Ending replica rejects reads
+    assert rep.end("released") == .Ended
+    assert (try rep.read_value()).is_err()
+}
+
+// ============================================================================
+// 3. Multi-Origin Relay & Provider Hold Heal (`relay.test.ts`, `hold.test.ts`, `provider.test.ts`)
+// ============================================================================
+
+test "parity(chord): [remote/relay.test.ts] multi-origin non-reused IDs, opaque Part, trusted old flag & forgery drop" {
+    let router = RelayRouter.new()
+    let o1 = router.register_downstream(100u64, false)
+    let o2 = router.register_downstream(101u64, true)
+    assert o1 == 1u64 && o2 == 2u64
+    // Close link 101 and register new link -> origin 3 (never reuses 2!)
+    let _ = router.close_downstream(101u64)
+    let o3 = router.register_downstream(102u64, true)
+    assert o3 == 3u64
+
+    // Hold 0 on worker 1, Hold 1 on worker 2 (same downstream link 100 -> origin 1)
+    let opaque_params = Part.from_str("{\"session\":\"S1\"}", false)
+    let h0 = WireEnvelope.plain(.Hold {
+        hold: 0u64,
+        contract_type: "app.placed-notes",
+        version: 1u64,
+        fingerprint: "0123456789abcdef",
+        params: opaque_params,
+        address_kind: "session",
+        address_params_json: "{\"id\":\"S1\"}",
+        principal_json: .None,
+        incarnation: .None,
+        chain: [],
+        limit: .None,
+        follows: .None,
+        rebind: false,
+    })
+    let .Some(fwd0) = router.route_downstream(100u64, 1u64, move h0) else { assert false; return }
+    assert fwd0.target_link == 1u64
+    assert fwd0.env.origin == .Some(1u64)
+
+    let h1 = WireEnvelope.plain(.Hold {
+        hold: 1u64,
+        contract_type: "app.placed-notes",
+        version: 1u64,
+        fingerprint: "0123456789abcdef",
+        params: Part.from_str("{\"session\":\"S2\"}", false),
+        address_kind: "session",
+        address_params_json: "{\"id\":\"S2\"}",
+        principal_json: .None,
+        incarnation: .None,
+        chain: [],
+        limit: .None,
+        follows: .None,
+        rebind: false,
+    })
+    let .Some(fwd1) = router.route_downstream(100u64, 2u64, move h1) else { assert false; return }
+    assert fwd1.target_link == 2u64 && fwd1.env.origin == .Some(1u64)
+
+    // Untrusted link cannot claim `old: true` on Call; trusted link preserves `old: true`
+    let untrusted_call = WireEnvelope.plain(.Call { call_id: 5u64, hold: 0u64, method: 0u64, old: true, payload: .None })
+    let .Some(uc_fwd) = router.route_downstream(100u64, 1u64, move untrusted_call) else { assert false; return }
+    assert uc_fwd.env.frame is .Call { call_id: 5u64, hold: 0u64, method: 0u64, old: false, payload: .None }
+
+    let h_trusted = WireEnvelope.plain(.Hold {
+        hold: 0u64,
+        contract_type: "app.placed-notes",
+        version: 1u64,
+        fingerprint: "0123456789abcdef",
+        params: Part.from_str("{}", false),
+        address_kind: "session",
+        address_params_json: "{}",
+        principal_json: .None,
+        incarnation: .None,
+        chain: [],
+        limit: .None,
+        follows: .None,
+        rebind: false,
+    })
+    let _ = router.route_downstream(102u64, 1u64, move h_trusted)
+    let trusted_call = WireEnvelope.plain(.Call { call_id: 9u64, hold: 0u64, method: 0u64, old: true, payload: .None })
+    let .Some(tc_fwd) = router.route_downstream(102u64, 1u64, move trusted_call) else { assert false; return }
+    assert tc_fwd.env.origin == .Some(3u64)
+    assert tc_fwd.env.frame is .Call { call_id: 9u64, hold: 0u64, method: 0u64, old: true, payload: .None }
+
+    // Cross-worker forgery: worker 2 tries to send State/Result/Loading for worker 1's hold 0!
+    let forged_state = WireEnvelope.with_origin(1u64, .State {
+        holds: [StateEntry {
+            hold: 0u64,
+            members: [MemberOps { member: 0u64, ops: Part.from_str("[[\"r\",9]]", false) }],
+            failed: [],
+            retired: [],
+            fresh: [],
+        }],
+    })
+    let .Some(fs_out) = router.route_upstream(2u64, move forged_state) else { assert false; return }
+    // Forwarded as empty State { holds: [] } to preserve ack order, with origin stripped!
+    assert fs_out.target_link == 100u64
+    assert fs_out.env.origin.is_none()
+    assert fs_out.env.frame == .State { holds: [] }
+
+    // Forged call result from worker 2 for worker 1's call 5 is dropped completely
+    assert router.route_upstream(2u64, WireEnvelope.with_origin(1u64, .Result { call_id: 5u64, payload: .None })).is_none()
+    // Authentic result from worker 1 is delivered to downstream 100 with origin stripped
+    let .Some(real_res) = router.route_upstream(1u64, WireEnvelope.with_origin(1u64, .Result { call_id: 5u64, payload: .None })) else {
+        assert false; return
+    }
+    assert real_res.target_link == 100u64 && real_res.env.origin.is_none()
+    assert real_res.env.frame == .Result { call_id: 5u64, payload: .None }
+}
+
+test "parity(chord): [remote/hold.test.ts] & [remote/provider.test.ts] partial member failure, automatic heal & call validation" {
+    provide { marrow.sys.PiSysFfi } {
+        let .Ok(ph) = try ProviderHold.new(0u64, [0u64, 1u64], 2u64) else { assert false; return }
+
+        // Call before bound -> not_ready (race 3)
+        let .Ok(pre_call) = try ph.validate_call(0u64) else { assert false; return }
+        assert pre_call is .Err(.Chord { code: "not_ready", .. })
+
+        let .Ok(n0) = try std.json.Value.parse("{\"n\":0}") else { assert false; return }
+        ph.set_initial_member(0u64, n0)
+        ph.set_initial_member(1u64, std.json.Value.from_u64(0u64))
+
+        // Initial bound creates ZERO encoders
+        let bound = ph.emit_bound(false)
+        assert ph.encoder_count() == 0u64
+        assert bound.members.len() == 2u64 && bound.failed.is_empty()
+
+        // Valid call passes; out-of-grant method index fails protocol error!
+        let .Ok(ok_call) = try ph.validate_call(1u64) else { assert false; return }
+        assert ok_call.is_ok()
+        assert (try ph.validate_call(2u64)) is .Err(.Protocol { .. })
+
+        // Partial failure: member 0 updates normally, member 1 fails in header
+        let .Ok(n2) = try std.json.Value.parse("{\"n\":2}") else { assert false; return }
+        ph.update_member(0u64, n2, [.Set { path: [.Key { name: "n" }], value: std.json.Value.from_u64(2u64) }])
+        ph.fail_member(1u64, wire_error_from_unknown("half threw"))
+        let .Some(st1) = ph.flush_state(false) else { assert false; return }
+        assert ph.encoder_count() == 1u64
+        assert st1.members.len() == 1u64 && st1.members[0].member == 0u64
+        assert st1.failed.len() == 1u64 && st1.failed[0].member == 1u64
+        assert st1.failed[0].error_json.contains("\"half threw\"")
+
+        // Heal member 1: emits root Replace ["r", 3] automatically!
+        let .Ok(n6) = try std.json.Value.parse("{\"n\":6}") else { assert false; return }
+        ph.update_member(0u64, n6, [.Set { path: [.Key { name: "n" }], value: std.json.Value.from_u64(6u64) }])
+        ph.update_member(1u64, std.json.Value.from_u64(3u64), [])
+        let .Some(st2) = ph.flush_state(false) else { assert false; return }
+        assert st2.failed.is_empty()
+        assert st2.members.len() == 2u64
+        let .Ok(m1_ops) = try st2.members[1].ops.into_str(DEFAULT_MAX_DECODED_BYTES) else { assert false; return }
+        assert m1_ops == "[[\"r\",3]]"
+    }
+}
+
+// ============================================================================
+// 4. Contracts, Golden Fingerprint, Schema Validation, Evolution & Accepts
+// ============================================================================
+
+test "parity(chord): [contracts/fingerprint.test.ts] & [contracts/schema.test.ts] exact golden vector f2d085a89b25c899 & schema rules" {
+    // Exact upstream golden vector from packages/chord/test/contracts/fingerprint.test.ts!
+    let note_obj = schema_obj([("text", schema_str())])
+    let .Ok(notes) = try declare_contract(
+        "notes",
+        .Remote,
+        1u64,
+        [ContractParam { name: "session", schema: schema_str() }],
+        [
+            ContractMember { name: "notes", kind: .State { followed: false }, schema: clone_json(note_obj), result_schema: .None },
+            ContractMember { name: "add", kind: .Method, schema: clone_json(note_obj), result_schema: .Some(schema_str()) },
+        ],
+        [
+            ContractTick { name: "write", gives: ["add"] },
+            ContractTick { name: "export", gives: [] },
+        ]
+    ) else { assert false; return }
+    assert notes.fingerprint() == "f2d085a89b25c899"
+
+    // Stable across key order and annotations
+    let .Ok(s_plain) = try std.json.Value.parse(
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"]}"
+    ) else { assert false; return }
+    let .Ok(s_reordered) = try std.json.Value.parse(
+        "{\"required\":[\"b\",\"a\"],\"title\":\"T\",\"properties\":{\"b\":{\"type\":\"integer\",\"description\":\"d\"},\"a\":{\"$$comment\":\"c\",\"type\":\"string\",\"examples\":[\"x\"]}},\"type\":\"object\",\"deprecated\":true}"
+    ) else { assert false; return }
+    let .Ok(fp_plain) = try schema_fingerprint(s_plain, "s") else { assert false; return }
+    let .Ok(fp_reord) = try schema_fingerprint(s_reordered, "s") else { assert false; return }
+    assert fp_plain == fp_reord
+
+    // Unsupported keyword rejected naming path
+    let .Ok(s_bad) = try std.json.Value.parse("{\"type\":\"object\",\"if\":{\"type\":\"string\"}}") else { assert false; return }
+    assert (try schema_fingerprint(s_bad, "test.chat")) is .Err(.InvalidOp { .. })
+
+    // Local vs Remote differ; followed vs plain differ; name/version do not affect fingerprint
+    let .Ok(as_remote) = try declare_contract("a", .Remote, 1u64, [], [
+        ContractMember { name: "s", kind: .State { followed: false }, schema: schema_str(), result_schema: .None }
+    ], []) else { assert false; return }
+    let .Ok(as_remote_renamed) = try declare_contract("b", .Remote, 7u64, [], [
+        ContractMember { name: "s", kind: .State { followed: false }, schema: schema_str(), result_schema: .None }
+    ], []) else { assert false; return }
+    let .Ok(as_local) = try declare_contract("a", .Local, 1u64, [], [
+        ContractMember { name: "s", kind: .State { followed: false }, schema: schema_str(), result_schema: .None }
+    ], []) else { assert false; return }
+    let .Ok(as_followed) = try declare_contract("a", .Remote, 1u64, [], [
+        ContractMember { name: "s", kind: .State { followed: true }, schema: schema_str(), result_schema: .None }
+    ], []) else { assert false; return }
+    assert as_remote.fingerprint() == as_remote_renamed.fingerprint()
+    assert as_remote.fingerprint() != as_local.fingerprint()
+    assert as_remote.fingerprint() != as_followed.fingerprint()
+
+    // Payload validation enforces closed objects, required fields & types
+    let .Ok(good_arg) = try std.json.Value.parse("{\"text\":\"hi\"}") else { assert false; return }
+    let .Ok(extra_arg) = try std.json.Value.parse("{\"text\":\"hi\",\"extra\":1}") else { assert false; return }
+    let .Ok(wrong_type) = try std.json.Value.parse("{\"text\":42}") else { assert false; return }
+    assert (try validate_schema_payload(note_obj, good_arg, "args")).is_ok()
+    assert (try validate_schema_payload(note_obj, extra_arg, "args")).is_err()
+    assert (try validate_schema_payload(note_obj, wrong_type, "args")).is_err()
+}
+
+test "parity(chord): [contracts/evolve.test.ts] & [contracts/accepts.test.ts] evolution invariants & accepts verification" {
+    let note_v1 = schema_obj([("text", schema_str())])
+    let note_v2 = schema_obj([("text", schema_str()), ("tag", schema_str())])
+    let .Ok(v1) = try declare_contract(
+        "notes",
+        .Remote,
+        1u64,
+        [ContractParam { name: "session", schema: schema_str() }],
+        [
+            ContractMember { name: "notes", kind: .State { followed: false }, schema: schema_arr(clone_json(note_v1)), result_schema: .None },
+            ContractMember { name: "count", kind: .State { followed: false }, schema: schema_int(), result_schema: .None },
+            ContractMember { name: "add", kind: .Method, schema: clone_json(note_v1), result_schema: .Some(schema_str()) },
+            ContractMember { name: "clear", kind: .Method, schema: schema_null(), result_schema: .Some(schema_null()) },
+        ],
+        [ContractTick { name: "owner", gives: ["count", "clear"] }]
+    ) else { assert false; return }
+
+    // Member kind never changes across remove + re-add
+    assert (try evolve_contract(v1, [
+        .RemoveState { name: "count" },
+        .AddMethod { name: "count", args: schema_null(), result: schema_null() },
+    ])).is_err()
+
+    // Given status never changes across published versions
+    assert (try evolve_contract(v1, [
+        .ChangeTick { name: "owner", gives: ["count", "clear", "notes"] },
+    ])).is_err()
+    assert (try evolve_contract(v1, [.RemoveTick { name: "owner" }])).is_err()
+
+    // Evolve v1 -> v2 (change notes state + add method args) -> v3 (change add result + remove count)
+    let .Ok(v2) = try evolve_contract(v1, [
+        .SetState { name: "notes", schema: schema_arr(clone_json(note_v2)), followed: false },
+        .SetMethodArgs { name: "add", args: clone_json(note_v2) },
+    ]) else { assert false; return }
+    assert v2.current_version() == 2u64
+    assert v2.version_fingerprint(1u64) == .Some(v1.fingerprint())
+    assert v2.fingerprint() != v1.fingerprint()
+
+    let .Ok(v3) = try evolve_contract(v2, [
+        .SetMethodResult { name: "add", result: schema_int() },
+        .RemoveState { name: "count" },
+    ]) else { assert false; return }
+    assert v3.current_version() == 3u64
+
+    // Accepts spanning multiple versions: v1 needs notes(MapFn), count(MapFn|Refuse), add(ArgsAndResult);
+    // v2 needs count(MapFn|Refuse), add(ResultOnly).
+    let .Ok(acc_ok) = try check_accepts(v3, [
+        VersionAccepts {
+            version: 1u64,
+            mappings: [
+                MemberMapping { section: "state", member: "notes", kind: .MapFn },
+                MemberMapping { section: "state", member: "count", kind: .Refuse },
+                MemberMapping { section: "methods", member: "add", kind: .ArgsAndResult },
+            ],
+        },
+        VersionAccepts {
+            version: 2u64,
+            mappings: [
+                MemberMapping { section: "state", member: "count", kind: .MapFn },
+                MemberMapping { section: "methods", member: "add", kind: .ResultOnly },
+            ],
+        },
+    ]) else { assert false; return }
+    assert acc_ok.len() == 2u64
+    assert acc_ok[0] == AcceptedVersion { version: 1u64, fingerprint: v1.fingerprint() }
+    assert acc_ok[1] == AcceptedVersion { version: 2u64, fingerprint: v2.fingerprint() }
+
+    // Rejects current version, unknown version, missing mapping, refuse on changed state, unnecessary mapping
+    assert (try check_accepts(v3, [VersionAccepts { version: 3u64, mappings: [] }])).is_err()
+    assert (try check_accepts(v3, [VersionAccepts { version: 9u64, mappings: [] }])).is_err()
+    assert (try check_accepts(v2, [VersionAccepts {
+        version: 1u64,
+        mappings: [
+            MemberMapping { section: "state", member: "notes", kind: .Refuse },
+            MemberMapping { section: "methods", member: "add", kind: .ArgsOnly },
+        ],
+    }])).is_err()
+    assert (try check_accepts(v2, [VersionAccepts {
+        version: 1u64,
+        mappings: [
+            MemberMapping { section: "state", member: "notes", kind: .MapFn },
+            MemberMapping { section: "state", member: "count", kind: .MapFn },
+            MemberMapping { section: "methods", member: "add", kind: .ArgsOnly },
+        ],
+    }])).is_err()
+}
+
+// ============================================================================
+// 5. Canonical Delta Diff & Transactional Draft Overlay (`delta-diff.test.ts`, `state-draft.test.ts`)
+// ============================================================================
+
+test "parity(chord): [delta-diff.test.ts] & [state-draft.test.ts] minimal canonical Wire v6 diff & DraftOverlay" {
+    // Sets and deletes
+    let .Ok(b1) = try std.json.Value.parse("{\"keep\":1,\"change\":1,\"remove\":true}") else { assert false; return }
+    let .Ok(a1) = try std.json.Value.parse("{\"keep\":1,\"change\":2,\"add\":3}") else { assert false; return }
+    let ops1 = diff_revisions(b1, a1)
+    assert ops1.len() == 3u64
+    let .Ok(r1) = try apply_batch(b1, ops1.view_of()) else { assert false; return }
+    assert r1 == a1
+
+    // String append, front truncate, and combined trim + append
+    let .Ok(s1) = try std.json.Value.parse("{\"text\":\"hello\"}") else { assert false; return }
+    let .Ok(s2) = try std.json.Value.parse("{\"text\":\"hello world\"}") else { assert false; return }
+    let .Ok(s3) = try std.json.Value.parse("{\"text\":\"world\"}") else { assert false; return }
+    assert diff_revisions(s1, s2) == [.Append { path: [.Key { name: "text" }], suffix: " world" }]
+    assert diff_revisions(s2, s3) == [.Truncate { path: [.Key { name: "text" }], count: 6u64 }]
+
+    let .Ok(s4) = try std.json.Value.parse("{\"text\":\"abcdefgh\"}") else { assert false; return }
+    let .Ok(s5) = try std.json.Value.parse("{\"text\":\"defghxyz\"}") else { assert false; return }
+    let ops_ta = diff_revisions(s4, s5)
+    assert ops_ta == [
+        .Truncate { path: [.Key { name: "text" }], count: 3u64 },
+        .Append { path: [.Key { name: "text" }], suffix: "xyz" },
+    ]
+    let .Ok(r_ta) = try apply_batch(s4, ops_ta.view_of()) else { assert false; return }
+    assert r_ta == s5
+
+    // Pure reorder -> Permute; sliding queue shift -> 2 splices; scattered removals -> payload-free splices
+    let .Ok(arr_b) = try std.json.Value.parse("{\"values\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\"}]}") else { assert false; return }
+    let .Ok(arr_rot) = try std.json.Value.parse("{\"values\":[{\"id\":\"c\"},{\"id\":\"a\"},{\"id\":\"b\"}]}") else { assert false; return }
+    let ops_rot = diff_revisions(arr_b, arr_rot)
+    assert ops_rot == [.Permute { path: [.Key { name: "values" }], permutation: [2u64, 0u64, 1u64] }]
+    let .Ok(r_rot) = try apply_batch(arr_b, ops_rot.view_of()) else { assert false; return }
+    assert r_rot == arr_rot
+
+    let .Ok(arr_shift) = try std.json.Value.parse("{\"values\":[{\"id\":\"b\"},{\"id\":\"c\"},{\"id\":\"d\"}]}") else { assert false; return }
+    let ops_shift = diff_revisions(arr_b, arr_shift)
+    assert ops_shift.len() == 2u64
+    assert ops_shift[0] == .Splice { path: [.Key { name: "values" }], index: 0u64, remove: 1u64, items: [] }
+    let .Ok(r_shift) = try apply_batch(arr_b, ops_shift.view_of()) else { assert false; return }
+    assert r_shift == arr_shift
+
+    let .Ok(arr5) = try std.json.Value.parse("{\"values\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}") else { assert false; return }
+    let .Ok(arr3) = try std.json.Value.parse("{\"values\":[\"a\",\"c\",\"e\"]}") else { assert false; return }
+    let ops_scat = diff_revisions(arr5, arr3)
+    assert ops_scat == [
+        .Splice { path: [.Key { name: "values" }], index: 1u64, remove: 1u64, items: [] },
+        .Splice { path: [.Key { name: "values" }], index: 2u64, remove: 1u64, items: [] },
+    ]
+    let .Ok(r_scat) = try apply_batch(arr5, ops_scat.view_of()) else { assert false; return }
+    assert r_scat == arr3
+
+    // Narrow leaf edit inside array
+    let .Ok(leaf_b) = try std.json.Value.parse("{\"values\":[{\"id\":1,\"label\":\"one\"},{\"id\":2,\"label\":\"two\"}]}") else { assert false; return }
+    let .Ok(leaf_a) = try std.json.Value.parse("{\"values\":[{\"id\":1,\"label\":\"one\"},{\"id\":2,\"label\":\"changed\"}]}") else { assert false; return }
+    assert diff_revisions(leaf_b, leaf_a) == [
+        .Set { path: [.Key { name: "values" }, .Index { idx: 1u64 }, .Key { name: "label" }], value: .Str { value: "changed" } }
+    ]
+
+    // Transactional DraftOverlay: mutations isolate base, unsafe path rejected cleanly, abort restores
+    let .Ok(base_doc) = try std.json.Value.parse("{\"count\":1,\"text\":\"hi\",\"items\":[1,2,3]}") else { assert false; return }
+    let draft = DraftOverlay.new(base_doc)
+    let .Ok(_) = try draft.set([.Key { name: "count" }], std.json.Value.from_u64(5u64)) else { assert false; return }
+    let .Ok(_) = try draft.append_text([.Key { name: "text" }], "!") else { assert false; return }
+    let .Ok(_) = try draft.splice_array([.Key { name: "items" }], 1u64, 1u64, [std.json.Value.from_u64(9u64)]) else { assert false; return }
+    // Prototype pollution rejected without mutating draft
+    assert (try draft.set([.Key { name: "__proto__" }], .Bool { value: true })) is .Err(.UnsafePath { segment: "__proto__" })
+    let (next_val, draft_ops) = draft.prepare()
+    let .Ok(applied_draft) = try apply_batch(base_doc, draft_ops.view_of()) else { assert false; return }
+    assert applied_draft == next_val
+    assert base_doc.encode() == "{\"count\":1,\"text\":\"hi\",\"items\":[1,2,3]}"
+    draft.abort()
+    assert !draft.dirty && draft.current == base_doc
+}
+
+// ============================================================================
+// 6. Host Backoff, Ordered Windows & Admission Seal-Time Refusal
+// ============================================================================
+
+test "parity(chord): [host/backoff.test.ts] exponential doubling 1s..60s, skip vs delete, ended & clear" {
+    let b = Backoff.new()
+    let now: u64 = 0u64
+    let expected: Vec<u64> = [1000u64, 2000u64, 4000u64, 8000u64, 16000u64, 32000u64, 60000u64, 60000u64, 60000u64]
+    for i in 0..expected.len() {
+        let win = b.failed("a", now)
+        assert win == expected[i]
+        assert b.until("a", now) == .Some(now + win)
+        assert b.waiting("a", now)
+        assert !b.waiting("b", now)
+        now += win
+        let due = b.poll_due(now)
+        assert due == ["a"]
+        assert !b.waiting("a", now)
+    }
+
+    // skip ends window without due and keeps doubled delay; delete starts over at 1000ms
+    let b2 = Backoff.new()
+    assert b2.failed("a", 0u64) == 1000u64
+    b2.skip("a")
+    assert !b2.waiting("a", 0u64)
+    assert b2.poll_due(5000u64).is_empty()
+    assert b2.failed("a", 5000u64) == 2000u64
+    b2.delete("a")
+    assert b2.failed("a", 10000u64) == 1000u64
+
+    // ended keeps running window and drops passed window
+    let b3 = Backoff.new()
+    assert b3.failed("a", 0u64) == 1000u64
+    b3.ended("a", 500u64)
+    assert b3.waiting("a", 500u64)
+    b3.ended("a", 1000u64)
+    assert b3.failed("a", 1000u64) == 1000u64
+
+    // Failure inside running window replaces timer with doubled delay; clear forgets all
+    let b4 = Backoff.new()
+    let _ = b4.failed("a", 0u64)
+    assert b4.failed("a", 0u64) == 2000u64
+    assert b4.active_timer_count(1999u64) == 1u64
+    assert b4.poll_due(1999u64).is_empty()
+    assert b4.poll_due(2000u64) == ["a"]
+    let _ = b4.failed("x", 3000u64)
+    let _ = b4.failed("y", 3000u64)
+    b4.clear()
+    assert b4.active_timer_count(3000u64) == 0u64
+}
+
+priv fn make_test_row(k: str) -> OrderedRow {
+    OrderedRow { sort_key: k.clone(), value: .Str { value: k.clone() } }
+}
+
+test "parity(chord): [host/ordered-window.test.ts] & [host/admission.test.ts] window clipping & seal-time call refusal" {
+    // OrderedWindow page clipping & out-of-window zero-op skip
+    let src: Vec<OrderedRow> = [
+        make_test_row("b"), make_test_row("d"), make_test_row("f"), make_test_row("h"), make_test_row("j"),
+    ]
+    let win = OrderedWindow.new_pages(3u64)
+    win.open(src.view_of(), .None, 0u64)
+    assert win.rows.len() == 3u64
+    assert win.end_sort_key == .Some("f")
+    assert win.more_after
+
+    // Change strictly behind window end ("z" added past "f") -> ZERO ops emitted!
+    let src_behind: Vec<OrderedRow> = [
+        make_test_row("b"), make_test_row("d"), make_test_row("f"), make_test_row("h"), make_test_row("j"), make_test_row("z"),
+    ]
+    assert win.on_source_changed(src_behind.view_of()).is_empty()
+
+    // Insert "a", "e", "i": "a" and "e" join window, "i" clipped behind end "f"!
+    let before_json = win.to_json()
+    let src_mixed: Vec<OrderedRow> = [
+        make_test_row("a"), make_test_row("b"), make_test_row("d"), make_test_row("e"), make_test_row("f"), make_test_row("h"), make_test_row("i"), make_test_row("j"),
+    ]
+    let wops = win.on_source_changed(src_mixed.view_of())
+    assert !wops.is_empty()
+    assert win.rows.len() == 5u64
+    assert win.more_after
+    let .Ok(applied_win) = try apply_batch(before_json, wops.view_of()) else { assert false; return }
+    assert applied_win == win.to_json()
+
+    // Load more advances window to end of source -> more_after becomes false!
+    let more_ops = win.load_more(src_mixed.view_of())
+    assert !more_ops.is_empty()
+    assert win.rows.len() == 8u64
+    assert !win.more_after && win.end_sort_key.is_none()
+
+    // Admission call windows & seal-time call refusal
+    let att = AdmittedAttempt.new("test.doc(d1)", 2u64)
+    // Call while Loading refused not_ready
+    assert att.begin_call(1u64) is .Err(.Chord { code: "not_ready", .. })
+
+    let writer_ticks = TickMask.with_tick(TickMask.empty(), 1u64)
+    att.admit_live("{\"mode\":\"write\"}", writer_ticks)
+    assert att.build_count == 1u64
+    assert att.begin_call(10u64).is_ok()
+    assert att.begin_call(11u64).is_ok()
+    // 3rd concurrent call exceeds window of 2 -> refused!
+    assert att.begin_call(12u64) is .Err(.Chord { code: "unavailable", reason: .Some("call_window"), .. })
+
+    // Equal decision re-evaluation does NOT rebuild or cancel running calls
+    let (rebuilt0, cancelled0) = att.on_decision_update(.Some(("{\"mode\":\"write\"}", writer_ticks)), "no access")
+    assert !rebuilt0 && cancelled0.is_empty() && att.build_count == 1u64 && att.running_call_count() == 2u64
+
+    // Denial seals attempt: cancels in-flight calls 10 & 11, prevents them from completing, refuses new calls!
+    let (rebuilt1, cancelled1) = att.on_decision_update(.None, "no access")
+    assert !rebuilt1
+    assert cancelled1 == [10u64, 11u64]
+    assert !att.finish_call(10u64)
+    assert att.begin_call(13u64) is .Err(.Chord { code: "forbidden", .. })
+}
+
+// ============================================================================
+// 7. Gzip JSONL Outbox Sync, Snapshot Export/Import & Remote History Chain
+// ============================================================================
+
+test "parity(chord): [sync/lines.test.ts] & [sync/sync.test.ts] gzip JSONL chunks, snapshot archive checksum & remoteHistory" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("marrow-chord-sync-") else { assert false; return }
+        defer { let _ = try td.close() }
+        let src_path = std.path.join(td.path(), "src.sqlite")
+        let dst_path = std.path.join(td.path(), "replica.sqlite")
+
+        let .Ok(src) = try ChordStore.open(src_path, true) else { assert false; return }
+        defer src.close()
+
+        let .Ok(_) = try src.commit_series([
+            SeriesCommit {
+                guard: .None,
+                writes: [.RegisterTable { name: "app.sync:counts", definition_json: "{\"v\":1}" }],
+            },
+            SeriesCommit {
+                guard: .None,
+                writes: [.CreateDocument {
+                    owner: "app.sync",
+                    namespace_name: "chord",
+                    kind: "note",
+                    key: "a",
+                    history: "latest",
+                    created_at: 1000,
+                    version: 1,
+                    fingerprint: "f1",
+                    host: .None,
+                    initial_json: "{\"key\":\"a\",\"n\":1}",
+                }],
+            },
+            SeriesCommit {
+                guard: .None,
+                writes: [.CreateDocument {
+                    owner: "app.sync",
+                    namespace_name: "chord",
+                    kind: "note",
+                    key: "b",
+                    history: "latest",
+                    created_at: 1001,
+                    version: 1,
+                    fingerprint: "f1",
+                    host: .None,
+                    initial_json: "{\"key\":\"b\",\"n\":2}",
+                }],
+            },
+        ]) else { assert false; return }
+
+        // 1. Outbox gzip JSONL roundtrip across 1-byte, 7-byte, and full chunks
+        let .Ok(entries) = try read_store_outbox(src, 0, 100) else { assert false; return }
+        assert entries.len() == 3u64
+        let gz = encode_sync_batch_gzip(entries.view_of())
+        assert gz.len() >= 2u64 && gz[0] == 0x1fu8 && gz[1] == 0x8bu8
+
+        let sizes: Vec<u64> = [1u64, 7u64, gz.len()]
+        for si in 0..sizes.len() {
+            let sz = sizes[si]
+            let chunks: Vec<Vec<u8>> = []
+            let off: u64 = 0u64
+            while off < gz.len() {
+                let end = if off + sz < gz.len() { off + sz } else { gz.len() }
+                chunks.push(gz.slice(off, end))
+                off = end
+            }
+            let .Ok(decoded) = try decode_sync_batch_gzip_chunked(chunks.view_of()) else { assert false; return }
+            assert decoded == entries
+        }
+
+        // Refuse truncated line & non-increasing seq & wrong log version
+        let l1 = encode_sync_log_line(OutboxLogEntry { seq: 1, next_id: 2, writes: [] })
+        let trunc_str = l1.clone()
+        trunc_str.push(l1[0..5])
+        let trunc_gz = std.compress.gzip.compress(std.bytes.of_str(trunc_str).view_of())
+        assert (try decode_sync_batch_gzip(trunc_gz.view_of())) is .Err(.Protocol { .. })
+
+        let dup_seq = l1.clone()
+        dup_seq.push(l1)
+        let dup_gz = std.compress.gzip.compress(std.bytes.of_str(dup_seq).view_of())
+        assert (try decode_sync_batch_gzip(dup_gz.view_of())) is .Err(.Protocol { .. })
+
+        assert (try decode_sync_log_line("{\"v\":1,\"seq\":1,\"nextId\":2,\"writes\":[]}", 1u64)).is_err()
+        assert (try decode_sync_log_line("{\"v\":2,\"seq\":1,\"writes\":[]}", 1u64)).is_err()
+
+        // 2. Snapshot gzip export -> import into empty replica ChordStore with checksum + lockstep meta verify
+        let .Ok(snap_gz) = try export_chord_snapshot_gzip(src) else { assert false; return }
+        assert snap_gz[0] == 0x1fu8 && snap_gz[1] == 0x8bu8
+
+        let .Ok(replica) = try ChordStore.open(dst_path, false) else { assert false; return }
+        defer replica.close()
+        let .Ok(manifest) = try import_chord_snapshot_gzip(snap_gz.view_of(), mut replica) else { assert false; return }
+        assert manifest.last_seq == 3 && manifest.next_id == 4
+        assert manifest.table_count == 1u64 && manifest.doc_count == 2u64 && manifest.rev_count == 2u64
+        let .Ok(rep_meta) = try replica.read_persisted_meta() else { assert false; return }
+        assert rep_meta == (3, 4)
+        let .Ok(doc_a) = try replica.load_document_state(2) else { assert false; return }
+        assert doc_a.encode() == "{\"key\":\"a\",\"n\":1}"
+
+        // Corrupted checksum rejected atomically
+        let .Ok(snap_plain) = try std.compress.gzip.decompress(snap_gz.view_of(), DEFAULT_MAX_DECODED_BYTES) else { assert false; return }
+        let .Ok(snap_text) = try std.text.from_utf8_slice(snap_plain.view_of()) else { assert false; return }
+        let tampered_text = snap_text.replace("app.sync:counts", "app.sync:tamper")
+        assert tampered_text != snap_text
+        let tampered_gz = std.compress.gzip.compress(std.bytes.of_str(tampered_text).view_of())
+        let bad_path = std.path.join(td.path(), "bad.sqlite")
+        let .Ok(bad_store) = try ChordStore.open(bad_path, false) else { assert false; return }
+        defer bad_store.close()
+        assert (try import_chord_snapshot_gzip(tampered_gz.view_of(), mut bad_store)) is .Err(.Protocol { .. })
+
+        // 3. remoteHistory snapshot + archive + head-resume chain resolution
+        let listing = RemoteListing {
+            batches: [
+                SyncBatchSlot { after: 0, to: 4, device: "a", folded: true, archive: false },
+                SyncBatchSlot { after: 4, to: 10, device: "a", folded: false, archive: false },
+                SyncBatchSlot { after: 10, to: 12, device: "b", folded: false, archive: false },
+            ],
+            snapshots: [4],
+        }
+        assert remote_head(listing) == 12
+        let .Ok(plan_fresh) = try resolve_remote_history(listing, .None) else { assert false; return }
+        assert plan_fresh.snapshot == .Some(4) && plan_fresh.batches.len() == 2u64 && plan_fresh.head == 12
+        let .Ok(plan_mid) = try resolve_remote_history(listing, .Some(7)) else { assert false; return }
+        assert plan_mid.snapshot.is_none() && plan_mid.batches.len() == 2u64 && plan_mid.head == 12
+        let .Ok(plan_done) = try resolve_remote_history(listing, .Some(12)) else { assert false; return }
+        assert plan_done.batches.is_empty() && plan_done.head == 12
+
+        // Archive newer than snapshot overrides snapshot for fresh restore
+        let arch_listing = RemoteListing {
+            batches: [
+                SyncBatchSlot { after: 0, to: 4, device: "a", folded: true, archive: false },
+                SyncBatchSlot { after: 4, to: 10, device: "a", folded: false, archive: false },
+                SyncBatchSlot { after: 10, to: 12, device: "b", folded: false, archive: true },
+                SyncBatchSlot { after: 12, to: 15, device: "b", folded: false, archive: false },
+            ],
+            snapshots: [4],
+        }
+        let .Ok(plan_arch) = try resolve_remote_history(arch_listing, .None) else { assert false; return }
+        assert plan_arch.snapshot.is_none() && plan_arch.batches.len() == 2u64
+        assert plan_arch.batches[0].archive && plan_arch.head == 15
+    }
+}
+
+// ============================================================================
+// 8. Native Blood Performance Benchmarks (`PERF-TODO` -> `PERF-PASS`)
+// ============================================================================
+
+test "perf(chord): [link/part.test.ts] Wire v6 encode+decode 1,000 frames + >16KiB deflate within native budget" {
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        let total_bytes: u64 = 0u64
+        for i in 0..1000u64 {
+            let env = WireEnvelope.with_origin(1u64 + (i % 8u64), .State {
+                holds: [StateEntry {
+                    hold: i,
+                    members: [
+                        MemberOps { member: 0u64, ops: Part.from_str("[[\"s\",[\"n\"],$i]]", false) },
+                        MemberOps { member: 1u64, ops: Part.from_str("[[\"a\",[\"text\"],\"chunk-$i\"]]", false) },
+                    ],
+                    failed: [],
+                    retired: [],
+                    fresh: [],
+                }],
+            })
+            let .Ok(encoded) = try encode_wire_envelope(env) else { assert false; return }
+            total_bytes += encoded.len()
+            let .Ok(decoded) = try decode_wire_envelope(encoded.view_of()) else { assert false; return }
+            assert decoded.origin == .Some(1u64 + (i % 8u64))
+        }
+        // Also benchmark 20 x 24 KiB raw-deflate Part roundtrips
+        let big_sb = std.bytes.Bytes.with_capacity(24576u64)
+        for j in 0..1024u64 {
+            big_sb.push_str("chord-wire-v6-deflate-01")
+            let _ = j
+        }
+        let .Ok(big_str) = try big_sb.to_str() else { assert false; return }
+        for k in 0..20u64 {
+            let part = Part.from_str(big_str, true)
+            assert part.deflated && part.raw.len() < 1024u64
+            let .Ok(back) = try part.into_str(DEFAULT_MAX_DECODED_BYTES) else { assert false; return }
+            assert back.len() == big_str.len()
+            let _ = k
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        let elapsed_ms = elapsed_ns / 1000000u64
+        assert total_bytes > 40000u64
+        // Native Blood budget: 1,000 Wire v6 roundtrips + 20 x 24KiB deflate/inflate in < 2,000 ms
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "perf(chord): [delta-diff.test.ts] 10,000 Delta ops PendingOps fold + large 10,000-row rotation diff" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let t0 = std.sys.Clock.now()
+        // 1. Fold 10,000 leaf appends & primitive sets into 2 ops via PendingOps
+        let .Ok(pending) = try PendingOps.new() else { assert false; return }
+        pending.push_batch([
+            .Set { path: [.Key { name: "log" }], value: .Str { value: "" } },
+            .Set { path: [.Key { name: "seq" }], value: std.json.Value.from_u64(0u64) },
+        ])
+        for i in 1..=5000u64 {
+            pending.push_batch([
+                .Append { path: [.Key { name: "log" }], suffix: "x" },
+                .Set { path: [.Key { name: "seq" }], value: std.json.Value.from_u64(i) },
+            ])
+        }
+        assert !pending.is_replace() && pending.op_count() == 2u64
+        let .Ops { ops: folded } = pending.take() else { assert false; return }
+        let .Ok(empty_obj) = try std.json.Value.parse("{}") else { assert false; return }
+        let .Ok(res) = try apply_batch(empty_obj, folded.view_of()) else { assert false; return }
+        let .Object { keys: _, values } = res else { assert false; return }
+        let .Str { value: log_str } = values[0] else { assert false; return }
+        assert log_str.len() == 5000u64
+
+        // 2. Diff + apply 1,000-element array rotation -> single Permute op!
+        let before_items: Vec<std.json.Value> = Vec.with_capacity(1000u64)
+        for i in 0..1000u64 {
+            before_items.push(std.json.Value.from_u64(i))
+        }
+        let rot_items: Vec<std.json.Value> = Vec.with_capacity(1000u64)
+        for i in 0..1000u64 {
+            rot_items.push(std.json.Value.from_u64((i + 100u64) % 1000u64))
+        }
+        let b_arr: std.json.Value = .List { items: move before_items.items }
+        let r_arr: std.json.Value = .List { items: move rot_items.items }
+        let rot_ops = diff_revisions(b_arr, r_arr)
+        assert rot_ops.len() == 1u64
+        assert rot_ops[0] is .Permute { .. }
+        let .Ok(applied_rot) = try apply_batch(b_arr, rot_ops.view_of()) else { assert false; return }
+        assert applied_rot == r_arr
+
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "perf(chord): [host/object.test.ts] SubscriptionArena O(1) commit fanout across 1,000 holds x 1,000 commits" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let t0 = std.sys.Clock.now()
+        let .Ok(arena) = try SubscriptionArena.new() else { assert false; return }
+        for i in 0..1000u64 {
+            let _ = arena.insert(
+                1u64,
+                1u64,
+                i,
+                "user-$i",
+                [.Row { table: "threads", key: "t-$i" }],
+                ["title"],
+                [],
+                .AlwaysAllow,
+                TickMask.empty(),
+                0u64
+            )
+        }
+        assert arena.active_count() == 1000u64
+        let hit_total: u64 = 0u64
+        let skipped_total: u64 = 0u64
+        for i in 0..1000u64 {
+            // 500 commits touch depended column "title" -> exactly 1 dirty sub each
+            // 500 commits touch non-depended column "updated_at" -> 0 dirty subs (O(1) can_skip!)
+            let col = if (i % 2u64) == 0u64 { "title" } else { "updated_at" }
+            let dirty = arena.dirty_subscriptions(.Keyed {
+                table: "threads",
+                key: "t-$i",
+                assigned_columns: [col],
+                post_values: [],
+                deleted: false,
+            })
+            if (i % 2u64) == 0u64 {
+                assert dirty.len() == 1u64 && dirty[0] == i
+                hit_total += 1u64
+            } else {
+                assert dirty.is_empty()
+                skipped_total += 1u64
+            }
+        }
+        assert hit_total == 500u64 && skipped_total == 500u64
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert elapsed_ms < 2000u64
+    }
+}

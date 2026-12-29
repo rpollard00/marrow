@@ -1,0 +1,1146 @@
+/// Durable Session Layer (`marrow.cyto_runtime`):
+/// - Session documents & records (append/get/list/patch/retire/recreate)
+/// - Deterministic atomic session forking (independent branch lineage, as-of vs current doc copies)
+/// - Document cache retention with watch-pinning & eviction/reload
+/// - Conversation tail slicing (bounded tails & marker-anchored tails)
+/// - Strict post-commit observer/watch notifications with event folding & idempotent detach.
+namespace marrow.cyto_runtime
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WatchId {
+    pub raw: u64
+}
+
+pub fn WatchId.new(raw: u64) -> WatchId { WatchId { raw } }
+
+@derive(Copy, Eq, Show)
+pub enum ForkDocMode {
+    AsOfForkPoint
+    Current
+    None
+}
+
+@derive(Eq, Show)
+pub struct ForkOptions {
+    pub source_conversation_id: marrow.cyto_core.ConversationId
+    pub fork_at_entry_id: Option<marrow.cyto_core.RecordId>
+    pub fork_at_seq: Option<marrow.cyto_core.CommitSeq>
+    pub doc_mode: ForkDocMode
+    pub meta_json: str
+}
+
+@derive(Eq, Show)
+pub struct ForkResult {
+    pub fork_conversation_id: marrow.cyto_core.ConversationId
+    pub source_conversation_id: marrow.cyto_core.ConversationId
+    pub fork_point_entry_id: Option<marrow.cyto_core.RecordId>
+    pub fork_point_seq: marrow.cyto_core.CommitSeq
+    pub copied_entries: u64
+    pub copied_documents: u64
+    pub entry_id_map: Map<marrow.cyto_core.RecordId, marrow.cyto_core.RecordId>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RetentionPolicy {
+    pub ttl_ms: i64
+    pub max_cached_docs: u64
+}
+
+pub fn RetentionPolicy.default() -> RetentionPolicy {
+    RetentionPolicy {
+        ttl_ms: 60_000
+        max_cached_docs: 256u64
+    }
+}
+
+@derive(Eq, Show)
+pub enum WatchFilter {
+    All
+    Conversation { conversation_id: marrow.cyto_core.ConversationId }
+    DocumentId { doc_id: marrow.cyto_core.DocumentId }
+    DocumentAddress { kind: str, scope: marrow.cyto_core.DocumentScope, key: str }
+}
+
+@derive(Eq, Show)
+pub enum SessionEvent {
+    ConversationUpdated { conversation_id: marrow.cyto_core.ConversationId, seq: marrow.cyto_core.CommitSeq }
+    EntryAppended { conversation_id: marrow.cyto_core.ConversationId, entry_id: marrow.cyto_core.RecordId, kind: str, seq: marrow.cyto_core.CommitSeq }
+    DocumentChanged {
+        doc_id: marrow.cyto_core.DocumentId
+        kind: str
+        scope: marrow.cyto_core.DocumentScope
+        key: str
+        version: u32
+        retired: bool
+        value_json: str
+        seq: marrow.cyto_core.CommitSeq
+    }
+    SessionClosed { reason: str }
+}
+
+priv struct CachedDocument {
+    doc: marrow.cyto_core.DocumentRecord
+    last_accessed_ms: i64
+}
+
+priv struct SessionWatch {
+    id: WatchId
+    filter: WatchFilter
+    active: bool
+    pending: Vec<SessionEvent>
+}
+
+@derive(Eq, Show)
+pub struct ConversationTail {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub head_entry_id: Option<marrow.cyto_core.RecordId>
+    pub last_seq: marrow.cyto_core.CommitSeq
+    pub entries: Vec<marrow.cyto_core.EntryRecord>
+}
+
+pub struct DurableSession {
+    pub coord: CommitCoordinator
+    pub closed: bool
+    pub close_reason: Option<str>
+    pub retention: RetentionPolicy
+    pub evictions_performed: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    priv doc_cache: Map<marrow.cyto_core.DocumentId, CachedDocument>
+    priv watches: Vec<SessionWatch>
+    priv next_watch_id: u64
+}
+
+pub fn DurableSession.open(
+    owner_id: str,
+    now_ms: i64,
+    lease_ttl_ms: i64
+) -> DurableSession
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let coord = CommitCoordinator.open(owner_id, now_ms, lease_ttl_ms)?
+    DurableSession {
+        coord
+        closed: false
+        close_reason: .None
+        retention: RetentionPolicy.default()
+        evictions_performed: 0u64
+        cache_hits: 0u64
+        cache_misses: 0u64
+        doc_cache: Map.new()
+        watches: []
+        next_watch_id: 1u64
+    }
+}
+
+pub fn DurableSession.with_coordinator(move coord: CommitCoordinator) -> DurableSession {
+    DurableSession {
+        coord
+        closed: false
+        close_reason: .None
+        retention: RetentionPolicy.default()
+        evictions_performed: 0u64
+        cache_hits: 0u64
+        cache_misses: 0u64
+        doc_cache: Map.new()
+        watches: []
+        next_watch_id: 1u64
+    }
+}
+
+pub fn DurableSession.set_retention(mut sess: DurableSession, policy: RetentionPolicy) -> () {
+    sess.retention = policy
+}
+
+pub fn DurableSession.cached_document_count(sess: DurableSession) -> u64 {
+    sess.doc_cache.len()
+}
+
+pub fn DurableSession.is_document_cached(sess: DurableSession, doc_id: marrow.cyto_core.DocumentId) -> bool {
+    sess.doc_cache.contains(doc_id)
+}
+
+priv fn ensure_session_open(sess: DurableSession) -> () fails { RuntimeError } {
+    if sess.closed {
+        let reason = sess.close_reason.clone() ?? "session closed"
+        fail .InvalidState { msg: "session is closed: $reason" }
+    }
+}
+
+priv fn session_alloc_id(record_type: str) -> u64
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    match try marrow.cyto_store.DurableStore.allocate_id(record_type) {
+        .Ok(id) => id
+        .Err(e) => fail map_store_err(e)
+    }
+}
+
+priv fn session_snapshot() -> marrow.cyto_core.SnapshotView
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    match try marrow.cyto_store.DurableStore.snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail map_store_err(e)
+    }
+}
+
+priv fn cmp_entry_asc(a: marrow.cyto_core.EntryRecord, b: marrow.cyto_core.EntryRecord) -> Ordering {
+    if a.id.raw < b.id.raw { return .Less }
+    if a.id.raw > b.id.raw { return .Greater }
+    .Equal
+}
+
+priv fn cmp_doc_asc(a: marrow.cyto_core.DocumentRecord, b: marrow.cyto_core.DocumentRecord) -> Ordering {
+    if a.id.raw < b.id.raw { return .Less }
+    if a.id.raw > b.id.raw { return .Greater }
+    .Equal
+}
+
+priv fn watch_matches_event(filter: WatchFilter, ev: SessionEvent) -> bool {
+    match filter {
+        .All => true
+        .Conversation { conversation_id } => {
+            match ev {
+                .ConversationUpdated { conversation_id: cid, .. } => cid == conversation_id
+                .EntryAppended { conversation_id: cid, .. } => cid == conversation_id
+                .DocumentChanged { scope, .. } => {
+                    match scope {
+                        .Conversation { conversation_id: cid } => cid == conversation_id
+                        _ => false
+                    }
+                }
+                .SessionClosed { .. } => true
+            }
+        }
+        .DocumentId { doc_id } => {
+            match ev {
+                .DocumentChanged { doc_id: did, .. } => did == doc_id
+                .SessionClosed { .. } => true
+                _ => false
+            }
+        }
+        .DocumentAddress { kind, scope, key } => {
+            match ev {
+                .DocumentChanged { kind: ek, scope: es, key: ekey, .. } => {
+                    ek == kind && es == scope && ekey == key
+                }
+                .SessionClosed { .. } => true
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn is_doc_pinned_by_watches(sess: DurableSession, doc: marrow.cyto_core.DocumentRecord) -> bool {
+    // Retired documents are never pinned by address watches (session-document-retention.test.ts).
+    for i in 0..sess.watches.len() {
+        let w = sess.watches[i]
+        if !w.active { continue }
+        match w.filter {
+            .All => if doc.retired_at is .None { return true }
+            .DocumentId { doc_id } => {
+                if doc_id == doc.id && doc.retired_at is .None { return true }
+            }
+            .DocumentAddress { kind, scope, key } => {
+                if doc.retired_at is .None && doc.kind == kind && doc.scope == scope && doc.key == key {
+                    return true
+                }
+            }
+            .Conversation { conversation_id } => {
+                if doc.retired_at is .None {
+                    if doc.scope is .Conversation { conversation_id: cid } {
+                        if cid == conversation_id { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn publish_events(mut sess: DurableSession, events: Vec<SessionEvent>) -> () {
+    if events.is_empty() { return }
+    for w_idx in 0..sess.watches.len() {
+        if !sess.watches[w_idx].active { continue }
+        for e_idx in 0..events.len() {
+            let ev = events[e_idx].clone()
+            if watch_matches_event(sess.watches[w_idx].filter, ev) {
+                sess.watches[w_idx].pending.push(move ev)
+            }
+        }
+    }
+}
+
+/// Attaches a post-commit watch/observer. Matching documents are pinned in the retention cache
+/// until the watch is detached.
+pub fn DurableSession.attach_watch(mut sess: DurableSession, filter: WatchFilter) -> WatchId fails { RuntimeError } {
+    ensure_session_open(sess)?
+    let wid = WatchId.new(sess.next_watch_id)
+    sess.next_watch_id += 1u64
+    sess.watches.push(SessionWatch {
+        id: wid
+        filter: filter.clone()
+        active: true
+        pending: []
+    })
+    wid
+}
+
+/// Detaches a watch idempotently. A detached watch receives no further events (not even `SessionClosed`).
+pub fn DurableSession.detach_watch(mut sess: DurableSession, watch_id: WatchId) -> bool {
+    for i in 0..sess.watches.len() {
+        if sess.watches[i].id == watch_id {
+            let was_active = sess.watches[i].active
+            sess.watches[i].active = false
+            sess.watches[i].pending = []
+            return was_active
+        }
+    }
+    false
+}
+
+/// Drains and returns all committed events queued for `watch_id`.
+pub fn DurableSession.poll_watch_events(mut sess: DurableSession, watch_id: WatchId) -> Vec<SessionEvent> {
+    for i in 0..sess.watches.len() {
+        if sess.watches[i].id == watch_id {
+            let out = sess.watches[i].pending.clone()
+            sess.watches[i].pending = []
+            return out
+        }
+    }
+    []
+}
+
+/// Drains queued events for `watch_id` with consecutive `DocumentChanged` updates for the
+/// same `DocumentId` folded into the latest revision (preserving retirement transitions).
+pub fn DurableSession.poll_watch_folded(mut sess: DurableSession, watch_id: WatchId) -> Vec<SessionEvent> {
+    let raw = sess.poll_watch_events(watch_id)
+    let out: Vec<SessionEvent> = []
+    for i in 0..raw.len() {
+        let ev = raw[i].clone()
+        match ev.clone() {
+            .DocumentChanged { doc_id, .. } => {
+                for j in 0..out.len() {
+                    if out[j] is .DocumentChanged { doc_id: prev_id, .. } {
+                        if prev_id == doc_id {
+                            out[j] = ev.clone()
+                            break
+                        }
+                    }
+                } else {
+                    out.push(move ev)
+                }
+            }
+            _ => out.push(move ev)
+        }
+    }
+    out
+}
+
+/// Closes the session, publishes `SessionClosed` to all currently active watches,
+/// and rejects subsequent mutations.
+pub fn DurableSession.close(mut sess: DurableSession, reason: str) -> () {
+    if sess.closed { return }
+    sess.closed = true
+    sess.close_reason = .Some(reason.clone())
+    publish_events(mut sess, [.SessionClosed { reason: reason.clone() }])
+}
+
+/// Evicts unpinned cached documents whose retention TTL has elapsed (including `ttl_ms == 0`
+/// immediate eviction) or when the cache exceeds `max_cached_docs`.
+pub fn DurableSession.evict_expired(mut sess: DurableSession, now_ms: i64) -> u64 {
+    let to_evict: Vec<marrow.cyto_core.DocumentId> = []
+    sess.doc_cache.for_each { did, cached =>
+        if !is_doc_pinned_by_watches(sess, cached.doc) {
+            let age = now_ms - cached.last_accessed_ms
+            if sess.retention.ttl_ms <= 0 || age >= sess.retention.ttl_ms {
+                to_evict.push(did)
+            }
+        }
+    }
+    let evicted: u64 = 0u64
+    for i in 0..to_evict.len() {
+        if sess.doc_cache.remove(to_evict[i]) is .Some(_) {
+            evicted += 1u64
+        }
+    }
+    // Enforce max_cached_docs cap on remaining unpinned documents (oldest accessed first).
+    while sess.doc_cache.len() > sess.retention.max_cached_docs {
+        let oldest_id: Option<marrow.cyto_core.DocumentId> = .None
+        let oldest_ts: i64 = 9_223_372_036_854_775_000
+        sess.doc_cache.for_each { did, cached =>
+            if !is_doc_pinned_by_watches(sess, cached.doc) {
+                if cached.last_accessed_ms < oldest_ts {
+                    oldest_ts = cached.last_accessed_ms
+                    oldest_id = .Some(did)
+                }
+            }
+        }
+        match oldest_id {
+            .Some(did) => {
+                if sess.doc_cache.remove(did) is .Some(_) {
+                    evicted += 1u64
+                } else {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+    sess.evictions_performed += evicted
+    evicted
+}
+
+/// Creates or updates a conversation record durably and notifies conversation observers.
+pub fn DurableSession.create_conversation(
+    mut sess: DurableSession,
+    owner_conversation_id: Option<marrow.cyto_core.ConversationId>,
+    owner_task_id: Option<marrow.cyto_core.TaskId>,
+    meta_json: str,
+    now_ms: i64
+) -> marrow.cyto_core.ConversationRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let cid = marrow.cyto_core.ConversationId.new(session_alloc_id("conversation")?)
+    let conv = marrow.cyto_core.ConversationRecord {
+        id: cid
+        owner_conversation_id
+        owner_task_id
+        run_epoch: marrow.cyto_core.RunEpoch.zero()
+        active_submission: .None
+        budget: marrow.cyto_core.TurnBudget.default()
+        usage: marrow.cyto_core.TurnUsage.zero()
+        meta_json: meta_json.clone()
+    }
+    let snap = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_conversation(conv.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    if res_opt is .Some(res) {
+        publish_events(mut sess, [.ConversationUpdated { conversation_id: cid, seq: res.new_seq }])
+    }
+    conv
+}
+
+/// Appends an entry record to `conversation_id`, commits atomically, and notifies observers.
+pub fn DurableSession.append_entry(
+    mut sess: DurableSession,
+    conversation_id: marrow.cyto_core.ConversationId,
+    parent_id: Option<marrow.cyto_core.RecordId>,
+    is_head: bool,
+    kind: str,
+    payload_json: str,
+    now_ms: i64
+) -> marrow.cyto_core.EntryRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    match try marrow.cyto_core.validate_identity("entry.kind", kind, false) {
+        .Ok(()) => ()
+        .Err(e) => fail .InvalidState { msg: "$e" }
+    }
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let snap = session_snapshot()?
+    let draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id
+        parent_id
+        is_head
+        kind: kind.clone()
+        payload_json: payload_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(draft.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+    publish_events(mut sess, [.EntryAppended { conversation_id, entry_id: eid, kind: kind.clone(), seq }])
+    marrow.cyto_core.EntryRecord {
+        id: eid
+        conversation_id
+        parent_id
+        is_head
+        commit_seq: seq
+        kind: kind.clone()
+        payload_json: payload_json.clone()
+    }
+}
+
+/// Fetches a single entry by ID from durable storage.
+pub fn DurableSession.get_entry(
+    sess: DurableSession,
+    entry_id: marrow.cyto_core.RecordId
+) -> Option<marrow.cyto_core.EntryRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = sess.closed
+    let snap = session_snapshot()?
+    snap.entries.lookup(entry_id)
+}
+
+/// Lists all entries for `conversation_id` ordered deterministically by ascending `RecordId`.
+pub fn DurableSession.list_entries(
+    sess: DurableSession,
+    conversation_id: marrow.cyto_core.ConversationId
+) -> Vec<marrow.cyto_core.EntryRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = sess.closed
+    let snap = session_snapshot()?
+    let out: Vec<marrow.cyto_core.EntryRecord> = []
+    snap.entries.for_each { _, e =>
+        if e.conversation_id == conversation_id {
+            out.push(e.clone())
+        }
+    }
+    out.sort_by { a, b => cmp_entry_asc(a, b) }
+    out
+}
+
+/// Returns the last `limit` entries of `conversation_id` in chronological order.
+pub fn DurableSession.get_tail(
+    sess: DurableSession,
+    conversation_id: marrow.cyto_core.ConversationId,
+    limit: u64
+) -> ConversationTail
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let seq = snap.seq
+    let all: Vec<marrow.cyto_core.EntryRecord> = []
+    let head: Option<marrow.cyto_core.RecordId> = .None
+    snap.entries.for_each { _, e =>
+        if e.conversation_id == conversation_id {
+            all.push(e.clone())
+        }
+    }
+    all.sort_by { a, b => cmp_entry_asc(a, b) }
+    for i in 0..all.len() {
+        if all[i].is_head {
+            head = .Some(all[i].id)
+        }
+    }
+    let sliced = if all.len() > limit {
+        all.slice(all.len() - limit, all.len())
+    } else {
+        all
+    }
+    ConversationTail {
+        conversation_id
+        head_entry_id: head
+        last_seq: seq
+        entries: sliced
+    }
+}
+
+/// Returns the conversation tail starting from the newest marker of `marker_kind`
+/// (e.g. `"compaction_summary"` or `"reset"`). If no such marker exists, returns full history.
+pub fn DurableSession.get_tail_since_marker(
+    sess: DurableSession,
+    conversation_id: marrow.cyto_core.ConversationId,
+    marker_kind: str
+) -> Vec<marrow.cyto_core.EntryRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let all = sess.list_entries(conversation_id)?
+    let marker_idx: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i].kind == marker_kind {
+            marker_idx = .Some(i)
+        }
+    }
+    match marker_idx {
+        .Some(idx) => all.slice(idx, all.len())
+        .None => all
+    }
+}
+
+/// Reads an active document by `(kind, scope, key)` without creating one if absent.
+/// Uses the retention cache when warm and transparently reloads from `DurableStore` after eviction.
+pub fn DurableSession.get_document(
+    mut sess: DurableSession,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    now_ms: i64
+) -> Option<marrow.cyto_core.DocumentRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    // 1. Check in-memory retention cache first.
+    let hit_id: Option<marrow.cyto_core.DocumentId> = .None
+    let hit_doc: Option<marrow.cyto_core.DocumentRecord> = .None
+    sess.doc_cache.for_each { did, cached =>
+        if cached.doc.retired_at is .None && cached.doc.kind == kind && cached.doc.scope == scope && cached.doc.key == key {
+            hit_id = .Some(did)
+            hit_doc = .Some(cached.doc.clone())
+        }
+    }
+    if hit_id is .Some(did) && hit_doc is .Some(doc) {
+        sess.cache_hits += 1u64
+        sess.doc_cache.insert(did, CachedDocument { doc: doc.clone(), last_accessed_ms: now_ms })
+        let _ = sess.evict_expired(now_ms)
+        return .Some(doc)
+    }
+
+    // 2. Reload from durable store snapshot (never creates absent docs).
+    sess.cache_misses += 1u64
+    let snap = session_snapshot()?
+    let found: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == kind && doc.scope == scope && doc.key == key {
+            found = .Some(doc.clone())
+        }
+    }
+    if found is .Some(doc) {
+        sess.doc_cache.insert(doc.id, CachedDocument { doc: doc.clone(), last_accessed_ms: now_ms })
+        let _ = sess.evict_expired(now_ms)
+        return .Some(doc)
+    }
+    .None
+}
+
+/// Fetches a document by its `DocumentId`, reloading from storage if evicted.
+pub fn DurableSession.get_document_by_id(
+    mut sess: DurableSession,
+    doc_id: marrow.cyto_core.DocumentId,
+    now_ms: i64
+) -> Option<marrow.cyto_core.DocumentRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if sess.doc_cache.lookup(doc_id) is .Some(cached) {
+        sess.cache_hits += 1u64
+        let doc = cached.doc.clone()
+        sess.doc_cache.insert(doc_id, CachedDocument { doc: doc.clone(), last_accessed_ms: now_ms })
+        let _ = sess.evict_expired(now_ms)
+        return .Some(doc)
+    }
+    sess.cache_misses += 1u64
+    let snap = session_snapshot()?
+    if snap.documents.lookup(doc_id) is .Some(doc) {
+        sess.doc_cache.insert(doc_id, CachedDocument { doc: doc.clone(), last_accessed_ms: now_ms })
+        let _ = sess.evict_expired(now_ms)
+        return .Some(doc)
+    }
+    .None
+}
+
+/// Lists documents matching optional `kind_filter`, `scope_filter`, and `include_retired` flag.
+pub fn DurableSession.list_documents(
+    sess: DurableSession,
+    kind_filter: Option<str>,
+    scope_filter: Option<marrow.cyto_core.DocumentScope>,
+    include_retired: bool
+) -> Vec<marrow.cyto_core.DocumentRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = sess.closed
+    let snap = session_snapshot()?
+    let out: Vec<marrow.cyto_core.DocumentRecord> = []
+    snap.documents.for_each { _, doc =>
+        if !include_retired && !(doc.retired_at is .None) { return }
+        if kind_filter is .Some(kf) {
+            if doc.kind != kf { return }
+        }
+        if scope_filter is .Some(sf) {
+            if doc.scope != sf { return }
+        }
+        out.push(doc.clone())
+    }
+    out.sort_by { a, b => cmp_doc_asc(a, b) }
+    out
+}
+
+/// Creates a base document on first access or updates the active incarnation at `(kind, scope, key)`.
+pub fn DurableSession.put_document(
+    mut sess: DurableSession,
+    kind: str,
+    family: bool,
+    key: str,
+    scope: marrow.cyto_core.DocumentScope,
+    value_json: str,
+    now_ms: i64
+) -> marrow.cyto_core.DocumentRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    match try marrow.cyto_core.validate_identity("document.kind", kind, false) {
+        .Ok(()) => ()
+        .Err(e) => fail .InvalidState { msg: "$e" }
+    }
+    match try marrow.cyto_core.validate_identity("document.key", key, true) {
+        .Ok(()) => ()
+        .Err(e) => fail .InvalidState { msg: "$e" }
+    }
+
+    let snap = session_snapshot()?
+    let existing: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == kind && doc.scope == scope && doc.key == key {
+            existing = .Some(doc.clone())
+        }
+    }
+
+    let (doc_id, next_ver, created_seq) = match existing {
+        .Some(prev) => (prev.id, prev.version + 1u32, prev.created_at)
+        .None => (
+            marrow.cyto_core.DocumentId.new(session_alloc_id("document")?),
+            1u32,
+            snap.seq.next()
+        )
+    }
+
+    let new_doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: kind.clone()
+        family
+        key: key.clone()
+        scope
+        version: next_ver
+        created_at: created_seq
+        retired_at: .None
+        value_json: value_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(new_doc.clone(), false, value_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+    sess.doc_cache.insert(doc_id, CachedDocument { doc: new_doc.clone(), last_accessed_ms: now_ms })
+    publish_events(mut sess, [.DocumentChanged {
+        doc_id
+        kind: kind.clone()
+        scope
+        key: key.clone()
+        version: next_ver
+        retired: false
+        value_json: value_json.clone()
+        seq
+    }])
+    let _ = sess.evict_expired(now_ms)
+    new_doc
+}
+
+/// Applies a versioned delta patch to an active document while preserving prior revision history.
+pub fn DurableSession.patch_document(
+    mut sess: DurableSession,
+    doc_id: marrow.cyto_core.DocumentId,
+    delta_json: str,
+    new_value_json: str,
+    now_ms: i64
+) -> marrow.cyto_core.DocumentRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let snap = session_snapshot()?
+    let .Some(existing) = snap.documents.lookup(doc_id) else {
+        fail .InvalidState { msg: "document ${doc_id.raw} not found" }
+    }
+    if !(existing.retired_at is .None) {
+        fail .InvalidState { msg: "cannot patch retired document ${doc_id.raw}" }
+    }
+    let patched = marrow.cyto_core.DocumentRecord {
+        id: existing.id
+        kind: existing.kind.clone()
+        family: existing.family
+        key: existing.key.clone()
+        scope: existing.scope
+        version: existing.version + 1u32
+        created_at: existing.created_at
+        retired_at: .None
+        value_json: new_value_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(patched.clone(), true, delta_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+    sess.doc_cache.insert(doc_id, CachedDocument { doc: patched.clone(), last_accessed_ms: now_ms })
+    publish_events(mut sess, [.DocumentChanged {
+        doc_id
+        kind: patched.kind.clone()
+        scope: patched.scope
+        key: patched.key.clone()
+        version: patched.version
+        retired: false
+        value_json: new_value_json.clone()
+        seq
+    }])
+    let _ = sess.evict_expired(now_ms)
+    patched
+}
+
+/// Retires an active document durably and notifies matching observers with `retired: true`.
+pub fn DurableSession.retire_document(
+    mut sess: DurableSession,
+    doc_id: marrow.cyto_core.DocumentId,
+    now_ms: i64
+) -> marrow.cyto_core.CommitSeq
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let snap = session_snapshot()?
+    let .Some(existing) = snap.documents.lookup(doc_id) else {
+        fail .InvalidState { msg: "document ${doc_id.raw} not found" }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.retire_document(doc_id)
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+    let _ = sess.doc_cache.remove(doc_id)
+    publish_events(mut sess, [.DocumentChanged {
+        doc_id
+        kind: existing.kind
+        scope: existing.scope
+        key: existing.key
+        version: existing.version
+        retired: true
+        value_json: existing.value_json
+        seq
+    }])
+    seq
+}
+
+/// Atomically retires the existing incarnation at `(kind, scope, key)` (if any) and creates
+/// a fresh incarnation with a new `DocumentId` in ONE commit (preserving address watches).
+pub fn DurableSession.recreate_document(
+    mut sess: DurableSession,
+    kind: str,
+    family: bool,
+    key: str,
+    scope: marrow.cyto_core.DocumentScope,
+    value_json: str,
+    now_ms: i64
+) -> marrow.cyto_core.DocumentRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let snap = session_snapshot()?
+    let old_opt: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == kind && doc.scope == scope && doc.key == key {
+            old_opt = .Some(doc.clone())
+        }
+    }
+    let new_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    let new_doc = marrow.cyto_core.DocumentRecord {
+        id: new_id
+        kind: kind.clone()
+        family
+        key: key.clone()
+        scope
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: value_json.clone()
+    }
+    let old_for_plan = old_opt.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        if old_for_plan is .Some(prev) {
+            wtx.retire_document(prev.id)
+        }
+        wtx.put_document(new_doc.clone(), false, value_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+    let events: Vec<SessionEvent> = []
+    if old_opt is .Some(prev) {
+        let _ = sess.doc_cache.remove(prev.id)
+        events.push(.DocumentChanged {
+            doc_id: prev.id
+            kind: prev.kind
+            scope: prev.scope
+            key: prev.key
+            version: prev.version
+            retired: true
+            value_json: prev.value_json
+            seq
+        })
+    }
+    sess.doc_cache.insert(new_id, CachedDocument { doc: new_doc.clone(), last_accessed_ms: now_ms })
+    events.push(.DocumentChanged {
+        doc_id: new_id
+        kind: kind.clone()
+        scope
+        key: key.clone()
+        version: 1u32
+        retired: false
+        value_json: value_json.clone()
+        seq
+    })
+    publish_events(mut sess, events)
+    let _ = sess.evict_expired(now_ms)
+    new_doc
+}
+
+/// Deterministically forks `opts.source_conversation_id` up to `opts.fork_at_entry_id`
+/// (or `opts.fork_at_seq`) in ONE atomic commit:
+/// - Rejects invisible / missing / cross-conversation fork points BEFORE admission
+/// - Remaps copied entry IDs and `parent_id` links into an independent branch lineage
+/// - Copies only `.Conversation` documents (leaving `.Session` and `.Task` docs untouched)
+/// - Honors `.AsOfForkPoint` (incarnation alive at fork commit seq) vs `.Current` vs `.None`.
+pub fn DurableSession.fork_conversation(
+    mut sess: DurableSession,
+    spec: ForkOptions,
+    now_ms: i64
+) -> ForkResult
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let snap = session_snapshot()?
+    let src_id = spec.source_conversation_id
+    let .Some(_) = snap.conversations.lookup(src_id) else {
+        fail .InvalidState { msg: "source conversation ${src_id.raw} not found" }
+    }
+
+    let all_entries: Vec<marrow.cyto_core.EntryRecord> = []
+    snap.entries.for_each { _, e =>
+        if e.conversation_id == src_id {
+            all_entries.push(e.clone())
+        }
+    }
+    all_entries.sort_by { a, b => cmp_entry_asc(a, b) }
+
+    // Validate fork point and determine cutoff seq + included entries.
+    let fork_point_entry: Option<marrow.cyto_core.RecordId> = .None
+    let fork_point_seq = snap.seq
+    let entries_to_copy: Vec<marrow.cyto_core.EntryRecord> = []
+
+    match spec.fork_at_entry_id {
+        .Some(target_eid) => {
+            let found_idx: Option<u64> = .None
+            for i in 0..all_entries.len() {
+                if all_entries[i].id == target_eid {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .InvalidState { msg: "fork point entry ${target_eid.raw} is invisible or not in conversation ${src_id.raw}" }
+            }
+            fork_point_entry = .Some(target_eid)
+            fork_point_seq = all_entries[idx].commit_seq
+            // Include entries up to and including target_eid (excluding later same-commit entries).
+            for i in 0..(idx + 1u64) {
+                entries_to_copy.push(all_entries[i].clone())
+            }
+        }
+        .None => {
+            match spec.fork_at_seq {
+                .Some(cutoff) => {
+                    fork_point_seq = cutoff
+                    for i in 0..all_entries.len() {
+                        if all_entries[i].commit_seq.raw <= cutoff.raw {
+                            entries_to_copy.push(all_entries[i].clone())
+                            fork_point_entry = .Some(all_entries[i].id)
+                        }
+                    }
+                }
+                .None => {
+                    for i in 0..all_entries.len() {
+                        entries_to_copy.push(all_entries[i].clone())
+                        fork_point_entry = .Some(all_entries[i].id)
+                    }
+                }
+            }
+        }
+    }
+
+    // Select conversation-scoped documents to copy (NEVER copies Session or Task documents).
+    let docs_to_copy: Vec<marrow.cyto_core.DocumentRecord> = []
+    if !(spec.doc_mode is .None) {
+        let candidates: Vec<marrow.cyto_core.DocumentRecord> = []
+        snap.documents.for_each { _, doc =>
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == src_id {
+                    match spec.doc_mode {
+                        .AsOfForkPoint => {
+                            let alive_at_fork = doc.created_at.raw <= fork_point_seq.raw
+                                && match doc.retired_at {
+                                    .None => true
+                                    .Some(rseq) => rseq.raw > fork_point_seq.raw
+                                }
+                            if alive_at_fork {
+                                candidates.push(doc.clone())
+                            }
+                        }
+                        .Current => {
+                            if doc.retired_at is .None {
+                                candidates.push(doc.clone())
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        candidates.sort_by { a, b => cmp_doc_asc(a, b) }
+        docs_to_copy = candidates
+    }
+
+    // Allocate all target IDs before assembling the single atomic CommitPlan.
+    let fork_conv_id = marrow.cyto_core.ConversationId.new(session_alloc_id("conversation")?)
+    let id_map: Map<marrow.cyto_core.RecordId, marrow.cyto_core.RecordId> = Map.new()
+    let forked_drafts: Vec<marrow.cyto_core.EntryDraft> = []
+    for i in 0..entries_to_copy.len() {
+        let src_e = entries_to_copy[i].clone()
+        let new_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        id_map.insert(src_e.id, new_eid)
+        let remapped_parent: Option<marrow.cyto_core.RecordId> = match src_e.parent_id {
+            .Some(pid) => id_map.lookup(pid)
+            .None => .None
+        }
+        let is_last = i + 1u64 == entries_to_copy.len()
+        forked_drafts.push(marrow.cyto_core.EntryDraft {
+            id: new_eid
+            conversation_id: fork_conv_id
+            parent_id: remapped_parent
+            is_head: is_last
+            kind: src_e.kind
+            payload_json: src_e.payload_json
+        })
+    }
+
+    let forked_docs: Vec<marrow.cyto_core.DocumentRecord> = []
+    let next_seq = snap.seq.next()
+    for i in 0..docs_to_copy.len() {
+        let d = docs_to_copy[i].clone()
+        let new_did = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        forked_docs.push(marrow.cyto_core.DocumentRecord {
+            id: new_did
+            kind: d.kind
+            family: d.family
+            key: d.key
+            scope: .Conversation { conversation_id: fork_conv_id }
+            version: d.version
+            created_at: next_seq
+            retired_at: .None
+            value_json: d.value_json
+        })
+    }
+
+    let fork_meta = if spec.meta_json.is_empty() {
+        let fp_str = match fork_point_entry {
+            .Some(eid) => "${eid.raw}"
+            .None => "null"
+        }
+        "{\"forked_from\":${src_id.raw},\"fork_point_entry\":$fp_str,\"fork_point_seq\":${fork_point_seq.raw}}"
+    } else {
+        spec.meta_json.clone()
+    }
+
+    let fork_conv = marrow.cyto_core.ConversationRecord {
+        id: fork_conv_id
+        owner_conversation_id: .Some(src_id)
+        owner_task_id: .None
+        run_epoch: marrow.cyto_core.RunEpoch.zero()
+        active_submission: .None
+        budget: marrow.cyto_core.TurnBudget.default()
+        usage: marrow.cyto_core.TurnUsage.zero()
+        meta_json: fork_meta
+    }
+
+    let drafts_for_plan = forked_drafts.clone()
+    let docs_for_plan = forked_docs.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_conversation(fork_conv.clone())
+        for i in 0..drafts_for_plan.len() {
+            wtx.append_entry(drafts_for_plan[i].clone())
+        }
+        for i in 0..docs_for_plan.len() {
+            let d = docs_for_plan[i].clone()
+            wtx.put_document(d, false, d.value_json)
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+
+    let res_opt = sess.coord.commit_one(plan, now_ms)?
+    let seq = match res_opt {
+        .Some(res) => res.new_seq
+        .None => sess.coord.last_seq
+    }
+
+    let events: Vec<SessionEvent> = [.ConversationUpdated { conversation_id: fork_conv_id, seq }]
+    for i in 0..forked_drafts.len() {
+        events.push(.EntryAppended {
+            conversation_id: fork_conv_id
+            entry_id: forked_drafts[i].id
+            kind: forked_drafts[i].kind.clone()
+            seq
+        })
+    }
+    for i in 0..forked_docs.len() {
+        let d = forked_docs[i].clone()
+        sess.doc_cache.insert(d.id, CachedDocument { doc: d.clone(), last_accessed_ms: now_ms })
+        events.push(.DocumentChanged {
+            doc_id: d.id
+            kind: d.kind
+            scope: d.scope
+            key: d.key
+            version: d.version
+            retired: false
+            value_json: d.value_json
+            seq
+        })
+    }
+    publish_events(mut sess, events)
+    let _ = sess.evict_expired(now_ms)
+
+    ForkResult {
+        fork_conversation_id: fork_conv_id
+        source_conversation_id: src_id
+        fork_point_entry_id: fork_point_entry
+        fork_point_seq
+        copied_entries: forked_drafts.len()
+        copied_documents: forked_docs.len()
+        entry_id_map: id_map
+    }
+}
