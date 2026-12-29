@@ -1,0 +1,726 @@
+/// Wave 4 Upstream Parity Suite (Round 2) for `marrow.ribo_chord`:
+/// - `delta-tracker/tracker.test.ts`: transactional overlay lifecycle, competing changes,
+///   stale/foreign/aborted/double-adopt fencing, deep-equality normalization, reserved-key
+///   protection, by-value placement cloning, array mutators, coalescing (delete-then-set,
+///   set-then-delete, append/truncate), disjoint dense-region splice folding, nested op suppression
+/// - `host/list.test.ts`: gapless prefix invariant across deterministic mutations, page loading &
+///   concurrent more coalescing, cross-page row move in one frame, row-behind-end wait vs
+///   short/empty/full auto-join, stale moreAfter correction, bulk write no cap, whole/paged mode
+///   transitions, failed run healing through kept end
+/// - `host/ordered-list.test.ts`: asc/desc sort-key insertion/move/delete, stable tie-breaking,
+///   split splices across boundary, fallback on overlapping/non-splice follow-up ops, zero ops
+///   behind window, pause/resume (D3), restart keeping end vs order change resetting to page 1
+/// - `host/reference.test.ts`: hydration & watchable reads, idempotent release retaining last
+///   state, dirty vs computed derive flush at release, never-live release throws end, multi-ref
+///   independent watches & `self.get` teardown, 1/2/3-node cycle detection, grantable member
+///   denial & last grant retention, followed-member lease & failure clearing, keyed pin counting,
+///   rebind retargeting
+/// - `host/follow.test.ts`: in-batch coalescing & single derive compute, outside-batch queueing,
+///   pre-attach buffered event replay, fail-then-heal whole replacement (decision 140), detach-once
+///   lifecycle, changing source detach-before-attach, overtaken in-flight attach suppression,
+///   same-turn A->B->A no-op, withdrawal keeping last value, backoff retry accounting & end cleanup
+namespace marrow.ribo_chord
+
+priv fn j_parse(s: str) -> std.json.Value {
+    let .Ok(v) = try std.json.Value.parse(s) else {
+        assert false
+        return .Null
+    }
+    v
+}
+
+priv fn mk_row(id: str, sort_key: i64, tie_key: str, label: str) -> ListRow {
+    ListRow {
+        id: id.clone(),
+        sort_key,
+        tie_key: tie_key.clone(),
+        value: j_parse("{\"id\":\"$id\",\"k\":$sort_key,\"label\":\"$label\"}"),
+    }
+}
+
+priv fn mk_member(
+    name: str,
+    move val: Option<std.json.Value>,
+    grantable: bool,
+    granted: bool
+) -> RefMemberState {
+    RefMemberState {
+        name: name.clone(),
+        value: val,
+        failed: .None,
+        grantable,
+        granted,
+        followed: false,
+        follow_count: 0u64,
+        dirty: false,
+        compute_count: 0u64,
+    }
+}
+
+// ============================================================================
+// 1. Delta Tracker (`delta-tracker/tracker.test.ts`)
+// ============================================================================
+
+test "parity(chord): [delta-tracker/tracker.test.ts] transactional overlay materialization, replay & idempotent abort" {
+    let initial = j_parse("{\"count\":1,\"nested\":{\"text\":\"a\"},\"values\":[1]}")
+    let tracker = DeltaTracker.new(1u64, initial)
+    let change = tracker.begin_change()
+    change.set([.Key { name: "count" }], j_parse("2"))?
+    change.append_text([.Key { name: "nested" }, .Key { name: "text" }], "b")?
+    let _ = change.push_array([.Key { name: "values" }], j_parse("2"))?
+
+    // Original committed root untouched while draft is open
+    assert tracker.value.encode() == "{\"count\":1,\"nested\":{\"text\":\"a\"},\"values\":[1]}"
+    let prepared = change.prepare()?
+    assert prepared.base_revision == 0u64
+    assert verify_replay(prepared.base, prepared.ops.view_of(), prepared.value)
+    assert prepared.value.encode() == "{\"count\":2,\"nested\":{\"text\":\"ab\"},\"values\":[1,2]}"
+
+    // Draft is settled after prepare()
+    assert (try change.set([.Key { name: "count" }], j_parse("3"))).is_err()
+    tracker.adopt(mut prepared)?
+    assert tracker.revision == 1u64
+    assert tracker.value.encode() == "{\"count\":2,\"nested\":{\"text\":\"ab\"},\"values\":[1,2]}"
+
+    // Idempotent abort on open draft does not alter committed state
+    let aborted_c = tracker.begin_change()
+    aborted_c.set([.Key { name: "count" }], j_parse("99"))?
+    aborted_c.abort()
+    aborted_c.abort()
+    assert tracker.value.encode() == "{\"count\":2,\"nested\":{\"text\":\"ab\"},\"values\":[1,2]}"
+    assert (try aborted_c.prepare()).is_err()
+    assert (try aborted_c.get([.Key { name: "count" }])).is_err()
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] competing changes invalidate losers, reject foreign/aborted/double adopt" {
+    let t1 = DeltaTracker.new(10u64, j_parse("{\"value\":0}"))
+    let t2 = DeltaTracker.new(20u64, j_parse("{\"value\":0}"))
+
+    // Two prepared competitors: winner adopts, loser stays readable but adopt fails stale
+    let first = t1.begin_change()
+    let second = t1.begin_change()
+    let open_loser = t1.begin_change()
+    first.set([.Key { name: "value" }], j_parse("1"))?
+    second.set([.Key { name: "value" }], j_parse("2"))?
+    open_loser.set([.Key { name: "value" }], j_parse("3"))?
+
+    let p_first = first.prepare()?
+    let p_second = second.prepare()?
+    let p_foreign = t2.prepare_replace(j_parse("{\"value\":7}"))
+
+    t1.adopt(mut p_first)?
+    assert t1.value.encode() == "{\"value\":1}"
+    // Loser candidate remains readable after winner adopts
+    assert p_second.value.encode() == "{\"value\":2}"
+    assert (try t1.adopt(mut p_second)).is_err()
+    assert (try t1.adopt(mut p_first)).is_err()
+    assert (try t1.adopt(mut p_foreign)).is_err()
+
+    // Competing open draft becomes stale when synced against tracker
+    assert open_loser.sync_staleness(t1)
+    assert (try open_loser.set([.Key { name: "value" }], j_parse("4"))).is_err()
+    assert (try open_loser.prepare()).is_err()
+
+    // Aborted prepared result keeps value readable, refuses adopt
+    let third = t1.begin_change()
+    third.set([.Key { name: "value" }], j_parse("5"))?
+    let p_aborted = third.prepare()?
+    p_aborted.abort()
+    p_aborted.abort()
+    assert p_aborted.value.encode() == "{\"value\":5}"
+    assert (try t1.adopt(mut p_aborted)).is_err()
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] deep-equal normalization, O(1) replace & reserved-key protection" {
+    let init = j_parse("{\"nested\":{\"v\":1},\"rows\":[1,2,3]}")
+    let tracker = DeltaTracker.new(1u64, init)
+
+    // Deeply equal replace produces zero ops and preserves revision 0
+    let noop_rep = tracker.prepare_replace(j_parse("{\"nested\":{\"v\":1},\"rows\":[1,2,3]}"))
+    assert noop_rep.ops.is_empty()
+    tracker.adopt(mut noop_rep)?
+    assert tracker.revision == 0u64
+
+    // Distinct replace emits single Replace op and bumps revision
+    let real_rep = tracker.prepare_replace(j_parse("{\"nested\":{\"v\":2},\"rows\":[4]}"))
+    assert real_rep.ops.len() == 1u64
+    assert real_rep.ops[0] is .Replace { .. }
+    tracker.adopt(mut real_rep)?
+    assert tracker.revision == 1u64
+    assert tracker.value.encode() == "{\"nested\":{\"v\":2},\"rows\":[4]}"
+
+    // Deeply equal nested overwrite normalizes to zero ops
+    let eq_c = tracker.begin_change()
+    eq_c.set([.Key { name: "nested" }], j_parse("{\"v\":2}"))?
+    let eq_p = eq_c.prepare()?
+    assert eq_p.ops.is_empty()
+
+    // Reserved prototype-pollution keys rejected before mutation
+    let sec_c = tracker.begin_change()
+    assert (try sec_c.set([.Key { name: "__proto__" }], j_parse("1"))).is_err()
+    assert (try sec_c.set([.Key { name: "constructor" }], j_parse("1"))).is_err()
+    assert (try sec_c.set([.Key { name: "prototype" }], j_parse("1"))).is_err()
+    // Draft remains clean and valid
+    let sec_p = sec_c.prepare()?
+    assert sec_p.ops.is_empty()
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] coalesce sequential writes, delete-then-set, set-then-delete & append/truncate" {
+    let base = j_parse("{\"a\":1,\"txt\":\"hello\"}")
+
+    // 1. Sequential sets to same leaf collapse to last write
+    let ops1 = coalesce_ops(.Some(clone_json(base)), [
+        .Set { path: [.Key { name: "a" }], value: j_parse("2") },
+        .Set { path: [.Key { name: "a" }], value: j_parse("3") },
+        .Set { path: [.Key { name: "a" }], value: j_parse("4") },
+    ])
+    assert ops1.len() == 1u64
+    assert ops1[0] == .Set { path: [.Key { name: "a" }], value: j_parse("4") }
+
+    // 2. Delete-then-set folds into single Set
+    let ops2 = coalesce_ops(.Some(clone_json(base)), [
+        .Delete { path: [.Key { name: "a" }] },
+        .Set { path: [.Key { name: "a" }], value: j_parse("9") },
+    ])
+    assert ops2.len() == 1u64
+    assert ops2[0] == .Set { path: [.Key { name: "a" }], value: j_parse("9") }
+
+    // 3. Set-then-delete on key absent in base cancels to empty ops
+    let ops3 = coalesce_ops(.Some(clone_json(base)), [
+        .Set { path: [.Key { name: "tmp" }], value: j_parse("42") },
+        .Delete { path: [.Key { name: "tmp" }] },
+    ])
+    assert ops3.is_empty()
+
+    // 4. Set-then-delete on existing key collapses to Delete
+    let ops4 = coalesce_ops(.Some(clone_json(base)), [
+        .Set { path: [.Key { name: "a" }], value: j_parse("42") },
+        .Delete { path: [.Key { name: "a" }] },
+    ])
+    assert ops4.len() == 1u64
+    assert ops4[0] == .Delete { path: [.Key { name: "a" }] }
+
+    // 5. Append + Append merges; Append + Truncate cancels tail; Set(str) + Append merges
+    let ops5 = coalesce_ops(.Some(clone_json(base)), [
+        .Append { path: [.Key { name: "txt" }], suffix: " wor" },
+        .Append { path: [.Key { name: "txt" }], suffix: "ld!" },
+        .Truncate { path: [.Key { name: "txt" }], count: 1u64 },
+    ])
+    assert ops5.len() == 1u64
+    assert ops5[0] == .Append { path: [.Key { name: "txt" }], suffix: " world" }
+
+    let ops6 = coalesce_ops(.Some(clone_json(base)), [
+        .Set { path: [.Key { name: "txt" }], value: j_parse("\"hi\"") },
+        .Append { path: [.Key { name: "txt" }], suffix: " there" },
+    ])
+    assert ops6.len() == 1u64
+    assert ops6[0] == .Set { path: [.Key { name: "txt" }], value: j_parse("\"hi there\"") }
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] array mutators, self-overlap copyWithin/fill & cancelled edits" {
+    let tracker = DeltaTracker.new(1u64, j_parse("{\"values\":[{\"n\":0},{\"n\":1},{\"n\":2},{\"n\":3}]}"))
+    let c = tracker.begin_change()
+    let vp: [PathSeg; 1] = [.Key { name: "values" }]
+
+    // copyWithin overlapping forward: [0,1,2,3] -> [0,0,1,2]
+    c.copy_within_array(vp, 1u64, 0u64, 3u64)?
+    // fill [0, 2) with clone of index 1 ({n:0}) -> independent clones
+    let sample = c.get([.Key { name: "values" }, .Index { idx: 1u64 }])?
+    let .Some(sval) = sample else { assert false; return }
+    c.fill_array(vp, sval, 0u64, 2u64)?
+    // Mutating index 0 MUST NOT affect index 1
+    c.set([.Key { name: "values" }, .Index { idx: 0u64 }, .Key { name: "n" }], j_parse("9"))?
+    let p = c.prepare()?
+    assert verify_replay(p.base, p.ops.view_of(), p.value)
+    assert p.value.encode() == "{\"values\":[{\"n\":9},{\"n\":0},{\"n\":1},{\"n\":2}]}"
+    tracker.adopt(mut p)?
+
+    // Cancelled structural edits (double reverse + push/pop + restore overwrite) yield zero ops
+    let c2 = tracker.begin_change()
+    let orig = j_parse("{\"n\":9}")
+    c2.set([.Key { name: "values" }, .Index { idx: 0u64 }], j_parse("{\"n\":99}"))?
+    c2.set([.Key { name: "values" }, .Index { idx: 0u64 }], orig)?
+    c2.reverse_array(vp)?
+    c2.reverse_array(vp)?
+    let _ = c2.push_array(vp, j_parse("{\"n\":42}"))?
+    let popped = c2.pop_array(vp)?
+    assert popped == .Some(j_parse("{\"n\":42}"))
+    let p2 = c2.prepare()?
+    assert p2.ops.is_empty()
+
+    // Null override is distinct from absent key
+    let t_null = DeltaTracker.new(2u64, j_parse("{\"arr\":[0,1,2]}"))
+    let cn = t_null.begin_change()
+    cn.set([.Key { name: "arr" }, .Index { idx: 1u64 }], j_parse("null"))?
+    let pn = cn.prepare()?
+    assert pn.value.encode() == "{\"arr\":[0,null,2]}"
+    assert verify_replay(pn.base, pn.ops.view_of(), pn.value)
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] disjoint dense array regions & nested op suppression" {
+    // Array of 60 objects with two disjoint dense runs [5..15) and [35..45) plus sparse edits at 2 and 50
+    let arr_items: Vec<std.json.Value> = []
+    for i in 0u64..60u64 {
+        arr_items.push(j_parse("{\"v\":$i,\"sub\":[0,1]}"))
+    }
+    let rkeys: Vec<str> = ["values"]
+    let rvals: Vec<std.json.Value> = [.List { items: move arr_items.items }]
+    let root: std.json.Value = .Object { keys: move rkeys.items, values: move rvals.items }
+    let tracker = DeltaTracker.with_dense_threshold(1u64, root, 8u64)
+    let c = tracker.begin_change()
+
+    c.set([.Key { name: "values" }, .Index { idx: 2u64 }, .Key { name: "v" }], j_parse("-2"))?
+    for i in 5u64..15u64 {
+        c.set([.Key { name: "values" }, .Index { idx: i }, .Key { name: "v" }], j_parse("999"))?
+    }
+    // Nested edit inside dense region [5..15) MUST be absorbed by outer dense Splice
+    c.set([.Key { name: "values" }, .Index { idx: 8u64 }, .Key { name: "sub" }, .Index { idx: 0u64 }], j_parse("77"))?
+    for i in 35u64..45u64 {
+        c.set([.Key { name: "values" }, .Index { idx: i }, .Key { name: "v" }], j_parse("888"))?
+    }
+    c.set([.Key { name: "values" }, .Index { idx: 50u64 }, .Key { name: "v" }], j_parse("-50"))?
+
+    let p = c.prepare()?
+    let splice_count: u64 = 0u64
+    let set_count: u64 = 0u64
+    for i in 0..p.ops.len() {
+        match p.ops[i] {
+            .Splice { path: _, index, remove, items } => {
+                splice_count += 1u64
+                assert (index == 5u64 && remove == 10u64) || (index == 35u64 && remove == 10u64)
+                assert items.len() == 10u64
+            }
+            .Set { .. } => set_count += 1u64
+            _ => assert false
+        }
+    }
+    assert splice_count == 2u64
+    assert set_count == 2u64
+    assert verify_replay(p.base, p.ops.view_of(), p.value)
+}
+
+test "parity(chord): [delta-tracker/tracker.test.ts] unshift/shift queue edits maintain exact replay & absent optional delete" {
+    let items: Vec<std.json.Value> = []
+    for i in 0u64..50u64 { items.push(j_parse("$i")) }
+    let qkeys: Vec<str> = ["q"]
+    let qvals: Vec<std.json.Value> = [.List { items: move items.items }]
+    let root: std.json.Value = .Object { keys: move qkeys.items, values: move qvals.items }
+    let tracker = DeltaTracker.new(1u64, root)
+    let c = tracker.begin_change()
+    let qp: [PathSeg; 1] = [.Key { name: "q" }]
+    for i in 0u64..10u64 {
+        let _ = c.shift_array(qp)?
+        let _ = c.push_array(qp, j_parse("${50u64 + i}"))?
+    }
+    // Optional delete on missing object key is a no-op
+    c.delete([.Key { name: "does_not_exist" }])?
+    // First element is now 10, last is 59
+    let first = c.get([.Key { name: "q" }, .Index { idx: 0u64 }])?
+    let last = c.get([.Key { name: "q" }, .Index { idx: 49u64 }])?
+    assert first == .Some(j_parse("10"))
+    assert last == .Some(j_parse("59"))
+    let p = c.prepare()?
+    assert verify_replay(p.base, p.ops.view_of(), p.value)
+}
+
+// ============================================================================
+// 2. Host List (`host/list.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/list.test.ts] gapless prefix invariant across pages, concurrent more & cross-page move" {
+    let src: Vec<ListRow> = []
+    for i in 1i64..=9i64 {
+        src.push(mk_row("$i", i, "t", "r$i"))
+    }
+    let list = ProjectedList.new_paged(3u64, .Desc)
+    list.open(src.view_of(), .None, 0u64)
+    assert list.ids() == ["9", "8", "7"]
+    assert list.more_after
+    assert list.is_gapless_prefix(src.view_of())
+
+    // Concurrent more(2) coalesces into single load and single frame
+    let prev_reads = list.source_reads
+    let prev_frames = list.last_emitted_frames
+    let (m_ops, added) = list.load_more(src.view_of(), 2u64)?
+    assert added
+    assert !m_ops.is_empty()
+    assert list.source_reads == prev_reads + 1u64
+    assert list.last_emitted_frames == prev_frames + 1u64
+    assert list.ids() == ["9", "8", "7", "6", "5", "4", "3", "2", "1"]
+    assert !list.more_after
+
+    // Move row 2 from last page to top: single frame, no gap, no duplicate
+    let moved: Vec<ListRow> = []
+    for i in 0..src.len() {
+        if src[i].id == "2" {
+            moved.push(mk_row("2", 100i64, "t", "r2"))
+        } else {
+            moved.push(ListRow.clone_row(src[i]))
+        }
+    }
+    let f_before = list.last_emitted_frames
+    let before_json = list.to_json()
+    let mv_ops = list.apply_source_rows(moved.view_of())
+    assert list.last_emitted_frames == f_before + 1u64
+    assert verify_replay(before_json, mv_ops.view_of(), list.to_json())
+    assert list.ids() == ["2", "9", "8", "7", "6", "5", "4", "3", "1"]
+    assert list.is_gapless_prefix(moved.view_of())
+}
+
+test "parity(chord): [host/list.test.ts] tail auto-join (empty/short/full), stale moreAfter correction & bulk write" {
+    // Empty, short (2), and exact-full (3) lists with no end auto-join rows behind them
+    let counts: [u64; 3] = [0u64, 2u64, 3u64]
+    for ci in 0..3 {
+        let seed = counts[ci]
+        let rows: Vec<ListRow> = []
+        for i in 1u64..=seed { rows.push(mk_row("$i", i.to_i64(), "t", "r$i")) }
+        let l = ProjectedList.new_paged(3u64, .Desc)
+        l.open(rows.view_of(), .None, 0u64)
+        assert !l.more_after
+        rows.push(mk_row("50", 0i64, "t", "tail"))
+        let _ = l.apply_source_rows(rows.view_of())
+        assert l.rows.len() == seed + 1u64
+        assert l.rows[seed].id == "50"
+        assert !l.more_after
+    }
+
+    // With an end, row behind end waits until more()
+    let base: Vec<ListRow> = [
+        mk_row("4", 4i64, "t", "4"),
+        mk_row("3", 3i64, "t", "3"),
+        mk_row("2", 2i64, "t", "2"),
+        mk_row("1", 1i64, "t", "1"),
+    ]
+    let paged = ProjectedList.new_paged(3u64, .Desc)
+    paged.open(base.view_of(), .None, 0u64)
+    assert paged.ids() == ["4", "3", "2"] && paged.more_after
+    let with_tail: Vec<ListRow> = [
+        mk_row("4", 4i64, "t", "4"),
+        mk_row("3", 3i64, "t", "3"),
+        mk_row("2", 2i64, "t", "2"),
+        mk_row("1", 1i64, "t", "1"),
+        mk_row("50", 0i64, "t", "50"),
+    ]
+    assert paged.apply_source_rows(with_tail.view_of()).is_empty()
+    assert paged.ids() == ["4", "3", "2"]
+
+    // Stale moreAfter corrected by more() loading nothing when tail row is removed
+    let shrunk: Vec<ListRow> = [
+        mk_row("4", 4i64, "t", "4"),
+        mk_row("3", 3i64, "t", "3"),
+        mk_row("2", 2i64, "t", "2"),
+    ]
+    let _ = paged.apply_source_rows_lazy_tail(shrunk.view_of())
+    assert paged.more_after
+    let (fix_ops, added) = paged.load_more(shrunk.view_of(), 1u64)?
+    assert !added && !fix_ops.is_empty() && !paged.more_after
+
+    // Bulk write bringing 20 rows into range appears in one frame (no cap)
+    let bulk: Vec<ListRow> = []
+    for i in 0..shrunk.len() { bulk.push(ListRow.clone_row(shrunk[i])) }
+    for i in 0i64..20i64 { bulk.push(mk_row("${100i64 + i}", 1000i64 + i, "t", "b$i")) }
+    let bulk_before = paged.last_emitted_frames
+    let _ = paged.apply_source_rows(bulk.view_of())
+    assert paged.last_emitted_frames == bulk_before + 1u64
+    assert paged.rows.len() == 23u64
+    assert paged.is_gapless_prefix(bulk.view_of())
+}
+
+test "parity(chord): [host/list.test.ts] whole mode forgets kept end & failed run heals through kept end" {
+    let rows: Vec<ListRow> = []
+    for i in 1i64..=10i64 { rows.push(mk_row("$i", i, "t", "r$i")) }
+    let l = ProjectedList.new_paged(2u64, .Desc)
+    l.open(rows.view_of(), .None, 0u64)
+    let _ = l.load_more(rows.view_of(), 1u64)?
+    assert l.ids() == ["10", "9", "8", "7"]
+
+    // Fail retains rows and kept end; heal restores through kept end (NOT first page!)
+    l.fail("db busy")
+    assert (try l.load_more(rows.view_of(), 1u64)).is_err()
+    rows.push(mk_row("11", 11i64, "t", "new"))
+    let _ = l.heal(rows.view_of())
+    assert l.failed.is_none()
+    assert l.ids() == ["11", "10", "9", "8", "7"]
+
+    // pages -> whole -> pages forgets kept end and opens fresh first page
+    let _ = l.switch_to_whole(rows.view_of())
+    assert l.whole && !l.more_after && l.end_cursor.is_none() && l.rows.len() == 11u64
+    let _ = l.switch_to_paged(2u64, rows.view_of())
+    assert !l.whole && l.more_after && l.ids() == ["11", "10"]
+}
+
+// ============================================================================
+// 3. Host Ordered List (`host/ordered-list.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/ordered-list.test.ts] stable tie-breaking, window clipping & zero ops behind end" {
+    let rows: Vec<ListRow> = [
+        mk_row("b", 10i64, "alpha", "b"),
+        mk_row("a", 10i64, "alpha", "a"),
+        mk_row("c", 10i64, "beta", "c"),
+        mk_row("d", 20i64, "alpha", "d"),
+        mk_row("e", 30i64, "alpha", "e"),
+    ]
+    let l = ProjectedList.new_paged(3u64, .Asc)
+    l.open(rows.view_of(), .None, 0u64)
+    // Tie-breaking: tie_key ascending, then id ascending -> a, b, c
+    assert l.ids() == ["a", "b", "c"] && l.more_after
+
+    // Changes strictly behind end emit zero ops and copy nothing
+    let behind: Vec<ListRow> = [
+        mk_row("a", 10i64, "alpha", "a"),
+        mk_row("b", 10i64, "alpha", "b"),
+        mk_row("c", 10i64, "beta", "c"),
+        mk_row("d", 20i64, "alpha", "d-edited"),
+        mk_row("f", 99i64, "alpha", "f"),
+    ]
+    let reads_before = l.last_emitted_frames
+    assert l.apply_source_rows(behind.view_of()).is_empty()
+    assert l.last_emitted_frames == reads_before
+
+    // Row moving behind end leaves window; row inserted in front joins window
+    let shifted: Vec<ListRow> = [
+        mk_row("0", 1i64, "a", "0"),
+        mk_row("a", 10i64, "alpha", "a"),
+        mk_row("b", 50i64, "alpha", "b-moved-back"),
+        mk_row("c", 10i64, "beta", "c"),
+        mk_row("d", 20i64, "alpha", "d"),
+    ]
+    let _ = l.apply_source_rows(shifted.view_of())
+    assert l.ids() == ["0", "a", "c"]
+    assert l.more_after
+}
+
+test "parity(chord): [host/ordered-list.test.ts] split splices, overlapping fallback, pause/resume (D3) & order restart" {
+    let base: Vec<ListRow> = [
+        mk_row("a", 1i64, "t", "a"),
+        mk_row("b", 2i64, "t", "b"),
+        mk_row("c", 3i64, "t", "c"),
+        mk_row("d", 4i64, "t", "d"),
+    ]
+    let l = ProjectedList.new_paged(2u64, .Asc)
+    l.open(base.view_of(), .None, 0u64)
+    assert l.ids() == ["a", "b"]
+
+    // Non-overlapping split splice across end (remove 1..3, insert aa at 1)
+    let after_split: Vec<ListRow> = [
+        mk_row("a", 1i64, "t", "a"),
+        mk_row("aa", 2i64, "t", "aa"),
+        mk_row("d", 4i64, "t", "d"),
+    ]
+    let (sp_ops, fell_back1) = l.apply_split_splices(after_split.view_of(), [
+        .Splice { path: [], index: 1u64, remove: 2u64, items: [] },
+        .Splice { path: [], index: 1u64, remove: 0u64, items: [j_parse("{\"id\":\"aa\"}")] },
+    ])
+    assert !fell_back1
+    assert !sp_ops.is_empty()
+    assert l.ids() == ["a", "aa"] && l.more_after
+
+    // Overlapping splice triggers whole fallback cleanly
+    let (_, fell_back2) = l.apply_split_splices(after_split.view_of(), [
+        .Splice { path: [], index: 0u64, remove: 1u64, items: [j_parse("{\"id\":\"x\"}"), j_parse("{\"id\":\"y\"}")] },
+        .Splice { path: [], index: 1u64, remove: 1u64, items: [] },
+    ])
+    assert fell_back2
+
+    // Pause returns empty/false on more() and drops end; resume opens fresh first page (D3)
+    l.pause()
+    assert l.end_cursor.is_none()
+    let (p_ops, p_added) = l.load_more(after_split.view_of(), 1u64)?
+    assert p_ops.is_empty() && !p_added
+    let _ = l.resume(after_split.view_of())
+    assert l.ids() == ["a", "aa"]
+
+    // Restart with new sort order always opens first page of new order
+    let _ = l.restart_with_order(.Desc, after_split.view_of())
+    assert l.ids() == ["d", "aa"] && l.more_after
+}
+
+// ============================================================================
+// 4. Host References (`host/reference.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/reference.test.ts] hydration, idempotent release, dirty vs computed derive & never-live release" {
+    let reg = RefRegistry.new()
+    let h1 = reg.acquire("app.twice", "1", true, [
+        mk_member("a", .Some(j_parse("4")), false, true),
+        mk_member("b", .Some(j_parse("6")), false, true),
+    ], [])
+    let h2 = reg.acquire("app.twice", "1", true, [
+        mk_member("a", .Some(j_parse("4")), false, true),
+        mk_member("b", .Some(j_parse("6")), false, true),
+    ], [])
+    reg.open_watch(h1)?
+    reg.open_watch(h2)?
+    assert reg.live_holder_count("app.twice", "1") == 2u64
+
+    // First handle already computed: release does NOT recompute, keeps last value, ends watch
+    reg.release(h1)
+    reg.release(h1)
+    assert reg.live_holder_count("app.twice", "1") == 1u64
+    assert reg.read_member(h1, "a")? == j_parse("4")
+    assert (try reg.open_watch(h1)).is_err()
+    assert (try reg.call_method(h1, "set", false)).is_err()
+    assert reg.handles[0].members[0].compute_count == 0u64
+
+    // Second handle marked dirty: release computes exactly once and keeps updated value
+    reg.mark_member_dirty(h2, "a", j_parse("6"))
+    reg.release(h2)
+    assert reg.live_holder_count("app.twice", "1") == 0u64
+    assert reg.read_member(h2, "a")? == j_parse("6")
+    assert reg.handles[1].members[0].compute_count == 1u64
+
+    // Never-hydrated handle throws end error on read after release
+    let pending = reg.acquire("app.viewer", "9", false, [mk_member("n", .None, false, true)], [])
+    reg.release(pending)
+    assert (try reg.read_member(pending, "n")).is_err()
+}
+
+test "parity(chord): [host/reference.test.ts] 1/2/3-node cycle detection, child ref teardown & keyed pins" {
+    let reg = RefRegistry.new()
+    // Self-cycle
+    let self_err = try reg.add_dependency("a(1)", "a(1)")
+    assert self_err is .Err(.InvalidOp { msg }) && msg == "dependency cycle: a(1) → a(1)"
+
+    // Two-node cycle
+    reg.add_dependency("a(2)", "b(2)")?
+    let two_err = try reg.add_dependency("b(2)", "a(2)")
+    assert two_err is .Err(.InvalidOp { msg }) && msg == "dependency cycle: b(2) → a(2) → b(2)"
+
+    // Three-node cycle
+    reg.add_dependency("x(1)", "y(1)")?
+    reg.add_dependency("y(1)", "z(1)")?
+    let three_err = try reg.add_dependency("z(1)", "x(1)")
+    assert three_err is .Err(.InvalidOp { msg }) && msg == "dependency cycle: z(1) → x(1) → y(1) → z(1)"
+
+    // self.get child ref stays alive until parent is released
+    let parent = reg.acquire("app.viewer", "1", true, [], [])
+    let child = reg.acquire("app.inner", "1", true, [mk_member("n", .Some(j_parse("1")), false, true)], [])
+    reg.attach_child(parent, child)
+    assert reg.live_holder_count("app.inner", "1") == 1u64
+    reg.release(parent)
+    assert reg.live_holder_count("app.inner", "1") == 0u64
+
+    // Keyed member pins: two consumers hold independent pins, each released once
+    let c1 = reg.acquire("app.store", "s", true, [], [])
+    let c2 = reg.acquire("app.store", "s", true, [], [])
+    reg.pin_key(c1, "items", "k1")
+    reg.pin_key(c1, "items", "k1")
+    reg.pin_key(c2, "items", "k1")
+    assert reg.key_pin_count("app.store", "s", "items", "k1") == 2u64
+    reg.release(c1)
+    assert reg.key_pin_count("app.store", "s", "items", "k1") == 1u64
+    reg.release(c2)
+    assert reg.key_pin_count("app.store", "s", "items", "k1") == 0u64
+}
+
+test "parity(chord): [host/reference.test.ts] grantable denial, followed-member lease & target rebind" {
+    let reg = RefRegistry.new()
+    let h = reg.acquire("app.doc", "old", true, [
+        mk_member("plain", .Some(j_parse("1")), false, true),
+        mk_member("secret", .Some(j_parse("99")), true, true),
+        mk_member("derived", .Some(j_parse("5")), false, true),
+    ], ["derived"])
+    assert reg.read_member(h, "secret")? == j_parse("99")
+    reg.call_method(h, "secret", true)?
+
+    // Denial removes grantable member & persists not-granted failure after release
+    reg.set_member_grant(h, "secret", false)
+    assert (try reg.read_member(h, "secret")).is_err()
+    assert (try reg.call_method(h, "secret", true)).is_err()
+    assert reg.read_member(h, "plain")? == j_parse("1")
+
+    // Rebind keeps handle, retargets object & restores grant
+    reg.rebind(h, "new", ["secret"])
+    assert reg.live_holder_count("app.doc", "old") == 0u64
+    assert reg.live_holder_count("app.doc", "new") == 1u64
+    reg.call_method(h, "secret", true)?
+
+    // Unfollowing a failed member clears its cached value
+    reg.follow_member(h, "derived")
+    reg.handles[0].members[2].failed = .Some("boom")
+    reg.unfollow_member(h, "derived")
+    assert reg.handles[0].members[2].value.is_none()
+
+    reg.release(h)
+    assert (try reg.read_member(h, "secret")).is_err()
+}
+
+// ============================================================================
+// 5. Host Follow (`host/follow.test.ts`)
+// ============================================================================
+
+test "parity(chord): [host/follow.test.ts] in-batch coalescing, pre-attach replay, fail-heal replace & detach-once" {
+    let fs = FollowStream.new_attaching()
+    // Pre-attach updates buffer and replay in order on resolve_attach
+    fs.advance(j_parse("{\"n\":5}"), [.Set { path: [.Key { name: "n" }], value: j_parse("5") }], false)
+    fs.advance(j_parse("{\"n\":6}"), [.Set { path: [.Key { name: "n" }], value: j_parse("6") }], false)
+    assert fs.value.is_none()
+    fs.resolve_attach(j_parse("{\"n\":0}"))
+    assert fs.value == .Some(j_parse("{\"n\":6}"))
+
+    // Inside a running batch: multiple advances emit one frame & one derive compute
+    let frames_before = fs.published_frames
+    let computes_before = fs.derive_computes
+    fs.begin_batch()
+    fs.advance(j_parse("{\"n\":1}"), [.Set { path: [.Key { name: "n" }], value: j_parse("1") }], false)
+    fs.advance(j_parse("{\"n\":2}"), [.Set { path: [.Key { name: "n" }], value: j_parse("2") }], false)
+    assert fs.commit_batch()
+    assert fs.published_frames == frames_before + 1u64
+    assert fs.derive_computes == computes_before + 1u64
+    assert fs.last_batch_ops.len() == 2u64
+    assert fs.value == .Some(j_parse("{\"n\":2}"))
+
+    // Decision 140: fail then next value replaces whole
+    fs.fail("stream error")
+    assert fs.phase is .Failed { .. }
+    fs.advance(j_parse("{\"n\":9}"), [.Set { path: [.Key { name: "n" }], value: j_parse("9") }], false)
+    assert fs.phase is .Live
+    assert fs.last_batch_ops == [.Replace { value: j_parse("{\"n\":9}") }]
+
+    // Detach is idempotent (called at most once)
+    fs.detach()
+    fs.detach()
+    fs.end("closed")
+    assert fs.detach_count == 1u64
+}
+
+test "parity(chord): [host/follow.test.ts] changing source detach-before-attach, overtaken attach, A->B->A & withdrawal" {
+    let fo = FollowOver.new()
+    let .Some(tok1) = fo.set_target(.Some("A")) else { assert false; return }
+    assert fo.attachments == 1u64 && fo.detachments == 0u64
+    assert fo.complete_attach(tok1, j_parse("{\"src\":\"A\"}"))
+    assert fo.active_target == .Some("A")
+
+    // Same-turn A -> B -> A cancels out with zero attach/detach churn
+    fo.begin_turn()
+    let _ = fo.set_target(.Some("B"))
+    let _ = fo.set_target(.Some("A"))
+    assert fo.commit_turn().is_none()
+    assert fo.attachments == 1u64 && fo.detachments == 0u64
+
+    // Switching A -> B detaches A before attaching B; overtaken B is detached on resolve!
+    let .Some(tok2) = fo.set_target(.Some("B")) else { assert false; return }
+    assert fo.detachments == 1u64
+    let .Some(tok3) = fo.set_target(.Some("C")) else { assert false; return }
+    assert !fo.complete_attach(tok2, j_parse("{\"src\":\"B\"}"))
+    assert fo.detachments == 2u64
+    assert fo.last_value == .Some(j_parse("{\"src\":\"A\"}"))
+    assert fo.complete_attach(tok3, j_parse("{\"src\":\"C\"}"))
+    assert fo.active_target == .Some("C")
+    assert fo.last_value == .Some(j_parse("{\"src\":\"C\"}"))
+
+    // Withdrawal keeps last value and detaches active observer
+    assert fo.set_target(.None).is_none()
+    assert fo.active_target.is_none()
+    assert fo.detachments == 3u64
+    assert fo.last_value == .Some(j_parse("{\"src\":\"C\"}"))
+
+    // Attach failure increments retry count; end cleans up pending target
+    let .Some(tok4) = fo.set_target(.Some("D")) else { assert false; return }
+    fo.fail_attach(tok4, "offline")
+    assert fo.retry_count == 1u64
+    assert fo.failed == .Some("offline")
+    fo.end()
+    assert fo.ended
+}

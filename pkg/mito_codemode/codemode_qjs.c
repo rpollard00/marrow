@@ -15,6 +15,7 @@
 #define BP_QJS_DEFAULT_STACK     (512u * 1024u)
 #define BP_QJS_DEFAULT_TIMEOUT   5000u
 #define BP_QJS_MAX_CONSOLE_BYTES (4u * 1024u * 1024u)
+#define BP_QJS_MAX_CONSOLE_ITEMS 100000u
 #define BP_QJS_MAX_PENDING_REQS  1024u
 
 #define BP_QJS_STATUS_OK               0
@@ -71,8 +72,10 @@ typedef struct BpQjsSession {
     bool done_ok;
 
     BpBuf console_buf;
+    size_t console_items;
     BpBuf result_buf;
     BpBuf error_buf;
+    BpBuf error_stack_buf;
 
     BpPendingReq *reqs;
     size_t req_head;
@@ -317,6 +320,14 @@ static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc
     size_t len = 0;
     const char *txt = JS_ToCStringLen(ctx, &len, argv[0]);
     if (!txt) return JS_EXCEPTION;
+    if (s->console_items >= BP_QJS_MAX_CONSOLE_ITEMS) {
+        JS_FreeCString(ctx, txt);
+        s->output_overflow = true;
+        s->done = true;
+        s->done_ok = false;
+        bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 100000 items");
+        return JS_ThrowRangeError(ctx, "script output exceeded 100000 items");
+    }
     size_t sep = (s->console_buf.len > 0) ? 1u : 0u;
     if (s->console_buf.len + sep + len > BP_QJS_MAX_CONSOLE_BYTES) {
         JS_FreeCString(ctx, txt);
@@ -328,6 +339,7 @@ static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc
     }
     if (sep > 0) bp_buf_append(&s->console_buf, "\n", 1u);
     bp_buf_append(&s->console_buf, txt, len);
+    s->console_items++;
     JS_FreeCString(ctx, txt);
     return JS_UNDEFINED;
 }
@@ -390,6 +402,14 @@ static JSValue js_bridge_done(JSContext *ctx, JSValueConst this_val, int argc, J
         }
     } else if (s->done_ok) {
         bp_buf_set_cstr(&s->result_buf, "null");
+    }
+    if (!s->done_ok && argc >= 4 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3])) {
+        size_t slen = 0;
+        const char *st = JS_ToCStringLen(ctx, &slen, argv[3]);
+        if (st) {
+            bp_buf_set(&s->error_stack_buf, st, slen);
+            JS_FreeCString(ctx, st);
+        }
     }
     return JS_UNDEFINED;
 }
@@ -530,13 +550,21 @@ static const char *PRELUDE_JS =
 "  }\n"
 "\n"
 "  const nsProxyCache = new Map();\n"
+"  const readOnlySet = function () { return false; };\n"
+"  const readOnlyDefine = function () { return false; };\n"
+"  const readOnlyDelete = function () { return false; };\n"
+"  const readOnlyProto = function () { return null; };\n"
 "  function makeNamespaceProxy(ns) {\n"
 "    if (nsProxyCache.has(ns)) return nsProxyCache.get(ns);\n"
 "    const proxy = new Proxy(Object.create(null), {\n"
 "      get(_target, prop) {\n"
 "        if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') return undefined;\n"
 "        return function (args) { return hostCall(ns, prop, args === undefined ? '{}' : args); };\n"
-"      }\n"
+"      },\n"
+"      set: readOnlySet,\n"
+"      defineProperty: readOnlyDefine,\n"
+"      deleteProperty: readOnlyDelete,\n"
+"      getPrototypeOf: readOnlyProto\n"
 "    });\n"
 "    nsProxyCache.set(ns, proxy);\n"
 "    return proxy;\n"
@@ -545,7 +573,11 @@ static const char *PRELUDE_JS =
 "    get(_target, prop) {\n"
 "      if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') return undefined;\n"
 "      return makeNamespaceProxy(prop);\n"
-"    }\n"
+"    },\n"
+"    set: readOnlySet,\n"
+"    defineProperty: readOnlyDefine,\n"
+"    deleteProperty: readOnlyDelete,\n"
+"    getPrototypeOf: readOnlyProto\n"
 "  });\n"
 "\n"
 "  Object.defineProperty(globalThis, 'hostCall', { value: hostCall, writable: false, enumerable: true, configurable: false });\n"
@@ -608,24 +640,31 @@ static const char *PRELUDE_JS =
 "    }\n"
 "  })();\n"
 "\n"
+"  function stripPreludeFrames(stack) {\n"
+"    if (typeof stack !== 'string') return '';\n"
+"    return stack.split('\\n').filter((line) => !line.includes('codemode-prelude.js')).join('\\n').trim();\n"
+"  }\n"
+"\n"
 "  function reportError(err) {\n"
 "    if (finished) return;\n"
 "    finished = true;\n"
 "    let isOom = false;\n"
 "    let msg = 'Unknown error';\n"
+"    let stack = '';\n"
 "    try {\n"
 "      if (err instanceof ErrorCtor) {\n"
 "        const name = String(err.name);\n"
 "        const m = (err.message !== undefined && err.message !== null) ? String(err.message) : '';\n"
 "        if (name === 'InternalError' && m.includes('out of memory')) isOom = true;\n"
 "        msg = m ? (name + ': ' + m) : name;\n"
+"        stack = stripPreludeFrames(err.stack);\n"
 "      } else {\n"
 "        msg = formatValue(err);\n"
 "      }\n"
 "    } catch {\n"
 "      msg = 'Script threw an undescribable error';\n"
 "    }\n"
-"    bridge.done(false, msg, isOom);\n"
+"    bridge.done(false, msg, isOom, stack);\n"
 "  }\n"
 "\n"
 "  function reportSuccess(value) {\n"
@@ -681,6 +720,34 @@ static const char *PRELUDE_JS =
 "  };\n"
 "})\n";
 
+static void bp_set_filtered_stack(BpBuf *dst, const char *raw) {
+    dst->len = 0;
+    if (!raw || raw[0] == '\0') {
+        if (dst->data) dst->data[0] = '\0';
+        return;
+    }
+    const char *p = raw;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        bool is_prelude = false;
+        if (len >= 19u) {
+            for (size_t i = 0; i + 19u <= len; i++) {
+                if (memcmp(p + i, "codemode-prelude.js", 19u) == 0) {
+                    is_prelude = true;
+                    break;
+                }
+            }
+        }
+        if (!is_prelude && len > 0u) {
+            if (dst->len > 0u) bp_buf_append(dst, "\n", 1u);
+            bp_buf_append(dst, p, len);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
 static int32_t bp_classify_exception(BpQjsSession *s) {
     if (s->output_overflow) {
         if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
@@ -707,6 +774,21 @@ static int32_t bp_classify_exception(BpQjsSession *s) {
         return BP_QJS_STATUS_OOM;
     }
     bp_buf_set_cstr(&s->error_buf, msg);
+    if (JS_IsError(exc)) {
+        JSValue st_val = JS_GetPropertyStr(s->ctx, exc, "stack");
+        if (JS_IsString(st_val)) {
+            const char *st = JS_ToCString(s->ctx, st_val);
+            if (st) {
+                bp_set_filtered_stack(&s->error_stack_buf, st);
+                if (strstr(msg, "SyntaxError") != NULL && s->error_stack_buf.len > 0u) {
+                    bp_buf_append(&s->error_buf, "\n", 1u);
+                    bp_buf_append(&s->error_buf, s->error_stack_buf.data, s->error_stack_buf.len);
+                }
+                JS_FreeCString(s->ctx, st);
+            }
+        }
+        JS_FreeValue(s->ctx, st_val);
+    }
     bool is_oom = (strstr(msg, "out of memory") != NULL);
     bool is_interrupted = (strstr(msg, "interrupted") != NULL);
     JS_FreeCString(s->ctx, msg);
@@ -783,6 +865,7 @@ static void bp_session_free_internal(BpQjsSession *s) {
     bp_buf_free(&s->console_buf);
     bp_buf_free(&s->result_buf);
     bp_buf_free(&s->error_buf);
+    bp_buf_free(&s->error_stack_buf);
     free(s);
 }
 
@@ -1070,6 +1153,12 @@ int32_t bp_qjs_get_error(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_l
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
     return bp_copy_buf(&s->error_buf, out, cap, out_len);
+}
+
+int32_t bp_qjs_get_error_stack(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    return bp_copy_buf(&s->error_stack_buf, out, cap, out_len);
 }
 
 int32_t bp_qjs_get_console(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {

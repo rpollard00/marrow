@@ -1,0 +1,795 @@
+/// Transactional immutable `DeltaTracker` & `TrackedChange` overlay modeling upstream
+/// `packages/chord/test/delta-tracker/tracker.test.ts`:
+/// - Competing changes & stale invalidation on adopt (open and prepared losers invalidated).
+/// - Idempotent abort, foreign/aborted/double-adopt rejection, readable materialized candidates.
+/// - Deep-equality normalization (no-op replace/edits preserve committed revision & identity).
+/// - O(1) replacement semantics, by-value placement cloning, reserved-key rejection.
+/// - Array mutators (`push`, `pop`, `unshift`, `shift`, `splice`, `fill`, `copy_within`, `reverse`).
+/// - Sequential write coalescing, delete-then-set / set-then-delete, append/truncate folding,
+///   and disjoint dense-region `Splice` folding with nested op suppression.
+namespace marrow.ribo_chord
+
+@derive(Copy, Eq, Show)
+pub enum ChangeState {
+    Open
+    Prepared
+    Adopted
+    Aborted
+    Stale
+}
+
+/// Prepared immutable candidate produced by `TrackedChange.prepare` or `DeltaTracker.prepare_replace`.
+/// Candidates remain readable even if subsequently aborted or invalidated by a competing adopt.
+pub struct PreparedChange {
+    pub tracker_id: u64
+    pub base_revision: u64
+    pub base: std.json.Value
+    pub value: std.json.Value
+    pub ops: Vec<DeltaOp>
+    pub aborted: bool
+    priv consumed: bool
+    priv dense_threshold: u64
+}
+
+pub fn PreparedChange.is_aborted(p: PreparedChange) -> bool {
+    p.aborted
+}
+
+pub fn PreparedChange.abort(mut p: PreparedChange) -> () {
+    p.aborted = true
+}
+
+pub fn PreparedChange.op_count(p: PreparedChange) -> u64 {
+    p.ops.len()
+}
+
+/// Root transactional state tracker with monotonic `revision` and competing-change fencing.
+pub struct DeltaTracker {
+    pub tracker_id: u64
+    pub revision: u64
+    pub value: std.json.Value
+    pub adopt_epoch: u64
+    pub dense_threshold: u64
+}
+
+pub fn DeltaTracker.new(tracker_id: u64, initial: std.json.Value) -> DeltaTracker {
+    DeltaTracker {
+        tracker_id,
+        revision: 0u64,
+        value: clone_json(initial),
+        adopt_epoch: 0u64,
+        dense_threshold: 16u64,
+    }
+}
+
+pub fn DeltaTracker.with_dense_threshold(
+    tracker_id: u64,
+    initial: std.json.Value,
+    dense_threshold: u64
+) -> DeltaTracker {
+    let thresh = if dense_threshold == 0u64 { 1u64 } else { dense_threshold }
+    DeltaTracker {
+        tracker_id,
+        revision: 0u64,
+        value: clone_json(initial),
+        adopt_epoch: 0u64,
+        dense_threshold: thresh,
+    }
+}
+
+/// Opens a new competing `TrackedChange` snapshot rooted at the current committed revision.
+pub fn DeltaTracker.begin_change(t: DeltaTracker) -> TrackedChange {
+    TrackedChange {
+        tracker_id: t.tracker_id,
+        base_revision: t.revision,
+        base_epoch: t.adopt_epoch,
+        base: clone_json(t.value),
+        current: clone_json(t.value),
+        state: .Open,
+        dirty: false,
+        raw_ops: [],
+        dense_threshold: t.dense_threshold,
+    }
+}
+
+/// Prepares a direct root replacement. Deeply equal replacements normalize to zero ops
+/// so adopting them preserves the committed revision.
+pub fn DeltaTracker.prepare_replace(t: DeltaTracker, replacement: std.json.Value) -> PreparedChange {
+    let ops: Vec<DeltaOp> = if t.value == replacement {
+        []
+    } else {
+        [.Replace { value: clone_json(replacement) }]
+    }
+    PreparedChange {
+        tracker_id: t.tracker_id,
+        base_revision: t.revision,
+        base: clone_json(t.value),
+        value: clone_json(replacement),
+        ops: move ops,
+        aborted: false,
+        consumed: false,
+        dense_threshold: t.dense_threshold,
+    }
+}
+
+/// Adopts a `PreparedChange`, rejecting foreign, aborted, already-used, or stale candidates.
+/// Increments `revision` and `adopt_epoch` when `ops` is non-empty, invalidating all competitors.
+pub fn DeltaTracker.adopt(mut t: DeltaTracker, mut prepared: PreparedChange) -> () fails { ChordError } {
+    if prepared.tracker_id != t.tracker_id {
+        fail .InvalidOp { msg: "cannot adopt prepared change from a different tracker" }
+    }
+    if prepared.aborted {
+        fail .InvalidOp { msg: "cannot adopt an aborted prepared change" }
+    }
+    if prepared.consumed {
+        fail .InvalidOp { msg: "prepared change has already been used" }
+    }
+    if prepared.base_revision != t.revision {
+        fail .InvalidOp { msg: "prepared change is stale (base revision ${prepared.base_revision}, current ${t.revision})" }
+    }
+    prepared.consumed = true
+    if prepared.ops.is_empty() {
+        return
+    }
+    t.value = clone_json(prepared.value)
+    t.revision += 1u64
+    t.adopt_epoch += 1u64
+}
+
+/// Verifies that replaying `ops` over `base` yields `expected`.
+pub fn verify_replay(base: std.json.Value, ops: [DeltaOp], expected: std.json.Value) -> bool {
+    let replayed = try apply_batch(clone_json(base), ops)
+    match replayed {
+        .Ok(val) => val == expected
+        .Err(_) => false
+    }
+}
+
+/// Open transactional overlay capturing by-value mutations against a snapshot of `DeltaTracker`.
+pub struct TrackedChange {
+    pub tracker_id: u64
+    pub base_revision: u64
+    priv base_epoch: u64
+    pub base: std.json.Value
+    pub current: std.json.Value
+    pub state: ChangeState
+    pub dirty: bool
+    priv raw_ops: Vec<DeltaOp>
+    priv dense_threshold: u64
+}
+
+pub fn TrackedChange.is_open(c: TrackedChange) -> bool {
+    c.state is .Open
+}
+
+pub fn TrackedChange.is_stale_for(c: TrackedChange, tracker: DeltaTracker) -> bool {
+    c.tracker_id != tracker.tracker_id || c.base_epoch != tracker.adopt_epoch
+}
+
+/// Invalidates this change if the tracker adopted a competing change since `begin_change()`.
+pub fn TrackedChange.sync_staleness(mut c: TrackedChange, tracker: DeltaTracker) -> bool {
+    if c.state is .Open && c.is_stale_for(tracker) {
+        c.state = .Stale
+        return true
+    }
+    c.state is .Stale
+}
+
+priv fn TrackedChange.ensure_open(c: TrackedChange) -> () fails { ChordError } {
+    match c.state {
+        .Open => {}
+        .Prepared => fail .InvalidOp { msg: "change is already settled (prepared)" }
+        .Adopted => fail .InvalidOp { msg: "change is already settled (adopted)" }
+        .Aborted => fail .InvalidOp { msg: "change is already settled (aborted)" }
+        .Stale => fail .InvalidOp { msg: "change is stale and settled" }
+    }
+}
+
+pub fn TrackedChange.abort(mut c: TrackedChange) -> () {
+    if c.state is .Open || c.state is .Prepared || c.state is .Stale {
+        c.state = .Aborted
+        c.current = clone_json(c.base)
+        c.dirty = false
+        c.raw_ops.clear()
+    }
+}
+
+/// Reads a JSON value at `path`, returning `.None` if absent (never exposes prototype fields).
+pub fn TrackedChange.get(c: TrackedChange, path: [PathSeg]) -> Option<std.json.Value> fails { ChordError } {
+    c.ensure_open()?
+    validate_path(path, true)?
+    read_at_path(c.current, path)
+}
+
+/// Assigns a value by deep copy (detaches caller aliases). Rejects unsafe keys and array gaps.
+pub fn TrackedChange.set(mut c: TrackedChange, path: [PathSeg], value: std.json.Value) -> () fails { ChordError } {
+    c.ensure_open()?
+    let cloned = clone_json(value)
+    let op: DeltaOp = .Set { path: clone_path(path), value: clone_json(cloned) }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    c.raw_ops.push(.Set { path: clone_path(path), value: move cloned })
+}
+
+/// Deletes an object key or array element. Deleting an absent object key is a no-op.
+pub fn TrackedChange.delete(mut c: TrackedChange, path: [PathSeg]) -> () fails { ChordError } {
+    c.ensure_open()?
+    let op: DeltaOp = .Delete { path: clone_path(path) }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    c.raw_ops.push(.Delete { path: clone_path(path) })
+}
+
+pub fn TrackedChange.append_text(mut c: TrackedChange, path: [PathSeg], suffix: str) -> () fails { ChordError } {
+    c.ensure_open()?
+    if suffix.is_empty() { return }
+    let op: DeltaOp = .Append { path: clone_path(path), suffix: suffix.clone() }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    c.raw_ops.push(.Append { path: clone_path(path), suffix: suffix.clone() })
+}
+
+pub fn TrackedChange.truncate_text(mut c: TrackedChange, path: [PathSeg], count: u64) -> () fails { ChordError } {
+    c.ensure_open()?
+    if count == 0u64 { return }
+    let op: DeltaOp = .Truncate { path: clone_path(path), count }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    c.raw_ops.push(.Truncate { path: clone_path(path), count })
+}
+
+pub fn TrackedChange.splice_array(
+    mut c: TrackedChange,
+    path: [PathSeg],
+    index: u64,
+    remove: u64,
+    items: [std.json.Value]
+) -> Vec<std.json.Value> fails { ChordError } {
+    c.ensure_open()?
+    validate_path(path, true)?
+    let arr = require_array_at(c.current, path)?
+    let len = arr.len()
+    let clamped_idx = if index > len { len } else { index }
+    let avail = len - clamped_idx
+    let clamped_rem = if remove > avail { avail } else { remove }
+    let removed: Vec<std.json.Value> = Vec.with_capacity(clamped_rem)
+    for i in 0..clamped_rem {
+        removed.push(clone_json(arr[clamped_idx + i]))
+    }
+    let cloned_items: Vec<std.json.Value> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        cloned_items.push(clone_json(items[i]))
+    }
+    let op: DeltaOp = .Splice {
+        path: clone_path(path),
+        index: clamped_idx,
+        remove: clamped_rem,
+        items: clone_json_vec(cloned_items.view_of()),
+    }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    c.raw_ops.push(.Splice {
+        path: clone_path(path),
+        index: clamped_idx,
+        remove: clamped_rem,
+        items: move cloned_items,
+    })
+    removed
+}
+
+pub fn TrackedChange.push_array(mut c: TrackedChange, path: [PathSeg], item: std.json.Value) -> u64 fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    let idx = arr.len()
+    let _ = c.splice_array(path, idx, 0u64, [clone_json(item)])?
+    idx + 1u64
+}
+
+pub fn TrackedChange.pop_array(mut c: TrackedChange, path: [PathSeg]) -> Option<std.json.Value> fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    if arr.is_empty() { return .None }
+    let idx = arr.len() - 1u64
+    let removed = c.splice_array(path, idx, 1u64, [])?
+    if removed.is_empty() { .None } else { .Some(clone_json(removed[0])) }
+}
+
+pub fn TrackedChange.unshift_array(mut c: TrackedChange, path: [PathSeg], item: std.json.Value) -> u64 fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    let new_len = arr.len() + 1u64
+    let _ = c.splice_array(path, 0u64, 0u64, [clone_json(item)])?
+    new_len
+}
+
+pub fn TrackedChange.shift_array(mut c: TrackedChange, path: [PathSeg]) -> Option<std.json.Value> fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    if arr.is_empty() { return .None }
+    let removed = c.splice_array(path, 0u64, 1u64, [])?
+    if removed.is_empty() { .None } else { .Some(clone_json(removed[0])) }
+}
+
+/// Fills `[start, end)` with independent deep clones of `value`.
+pub fn TrackedChange.fill_array(
+    mut c: TrackedChange,
+    path: [PathSeg],
+    value: std.json.Value,
+    start: u64,
+    end: u64
+) -> () fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    let len = arr.len()
+    let s = if start > len { len } else { start }
+    let e = if end > len { len } else { end }
+    if s >= e { return }
+    let count = e - s
+    let items: Vec<std.json.Value> = Vec.with_capacity(count)
+    for _ in 0..count {
+        items.push(clone_json(value))
+    }
+    let _ = c.splice_array(path, s, count, items.view_of())?
+}
+
+/// Copies `[start, end)` to `target`, snapshotting source slice first to handle self-overlap.
+pub fn TrackedChange.copy_within_array(
+    mut c: TrackedChange,
+    path: [PathSeg],
+    target: u64,
+    start: u64,
+    end: u64
+) -> () fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    let len = arr.len()
+    let s = if start > len { len } else { start }
+    let e = if end > len { len } else { end }
+    let t = if target > len { len } else { target }
+    if s >= e || t == len { return }
+    let avail_dst = len - t
+    let count = if e - s < avail_dst { e - s } else { avail_dst }
+    let snap: Vec<std.json.Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        snap.push(clone_json(arr[s + i]))
+    }
+    let _ = c.splice_array(path, t, count, snap.view_of())?
+}
+
+pub fn TrackedChange.reverse_array(mut c: TrackedChange, path: [PathSeg]) -> () fails { ChordError } {
+    c.ensure_open()?
+    let arr = require_array_at(c.current, path)?
+    let len = arr.len()
+    if len <= 1u64 { return }
+    let perm: Vec<u64> = Vec.with_capacity(len)
+    for i in 0..len {
+        perm.push(len - 1u64 - i)
+    }
+    let op: DeltaOp = .Permute { path: clone_path(path), permutation: perm }
+    let next = apply_op(c.current, op)?
+    c.current = move next
+    c.dirty = true
+    let perm2: Vec<u64> = Vec.with_capacity(len)
+    for i in 0..len {
+        perm2.push(len - 1u64 - i)
+    }
+    c.raw_ops.push(.Permute { path: clone_path(path), permutation: perm2 })
+}
+
+/// Seals the change and emits a minimal normalized `PreparedChange`:
+/// - Returns empty `ops` when `current == base` (deeply equal writes, cancelled reverse/push+pop, etc.).
+/// - Applies disjoint dense-array region folding when an array has runs >= `dense_threshold`.
+pub fn TrackedChange.prepare(mut c: TrackedChange) -> PreparedChange fails { ChordError } {
+    c.ensure_open()?
+    c.state = .Prepared
+    let ops: Vec<DeltaOp> = if !c.dirty || c.current == c.base {
+        []
+    } else {
+        diff_with_dense_regions(c.base, c.current, c.dense_threshold)
+    }
+    PreparedChange {
+        tracker_id: c.tracker_id,
+        base_revision: c.base_revision,
+        base: clone_json(c.base),
+        value: clone_json(c.current),
+        ops: move ops,
+        aborted: false,
+        consumed: false,
+        dense_threshold: c.dense_threshold,
+    }
+}
+
+/// Coalesces a flat sequence of raw `DeltaOp`s:
+/// - Sequential primitive `Set`s to the same path collapse to the final `Set`.
+/// - `Append` after `Set(str)` merges directly into the `Set`.
+/// - Sequential `Append`s on the same path concatenate.
+/// - `Set` then `Delete` on the same path cancels out if the key was absent in `base`
+///   (checked against optional `base`), or collapses to `Delete` otherwise.
+/// - `Delete` then `Set` on the same path collapses to `Set`.
+pub fn coalesce_ops(base: Option<std.json.Value>, ops: [DeltaOp]) -> Vec<DeltaOp> {
+    let out: Vec<DeltaOp> = []
+    let key_idx: std.Map<str, u64> = std.Map.new()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        match op {
+            .Replace { value } => {
+                out.clear()
+                key_idx.clear()
+                out.push(.Replace { value: clone_json(value) })
+            }
+            .Set { path, value } => {
+                let k = path_key(path.view_of())
+                match key_idx.lookup(k) {
+                    .Some(pos) => {
+                        match out[pos] {
+                            .Set { .. } => {
+                                out[pos] = .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+                            }
+                            .Delete { .. } => {
+                                out[pos] = .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+                            }
+                            .Append { .. } => {
+                                out[pos] = .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+                            }
+                            .Truncate { .. } => {
+                                out[pos] = .Set { path: clone_path(path.view_of()), value: clone_json(value) }
+                            }
+                            _ => {
+                                let np = out.len()
+                                out.push(.Set { path: clone_path(path.view_of()), value: clone_json(value) })
+                                key_idx.insert(move k, np)
+                            }
+                        }
+                    }
+                    .None => {
+                        if !is_primitive_json(value) {
+                            key_idx.clear()
+                        }
+                        let np = out.len()
+                        out.push(.Set { path: clone_path(path.view_of()), value: clone_json(value) })
+                        if is_primitive_json(value) {
+                            key_idx.insert(move k, np)
+                        }
+                    }
+                }
+            }
+            .Delete { path } => {
+                let k = path_key(path.view_of())
+                let was_absent: bool = match base {
+                    .Some(b) => read_at_path(b, path.view_of()).is_none()
+                    .None => false
+                }
+                match key_idx.lookup(k) {
+                    .Some(pos) => {
+                        if was_absent && out[pos] is .Set { .. } {
+                            // Remove the cancelled Set and compact indexes after it.
+                            let compacted: Vec<DeltaOp> = []
+                            let next_map: std.Map<str, u64> = std.Map.new()
+                            for j in 0..out.len() {
+                                if j != pos {
+                                    let idx = compacted.len()
+                                    if leaf_path_key(out[j]) is .Some(pk) {
+                                        next_map.insert(move pk, idx)
+                                    }
+                                    compacted.push(DeltaOp.clone_op(out[j]))
+                                }
+                            }
+                            out = move compacted
+                            key_idx = move next_map
+                        } else {
+                            out[pos] = .Delete { path: clone_path(path.view_of()) }
+                        }
+                    }
+                    .None => {
+                        if !was_absent {
+                            let np = out.len()
+                            out.push(.Delete { path: clone_path(path.view_of()) })
+                            key_idx.insert(move k, np)
+                        }
+                    }
+                }
+            }
+            .Append { path, suffix } => {
+                let k = path_key(path.view_of())
+                match key_idx.lookup(k) {
+                    .Some(pos) => {
+                        match out[pos] {
+                            .Append { path: prev_p, suffix: prev_s } => {
+                                let merged = prev_s.clone()
+                                merged.push(suffix)
+                                out[pos] = .Append { path: clone_path(prev_p.view_of()), suffix: move merged }
+                            }
+                            .Set { path: prev_p, value: .Str { value: prev_s } } => {
+                                let merged = prev_s.clone()
+                                merged.push(suffix)
+                                out[pos] = .Set { path: clone_path(prev_p.view_of()), value: .Str { value: move merged } }
+                            }
+                            _ => {
+                                let np = out.len()
+                                out.push(.Append { path: clone_path(path.view_of()), suffix: suffix.clone() })
+                                key_idx.insert(move k, np)
+                            }
+                        }
+                    }
+                    .None => {
+                        let np = out.len()
+                        out.push(.Append { path: clone_path(path.view_of()), suffix: suffix.clone() })
+                        key_idx.insert(move k, np)
+                    }
+                }
+            }
+            .Truncate { path, count } => {
+                let k = path_key(path.view_of())
+                match key_idx.lookup(k) {
+                    .Some(pos) => {
+                        match out[pos] {
+                            .Truncate { path: prev_p, count: prev_c } => {
+                                out[pos] = .Truncate { path: clone_path(prev_p.view_of()), count: prev_c + count }
+                            }
+                            .Append { path: prev_p, suffix: prev_s } => {
+                                if count <= prev_s.len() {
+                                    let remain = prev_s.len() - count
+                                    let trimmed = prev_s[0..remain].clone()
+                                    if trimmed.is_empty() {
+                                        let compacted: Vec<DeltaOp> = []
+                                        let next_map: std.Map<str, u64> = std.Map.new()
+                                        for j in 0..out.len() {
+                                            if j != pos {
+                                                let idx = compacted.len()
+                                                if leaf_path_key(out[j]) is .Some(pk) {
+                                                    next_map.insert(move pk, idx)
+                                                }
+                                                compacted.push(DeltaOp.clone_op(out[j]))
+                                            }
+                                        }
+                                        out = move compacted
+                                        key_idx = move next_map
+                                    } else {
+                                        out[pos] = .Append { path: clone_path(prev_p.view_of()), suffix: move trimmed }
+                                    }
+                                } else {
+                                    out[pos] = .Truncate { path: clone_path(prev_p.view_of()), count: count - prev_s.len() }
+                                }
+                            }
+                            _ => {
+                                let np = out.len()
+                                out.push(.Truncate { path: clone_path(path.view_of()), count })
+                                key_idx.insert(move k, np)
+                            }
+                        }
+                    }
+                    .None => {
+                        let np = out.len()
+                        out.push(.Truncate { path: clone_path(path.view_of()), count })
+                        key_idx.insert(move k, np)
+                    }
+                }
+            }
+            _ => {
+                key_idx.clear()
+                out.push(DeltaOp.clone_op(op))
+            }
+        }
+    }
+    out
+}
+
+/// Diffs two JSON values while folding contiguous dense array edit regions (`len >= threshold`)
+/// into bounded `Splice` ops, suppressing nested leaf/structural ops inside those regions.
+pub fn diff_with_dense_regions(
+    before: std.json.Value,
+    after: std.json.Value,
+    dense_threshold: u64
+) -> Vec<DeltaOp> {
+    let thresh = if dense_threshold == 0u64 { 1u64 } else { dense_threshold }
+    let out: Vec<DeltaOp> = []
+    let path: Vec<PathSeg> = []
+    collect_dense_diff(before, after, mut path, thresh, mut out)
+    out
+}
+
+priv fn collect_dense_diff(
+    before: std.json.Value,
+    after: std.json.Value,
+    mut path: Vec<PathSeg>,
+    thresh: u64,
+    mut out: Vec<DeltaOp>
+) -> () {
+    if before == after { return }
+    match (before, after) {
+        (.List { items: bi }, .List { items: ai }) => {
+            // If length changed drastically or differs from same-length dense region check,
+            // fall back to `diff_revisions` when lengths differ; for equal-length arrays detect
+            // contiguous dense runs cleanly so disjoint regions become separate bounded Splices!
+            if bi.len() != ai.len() {
+                let sub = diff_revisions(before, after)
+                for i in 0..sub.len() {
+                    out.push(prefix_op(path.view_of(), sub[i]))
+                }
+                return
+            }
+            let len = bi.len()
+            let i: u64 = 0u64
+            while i < len {
+                if bi[i] == ai[i] {
+                    i += 1u64
+                    continue
+                }
+                let run_start = i
+                while i < len && bi[i] != ai[i] {
+                    i += 1u64
+                }
+                let run_len = i - run_start
+                if run_len >= thresh {
+                    let items: Vec<std.json.Value> = Vec.with_capacity(run_len)
+                    for k in run_start..i {
+                        items.push(clone_json(ai[k]))
+                    }
+                    out.push(.Splice {
+                        path: clone_path(path.view_of()),
+                        index: run_start,
+                        remove: run_len,
+                        items: move items,
+                    })
+                } else {
+                    for k in run_start..i {
+                        path.push(.Index { idx: k })
+                        collect_dense_diff(bi[k], ai[k], mut path, thresh, mut out)
+                        pop_tracker_path(mut path)
+                    }
+                }
+            }
+        }
+        (.Object { keys: bk, values: bv }, .Object { keys: ak, values: av }) => {
+            let has_reserved = for i in 0..ak.len() {
+                if is_reserved_key(ak[i]) { break true }
+            } else { false }
+            if has_reserved {
+                // Skip emitting unsafe nested paths directly; replace parent object instead.
+                if path.is_empty() {
+                    out.push(.Replace { value: clone_json(after) })
+                } else {
+                    out.push(.Set { path: clone_path(path.view_of()), value: clone_json(after) })
+                }
+                return
+            }
+            // Emit deletes for removed keys
+            for i in 0..bk.len() {
+                let k = bk[i]
+                if find_key_idx(ak.view_of(), k).is_none() {
+                    path.push(.Key { name: k.clone() })
+                    out.push(.Delete { path: clone_path(path.view_of()) })
+                    pop_tracker_path(mut path)
+                }
+            }
+            // Emit sets / nested diffs for present keys
+            for i in 0..ak.len() {
+                let k = ak[i]
+                match find_key_idx(bk.view_of(), k) {
+                    .None => {
+                        path.push(.Key { name: k.clone() })
+                        out.push(.Set { path: clone_path(path.view_of()), value: clone_json(av[i]) })
+                        pop_tracker_path(mut path)
+                    }
+                    .Some(bi) => {
+                        if bv[bi] != av[i] {
+                            path.push(.Key { name: k.clone() })
+                            collect_dense_diff(bv[bi], av[i], mut path, thresh, mut out)
+                            pop_tracker_path(mut path)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let sub = diff_revisions(before, after)
+            for i in 0..sub.len() {
+                out.push(prefix_op(path.view_of(), sub[i]))
+            }
+        }
+    }
+}
+
+priv fn prefix_op(prefix: [PathSeg], op: DeltaOp) -> DeltaOp {
+    match op {
+        .Replace { value } => {
+            if prefix.is_empty() {
+                .Replace { value: clone_json(value) }
+            } else {
+                .Set { path: clone_path(prefix), value: clone_json(value) }
+            }
+        }
+        .Set { path, value } => .Set { path: join_paths(prefix, path.view_of()), value: clone_json(value) }
+        .Delete { path } => .Delete { path: join_paths(prefix, path.view_of()) }
+        .Append { path, suffix } => .Append { path: join_paths(prefix, path.view_of()), suffix: suffix.clone() }
+        .Truncate { path, count } => .Truncate { path: join_paths(prefix, path.view_of()), count }
+        .Splice { path, index, remove, items } => .Splice {
+            path: join_paths(prefix, path.view_of()),
+            index,
+            remove,
+            items: clone_json_vec(items.view_of()),
+        }
+        .Permute { path, permutation } => {
+            let perm: Vec<u64> = Vec.with_capacity(permutation.len())
+            for i in 0..permutation.len() { perm.push(permutation[i]) }
+            .Permute { path: join_paths(prefix, path.view_of()), permutation: perm }
+        }
+    }
+}
+
+priv fn pop_tracker_path(mut path: Vec<PathSeg>) -> () {
+    let _ = path.pop() catch { NotFound { .. } => return }
+}
+
+priv fn join_paths(a: [PathSeg], b: [PathSeg]) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..a.len() { out.push(PathSeg.clone_seg(a[i])) }
+    for i in 0..b.len() { out.push(PathSeg.clone_seg(b[i])) }
+    out
+}
+
+priv fn clone_json_vec(items: [std.json.Value]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { out.push(clone_json(items[i])) }
+    out
+}
+
+priv fn find_key_idx(keys: [str], target: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_reserved_key(name: str) -> bool {
+    name == "__proto__" || name == "constructor" || name == "prototype"
+}
+
+priv fn leaf_path_key(op: DeltaOp) -> Option<str> {
+    match op {
+        .Set { path, value } => if is_primitive_json(value) { .Some(path_key(path.view_of())) } else { .None }
+        .Delete { path } => .Some(path_key(path.view_of()))
+        .Append { path, suffix: _ } => .Some(path_key(path.view_of()))
+        .Truncate { path, count: _ } => .Some(path_key(path.view_of()))
+        _ => .None
+    }
+}
+
+priv fn read_at_path(root: std.json.Value, path: [PathSeg]) -> Option<std.json.Value> {
+    let cur = clone_json(root)
+    for i in 0..path.len() {
+        match (cur, path[i]) {
+            (.Object { keys, values }, .Key { name }) => {
+                match find_key_idx(keys.view_of(), name) {
+                    .Some(idx) => cur = clone_json(values[idx])
+                    .None => return .None
+                }
+            }
+            (.List { items }, .Index { idx }) => {
+                if idx >= items.len() { return .None }
+                cur = clone_json(items[idx])
+            }
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn require_array_at(root: std.json.Value, path: [PathSeg]) -> Vec<std.json.Value> fails { ChordError } {
+    let .Some(v) = read_at_path(root, path) else {
+        fail .PathError { msg: "missing array at path ${path_key(path)}" }
+    }
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(clone_json(items[i])) }
+            out
+        }
+        _ => fail .PathError { msg: "expected array at path ${path_key(path)}" }
+    }
+}

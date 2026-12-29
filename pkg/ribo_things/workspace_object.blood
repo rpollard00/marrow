@@ -1,0 +1,892 @@
+/// Place / Workspace object lifecycle, normalized path deduplication, archive/restore,
+/// active place selection & fallback, child Thing binding/reparenting, cascade/orphan
+/// semantics, hide switches, quiet places, and role-tick access evaluation.
+/// Adapts upstream `apps/roam/test/things/workspace-object.test.ts`.
+namespace marrow.ribo_things
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceRemovalPolicy {
+    /// Fail closed if any active child places or child things exist.
+    RefuseIfNonEmpty
+    /// Cascade soft-archive to child places and child things.
+    CascadeArchive
+    /// Cascade permanent retirement/deletion to child places and child things.
+    CascadeRetire
+    /// Reparent child places and child things to the nearest live parent (or default `"home"`).
+    ReparentToParent
+}
+
+@derive(Eq, Show)
+pub enum WorkspaceOpensWith {
+    None
+    App { app_id: str }
+    View { view_id: str }
+}
+
+pub fn WorkspaceOpensWith.clone_ow(ow: WorkspaceOpensWith) -> WorkspaceOpensWith {
+    match ow {
+        .None => .None
+        .App { app_id } => .App { app_id: app_id.clone() }
+        .View { view_id } => .View { view_id: view_id.clone() }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceTick {
+    Present
+    Move
+    Rename
+    Hide
+    Share
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceAccessInfo {
+    pub place_id: str
+    pub present: bool
+    pub inert: bool
+    pub effective_role: RoamRole
+    pub ticks: Vec<WorkspaceTick>
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceArchiveOutcome {
+    pub archived_place_ids: Vec<str>
+    pub archived_thing_ids: Vec<str>
+    pub reparented_thing_ids: Vec<str>
+    pub active_place_id: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceRestoreOutcome {
+    pub restored_place_ids: Vec<str>
+    pub restored_thing_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceRetireOutcome {
+    pub retired_place_ids: Vec<str>
+    pub deleted_thing_ids: Vec<str>
+    pub reparented_thing_ids: Vec<str>
+    pub reparented_place_ids: Vec<str>
+    pub active_place_id: Option<str>
+}
+
+priv struct PlaceSettings {
+    place_id: str
+    opens_with: WorkspaceOpensWith
+    shows_things: bool
+    hidden_things: Vec<str>
+}
+
+/// Normalizes a workspace filesystem directory path (resolving `.`/`..`, collapsing redundant
+/// slashes, stripping trailing slashes except `"/"`) for path deduplication.
+pub fn normalize_workspace_path(raw: str) -> str fails { ThingsError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") {
+        fail .InvalidInput { msg: "workspace directory must be an absolute path: '$raw'" }
+    }
+    let norm = std.path.normalize(trimmed)
+    while norm.len() > 1u64 && norm.ends_with("/") {
+        norm = norm[0..norm.len() - 1u64].clone()
+    }
+    norm
+}
+
+/// Finds a live `Place` whose normalized directory matches `raw_path`.
+pub fn find_place_by_normalized_path(
+    store: marrow.ribo_chord.ChordStore,
+    raw_path: str,
+    include_archived: bool
+) -> Option<Place>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let target = normalize_workspace_path(raw_path)?
+    let all = list_places(store, include_archived)?
+    for i in 0..all.len() {
+        let p_norm = normalize_workspace_path(all[i].directory)?
+        if p_norm == target {
+            return .Some(Place.clone_place(all[i]))
+        }
+    }
+    .None
+}
+
+/// Creates a `Place` while enforcing normalized path deduplication across all live places.
+pub fn create_workspace_dedup(
+    mut store: marrow.ribo_chord.ChordStore,
+    input: CreatePlaceInput,
+    now_ms: i64
+) -> PlaceMutationResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let norm_dir = normalize_workspace_path(input.directory)?
+    if find_place_by_normalized_path(store, norm_dir, true)? is .Some(existing) {
+        fail .AlreadyExists { entity: "place_path", id: existing.id }
+    }
+    let normalized_input = CreatePlaceInput {
+        id: input.id.clone(),
+        name: input.name.clone(),
+        directory: norm_dir,
+        parent_id: match input.parent_id {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        },
+        pinned: input.pinned,
+        is_default_home: input.is_default_home,
+        is_private: input.is_private,
+        git: match input.git {
+            .Some(g) => .Some(GitMetadata.clone_meta(g))
+            .None => .None
+        },
+    }
+    create_place(mut store, normalized_input, now_ms)?
+}
+
+/// Stateful coordinator for Workspace objects: active place selection & fallback,
+/// `opens_with`, `shows_things` (quiet places), hidden-from-above switches,
+/// override-kind uniqueness, and cascade/orphan lifecycle operations.
+pub struct WorkspaceObjectManager {
+    pub active_place_id: Option<str>
+    priv settings: Vec<PlaceSettings>
+    priv override_kinds: Vec<ThingKind>
+}
+
+pub fn WorkspaceObjectManager.new() -> WorkspaceObjectManager {
+    WorkspaceObjectManager {
+        active_place_id: .None,
+        settings: [],
+        override_kinds: [],
+    }
+}
+
+/// Registers `kind` as an override kind (at most one active instance per workspace).
+pub fn WorkspaceObjectManager.register_override_kind(
+    mut mgr: WorkspaceObjectManager,
+    kind: ThingKind
+) -> () {
+    if !mgr.override_kinds.contains(kind) {
+        mgr.override_kinds.push(kind)
+    }
+}
+
+priv fn find_settings_idx(settings: [PlaceSettings], place_id: str) -> Option<u64> {
+    for i in 0..settings.len() {
+        if settings[i].place_id == place_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_settings_idx(mut mgr: WorkspaceObjectManager, place_id: str) -> u64 {
+    if find_settings_idx(mgr.settings.view_of(), place_id) is .Some(idx) {
+        return idx
+    }
+    let idx = mgr.settings.len()
+    mgr.settings.push(PlaceSettings {
+        place_id: place_id.clone(),
+        opens_with: .None,
+        shows_things: true,
+        hidden_things: [],
+    })
+    idx
+}
+
+/// Returns `opens_with` setting for `place_id`.
+pub fn WorkspaceObjectManager.opens_with(mgr: WorkspaceObjectManager, place_id: str) -> WorkspaceOpensWith {
+    if find_settings_idx(mgr.settings.view_of(), place_id) is .Some(idx) {
+        return WorkspaceOpensWith.clone_ow(mgr.settings[idx].opens_with)
+    }
+    .None
+}
+
+/// Returns whether `place_id` shows things from above (`false` = quiet place).
+pub fn WorkspaceObjectManager.shows_things(mgr: WorkspaceObjectManager, place_id: str) -> bool {
+    if find_settings_idx(mgr.settings.view_of(), place_id) is .Some(idx) {
+        return mgr.settings[idx].shows_things
+    }
+    true
+}
+
+/// Checks if a place is effectively archived (itself archived or has an archived ancestor).
+pub fn is_place_effectively_archived(
+    store: marrow.ribo_chord.ChordStore,
+    place_id: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let all = list_places(store, true)?
+    let path = place_ancestor_path(all.view_of(), place_id)
+    for i in 0..path.len() {
+        for j in 0..all.len() {
+            if all[j].id == path[i] && all[j].status == .Archived {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Sets `opens_with` on a live, active workspace (refuses archived or missing workspaces alike).
+pub fn WorkspaceObjectManager.set_opens_with(
+    mut mgr: WorkspaceObjectManager,
+    store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    opens_with: WorkspaceOpensWith
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(p) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if p.status == .Archived || is_place_effectively_archived(store, place_id)? {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    let idx = ensure_settings_idx(mut mgr, place_id)
+    mgr.settings[idx].opens_with = WorkspaceOpensWith.clone_ow(opens_with)
+}
+
+/// Sets whether `place_id` shows things from above (`false` makes it a quiet place).
+pub fn WorkspaceObjectManager.set_shows_things(
+    mut mgr: WorkspaceObjectManager,
+    store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    shown: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(p) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if p.status == .Archived {
+        fail .Archived { entity: "place", id: place_id.clone() }
+    }
+    let idx = ensure_settings_idx(mut mgr, place_id)
+    mgr.settings[idx].shows_things = shown
+}
+
+/// Hides or shows a thing coming from an ancestor workspace at `place_id`.
+/// Enforces upstream `fromAboveOnly`: hiding a thing living directly at `place_id` is refused.
+pub fn WorkspaceObjectManager.hide_thing_from_above(
+    mut mgr: WorkspaceObjectManager,
+    store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    thing_id: str,
+    shown: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(p) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if p.status == .Archived {
+        fail .Archived { entity: "place", id: place_id.clone() }
+    }
+    let .Some(t) = get_thing(store, thing_id)? else {
+        fail .NotFound { entity: "thing", id: thing_id.clone() }
+    }
+    if t.meta.place_id == place_id {
+        fail .InvalidInput { msg: "fromAboveOnly: cannot hide a thing living directly in '$place_id'" }
+    }
+    let all = list_places(store, true)?
+    let path = place_ancestor_path(all.view_of(), place_id)
+    if !path.contains(t.meta.place_id) {
+        fail .InvalidInput { msg: "fromAboveOnly: thing '$thing_id' is not on ancestor path of '$place_id'" }
+    }
+    let idx = ensure_settings_idx(mut mgr, place_id)
+    let next_hidden: Vec<str> = []
+    for i in 0..mgr.settings[idx].hidden_things.len() {
+        let h = mgr.settings[idx].hidden_things[i]
+        if h != thing_id {
+            next_hidden.push(h.clone())
+        }
+    }
+    if !shown {
+        next_hidden.push(thing_id.clone())
+    }
+    mgr.settings[idx].hidden_things = move next_hidden
+}
+
+/// Returns whether `thing_id` is hidden at `place_id` (either via explicit hide switch or quiet place).
+pub fn WorkspaceObjectManager.is_thing_hidden_at(
+    mgr: WorkspaceObjectManager,
+    place_id: str,
+    thing_id: str
+) -> bool {
+    let .Some(idx) = find_settings_idx(mgr.settings.view_of(), place_id) else {
+        return false
+    }
+    if mgr.settings[idx].hidden_things.contains(thing_id) {
+        return true
+    }
+    !mgr.settings[idx].shows_things
+}
+
+/// Selects `place_id` as the active workspace (refusing missing or archived places).
+pub fn WorkspaceObjectManager.select_active_place(
+    mut mgr: WorkspaceObjectManager,
+    store: marrow.ribo_chord.ChordStore,
+    place_id: str
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(p) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if p.status == .Archived || is_place_effectively_archived(store, place_id)? {
+        fail .Archived { entity: "place", id: place_id.clone() }
+    }
+    mgr.active_place_id = .Some(place_id.clone())
+    place_id.clone()
+}
+
+/// Resolves the active workspace, falling back deterministically when the current active place
+/// was archived or retired: nearest live active ancestor -> default `"home"` -> first active place.
+pub fn WorkspaceObjectManager.resolve_active_place(
+    mut mgr: WorkspaceObjectManager,
+    store: marrow.ribo_chord.ChordStore,
+    fallback_ancestor_hint: Option<str>
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let all = list_places(store, true)?
+    // Check if current active place is still live and active (and no archived ancestor).
+    if mgr.active_place_id is .Some(cur_id) {
+        let cur_place: Option<Place> = for i in 0..all.len() {
+            if all[i].id == cur_id { break .Some(Place.clone_place(all[i])) }
+        } else {
+            .None
+        }
+        if cur_place is .Some(cp) {
+            if cp.status == .Active && !is_place_effectively_archived(store, cur_id)? {
+                return .Some(cur_id.clone())
+            }
+            // Walk up its ancestors for nearest active place.
+            let path = place_ancestor_path(all.view_of(), cur_id)
+            let plen = path.len()
+            for step in 1..plen {
+                let anc = path[plen - 1u64 - step]
+                if !is_place_effectively_archived(store, anc)? {
+                    mgr.active_place_id = .Some(anc.clone())
+                    return .Some(anc.clone())
+                }
+            }
+        }
+    }
+
+    // Check caller-supplied ancestor hint (useful when the previous place was retired).
+    if fallback_ancestor_hint is .Some(hint_id) {
+        if get_place(store, hint_id)? is .Some(hp) {
+            if hp.status == .Active && !is_place_effectively_archived(store, hint_id)? {
+                mgr.active_place_id = .Some(hint_id.clone())
+                return .Some(hint_id.clone())
+            }
+        }
+    }
+
+    // Fallback to default home place if active.
+    if get_place(store, DEFAULT_HOME_PLACE_ID)? is .Some(home) {
+        if home.status == .Active {
+            mgr.active_place_id = .Some(DEFAULT_HOME_PLACE_ID)
+            return .Some(DEFAULT_HOME_PLACE_ID)
+        }
+    }
+
+    // Fallback to first active place.
+    let active = list_places(store, false)?
+    if !active.is_empty() {
+        let first_id = active[0].id.clone()
+        mgr.active_place_id = .Some(first_id.clone())
+        return .Some(first_id)
+    }
+
+    mgr.active_place_id = .None
+    .None
+}
+
+/// Collects all descendant place IDs of `root_id` (bottom-up: deepest children first).
+priv fn collect_descendant_places_bottom_up(all: [Place], root_id: str) -> Vec<str> {
+    let bfs: Vec<str> = [root_id.clone()]
+    let idx = 0u64
+    while idx < bfs.len() {
+        let cur = bfs[idx].clone()
+        for i in 0..all.len() {
+            if all[i].parent_id == .Some(cur.clone()) {
+                if !bfs.contains(all[i].id) {
+                    bfs.push(all[i].id.clone())
+                }
+            }
+        }
+        idx += 1u64
+    }
+    // Return descendants (excluding root_id itself) in reverse BFS order (deepest first).
+    let out: Vec<str> = []
+    let n = bfs.len()
+    if n > 1u64 {
+        for k in 0..(n - 1u64) {
+            out.push(bfs[n - 1u64 - k].clone())
+        }
+    }
+    out
+}
+
+/// Moves (reparents) a `Thing` from `from_place_id` to `to_place_id`, enforcing:
+/// 1. Thing currently lives at `from_place_id`.
+/// 2. Destination `to_place_id` is live and active (not archived).
+/// 3. Thing is not hidden on the path from `from_place_id` to `to_place_id`.
+/// 4. If `thing.kind` is an override kind, `to_place_id` does not already hold one.
+pub fn WorkspaceObjectManager.reparent_thing(
+    mgr: WorkspaceObjectManager,
+    mut store: marrow.ribo_chord.ChordStore,
+    thing_id: str,
+    from_place_id: str,
+    to_place_id: str,
+    now_ms: i64
+) -> ThingMutationResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let .Some(t) = get_thing(store, thing_id)? else {
+        fail .NotFound { entity: "thing", id: thing_id.clone() }
+    }
+    if t.meta.place_id != from_place_id {
+        fail .InvalidInput { msg: "thing '$thing_id' does not live at '$from_place_id'" }
+    }
+    let .Some(dst) = get_place(store, to_place_id)? else {
+        fail .NotFound { entity: "place", id: to_place_id.clone() }
+    }
+    if dst.status == .Archived || is_place_effectively_archived(store, to_place_id)? {
+        fail .Archived { entity: "place", id: to_place_id.clone() }
+    }
+    if mgr.is_thing_hidden_at(to_place_id, thing_id) {
+        fail .InvalidInput { msg: "thing '$thing_id' is hidden at destination '$to_place_id'" }
+    }
+    if mgr.override_kinds.contains(t.kind) {
+        let dst_things = list_things_in_place(store, to_place_id, false)?
+        for i in 0..dst_things.len() {
+            if dst_things[i].kind == t.kind && dst_things[i].id != thing_id {
+                fail .AlreadyExists { entity: "override_kind", id: t.kind.as_str() }
+            }
+        }
+    }
+    update_thing(mut store, thing_id, ThingPatch {
+        place_id: .Some(to_place_id.clone()),
+    }, now_ms)?
+}
+
+/// Archives `place_id` (optionally verifying `expected_parent_id`), applying `policy` to
+/// child places/things and updating active-place selection fallback.
+pub fn WorkspaceObjectManager.archive_workspace_with_policy(
+    mut mgr: WorkspaceObjectManager,
+    mut store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    expected_parent_id: Option<str>,
+    policy: WorkspaceRemovalPolicy,
+    now_ms: i64
+) -> WorkspaceArchiveOutcome
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let .Some(target) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if target.is_default_home {
+        fail .InvalidInput { msg: "cannot archive default home place" }
+    }
+    if target.status == .Archived {
+        fail .Archived { entity: "place", id: place_id.clone() }
+    }
+    if expected_parent_id is .Some(exp_p) {
+        if target.parent_id != .Some(exp_p.clone()) {
+            fail .InvalidInput { msg: "notWorkspaceBelow: '$place_id' is not a direct child of '$exp_p'" }
+        }
+    }
+
+    let all_places = list_places(store, true)?
+    let desc_places = collect_descendant_places_bottom_up(all_places.view_of(), place_id)
+    let subtree_ids: Vec<str> = clone_str_vec(desc_places.view_of())
+    subtree_ids.push(place_id.clone())
+
+    let archived_places: Vec<str> = []
+    let archived_things: Vec<str> = []
+    let reparented_things: Vec<str> = []
+
+    match policy {
+        .RefuseIfNonEmpty => {
+            if !desc_places.is_empty() {
+                fail .InvalidInput { msg: "workspace '$place_id' has child workspaces" }
+            }
+            let own_things = list_things_in_place(store, place_id, false)?
+            if !own_things.is_empty() {
+                fail .InvalidInput { msg: "workspace '$place_id' has active things" }
+            }
+            let _ = archive_place(mut store, place_id, now_ms)?
+            archived_places.push(place_id.clone())
+        }
+        .CascadeArchive => {
+            for si in 0..subtree_ids.len() {
+                let pid = subtree_ids[si]
+                let ts = list_things_in_place(store, pid, false)?
+                for ti in 0..ts.len() {
+                    let _ = update_thing(mut store, ts[ti].id, ThingPatch {
+                        state: .Some(.Archived),
+                    }, now_ms)?
+                    archived_things.push(ts[ti].id.clone())
+                }
+                if get_place(store, pid)? is .Some(p_cur) {
+                    if p_cur.status == .Active {
+                        let _ = archive_place(mut store, pid, now_ms)?
+                        archived_places.push(pid.clone())
+                    }
+                }
+            }
+        }
+        .ReparentToParent => {
+            let fallback_dst = match target.parent_id {
+                .Some(pid) => pid.clone()
+                .None => DEFAULT_HOME_PLACE_ID
+            }
+            if get_place(store, fallback_dst)?.is_none() {
+                fail .NotFound { entity: "place", id: fallback_dst }
+            }
+            for si in 0..subtree_ids.len() {
+                let pid = subtree_ids[si]
+                let ts = list_things_in_place(store, pid, false)?
+                for ti in 0..ts.len() {
+                    let _ = update_thing(mut store, ts[ti].id, ThingPatch {
+                        place_id: .Some(fallback_dst.clone()),
+                    }, now_ms)?
+                    reparented_things.push(ts[ti].id.clone())
+                }
+                if get_place(store, pid)? is .Some(p_cur) {
+                    if p_cur.status == .Active {
+                        let _ = archive_place(mut store, pid, now_ms)?
+                        archived_places.push(pid.clone())
+                    }
+                }
+            }
+        }
+        .CascadeRetire => {
+            fail .InvalidInput { msg: "use retire_workspace_with_policy for CascadeRetire" }
+        }
+    }
+
+    let next_active = mgr.resolve_active_place(store, target.parent_id)?
+    WorkspaceArchiveOutcome {
+        archived_place_ids: move archived_places,
+        archived_thing_ids: move archived_things,
+        reparented_thing_ids: move reparented_things,
+        active_place_id: next_active,
+    }
+}
+
+/// Restores an archived workspace through its nearest live ancestor `via_parent_id`.
+/// Optionally restores cascaded archived child places and things (`cascade_restore = true`).
+pub fn WorkspaceObjectManager.restore_workspace(
+    mgr: WorkspaceObjectManager,
+    mut store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    via_parent_id: str,
+    cascade_restore: bool,
+    now_ms: i64
+) -> WorkspaceRestoreOutcome
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let _ = mgr.active_place_id
+    let .Some(target) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if target.status != .Archived {
+        fail .InvalidInput { msg: "workspace '$place_id' is not archived" }
+    }
+    let .Some(parent) = get_place(store, via_parent_id)? else {
+        fail .NotFound { entity: "place", id: via_parent_id.clone() }
+    }
+    if parent.status == .Archived || is_place_effectively_archived(store, via_parent_id)? {
+        fail .Archived { entity: "place", id: via_parent_id.clone() }
+    }
+    // Verify via_parent_id is the nearest live ancestor of place_id.
+    let all = list_places(store, true)?
+    let path = place_ancestor_path(all.view_of(), place_id)
+    let nearest_live: Option<str> = .None
+    let plen = path.len()
+    for step in 1..plen {
+        let anc = path[plen - 1u64 - step]
+        if !is_place_effectively_archived(store, anc)? {
+            nearest_live = .Some(anc.clone())
+            break
+        }
+    }
+    if nearest_live != .Some(via_parent_id.clone()) {
+        fail .InvalidInput { msg: "restore must go through nearest live ancestor of '$place_id'" }
+    }
+
+    let restored_places: Vec<str> = []
+    let restored_things: Vec<str> = []
+    let _ = unarchive_place(mut store, place_id, now_ms)?
+    restored_places.push(place_id.clone())
+
+    if cascade_restore {
+        let desc = collect_descendant_places_bottom_up(all.view_of(), place_id)
+        // Restore top-down (reverse of bottom-up).
+        let dn = desc.len()
+        for k in 0..dn {
+            let cid = desc[dn - 1u64 - k]
+            if get_place(store, cid)? is .Some(cp) {
+                if cp.status == .Archived {
+                    let _ = unarchive_place(mut store, cid, now_ms)?
+                    restored_places.push(cid.clone())
+                }
+            }
+        }
+        for ri in 0..restored_places.len() {
+            let pid = restored_places[ri]
+            let all_ts = list_things_in_place(store, pid, true)?
+            for ti in 0..all_ts.len() {
+                if all_ts[ti].state == .Archived {
+                    let _ = update_thing(mut store, all_ts[ti].id, ThingPatch {
+                        state: .Some(.Active),
+                    }, now_ms)?
+                    restored_things.push(all_ts[ti].id.clone())
+                }
+            }
+        }
+    }
+
+    WorkspaceRestoreOutcome {
+        restored_place_ids: move restored_places,
+        restored_thing_ids: move restored_things,
+    }
+}
+
+/// Permanently retires `place_id` according to `policy` (`RefuseIfNonEmpty`, `CascadeRetire`,
+/// or `ReparentToParent`), updating active-place selection fallback.
+pub fn WorkspaceObjectManager.retire_workspace_with_policy(
+    mut mgr: WorkspaceObjectManager,
+    mut store: marrow.ribo_chord.ChordStore,
+    place_id: str,
+    expected_parent_id: Option<str>,
+    policy: WorkspaceRemovalPolicy,
+    now_ms: i64
+) -> WorkspaceRetireOutcome
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let .Some(target) = get_place(store, place_id)? else {
+        fail .NotFound { entity: "place", id: place_id.clone() }
+    }
+    if target.is_default_home {
+        fail .InvalidInput { msg: "cannot retire default home place" }
+    }
+    if expected_parent_id is .Some(exp_p) {
+        if target.parent_id != .Some(exp_p.clone()) {
+            fail .InvalidInput { msg: "notWorkspaceBelow: '$place_id' is not a direct child of '$exp_p'" }
+        }
+    }
+
+    let all_places = list_places(store, true)?
+    let desc_places = collect_descendant_places_bottom_up(all_places.view_of(), place_id)
+    let retired_places: Vec<str> = []
+    let deleted_things: Vec<str> = []
+    let reparented_things: Vec<str> = []
+    let reparented_places: Vec<str> = []
+
+    match policy {
+        .RefuseIfNonEmpty => {
+            if !desc_places.is_empty() {
+                fail .InvalidInput { msg: "workspace '$place_id' has child workspaces" }
+            }
+            let own_things = list_things_in_place(store, place_id, true)?
+            if !own_things.is_empty() {
+                fail .InvalidInput { msg: "workspace '$place_id' still contains things" }
+            }
+            let _ = retire_place(mut store, place_id, now_ms)?
+            retired_places.push(place_id.clone())
+        }
+        .CascadeRetire => {
+            let subtree = clone_str_vec(desc_places.view_of())
+            subtree.push(place_id.clone())
+            for si in 0..subtree.len() {
+                let pid = subtree[si]
+                let ts = list_things_in_place(store, pid, true)?
+                for ti in 0..ts.len() {
+                    let _ = delete_thing(mut store, ts[ti].id, now_ms)?
+                    deleted_things.push(ts[ti].id.clone())
+                }
+                let _ = retire_place(mut store, pid, now_ms)?
+                retired_places.push(pid.clone())
+            }
+        }
+        .ReparentToParent => {
+            let fallback_dst = match target.parent_id {
+                .Some(pid) => pid.clone()
+                .None => DEFAULT_HOME_PLACE_ID
+            }
+            if get_place(store, fallback_dst)?.is_none() {
+                fail .NotFound { entity: "place", id: fallback_dst }
+            }
+            // Reparent direct child things of place_id to fallback_dst.
+            let own_ts = list_things_in_place(store, place_id, true)?
+            for ti in 0..own_ts.len() {
+                let _ = update_thing(mut store, own_ts[ti].id, ThingPatch {
+                    place_id: .Some(fallback_dst.clone()),
+                }, now_ms)?
+                reparented_things.push(own_ts[ti].id.clone())
+            }
+            // Reparent direct child places to fallback_dst by updating parentId delta.
+            for pi in 0..all_places.len() {
+                if all_places[pi].parent_id == .Some(place_id.clone()) {
+                    let cid = all_places[pi].id.clone()
+                    if lookup_live_doc(store, PLACES_TABLE, cid)? is .Some((doc_id, rev, ver)) {
+                        let cp = Place.clone_place(all_places[pi])
+                        cp.parent_id = .Some(fallback_dst.clone())
+                        cp.updated_at_ms = now_ms
+                        let ops: Vec<marrow.ribo_chord.DeltaOp> = [
+                            .Set { path: [.Key { name: "parentId" }], value: .Str { value: fallback_dst.clone() } },
+                            .Set { path: [.Key { name: "updatedAtMs" }], value: json_from_i64(now_ms) },
+                        ]
+                        let _ = commit_place_delta(mut store, doc_id, rev, ver, move cp, move ops, ["parentId", "updatedAtMs"])?
+                        reparented_places.push(cid)
+                    }
+                }
+            }
+            let _ = retire_place(mut store, place_id, now_ms)?
+            retired_places.push(place_id.clone())
+        }
+        .CascadeArchive => {
+            fail .InvalidInput { msg: "use archive_workspace_with_policy for CascadeArchive" }
+        }
+    }
+
+    let next_active = mgr.resolve_active_place(store, target.parent_id)?
+    WorkspaceRetireOutcome {
+        retired_place_ids: move retired_places,
+        deleted_thing_ids: move deleted_things,
+        reparented_thing_ids: move reparented_things,
+        reparented_place_ids: move reparented_places,
+        active_place_id: next_active,
+    }
+}
+
+/// Evaluates effective access, ticks, and inert-ancestor presence for `principal` at `place_id`:
+/// - Role inherits down the ancestor chain, stopping at `is_private` boundaries for non-Owners (`Owner` passes `Private`).
+/// - People at `Member` (Editor) get `[Present, Move, Rename, Hide]`; agents at `Member` get `[Present, Move, Rename]` (agents need `Owner`/Admin for `Hide`).
+/// - If not present at `place_id` itself, checks whether `principal` is present at any descendant of `place_id`: if so, returns `inert: true` (info-only ancestor on their path, zero ticks).
+pub fn evaluate_workspace_access(
+    store: marrow.ribo_chord.ChordStore,
+    admission: RoamAdmission,
+    principal: str,
+    place_id: str,
+    is_agent: bool
+) -> WorkspaceAccessInfo
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let all = list_places(store, true)?
+    let target_exists = for i in 0..all.len() {
+        if all[i].id == place_id { break true }
+    } else {
+        false
+    }
+    if !target_exists || is_place_effectively_archived(store, place_id)? {
+        return WorkspaceAccessInfo {
+            place_id: place_id.clone(),
+            present: false,
+            inert: false,
+            effective_role: .None,
+            ticks: [],
+        }
+    }
+
+    let eff = compute_path_role(all.view_of(), admission, principal, place_id)
+    if eff != .None {
+        let ticks: Vec<WorkspaceTick> = [.Present]
+        if eff.at_least(.Member) {
+            ticks.push(.Move)
+            ticks.push(.Rename)
+            if !is_agent || eff.at_least(.Owner) {
+                ticks.push(.Hide)
+            }
+        }
+        if eff.at_least(.Owner) {
+            ticks.push(.Share)
+        }
+        return WorkspaceAccessInfo {
+            place_id: place_id.clone(),
+            present: true,
+            inert: false,
+            effective_role: eff,
+            ticks: move ticks,
+        }
+    }
+
+    // Not directly present: check if any active descendant gives presence -> inert ancestor.
+    let desc = collect_descendant_places_bottom_up(all.view_of(), place_id)
+    for i in 0..desc.len() {
+        let did = desc[i]
+        if !is_place_effectively_archived(store, did)? {
+            let d_role = compute_path_role(all.view_of(), admission, principal, did)
+            if d_role != .None {
+                return WorkspaceAccessInfo {
+                    place_id: place_id.clone(),
+                    present: false,
+                    inert: true,
+                    effective_role: .None,
+                    ticks: [],
+                }
+            }
+        }
+    }
+
+    WorkspaceAccessInfo {
+        place_id: place_id.clone(),
+        present: false,
+        inert: false,
+        effective_role: .None,
+        ticks: [],
+    }
+}
+
+priv fn compute_path_role(
+    all: [Place],
+    admission: RoamAdmission,
+    principal: str,
+    place_id: str
+) -> RoamRole {
+    let global = admission.effective_role(principal, .None)
+    if global == .Owner {
+        return .Owner
+    }
+    let path = place_ancestor_path(all, place_id)
+    let current = global
+    for i in 0..path.len() {
+        let pid = path[i]
+        let is_priv = for j in 0..all.len() {
+            if all[j].id == pid { break all[j].is_private }
+        } else {
+            false
+        }
+        // Private boundary blocks inherited non-Owner roles from above.
+        if is_priv && current != .Owner {
+            current = .None
+        }
+        let place_eff = admission.effective_role(principal, .Some(pid.clone()))
+        // Explicit place override (different from global) takes effect at this node.
+        if place_eff != global {
+            current = place_eff
+        } else if !is_priv && place_eff.rank() > current.rank() {
+            current = place_eff
+        }
+    }
+    current
+}

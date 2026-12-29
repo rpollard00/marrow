@@ -1,0 +1,732 @@
+/// Wave 4B upstream `packages/durable` parity tests for `pkg/cyto_runtime/`.
+/// Covers high-density GAP-OPEN cases from:
+/// - `harness-compaction.test.ts`: range selection, serialization, settings precedence & validation,
+///   manual idle vs busy queueing, multi-summary boundary resolution, stale-reset & equal-cut
+///   replacement, beforeCompact hooks, background vs blocking thresholds, overflow retry-once,
+///   failure tracking cleared on success, and SQLite WAL reopen recovery.
+/// - `harness-structured.test.ts`: strict task ownership validation, allSettled vs failFast
+///   waiting with cycle detection (including through held-owner edges) and diamonds, held completing
+///   outcomes, bottom-up abort ordering, and full SQLite WAL crash recovery.
+/// - `harness-tasks.test.ts`: task phase timing (`started_at_ms`/`ended_at_ms`), checkpoint
+///   value-equality no-progress fault, first-writer-wins memos, abort-mark guards, task doc
+///   retirement at terminal commit, and newest-first task pagination.
+/// - `conversation-transcript.test.ts`: sliding window merge, `Earlier` marker, gap open/shrink/
+///   fill/cover, ID-hole closure across interleaved conversations, empty stale windows, empty page
+///   with `has_more: true`, `resume` cursor, real SQLite WAL pagination, and tool_call/tool_result
+///   pairing projection across reopen.
+namespace marrow.cyto_runtime
+
+priv fn mk_entry(id: u64, conv_id: u64, kind: str, payload: str) -> marrow.cyto_core.EntryRecord {
+    marrow.cyto_core.EntryRecord {
+        id: marrow.cyto_core.RecordId.new(id)
+        conversation_id: marrow.cyto_core.ConversationId.new(conv_id)
+        parent_id: if id > 1u64 { .Some(marrow.cyto_core.RecordId.new(id - 1u64)) } else { .None }
+        is_head: false
+        commit_seq: marrow.cyto_core.CommitSeq.new(id)
+        kind: kind.clone()
+        payload_json: payload.clone()
+    }
+}
+
+priv fn repeat_char(ch: str, n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n {
+        s.push(ch)
+    }
+    s
+}
+
+priv fn count_gaps(view: TranscriptView) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..view.items.len() {
+        if view.items[i] is .Gap { .. } { c += 1u64 }
+    }
+    c
+}
+
+priv fn first_gap(view: TranscriptView) -> Option<(marrow.cyto_core.RecordId, marrow.cyto_core.RecordId)> {
+    for i in 0..view.items.len() {
+        if view.items[i] is .Gap { after, up_to } {
+            return .Some((after, up_to))
+        }
+    }
+    .None
+}
+
+priv fn has_earlier_marker(view: TranscriptView) -> bool {
+    for i in 0..view.items.len() {
+        if view.items[i] is .Earlier { return true }
+    }
+    false
+}
+
+priv fn entry_ids_of_view(view: TranscriptView) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..view.items.len() {
+        if view.items[i] is .Entry { entry } {
+            out.push(entry.id.raw)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. `harness-compaction.test.ts`
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-compaction.test.ts] extended cut selection skips omitted, error/aborted, system, display_only, and tool_result entries" {
+    // 1. Omitted entry contributes 0 tokens and is never a cut candidate.
+    let u1 = mk_entry(1u64, 1u64, "user", "{\"text\":\"${repeat_char("a", 400)}\"}")
+    let a1 = mk_entry(2u64, 1u64, "assistant", "{\"text\":\"${repeat_char("b", 400)}\"}")
+    let u2 = mk_entry(3u64, 1u64, "user", "{\"text\":\"${repeat_char("c", 400)}\"}")
+    let a2 = mk_entry(4u64, 1u64, "assistant", "{\"text\":\"${repeat_char("d", 400)}\"}")
+
+    let plain: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: u1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: a1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: u2.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: a2.clone(), omitted: false, is_error_or_aborted: false }
+    ]
+    assert compute_compaction_cut_ex(plain, 150u64) == .Some(u2.id)
+
+    let with_omitted: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: u1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: a1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: u2.clone(), omitted: true, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: a2.clone(), omitted: false, is_error_or_aborted: false }
+    ]
+    assert compute_compaction_cut_ex(with_omitted, 150u64) == .Some(a1.id)
+
+    // 2. Never cuts at system, error, aborted, or display_only entries.
+    let sys_e = mk_entry(3u64, 1u64, "system", "{\"text\":\"${repeat_char("s", 400)}\"}")
+    let err_e = mk_entry(4u64, 1u64, "assistant", "{\"text\":\"${repeat_char("e", 400)}\"}")
+    let abr_e = mk_entry(5u64, 1u64, "assistant", "{\"text\":\"${repeat_char("x", 400)}\"}")
+    let disp_e = mk_entry(6u64, 1u64, "display_only", "{\"text\":\"${repeat_char("d", 400)}\"}")
+    let tail_a = mk_entry(7u64, 1u64, "assistant", "{\"text\":\"${repeat_char("z", 400)}\"}")
+    let filtered: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: u1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: a1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: sys_e, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: err_e, omitted: false, is_error_or_aborted: true },
+        CompactionCandidateInput { entry: abr_e, omitted: false, is_error_or_aborted: true },
+        CompactionCandidateInput { entry: disp_e, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: tail_a.clone(), omitted: false, is_error_or_aborted: false }
+    ]
+    assert compute_compaction_cut_ex(filtered, 150u64) == .Some(tail_a.id)
+
+    // 3. Never cuts at a user steer followed immediately by a tool_result of the preceding call.
+    let call_a = mk_entry(2u64, 1u64, "assistant", "{\"text\":\"call\",\"tool_calls\":\"c1\"}")
+    let steer_u = mk_entry(3u64, 1u64, "user", "{\"text\":\"${repeat_char("u", 400)}\"}")
+    let tr = mk_entry(4u64, 1u64, "tool_result", "{\"output\":\"${repeat_char("r", 400)}\"}")
+    let end_a = mk_entry(5u64, 1u64, "assistant", "{\"text\":\"${repeat_char("f", 200)}\"}")
+    let paired: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: u1.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: call_a, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: steer_u, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: tr, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: end_a.clone(), omitted: false, is_error_or_aborted: false }
+    ]
+    // Budget 250 hits during steer_u; tool_result follows it, so cut moves forward to end_a (matching upstream line 340).
+    assert compute_compaction_cut_ex(paired, 250u64) == .Some(end_a.id)
+
+    // 4. Returns None when only a prior summary marker precedes the cut.
+    let marker = mk_entry(1u64, 1u64, "compaction_summary", "{\"summary\":\"EARLIER\"}")
+    let only_one = mk_entry(2u64, 1u64, "user", "{\"text\":\"${repeat_char("w", 800)}\"}")
+    let marker_only: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: marker, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: only_one, omitted: false, is_error_or_aborted: false }
+    ]
+    assert compute_compaction_cut_ex(marker_only, 150u64) is .None
+
+    // 5. Huge single tool result stays paired with its assistant and cuts cleanly at nothing before it if too short.
+    let tiny_u = mk_entry(1u64, 1u64, "user", "{\"text\":\"u\"}")
+    let mid_a = mk_entry(2u64, 1u64, "assistant", "{\"text\":\"a\",\"tool_calls\":\"c\"}")
+    let huge_tr = mk_entry(3u64, 1u64, "tool_result", "{\"output\":\"${repeat_char("y", 4000)}\"}")
+    let huge_list: Vec<CompactionCandidateInput> = [
+        CompactionCandidateInput { entry: tiny_u, omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: mid_a.clone(), omitted: false, is_error_or_aborted: false },
+        CompactionCandidateInput { entry: huge_tr, omitted: false, is_error_or_aborted: false }
+    ]
+    // Must never cut at huge_tr or mid_a leaving orphaned tool_result!
+    let huge_cut = compute_compaction_cut_ex(huge_list, 100u64)
+    assert !(huge_cut == .Some(mk_entry(3u64, 1u64, "tool_result", "").id))
+}
+
+test "parity(durable): [harness-compaction.test.ts] transcript serialization omits system/display_only/thinking and truncates tool results" {
+    let entries: Vec<marrow.cyto_core.EntryRecord> = [
+        mk_entry(1u64, 1u64, "system", "{\"text\":\"secret-system\"}"),
+        mk_entry(2u64, 1u64, "display_only", "{\"text\":\"banner-hidden\"}"),
+        mk_entry(3u64, 1u64, "user", "{\"text\":\"hello\"}"),
+        mk_entry(4u64, 1u64, "assistant", "{\"text\":\"sure\",\"thinking\":\"hmm\",\"tool_calls\":\"read(path=a.ts)\"}"),
+        mk_entry(5u64, 1u64, "tool_result", "{\"output\":\"${repeat_char("y", 250)}\"}")
+    ]
+    let txt = serialize_compaction_transcript(entries, 100u64)
+    assert !txt.contains("secret-system")
+    assert !txt.contains("banner-hidden")
+    assert !txt.contains("hmm")
+    assert txt.contains("[User]: hello")
+    assert txt.contains("[Assistant]: sure")
+    assert txt.contains("[Assistant tool calls]: read(path=a.ts)")
+    assert txt.contains("[... 150 more characters truncated]")
+}
+
+test "parity(durable): [harness-compaction.test.ts] settings precedence, validation rollback, threshold checks, and beforeCompact hooks" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-cmp-cfg-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        // 1. Precedence: conv model > conv general > harness model > harness general.
+        let h_ov: Map<str, CompactionOverride> = Map.new()
+        h_ov.insert("faux/faux-1", CompactionOverride {
+            enabled: .Some(true)
+            keep_recent_tokens: .Some(250)
+            reserve_tokens: .Some(300)
+            background_tokens: .None
+        })
+        let harness_cfg = CompactionSettings {
+            enabled: .Some(true)
+            keep_recent_tokens: .Some(500)
+            reserve_tokens: .Some(100)
+            background_tokens: .Some(400)
+            model_overrides: h_ov
+        }
+        let conv_disable = CompactionSettings {
+            enabled: .Some(false)
+            keep_recent_tokens: .Some(350)
+            reserve_tokens: .None
+            background_tokens: .None
+            model_overrides: Map.new()
+        }
+        // Conversation general beats harness model override!
+        let r1 = resolve_compaction_settings(harness_cfg, .Some(conv_disable.clone()), "faux/faux-1")
+        assert !r1.enabled
+        assert r1.keep_recent_tokens == 350u64
+
+        // Conversation model override beats conversation general!
+        let c_ov: Map<str, CompactionOverride> = Map.new()
+        c_ov.insert("faux/faux-1", CompactionOverride {
+            enabled: .Some(true)
+            keep_recent_tokens: .Some(150)
+            reserve_tokens: .None
+            background_tokens: .None
+        })
+        let conv_with_model = CompactionSettings {
+            enabled: .Some(false)
+            keep_recent_tokens: .Some(350)
+            reserve_tokens: .None
+            background_tokens: .None
+            model_overrides: c_ov
+        }
+        let r2 = resolve_compaction_settings(harness_cfg, .Some(conv_with_model.clone()), "faux/faux-1")
+        assert r2.enabled
+        assert r2.keep_recent_tokens == 150u64
+        // Other model still falls back to conv general (enabled: false, keep: 350)!
+        let r3 = resolve_compaction_settings(harness_cfg, .Some(conv_with_model), "faux/other")
+        assert !r3.enabled
+        assert r3.keep_recent_tokens == 350u64
+
+        // 2. Threshold checks (background vs blocking vs already_compacting).
+        let t_cfg = ResolvedCompactionSettings { enabled: true, keep_recent_tokens: 100u64, reserve_tokens: 300u64, background_tokens: 500u64 }
+        assert evaluate_compaction_threshold(t_cfg, 1000u64, 499u64, false) == .NoCompaction
+        assert evaluate_compaction_threshold(t_cfg, 1000u64, 500u64, false) == .StartBackground
+        assert evaluate_compaction_threshold(t_cfg, 1000u64, 701u64, false) == .StartBlocking
+        assert evaluate_compaction_threshold(t_cfg, 1000u64, 900u64, true) == .NoCompaction
+
+        // 3. beforeCompact hooks: first non-Proceed decision wins!
+        let d1 = apply_before_compact_hooks([.Proceed, .Decline, .SupplySummary { summary_text: "ignored" }])
+        assert d1 == .Decline
+        let d2 = apply_before_compact_hooks([.Proceed, .SupplySummary { summary_text: "custom" }, .Decline])
+        assert d2 == .SupplySummary { summary_text: "custom" }
+
+        // 4. Persisted configure_compaction rejects negative token counts leaving stored value untouched, then clears on None!
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "cc_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(21u64)
+            let .Ok(h) = try DurableHarness.open("cc-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+
+            let .Ok(ok_save) = try h.configure_compaction(conv.id, .Some(conv_disable.clone()), 1020) else { assert false; return }
+            assert ok_save is .Ok(())
+
+            let bad = CompactionSettings {
+                enabled: .Some(true)
+                keep_recent_tokens: .Some(-1)
+                reserve_tokens: .None
+                background_tokens: .None
+                model_overrides: Map.new()
+            }
+            let .Ok(bad_save) = try h.configure_compaction(conv.id, .Some(bad), 1030) else { assert false; return }
+            assert bad_save is .Err(_)
+
+            let .Ok(stored_opt) = try h.get_compaction_settings(conv.id, 1040) else { assert false; return }
+            let .Some(stored) = stored_opt else { assert false; return }
+            assert stored.keep_recent_tokens == .Some(350)
+            assert stored.enabled == .Some(false)
+
+            let .Ok(clr) = try h.configure_compaction(conv.id, .None, 1050) else { assert false; return }
+            assert clr is .Ok(())
+            let .Ok(after_clr) = try h.get_compaction_settings(conv.id, 1060) else { assert false; return }
+            assert after_clr is .None
+        }
+    }
+}
+
+test "parity(durable): [harness-compaction.test.ts] manual busy queueing survives abort & reopen, multi-summary boundary, equal-cut replace, overflow retry-once, and failure clear" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-cmp-rec-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let e2_id = marrow.cyto_core.RecordId.new(0u64)
+        let e4_id = marrow.cyto_core.RecordId.new(0u64)
+        let e5_id = marrow.cyto_core.RecordId.new(0u64)
+        let pre_reset_seq = marrow.cyto_core.CommitSeq.zero()
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "cr_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(22u64)
+                let .Ok(h) = try DurableHarness.open("cr-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                conv_id = conv.id
+
+                let .Ok(e1) = try h.session.append_entry(conv_id, .None, true, "user", "{\"text\":\"u1\"}", 1020) else { assert false; return }
+                let .Ok(e2) = try h.session.append_entry(conv_id, .Some(e1.id), true, "assistant", "{\"text\":\"a1\"}", 1030) else { assert false; return }
+                let .Ok(e3) = try h.session.append_entry(conv_id, .Some(e2.id), true, "user", "{\"text\":\"u2\"}", 1040) else { assert false; return }
+                let .Ok(e4) = try h.session.append_entry(conv_id, .Some(e3.id), true, "assistant", "{\"text\":\"a2\"}", 1050) else { assert false; return }
+                let .Ok(e5) = try h.session.append_entry(conv_id, .Some(e4.id), true, "user", "{\"text\":\"u3\"}", 1060) else { assert false; return }
+                e2_id = e2.id
+                e4_id = e4.id
+                e5_id = e5.id
+
+                let .Ok(snap0) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                pre_reset_seq = snap0.seq
+
+                // Record a compaction failure (persists until a successful summary lands).
+                let .Ok(_) = try h.record_compaction_failure(conv_id, .Manual, "no_model", 1065) else { assert false; return }
+
+                // Start a run so conversation is busy; manual compaction queues instead of blocking!
+                let .Ok(_) = try h.submit_in_commit(conv_id, .UserMessage, "active-turn", .None, 1070, []) else { assert false; return }
+                let .Ok(m1) = try h.compact_manual_or_queue(conv_id, e4_id, "further summary", 100u64, pre_reset_seq, 1080) else { assert false; return }
+                assert m1 is .QueuedForBoundary { .. }
+
+                // Queue a shallower summary second -> furthest cut (e4_id) MUST still win!
+                let .Ok(m2) = try h.compact_manual_or_queue(conv_id, e2_id, "shallower summary", 100u64, pre_reset_seq, 1090) else { assert false; return }
+                assert m2 is .QueuedForBoundary { .. }
+            }
+        }
+
+        // Reopen SQLite WAL: queued summaries & compaction failure survived reopen!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "cr_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(23u64)
+                let .Ok(h2) = try DurableHarness.open("cr-2", 20_000, 10_000, key) else { assert false; return }
+
+                let .Ok(q) = try h2.list_queued_compactions(conv_id) else { assert false; return }
+                assert q.len() == 2u64
+                let .Ok(fail_before) = try h2.get_compaction_failure(conv_id, 20_005) else { assert false; return }
+                assert fail_before is .Some(_)
+
+                // Drain boundary: e4_id wins, failure record is cleared atomically!
+                let .Ok(b1) = try h2.drain_queued_compactions(conv_id, 20_010) else { assert false; return }
+                assert b1.cut_entry_id == .Some(e4_id)
+                assert b1.placed_summary_entry_id is .Some(_)
+                assert b1.superseded_count == 1u64
+
+                let .Ok(fail_after) = try h2.get_compaction_failure(conv_id, 20_015) else { assert false; return }
+                assert fail_after is .None
+
+                // Equal-cut summary replaces existing summary cleanly!
+                let .Ok(_) = try h2.queue_compaction_summary(conv_id, e4_id, "replacement summary", 100u64, pre_reset_seq, .Manual, 20_020) else { assert false; return }
+                let .Ok(b2) = try h2.drain_queued_compactions(conv_id, 20_030) else { assert false; return }
+                assert b2.replaced_equal_cut
+                assert b2.cut_entry_id == .Some(e4_id)
+
+                // Overflow compaction: length stop skipped, disabled skipped, first overflow compacts, second fails!
+                let cfg_on = ResolvedCompactionSettings { enabled: true, keep_recent_tokens: 100u64, reserve_tokens: 0u64, background_tokens: 0u64 }
+                let cfg_off = ResolvedCompactionSettings { enabled: false, keep_recent_tokens: 100u64, reserve_tokens: 0u64, background_tokens: 0u64 }
+
+                let .Ok(ov_len) = try h2.handle_overflow_compaction(conv_id, cfg_on, "length", "output truncated", 0u32, e5_id, "no", pre_reset_seq, 20_040) else { assert false; return }
+                assert ov_len is .SkippedLengthStop
+
+                let .Ok(ov_dis) = try h2.handle_overflow_compaction(conv_id, cfg_off, "error", "context_length_exceeded", 0u32, e5_id, "no", pre_reset_seq, 20_050) else { assert false; return }
+                assert ov_dis is .SkippedDisabled
+
+                let .Ok(ov_1) = try h2.handle_overflow_compaction(conv_id, cfg_on, "error", "maximum context length exceeded", 0u32, e5_id, "overflow compact", pre_reset_seq, 20_060) else { assert false; return }
+                assert ov_1 is .CompactedRetry { .. }
+
+                let .Ok(ov_2) = try h2.handle_overflow_compaction(conv_id, cfg_on, "error", "maximum context length exceeded", 1u32, e5_id, "second overflow", pre_reset_seq, 20_070) else { assert false; return }
+                assert ov_2 is .ExhaustedSecondOverflow
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `harness-structured.test.ts`
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-structured.test.ts] strict ownership guards, completing holds, wait cycles/diamonds, and failFast propagation" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-struct-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "st_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(31u64)
+            let .Ok(h) = try DurableHarness.open("st-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(conv_a) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+            let .Ok(conv_b) = try h.session.create_conversation(.None, .None, "{}", 1011) else { assert false; return }
+
+            let .Ok(parent) = try h.begin_tool_call(conv_a.id, .None, "p", "parent", .Safe, 1000u64, false, 1020) else { assert false; return }
+
+            // Reject missing owner, wrong conversation, and background child!
+            let .Ok(r_missing) = try h.spawn_owned_task(marrow.cyto_core.TaskId.new(999_999u64), .None, "x", "x", false, 1021) else { assert false; return }
+            assert r_missing is .Err(_)
+            let .Ok(r_wrong_conv) = try h.spawn_owned_task(parent.id, .Some(conv_b.id), "x", "x", false, 1022) else { assert false; return }
+            assert r_wrong_conv is .Err(_)
+            let .Ok(r_bg) = try h.spawn_owned_task(parent.id, .None, "x", "x", true, 1023) else { assert false; return }
+            assert r_bg is .Err(_)
+
+            // Spawn 3 owned children: c1, c2, c3.
+            let .Ok(.Ok(c1)) = try h.spawn_owned_task(parent.id, .None, "c1", "worker", false, 1030) else { assert false; return }
+            let .Ok(.Ok(c2)) = try h.spawn_owned_task(parent.id, .None, "c2", "worker", false, 1031) else { assert false; return }
+            let .Ok(.Ok(c3)) = try h.spawn_owned_task(parent.id, .None, "c3", "worker", false, 1032) else { assert false; return }
+
+            // Reject self-wait, waiting on owner, missing target, and failFast on unowned task!
+            let .Ok(w_self) = try h.request_task_wait(c1.id, [c1.id], .AllSettled, "{}", 1040) else { assert false; return }
+            assert w_self is .Rejected { .. }
+            let .Ok(w_owner) = try h.request_task_wait(c1.id, [parent.id], .AllSettled, "{}", 1041) else { assert false; return }
+            assert w_owner is .Rejected { .. }
+            let .Ok(w_miss) = try h.request_task_wait(c1.id, [marrow.cyto_core.TaskId.new(888_888u64)], .AllSettled, "{}", 1042) else { assert false; return }
+            assert w_miss is .Rejected { .. }
+            let .Ok(unowned) = try h.begin_tool_call(conv_b.id, .None, "u", "other", .Safe, 1000u64, false, 1043) else { assert false; return }
+            let .Ok(w_ff_unowned) = try h.request_task_wait(parent.id, [unowned.id], .FailFast, "{}", 1044) else { assert false; return }
+            assert w_ff_unowned is .Rejected { .. }
+
+            // Empty wait resumes immediately!
+            let .Ok(w_empty) = try h.request_task_wait(parent.id, [], .AllSettled, "{}", 1045) else { assert false; return }
+            assert w_empty is .ResumedImmediately
+
+            // Diamond of waits allowed: c1 -> c3, c2 -> c3, parent -> [c1, c2]!
+            let .Ok(wc1) = try h.request_task_wait(c1.id, [c3.id], .AllSettled, "{}", 1050) else { assert false; return }
+            assert wc1 is .Waiting { .. }
+            let .Ok(wc2) = try h.request_task_wait(c2.id, [c3.id], .AllSettled, "{}", 1051) else { assert false; return }
+            assert wc2 is .Waiting { .. }
+            let .Ok(wp) = try h.request_task_wait(parent.id, [c1.id, c2.id], .FailFast, "{}", 1052) else { assert false; return }
+            assert wp is .Waiting { .. }
+
+            // Direct cycle rejected: c3 -> c1 closes c1 -> c3 -> c1!
+            let .Ok(w_cyc) = try h.request_task_wait(c3.id, [c1.id], .AllSettled, "{}", 1053) else { assert false; return }
+            assert w_cyc is .Rejected { .. }
+
+            // Cycle through a HELD completing owner rejected!
+            let .Ok(.Ok(sub_of_c3)) = try h.spawn_owned_task(c3.id, .None, "sub", "leaf", false, 1054) else { assert false; return }
+            let .Ok(hold_c3) = try h.try_complete_task(c3.id, .Failed { error: "c3-boom" }, 1055) else { assert false; return }
+            assert hold_c3 is .HeldCompleting { .. }
+            let .Ok(held_flag) = try h.is_task_held_completing(c3.id) else { assert false; return }
+            assert held_flag
+
+            // Reject spawning below completing owner c3!
+            let .Ok(r_comp) = try h.spawn_owned_task(c3.id, .None, "late", "late", false, 1056) else { assert false; return }
+            assert r_comp is .Err(_)
+
+            // sub_of_c3 waiting on c3 would close hold-edge cycle c3 (held on sub_of_c3) -> sub_of_c3 -> c3!
+            let .Ok(w_hold_cyc) = try h.request_task_wait(sub_of_c3.id, [c3.id], .AllSettled, "{}", 1057) else { assert false; return }
+            assert w_hold_cyc is .Rejected { .. }
+
+            // Complete c1 as Failed -> failFast marks live sibling c2 abort_requested without aborting parent!
+            let .Ok(_) = try h.try_complete_task(c1.id, .Failed { error: "boom" }, 1060) else { assert false; return }
+            let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+            let .Some(c2_after) = snap.tasks.lookup(c2.id) else { assert false; return }
+            let .Some(p_after) = snap.tasks.lookup(parent.id) else { assert false; return }
+            assert c2_after.abort_requested
+            assert !p_after.abort_requested
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] bottom-up abort order and crash recovery across SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-rec-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        let root_id = marrow.cyto_core.TaskId.new(0u64)
+        let mid_id = marrow.cyto_core.TaskId.new(0u64)
+        let leaf_id = marrow.cyto_core.TaskId.new(0u64)
+        let waiter_id = marrow.cyto_core.TaskId.new(0u64)
+        let holder_id = marrow.cyto_core.TaskId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sr_", 1000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(32u64)
+                let .Ok(h) = try DurableHarness.open("sr-1", 1000, 10_000, key) else { assert false; return }
+                let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+
+                // 3-level tree for bottom-up abort: root -> mid -> leaf.
+                let .Ok(rt) = try h.begin_tool_call(conv.id, .None, "r", "root", .Safe, 1000u64, false, 1020) else { assert false; return }
+                root_id = rt.id
+                let .Ok(.Ok(mt)) = try h.spawn_owned_task(root_id, .None, "m", "mid", false, 1021) else { assert false; return }
+                mid_id = mt.id
+                let .Ok(.Ok(lt)) = try h.spawn_owned_task(mid_id, .None, "l", "leaf", false, 1022) else { assert false; return }
+                leaf_id = lt.id
+
+                // Holder whose sole child completes before reopen -> recovery MUST finalize it!
+                let .Ok(ht) = try h.begin_tool_call(conv.id, .None, "h", "holder", .Safe, 1000u64, false, 1030) else { assert false; return }
+                holder_id = ht.id
+                let .Ok(.Ok(h_child)) = try h.spawn_owned_task(holder_id, .None, "hc", "child", false, 1031) else { assert false; return }
+                let .Ok(hold_res) = try h.try_complete_task(holder_id, .Completed { result_json: "{\"held\":1}" }, 1032) else { assert false; return }
+                assert hold_res is .HeldCompleting { .. }
+
+                // Waiter waiting on h_child -> once h_child ends before crash, recovery MUST resume waiter!
+                let .Ok(wt) = try h.begin_tool_call(conv.id, .None, "w", "waiter", .Safe, 1000u64, false, 1035) else { assert false; return }
+                waiter_id = wt.id
+                let .Ok(wres) = try h.request_task_wait(waiter_id, [h_child.id], .AllSettled, "{}", 1036) else { assert false; return }
+                assert wres is .Waiting { .. }
+
+                // Mark h_child terminal directly (simulating finish right before crash without wake pass).
+                let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { assert false; return }
+                let .Some(hc_rec) = snap.tasks.lookup(h_child.id) else { assert false; return }
+                let done_hc = marrow.cyto_core.TaskRecord {
+                    id: hc_rec.id
+                    conversation_id: hc_rec.conversation_id
+                    parent_task_id: hc_rec.parent_task_id
+                    kind: hc_rec.kind
+                    state: .Terminal { outcome: .Completed { result_json: "{}" } }
+                    abort_requested: false
+                    background: false
+                    attempt: 1u32
+                    max_attempts: 3u32
+                    created_at_ms: hc_rec.created_at_ms
+                    updated_at_ms: 1040
+                }
+                let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(done_hc.clone())
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let _ = try h.session.coord.commit_one(plan, 1040)
+            }
+        }
+
+        // Reopen SQLite WAL: reconcile recovery + verify strict bottom-up abort order!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "sr_", 20_000) } {
+                let key = marrow.cyto_store.sip_key_from_seed(33u64)
+                let .Ok(h2) = try DurableHarness.open("sr-2", 20_000, 10_000, key) else { assert false; return }
+
+                let .Ok(rec) = try h2.reconcile_structured_recovery(20_010) else { assert false; return }
+                assert rec.finalized_holders.contains(holder_id)
+                assert rec.resumed_waiters.contains(waiter_id)
+
+                // Verify bottom-up abort order: leaf -> mid -> root!
+                let .Ok(ab) = try h2.abort_task_bottom_up(root_id, "user_abort", 20_020) else { assert false; return }
+                assert ab.aborted_order.len() == 3u64
+                assert ab.aborted_order[0] == leaf_id
+                assert ab.aborted_order[1] == mid_id
+                assert ab.aborted_order[2] == root_id
+
+                // Calling abort_task_bottom_up on already-terminal root is a clean no-op!
+                let .Ok(ab2) = try h2.abort_task_bottom_up(root_id, "again", 20_030) else { assert false; return }
+                assert ab2.aborted_order.is_empty()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `harness-tasks.test.ts`
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [harness-tasks.test.ts] task phases, startedAt/endedAt preservation, checkpoint equality fault, first-writer memos, doc retirement, and newest-first paging" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-tasks-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "tk_", 1000) } {
+            let key = marrow.cyto_store.sip_key_from_seed(41u64)
+            let .Ok(h) = try DurableHarness.open("tk-1", 1000, 10_000, key) else { assert false; return }
+            let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+
+            let .Ok(t1) = try h.begin_tool_call(conv.id, .None, "t1", "counter", .Safe, 1000u64, false, 1020) else { assert false; return }
+            let .Ok(t2) = try h.begin_tool_call(conv.id, .None, "t2", "writer", .Safe, 1000u64, false, 1021) else { assert false; return }
+            let .Ok(t3) = try h.begin_tool_call(conv.id, .None, "t3", "pager", .Safe, 1000u64, false, 1022) else { assert false; return }
+
+            // 1. started_at_ms is stamped ONCE and preserved across later begin_task_phase calls!
+            let .Ok(m0) = try h.begin_task_phase(t1.id, 2000) else { assert false; return }
+            assert m0.started_at_ms == .Some(2000)
+            let .Ok(m1) = try h.begin_task_phase(t1.id, 5000) else { assert false; return }
+            assert m1.started_at_ms == .Some(2000)
+
+            // 2. Checkpoint progress advances, then equal checkpoint faults with no durable progress!
+            let .Ok(p1) = try h.commit_task_progress(t1.id, "{\"items\":[\"a\"]}", 2010) else { assert false; return }
+            assert p1 is .Updated { .. }
+            let .Ok(p2) = try h.commit_task_progress(t1.id, "{\"items\":[\"a\"]}", 2020) else { assert false; return }
+            assert p2 is .FaultedNoProgress { .. }
+
+            // Commit after terminal state is rejected!
+            let .Ok(p3) = try h.commit_task_progress(t1.id, "{\"items\":[\"b\"]}", 2030) else { assert false; return }
+            assert p3 is .Rejected { .. }
+
+            // 3. First-writer-wins memos + task doc retirement at terminal commit!
+            let .Ok(mw1) = try h.record_task_memo(t2.id, "choice", "\"alpha\"", 2040) else { assert false; return }
+            assert mw1 == .Ok("\"alpha\"")
+            let .Ok(mw2) = try h.record_task_memo(t2.id, "choice", "\"beta\"", 2050) else { assert false; return }
+            assert mw2 == .Ok("\"alpha\"")
+
+            let .Ok(comp) = try h.try_complete_task(t2.id, .Completed { result_json: "{\"ok\":true}" }, 2060) else { assert false; return }
+            match comp {
+                .CompletedNow { retired_docs, ended_at_ms, .. } => {
+                    assert retired_docs >= 1u64
+                    assert ended_at_ms == 2060
+                }
+                _ => { assert false; return }
+            }
+            // Task-scoped meta doc retired cleanly at terminal commit!
+            let .Ok(meta_after) = try h.get_task_meta_doc(t2.id) else { assert false; return }
+            assert meta_after is .None
+
+            // Memo write after terminal is rejected!
+            let .Ok(mw3) = try h.record_task_memo(t2.id, "late", "\"x\"", 2070) else { assert false; return }
+            assert mw3 is .Err(_)
+
+            // 4. Newest-first pagination returns descending IDs with exact cursor!
+            let .Ok(pg1) = try h.scan_tasks_newest_first(.Some(conv.id), .None, 2u64) else { assert false; return }
+            assert pg1.items.len() == 2u64
+            assert pg1.items[0].id == t3.id
+            assert pg1.items[1].id == t2.id
+            assert pg1.next_before_id == .Some(t2.id)
+
+            let .Ok(pg2) = try h.scan_tasks_newest_first(.Some(conv.id), pg1.next_before_id, 2u64) else { assert false; return }
+            assert pg2.items.len() == 1u64
+            assert pg2.items[0].id == t1.id
+            assert pg2.next_before_id is .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `conversation-transcript.test.ts`
+// ---------------------------------------------------------------------------
+
+test "parity(durable): [conversation-transcript.test.ts] sliding windows, gap open/shrink/fill, empty stale windows, empty has_more page, and resume cursor" {
+    let cid = marrow.cyto_core.ConversationId.new(1u64)
+    let all: Vec<marrow.cyto_core.EntryRecord> = []
+    for i in 1..31u64 {
+        all.push(mk_entry(i, 1u64, "user", "{\"i\":$i}"))
+    }
+
+    let tr = ConversationTranscript.new(cid, 5u64)
+    assert tr.resume() == .Uninitialized
+    assert tr.plan_load_earlier() is .Err(_)
+
+    // First window starting mid-history shows Earlier marker.
+    let w1 = ConversationWindow { conversation_id: cid, entries: all.slice(10u64, 15u64), before: .Some(all[9u64].id), docs_json: "{\"v\":1}" }
+    let v1 = tr.merge(w1)
+    assert has_earlier_marker(v1)
+    assert entry_ids_of_view(v1) == [11u64, 12u64, 13u64, 14u64, 15u64]
+    assert tr.resume() == .From { entry_id: marrow.cyto_core.RecordId.new(16u64) }
+
+    // Docs-only refresh does not bump items_version!
+    let v1_docs = tr.merge(ConversationWindow { conversation_id: cid, entries: all.slice(13u64, 15u64), before: .Some(all[12u64].id), docs_json: "{\"v\":2}" })
+    assert v1_docs.items_version == v1.items_version
+    assert v1_docs.docs_json == "{\"v\":2}"
+    assert entry_ids_of_view(v1_docs) == [11u64, 12u64, 13u64, 14u64, 15u64]
+
+    // Empty window at newest is a no-op; empty stale window before newest is a no-op!
+    let v_empty_same = tr.merge(ConversationWindow { conversation_id: cid, entries: [], before: .Some(all[14u64].id), docs_json: "{\"v\":2}" })
+    assert v_empty_same.items_version == v1.items_version
+
+    // Window well past newest opens a gap (15..26).
+    let v_gap = tr.merge(ConversationWindow { conversation_id: cid, entries: all.slice(25u64, 30u64), before: .Some(all[24u64].id), docs_json: "{\"v\":3}" })
+    assert count_gaps(v_gap) == 1u64
+    let .Some((g_after, g_up_to)) = first_gap(v_gap) else { assert false; return }
+    assert g_after.raw == 15u64 && g_up_to.raw == 26u64
+
+    // Fill gap in two pages (5 entries then 5 entries -> closed!).
+    let p1 = EntryPage { items: all.slice(15u64, 20u64), has_more: true }
+    let v_shrunk = tr.apply_gap_page(g_after, g_up_to, p1)
+    assert count_gaps(v_shrunk) == 1u64
+    let .Some((sg_after, sg_up_to)) = first_gap(v_shrunk) else { assert false; return }
+    assert sg_after.raw == 20u64 && sg_up_to.raw == 26u64
+
+    // Empty page even with has_more: true closes the gap cleanly (remote loader quirk)!
+    let v_closed = tr.apply_gap_page(sg_after, sg_up_to, EntryPage { items: [], has_more: true })
+    assert count_gaps(v_closed) == 0u64
+
+    // Empty earlier page drops the Earlier marker!
+    let v_top = tr.apply_earlier_page(EntryPage { items: [], has_more: true })
+    assert !has_earlier_marker(v_top)
+    assert tr.plan_load_earlier() == .Ok(.None)
+}
+
+test "parity(durable): [conversation-transcript.test.ts] real SQLite WAL pagination across interleaved conversations and tool-call/result pairing reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w4b-tr-db-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "test.db")
+
+        let conv_a = marrow.cyto_core.ConversationId.new(0u64)
+        let conv_b = marrow.cyto_core.ConversationId.new(0u64)
+
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tr_", 1000) } {
+                let .Ok(sess) = try DurableSession.open("tr-1", 1000, 10_000) else { assert false; return }
+                let .Ok(ca) = try sess.create_conversation(.None, .None, "{}", 1010) else { assert false; return }
+                let .Ok(cb) = try sess.create_conversation(.None, .None, "{}", 1011) else { assert false; return }
+                conv_a = ca.id
+                conv_b = cb.id
+
+                // Interleave entries from conv_a and conv_b (creating ID holes inside conv_a!),
+                // plus a display_only marker and a user steer arriving before tool_result!
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "user", "{\"text\":\"q1\"}", 1020) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_b, .None, true, "user", "{\"text\":\"other\"}", 1021) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "assistant", "{\"text\":\"calling\"}", 1022) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "display_only", "{\"text\":\"spinner\"}", 1023) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "steer", "{\"text\":\"wait also check\"}", 1024) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "tool_result", "{\"output\":\"ok\"}", 1025) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_b, .None, true, "assistant", "{\"text\":\"other-reply\"}", 1026) else { assert false; return }
+                let .Ok(_) = try sess.append_entry(conv_a, .None, true, "assistant", "{\"text\":\"final\"}", 1027) else { assert false; return }
+            }
+        }
+
+        // Reopen SQLite WAL and verify paginated loading + transcript projection ordering & pairing!
+        {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "tr_", 20_000) } {
+                let .Ok(sess2) = try DurableSession.open("tr-2", 20_000, 10_000) else { assert false; return }
+
+                // Window of newest 2 entries of conv_a shows Earlier marker.
+                let .Ok(win) = try sess2.get_conversation_window(conv_a, 2u64, "{}") else { assert false; return }
+                let tr = ConversationTranscript.new(conv_a, 2u64)
+                let v0 = tr.merge(win)
+                assert has_earlier_marker(v0)
+                assert entry_ids_of_view(v0).len() == 2u64
+
+                // Load earlier pages from SQLite WAL until start (never leaks conv_b entries!).
+                let .Ok(.Some(q1)) = tr.plan_load_earlier() else { assert false; return }
+                let .Ok(pg1) = try sess2.query_entries(q1, 2u64) else { assert false; return }
+                assert pg1.has_more
+                let _ = tr.apply_earlier_page(pg1)
+
+                let .Ok(.Some(q2)) = tr.plan_load_earlier() else { assert false; return }
+                let .Ok(pg2) = try sess2.query_entries(q2, 10u64) else { assert false; return }
+                assert !pg2.has_more
+                let v_full = tr.apply_earlier_page(pg2)
+                assert !has_earlier_marker(v_full)
+                assert entry_ids_of_view(v_full).len() == 6u64
+
+                // Verify projection filters display_only and pairs tool_result right after assistant before steer!
+                let .Ok(raw) = try sess2.list_entries(conv_a) else { assert false; return }
+                let proj = project_transcript_entries(raw)
+                assert proj.len() == 5u64
+                assert proj[0].kind == "user"
+                assert proj[1].kind == "assistant"
+                assert proj[2].kind == "tool_result"
+                assert proj[3].kind == "steer"
+                assert proj[4].kind == "assistant"
+            }
+        }
+    }
+}

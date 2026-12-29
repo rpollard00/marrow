@@ -1,11 +1,13 @@
-/// Model Context Protocol (`2025-06-18`) client supporting stdio subprocesses and
-/// Streamable HTTP (`application/json` + `text/event-stream` SSE + `Mcp-Session-Id`)
-/// over `http.HttpStream` + `marrow.sys.OpenSslTls`.
+/// Model Context Protocol (`2025-06-18` & `2026-07-28`) client supporting stdio subprocesses,
+/// Streamable HTTP (`application/json` + `text/event-stream` SSE + `Mcp-Session-Id` +
+/// `Last-Event-ID` resumption + stateless `2026-07-28`), and OAuth 2.1 over `http.HttpStream`.
 namespace marrow.mito_mcp
 
 pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+pub const MCP_STATELESS_PROTOCOL_VERSION: str = "2026-07-28"
 pub const MAX_LIST_PAGES: u64 = 100u64
 pub const MAX_STDIO_MESSAGE_BYTES: u64 = 16_777_216u64
+pub const MAX_SSE_RESUME_RETRIES: u64 = 5u64
 pub const MCP_OUTPUT_MAX_BYTES: u64 = 20_480u64
 
 @derive(Eq, Show)
@@ -52,6 +54,38 @@ pub struct McpPromptsPage {
 pub struct McpCallResult {
     pub content: Vec<marrow.mito_ai.ContentBlock>
     pub is_error: bool = false
+    pub structured_content_json: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct McpNotification {
+    pub method: str
+    pub params_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct McpResourceContent {
+    pub uri: str
+    pub mime_type: Option<str> = .None
+    pub text: Option<str> = .None
+    pub blob: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct McpReadResourceResult {
+    pub contents: Vec<McpResourceContent>
+}
+
+@derive(Eq, Show)
+pub struct ToolHeaderBinding {
+    pub path: Vec<str>
+    pub header: str
+}
+
+@derive(Eq, Show)
+pub enum ToolHeaderBindings {
+    Valid { bindings: Vec<ToolHeaderBinding> }
+    Invalid { reason: str }
 }
 
 @derive(Eq, Show)
@@ -423,6 +457,260 @@ pub fn encode_cursor_params(cursor: Option<str>) -> str {
     }
 }
 
+pub fn encode_cancelled_notification_params(request_id: u64, reason: Option<str> = .None) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("requestId", request_id)
+        if reason is .Some(r) && !r.is_empty() {
+            w.field_str("reason", r)
+        }
+    }
+    w.finish()
+}
+
+pub fn encode_read_resource_params(uri: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("uri", uri)
+    }
+    w.finish()
+}
+
+priv fn is_header_token_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_header_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !is_header_token_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Encodes an MCP `2026-07-28` HTTP header value (`Mcp-Name`, `Mcp-Param-*`): plain printable
+/// ASCII without leading/trailing whitespace and not matching `=?base64?...?=` is kept as-is;
+/// otherwise UTF-8 bytes are encoded as `=?base64?<base64>?=`.
+pub fn encode_mcp_header_value(value: str) -> str {
+    let plain = value == value.trim() && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    if plain {
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b < 0x20u8 || b > 0x7Eu8 {
+                plain = false
+                break
+            }
+        }
+    }
+    if plain {
+        return value.clone()
+    }
+    let b64 = std.enc.base64_str(std.bytes.of_str(value).view_of(), .Standard)
+    "=?base64?$b64?="
+}
+
+/// Builds `Mcp-Method` and (for `tools/call`, `prompts/get`, `resources/read`) `Mcp-Name`
+/// headers for MCP `2026-07-28` stateless HTTP requests.
+pub fn standard_stateless_headers(method: str, params_json: str) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [("Mcp-Method", method.clone())]
+    let bytes = std.bytes.of_str(params_json)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) == .Object {
+        if method == "resources/read" {
+            if j_fstr(cur, "uri") is .Some(uri) {
+                hdrs.push(("Mcp-Name", encode_mcp_header_value(uri)))
+            }
+        } else if method == "tools/call" || method == "prompts/get" {
+            if j_fstr(cur, "name") is .Some(nm) {
+                hdrs.push(("Mcp-Name", encode_mcp_header_value(nm)))
+            }
+        }
+    }
+    hdrs
+}
+
+priv fn schema_primitive_type_ok(cur: std.json.Cursor) -> bool {
+    let .Some(tv) = j_field(cur, "type") else { return false }
+    let tk = j_kind(tv)
+    if tk == .Str {
+        let t = j_str(tv) ?? ""
+        return t == "string" || t == "integer" || t == "boolean"
+    }
+    if tk == .Array {
+        let non_null: Vec<str> = []
+        let it = tv
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            if j_kind(el) != .Str { return false }
+            let s = j_str(el) ?? ""
+            if s != "null" { non_null.push(s) }
+        }
+        if non_null.len() == 1u64 {
+            let t = non_null[0]
+            return t == "string" || t == "integer" || t == "boolean"
+        }
+    }
+    false
+}
+
+priv fn visit_header_bindings(
+    cur: std.json.Cursor,
+    path_opt: Option<Vec<str>>,
+    depth: u64,
+    mut bindings: Vec<ToolHeaderBinding>,
+    mut seen_lower: Vec<str>
+) -> Option<str> {
+    if depth > 64u64 { return .None }
+    let kind = j_kind(cur)
+    if kind == .Array {
+        let it = cur
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            if visit_header_bindings(el, .None, depth + 1u64, mut bindings, mut seen_lower) is .Some(err) {
+                return .Some(err)
+            }
+        }
+        return .None
+    }
+    if kind != .Object { return .None }
+
+    if j_field(cur, "x-mcp-header") is .Some(hv) {
+        let .Some(path) = path_opt else {
+            return .Some("x-mcp-header outside of nested properties")
+        }
+        if j_kind(hv) != .Str {
+            return .Some("x-mcp-header must be a non-empty string")
+        }
+        let header = j_str(hv) ?? ""
+        if header.is_empty() {
+            return .Some("x-mcp-header must be a non-empty string")
+        }
+        if !is_valid_header_token(header) {
+            return .Some("x-mcp-header \"$header\" is not a valid header name")
+        }
+        let low = ascii_lower(header)
+        for s in seen_lower {
+            if s == low {
+                return .Some("x-mcp-header \"$header\" is not unique")
+            }
+        }
+        if !schema_primitive_type_ok(cur) {
+            return .Some("x-mcp-header \"$header\" must be on a string, integer, or boolean property")
+        }
+        seen_lower.push(low)
+        bindings.push(ToolHeaderBinding { path: path.clone(), header })
+    }
+
+    let it = cur
+    while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "x-mcp-header" || k == "const" || k == "default" || k == "enum" || k == "examples" {
+            continue
+        }
+        if k == "properties" && j_kind(f.value) == .Object {
+            if path_opt is .Some(base_path) {
+                let pit = f.value
+                while ((try pit.next_field()).ok() ?? .None) is .Some(pf) {
+                    let pname = pf.key_str() ?? ""
+                    let next_path = base_path.clone()
+                    next_path.push(pname)
+                    if visit_header_bindings(pf.value, .Some(next_path), depth + 1u64, mut bindings, mut seen_lower) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+            }
+        } else {
+            if visit_header_bindings(f.value, .None, depth + 1u64, mut bindings, mut seen_lower) is .Some(err) {
+                return .Some(err)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts `x-mcp-header` parameter bindings from a tool's `inputSchema` JSON.
+pub fn extract_tool_header_bindings(schema_json: str) -> ToolHeaderBindings {
+    let clean = strip_utf8_bom(schema_json)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object {
+        return .Valid { bindings: [] }
+    }
+    if j_field(cur, "x-mcp-header").is_some() {
+        return .Invalid { reason: "x-mcp-header on the schema root" }
+    }
+    let bindings: Vec<ToolHeaderBinding> = []
+    let seen_lower: Vec<str> = []
+    if j_field(cur, "properties") is .Some(pv) && j_kind(pv) == .Object {
+        let pit = pv
+        while ((try pit.next_field()).ok() ?? .None) is .Some(pf) {
+            let pname = pf.key_str() ?? ""
+            if visit_header_bindings(pf.value, .Some([pname]), 1u64, mut bindings, mut seen_lower) is .Some(err) {
+                return .Invalid { reason: err }
+            }
+        }
+    }
+    let it = cur
+    while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k == "properties" || k == "x-mcp-header" || k == "const" || k == "default" || k == "enum" || k == "examples" {
+            continue
+        }
+        if visit_header_bindings(f.value, .None, 1u64, mut bindings, mut seen_lower) is .Some(err) {
+            return .Invalid { reason: err }
+        }
+    }
+    .Valid { bindings }
+}
+
+priv fn extract_param_header(
+    cur: std.json.Cursor,
+    path: Vec<str>,
+    idx: u64,
+    header: str
+) -> Option<(str, str)> {
+    if idx < path.len() {
+        let .Some(next) = j_field(cur, path[idx]) else { return .None }
+        return extract_param_header(next, path, idx + 1u64, header)
+    }
+    let k = j_kind(cur)
+    if k == .Str {
+        if j_str(cur) is .Some(sv) {
+            return .Some(("Mcp-Param-$header", encode_mcp_header_value(sv)))
+        }
+    } else if k == .Bool {
+        if (try cur.as_bool()).ok() is .Some(bv) {
+            return .Some(("Mcp-Param-$header", if bv { "true" } else { "false" }))
+        }
+    } else if k == .Number {
+        if (try cur.as_i64()).ok() is .Some(iv) {
+            let raw_num = j_raw_str(cur)
+            if !raw_num.contains(".") && !raw_num.contains("e") && !raw_num.contains("E") {
+                return .Some(("Mcp-Param-$header", "$iv"))
+            }
+        }
+    }
+    .None
+}
+
+/// Builds `Mcp-Param-*` headers for a `tools/call` arguments JSON object using `bindings`.
+pub fn build_tool_param_headers(bindings: Vec<ToolHeaderBinding>, args_json: str) -> Vec<(str, str)> {
+    if bindings.is_empty() { return [] }
+    let bytes = std.bytes.of_str(strip_utf8_bom(args_json))
+    let root = std.json.Cursor.new(bytes)
+    if j_kind(root) != .Object { return [] }
+    let out: Vec<(str, str)> = []
+    for b in bindings {
+        if extract_param_header(root, b.path, 0u64, b.header) is .Some(pair) {
+            out.push(pair)
+        }
+    }
+    out
+}
+
 priv fn check_rpc_error(cur: std.json.Cursor) -> () fails { McpError } {
     if j_field(cur, "error") is .Some(ev) && j_kind(ev) == .Object {
         let code: i64 = if j_field(ev, "code") is .Some(cv) && j_kind(cv) == .Number {
@@ -623,20 +911,82 @@ pub fn parse_tool_call_response(json_line: str) -> McpCallResult fails { McpErro
             }
         }
     }
+    let structured_json: Option<str> = if (try res.field("structuredContent")).ok() is .Some(sc) {
+        if j_kind(sc) == .Null {
+            .Some("null")
+        } else {
+            let raw_sc = j_raw_str(sc)
+            if raw_sc.is_empty() { .None } else { .Some(raw_sc) }
+        }
+    } else {
+        .None
+    }
     if blocks.is_empty() {
-        if (try res.field("structuredContent")).ok() is .Some(sc) {
-            if j_kind(sc) == .Null {
+        if structured_json is .Some(raw_sc) {
+            if raw_sc == "null" {
                 blocks.push(.Text { text: "null" })
             } else {
-                let raw_sc = j_raw_str(sc)
-                if !raw_sc.is_empty() {
-                    let pretty = (try std.json.format_pretty(raw_sc)).ok() ?? raw_sc
-                    blocks.push(.Text { text: pretty })
-                }
+                let pretty = (try std.json.format_pretty(raw_sc)).ok() ?? raw_sc.clone()
+                blocks.push(.Text { text: pretty })
             }
         }
     }
-    McpCallResult { content: blocks, is_error: is_err }
+    McpCallResult { content: blocks, is_error: is_err, structured_content_json: structured_json }
+}
+
+pub fn parse_read_resource_response(json_line: str) -> McpReadResourceResult fails { McpError } {
+    let clean = strip_utf8_bom(json_line)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { fail .Protocol { detail: "MCP resources/read response not an object" } }
+    check_rpc_error(cur)?
+    let .Some(res) = j_field(cur, "result") else {
+        fail .Protocol { detail: "Invalid MCP resources/read result" }
+    }
+    if j_kind(res) != .Object { fail .Protocol { detail: "Invalid MCP resources/read result" } }
+    let .Some(arr) = j_field(res, "contents") else {
+        fail .Protocol { detail: "Invalid MCP resources/read result" }
+    }
+    if j_kind(arr) != .Array { fail .Protocol { detail: "Invalid MCP resources/read result" } }
+    let out: Vec<McpResourceContent> = []
+    let it = arr
+    while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+        if j_kind(el) != .Object {
+            fail .Protocol { detail: "Invalid contents in MCP resources/read result" }
+        }
+        let .Some(uri) = j_fstr(el, "uri") else {
+            fail .Protocol { detail: "Invalid contents in MCP resources/read result" }
+        }
+        let txt = j_fstr(el, "text")
+        let blob = j_fstr(el, "blob")
+        if txt.is_none() && blob.is_none() {
+            fail .Protocol { detail: "Invalid contents in MCP resources/read result" }
+        }
+        out.push(McpResourceContent {
+            uri,
+            mime_type: j_fstr(el, "mimeType"),
+            text: txt,
+            blob,
+        })
+    }
+    McpReadResourceResult { contents: out }
+}
+
+priv fn parse_rpc_notification(payload: str) -> Option<McpNotification> {
+    let clean = strip_utf8_bom(payload)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return .None }
+    if j_field(cur, "id").is_some() { return .None }
+    let .Some(method) = j_fstr(cur, "method") else { return .None }
+    if method.is_empty() { return .None }
+    let params_json = if j_field(cur, "params") is .Some(pv) {
+        let raw = j_raw_str(pv)
+        if raw.is_empty() { "{}" } else { raw }
+    } else {
+        "{}"
+    }
+    .Some(McpNotification { method, params_json })
 }
 
 priv fn has_seen_cursor(seen: Vec<str>, cursor: str) -> bool {
@@ -657,6 +1007,13 @@ pub linear struct StdioMcpClient {
     priv next_id: u64
     priv rx_buf: std.bytes.Bytes
     priv protocol_version: str
+    priv notifications: Vec<McpNotification>
+    priv tools_dirty: bool
+    priv resources_dirty: bool
+    priv prompts_dirty: bool
+    priv cached_tools: Vec<McpTool>
+    priv cached_resources: Vec<McpResource>
+    priv cached_prompts: Vec<McpPrompt>
 }
 
 priv fn find_byte(data: [u8], needle: u8) -> Option<u64> {
@@ -719,8 +1076,14 @@ priv fn read_ndjson_line_until(
         if now >= deadline { fail .Timeout }
         let rem = deadline - now
         let chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let .Ok(n) = try child.read_stdout_within(mut chunk, rem) else {
-            fail .Transport { detail: "stdio MCP stdout read failed" }
+        let n = match try child.read_stdout_within(mut chunk, rem) {
+            .Ok(got) => got
+            .Err(io_err) => {
+                if io_err.kind == .TimedOut {
+                    fail .Timeout
+                }
+                fail .Transport { detail: "stdio MCP stdout read failed" }
+            }
         }
         if n == 0u64 {
             if !drop_oversized && rx_buf.len() > 0u64 {
@@ -747,7 +1110,8 @@ priv fn read_rpc_response_for_id(
     mut child: std.sys.IoChild,
     mut rx_buf: std.bytes.Bytes,
     expected_id: u64,
-    timeout_ns: u64
+    timeout_ns: u64,
+    mut out_notifications: Vec<McpNotification>
 ) -> str needs { std.sys.Clock } fails { McpError } {
     let deadline = std.sys.Clock.now() + timeout_ns
     loop {
@@ -756,12 +1120,29 @@ priv fn read_rpc_response_for_id(
         if !is_json_object(clean) {
             continue
         }
+        if parse_rpc_notification(clean) is .Some(notif) {
+            out_notifications.push(notif)
+            continue
+        }
         if rpc_response_matches_id(clean, expected_id) {
             return clean
         }
         if rpc_is_null_id_error(clean) {
             return clean
         }
+    }
+}
+
+priv fn apply_stdio_notifications(mut c: StdioMcpClient, notifs: Vec<McpNotification>) -> () {
+    for n in notifs {
+        if n.method == "notifications/tools/list_changed" {
+            c.tools_dirty = true
+        } else if n.method == "notifications/resources/list_changed" {
+            c.resources_dirty = true
+        } else if n.method == "notifications/prompts/list_changed" {
+            c.prompts_dirty = true
+        }
+        c.notifications.push(n.clone())
     }
 }
 
@@ -793,9 +1174,11 @@ pub fn StdioMcpClient.connect_with_env(
         fail .Transport { detail: "failed to write MCP initialize" }
     }
     let rx_buf = std.bytes.Bytes.new()
-    let init_line = match try read_rpc_response_for_id(mut child, mut rx_buf, 1u64, timeout_ns) {
+    let init_notifs: Vec<McpNotification> = []
+    let init_line = match try read_rpc_response_for_id(mut child, mut rx_buf, 1u64, timeout_ns, mut init_notifs) {
         .Ok(l) => l
         .Err(e) => {
+            // Note: do NOT send notifications/cancelled on initialize timeout (client.test.ts).
             let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
             let _ = (try child.wait()).ok()
             fail e
@@ -818,6 +1201,13 @@ pub fn StdioMcpClient.connect_with_env(
         next_id: 2u64,
         rx_buf,
         protocol_version: negotiated,
+        notifications: init_notifs,
+        tools_dirty: true,
+        resources_dirty: true,
+        prompts_dirty: true,
+        cached_tools: [],
+        cached_resources: [],
+        cached_prompts: [],
     }
 }
 
@@ -830,6 +1220,49 @@ pub fn StdioMcpClient.connect(
     StdioMcpClient.connect_with_env(server_name, program, args, .None, timeout_ns)?
 }
 
+/// Sends a JSON-RPC `notifications/cancelled` notification for `request_id` over stdio.
+pub fn StdioMcpClient.cancel_request(
+    mut c: StdioMcpClient,
+    request_id: u64,
+    reason: Option<str> = .None
+) -> () fails { McpError } {
+    let notif = encode_rpc_notification(
+        "notifications/cancelled",
+        encode_cancelled_notification_params(request_id, reason)
+    )
+    let .Ok(_) = try c.child.write_all(std.bytes.of_str("$notif\n").view_of()) else {
+        fail .Transport { detail: "failed to write notifications/cancelled" }
+    }
+}
+
+priv fn stdio_send_and_await(
+    mut c: StdioMcpClient,
+    method: str,
+    params_json: str,
+    timeout_ns: u64
+) -> str needs { std.sys.Clock } fails { McpError } {
+    let id = c.next_id
+    c.next_id = id + 1u64
+    let req = encode_rpc_request(id, method, params_json)
+    let .Ok(_) = try c.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
+        fail .Transport { detail: "failed to write $method" }
+    }
+    let batch: Vec<McpNotification> = []
+    match try read_rpc_response_for_id(mut c.child, mut c.rx_buf, id, timeout_ns, mut batch) {
+        .Ok(line) => {
+            apply_stdio_notifications(mut c, batch)
+            line
+        }
+        .Err(err) => {
+            apply_stdio_notifications(mut c, batch)
+            if err is .Timeout {
+                let _ = (try c.cancel_request(id, .Some("Request timed out"))).ok()
+            }
+            fail err
+        }
+    }
+}
+
 pub fn StdioMcpClient.list_tools(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpTool>
     needs { std.sys.Clock }
     fails { McpError }
@@ -838,19 +1271,17 @@ pub fn StdioMcpClient.list_tools(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<
     let seen_cursors: Vec<str> = []
     let cursor: Option<str> = .None
     for _page_num in 0..MAX_LIST_PAGES {
-        let id = c.next_id
-        c.next_id = id + 1u64
-        let req = encode_rpc_request(id, "tools/list", encode_cursor_params(cursor))
-        let .Ok(_) = try c.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
-            fail .Transport { detail: "failed to write tools/list" }
-        }
-        let line = read_rpc_response_for_id(mut c.child, mut c.rx_buf, id, timeout_ns)?
+        let line = stdio_send_and_await(mut c, "tools/list", encode_cursor_params(cursor), timeout_ns)?
         let page = parse_tools_list_page(c.server_name, line)?
         for t in page.tools {
             all_tools.push(t.clone())
         }
         match page.next_cursor {
-            .None => return all_tools
+            .None => {
+                c.cached_tools = all_tools.clone()
+                c.tools_dirty = false
+                return all_tools
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP tools/list returned duplicate cursor: $nc" }
@@ -863,6 +1294,17 @@ pub fn StdioMcpClient.list_tools(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<
     fail .Protocol { detail: "MCP tools/list exceeded $MAX_LIST_PAGES pages" }
 }
 
+/// Returns cached tools unless invalidated by `notifications/tools/list_changed`.
+pub fn StdioMcpClient.list_tools_cached(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpTool>
+    needs { std.sys.Clock }
+    fails { McpError }
+{
+    if !c.tools_dirty {
+        return c.cached_tools.clone()
+    }
+    c.list_tools(timeout_ns)?
+}
+
 pub fn StdioMcpClient.list_resources(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpResource>
     needs { std.sys.Clock }
     fails { McpError }
@@ -871,19 +1313,17 @@ pub fn StdioMcpClient.list_resources(mut c: StdioMcpClient, timeout_ns: u64) -> 
     let seen_cursors: Vec<str> = []
     let cursor: Option<str> = .None
     for _page_num in 0..MAX_LIST_PAGES {
-        let id = c.next_id
-        c.next_id = id + 1u64
-        let req = encode_rpc_request(id, "resources/list", encode_cursor_params(cursor))
-        let .Ok(_) = try c.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
-            fail .Transport { detail: "failed to write resources/list" }
-        }
-        let line = read_rpc_response_for_id(mut c.child, mut c.rx_buf, id, timeout_ns)?
+        let line = stdio_send_and_await(mut c, "resources/list", encode_cursor_params(cursor), timeout_ns)?
         let page = parse_resources_list_page(line)?
         for r in page.resources {
             all_resources.push(r.clone())
         }
         match page.next_cursor {
-            .None => return all_resources
+            .None => {
+                c.cached_resources = all_resources.clone()
+                c.resources_dirty = false
+                return all_resources
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP resources/list returned duplicate cursor: $nc" }
@@ -896,6 +1336,17 @@ pub fn StdioMcpClient.list_resources(mut c: StdioMcpClient, timeout_ns: u64) -> 
     fail .Protocol { detail: "MCP resources/list exceeded $MAX_LIST_PAGES pages" }
 }
 
+/// Returns cached resources unless invalidated by `notifications/resources/list_changed`.
+pub fn StdioMcpClient.list_resources_cached(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpResource>
+    needs { std.sys.Clock }
+    fails { McpError }
+{
+    if !c.resources_dirty {
+        return c.cached_resources.clone()
+    }
+    c.list_resources(timeout_ns)?
+}
+
 pub fn StdioMcpClient.list_prompts(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpPrompt>
     needs { std.sys.Clock }
     fails { McpError }
@@ -904,19 +1355,17 @@ pub fn StdioMcpClient.list_prompts(mut c: StdioMcpClient, timeout_ns: u64) -> Ve
     let seen_cursors: Vec<str> = []
     let cursor: Option<str> = .None
     for _page_num in 0..MAX_LIST_PAGES {
-        let id = c.next_id
-        c.next_id = id + 1u64
-        let req = encode_rpc_request(id, "prompts/list", encode_cursor_params(cursor))
-        let .Ok(_) = try c.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
-            fail .Transport { detail: "failed to write prompts/list" }
-        }
-        let line = read_rpc_response_for_id(mut c.child, mut c.rx_buf, id, timeout_ns)?
+        let line = stdio_send_and_await(mut c, "prompts/list", encode_cursor_params(cursor), timeout_ns)?
         let page = parse_prompts_list_page(line)?
         for p in page.prompts {
             all_prompts.push(p.clone())
         }
         match page.next_cursor {
-            .None => return all_prompts
+            .None => {
+                c.cached_prompts = all_prompts.clone()
+                c.prompts_dirty = false
+                return all_prompts
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP prompts/list returned duplicate cursor: $nc" }
@@ -929,6 +1378,29 @@ pub fn StdioMcpClient.list_prompts(mut c: StdioMcpClient, timeout_ns: u64) -> Ve
     fail .Protocol { detail: "MCP prompts/list exceeded $MAX_LIST_PAGES pages" }
 }
 
+/// Returns cached prompts unless invalidated by `notifications/prompts/list_changed`.
+pub fn StdioMcpClient.list_prompts_cached(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpPrompt>
+    needs { std.sys.Clock }
+    fails { McpError }
+{
+    if !c.prompts_dirty {
+        return c.cached_prompts.clone()
+    }
+    c.list_prompts(timeout_ns)?
+}
+
+pub fn StdioMcpClient.read_resource(
+    mut c: StdioMcpClient,
+    uri: str,
+    timeout_ns: u64
+) -> McpReadResourceResult
+    needs { std.sys.Clock }
+    fails { McpError }
+{
+    let line = stdio_send_and_await(mut c, "resources/read", encode_read_resource_params(uri), timeout_ns)?
+    parse_read_resource_response(line)?
+}
+
 pub fn StdioMcpClient.call_tool(
     mut c: StdioMcpClient,
     tool_name: str,
@@ -938,14 +1410,34 @@ pub fn StdioMcpClient.call_tool(
     needs { std.sys.Clock }
     fails { McpError }
 {
-    let id = c.next_id
-    c.next_id = id + 1u64
-    let req = encode_rpc_request(id, "tools/call", encode_call_tool_params(tool_name, arguments_json))
-    let .Ok(_) = try c.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
-        fail .Transport { detail: "failed to write tools/call" }
-    }
-    let line = read_rpc_response_for_id(mut c.child, mut c.rx_buf, id, timeout_ns)?
+    let line = stdio_send_and_await(mut c, "tools/call", encode_call_tool_params(tool_name, arguments_json), timeout_ns)?
     parse_tool_call_response(line)?
+}
+
+/// Drains buffered server notifications received since the last call.
+pub fn StdioMcpClient.drain_notifications(mut c: StdioMcpClient) -> Vec<McpNotification> {
+    std.mem.take(mut c.notifications)
+}
+
+/// Polls stdout for unsolicited server notifications until `timeout_ns` elapses, applying cache invalidation.
+pub fn StdioMcpClient.poll_notifications(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpNotification>
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let batch: Vec<McpNotification> = []
+    loop {
+        match try read_ndjson_line_until(mut c.child, mut c.rx_buf, deadline) {
+            .Ok(line) => {
+                let clean = strip_utf8_bom(line)
+                if parse_rpc_notification(clean) is .Some(n) {
+                    batch.push(n)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    apply_stdio_notifications(mut c, batch)
+    c.drain_notifications()
 }
 
 pub fn StdioMcpClient.close(move c: StdioMcpClient) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
@@ -957,7 +1449,7 @@ pub fn StdioMcpClient.close(move c: StdioMcpClient) -> () needs { std.sys.Proces
 }
 
 // ============================================================================
-// Streamable HTTP MCP Client (2025-06-18, JSON + SSE + Mcp-Session-Id)
+// Streamable HTTP MCP Client (2025-06-18 & 2026-07-28, JSON + SSE + Resumption)
 // ============================================================================
 
 pub struct HttpMcpClient {
@@ -971,6 +1463,21 @@ pub struct HttpMcpClient {
     pub client_name: str = "mito"
     pub client_version: str = "0.1.0"
     pub auto_reinit_on_404: bool = true
+    pub stateless: bool = false
+    pub max_message_bytes: u64 = 16_777_216u64
+    pub last_http_status: Option<u16> = .None
+    pub last_www_authenticate: Option<str> = .None
+    pub last_auth_challenge: Option<OAuthChallenge> = .None
+    pub last_event_id: Option<str> = .None
+    pub sse_retry_ms: Option<u64> = .None
+    pub notifications: Vec<McpNotification> = []
+    pub tools_dirty: bool = true
+    pub resources_dirty: bool = true
+    pub prompts_dirty: bool = true
+    pub cached_tools: Vec<McpTool> = []
+    pub cached_resources: Vec<McpResource> = []
+    pub cached_prompts: Vec<McpPrompt> = []
+    pub tool_header_bindings: Vec<(str, Vec<ToolHeaderBinding>)> = []
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -1050,6 +1557,58 @@ priv fn parse_initialize_protocol_version(json_line: str) -> str fails { McpErro
     MCP_PROTOCOL_VERSION
 }
 
+priv fn parse_jsonrpc_error_from_body(body: str) -> Option<(i64, str)> {
+    let clean = strip_utf8_bom(body)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return .None }
+    if j_fstr(cur, "jsonrpc") != .Some("2.0") { return .None }
+    let .Some(ev) = j_field(cur, "error") else { return .None }
+    if j_kind(ev) != .Object { return .None }
+    let .Some(cv) = j_field(ev, "code") else { return .None }
+    if j_kind(cv) != .Number { return .None }
+    let .Ok(code) = try cv.as_i64() else { return .None }
+    let .Some(msg) = j_fstr(ev, "message") else { return .None }
+    .Some((code, msg))
+}
+
+priv fn validate_discover_supports_stateless(body: str) -> () fails { McpError } {
+    let clean = strip_utf8_bom(body)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object {
+        fail .Protocol { detail: "MCP server/discover response not an object" }
+    }
+    check_rpc_error(cur)?
+    let .Some(res) = j_field(cur, "result") else {
+        fail .Protocol { detail: "Invalid MCP server/discover result" }
+    }
+    if j_kind(res) != .Object {
+        fail .Protocol { detail: "Invalid MCP server/discover result" }
+    }
+    let .Some(sv) = j_field(res, "supportedVersions") else {
+        fail .Protocol { detail: "MCP server/discover missing supportedVersions" }
+    }
+    if j_kind(sv) != .Array {
+        fail .Protocol { detail: "MCP server/discover invalid supportedVersions" }
+    }
+    let found = false
+    let versions: Vec<str> = []
+    let it = sv
+    while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+        if j_str(el) is .Some(v) {
+            versions.push(v.clone())
+            if v == MCP_STATELESS_PROTOCOL_VERSION {
+                found = true
+            }
+        }
+    }
+    if !found {
+        let joined = std.text.join(versions, ", ")
+        fail .Protocol { detail: "MCP server supports none of this client's protocol versions: $joined" }
+    }
+}
+
 priv fn format_http_status_error(status: u16, body: str) -> str {
     let trimmed = body.trim()
     if trimmed.is_empty() {
@@ -1069,21 +1628,28 @@ priv fn http_stream_config(url: str) -> http.StreamConfig {
     marrow.sys.user_endpoint_stream_config(url)
 }
 
-priv fn extra_headers_has_auth(extra_headers: Vec<(str, str)>) -> bool {
-    for hdr in extra_headers {
-        if ascii_lower(hdr.0.trim()) == "authorization" {
-            return true
-        }
+priv fn record_http_notification(mut c: HttpMcpClient, notif: McpNotification) -> () {
+    if notif.method == "notifications/tools/list_changed" {
+        c.tools_dirty = true
+    } else if notif.method == "notifications/resources/list_changed" {
+        c.resources_dirty = true
+    } else if notif.method == "notifications/prompts/list_changed" {
+        c.prompts_dirty = true
     }
-    false
+    c.notifications.push(notif.clone())
 }
 
-priv fn build_http_request(
+priv fn apply_common_http_headers(
     c: HttpMcpClient,
-    payload: str,
-    include_protocol_version: bool
+    move req: http.ClientRequest,
+    include_protocol_version: bool,
+    extra_per_req: Vec<(str, str)>
 ) -> http.ClientRequest fails { McpError } {
-    let req = http.ClientRequest.post(c.endpoint_url).with_json_body(payload)
+    let out = move req
+    let has_bearer = match c.bearer_token {
+        .Some(tok) => !tok.is_empty()
+        .None => false
+    }
     for hdr in c.extra_headers {
         let hk = hdr.0.trim()
         if hk.is_empty() { continue }
@@ -1091,71 +1657,213 @@ priv fn build_http_request(
         if low == "content-type" || low == "accept" || low == "mcp-protocol-version" || low == "mcp-session-id" {
             continue
         }
-        req = (try req.with_header(hk, hdr.1)).ok() ?? fail .Protocol { detail: "bad custom header $hk" }
+        // When an explicit bearer token (e.g. OAuth access token) is present, it overrides caller-supplied Authorization.
+        if has_bearer && low == "authorization" {
+            continue
+        }
+        out = (try out.with_header(hk, hdr.1)).ok() ?? fail .Protocol { detail: "bad custom header $hk" }
     }
-    req = (try req.with_header("Content-Type", "application/json")).ok() ?? fail .Protocol { detail: "bad Content-Type" }
-    req = (try req.with_header("Accept", "application/json, text/event-stream")).ok() ?? fail .Protocol { detail: "bad Accept" }
+    for eh in extra_per_req {
+        out = (try out.with_header(eh.0, eh.1)).ok() ?? fail .Protocol { detail: "bad request header ${eh.0}" }
+    }
     if include_protocol_version {
         let proto = c.protocol_version ?? MCP_PROTOCOL_VERSION
-        req = (try req.with_header("MCP-Protocol-Version", proto)).ok() ?? fail .Protocol { detail: "bad version header" }
+        out = (try out.with_header("MCP-Protocol-Version", proto)).ok() ?? fail .Protocol { detail: "bad version header" }
     }
-    if c.session_id is .Some(sid) && !sid.is_empty() {
-        req = (try req.with_header("Mcp-Session-Id", sid)).ok() ?? fail .Protocol { detail: "bad session header" }
-    }
-    if !extra_headers_has_auth(c.extra_headers) {
-        if c.bearer_token is .Some(tok) && !tok.is_empty() {
-            req = (try req.with_bearer(tok)).ok() ?? fail .Protocol { detail: "bad bearer header" }
+    if !c.stateless {
+        if c.session_id is .Some(sid) && !sid.is_empty() {
+            out = (try out.with_header("Mcp-Session-Id", sid)).ok() ?? fail .Protocol { detail: "bad session header" }
         }
     }
+    if has_bearer {
+        if c.bearer_token is .Some(tok) {
+            out = (try out.with_bearer(tok)).ok() ?? fail .Protocol { detail: "bad bearer header" }
+        }
+    }
+    out
+}
+
+priv fn build_http_request(
+    c: HttpMcpClient,
+    payload: str,
+    include_protocol_version: bool,
+    extra_per_req: Vec<(str, str)>
+) -> http.ClientRequest fails { McpError } {
+    let req = http.ClientRequest.post(c.endpoint_url).with_json_body(payload)
+    req = apply_common_http_headers(c, move req, include_protocol_version, extra_per_req)?
+    req = (try req.with_header("Content-Type", "application/json")).ok() ?? fail .Protocol { detail: "bad Content-Type" }
+    req = (try req.with_header("Accept", "application/json, text/event-stream")).ok() ?? fail .Protocol { detail: "bad Accept" }
     req
 }
 
+priv fn build_http_get_sse_request(
+    c: HttpMcpClient,
+    last_event_id: Option<str>
+) -> http.ClientRequest fails { McpError } {
+    let req = http.ClientRequest.get(c.endpoint_url)
+    let per_req: Vec<(str, str)> = []
+    if last_event_id is .Some(eid) && !eid.is_empty() {
+        per_req.push(("Last-Event-ID", eid.clone()))
+    }
+    req = apply_common_http_headers(c, move req, true, per_req)?
+    req = (try req.with_header("Accept", "text/event-stream")).ok() ?? fail .Protocol { detail: "bad Accept" }
+    req
+}
+
+priv struct SseReadOutcome {
+    pub matched_body: Option<str> = .None
+    pub last_id: Option<str> = .None
+    pub retry_ms: Option<u64> = .None
+    pub saw_invalid_json: bool = false
+    pub fallback_body: str = ""
+}
+
+priv fn read_sse_stream_for_id(
+    mut c: HttpMcpClient,
+    mut stream: http.HttpStream,
+    expected_id: Option<u64>
+) -> SseReadOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls }
+    fails { McpError }
+{
+    let parser = http.SseParser.new()
+    let last_json_obj: Option<str> = .None
+    let last_data = ""
+    let saw_invalid_json = false
+    loop {
+        let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+            fail .Transport { detail: "HTTP MCP SSE read error" }
+        }
+        if !parser.last_id.is_empty() {
+            c.last_event_id = .Some(parser.last_id.clone())
+        }
+        if parser.retry_ms is .Some(rms) {
+            c.sse_retry_ms = .Some(rms)
+        }
+        match ev_opt {
+            .Some(ev) => {
+                if !ev.id.is_empty() {
+                    c.last_event_id = .Some(ev.id.clone())
+                }
+                if ev.retry is .Some(rms) {
+                    c.sse_retry_ms = .Some(rms)
+                }
+                if ev.data.len() > c.max_message_bytes {
+                    fail .Protocol { detail: "MCP SSE event exceeds ${c.max_message_bytes} bytes" }
+                }
+                let trimmed = strip_utf8_bom(ev.data).trim().clone()
+                if trimmed.is_empty() {
+                    continue
+                }
+                if !ev.event.is_empty() && ev.event != "message" {
+                    continue
+                }
+                last_data = trimmed.clone()
+                if is_json_object(trimmed) {
+                    last_json_obj = .Some(trimmed.clone())
+                    if parse_rpc_notification(trimmed) is .Some(notif) {
+                        record_http_notification(mut c, notif)
+                        continue
+                    }
+                    if expected_id is .Some(eid) {
+                        if rpc_response_matches_id(trimmed, eid) || rpc_is_null_id_error(trimmed) {
+                            return SseReadOutcome {
+                                matched_body: .Some(trimmed.clone()),
+                                last_id: if parser.last_id.is_empty() { .None } else { .Some(parser.last_id.clone()) },
+                                retry_ms: parser.retry_ms,
+                                saw_invalid_json,
+                                fallback_body: trimmed,
+                            }
+                        }
+                    }
+                } else {
+                    saw_invalid_json = true
+                }
+            }
+            .None => break
+        }
+    }
+    if !parser.last_id.is_empty() {
+        c.last_event_id = .Some(parser.last_id.clone())
+    }
+    if parser.retry_ms is .Some(rms) {
+        c.sse_retry_ms = .Some(rms)
+    }
+    SseReadOutcome {
+        matched_body: .None,
+        last_id: if parser.last_id.is_empty() { .None } else { .Some(parser.last_id.clone()) },
+        retry_ms: parser.retry_ms,
+        saw_invalid_json,
+        fallback_body: last_json_obj ?? last_data,
+    }
+}
+
 priv fn read_http_mcp_body(
+    mut c: HttpMcpClient,
     mut stream: http.HttpStream,
     expected_id: Option<u64>
 ) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { McpError }
 {
     let ctype = ascii_lower(stream.header("content-type") ?? "")
     if ctype.contains("text/event-stream") {
-        let parser = http.SseParser.new()
-        let last_json_obj: Option<str> = .None
-        let last_data = ""
-        let saw_invalid_json = false
-        loop {
-            let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
-                fail .Transport { detail: "HTTP MCP SSE read error" }
-            }
-            match ev_opt {
-                .Some(ev) => {
-                    let trimmed = strip_utf8_bom(ev.data).trim().clone()
-                    if !trimmed.is_empty() {
-                        last_data = trimmed.clone()
-                        if is_json_object(trimmed) {
-                            last_json_obj = .Some(trimmed.clone())
-                            if expected_id is .Some(eid) {
-                                if rpc_response_matches_id(trimmed, eid) || rpc_is_null_id_error(trimmed) {
-                                    return trimmed.clone()
-                                }
-                            }
-                        } else {
-                            saw_invalid_json = true
-                        }
-                    }
-                }
-                .None => break
-            }
+        let outcome = read_sse_stream_for_id(mut c, mut stream, expected_id)?
+        if outcome.matched_body is .Some(body) {
+            return body
         }
-        if expected_id is .Some(_) {
-            if saw_invalid_json {
+        // On stateful Streamable HTTP, resume dropped response streams via GET + Last-Event-ID!
+        if expected_id is .Some(eid) {
+            if !c.stateless && !outcome.saw_invalid_json {
+                let resume_id_opt = outcome.last_id
+                let attempt: u64 = 0u64
+                while attempt < MAX_SSE_RESUME_RETRIES {
+                    let .Some(resume_id) = resume_id_opt else { break }
+                    if resume_id.is_empty() { break }
+                    let get_req = build_http_get_sse_request(c, .Some(resume_id.clone()))?
+                    let cfg = http_stream_config(c.endpoint_url)
+                    let .Ok(get_stream) = try http.HttpStream.open(get_req, cfg) else {
+                        fail .Transport { detail: "HTTP MCP SSE resume connect failed to ${c.endpoint_url}" }
+                    }
+                    defer http.HttpStream.close(move get_stream)
+                    let gst = get_stream.status()
+                    if gst == 405u16 {
+                        break
+                    }
+                    if gst == 401u16 || gst == 403u16 {
+                        let www = get_stream.header("www-authenticate")
+                        c.last_http_status = .Some(gst)
+                        c.last_www_authenticate = www.clone()
+                        c.last_auth_challenge = .Some(parse_www_authenticate(www))
+                        let err_body = (try get_stream.read_all_text()).ok() ?? ""
+                        fail .Transport { detail: format_http_status_error(gst, err_body) }
+                    }
+                    if gst < 200u16 || gst >= 300u16 {
+                        let err_body = (try get_stream.read_all_text()).ok() ?? ""
+                        fail .Transport { detail: format_http_status_error(gst, err_body) }
+                    }
+                    let resumed = read_sse_stream_for_id(mut c, mut get_stream, .Some(eid))?
+                    if resumed.matched_body is .Some(rbody) {
+                        return rbody
+                    }
+                    if resumed.saw_invalid_json {
+                        fail .Protocol { detail: "MCP response stream failed: invalid JSON in SSE stream" }
+                    }
+                    resume_id_opt = resumed.last_id
+                    attempt = attempt + 1u64
+                }
+            }
+            if outcome.saw_invalid_json {
                 fail .Protocol { detail: "MCP response stream failed: invalid JSON in SSE stream" }
             }
             fail .Protocol { detail: "MCP response stream failed: stream ended without a response" }
         }
-        return last_json_obj ?? last_data
+        return outcome.fallback_body
     }
     let raw = (try stream.read_all_text()).ok() ?? ""
+    if raw.len() > c.max_message_bytes {
+        fail .Protocol { detail: "MCP JSON response exceeds ${c.max_message_bytes} bytes" }
+    }
     strip_utf8_bom(raw)
 }
 
@@ -1168,27 +1876,142 @@ pub fn HttpMcpClient.post_notification(
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { McpError }
 {
+    if c.stateless && method == "notifications/cancelled" {
+        return
+    }
     let payload = encode_rpc_notification(method, params_json)
-    let req = build_http_request(c, payload, true)?
+    let req = build_http_request(c, payload, true, [])?
     let cfg = http_stream_config(c.endpoint_url)
     let .Ok(stream) = try http.HttpStream.open(req, cfg) else {
         fail .Transport { detail: "HTTP MCP connect failed to ${c.endpoint_url}" }
     }
     defer http.HttpStream.close(move stream)
-    if stream.header("mcp-session-id") is .Some(sid) && !sid.is_empty() {
-        c.session_id = .Some(sid)
+    if !c.stateless {
+        if stream.header("mcp-session-id") is .Some(sid) && !sid.is_empty() {
+            c.session_id = .Some(sid)
+        }
     }
     let st = stream.status()
+    c.last_http_status = .Some(st)
     if st == 200u16 || st == 202u16 || st == 204u16 || (st >= 200u16 && st < 300u16) {
+        c.last_www_authenticate = .None
+        c.last_auth_challenge = .None
         return
+    }
+    if st == 401u16 || st == 403u16 {
+        let www = stream.header("www-authenticate")
+        c.last_www_authenticate = www.clone()
+        c.last_auth_challenge = .Some(parse_www_authenticate(www))
     }
     let err_body = (try stream.read_all_text()).ok() ?? ""
     fail .Transport { detail: format_http_status_error(st, err_body) }
 }
 
+/// Sends `notifications/cancelled` over Streamable HTTP (no-op on stateless `2026-07-28`).
+pub fn HttpMcpClient.cancel_request(
+    mut c: HttpMcpClient,
+    request_id: u64,
+    reason: Option<str> = .None
+) -> ()
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    if c.stateless {
+        return
+    }
+    c.post_notification("notifications/cancelled", encode_cancelled_notification_params(request_id, reason))?
+}
+
+/// Connects to the server-to-client `GET` SSE stream (sending `Last-Event-ID` only when resuming),
+/// handling `405 Method Not Allowed` cleanly, recording notifications, and invalidating caches on
+/// `notifications/{tools,resources,prompts}/list_changed`.
+pub fn HttpMcpClient.poll_get_stream(
+    mut c: HttpMcpClient,
+    max_events: u64 = 64u64
+) -> Vec<McpNotification>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    if c.stateless {
+        return []
+    }
+    let req = build_http_get_sse_request(c, c.last_event_id)?
+    let cfg = http_stream_config(c.endpoint_url)
+    let .Ok(stream) = try http.HttpStream.open(req, cfg) else {
+        fail .Transport { detail: "HTTP MCP GET SSE connect failed to ${c.endpoint_url}" }
+    }
+    defer http.HttpStream.close(move stream)
+    let st = stream.status()
+    c.last_http_status = .Some(st)
+    if st == 405u16 {
+        return []
+    }
+    if st == 401u16 || st == 403u16 {
+        let www = stream.header("www-authenticate")
+        c.last_www_authenticate = www.clone()
+        c.last_auth_challenge = .Some(parse_www_authenticate(www))
+        let err_body = (try stream.read_all_text()).ok() ?? ""
+        fail .Transport { detail: format_http_status_error(st, err_body) }
+    }
+    if st < 200u16 || st >= 300u16 {
+        let err_body = (try stream.read_all_text()).ok() ?? ""
+        fail .Transport { detail: format_http_status_error(st, err_body) }
+    }
+    c.last_www_authenticate = .None
+    c.last_auth_challenge = .None
+    let parser = http.SseParser.new()
+    let delivered: Vec<McpNotification> = []
+    let count: u64 = 0u64
+    while count < max_events {
+        let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+            break
+        }
+        if !parser.last_id.is_empty() {
+            c.last_event_id = .Some(parser.last_id.clone())
+        }
+        if parser.retry_ms is .Some(rms) {
+            c.sse_retry_ms = .Some(rms)
+        }
+        match ev_opt {
+            .Some(ev) => {
+                if !ev.id.is_empty() {
+                    c.last_event_id = .Some(ev.id.clone())
+                }
+                let trimmed = strip_utf8_bom(ev.data).trim().clone()
+                if trimmed.is_empty() { continue }
+                if parse_rpc_notification(trimmed) is .Some(notif) {
+                    delivered.push(notif.clone())
+                    record_http_notification(mut c, notif)
+                }
+                count = count + 1u64
+            }
+            .None => break
+        }
+    }
+    delivered
+}
+
+/// Drains buffered server notifications received via SSE.
+pub fn HttpMcpClient.drain_notifications(mut c: HttpMcpClient) -> Vec<McpNotification> {
+    std.mem.take(mut c.notifications)
+}
+
+priv fn HttpMcpClient.discover_stateless(mut c: HttpMcpClient) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    c.stateless = true
+    c.session_id = .None
+    c.protocol_version = .Some(MCP_STATELESS_PROTOCOL_VERSION)
+    let body = c.post_rpc_once_with_headers("server/discover", "{}", [])?
+    validate_discover_supports_stateless(body)?
+    body
+}
+
 /// Performs MCP Streamable HTTP initialization (`initialize` without `MCP-Protocol-Version`,
-/// session/protocol version negotiation, and `notifications/initialized`).
-/// Stores the negotiated version in `c.protocol_version` and returns the raw initialize response.
+/// session/protocol version negotiation, `notifications/initialized`, or automatic fallback to
+/// MCP `2026-07-28` stateless `server/discover` when the server rejects `initialize` with a
+/// 400 JSON-RPC error or answers `initialize` with `2026-07-28`).
 pub fn HttpMcpClient.initialize(
     mut c: HttpMcpClient,
     client_name: str,
@@ -1201,18 +2024,48 @@ pub fn HttpMcpClient.initialize(
     c.client_version = client_version.clone()
     c.session_id = .None
     c.protocol_version = .None
+    c.stateless = false
     let init_params = encode_initialize_params(client_name, client_version)
-    let body = c.post_rpc_once("initialize", init_params)?
-    let negotiated = parse_initialize_protocol_version(body)?
-    c.protocol_version = .Some(negotiated)
-    c.post_notification("notifications/initialized", "{}")?
-    body
+    match try c.post_rpc_once_with_headers("initialize", init_params, []) {
+        .Ok(body) => {
+            let negotiated = parse_initialize_protocol_version(body)?
+            if negotiated == MCP_STATELESS_PROTOCOL_VERSION {
+                return c.discover_stateless()?
+            }
+            c.protocol_version = .Some(negotiated)
+            c.post_notification("notifications/initialized", "{}")?
+            body
+        }
+        .Err(err) => {
+            // Check whether server rejected `initialize` with a stateless-revision JSON-RPC error (e.g. -32022/-32020 on HTTP 400).
+            let should_discover = match err {
+                .RpcError { code, .. } => code == -32022 || code == -32020 || code == -32600 || code == -32601
+                _ => false
+            }
+            if should_discover {
+                match try c.discover_stateless() {
+                    .Ok(disc_body) => return disc_body
+                    .Err(disc_err) => {
+                        // If discover hit 401 auth required, surface the auth failure!
+                        if c.last_http_status == .Some(401u16) || c.last_http_status == .Some(403u16) {
+                            fail disc_err
+                        }
+                        c.stateless = false
+                        c.protocol_version = .None
+                        fail err
+                    }
+                }
+            }
+            fail err
+        }
+    }
 }
 
-priv fn HttpMcpClient.post_rpc_once(
+priv fn HttpMcpClient.post_rpc_once_with_headers(
     mut c: HttpMcpClient,
     method: str,
-    params_json: str
+    params_json: str,
+    extra_param_headers: Vec<(str, str)>
 ) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { McpError }
@@ -1222,17 +2075,49 @@ priv fn HttpMcpClient.post_rpc_once(
     let payload = encode_rpc_request(id, method, params_json)
     let include_ver = method != "initialize"
     let had_session = c.session_id.is_some()
-    let req = build_http_request(c, payload, include_ver)?
+
+    let per_req: Vec<(str, str)> = []
+    if c.stateless {
+        for ph in extra_param_headers {
+            per_req.push((ph.0.clone(), ph.1.clone()))
+        }
+        for sh in standard_stateless_headers(method, params_json) {
+            per_req.push((sh.0.clone(), sh.1.clone()))
+        }
+    }
+
+    let req = build_http_request(c, payload, include_ver, per_req)?
     let cfg = http_stream_config(c.endpoint_url)
     let .Ok(stream) = try http.HttpStream.open(req, cfg) else {
         fail .Transport { detail: "HTTP MCP connect failed to ${c.endpoint_url}" }
     }
     defer http.HttpStream.close(move stream)
-    if stream.header("mcp-session-id") is .Some(sid) && !sid.is_empty() {
-        c.session_id = .Some(sid)
+    if !c.stateless {
+        if stream.header("mcp-session-id") is .Some(sid) && !sid.is_empty() {
+            c.session_id = .Some(sid)
+        }
     }
     let st = stream.status()
-    if st == 404u16 && had_session && method != "initialize" {
+    c.last_http_status = .Some(st)
+
+    if st == 401u16 || st == 403u16 {
+        let www = stream.header("www-authenticate")
+        c.last_www_authenticate = www.clone()
+        c.last_auth_challenge = .Some(parse_www_authenticate(www))
+        let err_body = (try stream.read_all_text()).ok() ?? ""
+        fail .Transport { detail: format_http_status_error(st, err_body) }
+    }
+
+    // On stateless 2026-07-28 (or initialize 400 fallback), HTTP 4xx carrying a JSON-RPC error surfaces RpcError directly.
+    if st >= 400u16 && st < 500u16 && (c.stateless || (method == "initialize" && st == 400u16)) {
+        let err_body = (try stream.read_all_text()).ok() ?? ""
+        if parse_jsonrpc_error_from_body(err_body) is .Some((code, msg)) {
+            fail .RpcError { code, message: msg }
+        }
+        fail .Transport { detail: format_http_status_error(st, err_body) }
+    }
+
+    if st == 404u16 && had_session && method != "initialize" && !c.stateless {
         let err_body = (try stream.read_all_text()).ok() ?? ""
         c.session_id = .None
         c.protocol_version = .None
@@ -1246,15 +2131,28 @@ priv fn HttpMcpClient.post_rpc_once(
         let err_body = (try stream.read_all_text()).ok() ?? ""
         fail .Transport { detail: format_http_status_error(st, err_body) }
     }
+    c.last_www_authenticate = .None
+    c.last_auth_challenge = .None
     if st == 202u16 || st == 204u16 {
         fail .Protocol { detail: "HTTP MCP request accepted (status $st) without a response" }
     }
-    let body = read_http_mcp_body(mut stream, .Some(id))?
+    let body = read_http_mcp_body(mut c, mut stream, .Some(id))?
     if method == "initialize" {
         let pv = parse_initialize_protocol_version(body)?
         c.protocol_version = .Some(pv)
     }
     body
+}
+
+priv fn HttpMcpClient.post_rpc_once(
+    mut c: HttpMcpClient,
+    method: str,
+    params_json: str
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    c.post_rpc_once_with_headers(method, params_json, [])?
 }
 
 pub fn HttpMcpClient.post_rpc(
@@ -1273,7 +2171,7 @@ pub fn HttpMcpClient.post_rpc(
                 .Transport { detail } => detail.starts_with("MCP session expired (HTTP 404)")
                 _ => false
             }
-            if expired && had_session && method != "initialize" && c.auto_reinit_on_404 {
+            if expired && had_session && method != "initialize" && c.auto_reinit_on_404 && !c.stateless {
                 let cn = c.client_name.clone()
                 let cv = c.client_version.clone()
                 let _ = c.initialize(cn, cv)?
@@ -1284,6 +2182,45 @@ pub fn HttpMcpClient.post_rpc(
     }
 }
 
+priv fn lookup_tool_bindings(c: HttpMcpClient, tool_name: str) -> Vec<ToolHeaderBinding> {
+    for entry in c.tool_header_bindings {
+        if entry.0 == tool_name {
+            return entry.1.clone()
+        }
+    }
+    []
+}
+
+/// Calls an MCP tool over Streamable HTTP, mirroring `x-mcp-header` arguments into `Mcp-Param-*`
+/// headers on MCP `2026-07-28`.
+pub fn HttpMcpClient.call_tool(
+    mut c: HttpMcpClient,
+    tool_name: str,
+    arguments_json: str
+) -> McpCallResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    let params = encode_call_tool_params(tool_name, arguments_json)
+    let raw = if c.stateless {
+        let bindings = lookup_tool_bindings(c, tool_name)
+        let param_hdrs = build_tool_param_headers(bindings, arguments_json)
+        c.post_rpc_once_with_headers("tools/call", params, param_hdrs)?
+    } else {
+        c.post_rpc("tools/call", params)?
+    }
+    parse_tool_call_response(raw)?
+}
+
+/// Reads a single MCP resource over Streamable HTTP (`resources/read`).
+pub fn HttpMcpClient.read_resource(mut c: HttpMcpClient, uri: str) -> McpReadResourceResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    let raw = c.post_rpc("resources/read", encode_read_resource_params(uri))?
+    parse_read_resource_response(raw)?
+}
+
 /// Paginates `tools/list` over Streamable HTTP until `nextCursor` is absent/empty,
 /// guarding against duplicate cursor loops and excessive page counts.
 pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
@@ -1291,16 +2228,36 @@ pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
     fails { McpError }
 {
     let all_tools: Vec<McpTool> = []
+    let new_bindings: Vec<(str, Vec<ToolHeaderBinding>)> = []
     let seen_cursors: Vec<str> = []
     let cursor: Option<str> = .None
     for _page_num in 0..MAX_LIST_PAGES {
         let raw = c.post_rpc("tools/list", encode_cursor_params(cursor))?
         let page = parse_tools_list_page(c.server_name, raw)?
         for t in page.tools {
-            all_tools.push(t.clone())
+            if c.stateless {
+                match extract_tool_header_bindings(t.input_schema_json) {
+                    .Valid { bindings } => {
+                        if !bindings.is_empty() {
+                            new_bindings.push((t.name.clone(), bindings))
+                        }
+                        all_tools.push(t.clone())
+                    }
+                    .Invalid { .. } => {
+                        // Stateless HTTP clients exclude tools with invalid x-mcp-header annotations.
+                    }
+                }
+            } else {
+                all_tools.push(t.clone())
+            }
         }
         match page.next_cursor {
-            .None => return all_tools
+            .None => {
+                c.tool_header_bindings = new_bindings
+                c.cached_tools = all_tools.clone()
+                c.tools_dirty = false
+                return all_tools
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP tools/list returned duplicate cursor: $nc" }
@@ -1311,6 +2268,17 @@ pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
         }
     }
     fail .Protocol { detail: "MCP tools/list exceeded $MAX_LIST_PAGES pages" }
+}
+
+/// Returns cached tools unless invalidated by `notifications/tools/list_changed`.
+pub fn HttpMcpClient.list_tools_cached(mut c: HttpMcpClient) -> Vec<McpTool>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    if !c.tools_dirty {
+        return c.cached_tools.clone()
+    }
+    c.list_tools()?
 }
 
 /// Paginates `resources/list` over Streamable HTTP until `nextCursor` is absent/empty.
@@ -1328,7 +2296,11 @@ pub fn HttpMcpClient.list_resources(mut c: HttpMcpClient) -> Vec<McpResource>
             all_resources.push(r.clone())
         }
         match page.next_cursor {
-            .None => return all_resources
+            .None => {
+                c.cached_resources = all_resources.clone()
+                c.resources_dirty = false
+                return all_resources
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP resources/list returned duplicate cursor: $nc" }
@@ -1339,6 +2311,17 @@ pub fn HttpMcpClient.list_resources(mut c: HttpMcpClient) -> Vec<McpResource>
         }
     }
     fail .Protocol { detail: "MCP resources/list exceeded $MAX_LIST_PAGES pages" }
+}
+
+/// Returns cached resources unless invalidated by `notifications/resources/list_changed`.
+pub fn HttpMcpClient.list_resources_cached(mut c: HttpMcpClient) -> Vec<McpResource>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    if !c.resources_dirty {
+        return c.cached_resources.clone()
+    }
+    c.list_resources()?
 }
 
 /// Paginates `prompts/list` over Streamable HTTP until `nextCursor` is absent/empty.
@@ -1356,7 +2339,11 @@ pub fn HttpMcpClient.list_prompts(mut c: HttpMcpClient) -> Vec<McpPrompt>
             all_prompts.push(p.clone())
         }
         match page.next_cursor {
-            .None => return all_prompts
+            .None => {
+                c.cached_prompts = all_prompts.clone()
+                c.prompts_dirty = false
+                return all_prompts
+            }
             .Some(nc) => {
                 if has_seen_cursor(seen_cursors, nc) {
                     fail .Protocol { detail: "MCP prompts/list returned duplicate cursor: $nc" }
@@ -1369,49 +2356,114 @@ pub fn HttpMcpClient.list_prompts(mut c: HttpMcpClient) -> Vec<McpPrompt>
     fail .Protocol { detail: "MCP prompts/list exceeded $MAX_LIST_PAGES pages" }
 }
 
+/// Returns cached prompts unless invalidated by `notifications/prompts/list_changed`.
+pub fn HttpMcpClient.list_prompts_cached(mut c: HttpMcpClient) -> Vec<McpPrompt>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    if !c.prompts_dirty {
+        return c.cached_prompts.clone()
+    }
+    c.list_prompts()?
+}
+
+priv fn mcp_err_to_oauth_err(err: McpError) -> McpOAuthError {
+    match err {
+        .SpawnFailed { detail } => .Protocol { detail: detail.clone() }
+        .Transport { detail } => .Http { detail: detail.clone() }
+        .Protocol { detail } => .Protocol { detail: detail.clone() }
+        .RpcError { code, message } => .Protocol { detail: "JSON-RPC error ($code): $message" }
+        .Timeout => .Http { detail: "MCP HTTP request timed out" }
+    }
+}
+
+/// Initializes an `HttpMcpClient` using OAuth 2.1 tokens from `oauth_cfg`:
+/// proactively refreshes near-expiry tokens, and on 401/403 handles refresh rotation + single retry
+/// or surfaces `McpOAuthError.AuthorizationRequired`.
+pub fn HttpMcpClient.initialize_with_oauth(
+    mut c: HttpMcpClient,
+    client_name: str,
+    client_version: str,
+    oauth_cfg: McpOAuthConfig
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpOAuthError }
+{
+    let sent_tok = ensure_valid_mcp_access_token(oauth_cfg)?
+    if sent_tok.is_some() {
+        c.bearer_token = sent_tok.clone()
+    }
+    match try c.initialize(client_name, client_version) {
+        .Ok(body) => body
+        .Err(err) => {
+            let st = c.last_http_status ?? 0u16
+            if is_oauth_reauth_response(st, c.last_www_authenticate) {
+                let new_tok = handle_mcp_unauthorized(oauth_cfg, st, c.last_www_authenticate, sent_tok)?
+                c.bearer_token = .Some(new_tok)
+                match try c.initialize(client_name, client_version) {
+                    .Ok(body2) => return body2
+                    .Err(err2) => fail mcp_err_to_oauth_err(err2)
+                }
+            }
+            fail mcp_err_to_oauth_err(err)
+        }
+    }
+}
+
+/// Sends an RPC request over Streamable HTTP using OAuth 2.1 tokens from `oauth_cfg`:
+/// proactively refreshes near-expiry tokens, refreshes & retries once on 401, and surfaces
+/// `McpOAuthError.AuthorizationRequired` on 403 `insufficient_scope` or missing refresh token.
+pub fn HttpMcpClient.post_rpc_with_oauth(
+    mut c: HttpMcpClient,
+    method: str,
+    params_json: str,
+    oauth_cfg: McpOAuthConfig
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpOAuthError }
+{
+    let sent_tok = ensure_valid_mcp_access_token(oauth_cfg)?
+    if sent_tok.is_some() {
+        c.bearer_token = sent_tok.clone()
+    }
+    match try c.post_rpc(method, params_json) {
+        .Ok(body) => body
+        .Err(err) => {
+            let st = c.last_http_status ?? 0u16
+            if is_oauth_reauth_response(st, c.last_www_authenticate) {
+                let new_tok = handle_mcp_unauthorized(oauth_cfg, st, c.last_www_authenticate, sent_tok)?
+                c.bearer_token = .Some(new_tok)
+                match try c.post_rpc(method, params_json) {
+                    .Ok(body2) => return body2
+                    .Err(err2) => fail mcp_err_to_oauth_err(err2)
+                }
+            }
+            fail mcp_err_to_oauth_err(err)
+        }
+    }
+}
+
 /// Best-effort Streamable HTTP session teardown (`DELETE` with `Mcp-Session-Id`).
+/// No-op on stateless (`2026-07-28`) sessions or when no session ID is active.
 pub fn HttpMcpClient.close_session(mut c: HttpMcpClient) -> ()
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
+    if c.stateless {
+        c.session_id = .None
+        return
+    }
     let .Some(sid) = c.session_id else { return }
     if sid.is_empty() {
         c.session_id = .None
         return
     }
     let req = http.ClientRequest.delete(c.endpoint_url)
-    for hdr in c.extra_headers {
-        let hk = hdr.0.trim()
-        if hk.is_empty() { continue }
-        let low = ascii_lower(hk)
-        if low == "mcp-protocol-version" || low == "mcp-session-id" { continue }
-        let .Ok(r2) = try req.with_header(hk, hdr.1) else {
-            c.session_id = .None
-            return
-        }
-        req = r2
-    }
-    let proto = c.protocol_version ?? MCP_PROTOCOL_VERSION
-    let .Ok(r_ver) = try req.with_header("MCP-Protocol-Version", proto) else {
+    let .Ok(req2) = try apply_common_http_headers(c, move req, true, []) else {
         c.session_id = .None
         return
-    }
-    req = r_ver
-    let .Ok(r_sid) = try req.with_header("Mcp-Session-Id", sid) else {
-        c.session_id = .None
-        return
-    }
-    req = r_sid
-    if !extra_headers_has_auth(c.extra_headers) {
-        if c.bearer_token is .Some(tok) && !tok.is_empty() {
-            let .Ok(r_auth) = try req.with_bearer(tok) else {
-                c.session_id = .None
-                return
-            }
-            req = r_auth
-        }
     }
     let cfg = http_stream_config(c.endpoint_url)
-    if (try http.HttpStream.open(req, cfg)).ok() is .Some(stream) {
+    if (try http.HttpStream.open(req2, cfg)).ok() is .Some(stream) {
         http.HttpStream.close(move stream)
     }
     c.session_id = .None

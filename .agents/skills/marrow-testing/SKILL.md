@@ -23,12 +23,12 @@ When encoding a behavioral contract, bug regression, or architecture invariant i
 
 - Reference upstream `earendil-works/pi` test suites (`packages/coding-agent`, `packages/tui`, `packages/mcp`, `packages/ai`, `packages/codemode`, `packages/durable`, `packages/chord`, `apps/roam`, `apps/roam-mac`) as the exhaustive behavioral specification before diverging.
 - **Evaluate the matrix in totality:** every upstream test file and its `it()` cases must be inspected and accounted for — no hand-picked subsets.
-- **NEVER exclude a test as `NA-*` because a feature is not implemented yet.** Unimplemented upstream features (e.g., MCP OAuth 2.1, `plan-mode`, session/TUI wiring, spill-file savers) MUST stay `TODO-ADAPT` / `PARTIAL` and be implemented — finding missing features is the entire point of adapting upstream tests.
-- **Valid `NA-*` exclusions ONLY** (and only after reading the file):
+- **NEVER exclude a test as `NA-*` because a feature or non-Anthropic provider is not implemented yet.** Unimplemented upstream features (e.g., MCP OAuth 2.1, `plan-mode`, session/TUI wiring, spill-file savers) and third-party non-Anthropic provider adapters (OpenRouter, Mistral, xAI, Azure OpenAI, Bedrock, Vertex, Kimi, Qwen, Fireworks, Baseten, Cloudflare, llama.cpp, Radius) MUST stay `GAP-OPEN` and be adapted via wire/config/loopback contracts so users can configure and run any upstream provider — finding missing features and provider contracts is the entire point of adapting upstream tests.
+- **Valid `NA-*` exclusions ONLY** (and only after reading the case — never sweep whole files on a substring match like `"vite"` in `"invite"` or `"win32"` in a cross-platform file):
   - `NA-NO-ANTHROPIC`: Anthropic/Claude policy exclusion
-  - `NA-PLATFORM`: Windows / macOS AppKit / Kitty / Sixel (non-Linux)
+  - `NA-PLATFORM`: Windows / macOS AppKit / WKWebView-only cases (non-Linux)
   - `NA-TS-RUNTIME`: Pure JS/TS/Node-SEA/jiti/TypeBox-schema-compiler internals replaced by Blood's native runtime
-  - `NA-LIVE-API`: Paid external cloud API tests requiring live vendor credentials
+  - `NA-LIVE-API`: Paid external cloud API tests requiring live vendor credentials (never offline env/wire/loopback tests)
   - `NA-UPSTREAM-META`: Upstream repo-only packages (`evals`, `telemetry`, `changelog`, npm publishing)
 - **Do not make implementations broader than upstream accidentally** (e.g., auto-discovering `.mjs`/`.mts` when upstream only discovers `.ts`/`.js`) unless the divergence is deliberate and documented.
 - **Do not add unasked-for restrictions that break upstream workflows** (e.g., blocking LAN/Tailscale private IPs or `http://` URLs configured by the user in `models.json`, `mcp.json`, or peer links). Always use `marrow.sys.user_endpoint_stream_config(url)` for user-configured endpoints; reserve strict loopback-only HTTP guards for security-sensitive updater redirect chains (`pkg/marrow_update`).

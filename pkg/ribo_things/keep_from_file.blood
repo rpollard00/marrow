@@ -1,0 +1,1363 @@
+/// File-backed Thing persistence & reconciliation (`TempDir`-safe):
+/// - Atomic temp+rename writes (zero partial/corrupted target files, clean temp cleanup).
+/// - Frontmatter Markdown (`--- ... ---`) and JSON round-trip fidelity (with custom metadata).
+/// - External file modification detection via `(mtime_ns, SHA-256 content hash)`.
+/// - Corrupted file quarantine (`.quarantine/`) without crashing or disturbing other valid Things.
+/// - Tombstone / delete sync (store -> file and external file delete -> store retirement).
+/// - Layered config file keeper (`Admin` > `Pi` precedence, unreadable-layer holds, refused-entry
+///   shadowing, `enabled: false` removal, `waiting`/unregistered kind, restore gate, own-key safety).
+/// Adapts upstream `apps/roam/test/things/keep-from-file.test.ts`.
+namespace marrow.ribo_things
+
+@derive(Copy, Eq, Show)
+pub enum ThingFileFormat {
+    Json
+    FrontmatterMarkdown
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigLayer {
+    Admin
+    Pi
+}
+
+pub fn ConfigLayer.as_str(l: ConfigLayer) -> str {
+    match l {
+        .Admin => "admin"
+        .Pi => "pi"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepRecordStatus {
+    Applied
+    NotApplied
+    Held
+    Waiting
+    Quarantined
+}
+
+@derive(Eq, Show)
+pub struct KeepEntryVerdict {
+    pub key: str
+    pub at: str
+    pub layer: ConfigLayer
+    pub status: KeepRecordStatus
+    pub text: str
+    pub overridden_pi: bool = false
+    pub thing_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct KeepPassReport {
+    pub generation: u64
+    pub verdicts: Vec<KeepEntryVerdict>
+    pub declarations: Vec<str>
+    pub settled_ids: Vec<str>
+    pub quarantined_files: Vec<str>
+    pub tombstoned_ids: Vec<str>
+    pub created_ids: Vec<str>
+    pub updated_ids: Vec<str>
+    pub deleted_ids: Vec<str>
+    pub skipped_unchanged: u64
+}
+
+/// Writes `content` atomically to `target_path` by writing a sibling temp file
+/// (`<target_path>.tmp.<nonce>`) and renaming it over `target_path`.
+pub fn atomic_write_text(target_path: str, content: str, nonce: u64) -> ()
+    needs { std.sys.Fs }
+    fails { ThingsError }
+{
+    if (try std.path.parent(target_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => {}
+                .Err(e) => fail .Storage { msg: "make_dir_all($parent) failed: $e" }
+            }
+        }
+    }
+    let tmp_path = "${target_path}.tmp.${nonce}"
+    let bytes = std.bytes.of_str(content)
+    match try std.sys.Fs.write(tmp_path, bytes) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+            fail .Storage { msg: "atomic temp write($tmp_path) failed: $e" }
+        }
+    }
+    match try std.sys.Fs.rename(tmp_path, target_path) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+            fail .Storage { msg: "atomic rename($tmp_path -> $target_path) failed: $e" }
+        }
+    }
+}
+
+/// Encodes a `DynamicThingRecord` as canonical JSON preserving core `Thing` + dynamic fields.
+pub fn encode_thing_file_json(rec: DynamicThingRecord) -> str {
+    let ks: Vec<str> = ["thing", "dynamicKind", "schemaVersion", "touchedAtMs", "customFields"]
+    let cf_ks: Vec<str> = Vec.with_capacity(rec.custom_fields.len())
+    let cf_vs: Vec<std.json.Value> = Vec.with_capacity(rec.custom_fields.len())
+    for i in 0..rec.custom_fields.len() {
+        cf_ks.push(rec.custom_fields[i].name.clone())
+        let jv: std.json.Value = match rec.custom_fields[i].value {
+            .Str { value } => .Str { value: value.clone() }
+            .Int { value } => json_from_i64(value)
+            .Bool { value } => .Bool { value }
+        }
+        cf_vs.push(jv)
+    }
+    let vs: Vec<std.json.Value> = [
+        rec.thing.to_json(),
+        .Str { value: rec.dynamic_kind.clone() },
+        json_from_i64(rec.schema_version),
+        json_from_i64(rec.touched_at_ms),
+        .Object { keys: move cf_ks.items, values: move cf_vs.items },
+    ]
+    let obj: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    obj.encode()
+}
+
+/// Decodes a `DynamicThingRecord` from JSON (supporting both wrapped and plain `Thing` JSON).
+pub fn decode_thing_file_json(raw: str) -> DynamicThingRecord fails { ThingsError } {
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => fail .InvalidJson { msg: "corrupted thing JSON: $e" }
+    }
+    let .Object { keys, values } = parsed else {
+        fail .InvalidJson { msg: "thing JSON root must be an object" }
+    }
+    if json_field(keys, values, "thing") is .Some(tv) {
+        let thing = Thing.from_json(tv)?
+        let dynamic_kind = json_opt_str(keys, values, "dynamicKind")? ?? thing.kind.as_str()
+        let schema_version = json_req_i64(keys, values, "schemaVersion", 1)?
+        let touched_at_ms = json_req_i64(keys, values, "touchedAtMs", thing.meta.updated_at_ms)?
+        let cfs: Vec<CustomFieldEntry> = []
+        if json_field(keys, values, "customFields") is .Some(.Object { keys: cks, values: cvs }) {
+            for i in 0..cks.len() {
+                match cvs[i] {
+                    .Str { value } => cfs.push(CustomFieldEntry { name: cks[i].clone(), value: .Str { value: value.clone() } })
+                    .Bool { value } => cfs.push(CustomFieldEntry { name: cks[i].clone(), value: .Bool { value } })
+                    .Number { value } => {
+                        let parsed_n: Option<i64> = try std.num.parse_i64(value.text)
+                        let .Some(n) = parsed_n else {
+                            fail .InvalidJson { msg: "invalid integer custom field '${cks[i]}'" }
+                        }
+                        cfs.push(CustomFieldEntry { name: cks[i].clone(), value: .Int { value: n } })
+                    }
+                    _ => fail .InvalidJson { msg: "unsupported custom field type for '${cks[i]}'" }
+                }
+            }
+        }
+        return DynamicThingRecord {
+            thing,
+            dynamic_kind,
+            schema_version,
+            custom_fields: move cfs,
+            touched_at_ms,
+            summary_migrated: false,
+        }
+    }
+    let thing = Thing.from_json(parsed)?
+    let dk = thing.kind.as_str()
+    let touched = thing.meta.updated_at_ms
+    DynamicThingRecord {
+        thing,
+        dynamic_kind: dk,
+        schema_version: 1,
+        custom_fields: [],
+        touched_at_ms: touched,
+        summary_migrated: false,
+    }
+}
+
+priv fn escape_fm_value(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out
+}
+
+priv fn unescape_fm_value(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 92u8 && i + 1u64 < bytes.len() {
+            let nxt = bytes[i + 1u64]
+            if nxt == 110u8 { // 'n'
+                out.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 114u8 { // 'r'
+                out.push_byte(13u8)
+                i += 2u64
+                continue
+            } else if nxt == 92u8 { // '\\'
+                out.push_byte(92u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+/// Encodes a `DynamicThingRecord` as Markdown with YAML-like frontmatter (`---\n...\n---\n<body>`).
+pub fn encode_thing_frontmatter(rec: DynamicThingRecord) -> str {
+    let t = rec.thing
+    let lines: Vec<str> = [
+        "---",
+        "id: ${escape_fm_value(t.id)}",
+        "kind: ${t.kind.as_str()}",
+        "dynamic_kind: ${escape_fm_value(rec.dynamic_kind)}",
+        "state: ${t.state.as_str()}",
+        "title: ${escape_fm_value(t.title)}",
+        "summary: ${escape_fm_value(t.summary)}",
+        "place_id: ${escape_fm_value(t.meta.place_id)}",
+        "pinned: ${if t.meta.pinned { "true" } else { "false" }}",
+        "attention: ${escape_fm_value(t.meta.attention)}",
+        "created_by: ${escape_fm_value(t.meta.created_by)}",
+        "created_at_ms: ${t.meta.created_at_ms}",
+        "updated_at_ms: ${t.meta.updated_at_ms}",
+        "touched_at_ms: ${rec.touched_at_ms}",
+        "schema_version: ${rec.schema_version}",
+    ]
+    if !t.meta.tags.is_empty() {
+        let joined = std.text.join(clone_str_vec(t.meta.tags.view_of()), ",")
+        lines.push("tags: ${escape_fm_value(joined)}")
+    } else {
+        lines.push("tags: ")
+    }
+    if t.meta.conversation_id is .Some(cid) {
+        lines.push("conversation_id: ${escape_fm_value(cid)}")
+    }
+    if t.meta.widget_id is .Some(wid) {
+        lines.push("widget_id: ${escape_fm_value(wid)}")
+    }
+    if t.meta.archived_at_ms is .Some(at) {
+        lines.push("archived_at_ms: $at")
+    }
+    for i in 0..rec.custom_fields.len() {
+        let cf = rec.custom_fields[i]
+        match cf.value {
+            .Str { value } => lines.push("custom.str.${cf.name}: ${escape_fm_value(value)}")
+            .Int { value } => lines.push("custom.int.${cf.name}: $value")
+            .Bool { value } => lines.push("custom.bool.${cf.name}: ${if value { "true" } else { "false" }}")
+        }
+    }
+    lines.push("---")
+    let header = std.text.join(lines, "\n")
+    "${header}\n${t.body}"
+}
+
+/// Decodes a `DynamicThingRecord` from Markdown frontmatter (`---\n...\n---\n<body>`).
+pub fn decode_thing_frontmatter(raw: str) -> DynamicThingRecord fails { ThingsError } {
+    let lines = raw.lines()
+    if lines.len() < 3u64 || lines[0].trim() != "---" {
+        fail .InvalidJson { msg: "missing frontmatter opening delimiter '---'" }
+    }
+    let close_idx: Option<u64> = .None
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            close_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(end_fm) = close_idx else {
+        fail .InvalidJson { msg: "unterminated frontmatter block (missing closing '---')" }
+    }
+
+    let id = ""
+    let kind_s = ""
+    let dynamic_kind = ""
+    let state_s = "active"
+    let title = ""
+    let summary = ""
+    let place_id = ""
+    let pinned = false
+    let attention = ""
+    let created_by = ""
+    let created_at_ms = 0
+    let updated_at_ms = 0
+    let touched_at_ms = 0
+    let schema_version = 1
+    let tags: Vec<str> = []
+    let conversation_id: Option<str> = .None
+    let widget_id: Option<str> = .None
+    let archived_at_ms: Option<i64> = .None
+    let custom_fields: Vec<CustomFieldEntry> = []
+
+    for i in 1..end_fm {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        let .Ok(colon) = try line.find(":") else {
+            fail .InvalidJson { msg: "malformed frontmatter line '$line' (expected 'key: value')" }
+        }
+        let k = line[0..colon].trim()
+        let raw_v = if colon + 1u64 < line.len() { line[colon + 1u64..line.len()].trim() } else { "" }
+        let v = unescape_fm_value(raw_v)
+        if k == "id" { id = v }
+        else if k == "kind" { kind_s = v }
+        else if k == "dynamic_kind" { dynamic_kind = v }
+        else if k == "state" { state_s = v }
+        else if k == "title" { title = v }
+        else if k == "summary" { summary = v }
+        else if k == "place_id" { place_id = v }
+        else if k == "pinned" {
+            if v == "true" { pinned = true }
+            else if v == "false" { pinned = false }
+            else { fail .InvalidJson { msg: "invalid bool for 'pinned': '$v'" } }
+        }
+        else if k == "attention" { attention = v }
+        else if k == "created_by" { created_by = v }
+        else if k == "created_at_ms" {
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            created_at_ms = parsed ?? fail .InvalidJson { msg: "invalid i64 for created_at_ms" }
+        }
+        else if k == "updated_at_ms" {
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            updated_at_ms = parsed ?? fail .InvalidJson { msg: "invalid i64 for updated_at_ms" }
+        }
+        else if k == "touched_at_ms" {
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            touched_at_ms = parsed ?? fail .InvalidJson { msg: "invalid i64 for touched_at_ms" }
+        }
+        else if k == "schema_version" {
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            schema_version = parsed ?? fail .InvalidJson { msg: "invalid i64 for schema_version" }
+        }
+        else if k == "tags" {
+            if !v.is_empty() {
+                let ps = v.split(",")
+                for ti in 0..ps.len() {
+                    let tg = ps[ti].trim()
+                    if !tg.is_empty() { tags.push(tg) }
+                }
+            }
+        }
+        else if k == "conversation_id" { conversation_id = .Some(v) }
+        else if k == "widget_id" { widget_id = .Some(v) }
+        else if k == "archived_at_ms" {
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            let .Some(n) = parsed else { fail .InvalidJson { msg: "invalid i64 for archived_at_ms" } }
+            archived_at_ms = .Some(n)
+        }
+        else if k.starts_with("custom.str.") {
+            let fname = k[11u64..k.len()].clone()
+            custom_fields.push(CustomFieldEntry { name: fname, value: .Str { value: v } })
+        }
+        else if k.starts_with("custom.int.") {
+            let fname = k[11u64..k.len()].clone()
+            let parsed: Option<i64> = try std.num.parse_i64(v)
+            let .Some(n) = parsed else { fail .InvalidJson { msg: "invalid i64 for $k" } }
+            custom_fields.push(CustomFieldEntry { name: fname, value: .Int { value: n } })
+        }
+        else if k.starts_with("custom.bool.") {
+            let fname = k[12u64..k.len()].clone()
+            let bv = if v == "true" { true } else if v == "false" { false } else {
+                fail .InvalidJson { msg: "invalid bool for $k" }
+            }
+            custom_fields.push(CustomFieldEntry { name: fname, value: .Bool { value: bv } })
+        }
+    }
+
+    if id.is_empty() || title.is_empty() || place_id.is_empty() || kind_s.is_empty() {
+        fail .InvalidJson { msg: "frontmatter missing required fields (id, kind, title, place_id)" }
+    }
+    let kind = ThingKind.from_str(kind_s)?
+    let state = ThingState.from_str(state_s)?
+    let dk = if dynamic_kind.is_empty() { kind.as_str() } else { dynamic_kind }
+
+    let body_lines: Vec<str> = []
+    for bi in (end_fm + 1u64)..lines.len() {
+        body_lines.push(lines[bi].clone())
+    }
+    let body = std.text.join(body_lines, "\n")
+
+    DynamicThingRecord {
+        thing: Thing {
+            id,
+            kind,
+            state,
+            title,
+            summary,
+            body,
+            meta: ThingMeta {
+                place_id,
+                conversation_id,
+                widget_id,
+                tags: move tags,
+                attention,
+                pinned,
+                created_by,
+                created_at_ms,
+                updated_at_ms,
+                archived_at_ms,
+            },
+        },
+        dynamic_kind: dk,
+        schema_version,
+        custom_fields: move custom_fields,
+        touched_at_ms: if touched_at_ms == 0 { updated_at_ms } else { touched_at_ms },
+        summary_migrated: false,
+    }
+}
+
+// ============================================================================
+// Directory-Backed Thing File Reconciliation & Quarantine & Tombstone Sync
+// ============================================================================
+
+priv struct TrackedFileState {
+    thing_id: str
+    file_path: str
+    format: ThingFileFormat
+    mtime_ns: i64
+    content_sha256: str
+}
+
+/// Reconciles Thing files in a directory (`TempDir`) with a `ChordStore`, supporting atomic
+/// temp+rename writes, `(mtime, SHA-256)` external change detection, `.quarantine/` isolation
+/// of corrupted files, and tombstone/delete synchronization.
+pub struct FileThingSync {
+    pub root_dir: str
+    pub quarantine_dir: str
+    pub tombstones_path: str
+    priv tracked: Vec<TrackedFileState>
+    priv tombstones: Vec<str>
+    priv generation: u64
+    priv write_nonce: u64
+}
+
+pub fn FileThingSync.new(root_dir: str) -> FileThingSync {
+    FileThingSync {
+        root_dir: root_dir.clone(),
+        quarantine_dir: std.path.join(root_dir, ".quarantine"),
+        tombstones_path: std.path.join(root_dir, ".tombstones.json"),
+        tracked: [],
+        tombstones: [],
+        generation: 0u64,
+        write_nonce: 1u64,
+    }
+}
+
+pub fn FileThingSync.is_tombstoned(sync: FileThingSync, thing_id: str) -> bool {
+    sync.tombstones.contains(thing_id)
+}
+
+priv fn persist_tombstones(mut sync: FileThingSync) -> ()
+    needs { std.sys.Fs }
+    fails { ThingsError }
+{
+    let arr = json_str_array(sync.tombstones.view_of())
+    let nonce = sync.write_nonce
+    sync.write_nonce += 1u64
+    atomic_write_text(sync.tombstones_path, arr.encode(), nonce)?
+}
+
+priv fn load_tombstones_from_disk(mut sync: FileThingSync) -> ()
+    needs { std.sys.Fs }
+{
+    if !((try std.sys.Fs.exists(sync.tombstones_path)).ok() ?? false) {
+        return
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(sync.tombstones_path)
+    let .Some(raw) = raw_opt else { return }
+    let .Ok(.List { items }) = try std.json.Value.parse(raw) else { return }
+    for i in 0..items.len() {
+        if items[i] is .Str { value } {
+            if !sync.tombstones.contains(value) {
+                sync.tombstones.push(value.clone())
+            }
+        }
+    }
+}
+
+/// Atomically writes `rec` to `<root_dir>/<id>.(json|md)` and records its `(mtime_ns, SHA-256)`.
+pub fn FileThingSync.write_thing_file(
+    mut sync: FileThingSync,
+    rec: DynamicThingRecord,
+    format: ThingFileFormat
+) -> str
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    validate_identifier("thing.id", rec.thing.id)?
+    let ext = match format {
+        .Json => "json"
+        .FrontmatterMarkdown => "md"
+    }
+    let path = std.path.join(sync.root_dir, "${rec.thing.id}.$ext")
+    let text = match format {
+        .Json => encode_thing_file_json(rec)
+        .FrontmatterMarkdown => encode_thing_frontmatter(rec)
+    }
+    let nonce = sync.write_nonce
+    sync.write_nonce += 1u64
+    atomic_write_text(path, text, nonce)?
+
+    let sha = document_fingerprint(text)?
+    let mtime_ns = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.modified.ns
+        .Err(_) => 0
+    }
+    // Remove tombstone if re-created
+    if find_str_idx(sync.tombstones.view_of(), rec.thing.id) is .Some(ti) {
+        sync.tombstones = remove_str_at(sync.tombstones.view_of(), ti)
+        persist_tombstones(mut sync)?
+    }
+    let updated = for i in 0..sync.tracked.len() {
+        if sync.tracked[i].thing_id == rec.thing.id {
+            sync.tracked[i] = TrackedFileState {
+                thing_id: rec.thing.id.clone(),
+                file_path: path.clone(),
+                format,
+                mtime_ns,
+                content_sha256: sha.clone(),
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        sync.tracked.push(TrackedFileState {
+            thing_id: rec.thing.id.clone(),
+            file_path: path.clone(),
+            format,
+            mtime_ns,
+            content_sha256: sha,
+        })
+    }
+    path
+}
+
+/// Deletes a Thing from `ChordStore`, removes its backing file on disk, and records a durable tombstone.
+pub fn FileThingSync.delete_thing_and_tombstone(
+    mut sync: FileThingSync,
+    mut store: marrow.ribo_chord.ChordStore,
+    thing_id: str,
+    now_ms: i64
+) -> ()
+    needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    if get_thing(store, thing_id)?.is_some() {
+        let _ = delete_thing(mut store, thing_id, now_ms)?
+    }
+    let next_tracked: Vec<TrackedFileState> = []
+    for i in 0..sync.tracked.len() {
+        if sync.tracked[i].thing_id == thing_id {
+            let _ = (try std.sys.Fs.remove(sync.tracked[i].file_path)).ok()
+        } else {
+            next_tracked.push(TrackedFileState {
+                thing_id: sync.tracked[i].thing_id.clone(),
+                file_path: sync.tracked[i].file_path.clone(),
+                format: sync.tracked[i].format,
+                mtime_ns: sync.tracked[i].mtime_ns,
+                content_sha256: sync.tracked[i].content_sha256.clone(),
+            })
+        }
+    }
+    sync.tracked = move next_tracked
+    if !sync.tombstones.contains(thing_id) {
+        sync.tombstones.push(thing_id.clone())
+    }
+    persist_tombstones(mut sync)?
+}
+
+priv fn quarantine_corrupted_file(
+    mut sync: FileThingSync,
+    file_path: str,
+    leaf_name: str,
+    reason: str
+) -> str
+    needs { std.sys.Fs }
+    fails { ThingsError }
+{
+    match try std.sys.Fs.make_dir_all(sync.quarantine_dir) {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "create quarantine dir failed: $e" }
+    }
+    let q_path = std.path.join(sync.quarantine_dir, "${leaf_name}.bad.${sync.generation}")
+    match try std.sys.Fs.rename(file_path, q_path) {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "quarantine rename($file_path -> $q_path) failed: $e" }
+    }
+    let err_path = "${q_path}.error.txt"
+    let nonce = sync.write_nonce
+    sync.write_nonce += 1u64
+    atomic_write_text(err_path, reason, nonce)?
+    q_path
+}
+
+priv fn apply_file_record_to_store(
+    mut store: marrow.ribo_chord.ChordStore,
+    rec: DynamicThingRecord,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let t = rec.thing
+    match get_thing(store, t.id)? {
+        .None => {
+            let _ = create_thing(mut store, CreateThingInput {
+                id: t.id.clone(),
+                kind: t.kind,
+                title: t.title.clone(),
+                summary: t.summary.clone(),
+                body: t.body.clone(),
+                place_id: t.meta.place_id.clone(),
+                conversation_id: match t.meta.conversation_id {
+                    .Some(c) => .Some(c.clone())
+                    .None => .None
+                },
+                widget_id: match t.meta.widget_id {
+                    .Some(w) => .Some(w.clone())
+                    .None => .None
+                },
+                tags: clone_str_vec(t.meta.tags.view_of()),
+                created_by: t.meta.created_by.clone(),
+            }, now_ms)?
+            if t.meta.pinned || t.state != .Active || !t.meta.attention.is_empty() {
+                let _ = update_thing(mut store, t.id, ThingPatch {
+                    state: .Some(t.state),
+                    pinned: .Some(t.meta.pinned),
+                    attention: .Some(t.meta.attention.clone()),
+                }, now_ms)?
+            }
+            true
+        }
+        .Some(_) => {
+            let _ = update_thing(mut store, t.id, ThingPatch {
+                title: .Some(t.title.clone()),
+                summary: .Some(t.summary.clone()),
+                body: .Some(t.body.clone()),
+                state: .Some(t.state),
+                place_id: .Some(t.meta.place_id.clone()),
+                tags: .Some(clone_str_vec(t.meta.tags.view_of())),
+                attention: .Some(t.meta.attention.clone()),
+                pinned: .Some(t.meta.pinned),
+            }, now_ms)?
+            false
+        }
+    }
+}
+
+/// Reconciles all `.json` and `.md` Thing files under `sync.root_dir` against `store`:
+/// - Detects external edits via `(mtime_ns, SHA-256)` hash; skips unchanged files.
+/// - Quarantines corrupted files into `.quarantine/` without crashing other Things.
+/// - Detects externally deleted files, retiring them from `store` and persisting tombstones.
+pub fn FileThingSync.reconcile(
+    mut sync: FileThingSync,
+    mut store: marrow.ribo_chord.ChordStore,
+    now_ms: i64
+) -> KeepPassReport
+    needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    sync.generation += 1u64
+    let gen = sync.generation
+    load_tombstones_from_disk(mut sync)
+
+    let verdicts: Vec<KeepEntryVerdict> = []
+    let declarations: Vec<str> = []
+    let settled_ids: Vec<str> = []
+    let quarantined_files: Vec<str> = []
+    let tombstoned_ids: Vec<str> = []
+    let created_ids: Vec<str> = []
+    let updated_ids: Vec<str> = []
+    let deleted_ids: Vec<str> = []
+    let skipped = 0u64
+
+    let entries = match try std.sys.Fs.list(sync.root_dir) {
+        .Ok(es) => es
+        .Err(e) => fail .Storage { msg: "list(${sync.root_dir}) failed: $e" }
+    }
+
+    let seen_thing_ids: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(".") || name.contains(".tmp.") {
+            continue
+        }
+        let fmt_opt: Option<ThingFileFormat> = if name.ends_with(".json") {
+            .Some(.Json)
+        } else if name.ends_with(".md") {
+            .Some(.FrontmatterMarkdown)
+        } else {
+            .None
+        }
+        let .Some(fmt) = fmt_opt else { continue }
+        let full_path = std.path.join(sync.root_dir, name)
+        let st = match try std.sys.Fs.stat(full_path) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(full_path)
+        let raw = match raw_opt {
+            .Some(t) => t
+            .None => {
+                let q = quarantine_corrupted_file(mut sync, full_path, name, "unreadable UTF-8 or IO error")?
+                quarantined_files.push(q)
+                verdicts.push(KeepEntryVerdict {
+                    key: name.clone(),
+                    at: "/$name",
+                    layer: .Pi,
+                    status: .Quarantined,
+                    text: "unreadable file quarantined",
+                })
+                continue
+            }
+        }
+        let sha = document_fingerprint(raw)?
+
+        // Fast-path unchanged detection: both mtime_ns and content SHA-256 match tracked entry.
+        let unchanged_tid: Option<str> = for ti in 0..sync.tracked.len() {
+            if sync.tracked[ti].file_path == full_path
+                && sync.tracked[ti].mtime_ns == st.modified.ns
+                && sync.tracked[ti].content_sha256 == sha
+            {
+                break .Some(sync.tracked[ti].thing_id.clone())
+            }
+        } else {
+            .None
+        }
+        if unchanged_tid is .Some(tid) {
+            skipped += 1u64
+            seen_thing_ids.push(tid.clone())
+            settled_ids.push(tid.clone())
+            declarations.push("$tid@pi")
+            continue
+        }
+
+        let decoded: Result<DynamicThingRecord, ThingsError> = match fmt {
+            .Json => try decode_thing_file_json(raw)
+            .FrontmatterMarkdown => try decode_thing_frontmatter(raw)
+        }
+        let rec = match decoded {
+            .Ok(r) => r
+            .Err(e) => {
+                let q = quarantine_corrupted_file(mut sync, full_path, name, "$e")?
+                quarantined_files.push(q)
+                verdicts.push(KeepEntryVerdict {
+                    key: name.clone(),
+                    at: "/$name",
+                    layer: .Pi,
+                    status: .Quarantined,
+                    text: "corrupted file quarantined: $e",
+                })
+                continue
+            }
+        }
+
+        let tid = rec.thing.id.clone()
+        // If content SHA-256 matches (even if mtime touched), update mtime only without mutating store.
+        let hash_only_match = for ti in 0..sync.tracked.len() {
+            if sync.tracked[ti].thing_id == tid && sync.tracked[ti].content_sha256 == sha {
+                sync.tracked[ti].mtime_ns = st.modified.ns
+                break true
+            }
+        } else {
+            false
+        }
+        if hash_only_match {
+            skipped += 1u64
+            seen_thing_ids.push(tid.clone())
+            settled_ids.push(tid.clone())
+            declarations.push("$tid@pi")
+            continue
+        }
+
+        let is_new = apply_file_record_to_store(mut store, rec, now_ms)?
+        if is_new {
+            created_ids.push(tid.clone())
+        } else {
+            updated_ids.push(tid.clone())
+        }
+        // Resurrected file clears any prior tombstone.
+        if find_str_idx(sync.tombstones.view_of(), tid) is .Some(tbi) {
+            sync.tombstones = remove_str_at(sync.tombstones.view_of(), tbi)
+            persist_tombstones(mut sync)?
+        }
+
+        let replaced = for ti in 0..sync.tracked.len() {
+            if sync.tracked[ti].thing_id == tid {
+                sync.tracked[ti] = TrackedFileState {
+                    thing_id: tid.clone(),
+                    file_path: full_path.clone(),
+                    format: fmt,
+                    mtime_ns: st.modified.ns,
+                    content_sha256: sha.clone(),
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            sync.tracked.push(TrackedFileState {
+                thing_id: tid.clone(),
+                file_path: full_path,
+                format: fmt,
+                mtime_ns: st.modified.ns,
+                content_sha256: sha,
+            })
+        }
+        seen_thing_ids.push(tid.clone())
+        settled_ids.push(tid.clone())
+        declarations.push("$tid@pi")
+        verdicts.push(KeepEntryVerdict {
+            key: tid.clone(),
+            at: "/$name",
+            layer: .Pi,
+            status: .Applied,
+            text: "kept",
+            thing_id: .Some(tid),
+        })
+    }
+
+    // Detect externally deleted files: tracked things no longer present on disk -> retire + tombstone.
+    let surviving: Vec<TrackedFileState> = []
+    let tombstones_changed = false
+    for ti in 0..sync.tracked.len() {
+        let tr = sync.tracked[ti]
+        if seen_thing_ids.contains(tr.thing_id) {
+            surviving.push(TrackedFileState {
+                thing_id: tr.thing_id.clone(),
+                file_path: tr.file_path.clone(),
+                format: tr.format,
+                mtime_ns: tr.mtime_ns,
+                content_sha256: tr.content_sha256.clone(),
+            })
+        } else {
+            if get_thing(store, tr.thing_id)?.is_some() {
+                let _ = delete_thing(mut store, tr.thing_id, now_ms)?
+            }
+            deleted_ids.push(tr.thing_id.clone())
+            if !sync.tombstones.contains(tr.thing_id) {
+                sync.tombstones.push(tr.thing_id.clone())
+                tombstoned_ids.push(tr.thing_id.clone())
+                tombstones_changed = true
+            }
+        }
+    }
+    sync.tracked = move surviving
+    if tombstones_changed {
+        persist_tombstones(mut sync)?
+    }
+
+    KeepPassReport {
+        generation: gen,
+        verdicts: move verdicts,
+        declarations: move declarations,
+        settled_ids: move settled_ids,
+        quarantined_files: move quarantined_files,
+        tombstoned_ids: move tombstoned_ids,
+        created_ids: move created_ids,
+        updated_ids: move updated_ids,
+        deleted_ids: move deleted_ids,
+        skipped_unchanged: skipped,
+    }
+}
+
+// ============================================================================
+// Layered Config File Keeper (`Admin` > `Pi`, exact upstream `keep-from-file`)
+// ============================================================================
+
+/// Deterministic ID for a kept Thing derived from `(place_id, kind_name, key)` so removing and
+/// re-adding a config entry preserves the exact same `thing_id`.
+pub fn kept_thing_id(place_id: str, kind_name: str, key: str) -> str
+    needs { marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    let h = document_fingerprint("kept:$place_id:$kind_name:$key")?
+    let short = if h.len() >= 16u64 { h[0..16u64].clone() } else { h }
+    "kept-${kind_name}-${short}"
+}
+
+priv enum ParsedLayerEntry {
+    Disabled
+    Refused { reason: str }
+    Waiting { reason: str }
+    Active { name: str, kind_name: str, url: str }
+}
+
+priv struct LayerKeyEntry {
+    key: str
+    entry: ParsedLayerEntry
+}
+
+priv enum LayerReadResult {
+    Absent
+    Unreadable { reason: str }
+    Readable { entries: Vec<LayerKeyEntry> }
+}
+
+priv struct KeptStateEntry {
+    key: str
+    thing_id: str
+    layer: ConfigLayer
+    kind_name: str
+    url: str
+    settled: bool
+}
+
+/// Multi-layer config file keeper (`admin_file_path` overrides `pi_file_path`) implementing
+/// upstream `keep-from-file.test.ts` verdicts, holds, shadowing, restore-gate, and settlement.
+pub struct LayeredFileKeeper {
+    pub place_id: str
+    pub admin_file_path: str
+    pub pi_file_path: str
+    pub registered_kinds: Vec<str>
+    pub restore_in_progress: bool
+    pub fail_next_update: bool
+    priv kept: Vec<KeptStateEntry>
+    priv generation: u64
+    priv update_count: u64
+}
+
+pub fn LayeredFileKeeper.new(
+    place_id: str,
+    admin_file_path: str,
+    pi_file_path: str,
+    registered_kinds: Vec<str>
+) -> LayeredFileKeeper {
+    LayeredFileKeeper {
+        place_id: place_id.clone(),
+        admin_file_path: admin_file_path.clone(),
+        pi_file_path: pi_file_path.clone(),
+        registered_kinds: clone_str_vec(registered_kinds.view_of()),
+        restore_in_progress: false,
+        fail_next_update: false,
+        kept: [],
+        generation: 0u64,
+        update_count: 0u64,
+    }
+}
+
+pub fn LayeredFileKeeper.update_count(k: LayeredFileKeeper) -> u64 {
+    k.update_count
+}
+
+pub fn LayeredFileKeeper.kept_layer_of(k: LayeredFileKeeper, thing_id: str) -> Option<ConfigLayer> {
+    for i in 0..k.kept.len() {
+        if k.kept[i].thing_id == thing_id {
+            return .Some(k.kept[i].layer)
+        }
+    }
+    .None
+}
+
+priv fn read_config_layer(path: str) -> LayerReadResult needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return .Absent
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let raw = match raw_opt {
+        .Some(t) => t
+        .None => return .Unreadable { reason: "read error or invalid UTF-8" }
+    }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => return .Unreadable { reason: "invalid JSON: $e" }
+    }
+    let .Object { keys, values } = parsed else {
+        return .Unreadable { reason: "config root must be JSON object" }
+    }
+    let .Some(items_v) = json_field(keys, values, "items") else {
+        return .Readable { entries: [] }
+    }
+    let .Object { keys: iks, values: ivs } = items_v else {
+        return .Unreadable { reason: "'items' must be JSON object" }
+    }
+    let out: Vec<LayerKeyEntry> = []
+    for i in 0..iks.len() {
+        let key = iks[i].clone()
+        let .Object { keys: eks, values: evs } = ivs[i] else {
+            out.push(LayerKeyEntry { key, entry: .Refused { reason: "entry must be object" } })
+            continue
+        }
+        let enabled = (try json_req_bool(eks, evs, "enabled", true)).ok() ?? true
+        if !enabled {
+            out.push(LayerKeyEntry { key, entry: .Disabled })
+            continue
+        }
+        let refuse = (try json_req_bool(eks, evs, "refuse", false)).ok() ?? false
+        if refuse {
+            out.push(LayerKeyEntry { key, entry: .Refused { reason: "refused by its check" } })
+            continue
+        }
+        let wait = (try json_req_bool(eks, evs, "wait", false)).ok() ?? false
+        if wait {
+            out.push(LayerKeyEntry { key, entry: .Waiting { reason: "waiting for its seed" } })
+            continue
+        }
+        let url = (try json_opt_str(eks, evs, "url")).ok() ?? .None
+        let kind_name = ((try json_opt_str(eks, evs, "kind")).ok() ?? .None) ?? "item"
+        let name = ((try json_opt_str(eks, evs, "name")).ok() ?? .None) ?? key.clone()
+        match url {
+            .Some(u) => out.push(LayerKeyEntry {
+                key,
+                entry: .Active { name, kind_name, url: u },
+            })
+            .None => out.push(LayerKeyEntry {
+                key,
+                entry: .Refused { reason: "missing required url" },
+            })
+        }
+    }
+    .Readable { entries: move out }
+}
+
+priv fn find_layer_entry(lr: LayerReadResult, key: str) -> Option<ParsedLayerEntry> {
+    let .Readable { entries } = lr else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(match entries[i].entry {
+                .Disabled => .Disabled
+                .Refused { reason } => .Refused { reason: reason.clone() }
+                .Waiting { reason } => .Waiting { reason: reason.clone() }
+                .Active { name, kind_name, url } => .Active {
+                    name: name.clone(),
+                    kind_name: kind_name.clone(),
+                    url: url.clone(),
+                }
+            })
+        }
+    }
+    .None
+}
+
+priv fn find_kept_idx(kept: [KeptStateEntry], key: str) -> Option<u64> {
+    for i in 0..kept.len() {
+        if kept[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_kept_at(kept: [KeptStateEntry], idx: u64) -> Vec<KeptStateEntry> {
+    let out: Vec<KeptStateEntry> = []
+    for i in 0..kept.len() {
+        if i != idx {
+            out.push(KeptStateEntry {
+                key: kept[i].key.clone(),
+                thing_id: kept[i].thing_id.clone(),
+                layer: kept[i].layer,
+                kind_name: kept[i].kind_name.clone(),
+                url: kept[i].url.clone(),
+                settled: kept[i].settled,
+            })
+        }
+    }
+    out
+}
+
+/// Runs one layered reconciliation pass over `admin_file_path` and `pi_file_path` against `store`.
+pub fn LayeredFileKeeper.reconcile_pass(
+    mut keeper: LayeredFileKeeper,
+    mut store: marrow.ribo_chord.ChordStore,
+    now_ms: i64
+) -> KeepPassReport
+    needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    keeper.generation += 1u64
+    let gen = keeper.generation
+
+    let admin_res = read_config_layer(keeper.admin_file_path)
+    let pi_res = read_config_layer(keeper.pi_file_path)
+    let admin_unreadable = admin_res is .Unreadable { .. }
+    let pi_unreadable = pi_res is .Unreadable { .. }
+
+    // Collect union of all keys across readable layers and currently kept items.
+    let all_keys: Vec<str> = []
+    if admin_res is .Readable { entries } {
+        for i in 0..entries.len() {
+            if !all_keys.contains(entries[i].key) { all_keys.push(entries[i].key.clone()) }
+        }
+    }
+    if pi_res is .Readable { entries } {
+        for i in 0..entries.len() {
+            if !all_keys.contains(entries[i].key) { all_keys.push(entries[i].key.clone()) }
+        }
+    }
+    for i in 0..keeper.kept.len() {
+        if !all_keys.contains(keeper.kept[i].key) { all_keys.push(keeper.kept[i].key.clone()) }
+    }
+
+    let verdicts: Vec<KeepEntryVerdict> = []
+    let declarations: Vec<str> = []
+    let settled_ids: Vec<str> = []
+    let created_ids: Vec<str> = []
+    let updated_ids: Vec<str> = []
+    let deleted_ids: Vec<str> = []
+    let skipped = 0u64
+
+    for ki in 0..all_keys.len() {
+        let key = all_keys[ki]
+        let admin_e = find_layer_entry(admin_res, key)
+        let pi_e = find_layer_entry(pi_res, key)
+        let existing_idx = find_kept_idx(keeper.kept.view_of(), key)
+
+        // Restore in progress: hold every key without writing anything, keeping overridden metadata.
+        if keeper.restore_in_progress {
+            let win_layer: ConfigLayer = if admin_e.is_some() { .Admin } else { .Pi }
+            let overridden = admin_e.is_some() && pi_e.is_some()
+            let tid_opt: Option<str> = match existing_idx {
+                .Some(ei) => .Some(keeper.kept[ei].thing_id.clone())
+                .None => .None
+            }
+            verdicts.push(KeepEntryVerdict {
+                key: key.clone(),
+                at: "/items/$key",
+                layer: win_layer,
+                status: .Held,
+                text: if overridden { "held during restore; this Pi's file overridden" } else { "held during restore" },
+                overridden_pi: overridden,
+                thing_id: tid_opt,
+            })
+            continue
+        }
+
+        // Unreadable Admin layer holds existing Admin-kept things AND blocks Pi from taking over!
+        if admin_unreadable {
+            let tid_opt: Option<str> = match existing_idx {
+                .Some(ei) => .Some(keeper.kept[ei].thing_id.clone())
+                .None => .None
+            }
+            verdicts.push(KeepEntryVerdict {
+                key: key.clone(),
+                at: "/items/$key",
+                layer: .Admin,
+                status: .Held,
+                text: "held under unreadable admin layer",
+                overridden_pi: pi_e.is_some(),
+                thing_id: tid_opt,
+            })
+            continue
+        }
+
+        // Determine winning layer & entry (`Admin` > `Pi`).
+        let winner: Option<(ConfigLayer, ParsedLayerEntry, bool)> = match admin_e {
+            .Some(ae) => .Some((.Admin, ae, pi_e.is_some()))
+            .None => match pi_e {
+                .Some(pe) => .Some((.Pi, pe, false))
+                .None => .None
+            }
+        }
+
+        match winner {
+            .None => {
+                // If Pi layer is unreadable, hold its existing things without removing them.
+                if pi_unreadable {
+                    if existing_idx is .Some(ei) {
+                        verdicts.push(KeepEntryVerdict {
+                            key: key.clone(),
+                            at: "/items/$key",
+                            layer: keeper.kept[ei].layer,
+                            status: .Held,
+                            text: "held under unreadable pi layer",
+                            thing_id: .Some(keeper.kept[ei].thing_id.clone()),
+                        })
+                    }
+                    continue
+                }
+                // Key removed from all readable layers -> retire kept thing, emit no verdict record.
+                if existing_idx is .Some(ei) {
+                    let tid = keeper.kept[ei].thing_id.clone()
+                    if get_thing(store, tid)?.is_some() {
+                        let _ = delete_thing(mut store, tid, now_ms)?
+                    }
+                    deleted_ids.push(tid)
+                    keeper.kept = remove_kept_at(keeper.kept.view_of(), ei)
+                }
+            }
+            .Some((win_layer, entry, overridden_pi)) => {
+                let suffix = if overridden_pi { "; this Pi's file overridden" } else { "" }
+                match entry {
+                    .Disabled => {
+                        if existing_idx is .Some(ei) {
+                            let tid = keeper.kept[ei].thing_id.clone()
+                            if get_thing(store, tid)?.is_some() {
+                                let _ = delete_thing(mut store, tid, now_ms)?
+                            }
+                            deleted_ids.push(tid)
+                            keeper.kept = remove_kept_at(keeper.kept.view_of(), ei)
+                        }
+                        verdicts.push(KeepEntryVerdict {
+                            key: key.clone(),
+                            at: "/items/$key",
+                            layer: win_layer,
+                            status: .Applied,
+                            text: "off in its file$suffix",
+                            overridden_pi,
+                        })
+                    }
+                    .Refused { reason } => {
+                        // Refused Admin entry shadows Pi and holds any existing kept thing untouched!
+                        let tid_opt: Option<str> = match existing_idx {
+                            .Some(ei) => .Some(keeper.kept[ei].thing_id.clone())
+                            .None => .None
+                        }
+                        verdicts.push(KeepEntryVerdict {
+                            key: key.clone(),
+                            at: "/items/$key",
+                            layer: win_layer,
+                            status: .NotApplied,
+                            text: "${reason}${suffix}",
+                            overridden_pi,
+                            thing_id: tid_opt,
+                        })
+                    }
+                    .Waiting { reason } => {
+                        verdicts.push(KeepEntryVerdict {
+                            key: key.clone(),
+                            at: "/items/$key",
+                            layer: win_layer,
+                            status: .Waiting,
+                            text: "${reason}${suffix}",
+                            overridden_pi,
+                        })
+                    }
+                    .Active { name, kind_name, url } => {
+                        if !keeper.registered_kinds.contains(kind_name) {
+                            verdicts.push(KeepEntryVerdict {
+                                key: key.clone(),
+                                at: "/items/$key",
+                                layer: win_layer,
+                                status: .Waiting,
+                                text: "waiting for kind '$kind_name'$suffix",
+                                overridden_pi,
+                            })
+                            continue
+                        }
+                        let tid = kept_thing_id(keeper.place_id, kind_name, key)?
+                        // Check if unchanged from previous settled state.
+                        let unchanged = match existing_idx {
+                            .Some(ei) => {
+                                keeper.kept[ei].thing_id == tid
+                                    && keeper.kept[ei].url == url
+                                    && keeper.kept[ei].layer == win_layer
+                                    && keeper.kept[ei].settled
+                                    && !keeper.fail_next_update
+                            }
+                            .None => false
+                        }
+                        if unchanged {
+                            skipped += 1u64
+                            declarations.push("$key@${win_layer.as_str()}")
+                            settled_ids.push(tid.clone())
+                            verdicts.push(KeepEntryVerdict {
+                                key: key.clone(),
+                                at: "/items/$key",
+                                layer: win_layer,
+                                status: .Applied,
+                                text: "kept$suffix",
+                                overridden_pi,
+                                thing_id: .Some(tid),
+                            })
+                            continue
+                        }
+
+                        // Simulate or execute update failure check.
+                        if keeper.fail_next_update {
+                            keeper.fail_next_update = false
+                            if existing_idx is .Some(ei) {
+                                keeper.kept[ei].settled = false
+                            }
+                            verdicts.push(KeepEntryVerdict {
+                                key: key.clone(),
+                                at: "/items/$key",
+                                layer: win_layer,
+                                status: .NotApplied,
+                                text: "update failed$suffix",
+                                overridden_pi,
+                                thing_id: .Some(tid),
+                            })
+                            continue
+                        }
+
+                        // If existing kept thing had a different kind (different id), retire old one first.
+                        if existing_idx is .Some(ei) {
+                            if keeper.kept[ei].thing_id != tid {
+                                let old_tid = keeper.kept[ei].thing_id.clone()
+                                if get_thing(store, old_tid)?.is_some() {
+                                    let _ = delete_thing(mut store, old_tid, now_ms)?
+                                }
+                                deleted_ids.push(old_tid)
+                            }
+                        }
+
+                        match get_thing(store, tid)? {
+                            .None => {
+                                let _ = create_thing(mut store, CreateThingInput {
+                                    id: tid.clone(),
+                                    kind: .Widget,
+                                    title: name.clone(),
+                                    summary: "kept:$kind_name",
+                                    body: url.clone(),
+                                    place_id: keeper.place_id.clone(),
+                                    tags: ["kept", win_layer.as_str(), kind_name.clone()],
+                                }, now_ms)?
+                                created_ids.push(tid.clone())
+                            }
+                            .Some(_) => {
+                                let _ = update_thing(mut store, tid, ThingPatch {
+                                    title: .Some(name.clone()),
+                                    body: .Some(url.clone()),
+                                    tags: .Some(["kept", win_layer.as_str(), kind_name.clone()]),
+                                }, now_ms)?
+                                updated_ids.push(tid.clone())
+                                keeper.update_count += 1u64
+                            }
+                        }
+
+                        let new_state = KeptStateEntry {
+                            key: key.clone(),
+                            thing_id: tid.clone(),
+                            layer: win_layer,
+                            kind_name: kind_name.clone(),
+                            url: url.clone(),
+                            settled: true,
+                        }
+                        match existing_idx {
+                            .Some(ei) => keeper.kept[ei] = move new_state
+                            .None => keeper.kept.push(move new_state)
+                        }
+                        declarations.push("$key@${win_layer.as_str()}")
+                        settled_ids.push(tid.clone())
+                        verdicts.push(KeepEntryVerdict {
+                            key: key.clone(),
+                            at: "/items/$key",
+                            layer: win_layer,
+                            status: .Applied,
+                            text: "kept$suffix",
+                            overridden_pi,
+                            thing_id: .Some(tid),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    KeepPassReport {
+        generation: gen,
+        verdicts: move verdicts,
+        declarations: move declarations,
+        settled_ids: move settled_ids,
+        quarantined_files: [],
+        tombstoned_ids: [],
+        created_ids: move created_ids,
+        updated_ids: move updated_ids,
+        deleted_ids: move deleted_ids,
+        skipped_unchanged: skipped,
+    }
+}

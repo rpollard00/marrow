@@ -20,6 +20,12 @@ pub struct PiSettings {
     pub tree_filter_mode: str = "default"
     pub default_project_trust: str = "ask"
     pub session_dir: Option<str> = .None
+    /// Global-only cache warming mode (`"idle"` | `"streaming"` | `"off"`).
+    pub cache_warming: str = "idle"
+    /// Global-only persistent device identifier.
+    pub device_id: Option<str> = .None
+    /// Optional explicit/modifier tool selection (`["read", "bash"]` or `["+codemode", "-write"]`).
+    pub default_tools: Option<Vec<str>> = .None
     /// Preserves unknown top-level JSON fields verbatim as `(key, raw_json)` across roundtrips.
     pub extra_fields: Vec<(str, str)> = []
 }
@@ -118,6 +124,9 @@ priv fn is_known_settings_key(k: str) -> bool {
         || k == "treeFilterMode"
         || k == "defaultProjectTrust"
         || k == "sessionDir"
+        || k == "cacheWarming"
+        || k == "deviceId"
+        || k == "defaultTools"
 }
 
 priv fn apply_settings_overlay_json(mut s: PiSettings, raw: str) -> () fails { AiError } {
@@ -208,6 +217,29 @@ priv fn apply_settings_overlay_json(mut s: PiSettings, raw: str) -> () fails { A
             } else if s_str(f.value) is .Some(v) && !v.is_empty() {
                 s.session_dir = .Some(v)
             }
+        } else if k == "cacheWarming" {
+            if s_str(f.value) is .Some(v) {
+                if v == "idle" || v == "streaming" || v == "off" {
+                    s.cache_warming = v
+                } else {
+                    s.cache_warming = "idle"
+                }
+            }
+        } else if k == "deviceId" {
+            if s_kind(f.value) == .Null {
+                s.device_id = .None
+            } else if s_str(f.value) is .Some(v) && !v.is_empty() {
+                s.device_id = .Some(v)
+            }
+        } else if k == "defaultTools" && s_kind(f.value) == .Array {
+            let list: Vec<str> = []
+            let aiter = f.value
+            while ((try aiter.next_elem()).ok() ?? .None) is .Some(el) {
+                if s_str(el) is .Some(t) && !t.is_empty() {
+                    list.push(t)
+                }
+            }
+            s.default_tools = .Some(apply_default_tools_overlay(s.default_tools, list))
         } else if !k.is_empty() {
             upsert_extra_field(mut s.extra_fields, k, s_raw(f.value))
         }
@@ -305,6 +337,19 @@ pub fn encode_settings_json(s: PiSettings) -> str {
         if s.session_dir is .Some(sd) {
             w.field_str("sessionDir", sd)
         }
+        if s.cache_warming != "idle" {
+            w.field_str("cacheWarming", s.cache_warming)
+        }
+        if s.device_id is .Some(did) {
+            w.field_str("deviceId", did)
+        }
+        if s.default_tools is .Some(dts) {
+            w.field_array("defaultTools") { mut w =>
+                for dt in dts {
+                    w.str(dt)
+                }
+            }
+        }
         for pair in s.extra_fields {
             if pair.0 == "compaction" || pair.0 == "retry" || is_known_settings_key(pair.0) {
                 continue
@@ -351,10 +396,273 @@ pub fn load_merged_settings(agent_dir: str, cwd: str, include_project: bool = tr
         return base
     }
     let global_trust = base.default_project_trust.clone()
+    let global_cache_warming = base.cache_warming.clone()
+    let global_device_id = base.device_id.clone()
     let merged = merge_settings_json(base, proj_raw)?
-    // Security: `defaultProjectTrust` is read from global settings only (upstream settings-manager.test.ts).
+    // Security: `defaultProjectTrust`, `cacheWarming`, and `deviceId` are global-only (upstream settings-manager.test.ts).
     merged.default_project_trust = global_trust
+    merged.cache_warming = global_cache_warming
+    merged.device_id = global_device_id
     merged
+}
+
+/// Applies upstream `defaultTools` modifier syntax (`+tool` / `-tool` vs replacement list)
+/// onto a base selection (defaulting to `["read", "bash", "edit", "write"]`).
+pub fn apply_default_tools_overlay(base: Option<Vec<str>>, spec: Vec<str>) -> Vec<str> {
+    if spec.is_empty() {
+        return []
+    }
+    let all_modifiers = for s in spec {
+        if !s.starts_with("+") && !s.starts_with("-") { break false }
+    } else {
+        true
+    }
+    let cur: Vec<str> = if all_modifiers {
+        match base {
+            .Some(b) => b.clone()
+            .None => ["read", "bash", "edit", "write"]
+        }
+    } else {
+        []
+    }
+    for entry in spec {
+        if entry.starts_with("+") {
+            let name = entry[1u64..entry.len()].clone()
+            if !name.is_empty() {
+                let exists = for x in cur { if x == name { break true } } else { false }
+                if !exists { cur.push(name) }
+            }
+        } else if entry.starts_with("-") {
+            let name = entry[1u64..entry.len()].clone()
+            let next: Vec<str> = []
+            for x in cur {
+                if x != name { next.push(x.clone()) }
+            }
+            cur = next
+        } else if !entry.is_empty() {
+            let exists = for x in cur { if x == entry { break true } } else { false }
+            if !exists { cur.push(entry.clone()) }
+        }
+    }
+    cur
+}
+
+/// Expands a leading `~` or `~/` in `path` using `$HOME`.
+pub fn expand_tilde_path(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            let rest = path[2u64..path.len()].clone()
+            return "$home/$rest"
+        }
+    }
+    path.clone()
+}
+
+@derive(Eq, Show)
+pub struct SettingsLoadError {
+    pub scope: str // "global" | "project"
+    pub path: str
+    pub message: str
+}
+
+/// Stateful settings manager with graceful malformed-JSON recovery, error draining,
+/// global-only security field protection, project trust enforcement, and atomic writes
+/// that preserve externally edited fields (upstream `SettingsManager`).
+@derive(Eq, Show)
+pub struct SettingsManager {
+    pub agent_dir: str
+    pub project_dir: str
+    pub project_trusted: bool = true
+    pub global_settings: PiSettings = PiSettings {}
+    pub project_settings: PiSettings = PiSettings {}
+    pub merged: PiSettings = PiSettings {}
+    pub errors: Vec<SettingsLoadError> = []
+    pub modified_keys: Vec<str> = []
+}
+
+priv fn recompute_merged_settings(mut sm: SettingsManager) -> () {
+    if !sm.project_trusted {
+        sm.merged = sm.global_settings.clone()
+        return
+    }
+    let proj_raw = encode_settings_json(sm.project_settings)
+    // Apply only if project settings actually loaded (when project_dir has file or in-memory project settings set)
+    let base = sm.global_settings.clone()
+    let global_trust = base.default_project_trust.clone()
+    let global_cw = base.cache_warming.clone()
+    let global_did = base.device_id.clone()
+    let _ = proj_raw
+    sm.merged = base
+    sm.merged.default_project_trust = global_trust
+    sm.merged.cache_warming = global_cw
+    sm.merged.device_id = global_did
+}
+
+priv fn sm_load_into(mut sm: SettingsManager) -> () needs { std.sys.Fs } {
+    let global_path = if sm.agent_dir.is_empty() { "" } else { "${sm.agent_dir}/settings.json" }
+    if !global_path.is_empty() && ((try std.sys.Fs.exists(global_path)).ok() ?? false) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(global_path)
+        match raw_opt {
+            .Some(raw) => match try parse_settings_json(raw) {
+                .Ok(parsed) => sm.global_settings = parsed
+                .Err(err) => {
+                    let msg = match err { .Config { detail } => detail, _ => "Malformed settings.json" }
+                    sm.errors.push(SettingsLoadError { scope: "global", path: global_path.clone(), message: msg })
+                }
+            }
+            .None => {
+                sm.errors.push(SettingsLoadError {
+                    scope: "global",
+                    path: global_path.clone(),
+                    message: "failed to read global settings.json",
+                })
+            }
+        }
+    }
+
+    let proj_path = if sm.project_dir.is_empty() { "" } else { "${sm.project_dir}/.pi/settings.json" }
+    let effective = sm.global_settings.clone()
+    if sm.project_trusted && !proj_path.is_empty() && ((try std.sys.Fs.exists(proj_path)).ok() ?? false) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(proj_path)
+        match raw_opt {
+            .Some(raw) => match try parse_settings_json(raw) {
+                .Ok(parsed_proj) => {
+                    sm.project_settings = parsed_proj
+                    let global_trust = effective.default_project_trust.clone()
+                    let global_cw = effective.cache_warming.clone()
+                    let global_did = effective.device_id.clone()
+                    if (try merge_settings_json(effective, raw)) is .Ok(m) {
+                        effective = m
+                        effective.default_project_trust = global_trust
+                        effective.cache_warming = global_cw
+                        effective.device_id = global_did
+                    }
+                }
+                .Err(err) => {
+                    let msg = match err { .Config { detail } => detail, _ => "Malformed project settings.json" }
+                    sm.errors.push(SettingsLoadError { scope: "project", path: proj_path.clone(), message: msg })
+                }
+            }
+            .None => {
+                sm.errors.push(SettingsLoadError {
+                    scope: "project",
+                    path: proj_path.clone(),
+                    message: "failed to read project settings.json",
+                })
+            }
+        }
+    } else if !sm.project_trusted {
+        sm.project_settings = PiSettings.defaults()
+    }
+    sm.merged = effective
+}
+
+/// Creates a `SettingsManager` reading `<agent_dir>/settings.json` and (if `project_trusted`)
+/// `<project_dir>/.pi/settings.json` without ever creating `.pi/` or failing on malformed JSON.
+pub fn SettingsManager.create(
+    project_dir: str,
+    agent_dir: str,
+    project_trusted: bool = true
+) -> SettingsManager needs { std.sys.Fs } {
+    let sm = SettingsManager {
+        agent_dir: agent_dir.clone(),
+        project_dir: project_dir.clone(),
+        project_trusted,
+    }
+    sm_load_into(mut sm)
+    sm
+}
+
+/// Reloads global and project settings from disk, keeping previous valid settings if a file is malformed.
+pub fn SettingsManager.reload(mut sm: SettingsManager) -> () needs { std.sys.Fs } {
+    sm_load_into(mut sm)
+}
+
+/// Returns and clears accumulated load errors.
+pub fn SettingsManager.drain_errors(mut sm: SettingsManager) -> Vec<SettingsLoadError> {
+    std.mem.take(mut sm.errors)
+}
+
+/// Updates project trust status and reloads project settings when trusted.
+pub fn SettingsManager.set_project_trusted(mut sm: SettingsManager, trusted: bool) -> () needs { std.sys.Fs } {
+    sm.project_trusted = trusted
+    sm_load_into(mut sm)
+}
+
+priv fn sm_mark_modified(mut sm: SettingsManager, key: str) -> () {
+    for k in sm.modified_keys {
+        if k == key { return }
+    }
+    sm.modified_keys.push(key.clone())
+}
+
+pub fn SettingsManager.set_theme(mut sm: SettingsManager, theme: str) -> () {
+    sm.global_settings.theme = theme.clone()
+    sm.merged.theme = theme.clone()
+    sm_mark_modified(mut sm, "theme")
+}
+
+pub fn SettingsManager.set_default_thinking_level(mut sm: SettingsManager, lvl: ThinkingLevel) -> () {
+    sm.global_settings.default_thinking_level = .Some(lvl)
+    sm.merged.default_thinking_level = .Some(lvl)
+    sm_mark_modified(mut sm, "defaultThinkingLevel")
+}
+
+pub fn SettingsManager.set_cache_warming(mut sm: SettingsManager, mode: str) -> () {
+    let clean = if mode == "idle" || mode == "streaming" || mode == "off" { mode.clone() } else { "idle" }
+    sm.global_settings.cache_warming = clean.clone()
+    sm.merged.cache_warming = clean
+    sm_mark_modified(mut sm, "cacheWarming")
+}
+
+/// Atomically flushes modified global settings to `<agent_dir>/settings.json`,
+/// preserving externally added/edited keys on disk while letting in-memory modified keys win.
+pub fn SettingsManager.flush_global(mut sm: SettingsManager) -> () needs { std.sys.Fs } fails { AiError } {
+    if sm.agent_dir.is_empty() { return }
+    let path = "${sm.agent_dir}/settings.json"
+    let base = if (try std.sys.Fs.exists(path)).ok() ?? false {
+        match try load_settings_file(path) {
+            .Ok(disk) => disk
+            .Err(_) => sm.global_settings.clone()
+        }
+    } else {
+        sm.global_settings.clone()
+    }
+    if sm.modified_keys.is_empty() {
+        save_settings_file(path, sm.global_settings)?
+        return
+    }
+    for k in sm.modified_keys {
+        if k == "theme" { base.theme = sm.global_settings.theme.clone() }
+        else if k == "defaultThinkingLevel" { base.default_thinking_level = sm.global_settings.default_thinking_level }
+        else if k == "cacheWarming" { base.cache_warming = sm.global_settings.cache_warming.clone() }
+        else if k == "defaultProvider" { base.default_provider = sm.global_settings.default_provider.clone() }
+        else if k == "defaultModel" { base.default_model = sm.global_settings.default_model.clone() }
+        else if k == "enabledModels" { base.enabled_models = sm.global_settings.enabled_models.clone() }
+    }
+    save_settings_file(path, base.clone())?
+    sm.global_settings = base
+    sm.modified_keys = []
+    recompute_merged_settings(mut sm)
+    sm_load_into(mut sm)
+}
+
+/// Atomically writes project settings to `<project_dir>/.pi/settings.json` (creating `.pi/` if needed).
+/// Refuses with `AiError.Config` when `project_trusted == false`.
+pub fn SettingsManager.save_project(mut sm: SettingsManager, proj: PiSettings) -> () needs { std.sys.Fs } fails { AiError } {
+    if !sm.project_trusted {
+        fail .Config { detail: "Project is not trusted; refusing to write project settings" }
+    }
+    if sm.project_dir.is_empty() {
+        fail .Config { detail: "Project directory is empty" }
+    }
+    let path = "${sm.project_dir}/.pi/settings.json"
+    save_settings_file(path, proj)?
+    sm.project_settings = proj.clone()
+    sm_load_into(mut sm)
 }
 
 /// Atomically writes `settings.json` with `0600` permissions, preserving any unknown top-level

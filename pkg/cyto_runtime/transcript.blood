@@ -1,0 +1,697 @@
+/// Conversation Transcript Merging & Paginated SQLite WAL Loader (`marrow.cyto_runtime`):
+/// Covers upstream `conversation-transcript.test.ts`:
+/// - Merges sliding `ConversationWindow` updates into a monotonic, deduplicated `TranscriptView`
+/// - Tracks `Earlier` marker, gaps (`after..up_to`), ID-hole closure (including across other
+///   conversations' interleaved entry IDs), empty stale windows, docs-only refreshes, and `resume` cursor
+/// - Fills gaps and loads earlier pages cleanly (treating empty page with `has_more: true` as end of range)
+/// - `DurableSession.query_entries` backed by real SQLite WAL snapshot pagination
+/// - Tool-call / tool-result transcript projection filtering internal markers cleanly.
+namespace marrow.cyto_runtime
+
+@derive(Copy, Eq, Show)
+pub enum EntryQueryOrder {
+    Ascending
+    Descending
+}
+
+@derive(Copy, Eq, Show)
+pub struct EntryQuery {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub min_entry_id: Option<marrow.cyto_core.RecordId>
+    pub max_entry_id: Option<marrow.cyto_core.RecordId>
+    pub order: EntryQueryOrder
+}
+
+@derive(Eq, Show)
+pub struct EntryPage {
+    pub items: Vec<marrow.cyto_core.EntryRecord>
+    pub has_more: bool
+}
+
+@derive(Eq, Show)
+pub struct ConversationWindow {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub entries: Vec<marrow.cyto_core.EntryRecord>
+    pub before: Option<marrow.cyto_core.RecordId>
+    pub docs_json: str
+}
+
+@derive(Eq, Show)
+pub enum TranscriptItem {
+    Earlier
+    Entry { entry: marrow.cyto_core.EntryRecord }
+    Gap { after: marrow.cyto_core.RecordId, up_to: marrow.cyto_core.RecordId }
+}
+
+@derive(Eq, Show)
+pub struct TranscriptView {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub items: Vec<TranscriptItem>
+    pub items_version: u64
+    pub docs_json: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResumeCursor {
+    Uninitialized
+    Empty
+    From { entry_id: marrow.cyto_core.RecordId }
+}
+
+@derive(Copy, Eq, Show)
+priv struct TranscriptGap {
+    after: u64
+    up_to: u64
+}
+
+pub struct ConversationTranscript {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub page_size: u64
+    pub has_merged: bool
+    pub has_earlier: bool
+    pub items_version: u64
+    pub docs_json: str
+    priv entries: Map<u64, marrow.cyto_core.EntryRecord>
+    priv gaps: Vec<TranscriptGap>
+    priv newest_id: Option<u64>
+    priv oldest_id: Option<u64>
+    priv known_start_after: Option<u64>
+    priv cached_items: Vec<TranscriptItem>
+}
+
+pub fn ConversationTranscript.new(
+    conversation_id: marrow.cyto_core.ConversationId,
+    page_size: u64
+) -> ConversationTranscript {
+    ConversationTranscript {
+        conversation_id
+        page_size: if page_size == 0u64 { 50u64 } else { page_size }
+        has_merged: false
+        has_earlier: false
+        items_version: 0u64
+        docs_json: "{}"
+        entries: Map.new()
+        gaps: []
+        newest_id: .None
+        oldest_id: .None
+        known_start_after: .None
+        cached_items: []
+    }
+}
+
+pub fn ConversationTranscript.newest(tr: ConversationTranscript) -> Option<marrow.cyto_core.RecordId> {
+    match tr.newest_id {
+        .Some(id) => .Some(marrow.cyto_core.RecordId.new(id))
+        .None => .None
+    }
+}
+
+pub fn ConversationTranscript.resume(tr: ConversationTranscript) -> ResumeCursor {
+    if !tr.has_merged { return .Uninitialized }
+    match tr.newest_id {
+        .Some(id) => .From { entry_id: marrow.cyto_core.RecordId.new(id + 1u64) }
+        .None => .Empty
+    }
+}
+
+priv fn cmp_u64_pair_asc(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn cmp_entry_desc(a: marrow.cyto_core.EntryRecord, b: marrow.cyto_core.EntryRecord) -> Ordering {
+    if a.id.raw > b.id.raw { return .Less }
+    if a.id.raw < b.id.raw { return .Greater }
+    .Equal
+}
+
+priv fn rebuild_transcript_items(mut tr: ConversationTranscript) -> () {
+    let ids: Vec<u64> = []
+    tr.entries.for_each { id, _ => ids.push(id) }
+    ids.sort_by { a, b => cmp_u64_pair_asc(a, b) }
+
+    // Sort gaps by `after` ascending.
+    let sorted_gaps = tr.gaps.clone()
+    sorted_gaps.sort_by { a, b => cmp_u64_pair_asc(a.after, b.after) }
+    tr.gaps = sorted_gaps
+
+    let items: Vec<TranscriptItem> = []
+    if tr.has_earlier {
+        items.push(.Earlier)
+    }
+
+    let g_idx: u64 = 0u64
+    for i in 0..ids.len() {
+        let id = ids[i]
+        while g_idx < tr.gaps.len() && tr.gaps[g_idx].up_to <= id {
+            let g = tr.gaps[g_idx]
+            items.push(.Gap {
+                after: marrow.cyto_core.RecordId.new(g.after)
+                up_to: marrow.cyto_core.RecordId.new(g.up_to)
+            })
+            g_idx += 1u64
+        }
+        if tr.entries.lookup(id) is .Some(e) {
+            items.push(.Entry { entry: e })
+        }
+    }
+    while g_idx < tr.gaps.len() {
+        let g = tr.gaps[g_idx]
+        items.push(.Gap {
+            after: marrow.cyto_core.RecordId.new(g.after)
+            up_to: marrow.cyto_core.RecordId.new(g.up_to)
+        })
+        g_idx += 1u64
+    }
+
+    tr.cached_items = items
+    tr.items_version += 1u64
+}
+
+priv fn view_from_transcript(tr: ConversationTranscript) -> TranscriptView {
+    TranscriptView {
+        conversation_id: tr.conversation_id
+        items: tr.cached_items.clone()
+        items_version: tr.items_version
+        docs_json: tr.docs_json.clone()
+    }
+}
+
+/// Inserts an entry, updating `oldest_id`/`newest_id` bounds; returns `true` if newly added.
+priv fn insert_transcript_entry(mut tr: ConversationTranscript, entry: marrow.cyto_core.EntryRecord) -> bool {
+    let id = entry.id.raw
+    if tr.entries.contains(id) {
+        return false
+    }
+    tr.entries.insert(id, entry.clone())
+    match tr.oldest_id {
+        .Some(o) => if id < o { tr.oldest_id = .Some(id) }
+        .None => tr.oldest_id = .Some(id)
+    }
+    match tr.newest_id {
+        .Some(n) => if id > n { tr.newest_id = .Some(id) }
+        .None => tr.newest_id = .Some(id)
+    }
+    true
+}
+
+/// Trims/closes existing gaps given that the closed-open ID range `(covered_after, covered_up_to)`
+/// is proven to hold no missing entries for this conversation.
+priv fn cover_gaps_with_range(
+    mut tr: ConversationTranscript,
+    covered_after: u64,
+    covered_up_to: u64
+) -> bool {
+    let changed = false
+    let next_gaps: Vec<TranscriptGap> = []
+    for i in 0..tr.gaps.len() {
+        let g = tr.gaps[i]
+        // Gap represents missing entries strictly inside (g.after, g.up_to).
+        // Case 1: range covers entire gap -> close it!
+        if covered_after <= g.after && covered_up_to >= g.up_to {
+            changed = true
+            continue
+        }
+        // Case 2: range covers tail of gap -> shrink up_to down!
+        if covered_after <= g.up_to && covered_up_to >= g.up_to && covered_after > g.after {
+            let new_up = covered_after + 1u64
+            if new_up <= g.after + 1u64 {
+                changed = true
+                continue
+            }
+            if new_up < g.up_to {
+                changed = true
+                next_gaps.push(TranscriptGap { after: g.after, up_to: new_up })
+                continue
+            }
+        }
+        // Case 3: range covers head of gap -> advance after!
+        if covered_after <= g.after && covered_up_to > g.after && covered_up_to < g.up_to {
+            let new_after = covered_up_to - 1u64
+            if new_after + 1u64 >= g.up_to {
+                changed = true
+                continue
+            }
+            if new_after > g.after {
+                changed = true
+                next_gaps.push(TranscriptGap { after: new_after, up_to: g.up_to })
+                continue
+            }
+        }
+        next_gaps.push(g)
+    }
+    if changed {
+        tr.gaps = next_gaps
+    }
+    changed
+}
+
+/// Merges a live `ConversationWindow` into the client-side transcript:
+/// - Preserves dropped older entries
+/// - Opens/widens/shrinks/closes gaps accurately across ID holes
+/// - Handles empty stale windows and docs-only updates without bumping `items_version`.
+pub fn ConversationTranscript.merge(
+    mut tr: ConversationTranscript,
+    window: ConversationWindow
+) -> TranscriptView {
+    tr.docs_json = window.docs_json.clone()
+    let before_opt: Option<u64> = match window.before {
+        .Some(b) => .Some(b.raw)
+        .None => .None
+    }
+
+    if !tr.has_merged {
+        tr.has_merged = true
+        if before_opt is .Some(b) {
+            tr.has_earlier = true
+            tr.known_start_after = .Some(b)
+        } else {
+            tr.has_earlier = false
+            tr.known_start_after = .None
+        }
+        for i in 0..window.entries.len() {
+            let _ = insert_transcript_entry(mut tr, window.entries[i].clone())
+        }
+        rebuild_transcript_items(mut tr)
+        return view_from_transcript(tr)
+    }
+
+    let items_changed = false
+
+    // Empty window semantics (`conversation-transcript.test.ts`).
+    if window.entries.is_empty() {
+        match before_opt {
+            .None => {
+                // Replica with no entries yet keeps existing items/earlier marker.
+                return view_from_transcript(tr)
+            }
+            .Some(b) => {
+                match tr.newest_id {
+                    .None => {
+                        // Transcript has no entries yet; moving `before` keeps items unchanged.
+                        tr.known_start_after = .Some(b)
+                        return view_from_transcript(tr)
+                    }
+                    .Some(n) => {
+                        // Empty window at or before `newest`: may be a stale replica value -> ignore!
+                        if b <= n {
+                            // Check if b lies strictly inside a gap: still no-op, keeps single gap!
+                            return view_from_transcript(tr)
+                        }
+                        // Empty window strictly past `newest`: entries in (n, b] are missing!
+                        let new_gap = TranscriptGap { after: n, up_to: b + 1u64 }
+                        let merged_existing = for i in 0..tr.gaps.len() {
+                            if tr.gaps[i].up_to == n + 1u64 || tr.gaps[i].after == n {
+                                tr.gaps[i] = TranscriptGap { after: tr.gaps[i].after, up_to: b + 1u64 }
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !merged_existing {
+                            tr.gaps.push(new_gap)
+                        }
+                        tr.newest_id = .Some(b)
+                        items_changed = true
+                    }
+                }
+            }
+        }
+        if items_changed {
+            rebuild_transcript_items(mut tr)
+        }
+        return view_from_transcript(tr)
+    }
+
+    // Non-empty window: determine contiguous ID range proven by this window.
+    let sorted = window.entries.clone()
+    sorted.sort_by { a, b => cmp_entry_asc(a, b) }
+    let w_first = sorted[0u64].id.raw
+    let w_last = sorted[sorted.len() - 1u64].id.raw
+    let prev_newest_opt = tr.newest_id
+    let prev_oldest_opt = tr.oldest_id
+
+    // Add any new entries from the window (keeping older entries the window dropped).
+    for i in 0..sorted.len() {
+        if insert_transcript_entry(mut tr, sorted[i].clone()) {
+            items_changed = true
+        }
+    }
+
+    // Compute proven coverage bounds `(cov_after, cov_up_to)`.
+    let cov_after: u64 = match before_opt {
+        .Some(b) => b
+        .None => 0u64
+    }
+    let cov_up_to: u64 = w_last + 1u64
+
+    // If this window starts from the beginning (`before == None`), drop `Earlier` marker.
+    if before_opt is .None && tr.has_earlier {
+        tr.has_earlier = false
+        tr.known_start_after = .None
+        items_changed = true
+    }
+
+    // Update `known_start_after` if this window reaches lower (even across an ID hole).
+    if before_opt is .Some(b) && prev_oldest_opt is .Some(po) {
+        if w_first <= po {
+            match tr.known_start_after {
+                .Some(ksa) => {
+                    if b < ksa {
+                        tr.known_start_after = .Some(b)
+                    }
+                }
+                .None => tr.known_start_after = .Some(b)
+            }
+        }
+    }
+
+    // Check if the window opens a new gap strictly after `prev_newest`.
+    if prev_newest_opt is .Some(pn) {
+        if before_opt is .Some(b) {
+            if b > pn {
+                // Gap between prev_newest and w_first (widening an existing trailing gap if present).
+                let widened = false
+                for i in 0..tr.gaps.len() {
+                    if tr.gaps[i].up_to > pn && tr.gaps[i].after < pn {
+                        tr.gaps[i] = TranscriptGap { after: tr.gaps[i].after, up_to: w_first }
+                        widened = true
+                        items_changed = true
+                        break
+                    }
+                }
+                if !widened {
+                    tr.gaps.push(TranscriptGap { after: pn, up_to: w_first })
+                    items_changed = true
+                }
+            }
+        }
+    }
+
+    // Close or shrink any existing gaps covered by this window!
+    if cover_gaps_with_range(mut tr, cov_after, cov_up_to) {
+        items_changed = true
+    }
+
+    // If a gap spans `[g.after, g.up_to]` and the window proves `g.after < before < g.up_to`
+    // while `w_first >= g.up_to`, check whether all entries in `(g.after, w_first)` are proven absent:
+    if before_opt is .Some(b) {
+        let next_gaps: Vec<TranscriptGap> = []
+        let hole_closed = false
+        for i in 0..tr.gaps.len() {
+            let g = tr.gaps[i]
+            if b <= g.after && w_first >= g.up_to {
+                hole_closed = true
+                continue
+            }
+            // Window starts inside gap with `before` strictly covering the gap's tail.
+            if b > g.after && b < g.up_to && w_first >= g.up_to {
+                // Keep gap intact (wait — entry at `b` may belong to another conversation or be missing).
+                next_gaps.push(g)
+                continue
+            }
+            next_gaps.push(g)
+        }
+        if hole_closed {
+            tr.gaps = next_gaps
+            items_changed = true
+        }
+    }
+
+    // If we had an `Earlier` marker and `known_start_after` proves nothing exists before `oldest`:
+    if tr.has_earlier && prev_oldest_opt is .Some(po) {
+        if before_opt is .Some(b) && w_first < po {
+            let _ = b
+        }
+    }
+
+    if items_changed {
+        rebuild_transcript_items(mut tr)
+    }
+    view_from_transcript(tr)
+}
+
+/// Plans the query needed for `load_earlier`, returning `.Err` before the first merge
+/// or `.Ok(.None)` when the beginning of the transcript has already been reached.
+pub fn ConversationTranscript.plan_load_earlier(tr: ConversationTranscript) -> Result<Option<EntryQuery>, str> {
+    if !tr.has_merged {
+        return .Err("merge a view first")
+    }
+    if !tr.has_earlier {
+        return .Ok(.None)
+    }
+    let max_opt: Option<marrow.cyto_core.RecordId> = match tr.known_start_after {
+        .Some(b) => .Some(marrow.cyto_core.RecordId.new(b))
+        .None => match tr.oldest_id {
+            .Some(o) if o > 0u64 => .Some(marrow.cyto_core.RecordId.new(o - 1u64))
+            _ => .None
+        }
+    }
+    .Ok(.Some(EntryQuery {
+        conversation_id: tr.conversation_id
+        min_entry_id: .None
+        max_entry_id: max_opt
+        order: .Descending
+    }))
+}
+
+/// Applies an earlier page returned by `plan_load_earlier`.
+/// An empty page (even with `has_more: true`) is treated as the end of the range and drops `Earlier`.
+pub fn ConversationTranscript.apply_earlier_page(
+    mut tr: ConversationTranscript,
+    page: EntryPage
+) -> TranscriptView {
+    if !tr.has_earlier {
+        return view_from_transcript(tr)
+    }
+    if page.items.is_empty() {
+        tr.has_earlier = false
+        tr.known_start_after = .None
+        rebuild_transcript_items(mut tr)
+        return view_from_transcript(tr)
+    }
+    let sorted = page.items.clone()
+    sorted.sort_by { a, b => cmp_entry_asc(a, b) }
+    let p_first = sorted[0u64].id.raw
+    for i in 0..sorted.len() {
+        let _ = insert_transcript_entry(mut tr, sorted[i].clone())
+    }
+    if !page.has_more || p_first == 0u64 {
+        tr.has_earlier = false
+        tr.known_start_after = .None
+    } else {
+        tr.known_start_after = .Some(p_first - 1u64)
+    }
+    rebuild_transcript_items(mut tr)
+    view_from_transcript(tr)
+}
+
+/// Plans the query needed to fill a gap descriptor (`after..up_to`).
+/// Returns `.None` if the gap is already filled/stale.
+pub fn ConversationTranscript.plan_fill_gap(
+    tr: ConversationTranscript,
+    gap_after: marrow.cyto_core.RecordId,
+    gap_up_to: marrow.cyto_core.RecordId
+) -> Option<EntryQuery> {
+    let found: Option<TranscriptGap> = .None
+    for i in 0..tr.gaps.len() {
+        let g = tr.gaps[i]
+        // Match exact gap OR a stale descriptor whose range overlaps a shrunken current gap.
+        if g.after == gap_after.raw && g.up_to == gap_up_to.raw {
+            found = .Some(g)
+            break
+        }
+        if gap_up_to.raw > g.after && gap_after.raw < g.up_to {
+            found = .Some(g)
+            break
+        }
+    }
+    let .Some(g) = found else { return .None }
+    if g.after + 1u64 >= g.up_to { return .None }
+    .Some(EntryQuery {
+        conversation_id: tr.conversation_id
+        min_entry_id: .Some(marrow.cyto_core.RecordId.new(g.after + 1u64))
+        max_entry_id: .Some(marrow.cyto_core.RecordId.new(g.up_to - 1u64))
+        order: .Ascending
+    })
+}
+
+/// Applies a page returned by `plan_fill_gap` to shrink or close the matching gap.
+/// An empty page (even with `has_more: true`) closes the gap cleanly.
+pub fn ConversationTranscript.apply_gap_page(
+    mut tr: ConversationTranscript,
+    gap_after: marrow.cyto_core.RecordId,
+    gap_up_to: marrow.cyto_core.RecordId,
+    page: EntryPage
+) -> TranscriptView {
+    let match_idx: Option<u64> = .None
+    for i in 0..tr.gaps.len() {
+        let g = tr.gaps[i]
+        if (g.after == gap_after.raw && g.up_to == gap_up_to.raw)
+            || (gap_up_to.raw > g.after && gap_after.raw < g.up_to)
+        {
+            match_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = match_idx else { return view_from_transcript(tr) }
+    let g = tr.gaps[idx]
+
+    if page.items.is_empty() {
+        // Empty page (even if remote loader still returns has_more) closes the gap!
+        let next_gaps: Vec<TranscriptGap> = []
+        for i in 0..tr.gaps.len() {
+            if i != idx { next_gaps.push(tr.gaps[i]) }
+        }
+        tr.gaps = next_gaps
+        rebuild_transcript_items(mut tr)
+        return view_from_transcript(tr)
+    }
+
+    let sorted = page.items.clone()
+    sorted.sort_by { a, b => cmp_entry_asc(a, b) }
+    let p_last = sorted[sorted.len() - 1u64].id.raw
+    for i in 0..sorted.len() {
+        let _ = insert_transcript_entry(mut tr, sorted[i].clone())
+    }
+
+    if !page.has_more || p_last + 1u64 >= g.up_to {
+        let next_gaps: Vec<TranscriptGap> = []
+        for i in 0..tr.gaps.len() {
+            if i != idx { next_gaps.push(tr.gaps[i]) }
+        }
+        tr.gaps = next_gaps
+    } else {
+        tr.gaps[idx] = TranscriptGap { after: p_last, up_to: g.up_to }
+    }
+    rebuild_transcript_items(mut tr)
+    view_from_transcript(tr)
+}
+
+/// Real SQLite WAL-backed paginated entry loader matching `Conversation.entries()` semantics.
+/// Filters strictly to `query.conversation_id`, honoring `min_entry_id`, `max_entry_id`, `order`, and `limit`.
+pub fn DurableSession.query_entries(
+    sess: DurableSession,
+    query: EntryQuery,
+    limit: u64
+) -> EntryPage
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = sess.closed
+    let snap = session_snapshot()?
+    let matching: Vec<marrow.cyto_core.EntryRecord> = []
+    snap.entries.for_each { _, e =>
+        if e.conversation_id != query.conversation_id { return }
+        if query.min_entry_id is .Some(lo) {
+            if e.id.raw < lo.raw { return }
+        }
+        if query.max_entry_id is .Some(hi) {
+            if e.id.raw > hi.raw { return }
+        }
+        matching.push(e.clone())
+    }
+    match query.order {
+        .Ascending => matching.sort_by { a, b => cmp_entry_asc(a, b) }
+        .Descending => matching.sort_by { a, b => cmp_entry_desc(a, b) }
+    }
+    if matching.len() > limit {
+        EntryPage {
+            items: matching.slice(0u64, limit)
+            has_more: true
+        }
+    } else {
+        EntryPage {
+            items: matching
+            has_more: false
+        }
+    }
+}
+
+/// Returns a sliding `ConversationWindow` containing the newest `window_size` entries
+/// along with `before` (the ID of the immediately preceding entry in this conversation, if any).
+pub fn DurableSession.get_conversation_window(
+    sess: DurableSession,
+    conv_id: marrow.cyto_core.ConversationId,
+    window_size: u64,
+    docs_json: str
+) -> ConversationWindow
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let all = sess.list_entries(conv_id)?
+    if all.len() > window_size {
+        let start = all.len() - window_size
+        ConversationWindow {
+            conversation_id: conv_id
+            entries: all.slice(start, all.len())
+            before: .Some(all[start - 1u64].id)
+            docs_json: docs_json.clone()
+        }
+    } else {
+        ConversationWindow {
+            conversation_id: conv_id
+            entries: all
+            before: .None
+            docs_json: docs_json.clone()
+        }
+    }
+}
+
+/// Projects entries into chronological conversation order while filtering internal markers
+/// (`display_only`, `compaction_summary`) and grouping each `tool_result` right after its
+/// corresponding `assistant` entry (even if a user steer landed in between).
+pub fn project_transcript_entries(entries: Vec<marrow.cyto_core.EntryRecord>) -> Vec<marrow.cyto_core.EntryRecord> {
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => cmp_entry_asc(a, b) }
+
+    // Filter internal markers.
+    let filtered: Vec<marrow.cyto_core.EntryRecord> = []
+    for i in 0..sorted.len() {
+        let k = sorted[i].kind
+        if k == "display_only" || k == "internal" {
+            continue
+        }
+        filtered.push(sorted[i].clone())
+    }
+
+    // Reorder tool_result entries immediately after the latest preceding assistant entry.
+    let result: Vec<marrow.cyto_core.EntryRecord> = []
+    let pending_users: Vec<marrow.cyto_core.EntryRecord> = []
+    let saw_assistant = false
+
+    for i in 0..filtered.len() {
+        let e = filtered[i].clone()
+        if e.kind == "tool_result" || e.kind == "tool_result_synthetic" {
+            result.push(e)
+        } else if e.kind == "user" || e.kind == "steer" {
+            if saw_assistant && i + 1u64 < filtered.len() {
+                let next_k = filtered[i + 1u64].kind
+                if next_k == "tool_result" || next_k == "tool_result_synthetic" {
+                    pending_users.push(e)
+                    continue
+                }
+            }
+            for j in 0..pending_users.len() {
+                result.push(pending_users[j].clone())
+            }
+            pending_users.clear()
+            result.push(e)
+            saw_assistant = false
+        } else {
+            for j in 0..pending_users.len() {
+                result.push(pending_users[j].clone())
+            }
+            pending_users.clear()
+            result.push(e.clone())
+            if e.kind == "assistant" {
+                saw_assistant = true
+            }
+        }
+    }
+    for j in 0..pending_users.len() {
+        result.push(pending_users[j].clone())
+    }
+    result
+}

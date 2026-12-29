@@ -1,0 +1,898 @@
+/// Deep Compaction Runtime (`marrow.cyto_runtime`):
+/// Covers upstream `harness-compaction.test.ts`:
+/// - Extended range selection (`compute_compaction_cut_ex`): edited/omitted contributions,
+///   excluded error/aborted answers, system & display_only skipping, preceding tool call pairing,
+///   summarizing earlier summary markers first, never returning a marker-only cut
+/// - Deterministic transcript serialization with tool-result truncation & system/thinking omission
+/// - Per-model & per-conversation compaction settings precedence and validation
+/// - Manual idle vs busy compaction, queued summaries surviving abort & SQLite reopen,
+///   multi-summary boundary resolution (furthest cut wins, equal cut replaces, stale-reset drop),
+///   beforeCompact hook resolution, threshold checks (background vs blocking), overflow retry-once,
+///   and durable compaction failure tracking cleared on success.
+namespace marrow.cyto_runtime
+
+priv const COMPACTION_SETTINGS_DOC_KIND: str = "durable.compaction_settings"
+priv const COMPACTION_QUEUE_DOC_KIND: str = "durable.compaction_queue"
+priv const COMPACTION_FAILURE_DOC_KIND: str = "durable.compaction_failure"
+priv const DEFAULT_KEEP_RECENT_TOKENS: u64 = 16_000u64
+priv const DEFAULT_RESERVE_TOKENS: u64 = 16_384u64
+priv const DEFAULT_BACKGROUND_TOKENS: u64 = 0u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompactionTrigger {
+    Manual
+    Threshold { blocking: bool }
+    Overflow
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CompactionOverride {
+    pub enabled: Option<bool>
+    pub keep_recent_tokens: Option<i64>
+    pub reserve_tokens: Option<i64>
+    pub background_tokens: Option<i64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompactionSettings {
+    pub enabled: Option<bool>
+    pub keep_recent_tokens: Option<i64>
+    pub reserve_tokens: Option<i64>
+    pub background_tokens: Option<i64>
+    pub model_overrides: Map<str, CompactionOverride>
+}
+
+pub fn CompactionSettings.empty() -> CompactionSettings {
+    CompactionSettings {
+        enabled: .None
+        keep_recent_tokens: .None
+        reserve_tokens: .None
+        background_tokens: .None
+        model_overrides: Map.new()
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ResolvedCompactionSettings {
+    pub enabled: bool
+    pub keep_recent_tokens: u64
+    pub reserve_tokens: u64
+    pub background_tokens: u64
+}
+
+@derive(Eq, Show)
+pub struct CompactionCandidateInput {
+    pub entry: marrow.cyto_core.EntryRecord
+    pub omitted: bool
+    pub is_error_or_aborted: bool
+}
+
+@derive(Eq, Show)
+pub enum BeforeCompactDecision {
+    Proceed
+    Decline
+    SupplySummary { summary_text: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThresholdCheck {
+    NoCompaction
+    StartBackground
+    StartBlocking
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QueuedCompactionEntry {
+    pub id: u64
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub cut_entry_id: marrow.cyto_core.RecordId
+    pub summary_text: str
+    pub kept_recent_tokens: u64
+    pub expected_reset_seq: marrow.cyto_core.CommitSeq
+    pub trigger: CompactionTrigger
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CompactionQueueDoc {
+    items: Vec<QueuedCompactionEntry>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompactionFailureRecord {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub trigger: CompactionTrigger
+    pub error: str
+    pub recorded_at_ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompactionBoundaryResult {
+    pub placed_summary_entry_id: Option<marrow.cyto_core.RecordId>
+    pub cut_entry_id: Option<marrow.cyto_core.RecordId>
+    pub superseded_count: u64
+    pub stale_reset_count: u64
+    pub replaced_equal_cut: bool
+}
+
+@derive(Eq, Show)
+pub enum ManualCompactOutcome {
+    PlacedImmediately { checkpoint: CompactionCheckpoint }
+    QueuedForBoundary { queued: QueuedCompactionEntry }
+    StaleReset
+    SupersededByFurtherCut { existing_cut_entry_id: marrow.cyto_core.RecordId }
+}
+
+@derive(Eq, Show)
+pub enum OverflowCompactionOutcome {
+    CompactedRetry { checkpoint: CompactionCheckpoint }
+    SkippedDisabled
+    SkippedLengthStop
+    ExhaustedSecondOverflow
+    StaleReset
+    SupersededByFurtherCut { existing_cut_entry_id: marrow.cyto_core.RecordId }
+}
+
+priv fn validate_override_tokens(label: str, v_opt: Option<i64>) -> Result<(), str> {
+    if v_opt is .Some(v) {
+        if v < 0 {
+            return .Err("RangeError: $label must be >= 0 (got $v)")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates compaction settings before storage so rejected writes leave stored settings untouched.
+pub fn validate_compaction_settings(config: CompactionSettings) -> Result<(), str> {
+    validate_override_tokens("keep_recent_tokens", config.keep_recent_tokens)?
+    validate_override_tokens("reserve_tokens", config.reserve_tokens)?
+    validate_override_tokens("background_tokens", config.background_tokens)?
+    let err: Option<str> = .None
+    config.model_overrides.for_each { key, ov =>
+        if err is .Some(_) { return }
+        match validate_override_tokens("model_overrides[$key].keep_recent_tokens", ov.keep_recent_tokens) {
+            .Ok(()) => ()
+            .Err(msg) => { err = .Some(msg); return }
+        }
+        match validate_override_tokens("model_overrides[$key].reserve_tokens", ov.reserve_tokens) {
+            .Ok(()) => ()
+            .Err(msg) => { err = .Some(msg); return }
+        }
+        match validate_override_tokens("model_overrides[$key].background_tokens", ov.background_tokens) {
+            .Ok(()) => ()
+            .Err(msg) => { err = .Some(msg); return }
+        }
+    }
+    match err {
+        .Some(msg) => .Err(msg)
+        .None => .Ok(())
+    }
+}
+
+priv fn pick_i64_u64(
+    conv_model: Option<i64>,
+    conv_general: Option<i64>,
+    harness_model: Option<i64>,
+    harness_general: Option<i64>,
+    fallback: u64
+) -> u64 {
+    if conv_model is .Some(v) { if v >= 0 { return v.to_u64() } }
+    if conv_general is .Some(v) { if v >= 0 { return v.to_u64() } }
+    if harness_model is .Some(v) { if v >= 0 { return v.to_u64() } }
+    if harness_general is .Some(v) { if v >= 0 { return v.to_u64() } }
+    fallback
+}
+
+priv fn pick_bool(
+    conv_model: Option<bool>,
+    conv_general: Option<bool>,
+    harness_model: Option<bool>,
+    harness_general: Option<bool>,
+    fallback: bool
+) -> bool {
+    if conv_model is .Some(v) { return v }
+    if conv_general is .Some(v) { return v }
+    if harness_model is .Some(v) { return v }
+    if harness_general is .Some(v) { return v }
+    fallback
+}
+
+/// Resolves compaction settings precedence (`harness-compaction.test.ts` #11771):
+/// conversation model override > conversation general > harness model override > harness general > defaults.
+/// Specifically, `conversation.enabled: false` beats `harness.modelOverrides[model].enabled: true`,
+/// and `conversation.modelOverrides[model].enabled: true` beats `conversation.enabled: false`.
+pub fn resolve_compaction_settings(
+    harness_cfg: CompactionSettings,
+    conv_cfg: Option<CompactionSettings>,
+    model_key: str
+) -> ResolvedCompactionSettings {
+    let h_ov = harness_cfg.model_overrides.lookup(model_key)
+    let c_ov: Option<CompactionOverride> = match conv_cfg.clone() {
+        .Some(cc) => cc.model_overrides.lookup(model_key)
+        .None => .None
+    }
+
+    let c_enabled: Option<bool> = match conv_cfg.clone() {
+        .Some(cc) => cc.enabled
+        .None => .None
+    }
+    let c_keep: Option<i64> = match conv_cfg.clone() {
+        .Some(cc) => cc.keep_recent_tokens
+        .None => .None
+    }
+    let c_res: Option<i64> = match conv_cfg.clone() {
+        .Some(cc) => cc.reserve_tokens
+        .None => .None
+    }
+    let c_bg: Option<i64> = match conv_cfg {
+        .Some(cc) => cc.background_tokens
+        .None => .None
+    }
+
+    let cm_enabled: Option<bool> = match c_ov.clone() { .Some(o) => o.enabled, .None => .None }
+    let cm_keep: Option<i64> = match c_ov.clone() { .Some(o) => o.keep_recent_tokens, .None => .None }
+    let cm_res: Option<i64> = match c_ov.clone() { .Some(o) => o.reserve_tokens, .None => .None }
+    let cm_bg: Option<i64> = match c_ov { .Some(o) => o.background_tokens, .None => .None }
+
+    let hm_enabled: Option<bool> = match h_ov.clone() { .Some(o) => o.enabled, .None => .None }
+    let hm_keep: Option<i64> = match h_ov.clone() { .Some(o) => o.keep_recent_tokens, .None => .None }
+    let hm_res: Option<i64> = match h_ov.clone() { .Some(o) => o.reserve_tokens, .None => .None }
+    let hm_bg: Option<i64> = match h_ov { .Some(o) => o.background_tokens, .None => .None }
+
+    ResolvedCompactionSettings {
+        enabled: pick_bool(cm_enabled, c_enabled, hm_enabled, harness_cfg.enabled, true)
+        keep_recent_tokens: pick_i64_u64(cm_keep, c_keep, hm_keep, harness_cfg.keep_recent_tokens, DEFAULT_KEEP_RECENT_TOKENS)
+        reserve_tokens: pick_i64_u64(cm_res, c_res, hm_res, harness_cfg.reserve_tokens, DEFAULT_RESERVE_TOKENS)
+        background_tokens: pick_i64_u64(cm_bg, c_bg, hm_bg, harness_cfg.background_tokens, DEFAULT_BACKGROUND_TOKENS)
+    }
+}
+
+/// Evaluates background vs blocking threshold compaction (`harness-compaction.test.ts`).
+pub fn evaluate_compaction_threshold(
+    config: ResolvedCompactionSettings,
+    context_window: u64,
+    used_tokens: u64,
+    already_compacting: bool
+) -> ThresholdCheck {
+    if !config.enabled || already_compacting || context_window == 0u64 {
+        return .NoCompaction
+    }
+    let blocking_limit = if config.reserve_tokens >= context_window { 0u64 } else { context_window - config.reserve_tokens }
+    if used_tokens > blocking_limit {
+        return .StartBlocking
+    }
+    if config.background_tokens > 0u64 && used_tokens >= config.background_tokens {
+        return .StartBackground
+    }
+    .NoCompaction
+}
+
+/// Returns `true` only for real context overflow errors; `"length"` stops are ordinary answers.
+pub fn is_overflow_error(stop_reason: str, error_text: str) -> bool {
+    if stop_reason == "length" || stop_reason == "stop" {
+        return false
+    }
+    let lower = error_text.lower()
+    lower.contains("context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("token limit exceeded")
+        || lower.contains("overflow")
+}
+
+/// Evaluates `beforeCompact` hooks in order: the first non-`Proceed` decision wins.
+pub fn apply_before_compact_hooks(decisions: Vec<BeforeCompactDecision>) -> BeforeCompactDecision {
+    for i in 0..decisions.len() {
+        match decisions[i].clone() {
+            .Proceed => continue
+            other => return other
+        }
+    }
+    .Proceed
+}
+
+priv fn estimate_compaction_tokens(entry: marrow.cyto_core.EntryRecord) -> u64 {
+    let chars = entry.payload_json.len()
+    let tok = (chars + 3u64) / 4u64
+    if tok == 0u64 { 1u64 } else { tok }
+}
+
+priv fn is_entry_cut_eligible(item: CompactionCandidateInput) -> bool {
+    if item.omitted || item.is_error_or_aborted { return false }
+    item.entry.kind == "user" || item.entry.kind == "assistant"
+}
+
+/// Extended range selection matching upstream `harness-compaction.test.ts`:
+/// - Omitted entries and error/aborted answers contribute 0 tokens and are never candidates
+/// - `display_only`, `system`, `tool_result`, and `tool_result_synthetic` are never cut candidates
+/// - Never cuts at a `user` entry followed by a `tool_result` of a preceding call
+/// - Returns `.None` if the token budget is never reached or if only a prior marker precedes the cut.
+pub fn compute_compaction_cut_ex(
+    items: Vec<CompactionCandidateInput>,
+    keep_recent_tokens: u64
+) -> Option<marrow.cyto_core.RecordId> {
+    if items.is_empty() { return .None }
+    let latest_marker_idx: Option<u64> = .None
+    for i in 0..items.len() {
+        let k = items[i].entry.kind
+        if k == "reset" || k == "compaction_summary" {
+            latest_marker_idx = .Some(i)
+        }
+    }
+    let start_idx = match latest_marker_idx {
+        .Some(mi) => mi + 1u64
+        .None => 0u64
+    }
+    if start_idx >= items.len() { return .None }
+
+    let acc: u64 = 0u64
+    let idx = items.len()
+    let reached_idx: Option<u64> = .None
+    while idx > start_idx {
+        idx -= 1u64
+        let item = items[idx].clone()
+        if item.omitted || item.is_error_or_aborted || item.entry.kind == "display_only" {
+            continue
+        }
+        acc += estimate_compaction_tokens(item.entry)
+        if acc >= keep_recent_tokens {
+            reached_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(hit) = reached_idx else { return .None }
+
+    // Match upstream `selectCut`: starting at `hit`, scan FORWARD for the first eligible candidate
+    // (skipping system, display_only, error/aborted, omitted, and user entries followed by tool_result).
+    for c_idx in hit..items.len() {
+        let cand = items[c_idx].clone()
+        if !is_entry_cut_eligible(cand) {
+            continue
+        }
+        if c_idx + 1u64 < items.len() {
+            let next_k = items[c_idx + 1u64].entry.kind
+            if next_k == "tool_result" || next_k == "tool_result_synthetic" {
+                continue
+            }
+        }
+        let has_non_marker_before = for j in start_idx..c_idx {
+            if !items[j].omitted && !items[j].is_error_or_aborted && items[j].entry.kind != "display_only" {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_non_marker_before {
+            return .Some(items[c_idx].entry.id)
+        }
+    }
+    .None
+}
+
+priv fn extract_json_str_field(payload_json: str, field: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(payload_json).view_of())
+    match try cur.field(field) {
+        .Ok(fc) => match try fc.as_str() {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Serializes entries into a compaction prompt transcript (`harness-compaction.test.ts`):
+/// - Omits `system`, `display_only`, and thinking fields
+/// - Truncates `tool_result` bodies beyond `max_tool_result_chars` with exact truncation banner.
+pub fn serialize_compaction_transcript(
+    entries: Vec<marrow.cyto_core.EntryRecord>,
+    max_tool_result_chars: u64
+) -> str {
+    let out: str = ""
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if e.kind == "system" || e.kind == "display_only" || e.kind == "reset" {
+            continue
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        if e.kind == "compaction_summary" {
+            let s = extract_json_str_field(e.payload_json, "summary") ?? e.payload_json
+            out.push("[User]: $s")
+        } else if e.kind == "user" || e.kind == "steer" {
+            let t = extract_json_str_field(e.payload_json, "text") ?? e.payload_json
+            out.push("[User]: $t")
+        } else if e.kind == "assistant" {
+            let t = extract_json_str_field(e.payload_json, "text") ?? ""
+            if !t.is_empty() {
+                out.push("[Assistant]: $t")
+            }
+            if extract_json_str_field(e.payload_json, "tool_calls") is .Some(tc) {
+                if !t.is_empty() { out.push("\n") }
+                out.push("[Assistant tool calls]: $tc")
+            }
+        } else if e.kind == "tool_result" || e.kind == "tool_result_synthetic" {
+            let body = extract_json_str_field(e.payload_json, "output")
+                ?? extract_json_str_field(e.payload_json, "text")
+                ?? e.payload_json
+            if max_tool_result_chars > 0u64 && body.len() > max_tool_result_chars {
+                let boundary = body.floor_char_boundary(max_tool_result_chars)
+                let truncated_cnt = body.len() - boundary
+                out.push("[Tool result]: ${body[0u64..boundary]}\n\n[... $truncated_cnt more characters truncated]")
+            } else {
+                out.push("[Tool result]: $body")
+            }
+        } else {
+            out.push("[${e.kind}]: ${e.payload_json}")
+        }
+    }
+    out
+}
+
+/// Configures or clears per-conversation compaction settings (`None` clears the doc).
+/// Validates BEFORE writing so rejected settings leave stored settings untouched.
+pub fn DurableHarness.configure_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    settings: Option<CompactionSettings>,
+    now_ms: i64
+) -> Result<(), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if settings is .Some(cfg) {
+        match validate_compaction_settings(cfg) {
+            .Ok(()) => ()
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    match settings {
+        .Some(cfg) => {
+            let json = std.json.encode(cfg)
+            let _ = harness.session.put_document(COMPACTION_SETTINGS_DOC_KIND, false, "", scope, json, now_ms)?
+        }
+        .None => {
+            if harness.session.get_document(COMPACTION_SETTINGS_DOC_KIND, scope, "", now_ms)? is .Some(doc) {
+                let _ = harness.session.retire_document(doc.id, now_ms)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Loads persisted per-conversation compaction settings (if configured).
+pub fn DurableHarness.get_compaction_settings(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> Option<CompactionSettings>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let .Some(doc) = harness.session.get_document(COMPACTION_SETTINGS_DOC_KIND, scope, "", now_ms)? else {
+        return .None
+    }
+    match try std.json.decode<CompactionSettings>(doc.value_json) {
+        .Ok(cfg) => .Some(cfg)
+        .Err(_) => .None
+    }
+}
+
+priv fn find_compaction_queue_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == COMPACTION_QUEUE_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<CompactionQueueDoc>(doc.value_json)) is .Ok(q) {
+                        found = .Some((doc.clone(), q))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn find_compaction_checkpoint_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, CompactionCheckpoint)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, CompactionCheckpoint)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == COMPACTION_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<CompactionCheckpoint>(doc.value_json)) is .Ok(cp) {
+                        found = .Some((doc.clone(), cp))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn find_compaction_failure_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, CompactionFailureRecord)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, CompactionFailureRecord)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == COMPACTION_FAILURE_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } {
+                if cid == conv_id {
+                    if (try std.json.decode<CompactionFailureRecord>(doc.value_json)) is .Ok(fr) {
+                        found = .Some((doc.clone(), fr))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Durably records a compaction failure (e.g. `no_model`, `model_error`) until a later summary succeeds.
+pub fn DurableHarness.record_compaction_failure(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    trigger: CompactionTrigger,
+    error: str,
+    now_ms: i64
+) -> CompactionFailureRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let rec = CompactionFailureRecord {
+        conversation_id: conv_id
+        trigger
+        error: error.clone()
+        recorded_at_ms: now_ms
+    }
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let _ = harness.session.put_document(COMPACTION_FAILURE_DOC_KIND, false, "", scope, std.json.encode(rec), now_ms)?
+    rec
+}
+
+/// Returns the active compaction failure record for `conv_id`, if any.
+pub fn DurableHarness.get_compaction_failure(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> Option<CompactionFailureRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let _ = now_ms
+    let snap = session_snapshot()?
+    match find_compaction_failure_doc(snap, conv_id) {
+        .Some((_, rec)) => .Some(rec)
+        .None => .None
+    }
+}
+
+/// Durably queues a compaction summary so it survives aborts and SQLite reopen until boundary drain.
+pub fn DurableHarness.queue_compaction_summary(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    kept_recent_tokens: u64,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    trigger: CompactionTrigger,
+    now_ms: i64
+) -> QueuedCompactionEntry
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let qid = session_alloc_id("document")?
+    let entry = QueuedCompactionEntry {
+        id: qid
+        conversation_id: conv_id
+        cut_entry_id
+        summary_text: summary_text.clone()
+        kept_recent_tokens
+        expected_reset_seq
+        trigger
+        created_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let empty_items: Vec<QueuedCompactionEntry> = []
+    let (doc_id, ver, created_at, items) = match find_compaction_queue_doc(snap, conv_id) {
+        .Some((prev_doc, prev_q)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at, prev_q.items)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), empty_items)
+    }
+    items.push(entry.clone())
+    let doc_json = std.json.encode(CompactionQueueDoc { items })
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: COMPACTION_QUEUE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: doc_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, doc_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    entry
+}
+
+/// Lists all durably queued compaction summaries for `conv_id`.
+pub fn DurableHarness.list_queued_compactions(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Vec<QueuedCompactionEntry>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_compaction_queue_doc(snap, conv_id) {
+        .Some((_, q)) => q.items
+        .None => []
+    }
+}
+
+/// Resolves and commits all queued compaction summaries for `conv_id` in ONE atomic boundary commit:
+/// - Drops any item whose `expected_reset_seq` predates a landed `"reset"` entry
+/// - Among remaining items, the furthest `cut_entry_id` wins (regardless of arrival order)
+/// - An equal `cut_entry_id` replaces the existing checkpoint with the newer summary
+/// - Clears any active compaction failure record on success and retires the queue document.
+pub fn DurableHarness.drain_queued_compactions(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> CompactionBoundaryResult
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(conv) = snap.conversations.lookup(conv_id) else {
+        fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
+    }
+    let .Some((q_doc, q_data)) = find_compaction_queue_doc(snap, conv_id) else {
+        return CompactionBoundaryResult {
+            placed_summary_entry_id: .None
+            cut_entry_id: .None
+            superseded_count: 0u64
+            stale_reset_count: 0u64
+            replaced_equal_cut: false
+        }
+    }
+
+    let entries = list_conv_entries_sorted(snap, conv_id)
+    let latest_reset_seq: u64 = 0u64
+    for i in 0..entries.len() {
+        if entries[i].kind == "reset" && entries[i].commit_seq.raw > latest_reset_seq {
+            latest_reset_seq = entries[i].commit_seq.raw
+        }
+    }
+
+    let existing_cp_opt = find_compaction_checkpoint_doc(snap, conv_id)
+    let existing_cut: u64 = match existing_cp_opt.clone() {
+        .Some((_, cp)) => cp.cut_entry_id.raw
+        .None => 0u64
+    }
+
+    let stale_reset_count: u64 = 0u64
+    let superseded_count: u64 = 0u64
+    let winner_opt: Option<QueuedCompactionEntry> = .None
+
+    for i in 0..q_data.items.len() {
+        let item = q_data.items[i].clone()
+        if latest_reset_seq > item.expected_reset_seq.raw {
+            stale_reset_count += 1u64
+            continue
+        }
+        match winner_opt.clone() {
+            .None => winner_opt = .Some(item)
+            .Some(prev) => {
+                // Furthest cut wins; equal cut takes the newer summary!
+                if item.cut_entry_id.raw >= prev.cut_entry_id.raw {
+                    superseded_count += 1u64
+                    winner_opt = .Some(item)
+                } else {
+                    superseded_count += 1u64
+                }
+            }
+        }
+    }
+
+    let replaced_equal_cut = false
+    let fail_doc_opt = find_compaction_failure_doc(snap, conv_id)
+
+    match winner_opt {
+        .Some(win) => {
+            if existing_cut > win.cut_entry_id.raw {
+                // Existing committed compaction already cuts further than every queued item!
+                let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.retire_document(q_doc.id)
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let _ = harness.session.coord.commit_one(plan, now_ms)?
+                return CompactionBoundaryResult {
+                    placed_summary_entry_id: .None
+                    cut_entry_id: .Some(marrow.cyto_core.RecordId.new(existing_cut))
+                    superseded_count: superseded_count + 1u64
+                    stale_reset_count
+                    replaced_equal_cut: false
+                }
+            }
+            if existing_cut > 0u64 && existing_cut == win.cut_entry_id.raw {
+                replaced_equal_cut = true
+            }
+
+            let compacted_cnt: u64 = 0u64
+            for i in 0..entries.len() {
+                if entries[i].id.raw < win.cut_entry_id.raw {
+                    compacted_cnt += 1u64
+                }
+            }
+            let summary_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+            let head_opt = latest_head_entry_id(snap, conv_id)
+            let next_seq = snap.seq.next()
+            let cp = CompactionCheckpoint {
+                conversation_id: conv_id
+                cut_entry_id: win.cut_entry_id
+                summary_entry_id: summary_eid
+                summary_text: win.summary_text.clone()
+                kept_recent_tokens: win.kept_recent_tokens
+                compacted_entry_count: compacted_cnt
+                run_epoch: conv.run_epoch
+                created_seq: next_seq
+            }
+            let cp_json = std.json.encode(cp)
+            let (cp_doc_id, cp_ver, cp_created) = match existing_cp_opt {
+                .Some((prev_doc, _)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at)
+                .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, next_seq)
+            }
+            let cp_doc = marrow.cyto_core.DocumentRecord {
+                id: cp_doc_id
+                kind: COMPACTION_DOC_KIND
+                family: false
+                key: ""
+                scope: .Conversation { conversation_id: conv_id }
+                version: cp_ver
+                created_at: cp_created
+                retired_at: .None
+                value_json: cp_json.clone()
+            }
+            let summary_draft = marrow.cyto_core.EntryDraft {
+                id: summary_eid
+                conversation_id: conv_id
+                parent_id: head_opt
+                is_head: true
+                kind: "compaction_summary"
+                payload_json: "{\"cut_entry_id\":${win.cut_entry_id.raw},\"summary\":${std.json.encode(win.summary_text)}}"
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.append_entry(summary_draft.clone())
+                wtx.put_document(cp_doc.clone(), false, cp_json.clone())
+                wtx.retire_document(q_doc.id)
+                if fail_doc_opt is .Some((fd, _)) {
+                    wtx.retire_document(fd.id)
+                }
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(plan, now_ms)?
+            CompactionBoundaryResult {
+                placed_summary_entry_id: .Some(summary_eid)
+                cut_entry_id: .Some(win.cut_entry_id)
+                superseded_count
+                stale_reset_count
+                replaced_equal_cut
+            }
+        }
+        .None => {
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.retire_document(q_doc.id)
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(plan, now_ms)?
+            CompactionBoundaryResult {
+                placed_summary_entry_id: .None
+                cut_entry_id: .None
+                superseded_count
+                stale_reset_count
+                replaced_equal_cut: false
+            }
+        }
+    }
+}
+
+/// Manual compaction: places immediately when the conversation is idle (preserving raw history),
+/// or queues durably for the next boundary when busy.
+pub fn DurableHarness.compact_manual_or_queue(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    kept_recent_tokens: u64,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    now_ms: i64
+) -> ManualCompactOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    if is_conversation_busy(snap, conv_id) {
+        let q = harness.queue_compaction_summary(
+            conv_id,
+            cut_entry_id,
+            summary_text,
+            kept_recent_tokens,
+            expected_reset_seq,
+            .Manual,
+            now_ms
+        )?
+        return .QueuedForBoundary { queued: q }
+    }
+    match harness.commit_compaction_checkpoint(conv_id, cut_entry_id, summary_text, kept_recent_tokens, expected_reset_seq, now_ms)? {
+        .Committed { checkpoint } => {
+            if harness.session.get_document(COMPACTION_FAILURE_DOC_KIND, .Conversation { conversation_id: conv_id }, "", now_ms)? is .Some(fd) {
+                let _ = harness.session.retire_document(fd.id, now_ms)?
+            }
+            .PlacedImmediately { checkpoint }
+        }
+        .StaleReset => .StaleReset
+        .SupersededByFurtherCut { existing_cut_entry_id } => .SupersededByFurtherCut { existing_cut_entry_id }
+    }
+}
+
+/// Overflow compaction policy (`harness-compaction.test.ts`):
+/// - `"length"` stops are ordinary answers, not overflow
+/// - Disabled compaction skips overflow
+/// - First overflow compacts once and signals retry; second overflow fails without compacting again.
+pub fn DurableHarness.handle_overflow_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    config: ResolvedCompactionSettings,
+    stop_reason: str,
+    error_text: str,
+    overflow_attempt: u32,
+    cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    now_ms: i64
+) -> OverflowCompactionOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if !is_overflow_error(stop_reason, error_text) {
+        return .SkippedLengthStop
+    }
+    if !config.enabled {
+        return .SkippedDisabled
+    }
+    if overflow_attempt >= 1u32 {
+        return .ExhaustedSecondOverflow
+    }
+    match harness.commit_compaction_checkpoint(conv_id, cut_entry_id, summary_text, config.keep_recent_tokens, expected_reset_seq, now_ms)? {
+        .Committed { checkpoint } => .CompactedRetry { checkpoint }
+        .StaleReset => .StaleReset
+        .SupersededByFurtherCut { existing_cut_entry_id } => .SupersededByFurtherCut { existing_cut_entry_id }
+    }
+}
