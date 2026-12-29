@@ -26,9 +26,15 @@
 #define BP_QJS_STATUS_ERR_HANDLE      -1
 #define BP_QJS_STATUS_ERR_TOOBIG      -2
 
-#define BP_QJS_REQ_HOST_CALL   1
-#define BP_QJS_REQ_API_QUERY   2
-#define BP_QJS_REQ_DESCRIBE_NS 3
+#define BP_QJS_REQ_HOST_CALL     1
+#define BP_QJS_REQ_API_QUERY     2
+#define BP_QJS_REQ_DESCRIBE_NS   3
+#define BP_QJS_REQ_SEARCH_TOOLS  4
+#define BP_QJS_REQ_DESCRIBE_TOOL 5
+
+#define BP_QJS_SETTLE_JSON       0u
+#define BP_QJS_SETTLE_RAW_STRING 1u
+#define BP_QJS_SETTLE_UNDEFINED  2u
 
 typedef struct BpBuf {
     char *data;
@@ -53,6 +59,7 @@ typedef struct BpQjsSession {
     JSValue prelude_api;
     JSValue prelude_run;
     JSValue prelude_settle;
+    JSValue prelude_configure;
 
     bool deterministic;
     uint32_t seed;
@@ -66,13 +73,18 @@ typedef struct BpQjsSession {
     bool in_step;
 
     bool timed_out;
+    bool cancelled;
     bool oom;
     bool output_overflow;
     bool done;
     bool done_ok;
+    bool has_return_value;
+    uint64_t issued_count;
 
     BpBuf console_buf;
     size_t console_items;
+    BpBuf output_items_buf;
+    BpBuf store_writes_buf;
     BpBuf result_buf;
     BpBuf error_buf;
     BpBuf error_stack_buf;
@@ -175,6 +187,32 @@ static void bp_buf_set_cstr(BpBuf *b, const char *s) {
         return;
     }
     bp_buf_set(b, s, strlen(s));
+}
+
+static bool bp_buf_append_json_str(BpBuf *b, const char *src, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    if (!bp_buf_append(b, "\"", 1u)) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        switch (c) {
+            case '"':  if (!bp_buf_append(b, "\\\"", 2u)) return false; break;
+            case '\\': if (!bp_buf_append(b, "\\\\", 2u)) return false; break;
+            case '\b': if (!bp_buf_append(b, "\\b", 2u)) return false; break;
+            case '\f': if (!bp_buf_append(b, "\\f", 2u)) return false; break;
+            case '\n': if (!bp_buf_append(b, "\\n", 2u)) return false; break;
+            case '\r': if (!bp_buf_append(b, "\\r", 2u)) return false; break;
+            case '\t': if (!bp_buf_append(b, "\\t", 2u)) return false; break;
+            default:
+                if (c < 0x20u) {
+                    char esc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xFu], hex[c & 0xFu] };
+                    if (!bp_buf_append(b, esc, 6u)) return false;
+                } else {
+                    if (!bp_buf_append(b, (const char *)&c, 1u)) return false;
+                }
+                break;
+        }
+    }
+    return bp_buf_append(b, "\"", 1u);
 }
 
 static char *bp_dup_str(const char *s, size_t len) {
@@ -294,7 +332,7 @@ static int bp_qjs_interrupt_cb(JSContext *ctx, void *opaque) {
     (void)ctx;
     BpQjsSession *s = (BpQjsSession *)opaque;
     if (!s) return 0;
-    if (s->done || s->output_overflow) return 1;
+    if (s->done || s->output_overflow || s->cancelled) return 1;
     return bp_qjs_check_timeout(s) ? 1 : 0;
 }
 
@@ -312,13 +350,12 @@ static void bp_step_end(BpQjsSession *s) {
 }
 
 /* Native bridge functions passed exclusively to the frozen prelude */
-static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
+static JSValue bp_emit_text_item(JSContext *ctx, JSValueConst val, bool is_console) {
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
-    if (!s || argc < 1) return JS_UNDEFINED;
+    if (!s) return JS_UNDEFINED;
     if (s->done || s->output_overflow) return JS_UNDEFINED;
     size_t len = 0;
-    const char *txt = JS_ToCStringLen(ctx, &len, argv[0]);
+    const char *txt = JS_ToCStringLen(ctx, &len, val);
     if (!txt) return JS_EXCEPTION;
     if (s->console_items >= BP_QJS_MAX_CONSOLE_ITEMS) {
         JS_FreeCString(ctx, txt);
@@ -340,7 +377,51 @@ static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc
     if (sep > 0) bp_buf_append(&s->console_buf, "\n", 1u);
     bp_buf_append(&s->console_buf, txt, len);
     s->console_items++;
+
+    if (s->output_items_buf.len > 0) bp_buf_append(&s->output_items_buf, ",", 1u);
+    bp_buf_append(&s->output_items_buf, "{\"type\":\"text\",\"console\":", 25u);
+    bp_buf_append(&s->output_items_buf, is_console ? "true" : "false", is_console ? 4u : 5u);
+    bp_buf_append(&s->output_items_buf, ",\"text\":", 8u);
+    bp_buf_append_json_str(&s->output_items_buf, txt, len);
+    bp_buf_append(&s->output_items_buf, "}", 1u);
+
     JS_FreeCString(ctx, txt);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_UNDEFINED;
+    return bp_emit_text_item(ctx, argv[0], true);
+}
+
+static JSValue js_bridge_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_UNDEFINED;
+    return bp_emit_text_item(ctx, argv[0], false);
+}
+
+static JSValue js_bridge_image(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
+    if (!s || argc < 2) return JS_UNDEFINED;
+    if (s->done || s->output_overflow) return JS_UNDEFINED;
+    size_t dlen = 0, mlen = 0;
+    const char *data = JS_ToCStringLen(ctx, &dlen, argv[0]);
+    if (!data) return JS_EXCEPTION;
+    const char *mime = JS_ToCStringLen(ctx, &mlen, argv[1]);
+    if (!mime) {
+        JS_FreeCString(ctx, data);
+        return JS_EXCEPTION;
+    }
+    if (s->output_items_buf.len > 0) bp_buf_append(&s->output_items_buf, ",", 1u);
+    bp_buf_append(&s->output_items_buf, "{\"type\":\"image\",\"mimeType\":", 27u);
+    bp_buf_append_json_str(&s->output_items_buf, mime, mlen);
+    bp_buf_append(&s->output_items_buf, ",\"data\":", 8u);
+    bp_buf_append_json_str(&s->output_items_buf, data, dlen);
+    bp_buf_append(&s->output_items_buf, "}", 1u);
+    JS_FreeCString(ctx, mime);
+    JS_FreeCString(ctx, data);
     return JS_UNDEFINED;
 }
 
@@ -369,7 +450,9 @@ static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc
         return JS_EXCEPTION;
     }
 
-    bool ok = bp_req_push(s, kind, (uint64_t)call_id_i64, ns, ns_len, fn, fn_len, args, args_len);
+    uint64_t call_id = (uint64_t)call_id_i64;
+    if (call_id > s->issued_count) s->issued_count = call_id;
+    bool ok = bp_req_push(s, kind, call_id, ns, ns_len, fn, fn_len, args, args_len);
     JS_FreeCString(ctx, ns);
     JS_FreeCString(ctx, fn);
     JS_FreeCString(ctx, args);
@@ -411,6 +494,17 @@ static JSValue js_bridge_done(JSContext *ctx, JSValueConst this_val, int argc, J
             JS_FreeCString(ctx, st);
         }
     }
+    if (s->done_ok && argc >= 5 && !JS_IsUndefined(argv[4]) && !JS_IsNull(argv[4])) {
+        size_t wlen = 0;
+        const char *sw = JS_ToCStringLen(ctx, &wlen, argv[4]);
+        if (sw) {
+            bp_buf_set(&s->store_writes_buf, sw, wlen);
+            JS_FreeCString(ctx, sw);
+        }
+    }
+    if (s->done_ok && argc >= 6) {
+        s->has_return_value = (JS_ToBool(ctx, argv[5]) > 0);
+    }
     return JS_UNDEFINED;
 }
 
@@ -446,6 +540,10 @@ static const char *PRELUDE_JS =
 "  const ErrorCtor = Error;\n"
 "  const TypeErrorCtor = TypeError;\n"
 "  const pending = new Map();\n"
+"  const storeState = new Map();\n"
+"  const storeSet = new Map();\n"
+"  const storeDel = new Set();\n"
+"  let allToolsArr = Object.freeze([]);\n"
 "  let nextCallId = 1;\n"
 "  let finished = false;\n"
 "\n"
@@ -489,13 +587,62 @@ static const char *PRELUDE_JS =
 "      const j = stringify(v);\n"
 "      s = j === undefined ? String(v) : j;\n"
 "    }\n"
-"    bridge.console(s);\n"
+"    bridge.text(s);\n"
+"  }\n"
+"\n"
+"  const VALID_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);\n"
+"  function image(input) {\n"
+"    if (finished) return;\n"
+"    let data = '';\n"
+"    let mimeType = '';\n"
+"    if (typeof input === 'string') {\n"
+"      const m = /^data:([^;,]+);base64,([\\s\\S]+)$/.exec(input);\n"
+"      if (!m) throw new TypeErrorCtor('image() expects a base64 data URL or { type: \"image\", data, mimeType } block');\n"
+"      mimeType = m[1].toLowerCase();\n"
+"      data = m[2];\n"
+"    } else if (input && typeof input === 'object' && input.type === 'image' && typeof input.data === 'string' && typeof input.mimeType === 'string') {\n"
+"      mimeType = input.mimeType.toLowerCase();\n"
+"      data = input.data;\n"
+"    } else {\n"
+"      throw new TypeErrorCtor('image() expects a base64 data URL or { type: \"image\", data, mimeType } block');\n"
+"    }\n"
+"    if (!VALID_IMAGE_MIMES.has(mimeType)) {\n"
+"      throw new TypeErrorCtor('Unsupported image MIME type: ' + mimeType);\n"
+"    }\n"
+"    bridge.image(data, mimeType);\n"
+"  }\n"
+"\n"
+"  function load(key) {\n"
+"    if (typeof key !== 'string') throw new TypeErrorCtor('load(key) expects a string');\n"
+"    if (!storeState.has(key)) return undefined;\n"
+"    const raw = storeState.get(key);\n"
+"    return raw === undefined ? undefined : parse(raw);\n"
+"  }\n"
+"\n"
+"  function store(key, value) {\n"
+"    if (typeof key !== 'string') throw new TypeErrorCtor('store(key, value) expects a string');\n"
+"    if (value === undefined) {\n"
+"      storeState.delete(key);\n"
+"      storeSet.delete(key);\n"
+"      storeDel.add(key);\n"
+"      return;\n"
+"    }\n"
+"    const serialized = stringify(value);\n"
+"    if (serialized === undefined) {\n"
+"      storeState.delete(key);\n"
+"      storeSet.delete(key);\n"
+"      storeDel.add(key);\n"
+"      return;\n"
+"    }\n"
+"    storeState.set(key, serialized);\n"
+"    storeSet.set(key, serialized);\n"
+"    storeDel.delete(key);\n"
 "  }\n"
 "\n"
 "  function exit() {\n"
 "    if (finished) return;\n"
 "    finished = true;\n"
-"    bridge.done(true, 'null', false);\n"
+"    bridge.done(true, 'null', false, '', '', false);\n"
 "    throw new ErrorCtor('__codemode_exit__');\n"
 "  }\n"
 "\n"
@@ -509,7 +656,11 @@ static const char *PRELUDE_JS =
 "  Object.freeze(consoleObj);\n"
 "  Object.defineProperty(globalThis, 'console', { value: consoleObj, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'text', { value: text, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'image', { value: image, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'load', { value: load, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'store', { value: store, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'exit', { value: exit, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'ALL_TOOLS', { get: function () { return allToolsArr; }, enumerable: true, configurable: false });\n"
 "\n"
 "  function enqueueRequest(kind, ns, fnName, argsJson, parseJsonResult) {\n"
 "    return new Promise((resolve, reject) => {\n"
@@ -532,9 +683,18 @@ static const char *PRELUDE_JS =
 "    return enqueueRequest(1, namespace, fn, serialized, true);\n"
 "  }\n"
 "\n"
-"  function api(query) {\n"
+"  function api(query, opts) {\n"
 "    let q;\n"
-"    if (typeof query === 'string') q = query;\n"
+"    if (opts !== undefined && opts !== null) {\n"
+"      const payload = { target: typeof query === 'string' ? query : String(query) };\n"
+"      if (typeof opts === 'string') payload.query = opts;\n"
+"      else if (typeof opts === 'object') {\n"
+"        if (typeof opts.query === 'string') payload.query = opts.query;\n"
+"        if (typeof opts.namespace === 'string') payload.namespace = opts.namespace;\n"
+"        if (typeof opts.limit === 'number') payload.limit = opts.limit;\n"
+"      }\n"
+"      q = stringify(payload);\n"
+"    } else if (typeof query === 'string') q = query;\n"
 "    else if (query === undefined || query === null) q = '';\n"
 "    else {\n"
 "      try { q = stringify(query); } catch { q = String(query); }\n"
@@ -549,6 +709,22 @@ static const char *PRELUDE_JS =
 "    return enqueueRequest(3, ns, 'describeNamespace', '', true);\n"
 "  }\n"
 "\n"
+"  function searchTools(query, opts) {\n"
+"    const payload = { query: typeof query === 'string' ? query : String(query === undefined || query === null ? '' : query) };\n"
+"    if (opts && typeof opts === 'object') {\n"
+"      if (typeof opts.namespace === 'string') payload.namespace = opts.namespace;\n"
+"      if (typeof opts.limit === 'number') payload.limit = opts.limit;\n"
+"    }\n"
+"    return enqueueRequest(4, '', 'searchTools', stringify(payload), true);\n"
+"  }\n"
+"\n"
+"  function describeTool(name) {\n"
+"    if (typeof name !== 'string') {\n"
+"      return Promise.reject(new TypeErrorCtor('describeTool(name) expects a string'));\n"
+"    }\n"
+"    return enqueueRequest(5, name, 'describeTool', name, false);\n"
+"  }\n"
+"\n"
 "  const nsProxyCache = new Map();\n"
 "  const readOnlySet = function () { return false; };\n"
 "  const readOnlyDefine = function () { return false; };\n"
@@ -556,11 +732,19 @@ static const char *PRELUDE_JS =
 "  const readOnlyProto = function () { return null; };\n"
 "  function makeNamespaceProxy(ns) {\n"
 "    if (nsProxyCache.has(ns)) return nsProxyCache.get(ns);\n"
-"    const proxy = new Proxy(Object.create(null), {\n"
+"    const target = function (args) {\n"
+"      return hostCall('', ns, args === undefined ? '{}' : args);\n"
+"    };\n"
+"    const proxy = new Proxy(target, {\n"
+"      apply(_target, _thisArg, argList) {\n"
+"        const args = argList.length > 0 ? argList[0] : undefined;\n"
+"        return hostCall('', ns, args === undefined ? '{}' : args);\n"
+"      },\n"
 "      get(_target, prop) {\n"
 "        if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') return undefined;\n"
-"        return function (args) { return hostCall(ns, prop, args === undefined ? '{}' : args); };\n"
+"        return makeSubProxy(ns, prop);\n"
 "      },\n"
+"      has: readOnlySet,\n"
 "      set: readOnlySet,\n"
 "      defineProperty: readOnlyDefine,\n"
 "      deleteProperty: readOnlyDelete,\n"
@@ -569,11 +753,36 @@ static const char *PRELUDE_JS =
 "    nsProxyCache.set(ns, proxy);\n"
 "    return proxy;\n"
 "  }\n"
+"  function makeSubProxy(ns, prop) {\n"
+"    const key = ns + '\\0' + prop;\n"
+"    if (nsProxyCache.has(key)) return nsProxyCache.get(key);\n"
+"    const target = function (args) {\n"
+"      return hostCall(ns, prop, args === undefined ? '{}' : args);\n"
+"    };\n"
+"    const proxy = new Proxy(target, {\n"
+"      apply(_target, _thisArg, argList) {\n"
+"        const args = argList.length > 0 ? argList[0] : undefined;\n"
+"        return hostCall(ns, prop, args === undefined ? '{}' : args);\n"
+"      },\n"
+"      get(_target, sub) {\n"
+"        if (typeof sub !== 'string' || sub === 'then' || sub === 'toJSON') return undefined;\n"
+"        return makeSubProxy(ns + '__' + prop, sub);\n"
+"      },\n"
+"      has: readOnlySet,\n"
+"      set: readOnlySet,\n"
+"      defineProperty: readOnlyDefine,\n"
+"      deleteProperty: readOnlyDelete,\n"
+"      getPrototypeOf: readOnlyProto\n"
+"    });\n"
+"    nsProxyCache.set(key, proxy);\n"
+"    return proxy;\n"
+"  }\n"
 "  const toolsProxy = new Proxy(Object.create(null), {\n"
 "    get(_target, prop) {\n"
 "      if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') return undefined;\n"
 "      return makeNamespaceProxy(prop);\n"
 "    },\n"
+"    has: readOnlySet,\n"
 "    set: readOnlySet,\n"
 "    defineProperty: readOnlyDefine,\n"
 "    deleteProperty: readOnlyDelete,\n"
@@ -583,6 +792,8 @@ static const char *PRELUDE_JS =
 "  Object.defineProperty(globalThis, 'hostCall', { value: hostCall, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'api', { value: api, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'describeNamespace', { value: describeNamespace, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'searchTools', { value: searchTools, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'describeTool', { value: describeTool, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'tools', { value: toolsProxy, writable: false, enumerable: true, configurable: false });\n"
 "\n"
 "  // Lockdown built-in intrinsics with override-mistake-safe accessors.\n"
@@ -664,13 +875,14 @@ static const char *PRELUDE_JS =
 "    } catch {\n"
 "      msg = 'Script threw an undescribable error';\n"
 "    }\n"
-"    bridge.done(false, msg, isOom, stack);\n"
+"    bridge.done(false, msg, isOom, stack, '', false);\n"
 "  }\n"
 "\n"
 "  function reportSuccess(value) {\n"
 "    if (finished) return;\n"
 "    finished = true;\n"
 "    let json = 'null';\n"
+"    const hasReturn = (value !== undefined);\n"
 "    try {\n"
 "      if (value !== undefined) {\n"
 "        const s = stringify(value);\n"
@@ -681,10 +893,43 @@ static const char *PRELUDE_JS =
 "      reportError(e);\n"
 "      return;\n"
 "    }\n"
-"    bridge.done(true, json, false);\n"
+"    let writesJson = '';\n"
+"    if (storeSet.size > 0 || storeDel.size > 0) {\n"
+"      const setObj = Object.create(null);\n"
+"      for (const [k, v] of storeSet.entries()) { setObj[k] = parse(v); }\n"
+"      writesJson = stringify({ set: setObj, delete: Array.from(storeDel) });\n"
+"    }\n"
+"    bridge.done(true, json, false, '', writesJson, hasReturn);\n"
 "  }\n"
 "\n"
 "  return {\n"
+"    configure(storeJson, allToolsJson) {\n"
+"      storeState.clear();\n"
+"      storeSet.clear();\n"
+"      storeDel.clear();\n"
+"      if (typeof storeJson === 'string' && storeJson !== '') {\n"
+"        try {\n"
+"          const obj = parse(storeJson);\n"
+"          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {\n"
+"            for (const k of Object.keys(obj)) {\n"
+"              const s = stringify(obj[k]);\n"
+"              if (s !== undefined) storeState.set(k, s);\n"
+"            }\n"
+"          }\n"
+"        } catch {}\n"
+"      }\n"
+"      if (typeof allToolsJson === 'string' && allToolsJson !== '') {\n"
+"        try {\n"
+"          const arr = parse(allToolsJson);\n"
+"          if (Array.isArray(arr)) {\n"
+"            for (const item of arr) {\n"
+"              if (item && typeof item === 'object') Object.freeze(item);\n"
+"            }\n"
+"            allToolsArr = Object.freeze(arr);\n"
+"          }\n"
+"        } catch {}\n"
+"      }\n"
+"    },\n"
 "    run(fn) {\n"
 "      let p;\n"
 "      try {\n"
@@ -695,15 +940,23 @@ static const char *PRELUDE_JS =
 "      }\n"
 "      promiseThen.call(p, reportSuccess, reportError);\n"
 "    },\n"
-"    settle(callId, ok, payload) {\n"
+"    settle(callId, ok, mode, payload, errStruct) {\n"
 "      const entry = pending.get(callId);\n"
 "      if (!entry) return;\n"
 "      pending.delete(callId);\n"
 "      if (!ok) {\n"
-"        entry.reject(new ErrorCtor(payload || 'Host call failed'));\n"
+"        const err = new ErrorCtor(payload || 'Host call failed');\n"
+"        if (typeof errStruct === 'string' && errStruct !== '') {\n"
+"          try { err.structuredOutput = parse(errStruct); } catch { err.structuredOutput = errStruct; }\n"
+"        }\n"
+"        entry.reject(err);\n"
 "        return;\n"
 "      }\n"
-"      if (!entry.parseJsonResult) {\n"
+"      if (mode === 2) {\n"
+"        entry.resolve(undefined);\n"
+"        return;\n"
+"      }\n"
+"      if (mode === 1 || !entry.parseJsonResult) {\n"
 "        entry.resolve(payload);\n"
 "        return;\n"
 "      }\n"
@@ -749,6 +1002,10 @@ static void bp_set_filtered_stack(BpBuf *dst, const char *raw) {
 }
 
 static int32_t bp_classify_exception(BpQjsSession *s) {
+    if (s->cancelled) {
+        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "Script aborted");
+        return BP_QJS_STATUS_EXCEPTION;
+    }
     if (s->output_overflow) {
         if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
         return BP_QJS_STATUS_EXCEPTION;
@@ -818,6 +1075,10 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
             return BP_QJS_STATUS_TIMEOUT;
         }
     }
+    if (s->cancelled) {
+        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "Script aborted");
+        return BP_QJS_STATUS_EXCEPTION;
+    }
     if (s->output_overflow) {
         if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
         return BP_QJS_STATUS_EXCEPTION;
@@ -846,6 +1107,7 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
 static void bp_session_free_internal(BpQjsSession *s) {
     if (!s) return;
     if (s->ctx) {
+        if (!JS_IsUndefined(s->prelude_configure)) JS_FreeValue(s->ctx, s->prelude_configure);
         if (!JS_IsUndefined(s->prelude_run)) JS_FreeValue(s->ctx, s->prelude_run);
         if (!JS_IsUndefined(s->prelude_settle)) JS_FreeValue(s->ctx, s->prelude_settle);
         if (!JS_IsUndefined(s->prelude_api)) JS_FreeValue(s->ctx, s->prelude_api);
@@ -863,6 +1125,8 @@ static void bp_session_free_internal(BpQjsSession *s) {
         free(s->reqs);
     }
     bp_buf_free(&s->console_buf);
+    bp_buf_free(&s->output_items_buf);
+    bp_buf_free(&s->store_writes_buf);
     bp_buf_free(&s->result_buf);
     bp_buf_free(&s->error_buf);
     bp_buf_free(&s->error_stack_buf);
@@ -877,6 +1141,7 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     s->prelude_api = JS_UNDEFINED;
     s->prelude_run = JS_UNDEFINED;
     s->prelude_settle = JS_UNDEFINED;
+    s->prelude_configure = JS_UNDEFINED;
     s->deterministic = (deterministic != 0u);
     s->seed = seed;
     s->prng_state = seed ^ 0x9E3779B9u;
@@ -938,8 +1203,10 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
         return 0;
     }
     JS_SetPropertyStr(s->ctx, bridge, "console", JS_NewCFunction(s->ctx, js_bridge_console, "console", 1));
+    JS_SetPropertyStr(s->ctx, bridge, "text", JS_NewCFunction(s->ctx, js_bridge_text, "text", 1));
+    JS_SetPropertyStr(s->ctx, bridge, "image", JS_NewCFunction(s->ctx, js_bridge_image, "image", 2));
     JS_SetPropertyStr(s->ctx, bridge, "request", JS_NewCFunction(s->ctx, js_bridge_request, "request", 5));
-    JS_SetPropertyStr(s->ctx, bridge, "done", JS_NewCFunction(s->ctx, js_bridge_done, "done", 3));
+    JS_SetPropertyStr(s->ctx, bridge, "done", JS_NewCFunction(s->ctx, js_bridge_done, "done", 6));
     JS_SetPropertyStr(s->ctx, bridge, "virtualNow", JS_NewCFunction(s->ctx, js_bridge_virtual_now, "virtualNow", 0));
     JS_SetPropertyStr(s->ctx, bridge, "virtualElapsed", JS_NewCFunction(s->ctx, js_bridge_virtual_elapsed, "virtualElapsed", 0));
 
@@ -968,7 +1235,10 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     s->prelude_api = api;
     s->prelude_run = JS_GetPropertyStr(s->ctx, api, "run");
     s->prelude_settle = JS_GetPropertyStr(s->ctx, api, "settle");
-    if (!JS_IsFunction(s->ctx, s->prelude_run) || !JS_IsFunction(s->ctx, s->prelude_settle)) {
+    s->prelude_configure = JS_GetPropertyStr(s->ctx, api, "configure");
+    if (!JS_IsFunction(s->ctx, s->prelude_run) ||
+        !JS_IsFunction(s->ctx, s->prelude_settle) ||
+        !JS_IsFunction(s->ctx, s->prelude_configure)) {
         bp_session_free_internal(s);
         return 0;
     }
@@ -1093,8 +1363,28 @@ int32_t bp_qjs_pop_pending(uint64_t h, uint8_t *ns_out, uint64_t ns_cap,
     return 1;
 }
 
-int32_t bp_qjs_settle(uint64_t h, uint64_t call_id, uint32_t ok,
-                      const uint8_t *payload, uint64_t payload_len, int64_t virtual_time_ms) {
+int32_t bp_qjs_configure_durable(uint64_t h,
+                                 const uint8_t *store_json, uint64_t store_len,
+                                 const uint8_t *all_tools_json, uint64_t all_tools_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    JSValue args[2];
+    args[0] = JS_NewStringLen(s->ctx, store_json ? (const char *)store_json : "", (size_t)store_len);
+    args[1] = JS_NewStringLen(s->ctx, all_tools_json ? (const char *)all_tools_json : "", (size_t)all_tools_len);
+    JSValue ret = JS_Call(s->ctx, s->prelude_configure, s->prelude_api, 2, args);
+    JS_FreeValue(s->ctx, args[1]);
+    JS_FreeValue(s->ctx, args[0]);
+    if (JS_IsException(ret)) {
+        return bp_classify_exception(s);
+    }
+    JS_FreeValue(s->ctx, ret);
+    return BP_QJS_STATUS_OK;
+}
+
+int32_t bp_qjs_settle_ex(uint64_t h, uint64_t call_id, uint32_t ok, uint32_t mode,
+                         const uint8_t *payload, uint64_t payload_len,
+                         const uint8_t *err_struct, uint64_t err_struct_len,
+                         int64_t virtual_time_ms) {
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
 
@@ -1106,22 +1396,21 @@ int32_t bp_qjs_settle(uint64_t h, uint64_t call_id, uint32_t ok,
     JS_UpdateStackTop(s->rt);
     bp_step_begin(s);
 
-    JSValue args[3];
+    JSValue args[5];
     args[0] = JS_NewInt64(s->ctx, (int64_t)call_id);
     args[1] = JS_NewBool(s->ctx, ok != 0u);
-    args[2] = JS_NewStringLen(s->ctx, payload ? (const char *)payload : "", (size_t)payload_len);
-    if (JS_IsException(args[2])) {
-        JS_FreeValue(s->ctx, args[0]);
-        JS_FreeValue(s->ctx, args[1]);
+    args[2] = JS_NewUint32(s->ctx, mode);
+    args[3] = JS_NewStringLen(s->ctx, payload ? (const char *)payload : "", (size_t)payload_len);
+    args[4] = JS_NewStringLen(s->ctx, err_struct ? (const char *)err_struct : "", (size_t)err_struct_len);
+    if (JS_IsException(args[3]) || JS_IsException(args[4])) {
+        for (int i = 0; i < 5; i++) JS_FreeValue(s->ctx, args[i]);
         int32_t st = bp_classify_exception(s);
         bp_step_end(s);
         return st;
     }
 
-    JSValue ret = JS_Call(s->ctx, s->prelude_settle, s->prelude_api, 3, args);
-    JS_FreeValue(s->ctx, args[2]);
-    JS_FreeValue(s->ctx, args[1]);
-    JS_FreeValue(s->ctx, args[0]);
+    JSValue ret = JS_Call(s->ctx, s->prelude_settle, s->prelude_api, 5, args);
+    for (int i = 0; i < 5; i++) JS_FreeValue(s->ctx, args[i]);
 
     if (JS_IsException(ret)) {
         int32_t st = bp_classify_exception(s);
@@ -1135,12 +1424,58 @@ int32_t bp_qjs_settle(uint64_t h, uint64_t call_id, uint32_t ok,
     return st;
 }
 
+int32_t bp_qjs_settle(uint64_t h, uint64_t call_id, uint32_t ok,
+                      const uint8_t *payload, uint64_t payload_len, int64_t virtual_time_ms) {
+    return bp_qjs_settle_ex(h, call_id, ok, BP_QJS_SETTLE_JSON, payload, payload_len, NULL, 0, virtual_time_ms);
+}
+
+int32_t bp_qjs_cancel(uint64_t h) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    s->cancelled = true;
+    return BP_QJS_STATUS_OK;
+}
+
 static int32_t bp_copy_buf(const BpBuf *src, uint8_t *out, uint64_t cap, uint64_t *out_len) {
     if (out_len) *out_len = (uint64_t)src->len;
     if (src->len == 0) return BP_QJS_STATUS_OK;
     if (!out || (uint64_t)src->len > cap) return BP_QJS_STATUS_ERR_TOOBIG;
     memcpy(out, src->data, src->len);
     return BP_QJS_STATUS_OK;
+}
+
+static int32_t bp_copy_json_array_buf(const BpBuf *src, uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    uint64_t need = (uint64_t)src->len + 2u;
+    if (out_len) *out_len = need;
+    if (!out || need > cap) return BP_QJS_STATUS_ERR_TOOBIG;
+    out[0] = '[';
+    if (src->len > 0) memcpy(out + 1u, src->data, src->len);
+    out[1u + src->len] = ']';
+    return BP_QJS_STATUS_OK;
+}
+
+int32_t bp_qjs_get_output_items(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    return bp_copy_json_array_buf(&s->output_items_buf, out, cap, out_len);
+}
+
+int32_t bp_qjs_get_store_writes(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    return bp_copy_buf(&s->store_writes_buf, out, cap, out_len);
+}
+
+int32_t bp_qjs_has_return(uint64_t h) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return 0;
+    return s->has_return_value ? 1 : 0;
+}
+
+uint64_t bp_qjs_issued_count(uint64_t h) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return 0;
+    return s->issued_count;
 }
 
 int32_t bp_qjs_get_result(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {

@@ -1128,3 +1128,321 @@ pub fn OrderedThingCollection.compute_managed_things_list(
         role
     )
 }
+
+// ============================================================================
+// Wave 5 round 4 parity additions (`list-objects.test.ts`):
+// - `compute_private_preview` (stops inherited roles, group row here keeps members)
+// - `compute_link_people_preview` (includes group-joined members, respects roles elsewhere)
+// - `compute_party_inherited_role` (what party has without its own row, naming deciding ancestor/thing)
+// - `compute_person_roles_for_owner` (owner-only, excludes cut/removed workspace subtrees)
+// - `filter_available_links` (omits links whose thing is no longer available at workspace)
+// - `ShareListCache` (incremental setter/person/group rename patching by key without full recompute)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct LinkPersonPreview {
+    pub person_id: str
+    pub will_remove: bool
+    pub via_group: bool
+}
+
+@derive(Eq, Show)
+pub struct InheritedRoleInfo {
+    pub role: RoamRole
+    pub from_id: Option<str>
+    pub from_group_id: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct PersonRoleSummary {
+    pub at_id: str
+    pub role: RoamRole
+}
+
+/// Computes which parties `setPrivate(workspace_id, true)` would stop coming in:
+/// - Parties holding a role strictly above `workspace_id` with rank < `Owner`.
+/// - Excludes parties who have their own row at `workspace_id` OR belong to a group with a row at `workspace_id`.
+/// - Excludes machine owners (never stopped by Private).
+pub fn compute_private_preview(
+    db: marrow.cyto_sqlite.Db,
+    places: [Place],
+    workspace_id: str
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let path = place_ancestor_path(places, workspace_id)
+    let persons = list_invite_persons(db)?
+    let local_rows = list_invite_role_rows_at(db, workspace_id)?
+    let local_parties: Vec<str> = []
+    let local_groups: Vec<str> = []
+    for i in 0..local_rows.len() {
+        let pk = local_rows[i].party_key
+        if !local_parties.contains(pk) { local_parties.push(pk.clone()) }
+        if pk.starts_with("group/") {
+            let gid = pk[6..pk.len()].clone()
+            if !local_groups.contains(gid) { local_groups.push(gid) }
+        }
+    }
+
+    let stopped: Vec<str> = []
+    for i in 0..path.len() {
+        let anc = path[i]
+        if anc == workspace_id { break }
+        let rs = list_invite_role_rows_at(db, anc)?
+        for j in 0..rs.len() {
+            let r = rs[j]
+            if r.role == .None || r.role == .Owner { continue }
+            if local_parties.contains(r.party_key) { continue }
+            if r.party_key.starts_with("person/") {
+                let pid = r.party_key[7..r.party_key.len()].clone()
+                let is_owner = for k in 0..persons.len() {
+                    if persons[k].person_id == pid { break persons[k].is_owner }
+                } else {
+                    false
+                }
+                if is_owner { continue }
+                let ms = list_person_memberships(db, pid)?
+                let kept_by_group = for m in 0..ms.len() {
+                    if local_groups.contains(ms[m].group_id) { break true }
+                } else {
+                    false
+                }
+                if kept_by_group { continue }
+            }
+            if !stopped.contains(r.party_key) {
+                stopped.push(r.party_key.clone())
+            }
+        }
+    }
+    stopped
+}
+
+/// Computes what a party would have at `workspace_id` (optionally on `thing_id`) without
+/// its own direct row, returning the deciding ancestor/thing ID and group ID (if via group).
+pub fn compute_party_inherited_role(
+    db: marrow.cyto_sqlite.Db,
+    places: [Place],
+    workspace_id: str,
+    thing_id: Option<str>,
+    party_key: str
+) -> InheritedRoleInfo
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let member_groups: Vec<str> = []
+    if party_key.starts_with("person/") {
+        let pid = party_key[7..party_key.len()].clone()
+        let ms = list_person_memberships(db, pid)?
+        for i in 0..ms.len() {
+            member_groups.push("group/${ms[i].group_id}")
+        }
+    }
+    let path = place_ancestor_path(places, workspace_id)
+    let best_role: RoamRole = .None
+    let best_from: Option<str> = .None
+    let best_group: Option<str> = .None
+
+    for i in 0..path.len() {
+        let pid = path[i]
+        let rs = list_invite_role_rows_at(db, pid)?
+        for j in 0..rs.len() {
+            let r = rs[j]
+            // Skip the party's own direct row at the target workspace (only when not asking about a thing).
+            if thing_id.is_none() && pid == workspace_id && r.party_key == party_key { continue }
+            if r.party_key == party_key || member_groups.contains(r.party_key) {
+                if r.role.rank() > best_role.rank() {
+                    best_role = r.role
+                    best_from = .Some(pid.clone())
+                    best_group = if r.party_key.starts_with("group/") {
+                        .Some(r.party_key[6..r.party_key.len()].clone())
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+    }
+
+    if thing_id is .Some(tid) {
+        let rs = list_invite_role_rows_at(db, tid)?
+        for j in 0..rs.len() {
+            let r = rs[j]
+            if r.party_key == party_key { continue }
+            if member_groups.contains(r.party_key) && r.role.rank() >= best_role.rank() {
+                best_role = r.role
+                best_from = .Some(tid.clone())
+                best_group = .Some(r.party_key[6..r.party_key.len()].clone())
+            }
+        }
+    }
+
+    InheritedRoleInfo { role: best_role, from_id: best_from, from_group_id: best_group }
+}
+
+/// Lists all role rows held by `person_id` across live (non-removed, non-archived) workspaces.
+/// Refuses non-owner callers (`Forbidden`).
+pub fn compute_person_roles_for_owner(
+    db: marrow.cyto_sqlite.Db,
+    places: [Place],
+    caller_is_owner: bool,
+    person_id: str
+) -> Vec<PersonRoleSummary>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if !caller_is_owner {
+        fail .Forbidden { reason: "only an owner may list another person's roles" }
+    }
+    let pk = "person/$person_id"
+    let out: Vec<PersonRoleSummary> = []
+    for i in 0..places.len() {
+        let p = places[i]
+        if p.status == .Archived { continue }
+        let rs = list_invite_role_rows_at(db, p.id)?
+        for j in 0..rs.len() {
+            if rs[j].party_key == pk {
+                out.push(PersonRoleSummary { at_id: p.id.clone(), role: rs[j].role })
+            }
+        }
+    }
+    out
+}
+
+/// Filters `linked_thing_ids` down to those currently live and available at `workspace_id`
+/// (re-including them automatically once unarchived or moved back).
+pub fn filter_available_links(
+    col: OrderedThingCollection,
+    places: [Place],
+    workspace_id: str,
+    linked_thing_ids: [str]
+) -> Vec<str> {
+    let path = place_ancestor_path(places, workspace_id)
+    let out: Vec<str> = []
+    for i in 0..linked_thing_ids.len() {
+        let tid = linked_thing_ids[i]
+        for j in 0..col.items.len() {
+            let t = col.items[j]
+            if t.id == tid && t.state == .Active && path.contains(t.meta.place_id) {
+                if !is_hidden_at(col, workspace_id, tid) {
+                    out.push(tid.clone())
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Incremental Share-list cache patching setter/person/group renames by key
+/// without recomputing the entire list (`full_recomputes` stays flat on renames!).
+pub struct ShareListCache {
+    pub rows: Vec<ShareListRow>
+    pub full_recomputes: u64
+    pub key_patches: u64
+    priv setter_names: Vec<(str, str)>
+}
+
+pub fn ShareListCache.new(initial: Vec<ShareListRow>) -> ShareListCache {
+    let copied: Vec<ShareListRow> = []
+    for i in 0..initial.len() {
+        let r = initial[i]
+        copied.push(ShareListRow {
+            party_key: r.party_key.clone(),
+            display_name: r.display_name.clone(),
+            role: r.role,
+            at_id: r.at_id.clone(),
+            source_key: r.source_key.clone(),
+            by_key: r.by_key.clone(),
+            via_invite_id: match r.via_invite_id { .Some(v) => .Some(v.clone()), .None => .None },
+            is_owner_pi_row: r.is_owner_pi_row,
+            is_own_row: r.is_own_row,
+            inherited_role: r.inherited_role,
+            name_hidden: r.name_hidden,
+        })
+    }
+    ShareListCache {
+        rows: move copied,
+        full_recomputes: 1u64,
+        key_patches: 0u64,
+        setter_names: [],
+    }
+}
+
+/// Patches a renamed party (`person/<id>` or `group/<id>`) in-place by key (0 full recomputes).
+pub fn ShareListCache.patch_party_rename(
+    mut cache: ShareListCache,
+    party_key: str,
+    new_name: str
+) -> u64 {
+    let patched = 0u64
+    for i in 0..cache.rows.len() {
+        if cache.rows[i].party_key == party_key {
+            cache.rows[i].display_name = new_name.clone()
+            patched += 1u64
+        }
+    }
+    cache.key_patches += patched
+    patched
+}
+
+/// Patches a renamed setter key into every row referencing that setter (0 full recomputes).
+pub fn ShareListCache.patch_setter_rename(
+    mut cache: ShareListCache,
+    setter_key: str,
+    new_label: str
+) -> u64 {
+    let saved = for i in 0..cache.setter_names.len() {
+        let (k, _) = cache.setter_names[i]
+        if k == setter_key {
+            cache.setter_names[i] = (setter_key.clone(), new_label.clone())
+            break true
+        }
+    } else {
+        false
+    }
+    if !saved {
+        cache.setter_names.push((setter_key.clone(), new_label.clone()))
+    }
+    let patched = 0u64
+    for i in 0..cache.rows.len() {
+        if cache.rows[i].by_key == setter_key {
+            patched += 1u64
+        }
+    }
+    cache.key_patches += patched
+    patched
+}
+
+pub fn ShareListCache.setter_label(cache: ShareListCache, setter_key: str) -> Option<str> {
+    for i in 0..cache.setter_names.len() {
+        let (k, lbl) = cache.setter_names[i]
+        if k == setter_key { return .Some(lbl.clone()) }
+    }
+    .None
+}
+
+/// Re-rows an agent entry when caller presence in `session_id` changes (unmasked with `display_name`
+/// when present; masked when absent). Unrelated commits touch zero rows.
+pub fn ShareListCache.on_agent_presence_change(
+    mut cache: ShareListCache,
+    session_id: str,
+    viewer_present: bool,
+    display_name: str
+) -> u64 {
+    let akey = "agent/$session_id"
+    let changed = 0u64
+    for i in 0..cache.rows.len() {
+        if cache.rows[i].party_key == akey {
+            let next_hidden = !viewer_present
+            let next_name = if viewer_present { display_name.clone() } else { "Agent (hidden)" }
+            if cache.rows[i].name_hidden != next_hidden || cache.rows[i].display_name != next_name {
+                cache.rows[i].name_hidden = next_hidden
+                cache.rows[i].display_name = next_name
+                changed += 1u64
+            }
+        }
+    }
+    cache.key_patches += changed
+    changed
+}

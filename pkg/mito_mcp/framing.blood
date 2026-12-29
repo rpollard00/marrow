@@ -1,0 +1,1140 @@
+/// Framing, pipe lifecycle, config validation, result schema rewriting, model content conversion,
+/// output limiting, and server log / connection policy helpers for `marrow.mito_mcp`.
+namespace marrow.mito_mcp
+
+// ============================================================================
+// 1. Streaming JSON-RPC Line Reader (`lines.test.ts`)
+// ============================================================================
+
+pub struct JsonRpcLineReader {
+    pub max_message_bytes: u64 = MAX_STDIO_MESSAGE_BYTES
+    pub pending: std.bytes.Bytes
+    pub dropping_oversized: bool = false
+    pub messages: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+pub fn JsonRpcLineReader.new(max_message_bytes: u64 = MAX_STDIO_MESSAGE_BYTES) -> JsonRpcLineReader {
+    let limit = if max_message_bytes > 0u64 { max_message_bytes } else { MAX_STDIO_MESSAGE_BYTES }
+    JsonRpcLineReader {
+        max_message_bytes: limit,
+        pending: std.bytes.Bytes.new(),
+        dropping_oversized: false,
+        messages: [],
+        errors: [],
+    }
+}
+
+priv fn is_valid_jsonrpc_2_message(line: str) -> bool {
+    let clean = strip_utf8_bom(line)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return false }
+    if j_fstr(cur, "jsonrpc") != .Some("2.0") { return false }
+    // Valid JSON-RPC 2.0 message must have either method (request/notification) or result/error (response).
+    if j_fstr(cur, "method") is .Some(m) && !m.is_empty() {
+        return true
+    }
+    if j_field(cur, "result").is_some() || j_field(cur, "error").is_some() {
+        return true
+    }
+    false
+}
+
+priv fn reader_emit_line(mut r: JsonRpcLineReader, raw_bytes: [u8]) -> () {
+    let end = if raw_bytes.len() > 0u64 && raw_bytes[raw_bytes.len() - 1u64] == '\r' {
+        raw_bytes.len() - 1u64
+    } else {
+        raw_bytes.len()
+    }
+    if end == 0u64 { return }
+    let text = match try std.text.from_utf8_slice(raw_bytes[0u64..end]) {
+        .Ok(s) => s
+        .Err(_) => {
+            r.errors.push("Invalid UTF-8 in MCP stdio message")
+            return
+        }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    if !is_valid_jsonrpc_2_message(trimmed) {
+        r.errors.push("Invalid MCP JSON-RPC message: $trimmed")
+        return
+    }
+    r.messages.push(trimmed.clone())
+}
+
+/// Feeds an arbitrary byte chunk into the streaming line reader.
+/// Handles multi-byte UTF-8 split at any offset, CRLF, blank lines, invalid JSON,
+/// and drops oversized messages (complete or unterminated) while continuing to read.
+pub fn JsonRpcLineReader.feed(mut r: JsonRpcLineReader, chunk: [u8]) -> () {
+    let i: u64 = 0u64
+    let n = chunk.len()
+    while i < n {
+        if r.dropping_oversized {
+            let found = find_byte(chunk[i..n], '\n')
+            match found {
+                .Some(rel) => {
+                    r.dropping_oversized = false
+                    i = i + rel + 1u64
+                }
+                .None => {
+                    return
+                }
+            }
+            continue
+        }
+        let found = find_byte(chunk[i..n], '\n')
+        match found {
+            .Some(rel) => {
+                let seg_end = i + rel
+                let seg = chunk[i..seg_end]
+                if r.pending.len() + seg.len() > r.max_message_bytes {
+                    r.errors.push("MCP stdio message exceeds ${r.max_message_bytes} bytes")
+                    r.pending.clear()
+                } else if r.pending.is_empty() {
+                    reader_emit_line(mut r, seg)
+                } else {
+                    r.pending.push_bytes(seg)
+                    reader_emit_line(mut r, r.pending.view_of())
+                    r.pending.clear()
+                }
+                i = seg_end + 1u64
+            }
+            .None => {
+                let seg = chunk[i..n]
+                if r.pending.len() + seg.len() > r.max_message_bytes {
+                    r.errors.push("MCP stdio message exceeds ${r.max_message_bytes} bytes")
+                    r.pending.clear()
+                    r.dropping_oversized = true
+                } else {
+                    r.pending.push_bytes(seg)
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Feeds a UTF-8 string chunk into the streaming line reader.
+pub fn JsonRpcLineReader.feed_str(mut r: JsonRpcLineReader, text: str) -> () {
+    r.feed(std.bytes.of_str(text).view_of())
+}
+
+/// Signals EOF; reports an incomplete trailing message if any non-empty bytes remain.
+pub fn JsonRpcLineReader.end(mut r: JsonRpcLineReader) -> () {
+    if r.dropping_oversized {
+        r.dropping_oversized = false
+        r.pending.clear()
+        return
+    }
+    if r.pending.len() > 0u64 {
+        let rem = (try std.text.from_utf8_slice(r.pending.view_of())).ok() ?? ""
+        r.pending.clear()
+        if !rem.trim().is_empty() {
+            r.errors.push("MCP stdio server closed with an incomplete JSON-RPC message")
+        }
+    }
+}
+
+// ============================================================================
+// 2. Bounded Stderr Tail Buffer & PipeTransport Lifecycle (`pipe.test.ts`)
+// ============================================================================
+
+pub struct StderrTailBuffer {
+    pub max_bytes: u64 = 16_384u64
+    pub buf: std.bytes.Bytes
+    pub chunks: Vec<str> = []
+}
+
+pub fn StderrTailBuffer.new(max_bytes: u64 = 16_384u64) -> StderrTailBuffer {
+    StderrTailBuffer {
+        max_bytes,
+        buf: std.bytes.Bytes.new(),
+        chunks: [],
+    }
+}
+
+pub fn StderrTailBuffer.push(mut s: StderrTailBuffer, chunk: str) -> () {
+    s.chunks.push(chunk.clone())
+    if s.max_bytes == 0u64 {
+        s.buf.clear()
+        return
+    }
+    let cb = std.bytes.of_str(chunk)
+    s.buf.push_bytes(cb.view_of())
+    if s.buf.len() > s.max_bytes {
+        let drop_n = s.buf.len() - s.max_bytes
+        let next = std.bytes.Bytes.with_capacity(s.max_bytes)
+        let view = s.buf.view_of()
+        next.push_bytes(view[drop_n..view.len()])
+        s.buf = next
+    }
+}
+
+pub fn StderrTailBuffer.text(s: StderrTailBuffer) -> str {
+    (try std.text.from_utf8_slice(s.buf.view_of())).ok() ?? ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpConnectionState {
+    Connecting
+    Connected
+    Disconnected
+    NeedsAuth
+    Failed
+    Closed
+}
+
+pub struct PipeTransportModel {
+    pub reader: JsonRpcLineReader
+    pub stderr: StderrTailBuffer
+    pub close_timeout_ms: u64 = 1_000u64
+    pub started: bool = false
+    pub start_failed: bool = false
+    pub closing: bool = false
+    pub closed: bool = false
+    pub stdin_closed: bool = false
+    pub killed: bool = false
+    pub exited: bool = false
+    pub close_events: u64 = 0u64
+    pub calls: Vec<str> = []
+    pub written: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+pub fn PipeTransportModel.new(
+    max_message_bytes: u64 = MAX_STDIO_MESSAGE_BYTES,
+    max_stderr_bytes: u64 = 16_384u64,
+    close_timeout_ms: u64 = 1_000u64
+) -> PipeTransportModel {
+    PipeTransportModel {
+        reader: JsonRpcLineReader.new(max_message_bytes),
+        stderr: StderrTailBuffer.new(max_stderr_bytes),
+        close_timeout_ms,
+    }
+}
+
+pub fn PipeTransportModel.on_stdout(mut p: PipeTransportModel, chunk: str) -> () {
+    p.reader.feed_str(chunk)
+    while !p.reader.errors.is_empty() {
+        let e = p.reader.errors[0].clone()
+        let rest: Vec<str> = []
+        for idx in 1..p.reader.errors.len() {
+            rest.push(p.reader.errors[idx].clone())
+        }
+        p.reader.errors = rest
+        p.errors.push(e)
+    }
+}
+
+pub fn PipeTransportModel.on_stderr(mut p: PipeTransportModel, chunk: str) -> () {
+    p.stderr.push(chunk)
+}
+
+pub fn PipeTransportModel.finish_start(mut p: PipeTransportModel) -> () fails { McpError } {
+    if p.closing || p.closed {
+        // Kill a program that finished starting after close().
+        p.killed = true
+        p.calls.push("close")
+        p.exited = true
+        fail .Transport { detail: "MCP connection closed" }
+    }
+    p.started = true
+}
+
+pub fn PipeTransportModel.fail_start(mut p: PipeTransportModel, detail: str) -> () fails { McpError } {
+    p.start_failed = true
+    p.closed = true
+    fail .SpawnFailed { detail: detail.clone() }
+}
+
+pub fn PipeTransportModel.send(mut p: PipeTransportModel, json_message: str) -> () fails { McpError } {
+    if p.closing || p.closed || p.exited || !p.started {
+        fail .Transport { detail: "MCP connection closed" }
+    }
+    p.written.push("$json_message\n")
+}
+
+priv fn pipe_notify_closed_once(mut p: PipeTransportModel) -> () {
+    if !p.closed {
+        p.closed = true
+        p.close_events = p.close_events + 1u64
+    }
+}
+
+pub fn PipeTransportModel.on_exit(mut p: PipeTransportModel, failure_detail: Option<str> = .None) -> () {
+    if p.exited { return }
+    p.exited = true
+    p.reader.end()
+    for e in p.reader.errors {
+        p.errors.push(e.clone())
+    }
+    p.reader.errors.clear()
+    if !p.closing && !p.killed {
+        if failure_detail is .Some(det) && !det.is_empty() {
+            p.errors.push(det.clone())
+        }
+    }
+    pipe_notify_closed_once(mut p)
+}
+
+/// Begins graceful close (`closeStdin`). Idempotent when called twice.
+pub fn PipeTransportModel.begin_close(mut p: PipeTransportModel) -> () {
+    if p.closing || p.closed { return }
+    p.closing = true
+    if p.started && !p.stdin_closed {
+        p.stdin_closed = true
+        p.calls.push("closeStdin")
+    }
+    if p.exited || !p.started {
+        pipe_notify_closed_once(mut p)
+    }
+}
+
+/// Advances the close deadline timer by `elapsed_ms`; escalates to `close` (kill) only at/after `close_timeout_ms`.
+pub fn PipeTransportModel.advance_close_timer(mut p: PipeTransportModel, elapsed_ms: u64) -> () {
+    if !p.closing || p.closed || p.exited { return }
+    if elapsed_ms >= p.close_timeout_ms {
+        if !p.killed {
+            p.killed = true
+            p.calls.push("close")
+        }
+        p.exited = true
+        // Suppress synthetic abort error caused by our own kill.
+        pipe_notify_closed_once(mut p)
+    }
+}
+
+// ============================================================================
+// 3. Config Validator & Schema Parity (`config.test.ts`, `config-schema.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum McpServerConfigResult {
+    Stdio { name: str, raw_json: str }
+    Http { name: str, raw_json: str }
+    Invalid { error: str }
+}
+
+priv fn is_valid_server_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_str_map_object(cur: std.json.Cursor) -> bool {
+    if j_kind(cur) != .Object { return false }
+    let it = cur
+    while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+        if j_kind(f.value) != .Str { return false }
+    }
+    true
+}
+
+priv fn is_str_array(cur: std.json.Cursor) -> bool {
+    if j_kind(cur) != .Array { return false }
+    let it = cur
+    while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+        if j_kind(el) != .Str { return false }
+    }
+    true
+}
+
+priv fn parse_url_port(authority: str) -> Option<u64> {
+    let host_port = match try authority.find("@") {
+        .Ok(at) => authority[(at + 1u64)..authority.len()].clone()
+        .Err(_) => authority.clone()
+    }
+    let port_str = if host_port.starts_with("[") {
+        let .Ok(cb) = try host_port.find("]") else { return .None }
+        let after = host_port[(cb + 1u64)..host_port.len()]
+        if after.starts_with(":") {
+            after[1u64..after.len()].clone()
+        } else {
+            return .None
+        }
+    } else {
+        let .Ok(cp) = try host_port.find(":") else { return .None }
+        host_port[(cp + 1u64)..host_port.len()].clone()
+    }
+    if port_str.is_empty() { return .None }
+    (try std.num.parse_u64(port_str)).ok()
+}
+
+priv fn validate_callback_url(raw: str) -> Option<Option<u64>> {
+    if raw.contains("#") { return .None }
+    let .Some(parts) = parse_url_parts(raw) else { return .None }
+    if parts.scheme != "http" { return .None }
+    if !is_loopback_host(parts.host) { return .None }
+    if !parts.query.is_empty() || raw.contains("?") { return .None }
+    .Some(parse_url_port(parts.authority))
+}
+
+priv fn validate_oauth_config_obj(
+    name: str,
+    oauth_cur: std.json.Cursor,
+    has_cimd_checker: bool,
+    rejected_callback_suffix: Option<str>
+) -> Option<str> {
+    if j_kind(oauth_cur) != .Object {
+        return .Some("server \"$name\": oauth must be an object")
+    }
+    let has_client_id = false
+    let has_client_name = false
+    let cb_port_opt: Option<u64> = .None
+    let cb_url_str: Option<str> = .None
+    let cb_url_port_opt: Option<u64> = .None
+    let client_reg = "auto"
+
+    if j_field(oauth_cur, "clientId") is .Some(v) {
+        if j_kind(v) != .Str {
+            return .Some("server \"$name\": oauth.clientId must be a string")
+        }
+        has_client_id = !(j_str(v) ?? "").is_empty()
+    }
+    if j_field(oauth_cur, "clientSecret") is .Some(v) {
+        if j_kind(v) != .Str {
+            return .Some("server \"$name\": oauth.clientSecret must be a string")
+        }
+    }
+    if j_field(oauth_cur, "callbackPort") is .Some(v) {
+        if j_kind(v) != .Number {
+            return .Some("server \"$name\": oauth.callbackPort must be a port number")
+        }
+        let p_ok = match try v.as_u64() {
+            .Ok(p) => p >= 1u64 && p <= 65535u64
+            .Err(_) => false
+        }
+        if !p_ok {
+            return .Some("server \"$name\": oauth.callbackPort must be a port number")
+        }
+        cb_port_opt = (try v.as_u64()).ok()
+    }
+    if j_field(oauth_cur, "callbackUrl") is .Some(v) {
+        if j_kind(v) != .Str {
+            return .Some("server \"$name\": oauth.callbackUrl must be an http URI on a loopback host without query or fragment")
+        }
+        let u = j_str(v) ?? ""
+        match validate_callback_url(u) {
+            .Some(up) => {
+                cb_url_str = .Some(u)
+                cb_url_port_opt = up
+            }
+            .None => {
+                return .Some("server \"$name\": oauth.callbackUrl must be an http URI on a loopback host without query or fragment")
+            }
+        }
+    }
+    if cb_port_opt is .Some(cp) && cb_url_port_opt is .Some(up) {
+        if cp != up {
+            return .Some("server \"$name\": oauth.callbackUrl and oauth.callbackPort name different ports")
+        }
+    }
+    if j_field(oauth_cur, "scope") is .Some(v) {
+        if j_kind(v) != .Str {
+            return .Some("server \"$name\": oauth.scope must be a string")
+        }
+    }
+    if j_field(oauth_cur, "clientName") is .Some(v) {
+        if j_kind(v) != .Str || (j_str(v) ?? "").trim().is_empty() {
+            return .Some("server \"$name\": oauth.clientName must be a non-empty string")
+        }
+        has_client_name = true
+    }
+    if j_field(oauth_cur, "clientRegistration") is .Some(v) {
+        let s = if j_kind(v) == .Str { j_str(v) ?? "" } else { "" }
+        if s != "auto" && s != "dcr" && s != "cimd" {
+            return .Some("server \"$name\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"")
+        }
+        client_reg = s
+    }
+    if j_field(oauth_cur, "authServerMetadataUrl") is .Some(v) {
+        if j_kind(v) != .Str {
+            return .Some("server \"$name\": oauth.authServerMetadataUrl must be an https URL (or http on loopback)")
+        }
+        let u = j_str(v) ?? ""
+        match parse_url_parts(u) {
+            .Some(parts) => {
+                if parts.scheme != "https" && !(parts.scheme == "http" && is_loopback_host(parts.host)) {
+                    return .Some("server \"$name\": oauth.authServerMetadataUrl must be an https URL (or http on loopback)")
+                }
+            }
+            .None => {
+                return .Some("server \"$name\": oauth.authServerMetadataUrl must be an https URL (or http on loopback)")
+            }
+        }
+    }
+    if client_reg == "cimd" {
+        if !has_cimd_checker {
+            return .Some("server \"$name\": oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents")
+        }
+        if has_client_id || has_client_name {
+            return .Some("server \"$name\": oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName")
+        }
+        if rejected_callback_suffix is .Some(suf) && cb_url_str is .Some(cu) {
+            if cu.ends_with(suf) {
+                return .Some("server \"$name\": the documents do not list it")
+            }
+        }
+    }
+    .None
+}
+
+/// Validates an MCP server config entry (`config.test.ts`), preserving `raw_json` (including unknown
+/// caller-specific fields) when valid.
+pub fn validate_mcp_server_config(
+    name: str,
+    raw_json: str,
+    has_cimd_checker: bool = false,
+    rejected_cimd_callback_suffix: Option<str> = .None
+) -> McpServerConfigResult {
+    if !is_valid_server_name(name) {
+        return .Invalid { error: "invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")" }
+    }
+    let clean = strip_utf8_bom(raw_json)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object {
+        return .Invalid { error: "server \"$name\" must be an object" }
+    }
+    if j_field(cur, "enabled") is .Some(v) && j_kind(v) != .Bool {
+        return .Invalid { error: "server \"$name\": enabled must be a boolean" }
+    }
+    if j_field(cur, "description") is .Some(v) && j_kind(v) != .Str {
+        return .Invalid { error: "server \"$name\": description must be a string" }
+    }
+    if j_field(cur, "timeout") is .Some(v) {
+        let ok = if j_kind(v) == .Number {
+            match try v.as_f64() {
+                .Ok(t) => t > 0.0
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        if !ok {
+            return .Invalid { error: "server \"$name\": timeout must be a positive number of seconds" }
+        }
+    }
+    if j_field(cur, "protocol") is .Some(v) {
+        let s = if j_kind(v) == .Str { j_str(v) ?? "" } else { "" }
+        if s != "auto" && s != "2026-07-28" {
+            return .Invalid { error: "server \"$name\": protocol must be \"auto\" or \"2026-07-28\"" }
+        }
+    }
+
+    let type_opt = j_fstr(cur, "type")
+    if type_opt == .Some("sse") {
+        return .Invalid { error: "server \"$name\": legacy SSE transport is not supported; use the streamable HTTP URL" }
+    }
+    let has_url = j_field(cur, "url").is_some()
+    let has_cmd = j_field(cur, "command").is_some()
+    let is_stdio = if type_opt == .Some("stdio") {
+        true
+    } else if type_opt == .Some("http") || type_opt == .Some("streamable-http") {
+        false
+    } else if has_url {
+        false
+    } else if has_cmd {
+        true
+    } else {
+        return .Invalid { error: "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+    }
+
+    if is_stdio {
+        let cmd_str = j_fstr(cur, "command") ?? ""
+        if cmd_str.is_empty() {
+            return .Invalid { error: "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+        }
+        if j_field(cur, "args") is .Some(v) && !is_str_array(v) {
+            return .Invalid { error: "server \"$name\": args must be an array of strings" }
+        }
+        if j_field(cur, "env") is .Some(v) && !is_str_map_object(v) {
+            return .Invalid { error: "server \"$name\": env must map names to strings" }
+        }
+        if j_field(cur, "cwd") is .Some(v) && j_kind(v) != .Str {
+            return .Invalid { error: "server \"$name\": cwd must be a string" }
+        }
+        return .Stdio { name: name.clone(), raw_json: clean.clone() }
+    }
+
+    let url_val = match j_field(cur, "url") {
+        .Some(v) => {
+            if j_kind(v) != .Str {
+                return .Invalid { error: "server \"$name\": url must be an http or https URL" }
+            }
+            j_str(v) ?? ""
+        }
+        .None => {
+            return .Invalid { error: "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)" }
+        }
+    }
+    if !is_http_or_https_url(url_val) {
+        return .Invalid { error: "server \"$name\": url must be an http or https URL" }
+    }
+    if j_field(cur, "headers") is .Some(v) && !is_str_map_object(v) {
+        return .Invalid { error: "server \"$name\": headers must map names to strings" }
+    }
+    if j_field(cur, "oauth") is .Some(ov) {
+        if validate_oauth_config_obj(name, ov, has_cimd_checker, rejected_cimd_callback_suffix) is .Some(err) {
+            return .Invalid { error: err }
+        }
+    }
+    .Http { name: name.clone(), raw_json: clean.clone() }
+}
+
+/// Returns `true` for config override entries without `command`, `url`, or `type`.
+pub fn is_mcp_server_override(raw_json: str) -> bool {
+    let bytes = std.bytes.of_str(strip_utf8_bom(raw_json))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return false }
+    j_field(cur, "command").is_none()
+        && j_field(cur, "url").is_none()
+        && j_field(cur, "type").is_none()
+}
+
+/// Strict schema check matching `McpStdioServerSchema` / `McpHttpServerSchema` (`config-schema.test.ts`):
+/// agrees with `validate_mcp_server_config` on shared fields and rejects unknown keys.
+pub fn check_mcp_server_schema(raw_json: str, is_http: bool) -> bool {
+    let res = validate_mcp_server_config("server", raw_json)
+    match res {
+        .Stdio { .. } => if is_http { return false }
+        .Http { .. } => if !is_http { return false }
+        .Invalid { .. } => return false
+    }
+    let bytes = std.bytes.of_str(strip_utf8_bom(raw_json))
+    let cur = std.json.Cursor.new(bytes)
+    let it = cur
+    while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        let shared = k == "type" || k == "enabled" || k == "description" || k == "timeout" || k == "protocol"
+        let ok = if is_http {
+            shared || k == "url" || k == "headers" || k == "oauth"
+        } else {
+            shared || k == "command" || k == "args" || k == "env" || k == "cwd"
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+// ============================================================================
+// 4. CallToolResult Schema Rewriting (`result-schema.test.ts`)
+// ============================================================================
+
+priv fn is_data_keyword(k: str) -> bool {
+    k == "default" || k == "const" || k == "enum" || k == "examples"
+}
+
+priv fn rewrite_local_ref(ref_val: str, target_prefix: str) -> str {
+    if ref_val == "#" {
+        return target_prefix.clone()
+    }
+    if ref_val.starts_with("#/") {
+        return "$target_prefix${ref_val[1u64..ref_val.len()]}"
+    }
+    ref_val.clone()
+}
+
+priv fn write_rewritten_schema(mut w: std.json.Writer, cur: std.json.Cursor, target_prefix: str) -> () {
+    let kind = j_kind(cur)
+    if kind == .Array {
+        w.array { mut w =>
+            let it = cur
+            while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+                write_rewritten_schema(mut w, el, target_prefix)
+            }
+        }
+        return
+    }
+    if kind != .Object {
+        let raw = j_raw_str(cur)
+        let _ = (try w.raw(if raw.is_empty() { "null" } else { raw })).ok()
+        return
+    }
+    w.object { mut w =>
+        let it = cur
+        while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+            let k = f.key_str() ?? ""
+            if k == "$$ref" && j_kind(f.value) == .Str {
+                let rv = j_str(f.value) ?? ""
+                w.field_str(k, rewrite_local_ref(rv, target_prefix))
+            } else if is_data_keyword(k) {
+                let raw = j_raw_str(f.value)
+                let _ = (try w.field_raw(k, if raw.is_empty() { "null" } else { raw })).ok()
+            } else if (k == "properties" || k == "$$defs" || k == "definitions" || k == "patternProperties" || k == "dependentSchemas")
+                && j_kind(f.value) == .Object
+            {
+                // Property names inside maps like `properties.default` are sub-schemas, NOT data keywords!
+                w.field_object(k) { mut w =>
+                    let pit = f.value
+                    while ((try pit.next_field()).ok() ?? .None) is .Some(pf) {
+                        let pk = pf.key_str() ?? ""
+                        w.key(pk)
+                        write_rewritten_schema(mut w, pf.value, target_prefix)
+                    }
+                }
+            } else if j_kind(f.value) == .Object || j_kind(f.value) == .Array {
+                w.key(k)
+                write_rewritten_schema(mut w, f.value, target_prefix)
+            } else {
+                let raw = j_raw_str(f.value)
+                let _ = (try w.field_raw(k, if raw.is_empty() { "null" } else { raw })).ok()
+            }
+        }
+    }
+}
+
+/// Builds the JSON Schema for an MCP `CallToolResult`, rewriting local `$ref` pointers inside
+/// `output_schema_json` under `#/properties/structuredContent` while preserving data keywords
+/// and remote references (`result-schema.test.ts`, `mcp-extension.test.ts`).
+pub fn create_mcp_result_schema(output_schema_json: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "object")
+        w.field_object("properties") { mut w =>
+            w.field_object("content") { mut w =>
+                w.field_str("type", "array")
+                w.field_object("items") { mut w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { mut w =>
+                        w.field_object("data") { mut w => w.field_str("type", "string") }
+                        w.field_object("mimeType") { mut w => w.field_str("type", "string") }
+                        w.field_object("text") { mut w => w.field_str("type", "string") }
+                        w.field_object("type") { mut w =>
+                            w.field_array("enum") { mut w =>
+                                w.str("text")
+                                w.str("image")
+                                w.str("audio")
+                                w.str("resource_link")
+                                w.str("resource")
+                            }
+                        }
+                    }
+                    w.field_array("required") { mut w => w.str("type") }
+                    w.field_bool("additionalProperties", true)
+                }
+            }
+            w.key("structuredContent")
+            match output_schema_json {
+                .Some(s) if !s.trim().is_empty() => {
+                    let bytes = std.bytes.of_str(strip_utf8_bom(s))
+                    let cur = std.json.Cursor.new(bytes)
+                    write_rewritten_schema(mut w, cur, "#/properties/structuredContent")
+                }
+                _ => {
+                    w.object { mut _w => () }
+                }
+            }
+            w.field_object("isError") { mut w =>
+                w.field_str("type", "boolean")
+            }
+        }
+        w.field_array("required") { mut w => w.str("content") }
+        w.field_bool("additionalProperties", true)
+    }
+    w.finish()
+}
+
+// ============================================================================
+// 5. Model Content Conversion & Output Limiting (`model-content.test.ts`, `output-limit.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct McpModelContentOptions {
+    pub read_resource_tool: Option<str> = .None
+    pub save_dir: Option<str> = .None
+    pub save_error: Option<str> = .None
+    pub save_counter: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct McpLimitedContent {
+    pub content: Vec<marrow.mito_ai.ContentBlock>
+    pub full_output_path: Option<str> = .None
+}
+
+priv fn mime_base(mime_opt: Option<str>) -> str {
+    let raw = ascii_lower((mime_opt ?? "").trim())
+    match try raw.find(";") {
+        .Ok(si) => raw[0u64..si].trim().clone()
+        .Err(_) => raw
+    }
+}
+
+priv fn is_text_mime(mime: str) -> bool {
+    if mime.is_empty() { return false }
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/xml"
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+priv fn extension_for_mime(mime: str) -> str {
+    if mime == "application/pdf" { return ".pdf" }
+    if mime == "application/json" { return ".json" }
+    if mime == "text/plain" { return ".txt" }
+    if mime == "text/markdown" { return ".md" }
+    if mime == "image/png" { return ".png" }
+    if mime == "image/jpeg" { return ".jpg" }
+    ".bin"
+}
+
+priv fn format_byte_size(n: u64) -> str {
+    if n < 1024u64 {
+        return "${n}B"
+    }
+    let tenths = (n * 10u64 + 512u64) / 1024u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}KB"
+}
+
+priv fn write_spill_file(dir: str, stem: str, ext: str, data: [u8]) -> str needs { std.sys.Fs } fails { McpError } {
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let path = std.path.join(dir, "$stem$ext")
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32) else {
+        fail .Transport { detail: "failed to open spill file $path" }
+    }
+    let wres = try std.sys.Fs.write_all(fd, data)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    if wres.is_err() {
+        fail .Transport { detail: "failed to write spill file $path" }
+    }
+    path
+}
+
+priv fn decode_b64_std(b64: str) -> Option<Vec<u8>> {
+    (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)).ok()
+}
+
+/// Formats an MCP `resource_link` block with optional `title`, `mimeType`, `size`, `description`,
+/// and `read_resource_tool` guidance.
+pub fn format_mcp_resource_link(
+    server_name: str,
+    uri: str,
+    name: str,
+    title: Option<str>,
+    mime_type: Option<str>,
+    size_bytes: Option<u64>,
+    description: Option<str>,
+    read_resource_tool: Option<str>
+) -> str {
+    let label = match title {
+        .Some(t) if !t.is_empty() => t
+        _ => name
+    }
+    let meta_parts: Vec<str> = []
+    if mime_type is .Some(mt) && !mt.is_empty() {
+        meta_parts.push(mt.clone())
+    }
+    if size_bytes is .Some(sz) {
+        meta_parts.push(format_byte_size(sz))
+    }
+    let meta_suffix = if meta_parts.is_empty() {
+        ""
+    } else {
+        " (${std.text.join(meta_parts, ", ")})"
+    }
+    let desc_suffix = match description {
+        .Some(d) if !d.is_empty() => ": $d"
+        _ => ""
+    }
+    let read_suffix = match read_resource_tool {
+        .Some(rt) if !rt.is_empty() => ". Read it with $rt (server \"$server_name\")"
+        _ => ""
+    }
+    "[Resource $uri \"$label\"$meta_suffix$desc_suffix$read_suffix]"
+}
+
+/// Converts a raw MCP `tools/call` response JSON into model-facing `ContentBlock`s,
+/// saving binary resources to spill files when `opts.save_dir` is set, decoding text blobs,
+/// keeping images, naming `read_mcp_resource` in resource links, and showing structuredContent
+/// as pretty JSON when `content` is empty.
+pub fn to_mcp_model_content(
+    server_name: str,
+    result_json: str,
+    options: McpModelContentOptions
+) -> Vec<marrow.mito_ai.ContentBlock>
+    needs { std.sys.Fs }
+    fails { McpError }
+{
+    let clean = strip_utf8_bom(result_json)
+    let bytes = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { fail .Protocol { detail: "MCP result not an object" } }
+    let blocks: Vec<marrow.mito_ai.ContentBlock> = []
+    let counter = options.save_counter
+
+    if j_field(cur, "content") is .Some(carr) && j_kind(carr) == .Array {
+        let it = carr
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            if j_kind(el) != .Object { continue }
+            let bt = j_fstr(el, "type") ?? ""
+            if bt == "text" {
+                blocks.push(.Text { text: j_fstr(el, "text") ?? "" })
+            } else if bt == "image" {
+                blocks.push(.Image {
+                    data_base64: j_fstr(el, "data") ?? "",
+                    mime_type: j_fstr(el, "mimeType") ?? "image/png",
+                })
+            } else if bt == "audio" {
+                let mime = j_fstr(el, "mimeType") ?? "application/octet-stream"
+                blocks.push(.Text { text: "[audio $mime omitted]" })
+            } else if bt == "resource_link" {
+                let uri = j_fstr(el, "uri") ?? ""
+                let name = j_fstr(el, "name") ?? uri
+                let sz: Option<u64> = if j_field(el, "size") is .Some(sv) && j_kind(sv) == .Number {
+                    (try sv.as_u64()).ok()
+                } else {
+                    .None
+                }
+                blocks.push(.Text {
+                    text: format_mcp_resource_link(
+                        server_name,
+                        uri,
+                        name,
+                        j_fstr(el, "title"),
+                        j_fstr(el, "mimeType"),
+                        sz,
+                        j_fstr(el, "description"),
+                        options.read_resource_tool
+                    ),
+                })
+            } else if bt == "resource" {
+                if j_field(el, "resource") is .Some(rv) && j_kind(rv) == .Object {
+                    if j_fstr(rv, "text") is .Some(rtxt) {
+                        blocks.push(.Text { text: rtxt })
+                    } else {
+                        let uri = j_fstr(rv, "uri") ?? ""
+                        let mime_opt = j_fstr(rv, "mimeType")
+                        let base = mime_base(mime_opt)
+                        let blob_opt = j_fstr(rv, "blob")
+                        if base.starts_with("image/") && blob_opt is .Some(bd) {
+                            blocks.push(.Image {
+                                data_base64: bd.clone(),
+                                mime_type: mime_opt.clone() ?? base.clone(),
+                            })
+                        } else if is_text_mime(base) && blob_opt is .Some(bd) {
+                            if decode_b64_std(bd) is .Some(raw_bytes) {
+                                let txt = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok() ?? ""
+                                blocks.push(.Text { text: txt })
+                            } else {
+                                blocks.push(.Text { text: "[binary resource $uri ($base) omitted]" })
+                            }
+                        } else if blob_opt is .Some(bd) {
+                            let label = if base.is_empty() { "unknown type" } else { base.clone() }
+                            if options.save_error is .Some(serr) {
+                                let decoded_len = match decode_b64_std(bd) {
+                                    .Some(rb) => rb.len()
+                                    .None => 0u64
+                                }
+                                blocks.push(.Text {
+                                    text: "[Binary resource $uri ($label, ${decoded_len}B) could not be saved: $serr]",
+                                })
+                            } else if options.save_dir is .Some(dir) {
+                                let raw_bytes: Vec<u8> = decode_b64_std(bd) ?? []
+                                let ext = extension_for_mime(base)
+                                counter = counter + 1u64
+                                match try write_spill_file(dir, "mcp_blob_$counter", ext, raw_bytes.view_of()) {
+                                    .Ok(saved_path) => {
+                                        blocks.push(.Text {
+                                            text: "[Binary resource $uri ($label, ${raw_bytes.len()}B) saved to $saved_path]",
+                                        })
+                                    }
+                                    .Err(e) => {
+                                        let reason = match e {
+                                            .Transport { detail } => detail
+                                            .Protocol { detail } => detail
+                                            .SpawnFailed { detail } => detail
+                                            .RpcError { message, .. } => message
+                                            .Timeout => "timeout"
+                                        }
+                                        blocks.push(.Text {
+                                            text: "[Binary resource $uri ($label, ${raw_bytes.len()}B) could not be saved: $reason]",
+                                        })
+                                    }
+                                }
+                            } else {
+                                blocks.push(.Text { text: "[binary resource $uri ($label) omitted]" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if blocks.is_empty() {
+        if (try cur.field("structuredContent")).ok() is .Some(sc) {
+            if j_kind(sc) == .Null {
+                blocks.push(.Text { text: "null" })
+            } else {
+                let raw_sc = j_raw_str(sc)
+                if !raw_sc.is_empty() {
+                    let pretty = (try std.json.format_pretty(raw_sc)).ok() ?? raw_sc
+                    blocks.push(.Text { text: pretty })
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Limits combined text blocks in `content` to `max_bytes`, keeping images, saving the full text
+/// to `save_dir` when oversized, and reporting save failures cleanly (`output-limit.test.ts`).
+pub fn limit_mcp_content(
+    content: Vec<marrow.mito_ai.ContentBlock>,
+    max_bytes: u64 = MCP_OUTPUT_MAX_BYTES,
+    save_dir: Option<str> = .None,
+    save_error: Option<str> = .None
+) -> McpLimitedContent
+    needs { std.sys.Fs }
+{
+    let limit = if max_bytes > 0u64 { max_bytes } else { MCP_OUTPUT_MAX_BYTES }
+    let text_parts: Vec<str> = []
+    let images: Vec<marrow.mito_ai.ContentBlock> = []
+    for block in content {
+        match block {
+            .Text { text } => text_parts.push(text.clone())
+            .Image { data_base64, mime_type } => images.push(.Image {
+                data_base64: data_base64.clone(),
+                mime_type: mime_type.clone(),
+            })
+            .Thinking { .. } => ()
+            .ToolCall { .. } => ()
+        }
+    }
+    let joined = std.text.join(text_parts, "\n")
+    if joined.len() <= limit {
+        return McpLimitedContent { content: content.clone(), full_output_path: .None }
+    }
+    let truncated = limit_mcp_text_output(joined, limit)
+    let saved_path: Option<str> = .None
+    let suffix = if save_error is .Some(serr) {
+        "\n\n[Could not save the full output: $serr]"
+    } else if save_dir is .Some(dir) {
+        match try write_spill_file(dir, "mcp_full_output", ".txt", std.bytes.of_str(joined).view_of()) {
+            .Ok(path) => {
+                saved_path = .Some(path.clone())
+                "\n\n[Full output: $path (read it with offset/limit)]"
+            }
+            .Err(e) => {
+                let reason = match e {
+                    .Transport { detail } => detail
+                    .Protocol { detail } => detail
+                    .SpawnFailed { detail } => detail
+                    .RpcError { message, .. } => message
+                    .Timeout => "timeout"
+                }
+                "\n\n[Could not save the full output: $reason]"
+            }
+        }
+    } else {
+        ""
+    }
+    let out: Vec<marrow.mito_ai.ContentBlock> = [.Text { text: "$truncated$suffix" }]
+    for img in images {
+        out.push(img.clone())
+    }
+    McpLimitedContent { content: out, full_output_path: saved_path }
+}
+
+// ============================================================================
+// 6. Server Log Formatting & Connection Policies (`mcp-extension.test.ts`)
+// ============================================================================
+
+/// Formats an MCP `notifications/message` entry for the MCP server log file.
+pub fn format_mcp_log_line(server_name: str, notif: McpNotification) -> Option<str> {
+    if notif.method != "notifications/message" { return .None }
+    let bytes = std.bytes.of_str(strip_utf8_bom(notif.params_json))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return .None }
+    let level = j_fstr(cur, "level") ?? "info"
+    let logger_opt = j_fstr(cur, "logger")
+    let data_txt = match j_field(cur, "data") {
+        .Some(dv) => {
+            if j_kind(dv) == .Str {
+                j_str(dv) ?? ""
+            } else {
+                j_raw_str(dv)
+            }
+        }
+        .None => ""
+    }
+    let indented = data_txt.replace("\n", "\n    ")
+    let prefix = match logger_opt {
+        .Some(lg) if !lg.is_empty() => "[$server_name] $level $lg: "
+        _ => "[$server_name] $level "
+    }
+    .Some("$prefix$indented\n")
+}
+
+/// Appends a formatted server log notification to `log_path`.
+pub fn append_mcp_log_file(log_path: str, server_name: str, notif: McpNotification) -> bool
+    needs { std.sys.Fs }
+{
+    let .Some(line) = format_mcp_log_line(server_name, notif) else { return false }
+    let existing_opt: Option<str> = try std.sys.Fs.read_text(log_path)
+    let existing = existing_opt ?? ""
+    let next = "$existing$line"
+    if (try std.path.parent_in(std.path.host_flavor(), log_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
+    }
+    (try std.sys.write_text(log_path, next)).is_ok()
+}
+
+/// Returns `true` for transient HTTP errors eligible for connection or idempotent read retry.
+pub fn is_transient_http_status(status: u16) -> bool {
+    status == 502u16 || status == 503u16 || status == 504u16 || status == 429u16
+}
+
+/// Returns whether a client should call `tools/list` after connect (only when `tools` capability is advertised).
+pub fn should_list_tools_on_connect(capabilities_json: Option<str>) -> bool {
+    let .Some(raw) = capabilities_json else { return false }
+    let bytes = std.bytes.of_str(strip_utf8_bom(raw))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return false }
+    j_field(cur, "tools").is_some()
+}
+
+/// Returns whether server capabilities advertise `resources` (without eagerly listing them!).
+pub fn server_has_resources_capability(capabilities_json: Option<str>) -> bool {
+    let .Some(raw) = capabilities_json else { return false }
+    let bytes = std.bytes.of_str(strip_utf8_bom(raw))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return false }
+    j_field(cur, "resources").is_some()
+}
+
+/// Returns whether a failed MCP RPC method should be retried after a transient HTTP error
+/// (`resources/read` is idempotent and retried; `tools/call` is NOT retried).
+pub fn should_retry_mcp_request_on_transient(method: str, status: u16) -> bool {
+    if !is_transient_http_status(status) { return false }
+    method == "resources/read" || method == "resources/list" || method == "tools/list" || method == "prompts/list"
+}
+
+/// Formats the user-facing needs-auth error message matching upstream `mcp-extension.test.ts`.
+pub fn format_needs_auth_message(server_name: str, auth_provider: Option<str>) -> str {
+    match auth_provider {
+        .Some(prov) if !prov.is_empty() => "MCP server \"$server_name\" requires sign-in. Run /login $prov to sign in."
+        _ => "MCP server \"$server_name\" requires sign-in. Run /mcp to sign in."
+    }
+}
+
+/// Resolves an OAuth client secret lazily (literal string or `!cmd` deferred until actually requested).
+pub fn resolve_lazy_oauth_client_secret(raw: str) -> str fails { McpOAuthError } {
+    if raw.starts_with("!") {
+        fail .Protocol { detail: "oauth.clientSecret command resolution failed: $raw" }
+    }
+    raw.clone()
+}

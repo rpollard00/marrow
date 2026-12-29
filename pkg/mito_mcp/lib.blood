@@ -162,6 +162,12 @@ pub enum McpError {
     Timeout
 }
 
+@derive(Eq, Show)
+pub enum StatelessCallStep {
+    Complete { result: McpCallResult }
+    ExtensionResult { result_type: str, raw_json: str }
+}
+
 pub fn McpTool.to_ai_tool_def(t: McpTool) -> marrow.mito_ai.ToolDef {
     marrow.mito_ai.ToolDef {
         name: "mcp__${t.server_name}__${t.name}",
@@ -1542,6 +1548,7 @@ pub linear struct StdioMcpClient {
     priv cached_tools: Vec<McpTool>
     priv cached_resources: Vec<McpResource>
     priv cached_prompts: Vec<McpPrompt>
+    priv stderr_tail: StderrTailBuffer
     priv closed: bool
 }
 
@@ -1773,6 +1780,7 @@ pub fn StdioMcpClient.connect_with_roots(
         cached_tools: [],
         cached_resources: [],
         cached_prompts: [],
+        stderr_tail: StderrTailBuffer.new(16_384u64),
         closed: false,
     }
 }
@@ -2119,6 +2127,42 @@ pub fn StdioMcpClient.drain_notifications(mut c: StdioMcpClient) -> Vec<McpNotif
     std.mem.take(mut c.notifications)
 }
 
+/// Drains currently available stderr output into the bounded tail buffer and returns it.
+pub fn StdioMcpClient.capture_stderr(mut c: StdioMcpClient, timeout_ns: u64 = 20_000_000u64) -> str
+{
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    if (try c.child.read_stderr_within(mut chunk, timeout_ns)).ok() is .Some(n) && n > 0u64 {
+        let slice = chunk.view_of()[0u64..n]
+        if (try std.text.from_utf8_slice(slice)).ok() is .Some(txt) {
+            c.stderr_tail.push(txt)
+        }
+    }
+    c.stderr_tail.text()
+}
+
+pub fn StdioMcpClient.get_stderr(c: StdioMcpClient) -> str {
+    c.stderr_tail.text()
+}
+
+/// Closes a stdio server cleanly within `timeout_ns`, escalating from stdin-close -> SIGTERM ->
+/// SIGKILL against the process group so unreachable helpers cannot hang shutdown.
+pub fn StdioMcpClient.close_with_timeout(move c: StdioMcpClient, timeout_ns: u64) -> ()
+    needs { std.sys.Process, marrow.sys.PiSysFfi }
+{
+    let StdioMcpClient { child, pgid, .. } = move c
+    child.close_stdin()
+    let exited = (try child.wait_within(timeout_ns)).ok() is .Some(.Some(_))
+    if !exited {
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+        let exited_term = (try child.wait_within(timeout_ns)).ok() is .Some(.Some(_))
+        if !exited_term {
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+            let _ = (try child.wait_within(250_000_000u64)).ok()
+        }
+    }
+    let _ = (try child.wait()).ok()
+}
+
 /// Polls stdout for unsolicited server notifications until `timeout_ns` elapses, answering
 /// server-to-client requests (`roots/list`, `ping`, `-32601` for unsupported methods) and applying cache invalidation.
 pub fn StdioMcpClient.poll_notifications(mut c: StdioMcpClient, timeout_ns: u64) -> Vec<McpNotification>
@@ -2191,6 +2235,13 @@ pub struct HttpMcpClient {
     pub subscribed_resource_uris: Vec<str> = []
     pub updated_resource_uris: Vec<str> = []
     pub last_closed_token: Option<str> = .None
+    pub pinned_protocol: Option<str> = .None
+    pub sends_headers: bool = true
+    pub log_level: Option<str> = .None
+    pub errors: Vec<str> = []
+    pub connection_state: McpConnectionState = .Disconnected
+    pub close_notify_count: u64 = 0u64
+    pub last_error: Option<str> = .None
     pub closed: bool = false
 }
 
@@ -2764,6 +2815,80 @@ pub fn HttpMcpClient.drain_resource_updates(mut c: HttpMcpClient) -> Vec<str> {
     std.mem.take(mut c.updated_resource_uris)
 }
 
+/// Drains non-fatal transport errors and excluded-tool diagnostics without failing pending calls.
+pub fn HttpMcpClient.drain_errors(mut c: HttpMcpClient) -> Vec<str> {
+    std.mem.take(mut c.errors)
+}
+
+/// Records a non-fatal transport error without disturbing connection state or pending requests.
+pub fn HttpMcpClient.record_error(mut c: HttpMcpClient, detail: str) -> () {
+    c.errors.push(detail.clone())
+}
+
+/// Marks the connection closed/dropped and guarantees close listeners fire at most once.
+pub fn HttpMcpClient.mark_closed_once(mut c: HttpMcpClient, err_opt: Option<str> = .None) -> () {
+    if c.closed { return }
+    c.closed = true
+    c.connection_state = if err_opt.is_some() { .Disconnected } else { .Closed }
+    if err_opt is .Some(e) {
+        c.last_error = .Some(e.clone())
+    }
+    c.close_notify_count = c.close_notify_count + 1u64
+}
+
+priv fn inject_stateless_meta_into_params(c: HttpMcpClient, params_json: str) -> str {
+    let caps = match c.custom_capabilities_json {
+        .Some(cc) if !cc.trim().is_empty() => cc.clone()
+        _ => if c.roots.is_empty() { "{}" } else { "{\"roots\":{\"listChanged\":true}}" }
+    }
+    let meta_json = encode_stateless_meta(c.client_name, c.client_version, caps, c.log_level)
+    let clean = strip_utf8_bom(params_json).trim().clone()
+    let bytes = std.bytes.of_str(if clean.is_empty() { "{}" } else { clean })
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object {
+        return "{\"_meta\":$meta_json}"
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        let it = cur
+        while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+            let k = f.key_str() ?? ""
+            if k.is_empty() || k == "_meta" { continue }
+            let raw_val = j_raw_str(f.value)
+            if !raw_val.is_empty() {
+                let _ = (try w.field_raw(k, raw_val)).ok()
+            }
+        }
+        write_raw_obj(mut w, "_meta", meta_json)
+    }
+    w.finish()
+}
+
+priv fn check_stateless_result_type(method: str, body: str, allow_input: bool) -> Option<str> fails { McpError } {
+    let bytes = std.bytes.of_str(strip_utf8_bom(body))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) != .Object { return .None }
+    check_rpc_error(cur)?
+    let .Some(res) = j_field(cur, "result") else { return .None }
+    if j_kind(res) != .Object { return .None }
+    let .Some(rtv) = j_field(res, "resultType") else { return .None }
+    if j_kind(rtv) != .Str {
+        let raw = j_raw_str(rtv)
+        fail .Protocol { detail: "Unsupported MCP $method result type: $raw" }
+    }
+    let rt = j_str(rtv) ?? ""
+    if rt == "complete" {
+        return .None
+    }
+    if rt == "input_required" {
+        if !allow_input {
+            fail .Protocol { detail: "MCP $method result asks for input, which it may not" }
+        }
+        return .Some(rt)
+    }
+    fail .Protocol { detail: "Unsupported MCP $method result type: $rt" }
+}
+
 priv fn HttpMcpClient.discover_stateless(mut c: HttpMcpClient) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { McpError }
@@ -2808,6 +2933,24 @@ pub fn HttpMcpClient.initialize(
     c.protocol_version = .None
     c.stateless = false
     c.closed = false
+    c.connection_state = .Connecting
+    if c.pinned_protocol == .Some(MCP_STATELESS_PROTOCOL_VERSION) {
+        let disc_res = try c.discover_stateless()
+        match disc_res {
+            .Ok(disc_body) => {
+                c.connection_state = .Connected
+                return disc_body
+            }
+            .Err(disc_err) => {
+                c.connection_state = if c.last_http_status == .Some(401u16) || c.last_http_status == .Some(403u16) {
+                    .NeedsAuth
+                } else {
+                    .Failed
+                }
+                fail disc_err
+            }
+        }
+    }
     let init_caps = match c.custom_capabilities_json {
         .Some(cc) if !cc.trim().is_empty() => cc.clone()
         _ => if c.roots.is_empty() { "{}" } else { "{\"roots\":{\"listChanged\":true}}" }
@@ -2822,34 +2965,58 @@ pub fn HttpMcpClient.initialize(
         .Ok(body) => {
             let (negotiated, srv_info, srv_caps, srv_instr) = parse_initialize_metadata(body)?
             if negotiated == MCP_STATELESS_PROTOCOL_VERSION {
-                return c.discover_stateless()?
+                let dbody = c.discover_stateless()?
+                c.connection_state = .Connected
+                return dbody
             }
             c.protocol_version = .Some(negotiated)
             c.server_info = srv_info
             c.server_capabilities_json = srv_caps
             c.instructions = srv_instr
             c.post_notification("notifications/initialized", "{}")?
+            c.connection_state = .Connected
             body
         }
         .Err(err) => {
             // Check whether server rejected `initialize` with a stateless-revision JSON-RPC error (e.g. -32022/-32020 on HTTP 400).
+            let proved_stateless = match err {
+                .RpcError { code, .. } => code == -32022 || code == -32020
+                _ => false
+            }
             let should_discover = match err {
                 .RpcError { code, .. } => code == -32022 || code == -32020 || code == -32600 || code == -32601
                 _ => false
             }
             if should_discover {
                 match try c.discover_stateless() {
-                    .Ok(disc_body) => return disc_body
+                    .Ok(disc_body) => {
+                        c.connection_state = .Connected
+                        return disc_body
+                    }
                     .Err(disc_err) => {
-                        // If discover hit 401 auth required, surface the auth failure!
+                        // If discover hit 401/403 auth required, surface the auth failure!
                         if c.last_http_status == .Some(401u16) || c.last_http_status == .Some(403u16) {
+                            c.connection_state = .NeedsAuth
                             fail disc_err
                         }
+                        let disc_gone = disc_err is .Transport { .. }
                         c.stateless = false
                         c.protocol_version = .None
+                        c.connection_state = .Failed
+                        // If the rejection proved a stateless server and discover answered with an
+                        // RPC/protocol error, report the discover error; if the server vanished or
+                        // rejection was generic (-32600/-32601), report the initialize error!
+                        if proved_stateless && !disc_gone {
+                            fail disc_err
+                        }
                         fail err
                     }
                 }
+            }
+            c.connection_state = if c.last_http_status == .Some(401u16) || c.last_http_status == .Some(403u16) {
+                .NeedsAuth
+            } else {
+                .Failed
             }
             fail err
         }
@@ -2867,7 +3034,12 @@ priv fn HttpMcpClient.post_rpc_once_with_headers(
 {
     let id = c.next_id
     c.next_id = id + 1u64
-    let payload = encode_rpc_request(id, method, params_json)
+    let wire_params = if c.stateless {
+        inject_stateless_meta_into_params(c, params_json)
+    } else {
+        params_json.clone()
+    }
+    let payload = encode_rpc_request(id, method, wire_params)
     let include_ver = method != "initialize"
     let had_session = c.session_id.is_some()
 
@@ -2876,7 +3048,7 @@ priv fn HttpMcpClient.post_rpc_once_with_headers(
         for ph in extra_param_headers {
             per_req.push((ph.0.clone(), ph.1.clone()))
         }
-        for sh in standard_stateless_headers(method, params_json) {
+        for sh in standard_stateless_headers(method, wire_params) {
             per_req.push((sh.0.clone(), sh.1.clone()))
         }
     }
@@ -3144,7 +3316,10 @@ pub fn HttpMcpClient.listen_subscriptions(
     }
     let id = c.next_id
     c.next_id = id + 1u64
-    let caps = c.custom_capabilities_json ?? "{}"
+    let caps = match c.custom_capabilities_json {
+        .Some(cc) if !cc.trim().is_empty() => cc.clone()
+        _ => if c.roots.is_empty() { "{}" } else { "{\"roots\":{\"listChanged\":true}}" }
+    }
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_object("notifications") { mut w =>
@@ -3152,7 +3327,7 @@ pub fn HttpMcpClient.listen_subscriptions(
             if filter.prompts_list_changed { w.field_bool("promptsListChanged", true) }
             if filter.resources_list_changed { w.field_bool("resourcesListChanged", true) }
         }
-        write_raw_obj(mut w, "_meta", encode_stateless_meta(c.client_name, c.client_version, caps))
+        write_raw_obj(mut w, "_meta", encode_stateless_meta(c.client_name, c.client_version, caps, c.log_level))
     }
     let params = w.finish()
     let payload = encode_rpc_request(id, "subscriptions/listen", params)
@@ -3189,6 +3364,15 @@ pub fn HttpMcpClient.listen_subscriptions(
                     }
                     received.push(notif.clone())
                     record_http_notification(mut c, notif)
+                    if notif.method == "notifications/cancelled" {
+                        let cb = std.bytes.of_str(strip_utf8_bom(notif.params_json))
+                        let cc = std.json.Cursor.new(cb)
+                        if j_field(cc, "requestId") is .Some(rid) {
+                            if (try rid.as_u64()).ok() == .Some(id) {
+                                break
+                            }
+                        }
+                    }
                 } else if rpc_response_matches_id(trimmed, id) {
                     break
                 }
@@ -3211,6 +3395,133 @@ pub fn HttpMcpClient.read_resource(mut c: HttpMcpClient, uri: str) -> McpReadRes
     parse_read_resource_response(raw)?
 }
 
+/// Reads a single MCP resource, retrying once on a transient HTTP error (502/503/504/429).
+/// Tool calls intentionally do NOT retry after transient errors.
+pub fn HttpMcpClient.read_resource_with_retry(mut c: HttpMcpClient, uri: str) -> McpReadResourceResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    match try c.read_resource(uri) {
+        .Ok(res) => res
+        .Err(err) => {
+            let st = c.last_http_status ?? 0u16
+            if should_retry_mcp_request_on_transient("resources/read", st) {
+                return c.read_resource(uri)?
+            }
+            fail err
+        }
+    }
+}
+
+/// Calls a tool on a stateless MCP `2026-07-28` server, answering `input_required` requests for
+/// `roots/list` up to 16 rounds and rejecting unsupported input methods or unknown `resultType`s.
+pub fn HttpMcpClient.call_tool_stateless(
+    mut c: HttpMcpClient,
+    tool_name: str,
+    arguments_json: str
+) -> McpCallResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    let bindings = lookup_tool_bindings(c, tool_name)
+    let param_hdrs = build_tool_param_headers(bindings, arguments_json)
+    let req_state: Option<str> = .None
+    let input_responses: Option<str> = .None
+    for _round in 0..16u64 {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("name", tool_name)
+            write_raw_obj(mut w, "arguments", arguments_json)
+            if req_state is .Some(rs) {
+                w.field_str("requestState", rs)
+            }
+            if input_responses is .Some(ir) {
+                write_raw_obj(mut w, "inputResponses", ir)
+            }
+        }
+        let params = w.finish()
+        let raw = c.post_rpc_once_with_headers("tools/call", params, param_hdrs)?
+        let rt_opt = check_stateless_result_type("tools/call", raw, true)?
+        if rt_opt.is_none() {
+            return parse_tool_call_response(raw)?
+        }
+        let bytes = std.bytes.of_str(strip_utf8_bom(raw))
+        let cur = std.json.Cursor.new(bytes)
+        let .Some(res) = j_field(cur, "result") else {
+            return parse_tool_call_response(raw)?
+        }
+        req_state = j_fstr(res, "requestState")
+        let rw = std.json.Writer.new()
+        let wrote_any = false
+        rw.object { mut rw =>
+            if j_field(res, "inputRequests") is .Some(irs) && j_kind(irs) == .Object {
+                let it = irs
+                while ((try it.next_field()).ok() ?? .None) is .Some(f) {
+                    let key = f.key_str() ?? ""
+                    let method = j_fstr(f.value, "method") ?? ""
+                    if method != "roots/list" {
+                        // Defer fail outside closure via error flag if needed — validate below.
+                        wrote_any = false
+                        rw.field_str("__unsupported_input__", method)
+                        break
+                    }
+                    let _ = (try rw.field_raw(key, encode_roots_list_result(c.roots))).ok()
+                    wrote_any = true
+                }
+            }
+        }
+        let built = rw.finish()
+        let bcur = std.json.Cursor.new(std.bytes.of_str(built))
+        if j_fstr(bcur, "__unsupported_input__") is .Some(um) {
+            fail .Protocol { detail: "MCP server asked for input this client does not provide: $um" }
+        }
+        input_responses = if wrote_any { .Some(built) } else { .None }
+    }
+    fail .Protocol { detail: "MCP tools/call still asks for input after 16 rounds" }
+}
+
+/// Executes a single stateless `2026-07-28` `tools/call` round, preserving `Mcp-Param-*` headers
+/// and returning `.ExtensionResult` for caller-handled extension result types (e.g. `upload_required`).
+pub fn HttpMcpClient.call_tool_stateless_with_state(
+    mut c: HttpMcpClient,
+    tool_name: str,
+    arguments_json: str,
+    request_state: Option<str> = .None,
+    input_responses: Option<str> = .None
+) -> StatelessCallStep
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpError }
+{
+    let bindings = lookup_tool_bindings(c, tool_name)
+    let param_hdrs = build_tool_param_headers(bindings, arguments_json)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("name", tool_name)
+        write_raw_obj(mut w, "arguments", arguments_json)
+        if request_state is .Some(rs) {
+            w.field_str("requestState", rs)
+        }
+        if input_responses is .Some(ir) {
+            write_raw_obj(mut w, "inputResponses", ir)
+        }
+    }
+    let raw = c.post_rpc_once_with_headers("tools/call", w.finish(), param_hdrs)?
+    let bytes = std.bytes.of_str(strip_utf8_bom(raw))
+    let cur = std.json.Cursor.new(bytes)
+    if j_kind(cur) == .Object {
+        check_rpc_error(cur)?
+        if j_field(cur, "result") is .Some(res) && j_kind(res) == .Object {
+            if j_field(res, "resultType") is .Some(rtv) && j_kind(rtv) == .Str {
+                let rt = j_str(rtv) ?? ""
+                if rt != "complete" && !rt.is_empty() {
+                    return .ExtensionResult { result_type: rt, raw_json: raw }
+                }
+            }
+        }
+    }
+    .Complete { result: parse_tool_call_response(raw)? }
+}
+
 /// Paginates `tools/list` over Streamable HTTP until `nextCursor` is absent/empty,
 /// guarding against duplicate cursor loops and excessive page counts.
 pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
@@ -3223,9 +3534,12 @@ pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
     let cursor: Option<str> = .None
     for _page_num in 0..MAX_LIST_PAGES {
         let raw = c.post_rpc("tools/list", encode_cursor_params(cursor))?
+        if c.stateless {
+            let _ = check_stateless_result_type("tools/list", raw, false)?
+        }
         let page = parse_tools_list_page(c.server_name, raw)?
         for t in page.tools {
-            if c.stateless {
+            if c.stateless && c.sends_headers {
                 match extract_tool_header_bindings(t.input_schema_json) {
                     .Valid { bindings } => {
                         if !bindings.is_empty() {
@@ -3233,8 +3547,9 @@ pub fn HttpMcpClient.list_tools(mut c: HttpMcpClient) -> Vec<McpTool>
                         }
                         all_tools.push(t.clone())
                     }
-                    .Invalid { .. } => {
+                    .Invalid { reason } => {
                         // Stateless HTTP clients exclude tools with invalid x-mcp-header annotations.
+                        c.errors.push("Excluded MCP tool \"${t.name}\": $reason")
                     }
                 }
             } else {
@@ -3422,6 +3737,9 @@ pub fn HttpMcpClient.post_rpc_with_oauth(
             let st = c.last_http_status ?? 0u16
             if is_oauth_reauth_response(st, c.last_www_authenticate) {
                 let new_tok = handle_mcp_unauthorized(oauth_cfg, st, c.last_www_authenticate, sent_tok)?
+                if is_oauth_sign_in_cancelled(oauth_cfg) {
+                    fail .Cancelled { detail: "Request cancelled while authorization was recovering" }
+                }
                 c.bearer_token = .Some(new_tok)
                 match try c.post_rpc(method, params_json) {
                     .Ok(body2) => return body2
