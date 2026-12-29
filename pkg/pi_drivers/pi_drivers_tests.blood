@@ -1,0 +1,819 @@
+/// Comprehensive verification suite for `bloodpie.pi_drivers`:
+/// - `DriverKind` / `DriverCaps`
+/// - `DriverStateRecord` JSON & JSONL v3 `CustomEntry` (`pi.driver.state`) roundtrips
+/// - Recorded NDJSON replay transcripts for `ClaudeDriver`, `AgyAcpDriver`, `CodexAppServer`, and `CodexExec`
+/// - Live `std.sys.spawn_io` execution against mock shell CLIs for all 3 drivers
+/// - Live process-group abort (`kill_process_group`) proving child + grandchild termination
+namespace bloodpie.pi_drivers
+
+priv fn proc_is_dead_or_zombie(pid: u32) -> bool needs { std.sys.Fs, bloodpie.pi_sys.PiSysFfi } {
+    if !bloodpie.pi_sys.pid_is_alive(pid) { return true }
+    let stat = (try std.sys.Fs.read_text("/proc/${std.text.show(pid)}/stat")).ok() ?? return true
+    let last_rparen: Option<u64> = .None
+    for i in 0..stat.len() {
+        if stat.byte(i) == ')' { last_rparen = .Some(i) }
+    }
+    let .Some(idx) = last_rparen else { return false }
+    if idx + 2 >= stat.len() { return false }
+    let st = stat.byte(idx + 2)
+    st == 'Z' || st == 'X' || st == 'x'
+}
+
+priv fn write_executable_script(dir: str, name: str, body: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, body)?
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+    path
+}
+
+// ============================================================================
+// 1. Core Types, Caps & DriverStateRecord Roundtrip Tests
+// ============================================================================
+
+test "DriverKind parse/as_str and DriverCaps invariants" {
+    assert DriverKind.as_str(.ClaudeCli) == "claude-cli"
+    assert DriverKind.as_str(.AgyAcp) == "agy-acp"
+    assert DriverKind.as_str(.CodexAppServer) == "codex-app-server"
+
+    assert DriverKind.parse("claude-cli") == .Some(.ClaudeCli)
+    assert DriverKind.parse("claude") == .Some(.ClaudeCli)
+    assert DriverKind.parse("agy-acp") == .Some(.AgyAcp)
+    assert DriverKind.parse("agy") == .Some(.AgyAcp)
+    assert DriverKind.parse("codex-app-server") == .Some(.CodexAppServer)
+    assert DriverKind.parse("codex") == .Some(.CodexAppServer)
+    assert DriverKind.parse("unknown") == .None
+
+    let c_caps = DriverKind.caps(.ClaudeCli)
+    assert c_caps.supports_streaming_text
+    assert c_caps.supports_resume
+    assert !c_caps.supports_permission_prompts
+    assert c_caps.supports_mcp_config
+    assert c_caps.supports_interrupt
+
+    let a_caps = DriverKind.caps(.AgyAcp)
+    assert a_caps.supports_streaming_text
+    assert a_caps.supports_resume
+    assert a_caps.supports_permission_prompts
+    assert a_caps.supports_mcp_config
+    assert a_caps.supports_interrupt
+
+    let x_caps = DriverKind.caps(.CodexAppServer)
+    assert x_caps.supports_streaming_text
+    assert x_caps.supports_resume
+    assert x_caps.supports_permission_prompts
+    assert x_caps.supports_mcp_config
+    assert x_caps.supports_interrupt
+}
+
+test "DriverStateRecord JSON and JSONL v3 CustomEntry roundtrip" {
+    let rec = DriverStateRecord {
+        driver: .CodexAppServer,
+        remote_session_id: .Some("thr_abc123"),
+        remote_turn_id: .Some("turn_42"),
+        last_event_seq: 17,
+    }
+    let json = rec.to_json()
+    let .Ok(decoded) = try DriverStateRecord.from_json(json) else { assert false; return }
+    assert decoded == rec
+
+    // Also test with null optional fields
+    let rec_min = DriverStateRecord {
+        driver: .ClaudeCli,
+        remote_session_id: .None,
+        remote_turn_id: .None,
+        last_event_seq: 0,
+    }
+    let .Ok(decoded_min) = try DriverStateRecord.from_json(rec_min.to_json()) else { assert false; return }
+    assert decoded_min == rec_min
+
+    // Full JSONL v3 CustomEntry envelope (`customType: "pi.driver.state"`)
+    let entry_json = rec.to_custom_entry_json("ent-01", .Some("ent-00"), "2026-12-29T01:00:00Z")
+    assert entry_json.contains("\"type\":\"custom\"")
+    assert entry_json.contains("\"customType\":\"pi.driver.state\"")
+    let .Ok(from_entry) = try DriverStateRecord.from_custom_entry_json(entry_json) else {
+        assert false
+        return
+    }
+    assert from_entry == rec
+
+    // Reject wrong customType or malformed JSON
+    let bad_type = "{\"type\":\"custom\",\"customType\":\"other.state\",\"data\":{\"driver\":\"claude-cli\"}}"
+    assert (try DriverStateRecord.from_custom_entry_json(bad_type)).is_err()
+    assert (try DriverStateRecord.from_json("{\"driver\":\"bogus\"}")).is_err()
+    assert (try DriverStateRecord.from_json("[1,2,3]")).is_err()
+}
+
+// ============================================================================
+// 2. ClaudeDriver Command Builder & Recorded NDJSON Replay Tests
+// ============================================================================
+
+test "ClaudeDriver.build_command encodes all CLI options" {
+    let cfg = ClaudeConfig {
+        binary: "/usr/local/bin/claude",
+        cwd: "/tmp/work",
+        model: .Some("claude-sonnet-4-5"),
+        resume_id: .Some("sess-99"),
+        permission_mode: .Some("acceptEdits"),
+        mcp_config: .Some("/tmp/mcp.json"),
+        extra_args: ["--max-turns", "5"],
+    }
+    let cmd = ClaudeDriver.build_command(cfg, "fix the bug")
+    assert cmd.program == "/usr/local/bin/claude"
+    assert cmd.cwd == "/tmp/work"
+    assert cmd.args[0] == "-p"
+    assert cmd.args[1] == "fix the bug"
+    assert cmd.args[2] == "--output-format"
+    assert cmd.args[3] == "stream-json"
+    assert cmd.args[4] == "--verbose"
+    assert cmd.args[5] == "--include-partial-messages"
+    assert cmd.args.contains("--resume")
+    assert cmd.args.contains("sess-99")
+    assert cmd.args.contains("--model")
+    assert cmd.args.contains("claude-sonnet-4-5")
+    assert cmd.args.contains("--permission-mode")
+    assert cmd.args.contains("acceptEdits")
+    assert cmd.args.contains("--mcp-config")
+    assert cmd.args.contains("/tmp/mcp.json")
+    assert cmd.args.contains("--max-turns")
+}
+
+test "ClaudeParser replays recorded streaming NDJSON transcript without duplicating assistant echoes" {
+    let lines: Vec<str> = [
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-sess-001\",\"tools\":[\"Bash\",\"Read\"]}",
+        "{\"type\":\"stream_event\",\"session_id\":\"claude-sess-001\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":40}}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting file...\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me \"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"check.\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":1}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"ls -la\\\"}\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":2}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":35}}}",
+        "{\"type\":\"assistant\",\"session_id\":\"claude-sess-001\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"Inspecting file...\"},{\"type\":\"text\",\"text\":\"Let me check.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}}]}}",
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"README.md\"}],\"is_error\":false}]}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done!\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"claude-sess-001\",\"total_cost_usd\":0.0125,\"usage\":{\"input_tokens\":150,\"output_tokens\":50,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":10}}",
+    ]
+    let parser = ClaudeParser.new()
+    let events: Vec<DriverEvent> = []
+    for line in lines {
+        let .Ok(evs) = try parser.feed_line(line) else { assert false; return }
+        for ev in evs { events.push(ev.clone()) }
+    }
+
+    assert events.len() == 8
+    assert events[0] == .SessionStarted { remote_session_id: "claude-sess-001" }
+    assert events[1] == .ThinkingDelta { delta: "Inspecting file..." }
+    assert events[2] == .TextDelta { delta: "Let me " }
+    assert events[3] == .TextDelta { delta: "check." }
+    assert events[4] == .ToolUse { id: "toolu_1", name: "Bash", args_json: "{\"command\":\"ls -la\"}" }
+    assert events[5] == .ToolResult { id: "toolu_1", output: "README.md", is_error: false }
+    assert events[6] == .TextDelta { delta: "Done!" }
+    match events[7] {
+        .TurnFinished { stop_reason, usage } => {
+            assert stop_reason == .Stop
+            assert usage.input == 150
+            assert usage.output == 50
+            assert usage.cache_read == 40
+            assert usage.cache_write == 10
+            assert usage.total_tokens == 250
+            assert usage.cost.total == 0.0125
+        }
+        _ => assert false
+    }
+
+    let state = parser.state_record()
+    assert state.driver == .ClaudeCli
+    assert state.remote_session_id == .Some("claude-sess-001")
+    assert state.last_event_seq == 8
+}
+
+test "ClaudeParser handles non-streaming assistant fallback and error result" {
+    let transcript = bloodpie.pi_ai.join_strs([
+        "{\"type\":\"assistant\",\"session_id\":\"cs-2\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Fallback reply\"}]}}",
+        "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"permission denied\"}",
+    ], "\n")
+    let .Ok(events) = try ClaudeParser.parse_transcript(transcript) else { assert false; return }
+    assert events.len() == 4
+    assert events[0] == .SessionStarted { remote_session_id: "cs-2" }
+    assert events[1] == .TextDelta { delta: "Fallback reply" }
+    assert events[2] == .Error { detail: "permission denied" }
+    assert events[3] is .TurnFinished { stop_reason: .Error, .. }
+}
+
+// ============================================================================
+// 3. AgyAcpDriver Protocol & Recorded NDJSON Replay Tests
+// ============================================================================
+
+test "AgyAcpProtocol encodes valid JSON-RPC 2.0 requests and permission responses" {
+    let init = AgyAcpProtocol.encode_initialize(1, "bloodpie", "0.1.0")
+    assert init.contains("\"jsonrpc\":\"2.0\"")
+    assert init.contains("\"method\":\"initialize\"")
+    assert init.contains("\"protocolVersion\":1")
+
+    let snew = AgyAcpProtocol.encode_session_new(2, "/tmp/proj", .None)
+    assert snew.contains("\"method\":\"session/new\"")
+    assert snew.contains("\"mcpServers\":[]")
+
+    let sload = AgyAcpProtocol.encode_session_load(2, "acp-77", "/tmp/proj", .None)
+    assert sload.contains("\"method\":\"session/load\"")
+    assert sload.contains("\"sessionId\":\"acp-77\"")
+
+    let pr = AgyAcpProtocol.encode_session_prompt(3, "acp-77", "hello")
+    assert pr.contains("\"method\":\"session/prompt\"")
+    assert pr.contains("\"text\":\"hello\"")
+
+    let cancel = AgyAcpProtocol.encode_session_cancel("acp-77")
+    assert cancel.contains("\"method\":\"session/cancel\"")
+    assert !cancel.contains("\"id\"")
+
+    // Numeric JSON-RPC id preserved as integer; string id preserved as string
+    let allow_num = AgyAcpProtocol.encode_permission_response("42", .Allow { option_id: "allow_once" })
+    assert allow_num.contains("\"id\":42")
+    assert allow_num.contains("\"outcome\":\"selected\"")
+    assert allow_num.contains("\"optionId\":\"allow_once\"")
+
+    let deny_str = AgyAcpProtocol.encode_permission_response("req-abc", .Cancelled)
+    assert deny_str.contains("\"id\":\"req-abc\"")
+    assert deny_str.contains("\"outcome\":\"cancelled\"")
+}
+
+test "AgyAcpParser replays recorded ACP JSON-RPC 2.0 transcript with permission request" {
+    let transcript = bloodpie.pi_ai.join_strs([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"agy\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-sess-42\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Planning...\"}}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc_1\",\"title\":\"run_command\",\"rawInput\":{\"cmd\":\"cargo test\"}}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-sess-42\",\"toolCall\":{\"toolCallId\":\"tc_1\",\"title\":\"run_command\",\"rawInput\":{\"cmd\":\"cargo test\"}},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc_1\",\"status\":\"completed\",\"rawOutput\":{\"text\":\"all tests passed\"}}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Tests are green.\"}}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"usage_update\",\"inputTokens\":80,\"outputTokens\":20}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}",
+    ], "\n")
+    let .Ok(events) = try AgyAcpParser.parse_transcript(transcript) else { assert false; return }
+    assert events.len() == 7
+    assert events[0] == .SessionStarted { remote_session_id: "acp-sess-42" }
+    assert events[1] == .ThinkingDelta { delta: "Planning..." }
+    assert events[2] == .ToolUse { id: "tc_1", name: "run_command", args_json: "{\"cmd\":\"cargo test\"}" }
+    assert events[3] == .PermissionRequest {
+        request_id: "99",
+        tool_name: "run_command",
+        detail: "{\"cmd\":\"cargo test\"}",
+    }
+    assert events[4] == .ToolResult { id: "tc_1", output: "all tests passed", is_error: false }
+    assert events[5] == .TextDelta { delta: "Tests are green." }
+    match events[6] {
+        .TurnFinished { stop_reason, usage } => {
+            assert stop_reason == .Stop
+            assert usage.input == 80
+            assert usage.output == 20
+            assert usage.total_tokens == 100
+        }
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 4. CodexDriver Protocol & Recorded App-Server + Exec Replay Tests
+// ============================================================================
+
+test "CodexDriver command builders and protocol encoders" {
+    let cfg = CodexConfig {
+        binary: "/usr/bin/codex",
+        cwd: "/tmp/repo",
+        model: .Some("gpt-5.3-codex"),
+        thread_id: .Some("thr_9"),
+        approval_policy: .Some("on-request"),
+    }
+    let srv_cmd = CodexDriver.build_app_server_command(cfg)
+    assert srv_cmd.program == "/usr/bin/codex"
+    assert srv_cmd.args[0] == "app-server"
+
+    let exec_cmd = CodexDriver.build_exec_command(cfg, "run checks")
+    assert exec_cmd.args[0] == "exec"
+    assert exec_cmd.args[1] == "--json"
+    assert exec_cmd.args.contains("--model")
+    assert exec_cmd.args.contains("gpt-5.3-codex")
+    assert exec_cmd.args.contains("resume")
+    assert exec_cmd.args.contains("thr_9")
+    assert exec_cmd.args[exec_cmd.args.len() - 1] == "run checks"
+
+    let intr = CodexProtocol.encode_turn_interrupt(5, "thr_9", "turn_2")
+    assert intr.contains("\"method\":\"turn/interrupt\"")
+    assert intr.contains("\"threadId\":\"thr_9\"")
+    assert intr.contains("\"turnId\":\"turn_2\"")
+
+    let appr = CodexProtocol.encode_approval_response("7", true)
+    assert appr.contains("\"id\":7")
+    assert appr.contains("\"decision\":\"accept\"")
+}
+
+test "CodexAppServerParser replays recorded JSON-RPC 2.0 transcript" {
+    let lines: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"codex\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_live_1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_live_1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_live_1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"itemId\":\"r1\",\"delta\":\"Checking tests\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"cmd_1\",\"type\":\"commandExecution\",\"command\":\"echo hi\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"itemId\":\"cmd_1\",\"command\":\"echo hi\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"cmd_1\",\"type\":\"commandExecution\",\"command\":\"echo hi\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"hi\\n\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m1\",\"delta\":\"All \"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"m1\",\"delta\":\"good.\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"m1\",\"type\":\"agentMessage\",\"text\":\"All good.\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":200,\"cachedInputTokens\":50,\"outputTokens\":30,\"totalTokens\":280}}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_live_1\",\"status\":\"completed\"}}}",
+    ]
+    let parser = CodexAppServerParser.new()
+    let events: Vec<DriverEvent> = []
+    for line in lines {
+        let .Ok(evs) = try parser.feed_line(line) else { assert false; return }
+        for ev in evs { events.push(ev.clone()) }
+    }
+
+    assert events.len() == 8
+    assert events[0] == .SessionStarted { remote_session_id: "thr_live_1" }
+    assert events[1] == .ThinkingDelta { delta: "Checking tests" }
+    assert events[2] == .ToolUse { id: "cmd_1", name: "bash", args_json: "{\"command\":\"echo hi\"}" }
+    assert events[3] == .PermissionRequest { request_id: "55", tool_name: "bash", detail: "echo hi" }
+    assert events[4] == .ToolResult { id: "cmd_1", output: "hi\n", is_error: false }
+    assert events[5] == .TextDelta { delta: "All " }
+    assert events[6] == .TextDelta { delta: "good." }
+    match events[7] {
+        .TurnFinished { stop_reason, usage } => {
+            assert stop_reason == .Stop
+            assert usage.input == 200
+            assert usage.cache_read == 50
+            assert usage.output == 30
+            assert usage.total_tokens == 280
+        }
+        _ => assert false
+    }
+
+    let state = parser.state_record()
+    assert state.driver == .CodexAppServer
+    assert state.remote_session_id == .Some("thr_live_1")
+    assert state.remote_turn_id == .Some("turn_live_1")
+    assert state.last_event_seq == 8
+}
+
+test "CodexExecParser replays recorded codex exec --json fallback transcript" {
+    let transcript = bloodpie.pi_ai.join_strs([
+        "{\"type\":\"thread.started\",\"thread_id\":\"thr_exec_88\"}",
+        "{\"type\":\"turn.started\",\"turn_id\":\"turn_exec_1\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"r0\",\"type\":\"reasoning\",\"text\":\"Running lint\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"c0\",\"type\":\"command_execution\",\"command\":\"false\",\"status\":\"in_progress\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"c0\",\"type\":\"command_execution\",\"command\":\"false\",\"aggregated_output\":\"boom\",\"exit_code\":1,\"status\":\"failed\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"m0\",\"type\":\"agent_message\",\"text\":\"Command failed.\"}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":90,\"cached_input_tokens\":10,\"output_tokens\":15}}",
+    ], "\n")
+    let .Ok(events) = try CodexExecParser.parse_transcript(transcript) else { assert false; return }
+    assert events.len() == 6
+    assert events[0] == .SessionStarted { remote_session_id: "thr_exec_88" }
+    assert events[1] == .ThinkingDelta { delta: "Running lint" }
+    assert events[2] == .ToolUse { id: "c0", name: "bash", args_json: "{\"command\":\"false\"}" }
+    assert events[3] == .ToolResult { id: "c0", output: "boom", is_error: true }
+    assert events[4] == .TextDelta { delta: "Command failed." }
+    match events[5] {
+        .TurnFinished { stop_reason, usage } => {
+            assert stop_reason == .Stop
+            assert usage.input == 90
+            assert usage.cache_read == 10
+            assert usage.output == 15
+            assert usage.total_tokens == 115
+        }
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 5. Live spawn_io Mock-CLI Execution Tests (All 3 Drivers + Abort killpg)
+// ============================================================================
+
+test "live spawn_io: ClaudeDriver runs mock claude CLI and captures ProcIdentity + events" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_claude_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "ARGS=\"$$*\"",
+            "case \"$$ARGS\" in",
+            "  *\"-p hello-claude --output-format stream-json --verbose --include-partial-messages --resume prev-1\"*) ;;",
+            "  *) echo '{\"type\":\"error\",\"message\":\"bad args\"}' ; exit 2 ;;",
+            "esac",
+            "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"live-claude-1\"}'",
+            "printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi \"}}}'",
+            "printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"blood\"}}}'",
+            "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}'",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_claude.sh", script_body)?
+        let cfg = ClaudeConfig {
+            binary: bin,
+            resume_id: .Some("prev-1"),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(res) = try ClaudeDriver.run_collect(cfg, "hello-claude") else { assert false; return }
+        assert res.exit.code == 0
+        assert res.state.remote_session_id == .Some("live-claude-1")
+        assert res.state.last_event_seq == 4
+        assert res.events.len() == 4
+        assert res.events[0] == .SessionStarted { remote_session_id: "live-claude-1" }
+        assert res.events[1] == .TextDelta { delta: "hi " }
+        assert res.events[2] == .TextDelta { delta: "blood" }
+        assert res.events[3] is .TurnFinished { stop_reason: .Stop, .. }
+    }
+}
+
+test "live spawn_io: AgyAcpSession bidirectional JSON-RPC 2.0 + live permission roundtrip" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_agy_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "if [ \"$$1\" != \"acp\" ]; then exit 3; fi",
+            "while IFS= read -r line; do",
+            "  case \"$$line\" in",
+            "    *'\"method\":\"initialize\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'",
+            "      ;;",
+            "    *'\"method\":\"session/new\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"live-acp-7\"}}'",
+            "      ;;",
+            "    *'\"method\":\"session/prompt\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"live-acp-7\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"bash\",\"rawInput\":{\"cmd\":\"uname\"}}}}'",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"live-acp-7\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"bash\",\"rawInput\":{\"cmd\":\"uname\"}}}}'",
+            "      ;;",
+            "    *'\"id\":77'*'\"optionId\":\"allow_once\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"live-acp-7\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"completed\",\"rawOutput\":{\"text\":\"Linux\"}}}}'",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"live-acp-7\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"OS is Linux\"}}}}'",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'",
+            "      ;;",
+            "  esac",
+            "done",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_agy.sh", script_body)?
+        let cfg = AgyAcpConfig {
+            binary: bin,
+            cwd: tmp.path().clone(),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(sess) = try AgyAcpSession.start(cfg) else { assert false; return }
+        assert sess.session_id() == .Some("live-acp-7")
+        assert sess.proc_identity().is_some()
+
+        let .Ok(_) = try sess.send_prompt("what os?") else {
+            sess.abort()
+            assert false
+            return
+        }
+
+        let collected: Vec<DriverEvent> = []
+        let responded = false
+        let finished = false
+        for _ in 0..20 {
+            let .Ok(batch_opt) = try sess.next_events() else {
+                sess.abort()
+                assert false
+                return
+            }
+            let .Some(batch) = batch_opt else { break }
+            for ev in batch {
+                match ev {
+                    .PermissionRequest { request_id, .. } => {
+                        let .Ok(_) = try sess.respond_permission(request_id.clone(), .Allow { option_id: "allow_once" }) else {
+                            sess.abort()
+                            assert false
+                            return
+                        }
+                        responded = true
+                    }
+                    .TurnFinished { .. } => finished = true
+                    _ => ()
+                }
+                collected.push(ev.clone())
+            }
+            if finished { break }
+        }
+
+        let state = sess.state_record()
+        let .Ok(exit) = try sess.close() else { assert false; return }
+        assert exit.code == 0
+        assert responded
+        assert finished
+        assert state.driver == .AgyAcp
+        assert state.remote_session_id == .Some("live-acp-7")
+        assert collected.len() == 6
+        assert collected[0] == .SessionStarted { remote_session_id: "live-acp-7" }
+        assert collected[2] is .PermissionRequest { request_id: "77", tool_name: "bash", .. }
+        assert collected[3] == .ToolResult { id: "t1", output: "Linux", is_error: false }
+        assert collected[4] == .TextDelta { delta: "OS is Linux" }
+        assert collected[5] is .TurnFinished { stop_reason: .Stop, .. }
+    }
+}
+
+test "live spawn_io: CodexAppServerSession + CodexExecRun fallback" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_codex_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "if [ \"$$1\" = \"app-server\" ]; then",
+            "  while IFS= read -r line; do",
+            "    case \"$$line\" in",
+            "      *'\"method\":\"initialize\"'*)",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'",
+            "        ;;",
+            "      *'\"method\":\"thread/start\"'*)",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_live_9\"}}}'",
+            "        ;;",
+            "      *'\"method\":\"turn/start\"'*)",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_live_9\"}}}'",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"item/commandExecution/requestApproval\",\"id\":88,\"params\":{\"command\":\"pwd\"}}'",
+            "        ;;",
+            "      *'\"id\":88'*'\"decision\":\"accept\"'*)",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"a1\",\"delta\":\"codex ok\"}}'",
+            "        printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_live_9\",\"status\":\"completed\"}}}'",
+            "        ;;",
+            "    esac",
+            "  done",
+            "  exit 0",
+            "fi",
+            "if [ \"$$1\" = \"exec\" ] && [ \"$$2\" = \"--json\" ]; then",
+            "  printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thr_exec_live\"}'",
+            "  printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"fallback ok\"}}'",
+            "  printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'",
+            "  exit 0",
+            "fi",
+            "exit 4",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_codex.sh", script_body)?
+
+        // 1. Interactive app-server mode
+        let cfg = CodexConfig {
+            binary: bin.clone(),
+            cwd: tmp.path().clone(),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(sess) = try CodexAppServerSession.start(cfg) else { assert false; return }
+        assert sess.thread_id() == .Some("thr_live_9")
+        assert sess.proc_identity().is_some()
+        let .Ok(_) = try sess.start_turn("check pwd") else {
+            sess.abort()
+            assert false
+            return
+        }
+
+        let got_text = false
+        let got_done = false
+        let approved = false
+        for _ in 0..20 {
+            let .Ok(batch_opt) = try sess.next_events() else {
+                sess.abort()
+                assert false
+                return
+            }
+            let .Some(batch) = batch_opt else { break }
+            for ev in batch {
+                match ev {
+                    .PermissionRequest { request_id, .. } => {
+                        let .Ok(_) = try sess.respond_approval(request_id, true) else {
+                            sess.abort()
+                            assert false
+                            return
+                        }
+                        approved = true
+                    }
+                    .TextDelta { delta } => {
+                        if delta == "codex ok" { got_text = true }
+                    }
+                    .TurnFinished { stop_reason, .. } => {
+                        assert stop_reason == .Stop
+                        got_done = true
+                    }
+                    _ => ()
+                }
+            }
+            if got_done { break }
+        }
+        let st = sess.state_record()
+        let .Ok(exit) = try sess.close() else { assert false; return }
+        assert exit.code == 0
+        assert approved && got_text && got_done
+        assert st.remote_session_id == .Some("thr_live_9")
+        assert st.remote_turn_id == .Some("turn_live_9")
+
+        // 2. Fallback `codex exec --json` mode
+        let cfg2 = CodexConfig {
+            binary: bin,
+            cwd: tmp.path().clone(),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(exec_res) = try CodexDriver.run_exec_collect(cfg2, "fallback prompt") else {
+            assert false
+            return
+        }
+        assert exec_res.exit.code == 0
+        assert exec_res.state.remote_session_id == .Some("thr_exec_live")
+        assert exec_res.events.len() == 3
+        assert exec_res.events[1] == .TextDelta { delta: "fallback ok" }
+    }
+}
+
+test "live abort: kill_process_group terminates mock CLI and its sleep grandchild cleanly" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_abort_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "trap '' TERM",
+            "sleep 60 &",
+            "GPID=$$!",
+            "printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"%s\"}\\n' \"$$GPID\"",
+            "sleep 60",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_hang.sh", script_body)?
+        let cfg = ClaudeConfig {
+            binary: bin,
+            read_timeout_ms: 5_000,
+            cancel_grace_ms: 150,
+        }
+        let .Ok(run) = try ClaudeRun.start(cfg, "hang") else { assert false; return }
+        let .Some(parent_ident) = run.proc_identity() else {
+            run.abort()
+            assert false
+            return
+        }
+        assert bloodpie.pi_sys.proc_matches_identity(parent_ident)
+
+        // Read first NDJSON line containing grandchild PID in session_id
+        let .Ok(evs_opt) = try run.next_events() else {
+            run.abort()
+            assert false
+            return
+        }
+        let .Some(evs) = evs_opt else {
+            run.abort()
+            assert false
+            return
+        }
+        assert evs.len() == 1
+        let gpid_str = match evs[0] {
+            .SessionStarted { remote_session_id } => remote_session_id
+            _ => ""
+        }
+        let gpid_opt: Option<u64> = try std.num.parse_u64(gpid_str)
+        let .Some(gpid_u64) = gpid_opt else {
+            run.abort()
+            assert false
+            return
+        }
+        let grand_pid = gpid_u64.to_u32()
+        assert grand_pid > 0
+
+        let .Ok(grand_ident) = try bloodpie.pi_sys.capture_proc_identity(grand_pid) else {
+            run.abort()
+            assert false
+            return
+        }
+        assert bloodpie.pi_sys.proc_matches_identity(grand_ident)
+
+        // Abort kills entire process group (SIGTERM -> grace -> SIGKILL)
+        run.abort()
+
+        // Wait briefly for kernel to finish tearing down both child and grandchild
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while (!proc_is_dead_or_zombie(parent_ident.pid) || !proc_is_dead_or_zombie(grand_pid))
+            && std.sys.Clock.now() < deadline
+        {
+            let _ = std.sys.Clock.now()
+        }
+        assert proc_is_dead_or_zombie(parent_ident.pid)
+        assert proc_is_dead_or_zombie(grand_pid)
+    }
+}
+
+test "live spawn_io: AgyAcpSession resume (session/load) and session/cancel" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_agy_res_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "while IFS= read -r line; do",
+            "  case \"$$line\" in",
+            "    *'\"method\":\"initialize\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'",
+            "      ;;",
+            "    *'\"method\":\"session/load\"'*'\"sessionId\":\"acp-prev-5\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}'",
+            "      ;;",
+            "    *'\"method\":\"session/cancel\"'*'\"sessionId\":\"acp-prev-5\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}'",
+            "      ;;",
+            "  esac",
+            "done",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_agy_resume.sh", script_body)?
+        let cfg = AgyAcpConfig {
+            binary: bin,
+            cwd: tmp.path().clone(),
+            resume_id: .Some("acp-prev-5"),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(sess) = try AgyAcpSession.start(cfg) else { assert false; return }
+        assert sess.session_id() == .Some("acp-prev-5")
+        let .Ok(_) = try sess.send_prompt("long task") else { sess.abort(); assert false; return }
+        let .Ok(_) = try sess.cancel() else { sess.abort(); assert false; return }
+
+        let saw_session = false
+        let saw_aborted = false
+        for _ in 0..10 {
+            let .Ok(batch_opt) = try sess.next_events() else { sess.abort(); assert false; return }
+            let .Some(batch) = batch_opt else { break }
+            for ev in batch {
+                match ev {
+                    .SessionStarted { remote_session_id } => {
+                        if remote_session_id == "acp-prev-5" { saw_session = true }
+                    }
+                    .TurnFinished { stop_reason, .. } => {
+                        if stop_reason == .Aborted { saw_aborted = true }
+                    }
+                    _ => ()
+                }
+            }
+            if saw_aborted { break }
+        }
+        let .Ok(exit) = try sess.close() else { assert false; return }
+        assert exit.code == 0
+        assert saw_session && saw_aborted
+    }
+}
+
+test "live spawn_io: CodexAppServerSession resume (thread/resume) and turn/interrupt" {
+    provide { std.sys.Host, bloodpie.pi_sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_drv_cdx_res_") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+
+        let script_body = bloodpie.pi_ai.join_strs([
+            "#!/bin/sh",
+            "while IFS= read -r line; do",
+            "  case \"$$line\" in",
+            "    *'\"method\":\"initialize\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}'",
+            "      ;;",
+            "    *'\"method\":\"thread/resume\"'*'\"threadId\":\"thr_old_3\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_old_3\"}}}'",
+            "      ;;",
+            "    *'\"method\":\"turn/start\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_77\"}}}'",
+            "      ;;",
+            "    *'\"method\":\"turn/interrupt\"'*'\"turnId\":\"turn_77\"'*)",
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_77\",\"status\":\"interrupted\"}}}'",
+            "      ;;",
+            "  esac",
+            "done",
+        ], "\n")
+        let bin = write_executable_script(tmp.path(), "mock_codex_resume.sh", script_body)?
+        let cfg = CodexConfig {
+            binary: bin,
+            cwd: tmp.path().clone(),
+            thread_id: .Some("thr_old_3"),
+            read_timeout_ms: 5_000,
+        }
+        let .Ok(sess) = try CodexAppServerSession.start(cfg) else { assert false; return }
+        assert sess.thread_id() == .Some("thr_old_3")
+
+        // Drain startup SessionStarted
+        let .Ok(init_evs) = try sess.next_events() else { sess.abort(); assert false; return }
+        assert init_evs.is_some()
+
+        let .Ok(_) = try sess.start_turn("big refactor") else { sess.abort(); assert false; return }
+        // Read turn/started notification so turn_id is captured
+        let .Ok(_) = try sess.next_events() else { sess.abort(); assert false; return }
+        assert sess.turn_id() == .Some("turn_77")
+
+        let .Ok(_) = try sess.interrupt_turn() else { sess.abort(); assert false; return }
+        let .Ok(intr_evs_opt) = try sess.next_events() else { sess.abort(); assert false; return }
+        let .Some(intr_evs) = intr_evs_opt else { sess.abort(); assert false; return }
+        assert intr_evs.len() == 1
+        assert intr_evs[0] is .TurnFinished { stop_reason: .Aborted, .. }
+
+        let .Ok(exit) = try sess.close() else { assert false; return }
+        assert exit.code == 0
+    }
+}
