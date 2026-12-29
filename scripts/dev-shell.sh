@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${MARROW_IMAGE:-${BLOODPIE_IMAGE:-bloodpie-arch-dev:latest}}"
 BLOOD_CACHE_HOST="${MARROW_BLOOD_CACHE_DIR:-$HOME/.cache/blood}"
 mkdir -p "$BLOOD_CACHE_HOST"
+chmod 700 "$BLOOD_CACHE_HOST" 2>/dev/null || true
 
 DOCKER_ARGS=(
     --rm

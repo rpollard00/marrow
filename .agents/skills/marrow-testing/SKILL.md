@@ -1,0 +1,33 @@
+---
+name: marrow-testing
+description: Blood-tests-first testing, guardrail, and upstream parity discipline for the Marrow monorepo. Read before adding guardrails, writing tests, or adapting upstream pi/durable/roam contracts.
+---
+
+# Marrow Testing & Guardrail Discipline
+
+## 1. Blood Tests First (Default Choice)
+
+When encoding a behavioral contract, bug regression, or architecture invariant in Marrow:
+
+1. **Prefer a Blood `test "..."` inside the owning package** (`pkg/<name>/*_tests.blood` or `pkg/<name>/upstream_parity_tests.blood`).
+2. **Prefer shared seams over duplicated config/regex checks.** When a recurring bug comes from a Blood stdlib default (for example, `http.StreamConfig` defaulting `allow_private_ips: false`), fix it once with a shared helper (`marrow.sys.user_endpoint_stream_config(url)`) and test that helper in Blood instead of writing a Python regex scanner.
+3. **Cross-package architecture invariants live in Blood tests too** (`pkg/marrow_sys/arch_guardrails_tests.blood`):
+   - `pkg/ribo_core` purity (no `extern "C"` or `std.sys.{Fs,Process,Net,Env}`).
+   - Zero `wgpu` dependencies across `pkg/*/package.blood`.
+   - Zero Anthropic/Claude driver files in `pkg/mito_drivers/`.
+   - Zero banned internal UI jargon (`Native Chord`, `Widget dock ready`, `✓` tofu) in `pkg/ribo/`.
+   - Zero stubbed CLI handlers in `pkg/mito/subcommands.blood`.
+4. **Keep `scripts/check-guardrails.py` strictly minimal:** only pre-execution safety checks that must run *before* `blood test` executes (specifically ensuring no test or script references `/home/reese/.pi/agent`). Do **not** add new Python regex checks for behaviors that belong in Blood tests.
+
+## 2. Upstream Parity Testing Rules
+
+- Reference upstream `earendil-works/pi` test suites (`packages/coding-agent`, `packages/tui`, `packages/mcp`, `packages/ai`, `packages/codemode`, `packages/durable`, `packages/chord`, `apps/roam`, `apps/roam-mac`) as the behavioral specification before diverging.
+- **Do not make implementations broader than upstream accidentally** (e.g., auto-discovering `.mjs`/`.mts` when upstream only discovers `.ts`/`.js`) unless the divergence is deliberate and documented.
+- **Do not add unasked-for restrictions that break upstream workflows** (e.g., blocking LAN/Tailscale private IPs or `http://` URLs configured by the user in `models.json`, `mcp.json`, or peer links). Always use `marrow.sys.user_endpoint_stream_config(url)` for user-configured endpoints; reserve strict loopback-only HTTP guards for security-sensitive updater redirect chains (`pkg/marrow_update`).
+- Cite the upstream test file name in parity test names, e.g. `test "parity(resources): [skills.test.ts] ..."`.
+- Never mutate `/home/reese/.pi/agent` in any test, fixture, or script — always use `std.r#test.TempDir`.
+
+## 3. Running Tests Without Cache Collisions
+
+- When running parallel builds/tests inside `./scripts/dev-shell.sh`, pass a distinct `MARROW_BLOOD_CACHE_DIR` per concurrent worker so Blood's K2 cache directory is never shared by two writers (`dev-shell.sh` applies `chmod 700` automatically).
+- Every change must pass `blood check`, zero-warning `blood lint`, and `blood test` on affected packages and reverse dependents (`./scripts/ci.sh`).
