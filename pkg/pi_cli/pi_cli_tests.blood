@@ -869,3 +869,352 @@ test "live token-by-token observer emission fires incrementally during RPC handl
     assert deltas[1].contains("\"delta\":\"two \"")
     assert deltas[2].contains("\"delta\":\"three\"")
 }
+
+test "CLI flags parse --plugin, --threads-db, and --runtime-mode with defaults and validation" {
+    // 1. Defaults: threads + mcp enabled, codemode off, ApprovalRequired runtime mode
+    let .Ok(def) = try parse_cli_args(["-p", "hi"]) else { assert false; return }
+    assert def.plugins == PluginConfig { threads: true, mcp: true, codemode: false }
+    assert def.threads_plugin_enabled()
+    assert def.mcp_plugin_enabled()
+    assert !def.codemode_enabled()
+    assert def.threads_db is .None
+    assert def.runtime_mode == .ApprovalRequired
+    assert resolve_threads_db_path(def, "/home/u/.pi/agent") == "/home/u/.pi/agent/threads.sqlite"
+    assert assemble_plugin_tool_defs(def.plugins).len() == 17u64
+
+    // 2. --no-session defaults threads-db to :memory:
+    let .Ok(no_sess) = try parse_cli_args(["--no-session", "-p", "hi"]) else { assert false; return }
+    assert resolve_threads_db_path(no_sess, "/home/u/.pi/agent") == ":memory:"
+
+    // 3. Explicit --plugin, --threads-db, --runtime-mode
+    let .Ok(all_p) = try parse_cli_args([
+        "--plugin", "all",
+        "--threads-db", "/tmp/custom-threads.sqlite",
+        "--runtime-mode", "full-access",
+        "-p", "go",
+    ]) else { assert false; return }
+    assert all_p.plugins == PluginConfig { threads: true, mcp: true, codemode: true }
+    assert all_p.codemode_enabled()
+    assert all_p.threads_db == .Some("/tmp/custom-threads.sqlite")
+    assert resolve_threads_db_path(all_p, "/home/u/.pi/agent") == "/tmp/custom-threads.sqlite"
+    assert all_p.runtime_mode == .FullAccess
+
+    // 4. --plugin=none disables all plugins; comma-separated subset enables exact subset
+    let .Ok(none_p) = try parse_cli_args(["--plugin=none", "--runtime-mode=auto-accept-edits", "-p", "x"]) else {
+        assert false
+        return
+    }
+    assert !none_p.threads_plugin_enabled()
+    assert !none_p.mcp_plugin_enabled()
+    assert !none_p.codemode_enabled()
+    assert assemble_plugin_tool_defs(none_p.plugins).is_empty()
+    assert none_p.runtime_mode == .AutoAcceptEdits
+
+    let .Ok(sub_p) = try parse_cli_args(["--plugin", "threads, codemode", "--runtime-mode", "auto", "-p", "x"]) else {
+        assert false
+        return
+    }
+    assert sub_p.threads_plugin_enabled()
+    assert !sub_p.mcp_plugin_enabled()
+    assert sub_p.codemode_enabled()
+    assert assemble_plugin_tool_defs(sub_p.plugins).len() == 12u64
+    assert sub_p.runtime_mode == .Auto
+
+    // 5. Invalid values rejected cleanly
+    assert (try parse_cli_args(["--plugin", "bogus"])) is .Err(.InvalidValue { flag: "--plugin", .. })
+    assert (try parse_cli_args(["--plugin", ""])) is .Err(.InvalidValue { flag: "--plugin", .. })
+    assert (try parse_cli_args(["--threads-db"])) is .Err(.MissingValue { flag: "--threads-db" })
+    assert (try parse_cli_args(["--runtime-mode", "yolo"])) is .Err(.InvalidValue { flag: "--runtime-mode", .. })
+}
+
+test "end-to-end threads & mcp plugin tool dispatch through LocalToolRunnerAdapter" {
+    provide {
+        std.sys.Host,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi,
+        bloodpie.pi_sys.OpenSslTls,
+        http.DnsLookup,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.sqlite_wal.SqlSys
+    } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_threads_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let db_path = "$dir/threads.sqlite"
+
+        // Set up a mock stdio MCP server to verify mcp_list_servers / mcp_list_tools / mcp_call_tool
+        let server_script = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{},"serverInfo":{"name":"demo","version":"1.0"}}}\n'
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping mock tool","inputSchema":{"type":"object","properties":{}}}]}}\n'
+              ;;
+            *'"method":"tools/call"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"PONG_FROM_PLUGIN"}],"isError":false}}\n'
+              ;;
+          esac
+        done
+        """
+        let script_path = "$dir/mock_mcp_plugin.sh"
+        assert (try std.sys.Fs.write(script_path, std.bytes.of_str(server_script))).is_ok()
+
+        let hub_owned = McpHub.connect_stdio([
+            McpServerConfig {
+                name: "demo",
+                transport: .Stdio { command: "/bin/sh", args: [script_path], timeout_ms: 5_000u64 },
+            },
+        ])
+        let mcp_raw = hub_owned.tools.clone()
+        let mcp_hub = std.sync.Shared.new_mutex(move hub_owned)
+        defer close_shared_mcp_hub(move mcp_hub)
+
+        let .Ok(orch) = try open_shared_thread_orchestrator(db_path, "local") else {
+            assert false
+            return
+        }
+        defer close_shared_thread_orchestrator(move orch)
+
+        let plugins = PluginConfig { threads: true, mcp: true, codemode: true }
+        let tools = ToolsPreset.Default.to_tool_defs()
+        for pt in assemble_plugin_tool_defs(plugins) {
+            tools.push(pt.clone())
+        }
+        let .Ok(cm_owned) = try CodemodeRunner.new(tools, mcp_raw, true) else {
+            assert false
+            return
+        }
+        let cm_runner = std.sync.Shared.new_mutex(cm_owned)
+        defer std.sync.Shared.release_mutex(move cm_runner)
+
+        provide {
+            bloodpie.pi_tools.LocalToolExecutor(),
+            ThreadsAndMcpExtendedTools(plugins, orch, mcp_hub, cm_runner, dir, 5_000u64),
+            LocalToolRunnerAdapter(dir, 5_000u64)
+        } {
+            // 1. thread_launch (shorthand alias -> t3_thread_launch)
+            let launch_res = bloodpie.pi_core.ToolRunner.execute(
+                "thread_launch",
+                "{\"title\":\"Parent Thread\",\"workspace_dir\":\"$dir\",\"initial_prompt\":\"kickoff\"}"
+            )
+            assert !launch_res.is_error
+            let launch_json = match launch_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            let .Ok(parent_rec) = try std.json.decode<bloodpie.pi_threads.ThreadRecord>(launch_json) else {
+                assert false
+                return
+            }
+            let parent_id = parent_rec.id.raw.clone()
+            assert parent_id.starts_with("thr_")
+
+            // 2. delegate_task
+            let del_res = bloodpie.pi_core.ToolRunner.execute(
+                "delegate_task",
+                "{\"parent_thread_id\":\"$parent_id\",\"title\":\"Child Worker\",\"prompt\":\"inspect repo\"}"
+            )
+            assert !del_res.is_error
+            let del_json = match del_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            let .Ok(task_rec) = try std.json.decode<bloodpie.pi_threads.DelegatedTaskRecord>(del_json) else {
+                assert false
+                return
+            }
+            let child_id = task_rec.child_thread_id.raw.clone()
+            assert child_id.starts_with("thr_")
+
+            // 3. thread_send
+            let send_res = bloodpie.pi_core.ToolRunner.execute(
+                "thread_send",
+                "{\"thread_id\":\"$child_id\",\"sender_thread_id\":\"$parent_id\",\"mode\":\"steer\",\"message\":\"focus on tests\"}"
+            )
+            assert !send_res.is_error
+            let send_json = match send_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert send_json.contains("\"effective_mode\":\"steer\"")
+
+            // 4. thread_read
+            let read_res = bloodpie.pi_core.ToolRunner.execute(
+                "thread_read",
+                "{\"thread_id\":\"$child_id\",\"view\":\"messages\"}"
+            )
+            assert !read_res.is_error
+            let read_json = match read_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert read_json.contains("inspect repo")
+            assert read_json.contains("focus on tests")
+
+            // 5. environment_links
+            let env_res = bloodpie.pi_core.ToolRunner.execute("environment_links", "{}")
+            assert !env_res.is_error
+            let env_json = match env_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert env_json == "[]"
+
+            // 6. MCP management plugin tools (mcp_list_servers -> mcp_list_tools -> mcp_call_tool)
+            let srv_res = bloodpie.pi_core.ToolRunner.execute("mcp_list_servers", "{}")
+            assert !srv_res.is_error
+            let srv_json = match srv_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert srv_json.contains("\"name\":\"demo\"")
+
+            let lt_res = bloodpie.pi_core.ToolRunner.execute("mcp_list_tools", "{\"server_name\":\"demo\"}")
+            assert !lt_res.is_error
+            let lt_json = match lt_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert lt_json.contains("\"name\":\"ping\"")
+
+            let call_res = bloodpie.pi_core.ToolRunner.execute(
+                "mcp_call_tool",
+                "{\"server_name\":\"demo\",\"tool_name\":\"ping\",\"arguments\":{}}"
+            )
+            assert !call_res.is_error
+            let call_txt = match call_res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert call_txt == "PONG_FROM_PLUGIN"
+        }
+    }
+}
+
+test "mcp.json converts to McpServerSpec and injects into Codex app-server args and Agy ACP session/new" {
+    let raw_mcp_json = """
+    {
+      "mcpServers": {
+        "fs_mcp": {
+          "command": "/usr/local/bin/mcp-fs",
+          "args": ["--root", "/workspace"],
+          "env": { "MCP_LOG": "info" }
+        },
+        "remote_api": {
+          "url": "https://mcp.example.invalid/v1",
+          "headers": { "Authorization": "Bearer secret-tok-42" }
+        }
+      }
+    }
+    """
+    let parsed = parse_mcp_config_json(raw_mcp_json)
+    assert parsed.len() == 2u64
+
+    let specs = mcp_configs_to_driver_specs(parsed)
+    assert specs.len() == 2u64
+    assert specs[0].name == "fs_mcp"
+    assert specs[0].command == .Some("/usr/local/bin/mcp-fs")
+    assert specs[0].args == ["--root", "/workspace"]
+    assert specs[0].env.len() == 1u64
+    assert specs[0].env[0].name == "MCP_LOG"
+    assert specs[0].env[0].value == "info"
+    assert specs[1].name == "remote_api"
+    assert specs[1].url == .Some("https://mcp.example.invalid/v1")
+    assert specs[1].bearer_token == .Some("secret-tok-42")
+
+    // 1. Inject into T3 CodexDriver.build_app_server_args with RuntimeMode
+    let codex_cfg = bloodpie.pi_drivers.CodexConfig {
+        cwd: "/workspace",
+        runtime_mode: .AutoAcceptEdits,
+        mcp_servers: specs.clone(),
+    }
+    let codex_args = bloodpie.pi_drivers.CodexDriver.build_app_server_args(codex_cfg)
+    let joined_codex = bloodpie.pi_ai.join_strs(codex_args, " ")
+    assert joined_codex.contains("approval_policy=\"on-request\"")
+    assert joined_codex.contains("sandbox_mode=\"workspace-write\"")
+    assert joined_codex.contains("mcp_servers.fs_mcp.command=\"/usr/local/bin/mcp-fs\"")
+    assert joined_codex.contains("mcp_servers.fs_mcp.args=[\"--root\",\"/workspace\"]")
+    assert joined_codex.contains("mcp_servers.fs_mcp.env={MCP_LOG=\"info\"}")
+    assert joined_codex.contains("mcp_servers.remote_api.url=\"https://mcp.example.invalid/v1\"")
+    assert joined_codex.contains("mcp_servers.remote_api.http_headers={Authorization=\"Bearer secret-tok-42\"}")
+
+    // 2. Inject into T3 AgyAcpProtocol.encode_session_new (via encode_mcp_servers_json + encode_session_new_with_mcp)
+    let mcp_json_arr = bloodpie.pi_drivers.AgyAcpProtocol.encode_mcp_servers_json(specs)
+    let acp_new_via_json = bloodpie.pi_drivers.AgyAcpProtocol.encode_session_new(1u64, "/workspace", .Some(mcp_json_arr))
+    let acp_new_direct = bloodpie.pi_drivers.AgyAcpProtocol.encode_session_new_with_mcp(1u64, "/workspace", specs, .None)
+    assert acp_new_via_json == acp_new_direct
+    assert acp_new_direct.contains("\"method\":\"session/new\"")
+    assert acp_new_direct.contains("\"name\":\"fs_mcp\"")
+    assert acp_new_direct.contains("\"command\":\"/usr/local/bin/mcp-fs\"")
+    assert acp_new_direct.contains("\"name\":\"MCP_LOG\",\"value\":\"info\"")
+    assert acp_new_direct.contains("\"type\":\"http\",\"name\":\"remote_api\"")
+    assert acp_new_direct.contains("\"url\":\"https://mcp.example.invalid/v1\"")
+    assert acp_new_direct.contains("\"value\":\"Bearer secret-tok-42\"")
+}
+
+test "QuickJS-NG Code Mode api('delegate thread') discovers threads and mcp plugin tools" {
+    provide {
+        std.sys.Host,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_sys.OpenSslTlsFfi,
+        bloodpie.pi_sys.OpenSslTls,
+        http.DnsLookup,
+        bloodpie.pi_codemode.QjsFfi,
+        bloodpie.sqlite_wal.SqlSys
+    } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("pi_cli_cm_threads_") else {
+            assert false
+            return
+        }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+
+        let .Ok(orch) = try open_shared_thread_orchestrator(":memory:", "local") else {
+            assert false
+            return
+        }
+        defer close_shared_thread_orchestrator(move orch)
+
+        let mcp_hub = std.sync.Shared.new_mutex(McpHub.empty())
+        defer close_shared_mcp_hub(move mcp_hub)
+
+        let plugins = PluginConfig { threads: true, mcp: true, codemode: true }
+        let local_tools = ToolsPreset.Default.to_tool_defs()
+        for pt in assemble_plugin_tool_defs(plugins) {
+            local_tools.push(pt.clone())
+        }
+        let .Ok(runner_owned) = try CodemodeRunner.new(local_tools, [], true) else {
+            assert false
+            return
+        }
+        let runner = std.sync.Shared.new_mutex(runner_owned)
+        defer std.sync.Shared.release_mutex(move runner)
+
+        provide {
+            bloodpie.pi_tools.LocalToolExecutor(),
+            ThreadsAndMcpExtendedTools(plugins, orch, mcp_hub, runner, dir, 5_000u64),
+            LocalToolRunnerAdapter(dir, 5_000u64)
+        } {
+            let js_args = """
+            {"code":"const delDocs = await api('delegate thread'); const handoffDocs = await api('handoff'); const mcpDocs = await api('mcp'); const envs = await hostCall('threads', 't3_environment_links', {}); return { hasDelegate: delDocs.includes('delegate_task'), hasHandoff: handoffDocs.includes('t3_thread_handoff'), hasMcp: mcpDocs.includes('mcp_call_tool'), envsText: envs.text };"}
+            """
+            let res = bloodpie.pi_core.ToolRunner.execute("code_mode", js_args)
+            assert !res.is_error
+            let out_txt = match res.content[0] {
+                .Text { text, .. } => text
+                _ => ""
+            }
+            assert out_txt.contains("\"status\":\"ok\"")
+            assert out_txt.contains("\"hasDelegate\":true")
+            assert out_txt.contains("\"hasHandoff\":true")
+            assert out_txt.contains("\"hasMcp\":true")
+            assert out_txt.contains("\"envsText\":\"[]\"")
+        }
+    }
+}

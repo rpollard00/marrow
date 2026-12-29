@@ -218,8 +218,19 @@ priv fn run_external_driver(
     mut eng: bloodpie.pi_core.SessionEngine,
     prompt: str,
     cwd: str,
-    timestamp: str
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bloodpie.pi_sys.PiSysFfi } {
+    timestamp: str,
+    mcp_specs: Vec<bloodpie.pi_drivers.McpServerSpec>
+) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        bloodpie.pi_sys.PiSysFfi,
+        bloodpie.pi_core.ToolRunner
+    }
+{
     let _ = (try eng.store.append(timestamp, .Message {
         message: .User {
             msg: bloodpie.pi_ai.UserMessage { content: [.Text { text: prompt.clone() }] },
@@ -233,21 +244,99 @@ priv fn run_external_driver(
                 cwd: cwd.clone(),
                 model: args.model.clone(),
                 thread_id,
+                runtime_mode: args.runtime_mode,
+                mcp_servers: mcp_specs.clone(),
             }
-            let res = try bloodpie.pi_drivers.CodexDriver.run_exec_collect(cfg, prompt)
-            match res {
-                .Ok(run_res) => {
-                    let text = emit_driver_events(run_res.events, args.mode)
+            // Prefer T3 `codex app-server` JSON-RPC 2.0 session (with MCP `-c` injection +
+            // RuntimeMode approval/sandbox policy); fall back to `codex exec --json` if unavailable.
+            match try bloodpie.pi_drivers.CodexAppServerSession.start(cfg) {
+                .Ok(sess) => {
+                    let turn_res = try sess.start_turn(prompt)
+                    if turn_res is .Err(err) {
+                        bloodpie.pi_drivers.CodexAppServerSession.abort(move sess)
+                        std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                        return 1u8
+                    }
+                    let all_events: Vec<bloodpie.pi_drivers.DriverEvent> = []
+                    loop {
+                        let next_res = try sess.next_events()
+                        match next_res {
+                            .Ok(.Some(batch)) => {
+                                let finished = false
+                                for ev in batch {
+                                    match ev {
+                                        .PermissionRequest { request_id, tool_kind, .. } => {
+                                            let approve = match args.runtime_mode {
+                                                .FullAccess => true
+                                                .Auto => true
+                                                .AutoAcceptEdits => {
+                                                    tool_kind == "edit"
+                                                        || tool_kind == "fileChange"
+                                                        || tool_kind == "read"
+                                                        || tool_kind == "search"
+                                                }
+                                                .ApprovalRequired => false
+                                            }
+                                            let dec: bloodpie.pi_drivers.CodexApprovalDecision = if approve {
+                                                .Accept
+                                            } else {
+                                                .Decline
+                                            }
+                                            let _ = (try sess.respond_approval_decision(request_id, dec)).ok()
+                                        }
+                                        .DynamicToolCall { request_id, tool, arguments_json, .. } => {
+                                            let tres = bloodpie.pi_core.ToolRunner.execute(tool, arguments_json)
+                                            let parts: Vec<str> = []
+                                            for b in tres.content {
+                                                if b is .Text { text, .. } { parts.push(text.clone()) }
+                                            }
+                                            let body_text = bloodpie.pi_ai.join_strs(parts, "\n")
+                                            let dyn_res = if tres.is_error {
+                                                bloodpie.pi_drivers.CodexDynamicToolResult {
+                                                    success: false,
+                                                    error_message: .Some(body_text),
+                                                }
+                                            } else {
+                                                bloodpie.pi_drivers.CodexDynamicToolResult {
+                                                    success: true,
+                                                    text: .Some(body_text),
+                                                }
+                                            }
+                                            let _ = (try sess.respond_dynamic_tool_call(request_id, dyn_res)).ok()
+                                        }
+                                        .ElicitationRequest { request_id, .. } => {
+                                            let _ = (try sess.respond_elicitation(request_id, .Decline, .None, .None)).ok()
+                                        }
+                                        .TurnFinished { .. } => {
+                                            finished = true
+                                        }
+                                        _ => ()
+                                    }
+                                    all_events.push(ev.clone())
+                                }
+                                if finished { break }
+                            }
+                            .Ok(.None) => break
+                            .Err(err) => {
+                                bloodpie.pi_drivers.CodexAppServerSession.abort(move sess)
+                                std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                                return 1u8
+                            }
+                        }
+                    }
+                    let state_rec = sess.state_record()
+                    let _ = (try bloodpie.pi_drivers.CodexAppServerSession.close(move sess)).ok()
+                    let text = emit_driver_events(all_events, args.mode)
                     let _ = (try eng.store.append(timestamp, .Custom {
                         custom_type: bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE,
-                        data_json: run_res.state.to_json(),
+                        data_json: state_rec.to_json(),
                     })).ok()
                     if !text.is_empty() {
                         let _ = (try eng.store.append(timestamp, .Message {
                             message: .Assistant {
                                 msg: bloodpie.pi_ai.AssistantMessage {
                                     content: [.Text { text }],
-                                    provider: "codex",
+                                    provider: "codex-app-server",
                                     model: target.model.id.clone(),
                                     stop_reason: .Stop,
                                 },
@@ -256,18 +345,47 @@ priv fn run_external_driver(
                     }
                     0u8
                 }
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
-                    1u8
+                .Err(_) => {
+                    let res = try bloodpie.pi_drivers.CodexDriver.run_exec_collect(cfg, prompt)
+                    match res {
+                        .Ok(run_res) => {
+                            let text = emit_driver_events(run_res.events, args.mode)
+                            let _ = (try eng.store.append(timestamp, .Custom {
+                                custom_type: bloodpie.pi_drivers.DRIVER_STATE_CUSTOM_TYPE,
+                                data_json: run_res.state.to_json(),
+                            })).ok()
+                            if !text.is_empty() {
+                                let _ = (try eng.store.append(timestamp, .Message {
+                                    message: .Assistant {
+                                        msg: bloodpie.pi_ai.AssistantMessage {
+                                            content: [.Text { text }],
+                                            provider: "codex",
+                                            model: target.model.id.clone(),
+                                            stop_reason: .Stop,
+                                        },
+                                    },
+                                })).ok()
+                            }
+                            0u8
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("pi-blood: ${format_driver_error(err)}")
+                            1u8
+                        }
+                    }
                 }
             }
         }
         .Agy => {
             let resume_id = find_saved_driver_resume_id(eng.store, .AgyAcp)
-            let cfg = bloodpie.pi_drivers.AgyAcpConfig {
-                cwd: cwd.clone(),
-                resume_id,
+            let cfg = match bloodpie.pi_drivers.discover_agy_acp_binary() {
+                .Some(spec) => bloodpie.pi_drivers.AgyAcpConfig.from_discovered(spec, cwd)
+                .None => bloodpie.pi_drivers.AgyAcpConfig { cwd: cwd.clone() }
             }
+            cfg.resume_id = resume_id
+            cfg.model = args.model.clone()
+            cfg.runtime_mode = args.runtime_mode
+            cfg.mcp_servers = mcp_specs.clone()
             let sess = match try bloodpie.pi_drivers.AgyAcpSession.start(cfg) {
                 .Ok(s) => s
                 .Err(err) => {
@@ -289,7 +407,10 @@ priv fn run_external_driver(
                         let finished = false
                         for ev in batch {
                             if ev is .PermissionRequest { request_id, .. } {
-                                let _ = (try sess.respond_permission(request_id, .Deny {})).ok()
+                                let handled = (try sess.auto_handle_permission(ev.clone(), true)).ok() ?? false
+                                if !handled {
+                                    let _ = (try sess.respond_permission(request_id, .Deny {})).ok()
+                                }
                             }
                             if ev is .TurnFinished { .. } {
                                 finished = true
@@ -662,7 +783,8 @@ priv fn run_mode_dispatch(
     target: ResolvedTarget,
     mut eng: bloodpie.pi_core.SessionEngine,
     cwd: str,
-    ts: str
+    ts: str,
+    mcp_specs: Vec<bloodpie.pi_drivers.McpServerSpec>
 ) -> u8
     needs {
         std.sys.Stdio,
@@ -711,7 +833,7 @@ priv fn run_mode_dispatch(
             }
 
             if args.driver != .Native {
-                return run_external_driver(args, target, mut eng, prompt_text, cwd, ts)
+                return run_external_driver(args, target, mut eng, prompt_text, cwd, ts, mcp_specs)
             }
 
             if args.mode == .Json {
@@ -776,7 +898,8 @@ priv fn run_with_durable_store(
     target: ResolvedTarget,
     mut eng: bloodpie.pi_core.SessionEngine,
     cwd: str,
-    ts: str
+    ts: str,
+    mcp_specs: Vec<bloodpie.pi_drivers.McpServerSpec>
 ) -> u8
     needs {
         std.sys.Stdio,
@@ -813,7 +936,7 @@ priv fn run_with_durable_store(
                     std.sync.Shared.release_mutex(move durable_box)
                 }
                 provide { LiveDurableSink(durable_box) } {
-                    run_mode_dispatch(args, target, mut eng, cwd, ts)
+                    run_mode_dispatch(args, target, mut eng, cwd, ts, mcp_specs)
                 }
             }
             .Err(rerr) => {
@@ -888,6 +1011,7 @@ priv fn run_cli(args: CliArgs) -> u8
     provide { bloodpie.pi_sys.OpenSslTls, http.DnsLookup } {
         // 1. Auto-discover and connect MCP servers (`~/.pi/agent/mcp.json`, `<cwd>/.pi/mcp.json`, `--mcp-config`)
         let mcp_cfgs = discover_mcp_configs(agent_dir, cwd, args.mcp_configs)
+        let mcp_specs = mcp_configs_to_driver_specs(mcp_cfgs)
         let mcp_owned = if mcp_cfgs.is_empty() {
             McpHub.empty()
         } else {
@@ -898,8 +1022,26 @@ priv fn run_cli(args: CliArgs) -> u8
         let mcp_hub = std.sync.Shared.new_mutex(move mcp_owned)
         defer close_shared_mcp_hub(move mcp_hub)
 
-        // 2. Assemble active tool list: built-in + MCP + optional `code_mode`
+        // 2. Open first-class `threads` plugin SQLite WAL orchestrator
+        let threads_db = if args.threads_plugin_enabled() {
+            resolve_threads_db_path(args, agent_dir)
+        } else {
+            ":memory:"
+        }
+        let threads_orch = match try open_shared_thread_orchestrator(threads_db, "local") {
+            .Ok(o) => o
+            .Err(err) => {
+                std.sys.Stdio.eprintln("pi-blood: failed to open threads SQLite WAL store '$threads_db': ${format_thread_error(err)}")
+                return 1u8
+            }
+        }
+        defer close_shared_thread_orchestrator(move threads_orch)
+
+        // 3. Assemble active tool list: built-in + enabled plugins (`threads`, `mcp`) + MCP server tools + optional `code_mode`
         let active_tools = args.tools.to_tool_defs()
+        for pt in assemble_plugin_tool_defs(args.plugins) {
+            active_tools.push(pt.clone())
+        }
         for mt in mcp_ai_tools {
             active_tools.push(mt.clone())
         }
@@ -930,12 +1072,12 @@ priv fn run_cli(args: CliArgs) -> u8
 
         provide {
             bloodpie.pi_tools.LocalToolExecutor(),
-            FullExtendedTools(mcp_hub, cm_runner, cwd, 120_000u64),
+            ThreadsAndMcpExtendedTools(args.plugins, threads_orch, mcp_hub, cm_runner, cwd, 120_000u64),
             LocalToolRunnerAdapter(cwd, 120_000u64)
         } {
             match args.durable_path {
                 .Some(db_path) if !db_path.is_empty() => {
-                    match try run_with_durable_store(db_path, session_id, args, target, mut eng, cwd, ts) {
+                    match try run_with_durable_store(db_path, session_id, args, target, mut eng, cwd, ts, mcp_specs) {
                         .Ok(code) => code
                         .Err(serr) => {
                             std.sys.Stdio.eprintln("pi-blood: failed to open durable SQLite store '$db_path': $serr")
@@ -945,7 +1087,7 @@ priv fn run_cli(args: CliArgs) -> u8
                 }
                 _ => {
                     provide { NoopDurableSink } {
-                        run_mode_dispatch(args, target, mut eng, cwd, ts)
+                        run_mode_dispatch(args, target, mut eng, cwd, ts, mcp_specs)
                     }
                 }
             }
