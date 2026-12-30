@@ -1560,13 +1560,18 @@ pub struct ConversationScanPage {
 /// - Terminal candidate guards blocking subsequent task doc acquisitions and reverts
 /// - Owner existence validation for task and conversation documents.
 pub struct SessionTableTx {
+    pub owner_session_id: str
     pub snap: marrow.cyto_core.SnapshotView
     pub table_written: bool
     pub settled: bool
     pub document_reads: u64
+    priv staged_convs: Vec<marrow.cyto_core.ConversationRecord>
+    priv staged_submissions: Vec<marrow.cyto_core.SubmissionRecord>
     priv staged_entries: Vec<marrow.cyto_core.EntryDraft>
     priv staged_tasks: Vec<marrow.cyto_core.TaskRecord>
     priv staged_docs: Vec<(marrow.cyto_core.DocumentRecord, bool, str)>
+    priv staged_entry_events: Vec<(u64, str)>
+    priv staged_sub_events: Vec<(u64, str)>
     priv terminal_candidates: Map<marrow.cyto_core.TaskId, bool>
     priv read_ids: Map<marrow.cyto_core.DocumentId, bool>
 }
@@ -1578,13 +1583,18 @@ pub fn SessionTableTx.open(sess: DurableSession) -> SessionTableTx
     let _ = ensure_session_open(sess)?
     let snap = session_snapshot()?
     SessionTableTx {
+        owner_session_id: sess.coord.owner_id.clone()
         snap
         table_written: false
         settled: false
         document_reads: 0u64
+        staged_convs: []
+        staged_submissions: []
         staged_entries: []
         staged_tasks: []
         staged_docs: []
+        staged_entry_events: []
+        staged_sub_events: []
         terminal_candidates: Map.new()
         read_ids: Map.new()
     }
@@ -1920,7 +1930,244 @@ pub fn DurableSession.find_document_checked(
     .Ok(found)
 }
 
-/// Atomically commits all staged entries, tasks, and documents to real SQLite WAL and marks `tx` settled.
+/// Admits a submission inside an open `SessionTableTx` (`harness-submit-in-commit.test.ts`):
+/// - Rejects transactions belonging to another Session (`#23231`).
+/// - Enforces `ReadAfterWrite` after the first table write, including consecutive calls (`#23228`).
+/// - Emits the admission span before commit (linking steers to caller + active run, making writes
+///   children of the caller span) and defers `pi.durable.entry`/`pi.durable.submission` events
+///   until `commit_with_harness` succeeds (`#23232`-`#23235`).
+pub fn SessionTableTx.submit_in_commit(
+    mut tx: SessionTableTx,
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    kind: InboxKind,
+    text: str,
+    entry: Option<InputEntrySpec>,
+    request_id: Option<str>,
+    on_abort_keep: bool,
+    now_ms: i64
+) -> Result<SubmitInCommitResult, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if tx.owner_session_id != harness.session.coord.owner_id {
+        return .Err("The transaction belongs to another Session")
+    }
+    ensure_session_open(harness.session)?
+    tx_require_readable(tx, "submit(tx, draft)")?
+    if request_id is .Some(rid) {
+        match try marrow.cyto_core.validate_identity("submission.request_id", rid, false) {
+            .Ok(()) => ()
+            .Err(e) => return .Err("$e")
+        }
+    }
+    let conv_opt: Option<marrow.cyto_core.ConversationRecord> = .None
+    for i in 0..tx.staged_convs.len() {
+        if tx.staged_convs[i].id == conv_id {
+            conv_opt = .Some(tx.staged_convs[i].clone())
+        }
+    }
+    if conv_opt.is_none() {
+        conv_opt = tx.snap.conversations.lookup(conv_id)
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err("conversation ${conv_id.raw} not found")
+    }
+    if request_id is .Some(rid) {
+        let existing_sub: Option<marrow.cyto_core.SubmissionRecord> = .None
+        tx.snap.submissions.for_each { _, s =>
+            if s.conversation_id == conv_id && s.request_id == .Some(rid.clone()) {
+                existing_sub = .Some(s.clone())
+            }
+        }
+        for i in 0..tx.staged_submissions.len() {
+            let s = tx.staged_submissions[i].clone()
+            if s.conversation_id == conv_id && s.request_id == .Some(rid.clone()) {
+                existing_sub = .Some(s)
+            }
+        }
+        if existing_sub is .Some(found) {
+            let p = decode_inbox_payload(found)
+            tx.table_written = true
+            return .Ok(SubmitInCommitResult {
+                submission: found
+                started_run: false
+                deduplicated: true
+                placed_entry_id: p.placed_entry_id
+            })
+        }
+    }
+    let busy = is_conversation_busy(tx.snap, conv_id)
+    if !busy {
+        for i in 0..tx.staged_tasks.len() {
+            let t = tx.staged_tasks[i].clone()
+            if t.conversation_id == conv_id && !t.background && !t.state.is_terminal() {
+                busy = true
+            }
+        }
+    }
+    let queued_existing = 0u64
+    tx.snap.submissions.for_each { _, s =>
+        if s.conversation_id == conv_id && s.status == .Queued {
+            queued_existing += 1u64
+        }
+    }
+    for i in 0..tx.staged_submissions.len() {
+        let s = tx.staged_submissions[i].clone()
+        if s.conversation_id == conv_id && s.status == .Queued {
+            queued_existing += 1u64
+        }
+    }
+    let sub_id = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
+    let head_opt = latest_head_entry_id(tx.snap, conv_id)
+    let placement_kind: Option<str> = match entry {
+        .Some(es) => .Some(es.kind.clone())
+        .None => .None
+    }
+    let entry_payload_json: Option<str> = match entry {
+        .Some(es) => {
+            let cp = ContextEntryPayload.empty().with_model([context_message_user(text.clone())])
+            cp = cp.with_data_json(es.data_json.clone())
+            .Some(std.json.encode(cp))
+        }
+        .None => .None
+    }
+    let started_run = false
+    let placed_eid: Option<marrow.cyto_core.RecordId> = .None
+    let entry_draft_opt: Option<marrow.cyto_core.EntryDraft> = .None
+    let updated_conv = conv.clone()
+    let sub_status = marrow.cyto_core.SubmissionStatus.Queued
+    let sub_epoch = conv.run_epoch
+    if !busy && queued_existing == 0u64 {
+        match kind.clone() {
+            .Write => {
+                let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                placed_eid = .Some(eid)
+                sub_status = .Done
+                let pjson = match entry_payload_json.clone() { .Some(j) => j.clone(), .None => "{\"text\":${std.json.encode(text)}}" }
+                entry_draft_opt = .Some(marrow.cyto_core.EntryDraft {
+                    id: eid
+                    conversation_id: conv_id
+                    parent_id: head_opt
+                    is_head: true
+                    kind: inbox_entry_kind(placement_kind.clone(), "write")
+                    payload_json: pjson
+                })
+            }
+            .Reset { handoff_text } => {
+                let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                placed_eid = .Some(eid)
+                sub_status = .Done
+                let htxt = handoff_text ?? ""
+                let pjson = match entry_payload_json.clone() { .Some(j) => j.clone(), .None => "{\"handoff\":${std.json.encode(htxt)}}" }
+                entry_draft_opt = .Some(marrow.cyto_core.EntryDraft {
+                    id: eid
+                    conversation_id: conv_id
+                    parent_id: head_opt
+                    is_head: true
+                    kind: inbox_entry_kind(placement_kind.clone(), "reset")
+                    payload_json: pjson
+                })
+            }
+            .UserMessage | .Steer | .FollowUp => {
+                let next_epoch = conv.run_epoch.next()
+                let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                started_run = true
+                placed_eid = .Some(eid)
+                sub_status = .Placed
+                sub_epoch = next_epoch
+                updated_conv.run_epoch = next_epoch
+                updated_conv.active_submission = .Some(sub_id)
+                let pjson = match entry_payload_json.clone() { .Some(j) => j.clone(), .None => "{\"text\":${std.json.encode(text)}}" }
+                entry_draft_opt = .Some(marrow.cyto_core.EntryDraft {
+                    id: eid
+                    conversation_id: conv_id
+                    parent_id: head_opt
+                    is_head: true
+                    kind: inbox_entry_kind(placement_kind.clone(), "user")
+                    payload_json: pjson
+                })
+            }
+        }
+    }
+    let payload = InboxPayload {
+        kind: kind.clone()
+        text: text.clone()
+        target_entry_id: head_opt
+        placed_entry_id: placed_eid
+        unanswered_reason: .None
+        entry_kind: placement_kind.clone()
+        entry_payload_json: entry_payload_json.clone()
+        on_abort_keep
+    }
+    let sub = marrow.cyto_core.SubmissionRecord {
+        id: sub_id
+        conversation_id: conv_id
+        request_id: request_id.clone()
+        run_epoch: sub_epoch
+        status: sub_status
+        payload_json: std.json.encode(payload)
+    }
+    tx.staged_convs.push(updated_conv)
+    tx.staged_submissions.push(sub.clone())
+    if entry_draft_opt is .Some(d) {
+        tx.staged_entries.push(d.clone())
+        tx.staged_entry_events.push((d.id.raw, d.kind.clone()))
+    }
+    if sub_status == .Done {
+        tx.staged_sub_events.push((sub.id.raw, "done"))
+    }
+    tx.table_written = true
+    if harness.telemetry.enabled {
+        let is_input_kind = match kind.clone() {
+            .UserMessage | .Steer | .FollowUp => true
+            _ => false
+        }
+        let links: Vec<TelemetryLink> = []
+        let parent_idx: Option<u64> = .None
+        if is_input_kind {
+            if harness.telemetry.active_phase_span_idx is .Some(api) && api < harness.telemetry.spans.len() {
+                links.push(TelemetryLink { target: harness.telemetry.spans[api].context.clone(), attributes: [] })
+            }
+            if kind.clone() is .Steer {
+                if conv.active_submission is .Some(active_sid) {
+                    if harness.telemetry.submission_traces.lookup(active_sid.raw) is .Some(rctx) {
+                        links.push(TelemetryLink { target: rctx, attributes: [] })
+                    }
+                }
+            }
+        } else {
+            parent_idx = harness.telemetry.active_phase_span_idx
+        }
+        let result_label = match sub_status {
+            .Placed => "placed"
+            .Queued => "queued"
+            .Done => "done"
+            .Unanswered => "unanswered"
+        }
+        let si = harness.telemetry.start_span(
+            "pi.durable.submit",
+            parent_idx,
+            .None,
+            links,
+            [("submission.id", tel_u64_str(sub.id.raw)), ("result", result_label)],
+            now_ms
+        )
+        let sctx = harness.telemetry.spans[si].context.clone()
+        harness.telemetry.submission_traces.insert(sub.id.raw, sctx)
+        harness.telemetry.submission_span_idx.insert(sub.id.raw, si)
+        harness.telemetry.end_span_ok(si, now_ms)
+    }
+    .Ok(SubmitInCommitResult {
+        submission: sub
+        started_run
+        deduplicated: false
+        placed_entry_id: placed_eid
+    })
+}
+
+/// Atomically commits all staged conversations, submissions, entries, tasks, and documents to
+/// real SQLite WAL and marks `tx` settled.
 pub fn SessionTableTx.commit(
     mut tx: SessionTableTx,
     mut sess: DurableSession,
@@ -1932,15 +2179,23 @@ pub fn SessionTableTx.commit(
         return .Err(.InvalidState { msg: "Transaction has settled" })
     }
     tx.settled = true
-    if tx.staged_entries.is_empty() && tx.staged_tasks.is_empty() && tx.staged_docs.is_empty() {
+    if tx.staged_convs.is_empty() && tx.staged_submissions.is_empty() && tx.staged_entries.is_empty() && tx.staged_tasks.is_empty() && tx.staged_docs.is_empty() {
         return .Ok(sess.coord.last_seq.raw)
     }
+    let convs_cp = tx.staged_convs.clone()
+    let subs_cp = tx.staged_submissions.clone()
     let entries_cp = tx.staged_entries.clone()
     let tasks_cp = tx.staged_tasks.clone()
     let docs_cp = tx.staged_docs.clone()
     let snap = tx.snap.clone()
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..convs_cp.len() {
+            wtx.put_conversation(convs_cp[i].clone())
+        }
+        for i in 0..subs_cp.len() {
+            wtx.put_submission(subs_cp[i].clone())
+        }
         for i in 0..entries_cp.len() {
             wtx.append_entry(entries_cp[i].clone())
         }
@@ -1958,4 +2213,82 @@ pub fn SessionTableTx.commit(
         .Ok(.None) => .Ok(sess.coord.last_seq.raw)
         .Err(e) => .Err(e)
     }
+}
+
+/// Atomically commits `tx` through `harness`, updating `harness.wakes`, publishing session
+/// events, and emitting deferred `pi.durable.entry`/`pi.durable.submission` events onto
+/// `caller_span_idx` strictly after SQLite WAL commit succeeds (`#23234`, `#23235`, `#23331`).
+pub fn SessionTableTx.commit_with_harness(
+    mut tx: SessionTableTx,
+    mut harness: DurableHarness,
+    caller_span_idx: Option<u64>,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if tx.owner_session_id != harness.session.coord.owner_id {
+        return .Err(.InvalidState { msg: "The transaction belongs to another Session" })
+    }
+    if tx.settled {
+        return .Err(.InvalidState { msg: "Transaction has settled" })
+    }
+    tx.settled = true
+    if tx.staged_convs.is_empty() && tx.staged_submissions.is_empty() && tx.staged_entries.is_empty() && tx.staged_tasks.is_empty() && tx.staged_docs.is_empty() {
+        return .Ok(harness.session.coord.last_seq.raw)
+    }
+    let convs_cp = tx.staged_convs.clone()
+    let subs_cp = tx.staged_submissions.clone()
+    let entries_cp = tx.staged_entries.clone()
+    let tasks_cp = tx.staged_tasks.clone()
+    let docs_cp = tx.staged_docs.clone()
+    let snap = tx.snap.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..convs_cp.len() {
+            wtx.put_conversation(convs_cp[i].clone())
+        }
+        for i in 0..subs_cp.len() {
+            wtx.put_submission(subs_cp[i].clone())
+        }
+        for i in 0..entries_cp.len() {
+            wtx.append_entry(entries_cp[i].clone())
+        }
+        for i in 0..tasks_cp.len() {
+            wtx.put_task(tasks_cp[i].clone())
+        }
+        for i in 0..docs_cp.len() {
+            let (d, is_delta, cj) = docs_cp[i].clone()
+            wtx.put_document(d, is_delta, cj)
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res_opt = match try harness.session.coord.commit_one(plan, now_ms) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let new_seq = harness.session.coord.last_seq.raw
+    if res_opt is .Some(res) {
+        new_seq = res.new_seq.raw
+        harness.wakes.apply_delta(res.delta)
+        let evs: Vec<SessionEvent> = []
+        for i in 0..convs_cp.len() {
+            evs.push(.ConversationUpdated { conversation_id: convs_cp[i].id, seq: res.new_seq })
+        }
+        for i in 0..entries_cp.len() {
+            let ed = entries_cp[i].clone()
+            evs.push(.EntryAppended { conversation_id: ed.conversation_id, entry_id: ed.id, kind: ed.kind.clone(), seq: res.new_seq })
+        }
+        publish_events(mut harness.session, evs)
+        if harness.telemetry.enabled {
+            if caller_span_idx is .Some(si) {
+                for i in 0..tx.staged_entry_events.len() {
+                    harness.telemetry.emit_entry_event(si, tx.staged_entry_events[i].0, tx.staged_entry_events[i].1.clone())
+                }
+                for i in 0..tx.staged_sub_events.len() {
+                    harness.telemetry.emit_submission_event(si, tx.staged_sub_events[i].0, tx.staged_sub_events[i].1.clone(), .None)
+                }
+            }
+        }
+    }
+    .Ok(new_seq)
 }
