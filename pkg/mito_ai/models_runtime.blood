@@ -65,6 +65,7 @@ pub fn RuntimeSignal.release(move sig: RuntimeSignal) -> () {
 @derive(Eq, Show)
 pub struct CredentialStoreState {
     pub entries: Vec<(str, StoredCredential)> = []
+    pub reads: Vec<str> = []
     pub read_count: u64 = 0u64
     pub modify_count: u64 = 0u64
     pub read_error: Option<str> = .None
@@ -107,6 +108,7 @@ pub fn InMemoryCredentialStore.read(
 ) -> std.Result<Option<StoredCredential>, str> {
     store.state.with_mutex { mut g =>
         g.read_count = g.read_count + 1u64
+        g.reads.push(provider_id.clone())
         if g.read_error is .Some(err) {
             return .Err(err.clone())
         }
@@ -266,6 +268,18 @@ pub fn InMemoryCredentialStore.modify_with_signal(
 
 pub fn InMemoryCredentialStore.read_count(store: InMemoryCredentialStore) -> u64 {
     store.state.with_mutex { g => g.read_count }
+}
+
+pub fn InMemoryCredentialStore.reads(store: InMemoryCredentialStore) -> Vec<str> {
+    store.state.with_mutex { g => g.reads.clone() }
+}
+
+pub fn InMemoryCredentialStore.clear_reads(store: InMemoryCredentialStore) -> () {
+    store.state.with_mutex { mut g => g.reads = [] }
+}
+
+pub fn InMemoryCredentialStore.set_read_error(store: InMemoryCredentialStore, err: Option<str>) -> () {
+    store.state.with_mutex { mut g => g.read_error = err.clone() }
 }
 
 pub fn InMemoryCredentialStore.modify_count(store: InMemoryCredentialStore) -> u64 {
@@ -496,6 +510,11 @@ pub struct RuntimeProvider {
     /// When `true` (extension OAuth providers), aborting the caller's request signal
     /// does NOT cancel an already-started OAuth token refresh.
     pub non_cancellable_oauth_refresh: bool = false
+    pub chat_apis: Vec<str> = []
+    pub is_native_registered: bool = false
+    pub deferred_fetch_fn: Option<fn(Model, DeferredHandle, RuntimeStreamOptions) -> AssistantMessage> = .None
+    pub deferred_cancel_fn: Option<fn(Model, DeferredHandle, RuntimeStreamOptions) -> std.Result<(), str>> = .None
+    pub oauth_modify_models_fn: Option<fn(Vec<Model>, StoredCredential) -> Vec<Model>> = .None
     pub stream_fn: Option<fn(Model, RuntimeStreamOptions) -> (Vec<AiEvent>, AssistantMessage)> = .None
 }
 
@@ -533,7 +552,9 @@ pub struct ModelsRuntime {
     pub classifier_models: Vec<ClassifierModel> = []
     pub image_models: Vec<ImageModel> = []
     pub classifier_model_overrides: Vec<(str, Vec<(str, ModelOverride)>)> = []
+    pub image_model_overrides: Vec<(str, Vec<(str, ModelOverride)>)> = []
     pub classifier_provider_apis: Vec<(str, Vec<str>)> = []
+    pub models_json_overlays: Vec<ProviderConfig> = []
     pub provider_api_keys: Vec<(str, str)> = []
     pub runtime_api_keys: Vec<(str, str)> = []
     pub config_error: Option<str> = .None
@@ -804,18 +825,25 @@ pub fn ModelsRuntime.get_available(
         ids.push(p.id.clone())
     }
     for pid in ids {
-        let chk = rt.check_auth(pid.clone())?
-        if chk.is_some() {
-            let mut_allowed: Option<Vec<str>> = .None
-            if rt.find_provider_idx(pid.clone()) is .Some(idx) {
-                mut_allowed = rt.providers[idx].available_model_ids.clone()
-            }
-            for m in rt.get_models(.Some(pid.clone())) {
-                if mut_allowed is .Some(allowed) {
-                    let keep = for aid in allowed.clone() { if aid == m.id { break true } } else { false }
-                    if !keep { continue }
+        match rt.check_auth(pid.clone()) {
+            .Ok(chk) => {
+                if chk.is_some() {
+                    let mut_allowed: Option<Vec<str>> = .None
+                    if rt.find_provider_idx(pid.clone()) is .Some(idx) {
+                        mut_allowed = rt.providers[idx].available_model_ids.clone()
+                    }
+                    for m in rt.get_models(.Some(pid.clone())) {
+                        if mut_allowed is .Some(allowed) {
+                            let keep = for aid in allowed.clone() { if aid == m.id { break true } } else { false }
+                            if !keep { continue }
+                        }
+                        out.push(m.clone())
+                    }
                 }
-                out.push(m.clone())
+            }
+            .Err(err) => {
+                rt.last_availability_error = .Some("Availability refresh: ${err.message}")
+                return .Err(err)
             }
         }
     }
@@ -1188,8 +1216,14 @@ pub fn ModelsRuntime.refresh_with_signal(
             signal_id: sig.id,
             stored: stored_entry.clone(),
         }
+        let prev_available_ids: Vec<str> = []
+        for am in rt.available_snapshot_models {
+            if am.provider == pid { prev_available_ids.push(am.id.clone()) }
+        }
+        let latest_catalog: Option<Vec<Model>> = .None
         match refresh_fn(cache_ctx) {
             .Ok(.Some(models)) => {
+                latest_catalog = .Some(models.clone())
                 let _ = rt.publish_models(pid, gen, .Unchanged, .Some(models), .Some(sig.id))
             }
             .Ok(.None) => ()
@@ -1203,6 +1237,22 @@ pub fn ModelsRuntime.refresh_with_signal(
             }
         }
         if sig.is_aborted() {
+            // Keep only previously available IDs that still exist in current definitions (#20239, #20260).
+            let next_snap: Vec<Model> = []
+            for am in rt.available_snapshot_models {
+                if am.provider != pid { next_snap.push(am.clone()) }
+            }
+            let cur_defs: Vec<Model> = match latest_catalog {
+                .Some(list) => list
+                .None => rt.get_models(.Some(pid.clone()))
+            }
+            for cur in cur_defs {
+                let was_avail = for oid in prev_available_ids.clone() {
+                    if oid == cur.id { break true }
+                } else { false }
+                if was_avail { next_snap.push(cur.clone()) }
+            }
+            rt.available_snapshot_models = next_snap
             result.aborted = true
             break
         }
@@ -1399,9 +1449,50 @@ pub fn ModelsRuntime.stream_simple(
     } else {
         merge_headers(model.headers, opts.headers)
     }
+    // Materialize Cloudflare AI Gateway endpoint placeholders & headers (#20233, #20234).
+    if call_model.provider == "cloudflare-ai-gateway" {
+        call_model.base_url = resolve_cloudflare_gateway_base_url(call_model.base_url, call_env.clone())
+        let cf_env = call_env.clone()
+        if call_key is .Some(ck) && !ck.is_empty() {
+            cf_env.push(("CLOUDFLARE_API_KEY", ck.clone()))
+        }
+        if cloudflare_ai_gateway_resolve_auth(cf_env) is .Some(cf_auth) {
+            let filtered: Vec<(str, str)> = []
+            for h in base_hdrs {
+                let hk = h.0.lower()
+                if hk != "authorization" && hk != "x-api-key" && hk != "cf-aig-authorization" {
+                    filtered.push(h.clone())
+                }
+            }
+            for ch in cf_auth.headers {
+                if ch.1 is .Some(v) { filtered.push((ch.0.clone(), v.clone())) }
+            }
+            base_hdrs = filtered
+            call_env = merge_env_vars(cf_auth.env, call_env)
+        }
+    }
     let call_hdrs: Vec<(str, str)> = match opts.transform_headers {
         .Some(tfn) => tfn(base_hdrs.clone()).clone()
         .None => base_hdrs.clone()
+    }
+
+    // Provider composer chat routing (#20765, #20766): when a native provider starts with no
+    // baseline models and does not list `call_model.api` in `chat_apis`, do not route to its stream_fn.
+    if rt.providers[idx].is_native_registered && rt.providers[idx].baseline_models.is_empty() {
+        let owns_chat_api = false
+        for ca in rt.providers[idx].chat_apis.clone() {
+            if ca == call_model.api.as_str() { owns_chat_api = true; break }
+        }
+        if !owns_chat_api {
+            let err_msg = AssistantMessage {
+                api: call_model.api,
+                provider: call_model.provider.clone(),
+                model: call_model.id.clone(),
+                stop_reason: .Error,
+                error_message: .Some("Provider ${call_model.provider} does not handle chat api \"${call_model.api.as_str()}\""),
+            }
+            return ([.Error { reason: .Error, message: err_msg.clone() }], err_msg)
+        }
     }
 
     let dispatch_opts = RuntimeStreamOptions {
@@ -1877,6 +1968,380 @@ pub fn ModelsRuntime.get_available_classifiers(
     out
 }
 
+priv fn mr_apply_model_override_to_chat(m: Model, ov: ModelOverride) -> Model {
+    let out = m.clone()
+    if ov.name is .Some(n) { out.name = n.clone() }
+    if ov.api is .Some(a) { out.api = a }
+    if ov.base_url is .Some(b) { out.base_url = b.clone() }
+    if ov.reasoning is .Some(r) { out.reasoning = r }
+    if ov.supports_images is .Some(si) { out.supports_images = si }
+    if ov.context_window is .Some(cw) { out.context_window = cw }
+    if ov.max_tokens is .Some(mt) { out.max_tokens = mt }
+    if !ov.headers.is_empty() { out.headers = merge_headers(out.headers, ov.headers) }
+    out
+}
+
+priv fn mr_apply_model_override_to_image(m: ImageModel, ov: ModelOverride) -> ImageModel {
+    let out = m.clone()
+    if ov.name is .Some(n) { out.name = n.clone() }
+    if ov.base_url is .Some(b) { out.base_url = b.clone() }
+    if ov.context_window is .Some(cw) { out.context_window = cw }
+    if !ov.headers.is_empty() { out.headers = merge_headers(out.headers, ov.headers) }
+    out
+}
+
+/// Applies `models.json` overlays (baseUrl, headers, modelOverrides, imageModelOverrides)
+/// above a native provider while preserving its deferred/image/classifier/chat methods.
+priv fn mr_apply_models_json_overlay_to_provider(rt: ModelsRuntime, mut p: RuntimeProvider) -> () {
+    for pc in rt.models_json_overlays {
+        if pc.name != p.id { continue }
+        if !pc.base_url.is_empty() {
+            p.base_url = pc.base_url.clone()
+            for i in 0..p.baseline_models.len() {
+                p.baseline_models[i].base_url = pc.base_url.clone()
+            }
+            for i in 0..p.cached_models.len() {
+                p.cached_models[i].base_url = pc.base_url.clone()
+            }
+            for i in 0..p.cached_all_models.len() {
+                p.cached_all_models[i].base_url = pc.base_url.clone()
+            }
+        }
+        if !pc.headers.is_empty() {
+            p.auth_headers_override = merge_headers(p.auth_headers_override, pc.headers)
+            for i in 0..p.image_models.len() {
+                p.image_models[i].headers = merge_headers(p.image_models[i].headers, pc.headers)
+            }
+        }
+        for ovp in pc.model_overrides {
+            for i in 0..p.baseline_models.len() {
+                if p.baseline_models[i].id == ovp.0 {
+                    p.baseline_models[i] = mr_apply_model_override_to_chat(p.baseline_models[i].clone(), ovp.1)
+                }
+            }
+            for i in 0..p.cached_models.len() {
+                if p.cached_models[i].id == ovp.0 {
+                    p.cached_models[i] = mr_apply_model_override_to_chat(p.cached_models[i].clone(), ovp.1)
+                }
+            }
+            for i in 0..p.cached_all_models.len() {
+                if p.cached_all_models[i].id == ovp.0 {
+                    p.cached_all_models[i] = mr_apply_model_override_to_chat(p.cached_all_models[i].clone(), ovp.1)
+                }
+            }
+        }
+        for m in pc.models {
+            let mm = m.clone()
+            if mm.base_url.is_empty() && !p.base_url.is_empty() { mm.base_url = p.base_url.clone() }
+            let found = false
+            for i in 0..p.cached_models.len() {
+                if p.cached_models[i].id == mm.id {
+                    p.cached_models[i] = mm.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { p.cached_models.push(mm.clone()) }
+            let found_all = false
+            for i in 0..p.cached_all_models.len() {
+                if p.cached_all_models[i].id == mm.id {
+                    p.cached_all_models[i] = mm.clone()
+                    found_all = true
+                    break
+                }
+            }
+            if !found_all { p.cached_all_models.push(mm) }
+        }
+        for ovp in pc.image_model_overrides {
+            for i in 0..p.image_models.len() {
+                if p.image_models[i].id == ovp.0 {
+                    p.image_models[i] = mr_apply_model_override_to_image(p.image_models[i].clone(), ovp.1)
+                }
+            }
+        }
+        for im in pc.image_models {
+            let imm = im.clone()
+            let found = false
+            for i in 0..p.image_models.len() {
+                if p.image_models[i].id == imm.id {
+                    p.image_models[i] = imm.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { p.image_models.push(imm) }
+        }
+    }
+}
+
+/// Registers a native provider, applying any pre-loaded `models.json` overlays above it,
+/// and marking it immediately configured when a stored credential already exists (#20257, #20258, #20261).
+pub fn ModelsRuntime.register_native_provider(mut rt: ModelsRuntime, move p: RuntimeProvider) -> () {
+    let initialized = p
+    initialized.is_native_registered = true
+    if initialized.cached_models.is_empty() && !initialized.baseline_models.is_empty() {
+        initialized.cached_models = initialized.baseline_models.clone()
+        initialized.cached_all_models = initialized.baseline_models.clone()
+    }
+    if initialized.image_models.is_empty() && !initialized.baseline_image_models.is_empty() {
+        initialized.image_models = initialized.baseline_image_models.clone()
+    }
+    if initialized.image_models.is_empty() {
+        for im in rt.image_models.clone() {
+            if im.provider == initialized.id {
+                initialized.image_models.push(im.clone())
+            }
+        }
+    }
+    let pid = initialized.id.clone()
+    mr_apply_models_json_overlay_to_provider(rt, mut initialized)
+    if rt.find_provider_idx(pid.clone()) is .Some(idx) {
+        rt.providers[idx] = initialized
+    } else {
+        rt.providers.push(initialized)
+    }
+    // Apply legacy OAuth modifyModels if credential already stored (#20263).
+    if rt.find_provider_idx(pid.clone()) is .Some(idx) {
+        let mfn_opt = rt.providers[idx].oauth_modify_models_fn
+        if mfn_opt is .Some(mfn) {
+            let stored_cred: Option<StoredCredential> = match rt.credentials.read(pid.clone()) {
+                .Ok(.Some(c)) => .Some(c.clone())
+                _ => .None
+            }
+            match stored_cred {
+                .Some(.OAuth { access, refresh, expires_ms }) => {
+                    let cur_models = rt.providers[idx].cached_models.clone()
+                    let modified = mfn(cur_models, .OAuth { access, refresh, expires_ms }).clone()
+                    rt.providers[idx].cached_models = modified.clone()
+                    rt.providers[idx].cached_all_models = modified
+                }
+                _ => ()
+            }
+        }
+    }
+    // Mark configured immediately if a stored credential exists (#20258).
+    mr_rebuild_snapshot_for_provider(mut rt, pid)
+}
+
+/// Replaces a provider's declared models across EVERY operation (chat, image, classifier)
+/// when an extension registers a provider list (#20246).
+pub fn ModelsRuntime.register_extension_provider(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    api_key: Option<str>,
+    chat_models: Vec<Model>,
+    image_models: Vec<ImageModel>,
+    classifier_models: Vec<ClassifierModel>,
+    image_impl: Option<fn(ImageModel, ImagesContext, ImagesOptions) -> AssistantImages> = .None,
+    classify_impl: Option<fn(ClassifierModel, ClassifierContext, ClassifierCallOptions) -> ClassifierResult> = .None
+) -> () {
+    let eff_images: Vec<ImageModel> = []
+    for im in image_models {
+        let entry = im.clone()
+        entry.provider = provider_id.clone()
+        eff_images.push(entry)
+    }
+    let eff_cls: Vec<ClassifierModel> = []
+    for cm in classifier_models {
+        let entry = cm.clone()
+        entry.provider = provider_id.clone()
+        eff_cls.push(entry)
+    }
+    // Replace global classifier list entries for this provider.
+    let kept_cls: Vec<ClassifierModel> = []
+    for cm in rt.classifier_models {
+        if cm.provider != provider_id { kept_cls.push(cm.clone()) }
+    }
+    for cm in eff_cls { kept_cls.push(cm.clone()) }
+    rt.classifier_models = kept_cls
+    // Replace global image list entries for this provider.
+    let kept_img: Vec<ImageModel> = []
+    for im in rt.image_models {
+        if im.provider != provider_id { kept_img.push(im.clone()) }
+    }
+    for im in eff_images.clone() { kept_img.push(im.clone()) }
+    rt.image_models = kept_img
+
+    let rp = RuntimeProvider {
+        id: provider_id.clone(),
+        name: provider_id.clone(),
+        ambient_api_key: api_key.clone(),
+        baseline_models: chat_models.clone(),
+        cached_models: chat_models.clone(),
+        cached_all_models: chat_models.clone(),
+        baseline_image_models: eff_images.clone(),
+        image_models: eff_images,
+        image_impl,
+        classify_impl,
+    }
+    if rt.find_provider_idx(provider_id.clone()) is .Some(idx) {
+        rt.providers[idx] = rp
+    } else {
+        rt.providers.push(rp)
+    }
+}
+
+/// Returns IDs of all providers registered via `register_native_provider`.
+pub fn ModelsRuntime.get_registered_provider_ids(rt: ModelsRuntime) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in rt.providers {
+        if p.is_native_registered { out.push(p.id.clone()) }
+    }
+    out
+}
+
+/// Registers a classifier API as owned by `provider_id` (even before any model is added, #20256).
+pub fn ModelsRuntime.register_classifier_api(mut rt: ModelsRuntime, provider_id: str, api: str) -> () {
+    for i in 0..rt.classifier_provider_apis.len() {
+        if rt.classifier_provider_apis[i].0 == provider_id {
+            for a in rt.classifier_provider_apis[i].1 {
+                if a == api { return () }
+            }
+            rt.classifier_provider_apis[i].1.push(api.clone())
+            return ()
+        }
+    }
+    rt.classifier_provider_apis.push((provider_id.clone(), [api.clone()]))
+}
+
+/// Fetches a deferred response through the owning provider, resolving auth and running
+/// `transform_headers` once while preserving native deferred methods through overlays (#20259).
+pub fn ModelsRuntime.fetch_deferred(
+    mut rt: ModelsRuntime,
+    model: Model,
+    handle: DeferredHandle,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    now_ms: i64 = 1_000_000
+) -> AssistantMessage {
+    let .Some(idx) = rt.find_provider_idx(model.provider.clone()) else {
+        return AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Unknown provider: ${model.provider}"),
+        }
+    }
+    let resolved_opt = (rt.get_auth(model.provider.clone(), .Some(model.clone()), RuntimeAuthOptions { api_key: opts.api_key.clone(), env: opts.env.clone() }, now_ms)).ok() ?? .None
+    let call_model = model.clone()
+    let call_key = opts.api_key.clone()
+    let call_env = opts.env.clone()
+    let base_hdrs = match resolved_opt {
+        .Some(res) => {
+            if res.base_url is .Some(bu) { call_model.base_url = bu.clone() }
+            if call_key.is_none() { call_key = res.api_key.clone() }
+            call_env = merge_env_vars(res.env, opts.env)
+            merge_headers(res.headers, opts.headers)
+        }
+        .None => merge_headers(model.headers, opts.headers)
+    }
+    let call_hdrs = match opts.transform_headers {
+        .Some(tfn) => tfn(base_hdrs).clone()
+        .None => base_hdrs
+    }
+    let dispatch = RuntimeStreamOptions {
+        api_key: call_key,
+        env: call_env,
+        headers: call_hdrs,
+        transform_headers: .None,
+        telemetry: opts.telemetry.clone(),
+    }
+    let ffn_opt = rt.providers[idx].deferred_fetch_fn
+    if ffn_opt is .Some(ffn) {
+        return ffn(call_model, handle.clone(), dispatch).clone()
+    }
+    AssistantMessage {
+        api: call_model.api,
+        provider: call_model.provider.clone(),
+        model: call_model.id.clone(),
+        stop_reason: .Error,
+        error_message: .Some("Provider ${call_model.provider} does not support deferred fetch"),
+    }
+}
+
+/// Cancels a deferred response through the owning provider, rejecting non-chat models (#20249).
+pub fn ModelsRuntime.cancel_deferred(
+    mut rt: ModelsRuntime,
+    model: Model,
+    handle: DeferredHandle,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    now_ms: i64 = 1_000_000
+) -> std.Result<(), str> {
+    let .Some(idx) = rt.find_provider_idx(model.provider.clone()) else {
+        return .Err("Unknown provider: ${model.provider}")
+    }
+    let resolved_opt = (rt.get_auth(model.provider.clone(), .Some(model.clone()), RuntimeAuthOptions { api_key: opts.api_key.clone(), env: opts.env.clone() }, now_ms)).ok() ?? .None
+    let call_model = model.clone()
+    let call_key = opts.api_key.clone()
+    let call_env = opts.env.clone()
+    let base_hdrs = match resolved_opt {
+        .Some(res) => {
+            if res.base_url is .Some(bu) { call_model.base_url = bu.clone() }
+            if call_key.is_none() { call_key = res.api_key.clone() }
+            call_env = merge_env_vars(res.env, opts.env)
+            merge_headers(res.headers, opts.headers)
+        }
+        .None => merge_headers(model.headers, opts.headers)
+    }
+    let call_hdrs = match opts.transform_headers {
+        .Some(tfn) => tfn(base_hdrs).clone()
+        .None => base_hdrs
+    }
+    let dispatch = RuntimeStreamOptions {
+        api_key: call_key,
+        env: call_env,
+        headers: call_hdrs,
+        transform_headers: .None,
+        telemetry: opts.telemetry.clone(),
+    }
+    let cfn_opt = rt.providers[idx].deferred_cancel_fn
+    if cfn_opt is .Some(cfn) {
+        return cfn(call_model, handle.clone(), dispatch).clone()
+    }
+    .Err("Provider ${call_model.provider} does not support deferred cancel")
+}
+
+/// Rejects non-chat models at deferred fetch/cancel entry points before provider dispatch (#20249).
+pub fn ModelsRuntime.fetch_deferred_any(
+    mut rt: ModelsRuntime,
+    any: AnyModel,
+    handle: DeferredHandle,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    now_ms: i64 = 1_000_000
+) -> AssistantMessage {
+    match any {
+        .Chat { model } => rt.fetch_deferred(model, handle, opts, now_ms)
+        .Image { model } => AssistantMessage {
+            api: .Custom,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Model ${model.provider}/${model.id} is not a chat model"),
+        }
+        .Classifier { model } => AssistantMessage {
+            api: .Custom,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Model ${model.provider}/${model.id} is not a chat model"),
+        }
+    }
+}
+
+pub fn ModelsRuntime.cancel_deferred_any(
+    mut rt: ModelsRuntime,
+    any: AnyModel,
+    handle: DeferredHandle,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    now_ms: i64 = 1_000_000
+) -> std.Result<(), str> {
+    match any {
+        .Chat { model } => rt.cancel_deferred(model, handle, opts, now_ms)
+        .Image { model } => .Err("Model ${model.provider}/${model.id} is not a chat model")
+        .Classifier { model } => .Err("Model ${model.provider}/${model.id} is not a chat model")
+    }
+}
+
 /// Loads `models.json` into `ModelsRuntime`, preserving built-in classifier compat when
 /// provider `compat` has no System One fields, applying `classifierModelOverrides` only to
 /// classifiers, and `modelOverrides` only to chat models.
@@ -1890,11 +2355,40 @@ pub fn ModelsRuntime.load_models_json(mut rt: ModelsRuntime, raw: str) -> () {
     }
     rt.config_error = .None
     for pc in cat.providers {
+        rt.models_json_overlays.push(pc.clone())
         if pc.api_key_expr is .Some(ak) && !ak.is_empty() && !ak.starts_with("$") && !ak.starts_with("!") {
             rt.provider_api_keys.push((pc.name.clone(), ak.clone()))
         }
         if !pc.classifier_model_overrides.is_empty() {
             rt.classifier_model_overrides.push((pc.name.clone(), pc.classifier_model_overrides.clone()))
+        }
+        if !pc.image_model_overrides.is_empty() {
+            rt.image_model_overrides.push((pc.name.clone(), pc.image_model_overrides.clone()))
+        }
+        // Apply provider headers and imageModelOverrides to built-in image models (#20250, #20253).
+        for i in 0..rt.image_models.len() {
+            if rt.image_models[i].provider == pc.name {
+                if !pc.headers.is_empty() {
+                    rt.image_models[i].headers = merge_headers(rt.image_models[i].headers, pc.headers)
+                }
+                for ovp in pc.image_model_overrides {
+                    if ovp.0 == rt.image_models[i].id {
+                        rt.image_models[i] = mr_apply_model_override_to_image(rt.image_models[i].clone(), ovp.1)
+                    }
+                }
+            }
+        }
+        // Add or replace declared image models (#20252).
+        for im in pc.image_models {
+            let replaced = false
+            for i in 0..rt.image_models.len() {
+                if rt.image_models[i].provider == im.provider && rt.image_models[i].id == im.id {
+                    rt.image_models[i] = im.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { rt.image_models.push(im.clone()) }
         }
         // Propagate provider baseUrl, headers, and System-One-only compat fields to built-in classifiers.
         for i in 0..rt.classifier_models.len() {
@@ -1935,15 +2429,22 @@ pub fn ModelsRuntime.load_models_json(mut rt: ModelsRuntime, raw: str) -> () {
                 }
             }
         }
-        // Register chat models on this provider (separate from classifiers).
-        if !pc.models.is_empty() {
-            let rp = RuntimeProvider {
-                id: pc.name.clone(),
-                name: pc.name.clone(),
-                base_url: pc.base_url.clone(),
-                baseline_models: pc.models.clone(),
+        // Register/update chat models on this provider (separate from classifiers), preserving existing native handlers.
+        if !pc.models.is_empty() || !pc.model_overrides.is_empty() || !pc.headers.is_empty() || !pc.base_url.is_empty() {
+            if rt.find_provider_idx(pc.name.clone()) is .Some(eidx) {
+                let existing = rt.providers[eidx].clone()
+                mr_apply_models_json_overlay_to_provider(rt, mut existing)
+                rt.providers[eidx] = existing
+            } else if !pc.models.is_empty() {
+                let rp = RuntimeProvider {
+                    id: pc.name.clone(),
+                    name: pc.name.clone(),
+                    base_url: pc.base_url.clone(),
+                    baseline_models: pc.models.clone(),
+                    auth_headers_override: pc.headers.clone(),
+                }
+                rt.set_provider(move rp)
             }
-            rt.set_provider(move rp)
         }
     }
 }
@@ -2256,6 +2757,52 @@ pub fn ModelsRuntime.login_synchronized(
     .Ok(credential.clone())
 }
 
+/// Commits a login credential with a hook invoked after the credential is written
+/// (before post-commit synchronization settles) so callers can observe concurrent aborts (#20242).
+pub fn ModelsRuntime.login_synchronized_with_commit_hook(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    credential: StoredCredential,
+    on_committed: () -> (),
+    sync_fn: () -> std.Result<(), str>,
+    is_aborted: () -> bool
+) -> std.Result<StoredCredential, CredentialSynchronizationError> needs { std.sys.Clock } {
+    let .Some(_idx) = rt.find_provider_idx(provider_id) else {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .None,
+            message: "Unknown provider: $provider_id",
+        })
+    }
+    let is_aborted_now = is_aborted()
+    let sync_handle = rt.provider_sync_handle()
+    acquire_provider_sync(sync_handle, provider_id)
+    rt.credentials.set(provider_id, credential.clone())
+    on_committed()
+    mr_rebuild_snapshot_for_provider(mut rt, provider_id)
+    let sync_res = sync_fn()
+    release_provider_sync(sync_handle, provider_id)
+    std.sync.Shared.release_mutex(move sync_handle)
+    if sync_res is .Err(msg) {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .Some(credential.clone()),
+            message: msg,
+        })
+    }
+    if is_aborted_now || is_aborted() {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .Some(credential.clone()),
+            message: "AbortError",
+        })
+    }
+    .Ok(credential.clone())
+}
+
 /// Acquires the per-provider credential synchronization lock (different providers run concurrently;
 /// same-provider operations serialize cleanly).
 pub fn acquire_provider_sync(
@@ -2299,6 +2846,7 @@ pub fn ModelsRuntime.provider_sync_handle(
 }
 
 /// Removes a credential and updates local availability for ONLY `provider_id`.
+/// Reverts any legacy OAuth `modifyModels` additions back to `baseline_models` (#20263).
 pub fn ModelsRuntime.logout_synchronized(
     mut rt: ModelsRuntime,
     provider_id: str
@@ -2306,6 +2854,13 @@ pub fn ModelsRuntime.logout_synchronized(
     let sync_handle = rt.provider_sync_handle()
     acquire_provider_sync(sync_handle, provider_id)
     rt.credentials.delete(provider_id)
+    if rt.find_provider_idx(provider_id.clone()) is .Some(idx) {
+        if rt.providers[idx].oauth_modify_models_fn.is_some() {
+            let base = rt.providers[idx].baseline_models.clone()
+            rt.providers[idx].cached_models = base.clone()
+            rt.providers[idx].cached_all_models = base
+        }
+    }
     mr_rebuild_snapshot_for_provider(mut rt, provider_id)
     release_provider_sync(sync_handle, provider_id)
     std.sync.Shared.release_mutex(move sync_handle)

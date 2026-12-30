@@ -1,0 +1,681 @@
+/// Remote pi.dev model catalog overlay (`withRemoteCatalog`) and personalized
+/// per-credential catalog (`withPersonalizedCatalog`).
+/// Ports upstream `packages/coding-agent/src/core/remote-catalog-provider.ts`.
+namespace marrow.mito_ai
+
+pub const REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS: u64 = 4_000u64
+pub const REMOTE_CATALOG_MODEL_TYPES: [str; 3] = ["chat", "image", "classifier"]
+pub const REMOTE_CATALOG_CLIENT_VERSION: str = "1.12.0"
+
+/// Persisted typed catalog entry holding chat, image, and classifier models.
+@derive(Eq, Show)
+pub struct TypedModelsStoreEntry {
+    pub provider: str
+    pub models: Vec<AnyModel> = []
+    pub last_modified: Option<i64> = .None
+    pub checked_at: Option<i64> = .None
+    pub etag: Option<str> = .None
+}
+
+pub struct TypedModelsStoreState {
+    pub entries: Vec<TypedModelsStoreEntry> = []
+}
+
+/// Thread-safe in-memory store for `TypedModelsStoreEntry` (shared across `scope { fork { ... } }`).
+pub struct TypedModelsStore {
+    pub state: std.sync.Shared<std.sync.Mutex<TypedModelsStoreState>>
+}
+
+pub fn TypedModelsStore.new() -> TypedModelsStore {
+    TypedModelsStore {
+        state: std.sync.Shared.new_mutex<TypedModelsStoreState>(TypedModelsStoreState {}),
+    }
+}
+
+pub fn TypedModelsStore.share(store: TypedModelsStore) -> TypedModelsStore {
+    TypedModelsStore { state: store.state.share() }
+}
+
+pub fn TypedModelsStore.release(move store: TypedModelsStore) -> () {
+    std.sync.Shared.release_mutex(move store.state)
+}
+
+pub fn TypedModelsStore.read(store: TypedModelsStore, provider_id: str) -> Option<TypedModelsStoreEntry> {
+    store.state.with_mutex { g =>
+        for e in g.entries {
+            if e.provider == provider_id { return .Some(e.clone()) }
+        }
+        .None
+    }
+}
+
+pub fn TypedModelsStore.write(store: TypedModelsStore, entry: TypedModelsStoreEntry) -> () {
+    store.state.with_mutex { mut g =>
+        for i in 0..g.entries.len() {
+            if g.entries[i].provider == entry.provider {
+                g.entries[i] = entry.clone()
+                return ()
+            }
+        }
+        g.entries.push(entry.clone())
+    }
+}
+
+pub fn TypedModelsStore.delete(store: TypedModelsStore, provider_id: str) -> () {
+    store.state.with_mutex { mut g =>
+        let next: Vec<TypedModelsStoreEntry> = []
+        for e in g.entries {
+            if e.provider != provider_id { next.push(e.clone()) }
+        }
+        g.entries = next
+    }
+}
+
+/// Shared catalog request captured for assertions (URL + headers).
+@derive(Eq, Show)
+pub struct RemoteCatalogRequest {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+}
+
+/// Options controlling a remote catalog refresh.
+@derive(Eq, Show)
+pub struct RemoteCatalogRefreshOpts {
+    pub allow_network: bool = true
+    pub force: bool = false
+}
+
+priv fn rc_is_supported_type(t: str) -> bool {
+    t == "chat" || t == "image" || t == "classifier"
+}
+
+priv fn rc_merge_any_models(baseline: Vec<AnyModel>, dynamic: Vec<AnyModel>) -> Vec<AnyModel> {
+    let out = baseline.clone()
+    for dm in dynamic {
+        let dt = get_model_type(dm)
+        let did = any_model_id(dm)
+        let replaced = false
+        for i in 0..out.len() {
+            if get_model_type(out[i]) == dt && any_model_id(out[i]) == did {
+                out[i] = dm.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(dm.clone())
+        }
+    }
+    out
+}
+
+priv fn rc_parse_single_any(provider_id: str, v: std.json.Value) -> Option<AnyModel> {
+    if !(v is .Object { .. }) { return .None }
+    let .Some(idv) = jv_obj_field(v, "id") else { return .None }
+    let .Some(id) = jv_str(idv) else { return .None }
+    if id.is_empty() { return .None }
+    let mtype = match jv_obj_field(v, "type") {
+        .Some(tv) => match jv_str(tv) {
+            .Some(ts) => ts
+            .None => return .None
+        }
+        .None => "chat"
+    }
+    if !rc_is_supported_type(mtype) { return .None }
+    let name = match jv_obj_field(v, "name") { .Some(nv) => jv_str(nv) ?? id.clone(), .None => id.clone() }
+    let api_s = match jv_obj_field(v, "api") { .Some(av) => jv_str(av) ?? "", .None => "" }
+    let base_url = match jv_obj_field(v, "baseUrl") { .Some(bv) => jv_str(bv) ?? "", .None => "" }
+    let cw = match jv_obj_field(v, "contextWindow") {
+        .Some(cv) => match jv_number_f64(cv) { .Some(f) => f.to_u64(), .None => 0u64 }
+        .None => 0u64
+    }
+    if mtype == "image" {
+        return .Some(.Image {
+            model: ImageModel {
+                id,
+                name,
+                api: api_s,
+                provider: provider_id.clone(),
+                base_url,
+                input: ["text"],
+                output: ["image"],
+                context_window: cw,
+                supports_images: true,
+            },
+        })
+    }
+    if mtype == "classifier" {
+        return .Some(.Classifier {
+            model: ClassifierModel {
+                id,
+                name,
+                provider: provider_id.clone(),
+                api: api_s,
+                image_input: "none",
+                max_images_per_request: 0u64,
+                input_price_per_million: 0.0,
+                base_url,
+                context_window: cw,
+            },
+        })
+    }
+    let reasoning = match jv_obj_field(v, "reasoning") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    let mt = match jv_obj_field(v, "maxTokens") {
+        .Some(mv) => match jv_number_f64(mv) { .Some(f) => f.to_u64(), .None => 0u64 }
+        .None => 0u64
+    }
+    .Some(.Chat {
+        model: Model {
+            id,
+            name,
+            api: if api_s.is_empty() { .OpenAiCompletions } else { KnownApi.parse(api_s) },
+            provider: provider_id.clone(),
+            base_url,
+            reasoning,
+            context_window: cw,
+            max_tokens: mt,
+        },
+    })
+}
+
+/// Parses a remote catalog JSON payload (array, `{"models":[...]}`, or keyed object)
+/// into typed `AnyModel`s, overwriting `provider` with `provider_id` and dropping unknown types.
+pub fn parse_remote_catalog_any_models(provider_id: str, raw_json: str) -> std.Result<Vec<AnyModel>, str> {
+    let .Some(body) = jv_decode(raw_json) else {
+        return .Err("Invalid model catalog for provider \"$provider_id\"")
+    }
+    let items: Vec<std.json.Value> = match body {
+        .List { .. } => jv_list_items(body)
+        .Object { .. } => match jv_obj_field(body, "models") {
+            .Some(mv) if mv is .List { .. } => jv_list_items(mv)
+            _ => jv_obj_vals(body)
+        }
+        _ => return .Err("Invalid model catalog for provider \"$provider_id\"")
+    }
+    let out: Vec<AnyModel> = []
+    for item in items {
+        if rc_parse_single_any(provider_id, item) is .Some(m) {
+            out.push(m)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn rc_is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+priv fn rc_month_from_name(name: str) -> Option<i64> {
+    let low = name.lower()
+    if low == "jan" { return .Some(1i64) }
+    if low == "feb" { return .Some(2i64) }
+    if low == "mar" { return .Some(3i64) }
+    if low == "apr" { return .Some(4i64) }
+    if low == "may" { return .Some(5i64) }
+    if low == "jun" { return .Some(6i64) }
+    if low == "jul" { return .Some(7i64) }
+    if low == "aug" { return .Some(8i64) }
+    if low == "sep" { return .Some(9i64) }
+    if low == "oct" { return .Some(10i64) }
+    if low == "nov" { return .Some(11i64) }
+    if low == "dec" { return .Some(12i64) }
+    .None
+}
+
+/// Parses an RFC 7231 IMF-fixdate header (e.g. `"Tue, 01 Dec 2026 12:00:00 GMT"`) into epoch ms.
+/// Returns `0` when missing or unparseable (matching upstream `readCatalog`).
+pub fn parse_http_date_ms(header: str) -> i64 {
+    let s = header.trim()
+    if s.is_empty() { return 0i64 }
+    let work = match (try s.find(",")).ok() {
+        .Some(ci) => s[ci + 1u64..s.len()].trim().clone()
+        .None => s
+    }
+    let parts: Vec<str> = []
+    for p in work.split(" ") {
+        let t = p.trim()
+        if !t.is_empty() { parts.push(t.clone()) }
+    }
+    if parts.len() < 4u64 { return 0i64 }
+    let day_opt: Option<u64> = try parts[0u64].parse_u64()
+    let .Some(day_u) = day_opt else { return 0i64 }
+    let .Some(month) = rc_month_from_name(parts[1u64]) else { return 0i64 }
+    let year_opt: Option<u64> = try parts[2u64].parse_u64()
+    let .Some(year_u) = year_opt else { return 0i64 }
+    let time_parts: Vec<str> = []
+    for tp in parts[3u64].split(":") { time_parts.push(tp.clone()) }
+    if time_parts.len() != 3u64 { return 0i64 }
+    let hour_opt: Option<u64> = try time_parts[0u64].parse_u64()
+    let .Some(hour_u) = hour_opt else { return 0i64 }
+    let min_opt: Option<u64> = try time_parts[1u64].parse_u64()
+    let .Some(min_u) = min_opt else { return 0i64 }
+    let sec_opt: Option<u64> = try time_parts[2u64].parse_u64()
+    let .Some(sec_u) = sec_opt else { return 0i64 }
+
+    let year = year_u.to_i64()
+    let day = day_u.to_i64()
+    if year < 1970i64 || day < 1i64 || day > 31i64 { return 0i64 }
+    let days: i64 = 0i64
+    let y = 1970i64
+    while y < year {
+        days = days + if rc_is_leap_year(y) { 366i64 } else { 365i64 }
+        y = y + 1i64
+    }
+    let mdays: [i64; 12] = [31i64, 28i64, 31i64, 30i64, 31i64, 30i64, 31i64, 31i64, 30i64, 31i64, 30i64, 31i64]
+    let m = 1i64
+    while m < month {
+        days = days + mdays[(m - 1i64).to_u64()]
+        if m == 2i64 && rc_is_leap_year(year) { days = days + 1i64 }
+        m = m + 1i64
+    }
+    days = days + (day - 1i64)
+    let total_secs = days * 86_400i64 + hour_u.to_i64() * 3_600i64 + min_u.to_i64() * 60i64 + sec_u.to_i64()
+    total_secs * 1_000i64
+}
+
+/// Whether a remote catalog timestamp is newer than the local generated catalog timestamp.
+pub fn remote_catalog_is_newer(last_modified: Option<i64>, local_generated_at: Option<i64>) -> bool {
+    match local_generated_at {
+        .None => true
+        .Some(local_ts) => match last_modified {
+            .Some(remote_ts) => remote_ts > local_ts
+            .None => false
+        }
+    }
+}
+
+/// Builds the canonical remote catalog URL and headers (`User-Agent: pi/<version>`, `?types=...`,
+/// and `If-None-Match` when a non-empty cached validator is present).
+pub fn build_remote_catalog_request(
+    provider_id: str,
+    catalog_base_url: str,
+    validator: Option<str> = .None
+) -> RemoteCatalogRequest {
+    let base = pa_strip_trailing_slashes(catalog_base_url)
+    let types = "${REMOTE_CATALOG_MODEL_TYPES[0u64]},${REMOTE_CATALOG_MODEL_TYPES[1u64]},${REMOTE_CATALOG_MODEL_TYPES[2u64]}"
+    let url = "$base/api/models/providers/${url_encode_component(provider_id)}?types=$types"
+    let headers: Vec<(str, str)> = [
+        ("accept", "application/json"),
+        ("User-Agent", "pi/$REMOTE_CATALOG_CLIENT_VERSION"),
+    ]
+    if validator is .Some(etag) && !etag.is_empty() {
+        headers.push(("if-none-match", etag.clone()))
+    }
+    RemoteCatalogRequest { url, headers }
+}
+
+/// Rewrites a pre-1.8 OpenRouter list where `openrouter-images` meant chat-completions images
+/// to `openrouter-chat-images`. Lists that already contain `openrouter-chat-images` are left untouched.
+pub fn migrate_openrouter_chat_image_api(models: Vec<AnyModel>) -> Vec<AnyModel> {
+    let has_old = false
+    let has_new = false
+    for m in models {
+        if m is .Image { model } {
+            if model.api == "openrouter-images" { has_old = true }
+            if model.api == "openrouter-chat-images" { has_new = true }
+        }
+    }
+    if !has_old || has_new {
+        return models.clone()
+    }
+    let out: Vec<AnyModel> = []
+    for m in models {
+        match m {
+            .Image { model } if model.api == "openrouter-images" => {
+                let updated = model.clone()
+                updated.api = "openrouter-chat-images"
+                out.push(.Image { model: updated })
+            }
+            other => out.push(other.clone())
+        }
+    }
+    out
+}
+
+pub struct RemoteCatalogState {
+    pub dynamic_models: Vec<AnyModel> = []
+    pub personal_models: Vec<AnyModel> = []
+    pub latest_gen: u64 = 0u64
+    pub published_gen: u64 = 0u64
+}
+
+/// Provider wrapper implementing upstream `withRemoteCatalog` and `withPersonalizedCatalog`
+/// with thread-safe generation-gated publication so newer refreshes bypass stalled older ones.
+pub struct RemoteCatalogProvider {
+    pub id: str
+    pub catalog_base_url: str
+    pub local_generated_at: Option<i64> = .None
+    pub baseline_models: Vec<AnyModel> = []
+    /// `"configured"` for `withRemoteCatalog` (never refreshes stale OAuth logins).
+    pub refresh_models_auth: str = "configured"
+    pub is_personalized: bool = false
+    pub state: std.sync.Shared<std.sync.Mutex<RemoteCatalogState>>
+}
+
+pub fn with_remote_catalog(
+    provider_id: str,
+    baseline_models: Vec<AnyModel>,
+    catalog_base_url: str = REMOTE_CATALOG_DEFAULT_BASE_URL,
+    local_generated_at: Option<i64> = .None
+) -> RemoteCatalogProvider {
+    RemoteCatalogProvider {
+        id: provider_id.clone(),
+        catalog_base_url: catalog_base_url.clone(),
+        local_generated_at,
+        baseline_models: baseline_models.clone(),
+        refresh_models_auth: "configured",
+        is_personalized: false,
+        state: std.sync.Shared.new_mutex<RemoteCatalogState>(RemoteCatalogState {}),
+    }
+}
+
+pub fn with_personalized_catalog(
+    provider_id: str,
+    baseline_models: Vec<AnyModel>,
+    catalog_base_url: str = REMOTE_CATALOG_DEFAULT_BASE_URL,
+    local_generated_at: Option<i64> = .None
+) -> RemoteCatalogProvider {
+    RemoteCatalogProvider {
+        id: provider_id.clone(),
+        catalog_base_url: catalog_base_url.clone(),
+        local_generated_at,
+        baseline_models: baseline_models.clone(),
+        refresh_models_auth: "full",
+        is_personalized: true,
+        state: std.sync.Shared.new_mutex<RemoteCatalogState>(RemoteCatalogState {}),
+    }
+}
+
+pub fn RemoteCatalogProvider.share(p: RemoteCatalogProvider) -> RemoteCatalogProvider {
+    RemoteCatalogProvider {
+        id: p.id.clone(),
+        catalog_base_url: p.catalog_base_url.clone(),
+        local_generated_at: p.local_generated_at,
+        baseline_models: p.baseline_models.clone(),
+        refresh_models_auth: p.refresh_models_auth.clone(),
+        is_personalized: p.is_personalized,
+        state: p.state.share(),
+    }
+}
+
+pub fn RemoteCatalogProvider.release(move p: RemoteCatalogProvider) -> () {
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+pub fn RemoteCatalogProvider.get_all_models(p: RemoteCatalogProvider) -> Vec<AnyModel> {
+    p.state.with_mutex { g =>
+        if p.is_personalized {
+            if !g.personal_models.is_empty() {
+                return g.personal_models.clone()
+            }
+            return p.baseline_models.clone()
+        }
+        rc_merge_any_models(p.baseline_models.clone(), g.dynamic_models.clone())
+    }
+}
+
+pub fn RemoteCatalogProvider.get_models(p: RemoteCatalogProvider) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for any in p.get_all_models() {
+        if any is .Chat { model } {
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+pub fn RemoteCatalogProvider.get_model_of_type(
+    p: RemoteCatalogProvider,
+    kind: ModelType,
+    id: str
+) -> Option<AnyModel> {
+    for any in p.get_all_models() {
+        if get_model_type(any) == kind && any_model_id(any) == id {
+            return .Some(any.clone())
+        }
+    }
+    .None
+}
+
+/// Refreshes a `withRemoteCatalog` provider using `fetch_with_retry` over `transport`.
+/// Generation-gated so a stalled older request can never overwrite a newer published catalog.
+pub fn RemoteCatalogProvider.refresh_with_transport(
+    p: RemoteCatalogProvider,
+    store: TypedModelsStore,
+    opts: RemoteCatalogRefreshOpts,
+    now_ms: i64,
+    sig: RuntimeSignal,
+    transport: (RemoteCatalogRequest, move FetchAttemptContext) -> FetchTransportOutcome
+) -> std.Result<bool, str> {
+    let gen = p.state.with_mutex { mut g =>
+        let next = g.latest_gen + 1u64
+        g.latest_gen = next
+        next
+    }
+    let stored = store.read(p.id.clone())
+    let restored: Vec<AnyModel> = match stored {
+        .Some(ref_entry) => {
+            if remote_catalog_is_newer(ref_entry.last_modified, p.local_generated_at) {
+                let kept: Vec<AnyModel> = []
+                for m in ref_entry.models {
+                    if any_model_provider(m) == p.id { kept.push(m.clone()) }
+                }
+                kept
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+    let applied_restore = p.state.with_mutex { mut g =>
+        if gen >= g.published_gen {
+            g.dynamic_models = restored.clone()
+            g.published_gen = gen
+            true
+        } else {
+            false
+        }
+    }
+    if !applied_restore {
+        return .Ok(false)
+    }
+    if !opts.allow_network || sig.is_aborted() {
+        return .Ok(sig.is_aborted())
+    }
+    if !opts.force {
+        if stored is .Some(st) {
+            if st.checked_at is .Some(ca) && st.last_modified.is_some() {
+                if now_ms - ca < REMOTE_CATALOG_REFRESH_INTERVAL_MS {
+                    return .Ok(false)
+                }
+            }
+        }
+    }
+    let validator: Option<str> = match stored {
+        .Some(st) if !st.models.is_empty() => st.etag.clone()
+        _ => .None
+    }
+    let req = build_remote_catalog_request(p.id.clone(), p.catalog_base_url.clone(), validator)
+    let retry_opts = FetchRetryOptions {
+        max_retries: 2u64,
+        retry_on_status: true,
+        attempt_timeout_ms: .Some(REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS),
+    }
+    let resp = match fetch_with_retry(req.url.clone(), retry_opts, .Some(sig.share()), { _u, move ctx =>
+        let out = transport(req.clone(), move ctx)
+        out
+    }) {
+        .Ok(r) => r
+        .Err(err) => {
+            if sig.is_aborted() { return .Ok(true) }
+            return .Err(err)
+        }
+    }
+    if sig.is_aborted() {
+        return .Ok(true)
+    }
+    // Stale generation check before persisting or publishing.
+    let still_current = p.state.with_mutex { g => gen >= g.published_gen && gen == g.latest_gen }
+    if !still_current {
+        return .Ok(false)
+    }
+    if resp.status == 304u16 {
+        if stored is .Some(st) {
+            let next_entry = st.clone()
+            next_entry.checked_at = .Some(now_ms)
+            store.write(next_entry)
+        }
+        return .Ok(false)
+    }
+    if resp.status == 404u16 || resp.status == 501u16 {
+        let base_models: Vec<AnyModel> = match stored {
+            .Some(st) => st.models.clone()
+            .None => []
+        }
+        store.write(TypedModelsStoreEntry {
+            provider: p.id.clone(),
+            models: base_models,
+            last_modified: .Some(0i64),
+            checked_at: .Some(now_ms),
+            etag: .None,
+        })
+        return .Ok(false)
+    }
+    if !resp.ok() {
+        let base_entry = match stored {
+            .Some(st) => st.clone()
+            .None => TypedModelsStoreEntry { provider: p.id.clone() }
+        }
+        base_entry.checked_at = .Some(now_ms)
+        store.write(base_entry)
+        return .Err("Model catalog request failed for ${p.id}: ${resp.status}")
+    }
+    let parsed_models = parse_remote_catalog_any_models(p.id.clone(), resp.body)?
+    let last_mod = match resp.header("last-modified") {
+        .Some(lm) => parse_http_date_ms(lm)
+        .None => 0i64
+    }
+    let etag = resp.header("etag")
+    if sig.is_aborted() {
+        return .Ok(true)
+    }
+    let entry = TypedModelsStoreEntry {
+        provider: p.id.clone(),
+        models: parsed_models,
+        last_modified: .Some(last_mod),
+        checked_at: .Some(now_ms),
+        etag,
+    }
+    let published: Vec<AnyModel> = if remote_catalog_is_newer(entry.last_modified, p.local_generated_at) {
+        entry.models.clone()
+    } else {
+        []
+    }
+    let committed = p.state.with_mutex { mut g =>
+        if gen >= g.published_gen && gen == g.latest_gen {
+            g.dynamic_models = published.clone()
+            g.published_gen = gen
+            true
+        } else {
+            false
+        }
+    }
+    if committed {
+        store.write(entry)
+    }
+    .Ok(false)
+}
+
+/// Refreshes a `withPersonalizedCatalog` provider, migrating pre-rename `openrouter-images`
+/// entries and preserving the saved list untouched if `personalize` fails.
+pub fn RemoteCatalogProvider.refresh_personalized_with_transport(
+    p: RemoteCatalogProvider,
+    store: TypedModelsStore,
+    opts: RemoteCatalogRefreshOpts,
+    now_ms: i64,
+    sig: RuntimeSignal,
+    transport: (RemoteCatalogRequest, move FetchAttemptContext) -> FetchTransportOutcome,
+    personalize: Vec<AnyModel> -> std.Result<Vec<AnyModel>, str>
+) -> std.Result<bool, str> {
+    let stored = store.read(p.id.clone())
+    let raw_saved: Vec<AnyModel> = match stored {
+        .Some(st) => {
+            let kept: Vec<AnyModel> = []
+            for m in st.models {
+                if any_model_provider(m) == p.id { kept.push(m.clone()) }
+            }
+            kept
+        }
+        .None => []
+    }
+    let restored = migrate_openrouter_chat_image_api(raw_saved)
+    p.state.with_mutex { mut g =>
+        g.personal_models = restored.clone()
+    }
+    if !opts.allow_network || sig.is_aborted() {
+        return .Ok(sig.is_aborted())
+    }
+    let req = build_remote_catalog_request(p.id.clone(), p.catalog_base_url.clone(), .None)
+    let retry_opts = FetchRetryOptions {
+        max_retries: 2u64,
+        retry_on_status: true,
+        attempt_timeout_ms: .Some(REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS),
+    }
+    let resp = fetch_with_retry(req.url.clone(), retry_opts, .Some(sig.share()), { _u, move ctx =>
+        transport(req.clone(), move ctx)
+    })?
+    if sig.is_aborted() { return .Ok(true) }
+    let remote: Vec<AnyModel> = []
+    if resp.status != 404u16 && resp.status != 501u16 {
+        if !resp.ok() {
+            return .Err("Model catalog request failed for ${p.id}: ${resp.status}")
+        }
+        let parsed = parse_remote_catalog_any_models(p.id.clone(), resp.body)?
+        let lm = match resp.header("last-modified") {
+            .Some(h) => parse_http_date_ms(h)
+            .None => 0i64
+        }
+        if remote_catalog_is_newer(.Some(lm), p.local_generated_at) {
+            remote = migrate_openrouter_chat_image_api(parsed)
+        }
+    }
+    let merged = rc_merge_any_models(p.baseline_models.clone(), remote)
+    let personalized = personalize(merged)?
+    if sig.is_aborted() { return .Ok(true) }
+    store.write(TypedModelsStoreEntry {
+        provider: p.id.clone(),
+        models: personalized.clone(),
+        last_modified: .None,
+        checked_at: .Some(now_ms),
+        etag: .None,
+    })
+    p.state.with_mutex { mut g =>
+        g.personal_models = personalized
+    }
+    .Ok(false)
+}
+
+/// Real HTTP catalog refresh using `fetch_url_with_retry` (`marrow.sys.user_endpoint_stream_config(url)`).
+pub fn RemoteCatalogProvider.refresh_http(
+    p: RemoteCatalogProvider,
+    store: TypedModelsStore,
+    opts: RemoteCatalogRefreshOpts,
+    now_ms: i64,
+    sig: RuntimeSignal
+) -> std.Result<bool, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+{
+    p.refresh_with_transport(store, opts, now_ms, sig, { req, move ctx =>
+        let FetchAttemptContext { parent_signal, timeout_signal, attempt_signal, .. } = ctx
+        match parent_signal { .Some(s) => s.release(), .None => () }
+        match timeout_signal { .Some(s) => s.release(), .None => () }
+        match attempt_signal { .Some(s) => s.release(), .None => () }
+        match fetch_url_with_retry(req.url, req.headers, FetchRetryOptions { max_retries: 0u64 }, .None) {
+            .Ok(resp) => .Response { response: resp }
+            .Err(err) => .Error { name: "FetchError", message: err }
+        }
+    })
+}

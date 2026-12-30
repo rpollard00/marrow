@@ -1,0 +1,955 @@
+/// Durable task signal delivery, sleeping, deadline expiration, versioned reads,
+/// wake preservation across checkpoints/reopen, and sleep-bound validation.
+/// Backed 100% by `DurableStore` (SQLite WAL), `CommitCoordinator`, and `WakeDaemon`.
+namespace marrow.cyto_runtime
+
+pub const TASK_SIGNALS_DOC_KIND: str = "pi.task_signal"
+pub const TASK_SIGNAL_SLEEP_DOC_KIND: str = "pi.task_signal_sleep"
+
+@derive(Eq, Show)
+pub struct SignalDefinition {
+    pub name: str
+    pub version: u32
+    pub schema_kind: str
+    pub has_migrate: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignalKeyRef {
+    pub signal: str
+    pub key: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignalDeliveryStatus {
+    NotFound
+    Invalid
+    Delivered
+    Duplicate
+    Closed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignalEntryDoc {
+    pub signal_name: str
+    pub key: str
+    pub version: u32
+    pub value_json: str
+    pub status: str
+    pub delivered_at_ms: i64
+    pub expired_at_ms: Option<i64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignalWakeInfo {
+    pub reason: str
+    pub signal: Option<str>
+    pub key: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignalSleepDoc {
+    pub task_id: u64
+    pub keys: Vec<SignalKeyRef>
+    pub until_ms: Option<i64>
+    pub checkpoint_json: str
+    pub wake: Option<SignalWakeInfo>
+    pub restarts: u32
+}
+
+@derive(Eq, Show)
+pub enum SignalSleepOutcome {
+    Sleeping { wake_at_ms: Option<i64>, signal_key: Option<str> }
+    WokenImmediately { wake: SignalWakeInfo, value_json: str }
+}
+
+/// Validates and constructs a durable signal definition (`harness-signals.test.ts` `[23069]`):
+/// - Rejects names containing `/` or empty names
+/// - Rejects non-positive versions (`version == 0`)
+/// - Rejects non-JSON schema kinds (`bigint`, `bytes`, or dependent schemas containing them)
+pub fn define_signal(
+    name: str,
+    version: u32,
+    schema_kind: str,
+    has_migrate: bool
+) -> Result<SignalDefinition, str> {
+    if name.is_empty() || name.contains("/") {
+        return .Err("Signal name must be non-empty and without \"/\"")
+    }
+    if version == 0u32 {
+        return .Err("Signal version must be a positive integer")
+    }
+    if schema_kind == "bigint" || schema_kind.contains("bigint") {
+        return .Err("Signal schema cannot contain bigint")
+    }
+    if schema_kind == "bytes" || schema_kind.contains("bytes") {
+        return .Err("Signal schema cannot contain bytes")
+    }
+    .Ok(SignalDefinition {
+        name: name.clone()
+        version
+        schema_kind: schema_kind.clone()
+        has_migrate
+    })
+}
+
+/// Validates a non-empty key for a `SignalDefinition` (`harness-signals.test.ts` `[23069]`).
+pub fn SignalDefinition.key(def: SignalDefinition, key: str) -> Result<SignalKeyRef, str> {
+    if key.is_empty() {
+        return .Err("Signal key must be non-empty")
+    }
+    .Ok(SignalKeyRef { signal: def.name.clone(), key: key.clone() })
+}
+
+/// Validates `sleepUntil` / signal-sleep inputs (`harness-sleep.test.ts` `[23100]`,
+/// `harness-signals.test.ts` `[23078]`):
+/// - Rejects sleeping inside an abort handler
+/// - Rejects `NaN`, negative, or `Infinity` timestamps
+/// - Rejects sleeping with neither `until` nor `signals`
+pub fn validate_sleep_until(
+    task_id: marrow.cyto_core.TaskId,
+    until_ms: Option<i64>,
+    has_signals: bool,
+    in_abort_handler: bool,
+    is_nan: bool,
+    is_infinite: bool
+) -> Result<(), str> {
+    if in_abort_handler {
+        return .Err("Abort handler of task ${task_id.raw} cannot sleep")
+    }
+    if is_nan {
+        return .Err("Task ${task_id.raw} cannot sleep until NaN: not a time in milliseconds")
+    }
+    if is_infinite {
+        return .Err("Task ${task_id.raw} cannot sleep until Infinity: not a time in milliseconds")
+    }
+    if until_ms is .Some(ms) && ms < 0 {
+        return .Err("Task ${task_id.raw} cannot sleep until ${ms}: not a time in milliseconds")
+    }
+    if until_ms is .None && !has_signals {
+        return .Err("Task ${task_id.raw} cannot sleep without until or signals")
+    }
+    .Ok(())
+}
+
+priv fn signal_doc_key(signal_name: str, key: str) -> str {
+    "${signal_name}:${key}"
+}
+
+priv fn find_signal_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    task_id: marrow.cyto_core.TaskId,
+    signal_name: str,
+    key: str
+) -> Option<(marrow.cyto_core.DocumentRecord, SignalEntryDoc)> {
+    let want_key = signal_doc_key(signal_name, key)
+    let found: Option<(marrow.cyto_core.DocumentRecord, SignalEntryDoc)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .Some(_) || doc.kind != TASK_SIGNALS_DOC_KIND { return }
+        if doc.scope is .Task { task_id: tid } && tid == task_id && doc.key == want_key {
+            if (try std.json.decode<SignalEntryDoc>(doc.value_json)) is .Ok(entry) {
+                found = .Some((doc.clone(), entry))
+            }
+        }
+    }
+    found
+}
+
+priv fn find_sleep_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    task_id: marrow.cyto_core.TaskId
+) -> Option<(marrow.cyto_core.DocumentRecord, SignalSleepDoc)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, SignalSleepDoc)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .Some(_) || doc.kind != TASK_SIGNAL_SLEEP_DOC_KIND { return }
+        if doc.scope is .Task { task_id: tid } && tid == task_id && doc.key == "sleep" {
+            if (try std.json.decode<SignalSleepDoc>(doc.value_json)) is .Ok(s) {
+                found = .Some((doc.clone(), s))
+            }
+        }
+    }
+    found
+}
+
+priv fn key_matches_sleep(keys: Vec<SignalKeyRef>, signal_name: str, key: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i].signal == signal_name && keys[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_strict_json_object_value(value_json: str) -> bool {
+    let trimmed = value_json.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.contains("NaN") || trimmed.contains("Infinity") { return false }
+    strict_compact_json(trimmed).is_ok()
+}
+
+/// Durably delivers a typed signal value to a task (`harness-signals.test.ts`
+/// `[23070]`, `[23071]`, `[23072]`, `[23076]`, `[23077]`, `[23084]`):
+/// - Returns `NotFound` when the task does not exist.
+/// - Returns `Invalid` for empty keys, non-JSON payloads (`NaN`/`Infinity`), or invalid values.
+/// - Returns `Closed` for terminal tasks, abort-marked tasks, or past-deadline sleeping tasks
+///   (expiring the sleeping keys durably before returning `Closed`).
+/// - Returns `Duplicate` when the `(signal, key)` already holds a value or was consumed/expired.
+/// - Otherwise stores `SignalEntryDoc` durably, wakes the task if sleeping on this key, and
+///   updates `WakeDaemon`.
+pub fn DurableHarness.deliver_task_signal(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    def: SignalDefinition,
+    key: str,
+    value_json: str,
+    schema_valid: bool,
+    now_ms: i64
+) -> SignalDeliveryStatus
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .NotFound
+    }
+    if key.is_empty() || !schema_valid || !is_strict_json_object_value(value_json) {
+        return .Invalid
+    }
+    if task.state.is_terminal() || task.abort_requested {
+        return .Closed
+    }
+    if find_sleep_doc(snap, task_id) is .Some((sleep_doc_rec, sleep_doc)) {
+        if sleep_doc.until_ms is .Some(deadline) && now_ms >= deadline && task.state.is_sleeping() {
+            // Deadline already passed before the wake timer fired: expire keys and close delivery.
+            let expired_docs: Vec<marrow.cyto_core.DocumentRecord> = []
+            for i in 0..sleep_doc.keys.len() {
+                let kr = sleep_doc.keys[i].clone()
+                let ed = SignalEntryDoc {
+                    signal_name: kr.signal.clone()
+                    key: kr.key.clone()
+                    version: def.version
+                    value_json: ""
+                    status: "expired"
+                    delivered_at_ms: now_ms
+                    expired_at_ms: .Some(deadline)
+                }
+                let ej = std.json.encode(ed)
+                let doc_id = match find_signal_doc(snap, task_id, kr.signal, kr.key) {
+                    .Some((prev_doc, _)) => prev_doc.id
+                    .None => marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+                }
+                expired_docs.push(marrow.cyto_core.DocumentRecord {
+                    id: doc_id
+                    kind: TASK_SIGNALS_DOC_KIND
+                    family: true
+                    key: signal_doc_key(kr.signal, kr.key)
+                    scope: .Task { task_id }
+                    version: def.version
+                    created_at: snap.seq.next()
+                    retired_at: .None
+                    value_json: ej.clone()
+                })
+            }
+            let next_sleep = sleep_doc.clone()
+            next_sleep.wake = .Some(SignalWakeInfo { reason: "expired", signal: .None, key: .None })
+            next_sleep.keys = []
+            next_sleep.until_ms = .None
+            let sj = std.json.encode(next_sleep)
+            let upd_sleep = marrow.cyto_core.DocumentRecord {
+                id: sleep_doc_rec.id
+                kind: TASK_SIGNAL_SLEEP_DOC_KIND
+                family: true
+                key: "sleep"
+                scope: .Task { task_id }
+                version: sleep_doc_rec.version + 1u32
+                created_at: snap.seq.next()
+                retired_at: .None
+                value_json: sj.clone()
+            }
+            let upd_task = marrow.cyto_core.TaskRecord {
+                id: task.id
+                conversation_id: task.conversation_id
+                parent_task_id: task.parent_task_id
+                kind: task.kind.clone()
+                state: .Pending
+                abort_requested: task.abort_requested
+                background: task.background
+                attempt: task.attempt
+                max_attempts: task.max_attempts
+                created_at_ms: task.created_at_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                for i in 0..expired_docs.len() {
+                    let d = expired_docs[i].clone()
+                    wtx.put_document(d.clone(), false, d.value_json.clone())
+                }
+                wtx.put_document(upd_sleep.clone(), false, sj.clone())
+                wtx.put_task(upd_task.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+                harness.wakes.apply_delta(res.delta)
+            }
+            return .Closed
+        }
+    }
+
+    if find_signal_doc(snap, task_id, def.name, key) is .Some((_, existing)) {
+        if existing.status == "expired" {
+            return .Closed
+        }
+        return .Duplicate
+    }
+
+    let entry = SignalEntryDoc {
+        signal_name: def.name.clone()
+        key: key.clone()
+        version: def.version
+        value_json: value_json.clone()
+        status: "value"
+        delivered_at_ms: now_ms
+        expired_at_ms: .None
+    }
+    let entry_json = std.json.encode(entry)
+    let entry_doc = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: TASK_SIGNALS_DOC_KIND
+        family: true
+        key: signal_doc_key(def.name, key)
+        scope: .Task { task_id }
+        version: def.version
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: entry_json.clone()
+    }
+
+    let wake_task_opt: Option<marrow.cyto_core.TaskRecord> = .None
+    let wake_sleep_opt: Option<marrow.cyto_core.DocumentRecord> = .None
+    let wake_entry_upd: Option<marrow.cyto_core.DocumentRecord> = .None
+    if task.state.is_sleeping() {
+        if find_sleep_doc(snap, task_id) is .Some((sleep_doc_rec, sleep_doc)) {
+            if key_matches_sleep(sleep_doc.keys, def.name, key) {
+                let next_sleep = sleep_doc.clone()
+                next_sleep.wake = .Some(SignalWakeInfo {
+                    reason: "signal"
+                    signal: .Some(def.name.clone())
+                    key: .Some(key.clone())
+                })
+                next_sleep.keys = []
+                next_sleep.until_ms = .None
+                let sj = std.json.encode(next_sleep)
+                wake_sleep_opt = .Some(marrow.cyto_core.DocumentRecord {
+                    id: sleep_doc_rec.id
+                    kind: TASK_SIGNAL_SLEEP_DOC_KIND
+                    family: true
+                    key: "sleep"
+                    scope: .Task { task_id }
+                    version: sleep_doc_rec.version + 1u32
+                    created_at: snap.seq.next()
+                    retired_at: .None
+                    value_json: sj.clone()
+                })
+                let consumed_entry = entry.clone()
+                consumed_entry.status = "consumed"
+                let cj = std.json.encode(consumed_entry)
+                wake_entry_upd = .Some(marrow.cyto_core.DocumentRecord {
+                    id: entry_doc.id
+                    kind: entry_doc.kind.clone()
+                    family: true
+                    key: entry_doc.key.clone()
+                    scope: .Task { task_id }
+                    version: entry_doc.version
+                    created_at: entry_doc.created_at
+                    retired_at: .None
+                    value_json: cj.clone()
+                })
+                wake_task_opt = .Some(marrow.cyto_core.TaskRecord {
+                    id: task.id
+                    conversation_id: task.conversation_id
+                    parent_task_id: task.parent_task_id
+                    kind: task.kind.clone()
+                    state: .Pending
+                    abort_requested: task.abort_requested
+                    background: task.background
+                    attempt: task.attempt
+                    max_attempts: task.max_attempts
+                    created_at_ms: task.created_at_ms
+                    updated_at_ms: now_ms
+                })
+            }
+        }
+    }
+
+    let sig_wire_key = signal_doc_key(def.name, key)
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.emit_signal(sig_wire_key.clone(), value_json.clone())
+        match wake_entry_upd {
+            .Some(ce) => wtx.put_document(ce.clone(), false, ce.value_json.clone())
+            .None => wtx.put_document(entry_doc.clone(), false, entry_json.clone())
+        }
+        if wake_sleep_opt is .Some(sd) {
+            wtx.put_document(sd.clone(), false, sd.value_json.clone())
+        }
+        if wake_task_opt is .Some(wt) {
+            wtx.put_task(wt.clone())
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Delivered
+}
+
+/// Puts a task to sleep on `keys` and/or `until_ms` (`harness-signals.test.ts`
+/// `[23075]`, `[23078]`, `[23079]`, `[23080]`, `[23084]`):
+/// - Rejects sleep without `until_ms` or `keys`, or with invalid `until_ms`.
+/// - Rejects keys that already woke a wait (`"consumed"`) or already expired (`"expired"`).
+/// - Checks listed keys in exact order; if any already holds `"value"`, consumes only that
+///   first match, wakes immediately, and leaves all other keys intact for later sleeps.
+/// - Optionally delivers `self_signal` atomically in the same commit (`[23084]`).
+pub fn DurableHarness.sleep_task_on_signals(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    keys: Vec<SignalKeyRef>,
+    until_ms: Option<i64>,
+    checkpoint_json: str,
+    self_signal: Option<(SignalDefinition, str, str)>,
+    now_ms: i64
+) -> Result<SignalSleepOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if validate_sleep_until(task_id, until_ms, !keys.is_empty(), false, false, false) is .Err(msg) {
+        return .Err(msg)
+    }
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .Err("Task ${task_id.raw} does not exist")
+    }
+    if task.state.is_terminal() {
+        return .Err("Task ${task_id.raw} is terminal")
+    }
+
+    let self_doc_opt: Option<(marrow.cyto_core.DocumentRecord, SignalEntryDoc)> = .None
+    if self_signal is .Some((sdef, skey, sjson)) {
+        if skey.is_empty() || !is_strict_json_object_value(sjson) {
+            return .Err("Invalid self signal value")
+        }
+        let sd = SignalEntryDoc {
+            signal_name: sdef.name.clone()
+            key: skey.clone()
+            version: sdef.version
+            value_json: sjson.clone()
+            status: "value"
+            delivered_at_ms: now_ms
+            expired_at_ms: .None
+        }
+        let sj = std.json.encode(sd)
+        let srec = marrow.cyto_core.DocumentRecord {
+            id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            kind: TASK_SIGNALS_DOC_KIND
+            family: true
+            key: signal_doc_key(sdef.name, skey)
+            scope: .Task { task_id }
+            version: sdef.version
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: sj.clone()
+        }
+        self_doc_opt = .Some((srec, sd))
+    }
+
+    // Validate every listed key against consumed/expired history, and pick the FIRST holding a value.
+    let matched: Option<(SignalKeyRef, Option<marrow.cyto_core.DocumentRecord>, SignalEntryDoc)> = .None
+    for i in 0..keys.len() {
+        let kr = keys[i].clone()
+        if self_doc_opt.clone() is .Some((srec, sdoc)) {
+            if sdoc.signal_name == kr.signal && sdoc.key == kr.key {
+                if matched is .None {
+                    matched = .Some((kr.clone(), .Some(srec), sdoc))
+                }
+                continue
+            }
+        }
+        if find_signal_doc(snap, task_id, kr.signal, kr.key) is .Some((prev_doc, entry)) {
+            if entry.status == "consumed" {
+                return .Err("Task ${task_id.raw} cannot sleep on signal ${kr.signal} key ${kr.key}: it already woke a wait")
+            }
+            if entry.status == "expired" {
+                return .Err("Task ${task_id.raw} cannot sleep on signal ${kr.signal} key ${kr.key}: it expired")
+            }
+            if entry.status == "value" && matched is .None {
+                matched = .Some((kr.clone(), .Some(prev_doc), entry))
+            }
+        }
+    }
+
+    let sleep_doc_id = match find_sleep_doc(snap, task_id) {
+        .Some((prev, _)) => prev.id
+        .None => marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    }
+    let sleep_ver = match find_sleep_doc(snap, task_id) {
+        .Some((prev, _)) => prev.version + 1u32
+        .None => 1u32
+    }
+
+    if matched is .Some((kr, doc_rec_opt, entry)) {
+        let wake = SignalWakeInfo {
+            reason: "signal"
+            signal: .Some(kr.signal.clone())
+            key: .Some(kr.key.clone())
+        }
+        let consumed = entry.clone()
+        consumed.status = "consumed"
+        let cj = std.json.encode(consumed)
+        let consumed_doc_opt: Option<marrow.cyto_core.DocumentRecord> = match doc_rec_opt {
+            .Some(dr) => .Some(marrow.cyto_core.DocumentRecord {
+                id: dr.id
+                kind: TASK_SIGNALS_DOC_KIND
+                family: true
+                key: dr.key.clone()
+                scope: .Task { task_id }
+                version: dr.version
+                created_at: dr.created_at
+                retired_at: .None
+                value_json: cj.clone()
+            })
+            .None => .None
+        }
+        let next_sleep = SignalSleepDoc {
+            task_id: task_id.raw
+            keys: []
+            until_ms: .None
+            checkpoint_json: checkpoint_json.clone()
+            wake: .Some(wake.clone())
+            restarts: task.attempt
+        }
+        let sj = std.json.encode(next_sleep)
+        let upd_sleep = marrow.cyto_core.DocumentRecord {
+            id: sleep_doc_id
+            kind: TASK_SIGNAL_SLEEP_DOC_KIND
+            family: true
+            key: "sleep"
+            scope: .Task { task_id }
+            version: sleep_ver
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: sj.clone()
+        }
+        let upd_task = marrow.cyto_core.TaskRecord {
+            id: task.id
+            conversation_id: task.conversation_id
+            parent_task_id: task.parent_task_id
+            kind: task.kind.clone()
+            state: .Pending
+            abort_requested: task.abort_requested
+            background: task.background
+            attempt: task.attempt
+            max_attempts: task.max_attempts
+            created_at_ms: task.created_at_ms
+            updated_at_ms: now_ms
+        }
+        let val_json = entry.value_json.clone()
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            if consumed_doc_opt is .Some(cd) {
+                wtx.put_document(cd.clone(), false, cd.value_json.clone())
+            }
+            wtx.put_document(upd_sleep.clone(), false, sj.clone())
+            wtx.put_task(upd_task.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+            harness.wakes.apply_delta(res.delta)
+        }
+        return .Ok(.WokenImmediately { wake, value_json: val_json })
+    }
+
+    // No signal present yet: sleep durably with zero active worker invocation.
+    let new_state: marrow.cyto_core.TaskState = if !keys.is_empty() {
+        .WaitingSignal { signal_key: signal_doc_key(keys[0u64].signal, keys[0u64].key) }
+    } else {
+        .WaitingTimer { wake_at_ms: until_ms ?? now_ms }
+    }
+    let wake_at_opt: Option<i64> = until_ms
+    let sig_key_opt: Option<str> = if !keys.is_empty() {
+        .Some(signal_doc_key(keys[0u64].signal, keys[0u64].key))
+    } else {
+        .None
+    }
+    let sleep_doc = SignalSleepDoc {
+        task_id: task_id.raw
+        keys: keys.clone()
+        until_ms
+        checkpoint_json: checkpoint_json.clone()
+        wake: .None
+        restarts: task.attempt
+    }
+    let sj = std.json.encode(sleep_doc)
+    let upd_sleep = marrow.cyto_core.DocumentRecord {
+        id: sleep_doc_id
+        kind: TASK_SIGNAL_SLEEP_DOC_KIND
+        family: true
+        key: "sleep"
+        scope: .Task { task_id }
+        version: sleep_ver
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: sj.clone()
+    }
+    let upd_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: new_state
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        if self_doc_opt is .Some((srec, _)) {
+            wtx.put_document(srec.clone(), false, srec.value_json.clone())
+        }
+        wtx.put_document(upd_sleep.clone(), false, sj.clone())
+        wtx.put_task(upd_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Ok(.Sleeping { wake_at_ms: wake_at_opt, signal_key: sig_key_opt })
+}
+
+/// Expires a sleeping task's signal keys once `now_ms >= until_ms`, setting wake to `"expired"`.
+pub fn DurableHarness.expire_task_signal_sleep(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else { return false }
+    if !task.state.is_sleeping() { return false }
+    let .Some((sleep_doc_rec, sleep_doc)) = find_sleep_doc(snap, task_id) else { return false }
+    let .Some(deadline) = sleep_doc.until_ms else { return false }
+    if now_ms < deadline { return false }
+
+    let expired_docs: Vec<marrow.cyto_core.DocumentRecord> = []
+    for i in 0..sleep_doc.keys.len() {
+        let kr = sleep_doc.keys[i].clone()
+        let ed = SignalEntryDoc {
+            signal_name: kr.signal.clone()
+            key: kr.key.clone()
+            version: 1u32
+            value_json: ""
+            status: "expired"
+            delivered_at_ms: now_ms
+            expired_at_ms: .Some(deadline)
+        }
+        let ej = std.json.encode(ed)
+        let doc_id = match find_signal_doc(snap, task_id, kr.signal, kr.key) {
+            .Some((prev, _)) => prev.id
+            .None => marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        }
+        expired_docs.push(marrow.cyto_core.DocumentRecord {
+            id: doc_id
+            kind: TASK_SIGNALS_DOC_KIND
+            family: true
+            key: signal_doc_key(kr.signal, kr.key)
+            scope: .Task { task_id }
+            version: 1u32
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: ej.clone()
+        })
+    }
+    let next_sleep = sleep_doc.clone()
+    next_sleep.wake = .Some(SignalWakeInfo { reason: "expired", signal: .None, key: .None })
+    next_sleep.keys = []
+    next_sleep.until_ms = .None
+    let sj = std.json.encode(next_sleep)
+    let upd_sleep = marrow.cyto_core.DocumentRecord {
+        id: sleep_doc_rec.id
+        kind: TASK_SIGNAL_SLEEP_DOC_KIND
+        family: true
+        key: "sleep"
+        scope: .Task { task_id }
+        version: sleep_doc_rec.version + 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: sj.clone()
+    }
+    let upd_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: .Pending
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..expired_docs.len() {
+            let d = expired_docs[i].clone()
+            wtx.put_document(d.clone(), false, d.value_json.clone())
+        }
+        wtx.put_document(upd_sleep.clone(), false, sj.clone())
+        wtx.put_task(upd_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    true
+}
+
+/// Reads a durable signal value with version compatibility & migration (`harness-signals.test.ts`
+/// `[23082]`, `[23083]`):
+/// - Rejects values stored with a newer version than `def.version`.
+/// - Rejects values stored with an older version when `def.has_migrate == false`.
+/// - Applies `migrate_fn` when `def.has_migrate == true`.
+pub fn DurableHarness.read_task_signal(
+    harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    def: SignalDefinition,
+    key: str,
+    migrate_fn: (str) -> str
+) -> Result<Option<(str, str)>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((_, entry)) = find_signal_doc(snap, task_id, def.name, key) else {
+        return .Ok(.None)
+    }
+    if entry.status == "expired" {
+        return .Ok(.Some(("expired", "")))
+    }
+    if entry.version > def.version {
+        return .Err("Signal ${def.name} value has version ${entry.version}, newer than ${def.version}")
+    }
+    if entry.version < def.version {
+        if !def.has_migrate {
+            return .Err("Signal ${def.name} has no migration from version ${entry.version}")
+        }
+        return .Ok(.Some(("value", migrate_fn(entry.value_json.clone()))))
+    }
+    .Ok(.Some(("value", entry.value_json.clone())))
+}
+
+/// Commits a task checkpoint while preserving `wake` and restart count when the checkpoint
+/// is unchanged, and dropping `wake` + resetting restart count when the checkpoint advances
+/// (`harness-signals.test.ts` `[23088]`, `[23089]`).
+pub fn DurableHarness.recommit_task_checkpoint_keep_wake(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    checkpoint_json: str,
+    now_ms: i64
+) -> SignalSleepDoc
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "task ${task_id.raw} not found" }
+    }
+    let prev_opt = find_sleep_doc(snap, task_id)
+    let doc_id = match prev_opt {
+        .Some((d, _)) => d.id
+        .None => marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    }
+    let doc_ver = match prev_opt {
+        .Some((d, _)) => d.version + 1u32
+        .None => 1u32
+    }
+    let next_doc = match prev_opt {
+        .Some((_, prev)) => {
+            if prev.checkpoint_json == checkpoint_json {
+                // Same checkpoint: keep wake and restart count (no progress).
+                prev.clone()
+            } else {
+                // Next checkpoint: drop wake and reset restart count.
+                SignalSleepDoc {
+                    task_id: task_id.raw
+                    keys: []
+                    until_ms: .None
+                    checkpoint_json: checkpoint_json.clone()
+                    wake: .None
+                    restarts: 0u32
+                }
+            }
+        }
+        .None => SignalSleepDoc {
+            task_id: task_id.raw
+            keys: []
+            until_ms: .None
+            checkpoint_json: checkpoint_json.clone()
+            wake: .None
+            restarts: 0u32
+        }
+    }
+    let sj = std.json.encode(next_doc)
+    let upd_sleep = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: TASK_SIGNAL_SLEEP_DOC_KIND
+        family: true
+        key: "sleep"
+        scope: .Task { task_id }
+        version: doc_ver
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: sj.clone()
+    }
+    let upd_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: .Running
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: next_doc.restarts
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(upd_sleep.clone(), false, sj.clone())
+        wtx.put_task(upd_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    next_doc
+}
+
+/// Immediately reads persisted sleep/wake metadata for a task (survives SQLite reopen).
+pub fn DurableHarness.get_task_sleep_doc(
+    harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+) -> Option<SignalSleepDoc>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    match find_sleep_doc(snap, task_id) {
+        .Some((_, s)) => .Some(s)
+        .None => .None
+    }
+}
+
+/// Ends a sleeping task immediately when aborted, clearing its wake registration in `WakeDaemon`
+/// (`harness-signals.test.ts` `[23081]`, `harness-sleep.test.ts` `[23094]`).
+pub fn DurableHarness.abort_signal_sleep(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    reason: str,
+    now_ms: i64
+) -> marrow.cyto_core.TaskOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "task ${task_id.raw} not found" }
+    }
+    let outcome: marrow.cyto_core.TaskOutcome = .Aborted { forced: false, reason: reason.clone() }
+    let upd_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: .Terminal { outcome: outcome.clone() }
+        abort_requested: true
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(upd_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    outcome
+}
+
+/// Settles a submission strictly according to its current record in SQLite
+/// (`harness-submissions.test.ts` `[23212]`):
+/// - Rejects nonexistent submission IDs (`"does not exist"`).
+/// - Rejects submissions that are not placed inputs (`"is not a placed input"`).
+/// - A second settlement on an already-settled submission is a no-op (first settlement wins).
+pub fn DurableHarness.settle_submission_checked(
+    mut harness: DurableHarness,
+    sub_id: marrow.cyto_core.SubmissionId,
+    new_status: marrow.cyto_core.SubmissionStatus,
+    answer_entry_id: Option<marrow.cyto_core.RecordId>,
+    reason: Option<str>,
+    now_ms: i64
+) -> Result<marrow.cyto_core.SubmissionRecord, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(existing) = snap.submissions.lookup(sub_id) else {
+        return .Err("Submission ${sub_id.raw} does not exist")
+    }
+    if existing.status == .Done || existing.status == .Unanswered {
+        // First settlement wins.
+        return .Ok(existing)
+    }
+    let payload = decode_inbox_payload(existing)
+    if existing.status != .Placed || payload.kind is .Write {
+        return .Err("Submission ${sub_id.raw} is not a placed input")
+    }
+    if new_status == .Done {
+        payload.placed_entry_id = answer_entry_id
+    } else if reason is .Some(r) {
+        payload.unanswered_reason = .Some(r.clone())
+    }
+    let updated = marrow.cyto_core.SubmissionRecord {
+        id: existing.id
+        conversation_id: existing.conversation_id
+        request_id: existing.request_id.clone()
+        run_epoch: existing.run_epoch
+        status: new_status
+        payload_json: std.json.encode(payload)
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_submission(updated.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(updated)
+}
