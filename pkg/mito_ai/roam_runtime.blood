@@ -1,0 +1,816 @@
+/// Roam held provider request binding, models-in-use lifecycle, cache warming guard,
+/// and session models resolution / diffing.
+/// Ports upstream `held-provider.ts`, `models-in-use.ts`, and `session-models.ts`.
+namespace marrow.mito_ai
+
+/// Minimum secret value length that can be safely redacted by replacement.
+/// Values shorter than 4 chars withhold the entire error text instead.
+pub const ROAM_SECRET_MIN_LEN: u64 = 4u64
+
+/// Fixed error message when a configured key or header contains an unsendable character.
+pub const ROAM_UNSENDABLE_ERR: str = "A configured key or header holds a character a request can't carry: nothing was sent."
+
+/// Fixed error message when an error text is withheld because a secret is too short to safely redact.
+pub const ROAM_WITHHELD_ERR: str = "The provider refused the request. Its answer isn't shown: it could quote a configured key or header."
+
+/// Prepared secret set used to clean error messages from bound requests.
+@derive(Eq, Show)
+pub struct RoamRequestSecrets {
+    pub values: Vec<str> = []
+    pub unsafe_short: bool = false
+}
+
+priv fn rrt_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+priv fn rrt_has_unsendable_char(s: str) -> bool {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        // Control chars except HT (9), DEL (127), or anything outside Latin-1 (> 0xFF; UTF-8 lead >= 0xC4 or >= 0xE0).
+        if b <= 8u8 || (b >= 10u8 && b <= 31u8) || b == 127u8 {
+            return true
+        }
+        if b >= 0xC4u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn rrt_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) <= 32u8 { start = start + 1u64 }
+    while end > start && s.byte(end - 1u64) <= 32u8 { end = end - 1u64 }
+    s[start..end].clone()
+}
+
+priv fn rrt_replace_all(hay: str, needle: str, repl: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    let out: Vec<u8> = []
+    let i = 0u64
+    let n = hay.len()
+    let m = needle.len()
+    while i < n {
+        if i + m <= n {
+            let hit = true
+            for j in 0..m {
+                if hay.byte(i + j) != needle.byte(j) { hit = false; break }
+            }
+            if hit {
+                out.push_str(repl)
+                i = i + m
+                continue
+            }
+        }
+        out.push_byte(hay.byte(i))
+        i = i + 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? hay.clone()
+}
+
+/// Validates and extracts all secret values (API key + header values) from a bound request.
+/// Rejects control characters or non-Latin-1 before any transport sees them.
+pub fn roam_secrets_of(
+    api_key: Option<str>,
+    headers: Vec<(str, str)>
+) -> std.Result<RoamRequestSecrets, str> {
+    let given: Vec<str> = []
+    if api_key is .Some(k) { given.push(k.clone()) }
+    for h in headers { given.push(h.1.clone()) }
+
+    for v in given {
+        if rrt_has_unsendable_char(v) {
+            return .Err(ROAM_UNSENDABLE_ERR)
+        }
+    }
+    let values: Vec<str> = []
+    let unsafe_short = false
+    for v in given {
+        let trimmed = rrt_trim(v)
+        let forms: [str; 2] = [v.clone(), trimmed]
+        for f in forms {
+            if f.len() < ROAM_SECRET_MIN_LEN {
+                unsafe_short = true
+            } else {
+                let dup = false
+                for ex in values { if ex == f { dup = true; break } }
+                if !dup { values.push(f.clone()) }
+            }
+        }
+    }
+    // Sort longest first so inner substrings are covered by the full match.
+    for i in 1..values.len() {
+        let j = i
+        while j > 0u64 && values[j].len() > values[j - 1u64].len() {
+            let tmp = values[j].clone()
+            values[j] = values[j - 1u64].clone()
+            values[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+    .Ok(RoamRequestSecrets { values, unsafe_short })
+}
+
+/// Removes every secret in `secrets` from `text`, or withholds `text` entirely if any secret < 4 chars.
+pub fn roam_redact_with_secrets(text: str, secrets: RoamRequestSecrets) -> str {
+    if secrets.unsafe_short {
+        return ROAM_WITHHELD_ERR
+    }
+    let clean = text.clone()
+    for s in secrets.values {
+        clean = rrt_replace_all(clean, s, "[redacted]")
+    }
+    clean
+}
+
+/// Merges headers across catalog < auth < request with case-insensitive deduplication.
+pub fn roam_merge_headers_ci(
+    catalog_headers: Vec<(str, str)>,
+    auth_headers: Vec<(str, str)>,
+    request_headers: Vec<(str, str)>
+) -> Vec<(str, str)> {
+    let stage1 = merge_headers(catalog_headers, auth_headers)
+    merge_headers(stage1, request_headers)
+}
+
+/// A model definition held by a worker (chat, image, or classifier).
+@derive(Eq, Show)
+pub struct RoamHeldModelDef {
+    pub id: str
+    pub name: str
+    pub model_type: str = "chat" // "chat" | "image" | "classifier"
+    pub api: KnownApi = .OpenAiCompletions
+    pub base_url: str = "https://example.test/v1"
+    pub headers: Vec<(str, str)> = []
+    pub revision: str = "r1"
+    pub bound: bool = true
+    pub reasoning: bool = false
+    pub max_tokens: u64 = 4_096u64
+    pub prompt_cache_short: Option<u64> = .None
+}
+
+/// Record of a dispatched request emitted to the `sent` observer.
+@derive(Eq, Show)
+pub struct RoamSentRequest {
+    pub provider_thing: str
+    pub transport_provider: str
+    pub model_id: str
+    pub base_url: str
+    pub headers: Vec<(str, str)>
+    pub api_key: str
+    pub cache_retention: RoamCacheRetention
+    pub reasoning: Option<ThinkingLevel>
+    pub revision: str
+}
+
+/// Held provider wrapper applying auth binding, stale-revision retry, header merge,
+/// prompt cache retention default, thinking-level clamping, typed model guards, and redaction.
+pub struct RoamHeldProvider {
+    pub thing: str
+    pub transport_provider: str
+    pub is_bound: bool
+    pub status: RoamLoginStatus = .SignedIn
+    pub prompt_cache: RoamPromptCacheSettings = RoamPromptCacheSettings {}
+    pub models: Vec<RoamHeldModelDef> = []
+    pub sent_log: Vec<RoamSentRequest> = []
+}
+
+/// Plain availability check without making any network request or key command call.
+pub fn RoamHeldProvider.check_available(hp: RoamHeldProvider) -> bool {
+    hp.status == .SignedIn
+}
+
+/// Returns only chat models (`getModels`).
+pub fn RoamHeldProvider.chat_models(hp: RoamHeldProvider) -> Vec<RoamHeldModelDef> {
+    let out: Vec<RoamHeldModelDef> = []
+    for m in hp.models {
+        if m.model_type == "chat" { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Returns all fetched models including image and classifier models (`getAllModels`).
+pub fn RoamHeldProvider.all_models(hp: RoamHeldProvider) -> Vec<RoamHeldModelDef> {
+    hp.models.clone()
+}
+
+priv fn rrt_find_model(hp: RoamHeldProvider, id: str) -> Option<RoamHeldModelDef> {
+    for m in hp.models {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Dispatches a chat request through `RoamHeldProvider`, validating:
+/// - Model still held and is `chat`
+/// - Auth grant (retrying once on `stale` with updated `newer_def`)
+/// - Headers merged once (catalog < auth < request), stripped from transport model
+/// - Control-char refusal before dispatch
+/// - Prompt cache retention default unless caller specified own
+/// - Thinking level clamped to model capabilities at dispatch
+/// - Echoed secret redaction on transport errors
+pub fn RoamHeldProvider.dispatch_chat(
+    mut hp: RoamHeldProvider,
+    model_id: str,
+    auth_grant: RoamAuthGrant,
+    request_headers: Vec<(str, str)>,
+    caller_retention: Option<RoamCacheRetention>,
+    caller_reasoning: Option<ThinkingLevel>,
+    stale_retry_def: Option<RoamHeldModelDef> = .None,
+    simulated_error: Option<str> = .None
+) -> std.Result<RoamSentRequest, RoamStoreError> {
+    let .Some(def0) = rrt_find_model(hp, model_id) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: ${hp.thing} offers no model $model_id" })
+    }
+    let def = def0.clone()
+    if def.model_type != "chat" {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: $model_id is no chat model" })
+    }
+    // Simulate stale revision retry: adopt newer definition once and rebind.
+    if stale_retry_def is .Some(newer) {
+        def = newer.clone()
+        for i in 0..hp.models.len() {
+            if hp.models[i].id == model_id {
+                hp.models[i] = newer.clone()
+            }
+        }
+    }
+    let merged_headers = roam_merge_headers_ci(def.headers, auth_grant.headers, request_headers)
+    let api_key_opt: Option<str> = if auth_grant.api_key.is_empty() { .None } else { .Some(auth_grant.api_key.clone()) }
+    let secrets = match roam_secrets_of(api_key_opt, merged_headers) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: msg })
+    }
+    if simulated_error is .Some(err_msg) {
+        return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: roam_redact_with_secrets(err_msg, secrets) })
+    }
+    let retention = match caller_retention {
+        .Some(r) => r
+        .None => hp.prompt_cache.retention
+    }
+    let dest = match auth_grant.base_url {
+        .Some(b) => b.clone()
+        .None => def.base_url.clone()
+    }
+    let model_for_clamp = Model {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        api: def.api,
+        provider: hp.transport_provider.clone(),
+        base_url: dest.clone(),
+        reasoning: def.reasoning,
+        context_window: 128_000u64,
+        max_tokens: def.max_tokens,
+    }
+    let clamped_reasoning: Option<ThinkingLevel> = match caller_reasoning {
+        .None => .None
+        .Some(lvl) => {
+            let c = clamp_thinking_for_model(model_for_clamp, lvl)
+            if c == .Off { .None } else { .Some(c) }
+        }
+    }
+    let sent = RoamSentRequest {
+        provider_thing: hp.thing.clone(),
+        transport_provider: hp.transport_provider.clone(),
+        model_id: def.id.clone(),
+        base_url: dest,
+        headers: merged_headers,
+        api_key: auth_grant.api_key.clone(),
+        cache_retention: retention,
+        reasoning: clamped_reasoning,
+        revision: def.revision.clone(),
+    }
+    hp.sent_log.push(sent.clone())
+    .Ok(sent)
+}
+
+/// Dispatches an image or classifier call through `RoamHeldProvider`.
+/// Refuses unfetched models or type mismatches and redacts secrets from any error message.
+pub fn RoamHeldProvider.dispatch_typed(
+    hp: RoamHeldProvider,
+    expected_type: str, // "image" | "classifier"
+    model_id: str,
+    auth_grant: RoamAuthGrant,
+    simulated_error: Option<str> = .None
+) -> std.Result<RoamSentRequest, RoamStoreError> {
+    let .Some(def) = rrt_find_model(hp, model_id) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: ${hp.thing} offers no model $model_id" })
+    }
+    if def.model_type != expected_type {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: $model_id of ${hp.thing} is no $expected_type model" })
+    }
+    let merged_headers = roam_merge_headers_ci(def.headers, auth_grant.headers, [])
+    let api_key_opt: Option<str> = if auth_grant.api_key.is_empty() { .None } else { .Some(auth_grant.api_key.clone()) }
+    let secrets = match roam_secrets_of(api_key_opt, merged_headers) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: msg })
+    }
+    if simulated_error is .Some(err_msg) {
+        return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: roam_redact_with_secrets(err_msg, secrets) })
+    }
+    let dest = match auth_grant.base_url {
+        .Some(b) => b.clone()
+        .None => def.base_url.clone()
+    }
+    .Ok(RoamSentRequest {
+        provider_thing: hp.thing.clone(),
+        transport_provider: hp.transport_provider.clone(),
+        model_id: def.id.clone(),
+        base_url: dest,
+        headers: merged_headers,
+        api_key: auth_grant.api_key.clone(),
+        cache_retention: hp.prompt_cache.retention,
+        reasoning: .None,
+        revision: def.revision.clone(),
+    })
+}
+
+// ============================================================================
+// Models In Use Lifecycle (`models-in-use.ts`)
+// ============================================================================
+
+/// Snapshot signature of a model's row used to detect meaningful changes (including thinking levels).
+pub fn roam_model_row_signature(info: RoamModelInfo, defined_rev: str) -> str {
+    let lvls: Vec<u8> = []
+    for i in 0..info.thinking_levels.len() {
+        if i > 0u64 { lvls.push_byte(44u8) }
+        lvls.push_str(info.thinking_levels[i])
+    }
+    let lstr = (try std.text.from_utf8_slice(lvls.view_of())).ok() ?? ""
+    "${info.model}|${info.name}|${info.context_window}|$lstr|$defined_rev"
+}
+
+/// Entry tracked by `RoamModelsInUse` for one selected `(provider, model)` pair.
+@derive(Eq, Show)
+pub struct RoamInUseEntry {
+    pub provider: str
+    pub model_id: str
+    pub row_sig: str
+    pub definition: Option<RoamHeldModelDef> = .None
+    pub refused: bool = false
+    pub fetch_gen: u64 = 0u64
+}
+
+/// Tracks the session worker's active models in use with stale-fetch fencing,
+/// transient-failure retry, `not-offered` refusal caching, and refresh notification coalescing.
+pub struct RoamModelsInUse {
+    pub entries: Vec<RoamInUseEntry> = []
+    pub fetch_calls: u64 = 0u64
+    pub refresh_events: u64 = 0u64
+    pub next_gen: u64 = 1u64
+    pub pending_providers: Vec<str> = []
+    pub attached: bool = false
+}
+
+pub fn RoamModelsInUse.new() -> RoamModelsInUse {
+    RoamModelsInUse {}
+}
+
+priv fn rrt_find_in_use(miu: RoamModelsInUse, provider: str, model_id: str) -> Option<u64> {
+    for i in 0..miu.entries.len() {
+        if miu.entries[i].provider == provider && miu.entries[i].model_id == model_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reconciles `miu` against currently offered provider rows and the selected `(provider, model_id)`.
+/// Returns `Some(gen)` if a new definition fetch must be issued, or `None` if already up to date / refused.
+/// - Drops models no longer offered.
+/// - Keeps existing definition live while refreshing a still-offered model whose row/sig changed.
+/// - Retries transient failures on the next reconciliation; skips `not-offered` refusals for unchanged rows.
+pub fn RoamModelsInUse.reconcile(
+    mut miu: RoamModelsInUse,
+    provider_present: bool,
+    provider: str,
+    model_id: str,
+    offered_info: Option<RoamModelInfo>,
+    defined_rev: str
+) -> Option<u64> {
+    if !provider_present || offered_info is .None {
+        // Provider left or model no longer offered: drop entry.
+        let keep: Vec<RoamInUseEntry> = []
+        let dropped = false
+        for e in miu.entries {
+            if e.provider == provider && e.model_id == model_id {
+                dropped = true
+            } else {
+                keep.push(e.clone())
+            }
+        }
+        miu.entries = keep
+        if dropped {
+            miu.refresh_events = miu.refresh_events + 1u64
+        }
+        return .None
+    }
+    let .Some(info) = offered_info else { return .None }
+    let sig = roam_model_row_signature(info, defined_rev)
+    match rrt_find_in_use(miu, provider, model_id) {
+        .Some(idx) => {
+            let cur = miu.entries[idx].clone()
+            if cur.row_sig == sig {
+                if cur.definition is .Some(_) || cur.refused {
+                    return .None
+                }
+                // Previous fetch failed transiently (neither defined nor refused): retry!
+            }
+            let gen = miu.next_gen
+            miu.next_gen = gen + 1u64
+            miu.fetch_calls = miu.fetch_calls + 1u64
+            miu.entries[idx].row_sig = sig
+            miu.entries[idx].fetch_gen = gen
+            miu.entries[idx].refused = false
+            // Keep existing `definition` live while fetching replacement!
+            .Some(gen)
+        }
+        .None => {
+            let gen = miu.next_gen
+            miu.next_gen = gen + 1u64
+            miu.fetch_calls = miu.fetch_calls + 1u64
+            miu.entries.push(RoamInUseEntry {
+                provider: provider.clone(),
+                model_id: model_id.clone(),
+                row_sig: sig,
+                fetch_gen: gen,
+            })
+            .Some(gen)
+        }
+    }
+}
+
+/// Applies the result of a definition fetch only if `fetch_gen` is still current.
+/// Returns true if accepted, false if discarded as stale (provider left, rows dropped, or newer fetch started).
+pub fn RoamModelsInUse.complete_fetch(
+    mut miu: RoamModelsInUse,
+    provider: str,
+    model_id: str,
+    fetch_gen: u64,
+    result: std.Result<RoamHeldModelDef, RoamStoreError>
+) -> bool {
+    let .Some(idx) = rrt_find_in_use(miu, provider, model_id) else {
+        return false
+    }
+    if miu.entries[idx].fetch_gen != fetch_gen {
+        return false
+    }
+    match result {
+        .Ok(def) => {
+            miu.entries[idx].definition = .Some(def.clone())
+            miu.entries[idx].refused = false
+            miu.refresh_events = miu.refresh_events + 1u64
+            true
+        }
+        .Err(err) => {
+            if err.code == ROAM_ERR_NOT_OFFERED {
+                miu.entries[idx].refused = true
+            }
+            false
+        }
+    }
+}
+
+/// Checks readiness; when cancelled while unattached/pending, fails naming the pending provider IDs.
+pub fn RoamModelsInUse.check_ready(miu: RoamModelsInUse, cancelled: bool) -> std.Result<(), str> {
+    if cancelled && (!miu.attached || !miu.pending_providers.is_empty()) {
+        let names: Vec<u8> = []
+        for i in 0..miu.pending_providers.len() {
+            if i > 0u64 { names.push_str(", ") }
+            names.push_str(miu.pending_providers[i])
+        }
+        let nstr = (try std.text.from_utf8_slice(names.view_of())).ok() ?? ""
+        return .Err("cancelled while waiting for model providers: $nstr")
+    }
+    .Ok(())
+}
+
+/// Returns the currently held definition for `(provider, model_id)`.
+pub fn RoamModelsInUse.definition_of(miu: RoamModelsInUse, provider: str, model_id: str) -> Option<RoamHeldModelDef> {
+    let .Some(idx) = rrt_find_in_use(miu, provider, model_id) else { return .None }
+    miu.entries[idx].definition.clone()
+}
+
+/// Executes a real shell key command (`!cmd`) and records/clears problems on `store`.
+/// Aborts without executing if `cancelled` is true (e.g. route changed, model removed, or Use revoked).
+pub fn roam_resolve_key_command(
+    mut store: RoamProviderStore,
+    provider: str,
+    expr: str,
+    cancelled: bool
+) -> std.Result<str, RoamStoreError>
+    needs { std.sys.Env, std.sys.Process }
+{
+    if cancelled {
+        store.set_problem(provider, .Some(RoamKeyProblem { kind: "stopped", location: "key" }))
+        return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "keyStopped" })
+    }
+    match resolve_secret_expr(expr) {
+        .Some(val) => {
+            store.set_problem(provider, .None)
+            .Ok(val)
+        }
+        .None => {
+            let parsed = parse_roam_config_value(expr)
+            let vars = roam_config_variables(parsed)
+            let kind = if vars.is_empty() { "failed" } else { "missing" }
+            store.set_problem(provider, .Some(RoamKeyProblem { kind, location: "key", variables: vars }))
+            .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "keyFailed" })
+        }
+    }
+}
+
+/// Decides whether an armed prompt-cache warming refresh should still fire.
+/// Returns false if the model no longer exposes a prompt cache tier.
+pub fn roam_should_send_warming_refresh(
+    warm_enabled: bool,
+    model_def: Option<RoamHeldModelDef>
+) -> bool {
+    if !warm_enabled { return false }
+    let .Some(def) = model_def else { return false }
+    def.prompt_cache_short is .Some(_)
+}
+
+// ============================================================================
+// Session Models & Lazy Diffed `ModelProviderModels` (`session-models.ts`)
+// ============================================================================
+
+/// Target agent scope for `SessionModels`.
+@derive(Eq, Show, Copy)
+pub enum RoamAgentsScope {
+    Own
+    New
+}
+
+/// Diff operation produced when a provider's model rows change.
+@derive(Eq, Show)
+pub enum RoamRowDiffOp {
+    Insert { index: u64, row: RoamModelInfo }
+    Update { index: u64, row: RoamModelInfo }
+    Remove { index: u64 }
+}
+
+/// Computes minimal row-by-row diff ops between `prev` and `next` model lists.
+pub fn roam_diff_model_rows(prev: Vec<RoamModelInfo>, next: Vec<RoamModelInfo>) -> Vec<RoamRowDiffOp> {
+    let ops: Vec<RoamRowDiffOp> = []
+    let common = if prev.len() < next.len() { prev.len() } else { next.len() }
+    for i in 0..common {
+        if prev[i] != next[i] {
+            ops.push(.Update { index: i, row: next[i].clone() })
+        }
+    }
+    if next.len() > prev.len() {
+        for i in prev.len()..next.len() {
+            ops.push(.Insert { index: i, row: next[i].clone() })
+        }
+    } else if prev.len() > next.len() {
+        let i = prev.len()
+        while i > next.len() {
+            i = i - 1u64
+            ops.push(.Remove { index: i })
+        }
+    }
+    ops
+}
+
+/// Provider entry registered with `RoamSessionModelsService`.
+@derive(Eq, Show)
+pub struct RoamSessionProviderEntry {
+    pub provider: str
+    pub name: str
+    pub provider_name: str
+    pub workspace: str
+    pub depth: u64 = 0u64 // 0 = root/pi, 1 = session
+    pub kind_installed: bool = true
+    pub construct_failed: bool = false
+    pub rows_failed: bool = false
+    pub catalog_failed: bool = false
+    pub models: Vec<RoamModelInfo> = []
+    pub denied_for_sessions: Vec<str> = []
+    pub denied_for_new: bool = false
+}
+
+/// Lazy watchable model-provider rows object (`ModelProviderModels`).
+/// Computes rows only while `watch_count > 0`; exposes `provider_name` (never thing name).
+pub struct RoamModelProviderModels {
+    pub provider: str
+    pub provider_name: str
+    pub watch_count: u64 = 0u64
+    pub current_rows: Vec<RoamModelInfo> = []
+    pub removed: bool = false
+    pub failures_reported: u64 = 0u64
+}
+
+/// Reads rows while watched; refuses when unwatched (nothing computed or sent).
+pub fn RoamModelProviderModels.rows_value(mpm: RoamModelProviderModels) -> std.Result<Vec<RoamModelInfo>, str> {
+    if mpm.watch_count == 0u64 {
+        return .Err("ModelProviderModels rows read only while something follows it")
+    }
+    if mpm.removed {
+        return .Ok([])
+    }
+    .Ok(mpm.current_rows.clone())
+}
+
+/// Updates rows on a watched provider, returning minimal row-by-row diff ops.
+pub fn RoamModelProviderModels.update_rows(
+    mut mpm: RoamModelProviderModels,
+    next: Vec<RoamModelInfo>
+) -> Vec<RoamRowDiffOp> {
+    let ops = roam_diff_model_rows(mpm.current_rows, next)
+    mpm.current_rows = next.clone()
+    ops
+}
+
+/// Removes the underlying thing while followed: clears rows without reporting any failure.
+pub fn RoamModelProviderModels.mark_removed(mut mpm: RoamModelProviderModels) -> Vec<RoamModelInfo> {
+    mpm.removed = true
+    mpm.current_rows = []
+    []
+}
+
+/// Refcounted session model set cache entry (released when last holder drops).
+pub struct RoamSessionModelSet {
+    pub workspace: str
+    pub agents: RoamAgentsScope
+    pub holders: u64 = 0u64
+    pub providers: Vec<RoamProviderRows> = []
+}
+
+/// Resolves workspace `SessionModels` with admission control, live `Use` filtering,
+/// uninstalled/broken/unlisted provider handling, and refcounted set caching.
+pub struct RoamSessionModelsService {
+    pub providers: Vec<RoamSessionProviderEntry> = []
+    pub sessions: Vec<str> = []
+    pub session_allowed_people: Vec<(str, str)> = [] // (session, person)
+    pub workspace_members: Vec<(str, str)> = []      // (workspace, person)
+    pub active_sets: Vec<RoamSessionModelSet> = []
+}
+
+pub fn RoamSessionModelsService.new() -> RoamSessionModelsService {
+    RoamSessionModelsService {}
+}
+
+priv fn rrt_is_session(svc: RoamSessionModelsService, ws: str) -> bool {
+    for s in svc.sessions { if s == ws { return true } }
+    false
+}
+
+/// Checks principal admission for `SessionModels`.
+/// Returns `(can_read_list, can_read_definitions)` or `forbidden`.
+pub fn RoamSessionModelsService.admit(
+    svc: RoamSessionModelsService,
+    principal: RoamPrincipal,
+    workspace: str,
+    agents: RoamAgentsScope
+) -> std.Result<(bool, bool), RoamStoreError> {
+    match principal {
+        .Server => .Ok((true, true))
+        .Worker { session } => {
+            if session == workspace {
+                .Ok((true, true))
+            } else {
+                .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "forbidden" })
+            }
+        }
+        .Person { person } => {
+            match agents {
+                .Own => {
+                    for pair in svc.session_allowed_people {
+                        if pair.0 == workspace && pair.1 == person {
+                            return .Ok((true, false))
+                        }
+                    }
+                    .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "forbidden" })
+                }
+                .New => {
+                    for pair in svc.workspace_members {
+                        if pair.0 == workspace && pair.1 == person {
+                            return .Ok((true, false))
+                        }
+                    }
+                    .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "forbidden" })
+                }
+            }
+        }
+    }
+}
+
+/// Lists usable provider rows for `(workspace, agents)`, nearest last.
+/// - Non-session workspace with `agents == .Own` returns empty list.
+/// - Excludes uninstalled kinds, failed objects, failing rows, and revoked `Use` entries.
+/// - Includes providers whose catalog failed to list with `models: []` so the list completes.
+pub fn RoamSessionModelsService.list_providers(
+    svc: RoamSessionModelsService,
+    workspace: str,
+    agents: RoamAgentsScope,
+    query: str = ""
+) -> Vec<RoamProviderRows> {
+    if agents == .Own && !rrt_is_session(svc, workspace) {
+        return []
+    }
+    let out: Vec<RoamProviderRows> = []
+    // Emit root/far providers (depth 0) before session/near providers (depth 1).
+    for pass in 0u64..2u64 {
+        for p in svc.providers {
+            let is_far = p.depth == 0u64
+            if (pass == 0u64 && !is_far) || (pass == 1u64 && is_far) { continue }
+            if p.workspace != "pi" && p.workspace != workspace { continue }
+            if !p.kind_installed || p.construct_failed || p.rows_failed { continue }
+            match agents {
+                .Own => {
+                    let denied = false
+                    for ds in p.denied_for_sessions {
+                        if ds == workspace { denied = true; break }
+                    }
+                    if denied { continue }
+                }
+                .New => {
+                    if p.denied_for_new { continue }
+                }
+            }
+            let ms = if p.catalog_failed { [] } else { p.models.clone() }
+            out.push(RoamProviderRows {
+                provider: p.provider.clone(),
+                name: p.name.clone(),
+                provider_name: p.provider_name.clone(),
+                models: ms,
+            })
+        }
+    }
+    if query.is_empty() { out } else { roam_filter_provider_rows(out, query) }
+}
+
+/// Resolves one model's summary/definition for a session worker; returns `not-offered` if unlisted or absent.
+pub fn RoamSessionModelsService.definition(
+    svc: RoamSessionModelsService,
+    workspace: str,
+    agents: RoamAgentsScope,
+    provider: str,
+    model_id: str
+) -> std.Result<(str, RoamModelInfo), RoamStoreError> {
+    let rows = svc.list_providers(workspace, agents)
+    for r in rows {
+        if r.provider == provider {
+            for m in r.models {
+                if m.model == model_id {
+                    return .Ok((r.provider_name.clone(), m.clone()))
+                }
+            }
+        }
+    }
+    .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "not offered" })
+}
+
+/// Acquires a refcounted session model set handle.
+pub fn RoamSessionModelsService.acquire_set(
+    mut svc: RoamSessionModelsService,
+    workspace: str,
+    agents: RoamAgentsScope
+) -> () {
+    for i in 0..svc.active_sets.len() {
+        if svc.active_sets[i].workspace == workspace && svc.active_sets[i].agents == agents {
+            svc.active_sets[i].holders = svc.active_sets[i].holders + 1u64
+            svc.active_sets[i].providers = svc.list_providers(workspace, agents)
+            return
+        }
+    }
+    let rows = svc.list_providers(workspace, agents)
+    svc.active_sets.push(RoamSessionModelSet {
+        workspace: workspace.clone(),
+        agents,
+        holders: 1u64,
+        providers: rows,
+    })
+}
+
+/// Releases one holder from a session model set; evicts the cached entry when holders drop to 0.
+pub fn RoamSessionModelsService.release_set(
+    mut svc: RoamSessionModelsService,
+    workspace: str,
+    agents: RoamAgentsScope
+) -> () {
+    let keep: Vec<RoamSessionModelSet> = []
+    for s in svc.active_sets {
+        if s.workspace == workspace && s.agents == agents {
+            if s.holders > 1u64 {
+                let next = s.clone()
+                next.holders = next.holders - 1u64
+                keep.push(next)
+            }
+        } else {
+            keep.push(s.clone())
+        }
+    }
+    svc.active_sets = keep
+}

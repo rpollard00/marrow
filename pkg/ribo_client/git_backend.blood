@@ -1,0 +1,802 @@
+/// Real `git` subprocess backend (`apps/roam/plugins/git/`): repository root,
+/// branch stack back to base, changed files with new-folder grouping, unified diffs,
+/// pure git output parsers, and message catalog.
+namespace marrow.ribo_client
+
+pub const GIT_WORKING: str = "working"
+pub const NEW_FOLDER_FILES: u64 = 20u64
+pub const GIT_FILES_MAX: u64 = 500u64
+pub const GIT_STACK_MAX: u64 = 200u64
+pub const GIT_PATCH_MAX: u64 = 2097152u64
+pub const GIT_COUNTED_MAX: u64 = 200u64
+pub const GIT_COUNTED_BYTES: u64 = 1048576u64
+pub const GIT_LOG_FORMAT: str = "--format=%H%x00%h%x00%an%x00%at%x00%s%x1e"
+
+// ── Git messages catalog ────────────────────────────────────────────────────
+
+pub fn git_default_messages() -> Vec<MessageCatalogEntry> {
+    [
+        MessageCatalogEntry { key: "badRevision", text: "This range isn't part of the repository's revisions now: refresh." },
+        MessageCatalogEntry { key: "failed", text: "Git failed" },
+    ]
+}
+
+// ── Types ───────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum GitFileStatus {
+    Added
+    Modified
+    Deleted
+    Renamed
+    Copied
+    Typechange
+}
+
+@derive(Eq, Show)
+pub struct GitChangedFile {
+    pub path: str
+    pub status: GitFileStatus
+    pub additions: u64
+    pub deletions: u64
+    pub binary: bool
+    pub previous: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct GitNewFolder {
+    pub path: str
+    pub files: u64
+}
+
+@derive(Eq, Show)
+pub struct GitChangedFiles {
+    pub files: Vec<GitChangedFile>
+    pub folders: Vec<GitNewFolder>
+    pub cut: bool
+}
+
+@derive(Eq, Show)
+pub enum GitRevisionKind {
+    Working
+    Commit
+}
+
+@derive(Eq, Show)
+pub struct GitRevision {
+    pub revision: str
+    pub kind: GitRevisionKind
+    pub short: str
+    pub title: str
+    pub author: str
+    pub at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct GitBaseRef {
+    pub name: str
+    pub revision: str
+}
+
+@derive(Eq, Show)
+pub struct GitStack {
+    pub root: str
+    pub backend: str
+    pub branch: str
+    pub base: Option<GitBaseRef>
+    pub revisions: Vec<GitRevision>
+    pub cut: bool
+}
+
+@derive(Eq, Show)
+pub struct VcsRange {
+    pub from: str
+    pub to: str
+}
+
+@derive(Eq, Show)
+pub struct GitFilePatch {
+    pub text: str
+    pub cut: bool
+}
+
+@derive(Eq, Show)
+pub struct GitError {
+    pub key: str
+    pub message: str
+}
+
+// ── New folder grouping (`new-folders.ts`) ──────────────────────────────────
+
+priv fn git_split_slash(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return []
+    }
+    s.split("/")
+}
+
+pub fn under_any(path: str, folders: Vec<str>) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            let prefix = path[0..i].clone()
+            for f in folders {
+                if f == prefix {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn under_any_map(path: str, folders: Map<str, u64>) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            let prefix = path[0..i].clone()
+            if folders.contains(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns candidate folders holding at least `NEW_FOLDER_FILES` added files and no other
+/// changes under them, grouped by depth relative to `within` (`by_depth[0]` = one level below).
+pub fn new_folder_candidates(files: Vec<GitChangedFile>, within: Option<str>) -> Vec<Map<str, u64>> {
+    let added = Map.new<str, u64>()
+    let touched = Set.new<str>()
+    let skip: u64 = match within {
+        .Some(w) if !w.is_empty() => git_split_slash(w).len()
+        _ => 0u64
+    }
+    for file in files {
+        let parts = git_split_slash(file.path)
+        let depth: u64 = skip + 1u64
+        while depth < parts.len() {
+            let segs = parts.slice(0u64, depth)
+            let folder = std.text.join(segs, "/")
+            if file.status == .Added {
+                let prev = added.lookup(folder) ?? 0u64
+                added.insert(folder, prev + 1u64)
+            } else {
+                let _ = touched.insert(folder)
+            }
+            depth += 1u64
+        }
+    }
+    let by_depth: Vec<Map<str, u64>> = []
+    let keys = added.keys_view()
+    for i in 0..keys.len() {
+        let folder = keys[i].clone()
+        let count = added.lookup(folder) ?? 0u64
+        if count < NEW_FOLDER_FILES || touched.contains(folder) {
+            continue
+        }
+        let depth = git_split_slash(folder).len() - skip - 1u64
+        while by_depth.len() <= depth {
+            by_depth.push(Map.new<str, u64>())
+        }
+        let m = by_depth[depth].clone()
+        m.insert(folder, count)
+        by_depth[depth] = move m
+    }
+    by_depth
+}
+
+pub fn innermost_of(folders: Map<str, u64>, by_depth: Vec<Map<str, u64>>) -> Map<str, u64> {
+    let result = Map.new<str, u64>()
+    let fkeys = folders.keys_view()
+    for fi in 0..fkeys.len() {
+        let folder = fkeys[fi].clone()
+        let count = folders.lookup(folder) ?? 0u64
+        let inner = folder.clone()
+        for d in 0..by_depth.len() {
+            let cands = by_depth[d]
+            let ckeys = cands.keys_view()
+            for ci in 0..ckeys.len() {
+                let path = ckeys[ci].clone()
+                let files = cands.lookup(path) ?? 0u64
+                if files == count && path.len() > inner.len() && path.starts_with("$inner/") {
+                    inner = path
+                }
+            }
+        }
+        result.insert(inner, count)
+    }
+    result
+}
+
+@derive(Eq, Show)
+pub struct GroupedFiles {
+    pub files: Vec<GitChangedFile>
+    pub folders: Vec<GitNewFolder>
+}
+
+pub fn grouped_files(files: Vec<GitChangedFile>, folders: Map<str, u64>) -> GroupedFiles {
+    let kept: Vec<GitChangedFile> = []
+    for file in files {
+        if !under_any_map(file.path, folders) {
+            kept.push(file.clone())
+        }
+    }
+    let entries: Vec<GitNewFolder> = []
+    let keys = folders.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i].clone()
+        let count = folders.lookup(path) ?? 0u64
+        entries.push(GitNewFolder { path, files: count })
+    }
+    entries.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+    GroupedFiles { files: kept, folders: entries }
+}
+
+// ── Pure git stdout parsers (`git-parse.ts`) ────────────────────────────────
+
+priv fn split_bytes_by(data: [u8], delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..data.len() {
+        if data[i] == delim {
+            let seg = (try std.text.from_utf8_slice(data[start..i])).ok() ?? ""
+            out.push(seg)
+            start = i + 1u64
+        }
+    }
+    if start < data.len() {
+        let seg = (try std.text.from_utf8_slice(data[start..data.len()])).ok() ?? ""
+        out.push(seg)
+    } else if data.len() > 0u64 {
+        out.push("")
+    }
+    out
+}
+
+priv fn split_bytes_raw(data: [u8], delim: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let buf: Vec<u8> = []
+    for i in 0..data.len() {
+        if data[i] == delim {
+            out.push(move buf)
+            buf = []
+        } else {
+            buf.push(data[i])
+        }
+    }
+    if !buf.is_empty() {
+        out.push(move buf)
+    }
+    out
+}
+
+pub fn git_log_revisions(stdout: [u8]) -> Vec<GitRevision> {
+    let revisions: Vec<GitRevision> = []
+    let records = split_bytes_raw(stdout, 30u8)
+    for rec in records {
+        let start: u64 = if rec.len() > 0u64 && rec[0] == 10u8 { 1u64 } else { 0u64 }
+        let fields = split_bytes_by(rec.slice(start, rec.len()).view_of(), 0u8)
+        if fields.len() < 5u64 {
+            continue
+        }
+        let rev = fields[0].clone()
+        let short_raw = fields[1].clone()
+        let author_raw = fields[2].clone()
+        let at_str = fields[3].clone()
+        let title_raw = fields[4].clone()
+        let at_sec = (try std.num.parse_i64(at_str)).ok() ?? 0i64
+        let short = if short_raw.len() > 40u64 { short_raw[0..short_raw.floor_char_boundary(40u64)].clone() } else { short_raw }
+        let author = if author_raw.len() > 200u64 { author_raw[0..author_raw.floor_char_boundary(200u64)].clone() } else { author_raw }
+        let title = if title_raw.len() > 500u64 { title_raw[0..title_raw.floor_char_boundary(500u64)].clone() } else { title_raw }
+        revisions.push(GitRevision {
+            revision: rev,
+            kind: .Commit,
+            short,
+            title,
+            author,
+            at_ms: at_sec * 1000i64,
+        })
+    }
+    revisions
+}
+
+@derive(Eq, Show)
+pub struct GitNameStatus {
+    pub status: GitFileStatus
+    pub path: str
+    pub previous: Option<str>
+}
+
+pub fn git_parse_name_status(stdout: [u8]) -> Vec<GitNameStatus> {
+    let parts = split_bytes_by(stdout, 0u8)
+    let found: Vec<GitNameStatus> = []
+    let at: u64 = 0u64
+    while at < parts.len() {
+        let code = parts[at].clone()
+        at += 1u64
+        if code.is_empty() {
+            continue
+        }
+        let letter = code.byte(0u64)
+        if letter == 82u8 || letter == 67u8 {
+            let prev = if at < parts.len() { parts[at].clone() } else { "" }
+            at += 1u64
+            let path = if at < parts.len() { parts[at].clone() } else { "" }
+            at += 1u64
+            let st: GitFileStatus = if letter == 82u8 { .Renamed } else { .Copied }
+            found.push(GitNameStatus { status: st, path, previous: .Some(prev) })
+            continue
+        }
+        let path = if at < parts.len() { parts[at].clone() } else { "" }
+        at += 1u64
+        let st: GitFileStatus = if letter == 65u8 {
+            .Added
+        } else if letter == 68u8 {
+            .Deleted
+        } else if letter == 84u8 {
+            .Typechange
+        } else {
+            .Modified
+        }
+        found.push(GitNameStatus { status: st, path, previous: .None })
+    }
+    found
+}
+
+@derive(Eq, Show)
+pub struct GitNumStat {
+    pub additions: Option<u64>
+    pub deletions: Option<u64>
+}
+
+pub fn git_parse_num_stats(stdout: [u8]) -> Map<str, GitNumStat> {
+    let parts = split_bytes_by(stdout, 0u8)
+    let found = Map.new<str, GitNumStat>()
+    let at: u64 = 0u64
+    while at < parts.len() {
+        let head = parts[at].clone()
+        at += 1u64
+        if head.is_empty() {
+            continue
+        }
+        let cols = head.split("\t")
+        let added_s = if cols.len() > 0u64 { cols[0].clone() } else { "" }
+        let del_s = if cols.len() > 1u64 { cols[1].clone() } else { "" }
+        let inline = if cols.len() > 2u64 { cols[2].clone() } else { "" }
+        let path = if inline.is_empty() {
+            at += 1u64
+            if at < parts.len() {
+                let p = parts[at].clone()
+                at += 1u64
+                p
+            } else {
+                ""
+            }
+        } else {
+            inline
+        }
+        let additions: Option<u64> = if added_s == "-" { .None } else { .Some((try std.num.parse_u64(added_s)).ok() ?? 0u64) }
+        let deletions: Option<u64> = if del_s == "-" { .None } else { .Some((try std.num.parse_u64(del_s)).ok() ?? 0u64) }
+        found.insert(path, GitNumStat { additions, deletions })
+    }
+    found
+}
+
+pub fn git_merge_changed_files(statuses: Vec<GitNameStatus>, counts: Map<str, GitNumStat>) -> Vec<GitChangedFile> {
+    let out: Vec<GitChangedFile> = []
+    for s in statuses {
+        let count = counts.lookup(s.path)
+        let binary = match count {
+            .Some(c) => c.additions.is_none()
+            .None => false
+        }
+        let adds = match count {
+            .Some(c) => c.additions ?? 0u64
+            .None => 0u64
+        }
+        let dels = match count {
+            .Some(c) => c.deletions ?? 0u64
+            .None => 0u64
+        }
+        out.push(GitChangedFile {
+            path: s.path.clone(),
+            status: s.status,
+            additions: adds,
+            deletions: dels,
+            binary,
+            previous: s.previous.clone(),
+        })
+    }
+    out.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn git_count_lines(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            count += 1u64
+        }
+    }
+    if text.ends_with("\n") { count } else { count + 1u64 }
+}
+
+pub fn is_valid_commit_id(rev: str) -> bool {
+    if rev.len() < 4u64 || rev.len() > 64u64 {
+        return false
+    }
+    for i in 0..rev.len() {
+        let b = rev.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ── Real git subprocess runner ──────────────────────────────────────────────
+
+struct GitOut {
+    exit_code: i32
+    stdout: Vec<u8>
+    stderr: str
+    truncated: bool
+}
+
+priv fn git_run(cwd: str, args: Vec<str>, limit: u64) -> GitOut needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 30000000000u64)
+    let res = try std.sys.run_bytes(cmd, limit)
+    match res {
+        .Ok(out) => {
+            let code: i32 = match out.status {
+                .Code { code } => code.to_i32()
+                _ => -1i32
+            }
+            let err_s = (try std.text.from_utf8(out.stderr)).ok() ?? ""
+            GitOut { exit_code: code, stdout: out.stdout, stderr: err_s, truncated: out.truncated }
+        }
+        .Err(_) => GitOut { exit_code: -1i32, stdout: [], stderr: "git failed to run", truncated: false }
+    }
+}
+
+priv fn git_out_text(out: GitOut) -> str {
+    (try std.text.from_utf8(out.stdout.clone())).ok() ?? ""
+}
+
+priv fn git_bad_revision(rev: str) -> GitError {
+    GitError { key: "badRevision", message: "git: $rev is no revision of this repository" }
+}
+
+priv fn git_failed(err: str) -> GitError {
+    GitError { key: "failed", message: "git failed: $err" }
+}
+
+// ── Backend operations (`backend.ts`) ───────────────────────────────────────
+
+pub fn git_root(folder: str) -> Option<str> needs { std.sys.Process, PosixNet } {
+    let out = git_run(folder, ["rev-parse", "--show-toplevel"], 65536u64)
+    if out.exit_code != 0i32 {
+        return .None
+    }
+    let raw = git_out_text(out).trim()
+    if raw.is_empty() {
+        return .None
+    }
+    .Some(resolve_pi_data_dir(raw))
+}
+
+priv fn git_base_of(root: str, branch: str) -> Option<GitBaseRef> needs { std.sys.Process } {
+    let candidates: Vec<str> = []
+    let origin = git_run(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 4096u64)
+    if origin.exit_code == 0i32 {
+        let nm = git_out_text(origin).trim()
+        if !nm.is_empty() {
+            candidates.push(nm)
+        }
+    }
+    candidates.push("origin/main")
+    candidates.push("origin/master")
+    candidates.push("main")
+    candidates.push("master")
+    for name in candidates {
+        if name == branch {
+            continue
+        }
+        let exists = git_run(root, ["rev-parse", "--verify", "--quiet", "$name^{commit}"], 4096u64)
+        if exists.exit_code != 0i32 {
+            continue
+        }
+        let merge = git_run(root, ["merge-base", "HEAD", name.clone()], 4096u64)
+        if merge.exit_code != 0i32 {
+            continue
+        }
+        return .Some(GitBaseRef { name: name.clone(), revision: git_out_text(merge).trim() })
+    }
+    .None
+}
+
+pub fn git_stack(root: str) -> Result<GitStack, GitError> needs { std.sys.Process, SshEnvPosix } {
+    let branch_out = git_run(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], 4096u64)
+    let head = git_run(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 4096u64)
+    let dirty = git_run(root, ["status", "--porcelain", "-z", "--untracked-files=normal"], 4096u64)
+    let branch = if branch_out.exit_code == 0i32 { git_out_text(branch_out).trim() } else { "" }
+    let revisions: Vec<GitRevision> = []
+    if dirty.stdout.len() > 0u64 {
+        revisions.push(GitRevision {
+            revision: GIT_WORKING,
+            kind: .Working,
+            short: "",
+            title: "",
+            author: "",
+            at_ms: SshEnvPosix.bp_se_now_ms(),
+        })
+    }
+    if head.exit_code != 0i32 {
+        return .Ok(GitStack { root: root.clone(), backend: "git", branch, base: .None, revisions, cut: false })
+    }
+    let base = git_base_of(root, branch)
+    let log_args: Vec<str> = ["log", GIT_LOG_FORMAT, "-n", "${GIT_STACK_MAX + 1u64}"]
+    if base is .Some(b) {
+        log_args.push("${b.revision}..HEAD")
+    } else {
+        log_args.push("HEAD")
+    }
+    log_args.push("--")
+    let log_out = git_run(root, log_args, 4194304u64)
+    if log_out.exit_code != 0i32 {
+        return .Err(git_failed(log_out.stderr))
+    }
+    let commits = git_log_revisions(log_out.stdout.view_of())
+    let cut = commits.len() > GIT_STACK_MAX
+    let take = if commits.len() < GIT_STACK_MAX { commits.len() } else { GIT_STACK_MAX }
+    for i in 0..take {
+        revisions.push(commits[i].clone())
+    }
+    .Ok(GitStack { root: root.clone(), backend: "git", branch, base, revisions, cut })
+}
+
+struct GitDiffEnds {
+    before: str
+    after: Option<str>
+}
+
+priv fn git_ends_of(root: str, range: VcsRange) -> Result<GitDiffEnds, GitError> needs { std.sys.Process } {
+    if range.from != GIT_WORKING && !is_valid_commit_id(range.from) {
+        return .Err(git_bad_revision(range.from))
+    }
+    if range.to != GIT_WORKING && !is_valid_commit_id(range.to) {
+        return .Err(git_bad_revision(range.to))
+    }
+    let after: Option<str> = if range.to == GIT_WORKING { .None } else { .Some(range.to.clone()) }
+    let before_expr = if range.from == GIT_WORKING { "HEAD" } else { "${range.from}^" }
+    let found = git_run(root, ["rev-parse", "--verify", "--quiet", "$before_expr^{commit}"], 4096u64)
+    if found.exit_code == 0i32 {
+        return .Ok(GitDiffEnds { before: git_out_text(found).trim(), after })
+    }
+    if range.from != GIT_WORKING {
+        let exists = git_run(root, ["rev-parse", "--verify", "--quiet", "${range.from}^{commit}"], 4096u64)
+        if exists.exit_code != 0i32 {
+            return .Err(git_bad_revision(range.from))
+        }
+    }
+    let empty = git_run(root, ["hash-object", "-t", "tree", "/dev/null"], 4096u64)
+    if empty.exit_code != 0i32 {
+        return .Err(git_failed(empty.stderr))
+    }
+    .Ok(GitDiffEnds { before: git_out_text(empty).trim(), after })
+}
+
+priv fn git_new_folders(
+    root: str,
+    before: str,
+    files: Vec<GitChangedFile>,
+    within: Option<str>
+) -> Result<Map<str, u64>, GitError> needs { std.sys.Process } {
+    let by_depth = new_folder_candidates(files, within)
+    let found = Map.new<str, u64>()
+    for d in 0..by_depth.len() {
+        let cands = by_depth[d]
+        let asked: Vec<str> = []
+        let keys = cands.keys_view()
+        for ki in 0..keys.len() {
+            let p = keys[ki].clone()
+            if !under_any_map(p, found) {
+                asked.push(p)
+            }
+        }
+        if asked.is_empty() {
+            continue
+        }
+        let args: Vec<str> = ["ls-tree", "-d", "--name-only", "-z", before.clone(), "--"]
+        for a in asked {
+            args.push(a.clone())
+        }
+        let out = git_run(root, args, 4194304u64)
+        if out.exit_code != 0i32 {
+            return .Err(git_failed(out.stderr))
+        }
+        let existed = Set.new<str>()
+        for nm in split_bytes_by(out.stdout.view_of(), 0u8) {
+            if !nm.is_empty() {
+                let _ = existed.insert(nm.clone())
+            }
+        }
+        for p in asked {
+            if !existed.contains(p) {
+                found.insert(p.clone(), cands.lookup(p) ?? 0u64)
+            }
+        }
+    }
+    .Ok(innermost_of(found, by_depth))
+}
+
+priv fn git_with_lines(root: str, file: GitChangedFile) -> GitChangedFile needs { std.sys.Fs } {
+    let full = joined(root, file.path)
+    let st = (try std.sys.Fs.stat(full)).ok() ?? return file.clone()
+    if st.kind != .File || st.len > GIT_COUNTED_BYTES {
+        return file.clone()
+    }
+    let bytes = (try std.sys.Fs.read(full)).ok() ?? return file.clone()
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            return GitChangedFile {
+                path: file.path.clone(),
+                status: file.status.clone(),
+                additions: file.additions,
+                deletions: file.deletions,
+                binary: true,
+                previous: file.previous.clone(),
+            }
+        }
+    }
+    let text = (try std.text.from_utf8(bytes)).ok() ?? return file.clone()
+    GitChangedFile {
+        path: file.path.clone(),
+        status: file.status.clone(),
+        additions: git_count_lines(text),
+        deletions: file.deletions,
+        binary: false,
+        previous: file.previous.clone(),
+    }
+}
+
+pub fn git_files(root: str, range: VcsRange, folder: Option<str>) -> Result<GitChangedFiles, GitError> needs { std.sys.Process, std.sys.Fs } {
+    let ends = match git_ends_of(root, range) {
+        .Ok(e) => e
+        .Err(e) => return .Err(e)
+    }
+    let st_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", ends.before.clone()]
+    let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "-M", "--numstat", "-z", ends.before.clone()]
+    if ends.after is .Some(a) {
+        st_args.push(a.clone())
+        ns_args.push(a.clone())
+    }
+    st_args.push("--")
+    ns_args.push("--")
+    if folder is .Some(f) {
+        st_args.push(f.clone())
+        ns_args.push(f.clone())
+    }
+    let statuses = git_run(root, st_args, 8388608u64)
+    if statuses.exit_code != 0i32 {
+        return .Err(git_failed(statuses.stderr))
+    }
+    let counts = git_run(root, ns_args, 8388608u64)
+    if counts.exit_code != 0i32 {
+        return .Err(git_failed(counts.stderr))
+    }
+    let tracked = git_merge_changed_files(
+        git_parse_name_status(statuses.stdout.view_of()),
+        git_parse_num_stats(counts.stdout.view_of()),
+    )
+    let fresh_set = Set.new<str>()
+    let all: Vec<GitChangedFile> = tracked.clone()
+    if ends.after.is_none() {
+        let ls_args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+        if folder is .Some(f) {
+            ls_args.push(f.clone())
+        }
+        let ls_out = git_run(root, ls_args, 8388608u64)
+        if ls_out.exit_code != 0i32 {
+            return .Err(git_failed(ls_out.stderr))
+        }
+        for p in split_bytes_by(ls_out.stdout.view_of(), 0u8) {
+            if !p.is_empty() {
+                let _ = fresh_set.insert(p.clone())
+                all.push(GitChangedFile {
+                    path: p.clone(),
+                    status: .Added,
+                    additions: 0u64,
+                    deletions: 0u64,
+                    binary: false,
+                    previous: .None,
+                })
+            }
+        }
+    }
+    let new_map = match git_new_folders(root, ends.before, all, folder) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let shown = grouped_files(all, new_map)
+    let counted_files: Vec<GitChangedFile> = []
+    let counted_n: u64 = 0u64
+    for f in shown.files {
+        if fresh_set.contains(f.path) && counted_n < GIT_COUNTED_MAX {
+            counted_n += 1u64
+            counted_files.push(git_with_lines(root, f))
+        } else {
+            counted_files.push(f.clone())
+        }
+    }
+    counted_files.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+    let cut = counted_files.len() > GIT_FILES_MAX || shown.folders.len() > GIT_FILES_MAX || statuses.truncated || counts.truncated
+    let take_f = if counted_files.len() < GIT_FILES_MAX { counted_files.len() } else { GIT_FILES_MAX }
+    let take_d = if shown.folders.len() < GIT_FILES_MAX { shown.folders.len() } else { GIT_FILES_MAX }
+    .Ok(GitChangedFiles {
+        files: counted_files.slice(0u64, take_f),
+        folders: shown.folders.slice(0u64, take_d),
+        cut,
+    })
+}
+
+pub fn git_patch(root: str, range: VcsRange, path: str, previous: Option<str>, full: bool) -> Result<GitFilePatch, GitError> needs { std.sys.Process } {
+    let ends = match git_ends_of(root, range) {
+        .Ok(e) => e
+        .Err(e) => return .Err(e)
+    }
+    let ctx_flag = if full { "--unified=1000000000" } else { "--unified=3" }
+    if ends.after.is_none() {
+        let unt = git_run(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", path.clone()], 65536u64)
+        if unt.exit_code == 0i32 && unt.stdout.len() > 0u64 {
+            let out = git_run(root, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ctx_flag, "--", "/dev/null", path.clone()], GIT_PATCH_MAX)
+            if out.exit_code > 1i32 {
+                return .Err(git_failed(out.stderr))
+            }
+            return .Ok(GitFilePatch { text: git_out_text(out), cut: out.truncated })
+        }
+    }
+    let args: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ctx_flag, ends.before]
+    if ends.after is .Some(a) {
+        args.push(a)
+    }
+    args.push("--")
+    if previous is .Some(prev) {
+        args.push(prev.clone())
+    }
+    args.push(path.clone())
+    let out = git_run(root, args, GIT_PATCH_MAX)
+    if out.exit_code != 0i32 {
+        return .Err(git_failed(out.stderr))
+    }
+    let text = git_out_text(out)
+    let trimmed = if out.truncated {
+        let last_nl: Option<u64> = .None
+        for i in 0..text.len() {
+            if text.byte(i) == 10u8 {
+                last_nl = .Some(i)
+            }
+        }
+        match last_nl {
+            .Some(pos) => text[0..(pos + 1u64)].clone()
+            .None => text
+        }
+    } else {
+        text
+    }
+    .Ok(GitFilePatch { text: trimmed, cut: out.truncated })
+}

@@ -1,0 +1,1070 @@
+/// Roam live provider catalog, account-specific own catalog (OpenRouter / Radius),
+/// and `models.json` layered keeper.
+/// Ports upstream `catalog-models.ts`, `pi-dev-catalog.ts`, `provider-catalog.ts`,
+/// `account-catalog.ts`, and `models-keeper.ts`.
+///
+/// All HTTP requests go through `marrow.sys.user_endpoint_stream_config(url)` so user-configured
+/// endpoints (LAN, loopback, Tailscale, HTTP proxies) work seamlessly.
+namespace marrow.mito_ai
+
+/// How long a refreshed catalog is considered fresh before revalidation (4 hours).
+pub const ROAM_CATALOG_REFRESH_MS: i64 = 4i64 * 60i64 * 60i64 * 1000i64
+
+/// How long a failed check waits when no catalog has ever been fetched (15 minutes).
+pub const ROAM_CATALOG_RETRY_MS: i64 = 15i64 * 60i64 * 1000i64
+
+/// Model types supported by the live catalog protocol.
+pub const ROAM_CATALOG_MODEL_TYPES: [str; 3] = ["chat", "image", "classifier"]
+
+/// Validated model entry in a provider or account catalog.
+@derive(Eq, Show)
+pub struct RoamCatalogModel {
+    pub id: str
+    pub name: str
+    pub model_type: str = "chat"
+    pub provider: str = ""
+    pub api: str = ""
+    pub base_url: str = ""
+    pub reasoning: bool = false
+    pub thinking_levels: Vec<str> = ["off"]
+    pub context_window: u64 = 0u64
+    pub max_tokens: u64 = 0u64
+    pub cost: RoamModelCost = RoamModelCost {}
+    pub prompt_cache_short: Option<u64> = .None
+    pub raw_json: str = ""
+}
+
+/// Persisted catalog cache entry for a built-in provider.
+@derive(Eq, Show)
+pub struct RoamCatalogEntry {
+    pub models: Vec<RoamCatalogModel> = []
+    pub last_modified: Option<i64> = .None
+    pub checked_at: Option<i64> = .None
+    pub etag: Option<str> = .None
+}
+
+/// Timestamp state for when a catalog was last refreshed.
+@derive(Eq, Show)
+pub enum RoamRefreshedAt {
+    None
+    Never
+    Refreshed { at: i64 }
+}
+
+/// Outcome of a remote catalog fetch.
+@derive(Eq, Show)
+pub enum RoamCatalogFetchOutcome {
+    Catalog { entry: RoamCatalogEntry }
+    Unchanged { entry: RoamCatalogEntry }
+    Absent { entry: RoamCatalogEntry }
+    Failed { reason: str }
+    Unreached { reason: str }
+}
+
+/// Computes wait time before the next check after a failed attempt.
+/// 15 minutes when no catalog has ever been fetched (`last_modified` is None), else 4 hours.
+pub fn roam_failed_check_wait_ms(saved: Option<RoamCatalogEntry>) -> i64 {
+    match saved {
+        .Some(e) if e.last_modified is .Some(_) => ROAM_CATALOG_REFRESH_MS
+        _ => ROAM_CATALOG_RETRY_MS
+    }
+}
+
+/// Computes when a saved catalog entry is next due for a check.
+/// Returns `0` when none exists, `checked_at + 15m` without `last_modified`, else `checked_at + 4h`.
+pub fn roam_saved_due_at_ms(saved: Option<RoamCatalogEntry>) -> i64 {
+    let .Some(e) = saved else { return 0i64 }
+    let .Some(checked) = e.checked_at else { return 0i64 }
+    if e.last_modified is .None {
+        return checked + ROAM_CATALOG_RETRY_MS
+    }
+    checked + ROAM_CATALOG_REFRESH_MS
+}
+
+priv fn rcat_is_model_type(t: str) -> bool {
+    for mt in ROAM_CATALOG_MODEL_TYPES {
+        if mt == t { return true }
+    }
+    false
+}
+
+priv fn rcat_parse_thinking_level_map(v: std.json.Value, reasoning: bool) -> Option<Vec<str>> {
+    if !reasoning {
+        return .Some(["off"])
+    }
+    if v is .Object { keys, values } {
+        let all_levels: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        // Validate every entry value is either null or a string.
+        for i in 0..values.len() {
+            match values[i] {
+                .Null | .Str { .. } => ()
+                _ => return .None
+            }
+        }
+        let enabled: Vec<str> = []
+        for lvl in all_levels {
+            let found_idx: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == lvl {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    if values[idx] is .Str { .. } {
+                        enabled.push(lvl.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        if enabled.is_empty() {
+            return .Some(["off"])
+        }
+        return .Some(enabled)
+    }
+    .None
+}
+
+priv fn rcat_parse_single_model(v: std.json.Value, default_provider: str = "") -> Option<RoamCatalogModel> {
+    if !(v is .Object { .. }) { return .None }
+    let .Some(idv) = jv_obj_field(v, "id") else { return .None }
+    let .Some(id) = jv_str(idv) else { return .None }
+    if id.is_empty() { return .None }
+    let mtype = match jv_obj_field(v, "type") {
+        .Some(tv) => match jv_str(tv) {
+            .Some(ts) => ts
+            .None => return .None
+        }
+        .None => "chat"
+    }
+    if !rcat_is_model_type(mtype) { return .None }
+    if mtype != "chat" {
+        let name = match jv_obj_field(v, "name") { .Some(nv) => jv_str(nv) ?? id.clone(), .None => id.clone() }
+        let prov = match jv_obj_field(v, "provider") { .Some(pv) => jv_str(pv) ?? default_provider.clone(), .None => default_provider.clone() }
+        let api = match jv_obj_field(v, "api") { .Some(av) => jv_str(av) ?? "", .None => "" }
+        let base_url = match jv_obj_field(v, "baseUrl") { .Some(bv) => jv_str(bv) ?? "", .None => "" }
+        return .Some(RoamCatalogModel {
+            id,
+            name,
+            model_type: mtype,
+            provider: prov,
+            api,
+            base_url,
+            raw_json: jv_encode(jv_clone(v)),
+        })
+    }
+    let .Some(nv) = jv_obj_field(v, "name") else { return .None }
+    let .Some(name) = jv_str(nv) else { return .None }
+    let .Some(.Bool { value: reasoning }) = jv_obj_field(v, "reasoning") else { return .None }
+    let .Some(cwv) = jv_obj_field(v, "contextWindow") else { return .None }
+    let .Some(cw_f) = jv_number_f64(cwv) else { return .None }
+    let .Some(cost_v) = jv_obj_field(v, "cost") else { return .None }
+    let .Some(in_v) = jv_obj_field(cost_v, "input") else { return .None }
+    let .Some(out_v) = jv_obj_field(cost_v, "output") else { return .None }
+    let .Some(cr_v) = jv_obj_field(cost_v, "cacheRead") else { return .None }
+    let .Some(cw_cost_v) = jv_obj_field(cost_v, "cacheWrite") else { return .None }
+    let .Some(c_in) = jv_number_f64(in_v) else { return .None }
+    let .Some(c_out) = jv_number_f64(out_v) else { return .None }
+    let .Some(c_cr) = jv_number_f64(cr_v) else { return .None }
+    let .Some(c_cw) = jv_number_f64(cw_cost_v) else { return .None }
+
+    let levels: Vec<str> = if jv_obj_field(v, "thinkingLevelMap") is .Some(tmv) {
+        let .Some(parsed) = rcat_parse_thinking_level_map(tmv, reasoning) else { return .None }
+        parsed
+    } else if reasoning {
+        ["off", "minimal", "low", "medium", "high"]
+    } else {
+        ["off"]
+    }
+    let max_tokens = match jv_obj_field(v, "maxTokens") {
+        .Some(mtv) => match jv_number_f64(mtv) { .Some(f) => f.to_u64(), .None => 0u64 }
+        .None => 0u64
+    }
+    let prov = match jv_obj_field(v, "provider") { .Some(pv) => jv_str(pv) ?? default_provider.clone(), .None => default_provider.clone() }
+    let api = match jv_obj_field(v, "api") { .Some(av) => jv_str(av) ?? "", .None => "" }
+    let base_url = match jv_obj_field(v, "baseUrl") { .Some(bv) => jv_str(bv) ?? "", .None => "" }
+    let pc_short: Option<u64> = match jv_obj_field(v, "promptCache") {
+        .Some(pcv) => match jv_obj_field(pcv, "short") {
+            .Some(sv) => match jv_number_f64(sv) { .Some(f) => .Some(f.to_u64()), .None => .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    .Some(RoamCatalogModel {
+        id,
+        name,
+        model_type: mtype,
+        provider: prov,
+        api,
+        base_url,
+        reasoning,
+        thinking_levels: levels,
+        context_window: cw_f.to_u64(),
+        max_tokens,
+        cost: RoamModelCost { input: c_in, output: c_out, cache_read: c_cr, cache_write: c_cw },
+        prompt_cache_short: pc_short,
+        raw_json: jv_encode(jv_clone(v)),
+    })
+}
+
+/// Validates and deduplicates raw JSON model entries (keeps first entry per `id`).
+/// Drops malformed entries (including malformed `thinkingLevelMap`).
+pub fn roam_usable_models(raw_json: str, default_provider: str = "") -> Option<Vec<RoamCatalogModel>> {
+    let .Some(body) = jv_decode(raw_json) else { return .None }
+    let items: Vec<std.json.Value> = match body {
+        .List { .. } => jv_list_items(body)
+        .Object { .. } => match jv_obj_field(body, "models") {
+            .Some(mv) if mv is .List { .. } => jv_list_items(mv)
+            _ => jv_obj_vals(body)
+        }
+        _ => return .None
+    }
+    let out: Vec<RoamCatalogModel> = []
+    let seen: Vec<str> = []
+    for it in items {
+        if rcat_parse_single_model(it, default_provider) is .Some(m) {
+            let dup = false
+            for s in seen { if s == m.id { dup = true; break } }
+            if !dup {
+                seen.push(m.id.clone())
+                out.push(m)
+            }
+        }
+    }
+    // Non-empty answer with zero usable models counts as a failed check.
+    if !items.is_empty() && out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Merges `remote` catalog models over `shipped` models:
+/// - Existing shipped IDs are replaced in place (preserving shipped order).
+/// - New remote IDs are appended at the end.
+/// - Deduplicates remote IDs (keeps first).
+pub fn roam_merge_catalog_models(shipped: Vec<RoamCatalogModel>, remote: Vec<RoamCatalogModel>) -> Vec<RoamCatalogModel> {
+    let out: Vec<RoamCatalogModel> = []
+    for s in shipped {
+        let repl: Option<RoamCatalogModel> = .None
+        for r in remote {
+            if r.id == s.id {
+                repl = .Some(r.clone())
+                break
+            }
+        }
+        match repl {
+            .Some(rm) => out.push(rm)
+            .None => out.push(s.clone())
+        }
+    }
+    for r in remote {
+        let exists = false
+        for cur in out {
+            if cur.id == r.id { exists = true; break }
+        }
+        if !exists { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Returns whether a provider type fetches a live pi.dev catalog (Radius does not).
+pub fn roam_has_pi_dev_catalog(provider_type: str, builtin_types: Vec<str>) -> bool {
+    if provider_type == "radius" { return false }
+    for b in builtin_types {
+        if b == provider_type { return true }
+    }
+    false
+}
+
+/// Performs a real HTTP GET for a provider's remote catalog using `marrow.sys.user_endpoint_stream_config(url)`.
+pub fn roam_fetch_pi_dev_catalog_http(
+    origin: str,
+    provider_type: str,
+    saved: Option<RoamCatalogEntry>,
+    now_ms: i64,
+    client_version: str = PI_AI_VERSION
+) -> RoamCatalogFetchOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let base = if origin.ends_with("/") { origin[0u64..origin.len() - 1u64].clone() } else { origin.clone() }
+    let url = "$base/api/models/providers/$provider_type?types=chat,image,classifier&pi-version=$client_version"
+    let hreq = http.ClientRequest.get(url)
+    match try hreq.with_header("Accept", "application/json") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { hreq = http.ClientRequest.get(url) }
+    }
+    let ua = "pi-roam/$client_version"
+    match try hreq.with_header("User-Agent", ua) {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { hreq = http.ClientRequest.get(url) }
+    }
+    if saved is .Some(s) {
+        if !s.models.is_empty() {
+            if s.etag is .Some(et) {
+                match try hreq.with_header("If-None-Match", et) {
+                    .Ok(r) => { hreq = r }
+                    .Err(_) => { hreq = http.ClientRequest.get(url) }
+                }
+            }
+        }
+    }
+    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let stream = match try http.HttpStream.open(hreq, cfg) {
+        .Ok(st) => st
+        .Err(_) => return .Unreached { reason: "catalog server not reached" }
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let etag_hdr: Option<str> = match stream.header("etag") {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let lm_hdr: Option<str> = match stream.header("last-modified") {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let body = (try stream.read_all_text()).ok() ?? ""
+
+    if status == 304u16 {
+        if saved is .Some(s) {
+            return .Unchanged {
+                entry: RoamCatalogEntry {
+                    models: s.models.clone(),
+                    last_modified: s.last_modified,
+                    checked_at: .Some(now_ms),
+                    etag: s.etag.clone(),
+                },
+            }
+        }
+    }
+    if status == 404u16 || status == 501u16 {
+        return .Absent {
+            entry: RoamCatalogEntry {
+                models: [],
+                last_modified: .Some(now_ms),
+                checked_at: .Some(now_ms),
+                etag: .None,
+            },
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        return .Failed { reason: "catalog server answered $status" }
+    }
+    let .Some(models) = roam_usable_models(body, provider_type) else {
+        return .Failed { reason: "catalog answer holds no usable model" }
+    }
+    let last_mod: i64 = match lm_hdr {
+        .Some(s) if !s.is_empty() => now_ms + 1_000i64
+        _ => 0i64
+    }
+    .Catalog {
+        entry: RoamCatalogEntry {
+            models,
+            last_modified: .Some(last_mod),
+            checked_at: .Some(now_ms),
+            etag: etag_hdr,
+        },
+    }
+}
+
+/// Serializes a `RoamCatalogEntry` to JSON for `<cache_dir>/models/<provider_type>.json`.
+pub fn roam_encode_catalog_entry(entry: RoamCatalogEntry) -> str {
+    let mvals: Vec<std.json.Value> = []
+    for m in entry.models {
+        if !m.raw_json.is_empty() {
+            if jv_decode(m.raw_json) is .Some(rv) {
+                mvals.push(rv)
+                continue
+            }
+        }
+        mvals.push(jv_obj(
+            ["id", "name", "reasoning", "contextWindow", "maxTokens", "cost"],
+            [
+                .Str { value: m.id.clone() },
+                .Str { value: m.name.clone() },
+                .Bool { value: m.reasoning },
+                .Number { value: std.json.Number { text: "${m.context_window}" } },
+                .Number { value: std.json.Number { text: "${m.max_tokens}" } },
+                jv_obj(
+                    ["input", "output", "cacheRead", "cacheWrite"],
+                    [
+                        .Number { value: std.json.Number { text: "${m.cost.input}" } },
+                        .Number { value: std.json.Number { text: "${m.cost.output}" } },
+                        .Number { value: std.json.Number { text: "${m.cost.cache_read}" } },
+                        .Number { value: std.json.Number { text: "${m.cost.cache_write}" } },
+                    ]
+                ),
+            ]
+        ))
+    }
+    let ks: Vec<str> = ["models"]
+    let vs: Vec<std.json.Value> = [jv_list(mvals)]
+    if entry.last_modified is .Some(lm) {
+        ks.push("lastModified")
+        vs.push(.Number { value: std.json.Number { text: "$lm" } })
+    }
+    if entry.checked_at is .Some(ca) {
+        ks.push("checkedAt")
+        vs.push(.Number { value: std.json.Number { text: "$ca" } })
+    }
+    if entry.etag is .Some(et) {
+        ks.push("etag")
+        vs.push(.Str { value: et.clone() })
+    }
+    jv_encode(jv_obj(ks, vs))
+}
+
+/// Decodes a saved catalog file, dropping unreadable models and ignoring files that aren't valid JSON.
+pub fn roam_decode_catalog_entry(raw: str, default_provider: str = "") -> Option<RoamCatalogEntry> {
+    let .Some(doc) = jv_decode(raw) else { return .None }
+    if !(doc is .Object { .. }) { return .None }
+    let models: Vec<RoamCatalogModel> = []
+    if jv_obj_field(doc, "models") is .Some(mv) {
+        if mv is .List { .. } {
+            let items = jv_list_items(mv)
+            let seen: Vec<str> = []
+            for it in items {
+                if rcat_parse_single_model(it, default_provider) is .Some(m) {
+                    let dup = false
+                    for s in seen { if s == m.id { dup = true; break } }
+                    if !dup {
+                        seen.push(m.id.clone())
+                        models.push(m)
+                    }
+                }
+            }
+        }
+    }
+    let last_modified: Option<i64> = match jv_obj_field(doc, "lastModified") {
+        .Some(v) => match jv_number_f64(v) { .Some(f) => .Some(f.to_i64()), .None => .None }
+        .None => .None
+    }
+    let checked_at: Option<i64> = match jv_obj_field(doc, "checkedAt") {
+        .Some(v) => match jv_number_f64(v) { .Some(f) => .Some(f.to_i64()), .None => .None }
+        .None => .None
+    }
+    let etag: Option<str> = match jv_obj_field(doc, "etag") {
+        .Some(v) => jv_str(v)
+        .None => .None
+    }
+    .Some(RoamCatalogEntry { models, last_modified, checked_at, etag })
+}
+
+/// Stateful live provider catalog manager backed by `<cache_dir>/models/<provider_type>.json`.
+pub struct RoamProviderCatalog {
+    pub provider_type: str
+    pub cache_dir: str
+    pub origin: Option<str>
+    pub shipped: Vec<RoamCatalogModel>
+    pub shipped_generated_at: i64
+    pub saved: Option<RoamCatalogEntry> = .None
+    pub remote_models: Vec<RoamCatalogModel> = []
+    pub catalog_at: i64 = 0i64
+    pub refreshed_at: RoamRefreshedAt = .None
+    pub next_check_at: i64 = 0i64
+    pub has_catalog: bool = true
+}
+
+/// Creates and initializes a `RoamProviderCatalog`, reading any fresh saved cache file.
+pub fn RoamProviderCatalog.open(
+    provider_type: str,
+    cache_dir: str,
+    origin: Option<str>,
+    shipped: Vec<RoamCatalogModel>,
+    shipped_generated_at: i64,
+    builtin_types: Vec<str>
+) -> RoamProviderCatalog needs { std.sys.Fs } {
+    let has_cat = roam_has_pi_dev_catalog(provider_type, builtin_types)
+    let cat = RoamProviderCatalog {
+        provider_type: provider_type.clone(),
+        cache_dir: cache_dir.clone(),
+        origin: origin.clone(),
+        shipped: shipped.clone(),
+        shipped_generated_at,
+        catalog_at: shipped_generated_at,
+        has_catalog: has_cat,
+    }
+    if has_cat {
+        let path = "$cache_dir/models/$provider_type.json"
+        let raw_opt: Option<str> = match try std.sys.Fs.read(path) {
+            .Ok(bytes) => (try std.text.from_utf8_slice(bytes.view_of())).ok()
+            .Err(_) => .None
+        }
+        if raw_opt is .Some(raw) {
+            if roam_decode_catalog_entry(raw, provider_type) is .Some(entry) {
+                let fresh_enough = match entry.last_modified {
+                    .Some(lm) => lm >= shipped_generated_at
+                    .None => true
+                }
+                if fresh_enough {
+                    cat.saved = .Some(entry.clone())
+                    cat.remote_models = entry.models.clone()
+                    if entry.last_modified is .Some(lm) {
+                        cat.catalog_at = lm
+                    }
+                    if origin is .Some(_) {
+                        cat.refreshed_at = match entry.checked_at {
+                            .Some(ca) => .Refreshed { at: ca }
+                            .None => .Never
+                        }
+                    } else {
+                        cat.refreshed_at = .None
+                    }
+                    cat.next_check_at = roam_saved_due_at_ms(cat.saved.clone())
+                    return cat
+                }
+            }
+        }
+        if origin is .Some(_) {
+            cat.refreshed_at = .Never
+        }
+    }
+    cat
+}
+
+/// Returns the effective merged model list (shipped models with remote overlaid in place).
+pub fn RoamProviderCatalog.models(cat: RoamProviderCatalog) -> Vec<RoamCatalogModel> {
+    roam_merge_catalog_models(cat.shipped, cat.remote_models)
+}
+
+/// Refreshes the catalog from its configured origin (returns `noCatalog` when disabled or Radius).
+/// If saving to disk fails (e.g. read-only cache dir), keeps fetched models in memory and returns `refresh-failed`.
+pub fn RoamProviderCatalog.refresh(
+    mut cat: RoamProviderCatalog,
+    now_ms: i64
+) -> std.Result<(), RoamStoreError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    if !cat.has_catalog {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: ROAM_ERR_NO_CATALOG })
+    }
+    let .Some(origin) = cat.origin else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: ROAM_ERR_NO_CATALOG })
+    }
+    let fetched = roam_fetch_pi_dev_catalog_http(origin, cat.provider_type, cat.saved.clone(), now_ms)
+    match fetched {
+        .Catalog { entry } | .Absent { entry } => {
+            cat.remote_models = entry.models.clone()
+            cat.catalog_at = match entry.last_modified {
+                .Some(lm) => lm
+                .None => cat.shipped_generated_at
+            }
+            cat.saved = .Some(entry.clone())
+            let dir = "${cat.cache_dir}/models"
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let path = "$dir/${cat.provider_type}.json"
+            match try std.sys.Fs.write(path, std.bytes.of_str(roam_encode_catalog_entry(entry.clone()))) {
+                .Ok(_) => {
+                    cat.refreshed_at = .Refreshed { at: now_ms }
+                    cat.next_check_at = now_ms + ROAM_CATALOG_REFRESH_MS
+                    .Ok(())
+                }
+                .Err(_) => {
+                    cat.next_check_at = now_ms + roam_failed_check_wait_ms(cat.saved.clone())
+                    .Err(RoamStoreError { code: ROAM_ERR_REFRESH_FAILED, message: "refreshFailed" })
+                }
+            }
+        }
+        .Unchanged { entry } => {
+            cat.saved = .Some(entry.clone())
+            let dir = "${cat.cache_dir}/models"
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let path = "$dir/${cat.provider_type}.json"
+            match try std.sys.Fs.write(path, std.bytes.of_str(roam_encode_catalog_entry(entry.clone()))) {
+                .Ok(_) => {
+                    cat.refreshed_at = .Refreshed { at: now_ms }
+                    cat.next_check_at = now_ms + ROAM_CATALOG_REFRESH_MS
+                    .Ok(())
+                }
+                .Err(_) => {
+                    cat.next_check_at = now_ms + roam_failed_check_wait_ms(cat.saved.clone())
+                    .Err(RoamStoreError { code: ROAM_ERR_REFRESH_FAILED, message: "refreshFailed" })
+                }
+            }
+        }
+        .Failed { .. } | .Unreached { .. } => {
+            cat.next_check_at = now_ms + roam_failed_check_wait_ms(cat.saved.clone())
+            .Err(RoamStoreError { code: ROAM_ERR_REFRESH_FAILED, message: "refreshFailed" })
+        }
+    }
+}
+
+/// Applies a provider account cut function over the live catalog models (prefix filter).
+pub fn roam_cut_catalog_models(models: Vec<RoamCatalogModel>, allowed_prefix: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in models {
+        if m.id.starts_with(allowed_prefix) {
+            ids.push(m.id.clone())
+        }
+    }
+    ids
+}
+
+// ============================================================================
+// Account Own Catalog: OpenRouter `/models/user` & Radius `/v1/config`
+// ============================================================================
+
+/// Returns whether `saved` catalog should be shown for `expected_origin` (origin fencing for Radius).
+pub fn roam_shown_account_catalog(
+    saved: Option<RoamSavedAccountCatalog>,
+    expected_origin: Option<str>
+) -> Option<RoamSavedAccountCatalog> {
+    let .Some(cat) = saved else { return .None }
+    let .Some(exp) = expected_origin else { return .Some(cat.clone()) }
+    match cat.source {
+        .Some(src) if src == exp => .Some(cat.clone())
+        _ => .None
+    }
+}
+
+/// Personalizes a provider's live catalog using OpenRouter's `/models/user` JSON response.
+/// Applies per-key `context_length` and `pricing.{prompt,completion}` (converted to cost per 1M tokens).
+pub fn roam_personalize_openrouter_catalog(
+    base_models: Vec<RoamCatalogModel>,
+    user_models_json: str
+) -> std.Result<Vec<RoamCatalogModel>, str> {
+    let .Some(doc) = jv_decode(user_models_json) else {
+        return .Err("invalid OpenRouter /models/user JSON")
+    }
+    let .Some(data_v) = jv_obj_field(doc, "data") else {
+        return .Err("missing data array in /models/user")
+    }
+    let items = jv_list_items(data_v)
+    let out: Vec<RoamCatalogModel> = []
+    for it in items {
+        let .Some(idv) = jv_obj_field(it, "id") else { continue }
+        let .Some(id) = jv_str(idv) else { continue }
+        // Validate optional context_length is numeric (drop malformed rows like `"many"`).
+        let ctx_override: Option<u64> = match jv_obj_field(it, "context_length") {
+            .Some(clv) => match jv_number_f64(clv) {
+                .Some(f) => .Some(f.to_u64())
+                .None => continue
+            }
+            .None => .None
+        }
+        let base_opt: Option<RoamCatalogModel> = .None
+        for bm in base_models {
+            if bm.id == id {
+                base_opt = .Some(bm.clone())
+                break
+            }
+        }
+        let .Some(m0) = base_opt else { continue }
+        let m = m0.clone()
+        if ctx_override is .Some(cw) {
+            m.context_window = cw
+        }
+        if jv_obj_field(it, "pricing") is .Some(pv) {
+            if jv_obj_field(pv, "prompt") is .Some(pr_v) {
+                if jv_str(pr_v) is .Some(ps) {
+                    if (try std.num.parse_f64(ps)).ok() is .Some(pf) {
+                        m.cost.input = pf * 1_000_000.0
+                    }
+                }
+            }
+            if jv_obj_field(pv, "completion") is .Some(co_v) {
+                if jv_str(co_v) is .Some(cs) {
+                    if (try std.num.parse_f64(cs)).ok() is .Some(cf) {
+                        m.cost.output = cf * 1_000_000.0
+                    }
+                }
+            }
+        }
+        out.push(m)
+    }
+    .Ok(out)
+}
+
+/// Fetches OpenRouter's per-key model list from `<base_url>/models/user` via loopback/user HTTP.
+pub fn roam_fetch_openrouter_account_catalog(
+    base_url: str,
+    api_key: str,
+    provider_models: Vec<RoamCatalogModel>,
+    catalog_at: i64,
+    now_ms: i64
+) -> std.Result<(Vec<RoamCatalogModel>, RoamSavedAccountCatalog), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let url = "$trimmed/models/user"
+    let hreq = http.ClientRequest.get(url)
+    match try hreq.with_header("Accept", "application/json") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { hreq = http.ClientRequest.get(url) }
+    }
+    match try hreq.with_header("Authorization", "Bearer $api_key") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => return .Err("invalid Authorization header")
+    }
+    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let stream = match try http.HttpStream.open(hreq, cfg) {
+        .Ok(st) => st
+        .Err(_) => return .Err("OpenRouter not reached")
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let body = (try stream.read_all_text()).ok() ?? ""
+    if status < 200u16 || status >= 300u16 {
+        return .Err(roam_redacted_answer("OpenRouter answered $status: $body", api_key))
+    }
+    let models = match roam_personalize_openrouter_catalog(provider_models, body) {
+        .Ok(ms) => ms
+        .Err(e) => return .Err(e)
+    }
+    let entry = RoamCatalogEntry { models: models.clone(), checked_at: .Some(now_ms) }
+    let saved = RoamSavedAccountCatalog {
+        token: "",
+        models_json: roam_encode_catalog_entry(entry),
+        checked_at: now_ms,
+        catalog_at,
+    }
+    .Ok((models, saved))
+}
+
+/// Fetches a Radius gateway's `/v1/config` model list using Bearer auth and redacts any echoed key.
+pub fn roam_fetch_radius_gateway_catalog(
+    gateway_origin: str,
+    api_key: str,
+    now_ms: i64
+) -> std.Result<(Vec<RoamCatalogModel>, RoamSavedAccountCatalog), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let origin = if gateway_origin.ends_with("/") { gateway_origin[0u64..gateway_origin.len() - 1u64].clone() } else { gateway_origin.clone() }
+    let url = "$origin/v1/config"
+    let hreq = http.ClientRequest.get(url)
+    match try hreq.with_header("Accept", "application/json") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { hreq = http.ClientRequest.get(url) }
+    }
+    match try hreq.with_header("Authorization", "Bearer $api_key") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => return .Err("invalid Authorization header")
+    }
+    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let stream = match try http.HttpStream.open(hreq, cfg) {
+        .Ok(st) => st
+        .Err(_) => return .Err("gateway not reached")
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let body = (try stream.read_all_text()).ok() ?? ""
+    if status < 200u16 || status >= 300u16 {
+        let cut = if body.len() > 512u64 { body[0u64..512u64].clone() } else { body }
+        return .Err(roam_redacted_answer("gateway answered $status: $cut", api_key))
+    }
+    let .Some(doc) = jv_decode(body) else {
+        return .Err("gateway answer is not JSON")
+    }
+    let .Some(mv) = jv_obj_field(doc, "models") else {
+        return .Err("gateway answer missing models")
+    }
+    let .Some(models) = roam_usable_models(jv_encode(mv), "radius") else {
+        return .Err("gateway holds no usable model")
+    }
+    let entry = RoamCatalogEntry { models: models.clone(), checked_at: .Some(now_ms) }
+    let saved = RoamSavedAccountCatalog {
+        token: "",
+        models_json: roam_encode_catalog_entry(entry),
+        checked_at: now_ms,
+        source: .Some(origin),
+    }
+    .Ok((models, saved))
+}
+
+/// Decides whether an account's own catalog is due for a fetch.
+/// Paused while `sign_in_again` is true; immediately due when `saved` is None or OpenRouter's `catalog_at` changed.
+pub fn roam_own_catalog_due(
+    is_openrouter: bool,
+    sign_in_again: bool,
+    saved: Option<RoamSavedAccountCatalog>,
+    live_catalog_at: i64,
+    now_ms: i64
+) -> bool {
+    if sign_in_again { return false }
+    let .Some(cat) = saved else { return true }
+    if is_openrouter && cat.catalog_at != live_catalog_at { return true }
+    now_ms >= cat.checked_at + ROAM_CATALOG_REFRESH_MS
+}
+
+// ============================================================================
+// `models.json` Layered Keeper (`models-keeper.ts`)
+// ============================================================================
+
+/// A single entry in a keeper report (value-free!).
+@derive(Eq, Show)
+pub struct RoamKeeperReportEntry {
+    pub reporter: str
+    pub at: str
+    pub status: str // "applied" | "not-applied" | "held"
+    pub note: str = ""
+}
+
+/// A kept provider thing managed from `models.json`.
+@derive(Eq, Show)
+pub struct RoamKeptProvider {
+    pub thing_id: str
+    pub key: str
+    pub kind_name: str
+    pub layer: RoamConfigLayer
+    pub revision: str
+    pub route: RoamRoute
+    pub api_key_expr: Option<str> = .None
+    pub config_json: str
+    pub pending: bool = false
+    pub held: bool = false
+}
+
+/// Escapes a provider key into a JSON pointer `/providers/<key>`.
+pub fn roam_keeper_pointer(key: str) -> str {
+    let out: Vec<u8> = []
+    out.push_str("/providers/")
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == 126u8 { out.push_str("~0") }
+        else if b == 47u8 { out.push_str("~1") }
+        else { out.push_byte(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "/providers/$key"
+}
+
+/// Renders value-free config report lines (shows only `(set)` presence markers, never values).
+pub fn roam_config_report_lines(entries: Vec<RoamKeeperReportEntry>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in entries {
+        if e.status == "applied" {
+            lines.push("${e.at} (set)")
+        } else {
+            lines.push("${e.at} (${e.status})")
+        }
+    }
+    lines
+}
+
+/// Keeper tracking `pi` and `admin` `models.json` files across generations.
+pub struct RoamModelsKeeper {
+    pub builtin_providers: Vec<(str, Vec<str>)> = [] // (provider_type, apis)
+    pub kept: Vec<RoamKeptProvider> = []
+    pub report_entries: Vec<RoamKeeperReportEntry> = []
+    pub generation: u64 = 0u64
+    pub last_reported_generation: u64 = 0u64
+    pub next_rev: u64 = 1u64
+}
+
+pub fn RoamModelsKeeper.new(builtin_providers: Vec<(str, Vec<str>)>) -> RoamModelsKeeper {
+    RoamModelsKeeper { builtin_providers: builtin_providers.clone() }
+}
+
+priv fn rmk_find_builtin(keeper: RoamModelsKeeper, key: str) -> Option<Vec<str>> {
+    for bp in keeper.builtin_providers {
+        if bp.0 == key { return .Some(bp.1.clone()) }
+    }
+    .None
+}
+
+priv fn rmk_find_kept(keeper: RoamModelsKeeper, key: str) -> Option<u64> {
+    for i in 0..keeper.kept.len() {
+        if keeper.kept[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Computes the deterministic derived thing ID for a kept provider (`<kind>:<key>`).
+pub fn roam_kept_thing_id(keeper: RoamModelsKeeper, key: str) -> str {
+    if rmk_find_builtin(keeper, key) is .Some(_) {
+        "pi.providers.$key:$key"
+    } else {
+        "pi.providers.compatible:$key"
+    }
+}
+
+/// Reconciles `pi_dir/models.json` and optional `admin_dir/models.json` against `keeper` and `store`.
+/// - Strips JSONC comments before parsing so comment-only edits preserve revisions.
+/// - Admin layer wins over Pi layer by provider key.
+/// - Unreadable admin file holds its existing kept things (`status: "held"`).
+/// - Invalid entries mark existing kept things `pending` (clearing models & failing requests).
+/// - Reports every generation (missing file, empty file, comment-only edit).
+pub fn RoamModelsKeeper.sync_dirs(
+    mut keeper: RoamModelsKeeper,
+    mut store: RoamProviderStore,
+    pi_dir: str,
+    admin_dir: Option<str>
+) -> () needs { std.sys.Fs } {
+    keeper.generation = keeper.generation + 1u64
+    let new_report: Vec<RoamKeeperReportEntry> = []
+    let seen_keys: Vec<str> = []
+    let next_kept: Vec<RoamKeptProvider> = []
+
+    // Process admin layer first so it wins over pi layer by key.
+    if admin_dir is .Some(adir) {
+        let apath = "$adir/models.json"
+        let araw_opt: Option<str> = match try std.sys.Fs.read(apath) {
+            .Ok(bytes) => (try std.text.from_utf8_slice(bytes.view_of())).ok()
+            .Err(_) => .None
+        }
+        if araw_opt is .Some(raw) {
+            let stripped = strip_jsonc(raw)
+            match jv_decode(stripped) {
+                .None => {
+                    // Unreadable admin file: hold existing admin-kept things.
+                    for k in keeper.kept {
+                        if k.layer == .Admin {
+                            let hk = k.clone()
+                            hk.held = true
+                            next_kept.push(hk)
+                            seen_keys.push(k.key.clone())
+                            new_report.push(RoamKeeperReportEntry {
+                                reporter: "pi.providers.keeper",
+                                at: roam_keeper_pointer(k.key),
+                                status: "held",
+                            })
+                        }
+                    }
+                }
+                .Some(doc) => {
+                    rmk_apply_layer(mut keeper, mut store, .Admin, doc, mut seen_keys, mut next_kept, mut new_report)
+                }
+            }
+        }
+    }
+
+    // Process pi layer (skipping keys already claimed by admin).
+    let ppath = "$pi_dir/models.json"
+    let praw_opt: Option<str> = match try std.sys.Fs.read(ppath) {
+        .Ok(bytes) => (try std.text.from_utf8_slice(bytes.view_of())).ok()
+        .Err(_) => .None
+    }
+    if praw_opt is .Some(raw) {
+        let stripped = strip_jsonc(raw)
+        if jv_decode(stripped) is .Some(doc) {
+            rmk_apply_layer(mut keeper, mut store, .Pi, doc, mut seen_keys, mut next_kept, mut new_report)
+        }
+    }
+
+    // Remove kept things that disappeared from every layer.
+    for old in keeper.kept {
+        let still = false
+        for sk in seen_keys { if sk == old.key { still = true; break } }
+        if !still {
+            store.remove(old.thing_id)
+        }
+    }
+
+    keeper.kept = next_kept
+    keeper.report_entries = new_report
+    keeper.last_reported_generation = keeper.generation
+}
+
+priv fn rmk_apply_layer(
+    mut keeper: RoamModelsKeeper,
+    mut store: RoamProviderStore,
+    layer: RoamConfigLayer,
+    doc: std.json.Value,
+    mut seen_keys: Vec<str>,
+    mut next_kept: Vec<RoamKeptProvider>,
+    mut new_report: Vec<RoamKeeperReportEntry>
+) -> () {
+    let .Some(provs) = jv_obj_field(doc, "providers") else { return }
+    let keys = jv_obj_keys(provs)
+    let vals = jv_obj_vals(provs)
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let claimed = false
+        for sk in seen_keys { if sk == key { claimed = true; break } }
+        if claimed { continue }
+        seen_keys.push(key.clone())
+
+        let raw_entry = jv_encode(jv_clone(vals[i]))
+        let (kind, kind_name, ptype): (RoamCheckKind, str, str) = match rmk_find_builtin(keeper, key) {
+            .Some(apis) => (.BuiltIn { provider_type: key.clone(), apis }, "pi.providers.$key", key.clone())
+            .None => (.Compatible, "pi.providers.compatible", "compatible")
+        }
+        let thing_id = "$kind_name:$key"
+        let checked = check_roam_provider_config(kind, raw_entry, .File { layer, key: key.clone() })
+        match checked {
+            .Refused { .. } => {
+                new_report.push(RoamKeeperReportEntry {
+                    reporter: "pi.providers.keeper",
+                    at: roam_keeper_pointer(key),
+                    status: "not-applied",
+                })
+                if rmk_find_kept(keeper, key) is .Some(old_i) {
+                    let pk = keeper.kept[old_i].clone()
+                    pk.pending = true
+                    pk.held = false
+                    next_kept.push(pk)
+                }
+                if rps_find_row(store, thing_id) is .Some(ri) {
+                    store.rows[ri].pending_kept = true
+                    store.rows[ri].status = .SignInAgain
+                }
+            }
+            .Ok { config_json, .. } => {
+                let parsed = jv_decode(config_json) ?? .Null
+                let base_url: Option<str> = match jv_obj_field(parsed, "baseUrl") { .Some(v) => jv_str(v), .None => .None }
+                let api: Option<str> = match jv_obj_field(parsed, "api") { .Some(v) => jv_str(v), .None => .None }
+                let api_key_expr: Option<str> = match jv_obj_field(parsed, "apiKey") { .Some(v) => jv_str(v), .None => .None }
+                let route = RoamRoute { base_url: base_url.clone(), api: api.clone() }
+                let rev = match rmk_find_kept(keeper, key) {
+                    .Some(old_i) => {
+                        let old = keeper.kept[old_i].clone()
+                        if old.config_json == config_json && old.layer == layer {
+                            old.revision
+                        } else {
+                            let n = keeper.next_rev
+                            keeper.next_rev = n + 1u64
+                            "krev-$n"
+                        }
+                    }
+                    .None => {
+                        let n = keeper.next_rev
+                        keeper.next_rev = n + 1u64
+                        "krev-$n"
+                    }
+                }
+                next_kept.push(RoamKeptProvider {
+                    thing_id: thing_id.clone(),
+                    key: key.clone(),
+                    kind_name: kind_name.clone(),
+                    layer,
+                    revision: rev.clone(),
+                    route: route.clone(),
+                    api_key_expr: api_key_expr.clone(),
+                    config_json,
+                    pending: false,
+                    held: false,
+                })
+                // Ensure store row exists and settle route (drops credentials signed for old route).
+                if rps_find_row(store, thing_id) is .None {
+                    store.rows.push(RoamProviderRow {
+                        provider: thing_id.clone(),
+                        name: key.clone(),
+                        workspace: "pi",
+                        provider_type: ptype,
+                        method: "config-value",
+                        status: .SignedIn,
+                        route: route.clone(),
+                        config_revision: rev.clone(),
+                    })
+                }
+                store.settle_kept(thing_id, route.clone())
+                if rps_find_row(store, thing_id) is .Some(ri) {
+                    store.rows[ri].pending_kept = false
+                    store.rows[ri].config_revision = rev
+                    if api_key_expr is .Some(ak) {
+                        store.rows[ri].key_from = .ConfigValue
+                        store.rows[ri].key_value = .Some(ak.clone())
+                        store.rows[ri].key_digest = roam_key_source_digest("file", ak, base_url ?? "")
+                        store.rows[ri].status = .SignedIn
+                    }
+                }
+                new_report.push(RoamKeeperReportEntry {
+                    reporter: "pi.providers.keeper",
+                    at: roam_keeper_pointer(key),
+                    status: "applied",
+                })
+            }
+        }
+    }
+}

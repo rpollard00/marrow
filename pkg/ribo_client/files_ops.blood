@@ -1,0 +1,1860 @@
+/// Files backend operations (`apps/roam/plugins/files/`): completion, search, file-index,
+/// file-source, file-path reading, file expansion, upload send seam, place folders, attachments,
+/// folder listings, file shown, atomic uploads, download/page/transfer routes, and `FilesService`.
+namespace marrow.ribo_client
+
+// ── Errors & Helpers ────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct FilesError {
+    pub code: str
+    pub key: str
+    pub message: str
+}
+
+priv fn files_err(code: str, key: str, msg: str) -> FilesError {
+    FilesError { code: code.clone(), key: key.clone(), message: msg.clone() }
+}
+
+pub fn names_nothing(err: FilesError) -> bool {
+    err.key == "notFound" || err.key == "notFolder"
+}
+
+priv fn io_err_to_files(err: std.sys.IoError) -> FilesError {
+    match err.kind {
+        .NotFound => files_err("invalid", "notFound", "files: not found: ${err.path}")
+        .NotDir => files_err("invalid", "notFolder", "files: not a folder: ${err.path}")
+        .IsDir => files_err("invalid", "notFile", "files: is a folder: ${err.path}")
+        .Denied => files_err("forbidden", "denied", "files: denied: ${err.path}")
+        _ => files_err("invalid", "failed", "files: io error: ${err.path}")
+    }
+}
+
+priv fn bytes_contain_nul(data: [u8]) -> bool {
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes valid UTF-8 prefix; when `streaming` is true drops a trailing incomplete code point.
+priv fn decode_utf8_prefix(data: [u8], streaming: bool) -> Option<str> {
+    if bytes_contain_nul(data) {
+        return .None
+    }
+    let res = try std.text.from_utf8_slice(data)
+    if res is .Ok(s) {
+        return .Some(s)
+    }
+    if !streaming || data.is_empty() {
+        return .None
+    }
+    let drop_n: u64 = 1u64
+    while drop_n <= 3u64 && drop_n < data.len() {
+        let sub = data[0..(data.len() - drop_n)]
+        if (try std.text.from_utf8_slice(sub)) is .Ok(s) {
+            return .Some(s)
+        }
+        drop_n += 1u64
+    }
+    .None
+}
+
+priv fn base64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u64()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1: u64 = if has1 { data[i + 1u64].to_u64() } else { 0u64 }
+        let b2: u64 = if has2 { data[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(alpha.byte((triple >> 18u64) & 0x3fu64))
+        out.push_byte(alpha.byte((triple >> 12u64) & 0x3fu64))
+        out.push_byte(if has1 { alpha.byte((triple >> 6u64) & 0x3fu64) } else { 61u8 })
+        out.push_byte(if has2 { alpha.byte(triple & 0x3fu64) } else { 61u8 })
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_prefix_from_seed(seed: str) -> str {
+    let h = sha256_hex(seed)
+    h[0..8].clone()
+}
+
+// ── File Completion (`complete.ts`) ─────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum FsEntryKind {
+    File
+    Directory
+    Symlink
+    Other
+}
+
+@derive(Eq, Show)
+pub struct DirItem {
+    pub name: str
+    pub path: str
+    pub kind: FsEntryKind
+}
+
+@derive(Eq, Show)
+pub struct CompletedEntry {
+    pub name: str
+    pub kind: FsEntryKind
+    pub placed: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct FilesCompleted {
+    pub folder: str
+    pub entries: Vec<CompletedEntry>
+    pub partial: bool
+}
+
+pub struct RankedEntry {
+    pub name: str
+    pub path: str
+    pub kind: FsEntryKind
+    pub score: i64
+    pub last: bool
+}
+
+/// Filters, ranks, sorts (dotted last unless dotted prefix; score desc; directories first among
+/// equals; name asc), resolves symlinks (up to `LINKS_MAX`, dropping dangling and `> 4096`-byte
+/// targets) before slicing to `COMPLETE_MAX`.
+pub fn rank_and_offer_completed(
+    raw: Vec<DirItem>,
+    prefix: str,
+    partial: bool,
+    resolve_link: fn(str) -> Option<(FsEntryKind, str)>
+) -> Vec<CompletedEntry> {
+    let _ = partial
+    let last_dotted = !is_dotted(prefix)
+    let ranked: Vec<RankedEntry> = []
+    for item in raw {
+        if item.kind == .Other {
+            continue
+        }
+        let score = if prefix.is_empty() { 1i64 } else { rank_label(prefix, item.name) }
+        if score > 0i64 {
+            ranked.push(RankedEntry {
+                name: item.name.clone(),
+                path: item.path.clone(),
+                kind: item.kind,
+                score,
+                last: last_dotted && is_dotted(item.name),
+            })
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.last != b.last {
+            if a.last { .Greater } else { .Less }
+        } else if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else if a.kind != b.kind && (a.kind == .Directory || b.kind == .Directory) {
+            if a.kind == .Directory { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let chosen: Vec<(CompletedEntry, i64, bool)> = []
+    let links_resolved: u64 = 0u64
+    for entry in ranked {
+        if chosen.len() >= COMPLETE_MAX {
+            let (_, cut_score, cut_last) = chosen[COMPLETE_MAX - 1u64]
+            if entry.last != cut_last || entry.score != cut_score {
+                break
+            }
+        }
+        if entry.kind != .Symlink {
+            let k: FsEntryKind = if entry.kind == .Directory { .Directory } else { .File }
+            chosen.push((CompletedEntry { name: entry.name.clone(), kind: k, placed: .None }, entry.score, entry.last))
+            continue
+        }
+        if links_resolved >= LINKS_MAX {
+            continue
+        }
+        links_resolved += 1u64
+        if resolve_link(entry.path) is .Some((tk, placed)) {
+            if valid_file_path_strict(placed) {
+                let k: FsEntryKind = if tk == .Directory { .Directory } else { .File }
+                chosen.push((CompletedEntry { name: entry.name.clone(), kind: k, placed: .Some(placed) }, entry.score, entry.last))
+            }
+        }
+    }
+    chosen.sort_by { x, y =>
+        let (a, sa, la) = x
+        let (b, sb, lb) = y
+        if la != lb {
+            if la { .Greater } else { .Less }
+        } else if sa != sb {
+            if sa > sb { .Less } else { .Greater }
+        } else if a.kind != b.kind {
+            if a.kind == .Directory { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<CompletedEntry> = []
+    let take = if chosen.len() < COMPLETE_MAX { chosen.len() } else { COMPLETE_MAX }
+    for i in 0..take {
+        let (ce, _, _) = chosen[i].clone()
+        out.push(ce)
+    }
+    out
+}
+
+priv fn fs_kind_of(k: std.sys.FileKind) -> FsEntryKind {
+    match k {
+        .File => .File
+        .Dir => .Directory
+        .Symlink => .Symlink
+        .Other => .Other
+    }
+}
+
+/// Real filesystem completion step over `folder`, bounded by `max_entries` and `timeout_ms`.
+pub fn complete_in_with(
+    folder: str,
+    prefix: str,
+    max_entries: u64,
+    timeout_ms: i64
+) -> Result<FilesCompleted, FilesError> needs { std.sys.Fs, PosixNet, SshEnvPosix } {
+    let real_folder = resolve_pi_data_dir(folder)
+    let st = match try std.sys.Fs.stat(real_folder) {
+        .Ok(s) => s
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    if st.kind != .Dir {
+        return .Err(files_err("invalid", "notFolder", "files: not a folder: $real_folder"))
+    }
+    let deadline = SshEnvPosix.bp_se_now_ms() + timeout_ms
+    let listing = match try std.sys.Fs.list(real_folder) {
+        .Ok(l) => l
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    let partial = listing.len() > max_entries
+    let take = if listing.len() < max_entries { listing.len() } else { max_entries }
+    let items: Vec<DirItem> = []
+    for i in 0..take {
+        if SshEnvPosix.bp_se_now_ms() >= deadline {
+            partial = true
+            break
+        }
+        let ent = listing[i]
+        let p = joined(real_folder, ent.name)
+        items.push(DirItem { name: ent.name.clone(), path: p, kind: fs_kind_of(ent.kind) })
+    }
+    let last_dotted = !is_dotted(prefix)
+    let ranked: Vec<RankedEntry> = []
+    for item in items {
+        if item.kind == .Other {
+            continue
+        }
+        let score = if prefix.is_empty() { 1i64 } else { rank_label(prefix, item.name) }
+        if score > 0i64 {
+            ranked.push(RankedEntry {
+                name: item.name.clone(),
+                path: item.path.clone(),
+                kind: item.kind,
+                score,
+                last: last_dotted && is_dotted(item.name),
+            })
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.last != b.last {
+            if a.last { .Greater } else { .Less }
+        } else if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else if a.kind != b.kind && (a.kind == .Directory || b.kind == .Directory) {
+            if a.kind == .Directory { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let chosen: Vec<(CompletedEntry, i64, bool)> = []
+    let links_resolved: u64 = 0u64
+    for entry in ranked {
+        if chosen.len() >= COMPLETE_MAX {
+            let (_, cut_score, cut_last) = chosen[COMPLETE_MAX - 1u64]
+            if entry.last != cut_last || entry.score != cut_score {
+                break
+            }
+        }
+        if entry.kind != .Symlink {
+            let k: FsEntryKind = if entry.kind == .Directory { .Directory } else { .File }
+            chosen.push((CompletedEntry { name: entry.name.clone(), kind: k, placed: .None }, entry.score, entry.last))
+            continue
+        }
+        if links_resolved >= LINKS_MAX {
+            continue
+        }
+        links_resolved += 1u64
+        let target_real = resolve_realpath_strict(entry.path)
+        if target_real is .Some(tr) {
+            if valid_file_path_strict(tr) {
+                if (try std.sys.Fs.stat(tr)) is .Ok(tst) {
+                    let k: FsEntryKind = if tst.kind == .Dir { .Directory } else { .File }
+                    chosen.push((CompletedEntry { name: entry.name.clone(), kind: k, placed: .Some(tr) }, entry.score, entry.last))
+                }
+            }
+        }
+    }
+    chosen.sort_by { x, y =>
+        let (a, sa, la) = x
+        let (b, sb, lb) = y
+        if la != lb {
+            if la { .Greater } else { .Less }
+        } else if sa != sb {
+            if sa > sb { .Less } else { .Greater }
+        } else if a.kind != b.kind {
+            if a.kind == .Directory { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let entries: Vec<CompletedEntry> = []
+    let n = if chosen.len() < COMPLETE_MAX { chosen.len() } else { COMPLETE_MAX }
+    for i in 0..n {
+        let (ce, _, _) = chosen[i].clone()
+        entries.push(ce)
+    }
+    .Ok(FilesCompleted { folder: real_folder, entries, partial })
+}
+
+pub fn complete_in(folder: str, prefix: str) -> Result<FilesCompleted, FilesError> needs { std.sys.Fs, PosixNet, SshEnvPosix } {
+    complete_in_with(folder, prefix, COMPLETE_ENTRIES, COMPLETE_MS)
+}
+
+/// Strict canonical path helper (returns `.None` if target does not exist, e.g. dangling symlink).
+pub fn resolve_realpath_strict(raw_path: str) -> Option<str> needs { PosixNet } {
+    let bytes = std.bytes.of_str(raw_path)
+    let out: Vec<u8> = Vec.filled(4600u64, 0u8)
+    let out_len: Vec<u64> = Vec.filled(1u64, 0u64)
+    let rc = PosixNet.bp_realpath(
+        bytes.view_of(),
+        mut out.items.slice_mut(0u64, 4600u64),
+        mut out_len.items.slice_mut(0u64, 1u64)
+    )
+    if rc == 0 {
+        let slice = out.slice(0u64, out_len[0u64])
+        return (try std.text.from_utf8(slice)).ok()
+    }
+    .None
+}
+
+// ── File Search (`search.ts`) ───────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum SearchOnly {
+    Any
+    Folders
+}
+
+@derive(Eq, Show)
+pub struct FoundFile {
+    pub path: str
+    pub kind: FsEntryKind
+    pub score: i64
+}
+
+@derive(Eq, Show)
+pub struct FilesFound {
+    pub files: Vec<FoundFile>
+    pub partial: bool
+}
+
+@derive(Eq, Show)
+pub struct ListFilesEntry {
+    pub path: str
+    pub kind: FsEntryKind
+}
+
+@derive(Eq, Show)
+pub struct ListFilesOptions {
+    pub exclude: Vec<str>
+    pub max_entries: u64
+    pub timeout_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct ListFilesResult {
+    pub entries: Vec<ListFilesEntry>
+    pub truncated: bool
+}
+
+pub fn rank_found_entries(
+    entries: Vec<ListFilesEntry>,
+    query: str,
+    only: SearchOnly,
+    partial: bool
+) -> FilesFound {
+    let last_dotted = !is_dotted(query)
+    let hits: Vec<(str, FsEntryKind, i64, bool)> = []
+    for e in entries {
+        if only == .Folders && e.kind != .Directory {
+            continue
+        }
+        let s = rank_label(query, e.path)
+        if s > 0i64 {
+            hits.push((e.path.clone(), e.kind, s, last_dotted && is_dotted(e.path)))
+        }
+    }
+    hits.sort_by { a, b =>
+        let (pa, _, sa, la) = a
+        let (pb, _, sb, lb) = b
+        if la != lb {
+            if la { .Greater } else { .Less }
+        } else if sa != sb {
+            if sa > sb { .Less } else { .Greater }
+        } else if pa < pb {
+            .Less
+        } else if pa > pb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<FoundFile> = []
+    let take = if hits.len() < SEARCH_MAX { hits.len() } else { SEARCH_MAX }
+    let ceiling: i64 = 1000000i64
+    for i in 0..take {
+        let (path, kind, raw_score, _) = hits[i].clone()
+        let clamped = if raw_score < ceiling { raw_score } else { ceiling }
+        let final_s = if clamped > 1i64 { clamped } else { 1i64 }
+        ceiling = final_s
+        out.push(FoundFile { path, kind, score: final_s })
+    }
+    FilesFound { files: out, partial }
+}
+
+pub fn search_files_walk_with(
+    root: str,
+    query: str,
+    only: SearchOnly,
+    max_entries: u64,
+    timeout_ms: i64
+) -> Result<FilesFound, FilesError> needs { std.sys.Fs, SshEnvPosix } {
+    let deadline = SshEnvPosix.bp_se_now_ms() + timeout_ms
+    let queue: Vec<str> = [""]
+    let collected: Vec<ListFilesEntry> = []
+    let seen_entries: u64 = 0u64
+    let partial = false
+    while !queue.is_empty() {
+        if SshEnvPosix.bp_se_now_ms() >= deadline {
+            partial = true
+            break
+        }
+        let rel = queue[0].clone()
+        queue = queue.slice(1u64, queue.len())
+        let listing = (if rel.is_empty() {
+            try std.sys.Fs.list(root)
+        } else {
+            try std.sys.Fs.list(joined(root, rel))
+        }).ok() ?? continue
+        for ent in listing {
+            if seen_entries >= max_entries {
+                partial = true
+                break
+            }
+            seen_entries += 1u64
+            if ent.name == "node_modules" {
+                continue
+            }
+            let child_rel = if rel.is_empty() { ent.name.clone() } else { "$rel/${ent.name}" }
+            let k = fs_kind_of(ent.kind)
+            if k == .Directory {
+                collected.push(ListFilesEntry { path: child_rel.clone(), kind: .Directory })
+                queue.push(child_rel)
+            } else if k == .File {
+                collected.push(ListFilesEntry { path: child_rel, kind: .File })
+            }
+        }
+        if partial {
+            break
+        }
+    }
+    .Ok(rank_found_entries(collected, query, only, partial))
+}
+
+pub fn search_files(root: str, query: str, only: SearchOnly) -> Result<FilesFound, FilesError> needs { std.sys.Fs, SshEnvPosix } {
+    search_files_walk_with(root, query, only, SEARCH_BOUNDS_ENTRIES, SEARCH_BOUNDS_MS)
+}
+
+priv fn collect_ancestor_folders(path: str, mut out: Vec<str>, mut seen: Set<str>) {
+    let cur = path.clone()
+    while true {
+        if (try cur.find("/")) is .Err(_) {
+            break
+        }
+        let last: u64 = 0u64
+        for i in 0..cur.len() {
+            if cur.byte(i) == 47u8 {
+                last = i
+            }
+        }
+        let parent = cur[0..last].clone()
+        if parent.is_empty() {
+            break
+        }
+        if seen.insert(parent.clone()) {
+            out.push(parent.clone())
+        }
+        cur = parent
+    }
+}
+
+/// Searches a daemon snapshot applying dotted-last order, folder-mode ancestor synthesis (so a
+/// folder is found even when files matching the query crowd it out), shallower-first ordering for
+/// folders, and composer-scale non-increasing scores.
+pub fn index_filter_matches(snapshot: Vec<ListFilesEntry>, query: str, only: SearchOnly) -> FilesFound {
+    let last_dotted = !is_dotted(query)
+    let matched_files: Vec<ListFilesEntry> = []
+    for e in snapshot {
+        if rank_label(query, e.path) > 0i64 {
+            matched_files.push(e.clone())
+        }
+    }
+    let candidates: Vec<ListFilesEntry> = []
+    if only == .Folders {
+        let seen = Set.new<str>()
+        let ancestors: Vec<str> = []
+        for e in matched_files {
+            if e.kind == .Directory {
+                if seen.insert(e.path.clone()) {
+                    candidates.push(e.clone())
+                }
+            }
+            collect_ancestor_folders(e.path, mut ancestors, mut seen)
+        }
+        for anc in ancestors {
+            if rank_label(query, anc) > 0i64 {
+                candidates.push(ListFilesEntry { path: anc.clone(), kind: .Directory })
+            }
+        }
+        candidates.sort_by { a, b =>
+            let la = last_dotted && is_dotted(a.path)
+            let lb = last_dotted && is_dotted(b.path)
+            if la != lb {
+                if la { .Greater } else { .Less }
+            } else {
+                let da = a.path.split("/").len()
+                let db = b.path.split("/").len()
+                if da != db {
+                    if da < db { .Less } else { .Greater }
+                } else if a.path < b.path {
+                    .Less
+                } else if a.path > b.path {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+        }
+        let out: Vec<FoundFile> = []
+        let ceiling: i64 = 1000000i64
+        let take = if candidates.len() < SEARCH_MAX { candidates.len() } else { SEARCH_MAX }
+        for i in 0..take {
+            let p = candidates[i].path.clone()
+            let rs = rank_label(query, p)
+            let cl = if rs < ceiling { rs } else { ceiling }
+            let sc = if cl > 1i64 { cl } else { 1i64 }
+            ceiling = sc
+            out.push(FoundFile { path: p, kind: .Directory, score: sc })
+        }
+        return FilesFound { files: out, partial: false }
+    }
+    rank_found_entries(matched_files, query, .Any, false)
+}
+
+// ── File source (`file-source.ts`) ──────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum FileScope {
+    Base { working: Option<str> }
+    Other { folder: Option<str>, hint: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct FileSourceItem {
+    pub key: str
+    pub machine: str
+    pub path: str
+    pub label: str
+    pub typed: Option<str>
+    pub hint: Option<str>
+    pub is_dir: bool
+    pub score: i64
+    pub continue_with: Option<str>
+}
+
+priv fn ends_at_trigger_match(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 34u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_file_source_search_items(
+    machine: str,
+    scope: FileScope,
+    home: str,
+    found: FilesFound
+) -> Vec<FileSourceItem> {
+    let out: Vec<FileSourceItem> = []
+    match scope {
+        .Base { working } => {
+            let under = working ?? home
+            for entry in found.files {
+                let full = file_path(under, entry.path)
+                let is_dir = entry.kind == .Directory
+                let lbl = if is_dir { folder_label(entry.path) } else { entry.path.clone() }
+                let cw: Option<str> = if is_dir && !ends_at_trigger_match(entry.path) {
+                    .Some(folder_label(entry.path))
+                } else {
+                    .None
+                }
+                out.push(FileSourceItem {
+                    key: file_key(FilesSpot { machine: machine.clone(), path: full.clone() }),
+                    machine: machine.clone(),
+                    path: full,
+                    label: lbl,
+                    typed: .None,
+                    hint: .None,
+                    is_dir,
+                    score: entry.score,
+                    continue_with: cw,
+                })
+            }
+        }
+        .Other { folder, hint } => {
+            let under = folder ?? home
+            for entry in found.files {
+                let full = file_path(under, entry.path)
+                let is_dir = entry.kind == .Directory
+                let said = path_label(full, .None, .Some(home.clone()))
+                let lbl = if is_dir { folder_label(said) } else { said }
+                out.push(FileSourceItem {
+                    key: file_key(FilesSpot { machine: machine.clone(), path: full.clone() }),
+                    machine: machine.clone(),
+                    path: full,
+                    label: lbl,
+                    typed: .None,
+                    hint: hint.clone(),
+                    is_dir,
+                    score: entry.score,
+                    continue_with: .None,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn build_file_source_complete_items(
+    machine: str,
+    query: str,
+    step: PathStep,
+    start: str,
+    home: str,
+    mention_folder: str,
+    completed: FilesCompleted
+) -> Vec<FileSourceItem> {
+    let out: Vec<FileSourceItem> = []
+    let n = completed.entries.len()
+    for i in 0..n {
+        let ent = completed.entries[i].clone()
+        let listed = file_path(completed.folder, ent.name)
+        let target_path = ent.placed ?? listed.clone()
+        let is_dir = ent.kind == .Directory
+        let said = step_label(listed, step.typed, start, home)
+        let lbl = if is_dir { folder_label(said) } else { said }
+        let suffix = if is_dir { "/" } else { "" }
+        let raw_typed = "${step.typed}${ent.name}$suffix"
+        let typed: Option<str> = if raw_typed == lbl { .None } else { .Some(raw_typed) }
+        let cw: Option<str> = if is_dir && !ends_at_trigger_match(ent.name) {
+            .Some("${step.typed}${ent.name}/")
+        } else {
+            .None
+        }
+        out.push(FileSourceItem {
+            key: file_key(FilesSpot { machine: machine.clone(), path: target_path.clone() }),
+            machine: machine.clone(),
+            path: target_path,
+            label: lbl,
+            typed,
+            hint: .None,
+            is_dir,
+            score: (n - i).to_i64(),
+            continue_with: cw,
+        })
+    }
+    let folder_lbl = folder_label(step_label(completed.folder, step.typed, start, home))
+    let self_typed_raw = if step.prefix.is_empty() { query.clone() } else { step.typed.clone() }
+    let self_typed: Option<str> = if self_typed_raw == folder_lbl { .None } else { .Some(self_typed_raw) }
+    out.push(FileSourceItem {
+        key: file_key(FilesSpot { machine: machine.clone(), path: completed.folder.clone() }),
+        machine: machine.clone(),
+        path: completed.folder.clone(),
+        label: folder_lbl,
+        typed: self_typed,
+        hint: .Some(mention_folder.clone()),
+        is_dir: true,
+        score: if step.prefix.is_empty() { (n + 1u64).to_i64() } else { 0i64 },
+        continue_with: .None,
+    })
+    out
+}
+
+pub fn handle_complete_refusal(err: FilesError) -> Result<Vec<FileSourceItem>, FilesError> {
+    if names_nothing(err) {
+        .Ok([])
+    } else {
+        .Err(err.clone())
+    }
+}
+
+// ── File path reading (`file-path.ts`) ──────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct FileEntryInfo {
+    pub name: str
+    pub path: str
+    pub kind: FsEntryKind
+    pub size: u64
+    pub modified_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct PathChoice {
+    pub machine: str
+    pub path: str
+    pub label: str
+    pub shown: str
+}
+
+@derive(Eq, Show)
+pub enum PathCheckResult {
+    Found { machine: str, path: str, label: str }
+    Several { found: Vec<PathChoice>, partial: bool }
+    None { searched: Option<str>, partial: bool }
+}
+
+priv fn strip_trailing_sep_non_root(p: str) -> str {
+    if p.len() <= 1u64 {
+        return p.clone()
+    }
+    let end = p.len()
+    while end > 1u64 {
+        let last = p.byte(end - 1u64)
+        let prev = p.byte(end - 2u64)
+        if (last == 47u8 || last == 92u8) && prev != 58u8 && prev != 92u8 && prev != 47u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    p[0..end].clone()
+}
+
+priv fn written_is_folder(path: str) -> bool {
+    path.ends_with("/") || path.ends_with("\\")
+}
+
+pub fn place_written_path(machine: str, home: str, folder: Option<str>, raw_path: str) -> Option<(FilesSpot, str)> {
+    let full = if raw_path == "~" || raw_path.starts_with("~/") || raw_path.starts_with("~\\") {
+        file_path(home, raw_path[2..raw_path.len()].clone())
+    } else if raw_path.starts_with("~") {
+        return .None
+    } else {
+        let base: Option<str> = if is_full_path(raw_path) {
+            .None
+        } else {
+            .Some(folder.clone() ?? home.clone())
+        }
+        full_path(raw_path, base) ?? return .None
+    }
+    let subj_path = strip_trailing_sep_non_root(full)
+    if !valid_file_subject(machine, subj_path) {
+        return .None
+    }
+    let lbl = if written_is_folder(raw_path) { folder_label(raw_path) } else { raw_path.clone() }
+    .Some((FilesSpot { machine: machine.clone(), path: subj_path }, lbl))
+}
+
+priv fn ends_with_names(names: Vec<str>, tail: Vec<str>) -> bool {
+    if tail.is_empty() || tail.len() > names.len() {
+        return false
+    }
+    let off = names.len() - tail.len()
+    for i in 0..tail.len() {
+        if names[off + i] != tail[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn check_written_path_with(
+    machine: str,
+    home: str,
+    folder: Option<str>,
+    raw_path: str,
+    near_folders: Vec<str>,
+    info_fn: fn(str) -> Result<FileEntryInfo, FilesError>,
+    search_fn: fn(str, str) -> Result<FilesFound, FilesError>
+) -> Result<PathCheckResult, FilesError> {
+    let full_opt: Option<str> = if raw_path == "~" || raw_path.starts_with("~/") || raw_path.starts_with("~\\") {
+        .Some(file_path(home, raw_path[2..raw_path.len()].clone()))
+    } else if raw_path.starts_with("~") {
+        .None
+    } else {
+        let base: Option<str> = if is_full_path(raw_path) {
+            .None
+        } else {
+            .Some(folder.clone() ?? home.clone())
+        }
+        full_path(raw_path, base)
+    }
+    let full = full_opt ?? return .Ok(.None { searched: .None, partial: false })
+    if !valid_file_subject(machine, full) {
+        return .Ok(.None { searched: .None, partial: false })
+    }
+    match info_fn(full.clone()) {
+        .Ok(entry) => {
+            if !valid_file_subject(machine, entry.path) {
+                return .Ok(.None { searched: .None, partial: false })
+            }
+            let lbl = if entry.kind == .Directory { folder_label(raw_path) } else { raw_path.clone() }
+            return .Ok(.Found { machine: machine.clone(), path: entry.path, label: lbl })
+        }
+        .Err(e) => {
+            if !names_nothing(e) {
+                return .Err(e)
+            }
+        }
+    }
+    if !near_folders.is_empty() && !is_full_path(raw_path) && !raw_path.starts_with("~") {
+        let tried = Set.new<str>()
+        let _ = tried.insert(full.clone())
+        for wf in near_folders {
+            let base_opt: Option<str> = if wf == "~" || wf.starts_with("~/") || wf.starts_with("~\\") {
+                .Some(file_path(home, wf[2..wf.len()].clone()))
+            } else if wf.starts_with("~") {
+                .None
+            } else {
+                full_path(wf, if is_full_path(wf) { .None } else { .Some(folder.clone() ?? home) })
+            }
+            let base = base_opt ?? continue
+            let cand = full_path(raw_path, .Some(base)) ?? continue
+            if !tried.insert(cand.clone()) || !valid_file_subject(machine, cand) {
+                continue
+            }
+            match info_fn(cand) {
+                .Ok(entry) => {
+                    if !valid_file_subject(machine, entry.path) {
+                        return .Ok(.None { searched: .None, partial: false })
+                    }
+                    let lbl = if entry.kind == .Directory { folder_label(raw_path) } else { raw_path.clone() }
+                    return .Ok(.Found { machine: machine.clone(), path: entry.path, label: lbl })
+                }
+                .Err(e) => {
+                    if !names_nothing(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    let search_target: Option<(str, str)> = if raw_path == "~" || raw_path.starts_with("~/") || raw_path.starts_with("~\\") {
+        .Some((home.clone(), raw_path[2..raw_path.len()].clone()))
+    } else if is_full_path(raw_path) || raw_path.starts_with("~") {
+        .None
+    } else {
+        .Some((folder.clone() ?? home, raw_path.clone()))
+    }
+    let (search_dir, rel) = search_target ?? return .Ok(.None { searched: .None, partial: false })
+    let wants_dir = written_is_folder(raw_path)
+    let below_len: u64 = match path_parts(search_dir) {
+        .Some(pp) => pp.names.len()
+        .None => 0u64
+    }
+    let wanted_names: Vec<str> = match path_parts_with_rel(search_dir, rel) {
+        .Some(pp) if pp.names.len() > below_len => pp.names.slice(below_len, pp.names.len())
+        _ => []
+    }
+    if wanted_names.is_empty() {
+        return .Ok(.None { searched: .Some(search_dir), partial: false })
+    }
+    let q = strip_trailing_sep_non_root(rel)
+    let found = match search_fn(search_dir.clone(), q) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let matches: Vec<PathChoice> = []
+    for hit in found.files {
+        if wants_dir && hit.kind != .Directory {
+            continue
+        }
+        let hit_names: Vec<str> = match path_parts_with_rel(search_dir, hit.path) {
+            .Some(pp) if pp.names.len() > below_len => pp.names.slice(below_len, pp.names.len())
+            _ => []
+        }
+        if ends_with_names(hit_names, wanted_names) {
+            let hp = file_path(search_dir, hit.path)
+            if valid_file_subject(machine, hp) {
+                let is_dir = hit.kind == .Directory
+                matches.push(PathChoice {
+                    machine: machine.clone(),
+                    path: hp,
+                    label: if is_dir { folder_label(raw_path) } else { raw_path.clone() },
+                    shown: if is_dir { folder_label(hit.path) } else { hit.path },
+                })
+                if matches.len() >= 20u64 {
+                    break
+                }
+            }
+        }
+    }
+    if matches.len() == 1u64 {
+        let only = matches[0].clone()
+        .Ok(.Found { machine: only.machine, path: only.path, label: only.label })
+    } else if matches.len() > 1u64 {
+        .Ok(.Several { found: matches, partial: found.partial })
+    } else {
+        .Ok(.None { searched: .Some(search_dir), partial: found.partial })
+    }
+}
+
+// ── File mention expansion (`file-expansion.ts`) ────────────────────────────
+
+pub const MENTION_ELSEWHERE: str = "it lives on another machine than where this conversation's tools run; to use your tools on it, move your location there with pi__sessions__session__configure"
+pub const MENTION_NO_WORK: str = "on a machine this session's agents may not work on; a person can give them Work there"
+pub const MENTION_NO_MACHINE: str = "this conversation has no machine to read it with"
+
+@derive(Eq, Show)
+pub struct MentionBudget {
+    pub bytes: u64
+    pub lines: u64
+    pub images: u64
+}
+
+@derive(Eq, Show)
+pub enum ExpandBlock {
+    Text { text: str }
+    Image { data_base64: str, mime_type: str }
+}
+
+@derive(Eq, Show)
+pub enum ExpandOutcome {
+    Expanded { attributes: Vec<(str, str)>, content: Vec<ExpandBlock>, cut: Option<str> }
+    Unavailable { reason: str }
+    Failed { reason: str }
+}
+
+pub fn image_type_of_bytes(head: [u8]) -> Option<str> {
+    if head.len() >= 8u64 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4eu8 && head[3] == 0x47u8 && head[4] == 0x0du8 && head[5] == 0x0au8 && head[6] == 0x1au8 && head[7] == 0x0au8 {
+        return .Some("image/png")
+    }
+    if head.len() >= 3u64 && head[0] == 0xffu8 && head[1] == 0xd8u8 && head[2] == 0xffu8 {
+        return .Some("image/jpeg")
+    }
+    if head.len() >= 6u64 && head[0] == 71u8 && head[1] == 73u8 && head[2] == 70u8 && head[3] == 56u8 && (head[4] == 55u8 || head[4] == 57u8) && head[5] == 97u8 {
+        return .Some("image/gif")
+    }
+    if head.len() >= 12u64 && head[0] == 82u8 && head[1] == 73u8 && head[2] == 70u8 && head[3] == 70u8 && head[8] == 87u8 && head[9] == 69u8 && head[10] == 66u8 && head[11] == 80u8 {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+pub fn file_expander_ids(machine: str, path: str) -> Vec<(str, str)> {
+    [("machine", machine.clone()), ("path", path.clone())]
+}
+
+pub fn file_expander_available(
+    subject_machine: str,
+    tools_machine: Option<str>,
+    work_machines: Vec<str>
+) -> bool {
+    if tools_machine == .Some(subject_machine.clone()) {
+        return true
+    }
+    work_machines.contains(subject_machine)
+}
+
+pub fn file_expander_expand(
+    subject_machine: str,
+    subject_path: str,
+    tools_machine: Option<str>,
+    work_machines: Vec<str>,
+    budget: MentionBudget
+) -> ExpandOutcome needs { std.sys.Fs, PosixNet } {
+    let attrs: Vec<(str, str)> = if tools_machine == .Some(subject_machine.clone()) {
+        []
+    } else if work_machines.contains(subject_machine) {
+        [("note", MENTION_ELSEWHERE)]
+    } else if tools_machine.is_none() {
+        return .Unavailable { reason: MENTION_NO_MACHINE }
+    } else {
+        return .Unavailable { reason: MENTION_NO_WORK }
+    }
+    let real = resolve_realpath_strict(subject_path) ?? return .Failed { reason: "not found on the machine" }
+    let st = match try std.sys.Fs.stat(real) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return .Failed { reason: "not found on the machine" }
+            }
+            return .Failed { reason: "the machine could not read it" }
+        }
+    }
+    if st.kind == .Dir {
+        let listing = match try std.sys.Fs.list(real) {
+            .Ok(l) => l
+            .Err(_) => return .Failed { reason: "the machine could not read it" }
+        }
+        let items: Vec<(str, bool)> = []
+        for e in listing {
+            items.push((e.name.clone(), e.kind == .Dir))
+        }
+        items.sort_by { a, b =>
+            let (na, da) = a
+            let (nb, db) = b
+            if da != db {
+                if da { .Less } else { .Greater }
+            } else if na < nb {
+                .Less
+            } else if na > nb {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let shown: Vec<str> = []
+        let take = if items.len() < FOLDER_NAMES { items.len() } else { FOLDER_NAMES }
+        for i in 0..take {
+            let (nm, is_d) = items[i].clone()
+            shown.push(if is_d { "$nm/" } else { nm })
+        }
+        let text = if shown.is_empty() { "(empty folder)" } else { std.text.join(shown, "\n") }
+        let left = items.len() - take
+        let cut: Option<str> = if left == 0u64 {
+            .None
+        } else {
+            .Some("$left more entries; list them with your tools ($real)")
+        }
+        return .Expanded { attributes: attrs, content: [.Text { text }], cut }
+    }
+    let raw = match try std.sys.Fs.read(real) {
+        .Ok(b) => b
+        .Err(_) => return .Failed { reason: "the machine could not read it" }
+    }
+    let size = raw.len()
+    let sig_len = if size < 12u64 { size } else { 12u64 }
+    let img_mime: Option<str> = if budget.images > 0u64 && size <= IMAGE_MAX {
+        image_type_of_bytes(raw.slice(0u64, sig_len).view_of())
+    } else {
+        .None
+    }
+    if img_mime is .Some(mime) {
+        return .Expanded {
+            attributes: attrs,
+            content: [.Image { data_base64: base64_encode(raw.view_of()), mime_type: mime }],
+            cut: .None,
+        }
+    }
+    let slice_len = if size < budget.bytes { size } else { budget.bytes }
+    let streaming = slice_len < size
+    let decoded = decode_utf8_prefix(raw.slice(0u64, slice_len).view_of(), streaming)
+    if decoded is .None {
+        return .Expanded {
+            attributes: attrs,
+            content: [],
+            cut: .Some("a binary file of $size bytes; not shown"),
+        }
+    }
+    let text_full = decoded ?? ""
+    let all_lines = text_full.split("\n")
+    let line_take = if all_lines.len() < budget.lines { all_lines.len() } else { budget.lines }
+    let kept_lines = all_lines.slice(0u64, line_take)
+    let shown_text = std.text.join(kept_lines, "\n")
+    let whole = !streaming && all_lines.len() <= budget.lines
+    let content: Vec<ExpandBlock> = if shown_text.is_empty() { [] } else { [.Text { text: shown_text }] }
+    let cut: Option<str> = if whole {
+        .None
+    } else {
+        .Some("the file goes on after line $line_take; read the rest with your read tool ($subject_path)")
+    }
+    .Expanded { attributes: attrs, content, cut }
+}
+
+// ── Access, AttachSlots, Listing, FileShown, Routes & FilesService ──────────
+
+@derive(Eq, Show)
+pub enum FilesReach {
+    Use
+    Read { folders: Vec<str> }
+    None
+}
+
+pub fn same_folders(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn same_reach(a: FilesReach, b: FilesReach) -> bool {
+    match (a, b) {
+        (.Use, .Use) => true
+        (.Read { folders: fa }, .Read { folders: fb }) => same_folders(fa, fb)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn in_folders(folders: Vec<str>, target: str) -> bool {
+    for f in folders {
+        if target == f || path_below(f, target).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single upload file name: non-empty, <= 255 bytes, no `/`, `\`, or NUL, not `.`/`..`.
+pub fn valid_upload_name(name: str) -> bool {
+    if name.is_empty() || name.len() > FILES_NAME_BYTES || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct AttachSlotEntry {
+    pub machine: str
+    pub path: str
+    pub person: str
+    pub secret: str
+    pub used: bool
+}
+
+pub struct AttachSlots {
+    pub slots: Vec<AttachSlotEntry> = []
+    pub seq: u64 = 0u64
+}
+
+pub fn AttachSlots.new() -> AttachSlots {
+    AttachSlots {}
+}
+
+pub fn AttachSlots.issue(mut s: AttachSlots, machine: str, path: str, person: str) -> str {
+    s.seq += 1u64
+    let secret = sha256_hex("slot:${s.seq}:$machine:$path:$person")
+    s.slots.push(AttachSlotEntry { machine: machine.clone(), path: path.clone(), person: person.clone(), secret: secret.clone(), used: false })
+    secret
+}
+
+pub fn AttachSlots.take(mut s: AttachSlots, machine: str, path: str, person: str, secret: str) -> bool {
+    if secret.is_empty() {
+        return false
+    }
+    for i in 0..s.slots.len() {
+        if !s.slots[i].used && s.slots[i].machine == machine && s.slots[i].path == path && s.slots[i].person == person && s.slots[i].secret == secret {
+            s.slots[i].used = true
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct SignedUrlEntry {
+    pub token: str
+    pub kind: str
+    pub workspace: str
+    pub machine: str
+    pub path: str
+    pub sign_in: str
+    pub single_use: bool
+    pub used: bool
+}
+
+pub struct SignedUrlStore {
+    pub entries: Vec<SignedUrlEntry> = []
+    pub revoked_sign_ins: Set<str> = Set.new<str>()
+    pub seq: u64 = 0u64
+}
+
+pub fn SignedUrlStore.new() -> SignedUrlStore {
+    SignedUrlStore {}
+}
+
+pub fn SignedUrlStore.issue(
+    mut st: SignedUrlStore,
+    kind: str,
+    workspace: str,
+    machine: str,
+    path: str,
+    sign_in: str,
+    single_use: bool
+) -> str {
+    st.seq += 1u64
+    let token = sha256_hex("tok:${st.seq}:$kind:$workspace:$machine:$path:$sign_in")
+    st.entries.push(SignedUrlEntry {
+        token: token.clone(),
+        kind: kind.clone(),
+        workspace: workspace.clone(),
+        machine: machine.clone(),
+        path: path.clone(),
+        sign_in: sign_in.clone(),
+        single_use,
+        used: false,
+    })
+    token
+}
+
+pub fn SignedUrlStore.revoke_sign_in(mut st: SignedUrlStore, sign_in: str) {
+    let _ = st.revoked_sign_ins.insert(sign_in.clone())
+}
+
+pub fn SignedUrlStore.verify_and_consume(
+    mut st: SignedUrlStore,
+    token: str,
+    kind: str,
+    workspace: str,
+    machine: str,
+    path: str
+) -> Option<str> {
+    for i in 0..st.entries.len() {
+        let e = st.entries[i].clone()
+        if e.token == token {
+            if st.revoked_sign_ins.contains(e.sign_in) {
+                return .None
+            }
+            if e.single_use && e.used {
+                return .None
+            }
+            if e.kind != kind || e.workspace != workspace || e.machine != machine || e.path != path {
+                return .None
+            }
+            if e.single_use {
+                st.entries[i].used = true
+            }
+            return .Some(e.sign_in)
+        }
+    }
+    .None
+}
+
+// ── File changes, FolderListing, FileShown ──────────────────────────────────
+
+@derive(Eq, Show)
+pub enum FolderReadStatus {
+    Read { count: u64 }
+    Failed { key: str, details: str }
+}
+
+@derive(Eq, Show)
+pub struct FolderListingSnapshot {
+    pub status: FolderReadStatus
+    pub rows: Vec<FileEntryInfo>
+    pub more_after: bool
+}
+
+pub struct FolderListingState {
+    pub folder: str
+    pub only_folders: bool
+    pub show_hidden: bool
+    pub all_rows: Vec<FileEntryInfo> = []
+    pub visible: u64 = FILES_PAGE
+    pub status: FolderReadStatus = .Read { count: 0u64 }
+    pub read_count: u64 = 0u64
+}
+
+pub fn FolderListingState.new(folder: str, only_folders: bool, show_hidden: bool) -> FolderListingState {
+    FolderListingState { folder: folder.clone(), only_folders, show_hidden }
+}
+
+pub fn FolderListingState.refresh(mut ls: FolderListingState, reach: FilesReach) needs { std.sys.Fs, PosixNet } {
+    ls.read_count += 1u64
+    let real = resolve_realpath_strict(ls.folder)
+    if real is .None {
+        if reach is .Read { folders } {
+            let norm = resolved_path(ls.folder, "") ?? ls.folder.clone()
+            if !in_folders(folders, norm) {
+                ls.all_rows = []
+                ls.status = .Failed { key: "outsideFolders", details: "outside folders" }
+                return
+            }
+        }
+        ls.all_rows = []
+        ls.status = .Failed { key: "notFound", details: "not found" }
+        return
+    }
+    let rf = real ?? ls.folder.clone()
+    if reach is .Read { folders } {
+        if !in_folders(folders, rf) {
+            ls.all_rows = []
+            ls.status = .Failed { key: "outsideFolders", details: "outside folders" }
+            return
+        }
+    }
+    let st = match try std.sys.Fs.stat(rf) {
+        .Ok(s) => s
+        .Err(e) => {
+            ls.all_rows = []
+            let fe = io_err_to_files(e)
+            ls.status = .Failed { key: fe.key, details: fe.message }
+            return
+        }
+    }
+    if st.kind != .Dir {
+        ls.all_rows = []
+        ls.status = .Failed { key: "notFolder", details: "not a folder" }
+        return
+    }
+    let raw = match try std.sys.Fs.list(rf) {
+        .Ok(l) => l
+        .Err(e) => {
+            ls.all_rows = []
+            let fe = io_err_to_files(e)
+            ls.status = .Failed { key: fe.key, details: fe.message }
+            return
+        }
+    }
+    let items: Vec<FileEntryInfo> = []
+    for e in raw {
+        if !ls.show_hidden && is_hidden_name(e.name) {
+            continue
+        }
+        let k = fs_kind_of(e.kind)
+        if ls.only_folders && k != .Directory {
+            continue
+        }
+        let fp = joined(rf, e.name)
+        let info = (try std.sys.Fs.lstat(fp)).ok()
+        let sz = match info {
+            .Some(s) => s.len
+            .None => 0u64
+        }
+        let mod_ms = match info {
+            .Some(s) => s.modified.ns / 1000000i64
+            .None => 0i64
+        }
+        items.push(FileEntryInfo { name: e.name.clone(), path: fp, kind: k, size: sz, modified_ms: mod_ms })
+    }
+    items.sort_by { a, b =>
+        let ad = a.kind == .Directory
+        let bd = b.kind == .Directory
+        if ad != bd {
+            if ad { .Less } else { .Greater }
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let count = items.len()
+    ls.all_rows = move items
+    ls.status = .Read { count }
+}
+
+pub fn FolderListingState.more(mut ls: FolderListingState) {
+    ls.visible += FILES_PAGE
+}
+
+pub fn FolderListingState.snapshot(ls: FolderListingState) -> FolderListingSnapshot {
+    let take = if ls.all_rows.len() < ls.visible { ls.all_rows.len() } else { ls.visible }
+    FolderListingSnapshot {
+        status: ls.status.clone(),
+        rows: ls.all_rows.slice(0u64, take),
+        more_after: ls.all_rows.len() > ls.visible,
+    }
+}
+
+@derive(Eq, Show)
+pub enum FileShownEntry {
+    Found { entry: FileEntryInfo }
+    Failed { key: str, details: str }
+}
+
+pub struct FileShownState {
+    pub path: str
+    pub entry: FileShownEntry = .Failed { key: "notFound", details: "unread" }
+}
+
+pub fn FileShownState.new(path: str) -> FileShownState {
+    FileShownState { path: path.clone() }
+}
+
+pub fn FileShownState.refresh(mut fs_st: FileShownState, reach: FilesReach) needs { std.sys.Fs, PosixNet } {
+    let real_opt = resolve_realpath_strict(fs_st.path)
+    if real_opt is .None {
+        if reach is .Read { folders } {
+            let norm = resolved_path(fs_st.path, "") ?? fs_st.path.clone()
+            if !in_folders(folders, norm) {
+                fs_st.entry = .Failed { key: "outsideFolders", details: "outside folders" }
+                return
+            }
+        }
+        fs_st.entry = .Failed { key: "notFound", details: "not found" }
+        return
+    }
+    let real = real_opt ?? fs_st.path.clone()
+    if reach is .Read { folders } {
+        if !in_folders(folders, real) {
+            fs_st.entry = .Failed { key: "outsideFolders", details: "outside folders" }
+            return
+        }
+    }
+    match try std.sys.Fs.stat(real) {
+        .Ok(s) => {
+            fs_st.entry = .Found {
+                entry: FileEntryInfo {
+                    name: last_name(real),
+                    path: real,
+                    kind: fs_kind_of(s.kind),
+                    size: s.len,
+                    modified_ms: s.modified.ns / 1000000i64,
+                },
+            }
+        }
+        .Err(e) => {
+            let fe = io_err_to_files(e)
+            fs_st.entry = .Failed { key: fe.key, details: fe.message }
+        }
+    }
+}
+
+// ── File content read, nearest entry, make folder, attach ───────────────────
+
+@derive(Eq, Show)
+pub enum FileReadContent {
+    Text { text: str, size: u64 }
+    Download { size: u64 }
+}
+
+pub fn read_file_content(path: str, reach: FilesReach) -> Result<FileReadContent, FilesError> needs { std.sys.Fs, PosixNet } {
+    let real = match check_reachable_path(path, reach) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let bytes = match try std.sys.Fs.read(real) {
+        .Ok(b) => b
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    let size = bytes.len()
+    if size > FILES_TEXT_MAX {
+        return .Ok(.Download { size })
+    }
+    if decode_utf8_prefix(bytes.view_of(), false) is .Some(text) {
+        .Ok(.Text { text, size })
+    } else {
+        .Ok(.Download { size })
+    }
+}
+
+pub fn check_reachable_path(raw_path: str, reach: FilesReach) -> Result<str, FilesError> needs { PosixNet } {
+    if reach == .None {
+        return .Err(files_err("forbidden", "notHere", "not allowed on this machine"))
+    }
+    if !is_full_path(raw_path) || raw_path.contains("\\") {
+        return .Err(files_err("invalid", "notFullPath", "not a full path on this machine"))
+    }
+    let real_opt = resolve_realpath_strict(raw_path)
+    match reach {
+        .Use => {
+            let r = real_opt ?? return .Err(files_err("invalid", "notFound", "not found"))
+            .Ok(r)
+        }
+        .Read { folders } => {
+            if real_opt is .Some(r) {
+                if !in_folders(folders, r) {
+                    return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
+                }
+                .Ok(r)
+            } else {
+                // Dangling link or missing path: check normalized path AND parent's realpath!
+                let norm = resolved_path(raw_path, "") ?? raw_path.clone()
+                if !in_folders(folders, norm) {
+                    return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
+                }
+                .Err(files_err("invalid", "notFound", "not found"))
+            }
+        }
+        .None => .Err(files_err("forbidden", "notHere", "not allowed"))
+    }
+}
+
+pub fn file_info_at(path: str, reach: FilesReach) -> Result<FileEntryInfo, FilesError> needs { std.sys.Fs, PosixNet } {
+    let real = match check_reachable_path(path, reach) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let st = match try std.sys.Fs.stat(real) {
+        .Ok(s) => s
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    .Ok(FileEntryInfo {
+        name: last_name(real),
+        path: real,
+        kind: fs_kind_of(st.kind),
+        size: st.len,
+        modified_ms: st.modified.ns / 1000000i64,
+    })
+}
+
+pub fn nearest_folder_missing(path: str, reach: FilesReach) -> Result<Vec<str>, FilesError> needs { std.sys.Fs, PosixNet } {
+    match reach {
+        .Use => ()
+        .Read { .. } => return .Err(files_err("forbidden", "makeNeedsUse", "only people with Use can make folders"))
+        .None => return .Err(files_err("forbidden", "notHere", "not allowed"))
+    }
+    if !path.starts_with("/") || path.contains("\\") {
+        return .Err(files_err("invalid", "notFullPath", "not a full path on this machine"))
+    }
+    let step = resolved_path(path, "") ?? path.clone()
+    let missing_rev: Vec<str> = []
+    while true {
+        match try std.sys.Fs.lstat(step) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    let real = resolve_realpath_strict(step) ?? return .Err(files_err("invalid", "notFound", "dangling symlink"))
+                    let tst = match try std.sys.Fs.stat(real) {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(io_err_to_files(e))
+                    }
+                    if tst.kind != .Dir {
+                        return .Err(files_err("invalid", "notFolder", "not a folder"))
+                    }
+                } else if st.kind != .Dir {
+                    return .Err(files_err("invalid", "notFolder", "not a folder"))
+                }
+                let out: Vec<str> = []
+                let i = missing_rev.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(missing_rev[i].clone())
+                }
+                return .Ok(out)
+            }
+            .Err(e) => {
+                if e.kind != .NotFound {
+                    return .Err(io_err_to_files(e))
+                }
+                let above = parent_path(step) ?? return .Err(io_err_to_files(e))
+                if above == step {
+                    return .Err(io_err_to_files(e))
+                }
+                missing_rev.push(last_name(step))
+                step = above
+            }
+        }
+    }
+    .Ok([])
+}
+
+pub fn make_folder_at(path: str, reach: FilesReach) -> Result<str, FilesError> needs { std.sys.Fs, PosixNet } {
+    let missing = match nearest_folder_missing(path, reach) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let resolved_full = resolved_path(path, "") ?? path.clone()
+    if missing.is_empty() {
+        return .Ok(resolve_pi_data_dir(resolved_full))
+    }
+    match try std.sys.Fs.make_dir_all(resolved_full) {
+        .Ok(_) => .Ok(resolve_pi_data_dir(resolved_full))
+        .Err(e) => .Err(io_err_to_files(e))
+    }
+}
+
+/// Allocates a unique attachment destination inside `<uploads>/<workspace>`, creating the folder
+/// when missing, and issues a single-use upload slot.
+pub fn attach_target(
+    uploads_root: str,
+    workspace: str,
+    name: str,
+    seed: str
+) -> Result<(str, str), FilesError> needs { std.sys.Fs, PosixNet } {
+    if !valid_upload_name(name) {
+        return .Err(files_err("invalid", "badName", "invalid attachment name"))
+    }
+    let folder = joined(uploads_root, workspace)
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) {
+        return .Err(io_err_to_files(e))
+    }
+    let real_folder = resolve_pi_data_dir(folder)
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let pfx = hex_prefix_from_seed("$seed:$attempt:$name")
+        let fname = attached_name(name, pfx)
+        let target = joined(real_folder, fname)
+        let exists = (try std.sys.Fs.exists(target)).ok() ?? false
+        if !exists {
+            return .Ok((real_folder, target))
+        }
+        attempt += 1u64
+    }
+    .Err(files_err("invalid", "failed", "could not pick unique attachment name"))
+}
+
+// ── Transfer routes: download, page, upload ─────────────────────────────────
+
+pub const PAGE_CSP_BASE: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+
+@derive(Eq, Show)
+pub struct HttpRouteResponse {
+    pub status: u16
+    pub content_type: str
+    pub content_disposition: str
+    pub csp: Option<str>
+    pub x_frame_options: Option<str>
+    pub x_content_type_options: str
+    pub body: Vec<u8>
+}
+
+pub fn http_error_resp(status: u16) -> HttpRouteResponse {
+    HttpRouteResponse {
+        status,
+        content_type: "text/plain",
+        content_disposition: "",
+        csp: .None,
+        x_frame_options: .None,
+        x_content_type_options: "nosniff",
+        body: [],
+    }
+}
+
+pub fn page_csp_header(framer: Option<str>) -> (str, Option<str>) {
+    match framer {
+        .None => ("$PAGE_CSP_BASE; frame-ancestors 'self'; sandbox", .Some("SAMEORIGIN"))
+        .Some(origin) => ("$PAGE_CSP_BASE; frame-ancestors 'self' $origin; sandbox", .None)
+    }
+}
+
+priv fn parse_byte_range(header: str, size: u64) -> Option<(u64, u64)> {
+    if !header.starts_with("bytes=") {
+        return .None
+    }
+    let spec = header[6..header.len()].clone()
+    let dash_opt: Option<u64> = .None
+    for i in 0..spec.len() {
+        if spec.byte(i) == 45u8 {
+            dash_opt = .Some(i)
+            break
+        }
+    }
+    let dash = dash_opt ?? return .None
+    let s_str = spec[0..dash].clone()
+    let e_str = spec[(dash + 1u64)..spec.len()].clone()
+    let start = (try std.num.parse_u64(s_str)).ok() ?? return .None
+    if start >= size {
+        return .None
+    }
+    let end = if e_str.is_empty() {
+        size - 1u64
+    } else {
+        let parsed = (try std.num.parse_u64(e_str)).ok() ?? return .None
+        if parsed < size { parsed } else { size - 1u64 }
+    }
+    if end < start {
+        return .None
+    }
+    .Some((start, end))
+}
+
+pub fn handle_download_route(
+    workspace: str,
+    machine: str,
+    raw_star: Option<str>,
+    reach: FilesReach,
+    signed_token: Option<str>,
+    range_header: Option<str>,
+    is_page_route: bool,
+    framer: Option<str>,
+    mut urls: SignedUrlStore
+) -> HttpRouteResponse needs { std.sys.Fs, PosixNet } {
+    if !valid_workspace_id(workspace) || !valid_machine_id(machine) {
+        return http_error_resp(400u16)
+    }
+    let path = transfer_segments_path(raw_star) ?? return http_error_resp(400u16)
+    if !valid_file_path_strict(path) {
+        return http_error_resp(400u16)
+    }
+    if signed_token is .Some(tok) {
+        let kind = if is_page_route { "page" } else { "download" }
+        let verified = urls.verify_and_consume(tok, kind, workspace, machine, path)
+        if verified.is_none() {
+            return http_error_resp(401u16)
+        }
+    } else if reach == .None {
+        return http_error_resp(403u16)
+    }
+    let real = match check_reachable_path(path, reach) {
+        .Ok(r) => r
+        .Err(e) => {
+            if e.code == "forbidden" {
+                return http_error_resp(403u16)
+            }
+            return http_error_resp(404u16)
+        }
+    }
+    let name = last_name(real)
+    if is_page_route && !is_page(name) {
+        return http_error_resp(404u16)
+    }
+    let data = match try std.sys.Fs.read(real) {
+        .Ok(b) => b
+        .Err(_) => return http_error_resp(404u16)
+    }
+    let size = data.len()
+    let (status, payload): (u16, Vec<u8>) = match range_header {
+        .Some(rh) => {
+            if parse_byte_range(rh, size) is .Some((start, end)) {
+                (206u16, data.slice(start, end + 1u64))
+            } else {
+                return http_error_resp(416u16)
+            }
+        }
+        .None => (200u16, data)
+    }
+    if is_page_route {
+        let (csp, xfo) = page_csp_header(framer)
+        HttpRouteResponse {
+            status,
+            content_type: "text/html",
+            content_disposition: "inline; filename=\"$name\"",
+            csp: .Some(csp),
+            x_frame_options: xfo,
+            x_content_type_options: "nosniff",
+            body: payload,
+        }
+    } else {
+        HttpRouteResponse {
+            status,
+            content_type: mime_for_name(name),
+            content_disposition: "attachment; filename=\"$name\"",
+            csp: .None,
+            x_frame_options: .None,
+            x_content_type_options: "nosniff",
+            body: payload,
+        }
+    }
+}
+
+/// Atomically lands upload bytes via a temp file in the target folder.
+pub fn land_upload_atomic(
+    folder: str,
+    target_path: str,
+    body: [u8],
+    temp_id: str
+) -> Result<(), FilesError> needs { std.sys.Fs } {
+    let temp = joined(folder, ".pi-roam-upload-$temp_id")
+    if (try std.sys.Fs.write(temp, body.to_vec())) is .Err(e) {
+        return .Err(io_err_to_files(e))
+    }
+    if (try std.sys.Fs.rename(temp, target_path)) is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        return .Err(io_err_to_files(e))
+    }
+    .Ok(())
+}
+
+pub fn handle_upload_route(
+    workspace: str,
+    machine: str,
+    raw_star: Option<str>,
+    person: str,
+    reach: FilesReach,
+    content_length: u64,
+    body: [u8],
+    slot_secret: Option<str>,
+    signed_token: Option<str>,
+    temp_id: str,
+    mut slots: AttachSlots,
+    mut urls: SignedUrlStore,
+    mut reported_errors: Vec<str>
+) -> u16 needs { std.sys.Fs, PosixNet } {
+    if !valid_workspace_id(workspace) || !valid_machine_id(machine) {
+        return 400u16
+    }
+    let path = transfer_segments_path(raw_star) ?? return 400u16
+    if !valid_file_path_strict(path) {
+        return 400u16
+    }
+    if content_length > FILES_UPLOAD_MAX {
+        return 413u16
+    }
+    if signed_token is .Some(tok) {
+        let verified = urls.verify_and_consume(tok, "upload", workspace, machine, path)
+        if verified.is_none() {
+            return 401u16
+        }
+    }
+    if reach == .None {
+        return 403u16
+    }
+    let name = last_name(path)
+    if !valid_upload_name(name) {
+        return 400u16
+    }
+    let parent = parent_path(path) ?? return 400u16
+    let real_parent = resolve_realpath_strict(parent) ?? return 404u16
+    let target = joined(real_parent, name)
+    if reach is .Read { .. } {
+        let secret = slot_secret ?? ""
+        if !slots.take(machine, target, person, secret) {
+            return 403u16
+        }
+    }
+    let _ = reported_errors
+    match land_upload_atomic(real_parent, target, body, temp_id) {
+        .Ok(_) => 200u16
+        .Err(e) => {
+            if e.code == "forbidden" { 403u16 } else { 404u16 }
+        }
+    }
+}

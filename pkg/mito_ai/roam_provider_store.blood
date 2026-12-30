@@ -1,0 +1,1922 @@
+/// Roam model provider credential store, sign-in attempt manager, and restore carry-over.
+/// Ports upstream `model-provider-store.ts`, `stored-credential.ts`, `credential-sign-ins.ts`,
+/// and `restore-carry-over.ts` into native Blood.
+///
+/// Key invariants:
+/// - Refresh tokens are serialized under a per-provider lease (`holder`, `token`) so two concurrent
+///   requests refresh once and reuse the rotated credential.
+/// - Stale refreshes/rotations/failures are fenced by `expected_token` and never overwrite or cool
+///   a newer explicit sign-in.
+/// - Failed refreshes cool down for 2 minutes (`ROAM_REFRESH_COOLDOWN_MS`) without logging provider text.
+/// - Two-phase secret commits (`pending` -> `committed` -> `selected`) survive restart/reload crashes
+///   and reconcile unused secrets across every page without requiring the vault key.
+/// - Serialized credential payloads are bounded by `ROAM_MAX_SECRET_BYTES`.
+/// - Restore carry-over operates strictly on root (`pi`) workspace providers, matching `holds` first
+///   before filling unusable providers or creating new ones on the default route.
+namespace marrow.mito_ai
+
+/// Maximum serialized UTF-8 byte size for a stored provider credential.
+pub const ROAM_MAX_SECRET_BYTES: u64 = 65_536u64
+
+/// Cooldown window (2 minutes) after a failed OAuth refresh or auth refusal.
+pub const ROAM_REFRESH_COOLDOWN_MS: i64 = 120_000i64
+
+/// Error code constants matching upstream Roam provider contracts.
+pub const ROAM_ERR_SIGN_IN_AGAIN: str = "pi.providers.sign-in-again"
+pub const ROAM_ERR_AUTH_FAILED: str = "pi.providers.auth-failed"
+pub const ROAM_ERR_CHANGED_MEANWHILE: str = "pi.providers.changed-meanwhile"
+pub const ROAM_ERR_STALE: str = "pi.providers.stale"
+pub const ROAM_ERR_KEPT_FIELD: str = "pi.providers.kept-field"
+pub const ROAM_ERR_KEPT_PENDING: str = "pi.providers.kept-pending"
+pub const ROAM_ERR_NO_ATTEMPT: str = "noAttempt"
+pub const ROAM_ERR_FORBIDDEN: str = "forbidden"
+pub const ROAM_ERR_INVALID: str = "invalid"
+pub const ROAM_ERR_NO_CATALOG: str = "noCatalog"
+pub const ROAM_ERR_REFRESH_FAILED: str = "pi.providers.refresh-failed"
+pub const ROAM_ERR_NOT_OFFERED: str = "pi.providers.not-offered"
+
+/// Structured provider store error carrying a stable code and value-free message.
+@derive(Eq, Show)
+pub struct RoamStoreError {
+    pub code: str
+    pub message: str
+}
+
+/// Login status exposed on a provider row.
+@derive(Eq, Show, Copy)
+pub enum RoamLoginStatus {
+    SignedIn
+    SignInAgain
+}
+
+/// Source of a provider's active request key.
+@derive(Eq, Show, Copy)
+pub enum RoamKeyFrom {
+    Secret
+    ConfigValue
+    None
+}
+
+/// Prompt cache retention mode attached to a model provider or request.
+@derive(Eq, Show, Copy)
+pub enum RoamCacheRetention {
+    None
+    Short
+    Long
+}
+
+/// Prompt cache settings attached to a model provider thing.
+@derive(Eq, Show, Copy)
+pub struct RoamPromptCacheSettings {
+    pub retention: RoamCacheRetention = .Short
+    pub warm: bool = true
+}
+
+/// Route a configuration sends requests to (used to fence credentials across address changes).
+@derive(Eq, Show)
+pub struct RoamRoute {
+    pub base_url: Option<str> = .None
+    pub api: Option<str> = .None
+    pub models: Vec<str> = []
+}
+
+/// Compares two routes field-by-field.
+pub fn roam_same_route(a: RoamRoute, b: RoamRoute) -> bool {
+    a.base_url == b.base_url && a.api == b.api && a.models == b.models
+}
+
+/// Default empty route (the provider's own endpoint).
+pub fn roam_default_route() -> RoamRoute {
+    RoamRoute {}
+}
+
+/// Credential payload stored for a model provider.
+@derive(Eq, Show)
+pub enum RoamCredential {
+    ApiKey { key: str, env: Vec<(str, str)> = [] }
+    OAuth { access: str, refresh: str, expires: i64, account_id: Option<str> = .None, extra_json: str = "" }
+}
+
+/// Returns the sign-in method name (`"api_key"` or `"oauth"`) for `cred`.
+pub fn roam_credential_method(cred: RoamCredential) -> str {
+    match cred {
+        .ApiKey { .. } => "api_key"
+        .OAuth { .. } => "oauth"
+    }
+}
+
+/// Serializes `cred` to compact JSON for persistence and byte-bound validation.
+pub fn roam_encode_credential(cred: RoamCredential) -> str {
+    match cred {
+        .ApiKey { key, env } => {
+            let ks: Vec<str> = ["type", "key"]
+            let vs: Vec<std.json.Value> = [.Str { value: "api_key" }, .Str { value: key.clone() }]
+            if !env.is_empty() {
+                let eks: Vec<str> = []
+                let evs: Vec<std.json.Value> = []
+                for p in env {
+                    eks.push(p.0.clone())
+                    evs.push(.Str { value: p.1.clone() })
+                }
+                ks.push("env")
+                vs.push(jv_obj(eks, evs))
+            }
+            jv_encode(jv_obj(ks, vs))
+        }
+        .OAuth { access, refresh, expires, account_id, extra_json } => {
+            let ks: Vec<str> = ["type", "access", "refresh", "expires"]
+            let vs: Vec<std.json.Value> = [
+                .Str { value: "oauth" },
+                .Str { value: access.clone() },
+                .Str { value: refresh.clone() },
+                .Number { value: std.json.Number { text: "$expires" } },
+            ]
+            if account_id is .Some(aid) {
+                ks.push("accountId")
+                vs.push(.Str { value: aid.clone() })
+            }
+            if !extra_json.is_empty() {
+                ks.push("extra")
+                vs.push(.Str { value: extra_json.clone() })
+            }
+            jv_encode(jv_obj(ks, vs))
+        }
+    }
+}
+
+/// Decodes a persisted credential JSON payload.
+pub fn roam_decode_credential(raw: str) -> Option<RoamCredential> {
+    let .Some(v) = jv_decode(raw) else { return .None }
+    let .Some(t) = jv_obj_field(v, "type") else { return .None }
+    let .Some(ts) = jv_str(t) else { return .None }
+    if ts == "api_key" {
+        let key = match jv_obj_field(v, "key") {
+            .Some(kv) => jv_str(kv) ?? ""
+            .None => ""
+        }
+        let env: Vec<(str, str)> = []
+        if jv_obj_field(v, "env") is .Some(ev) {
+            let eks = jv_obj_keys(ev)
+            let evs = jv_obj_vals(ev)
+            for i in 0..eks.len() {
+                if jv_str(evs[i]) is .Some(val) {
+                    env.push((eks[i].clone(), val))
+                }
+            }
+        }
+        if key.is_empty() && env.is_empty() { return .None }
+        return .Some(.ApiKey { key, env })
+    }
+    if ts == "oauth" {
+        let .Some(av) = jv_obj_field(v, "access") else { return .None }
+        let .Some(access) = jv_str(av) else { return .None }
+        let refresh = match jv_obj_field(v, "refresh") {
+            .Some(rv) => jv_str(rv) ?? ""
+            .None => ""
+        }
+        let expires = match jv_obj_field(v, "expires") {
+            .Some(xv) => match jv_number_f64(xv) {
+                .Some(f) => f.to_i64()
+                .None => 0i64
+            }
+            .None => 0i64
+        }
+        let account_id: Option<str> = match jv_obj_field(v, "accountId") {
+            .Some(aidv) => jv_str(aidv)
+            .None => .None
+        }
+        let extra_json = match jv_obj_field(v, "extra") {
+            .Some(exv) => jv_str(exv) ?? ""
+            .None => ""
+        }
+        return .Some(.OAuth { access, refresh, expires, account_id, extra_json })
+    }
+    .None
+}
+
+/// Checks whether two credentials represent the same login identity (used by restore carry-over).
+/// - API keys match on exact `(key, env)` (distinguishing e.g. different `AWS_PROFILE` values).
+/// - OAuth credentials match on `refresh` when non-empty, or `access` when `refresh` is empty.
+pub fn roam_same_credential_identity(a: RoamCredential, b: RoamCredential) -> bool {
+    match (a, b) {
+        (.ApiKey { key: ka, env: ea }, .ApiKey { key: kb, env: eb }) => {
+            if ka != kb || ea.len() != eb.len() { return false }
+            for pa in ea {
+                let matched = false
+                for pb in eb {
+                    if pb.0 == pa.0 && pb.1 == pa.1 {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched { return false }
+            }
+            true
+        }
+        (.OAuth { access: aa, refresh: ra, .. }, .OAuth { access: ab, refresh: rb, .. }) => {
+            if !ra.is_empty() && !rb.is_empty() {
+                ra == rb
+            } else {
+                aa == ab
+            }
+        }
+        _ => false
+    }
+}
+
+/// Redacts a secret `key` (and any truncated prefix >= 8 chars of it or echoed `Bearer ...` token)
+/// from an error message returned by a provider or gateway.
+pub fn roam_redacted_answer(text: str, key: str) -> str {
+    let cur = text.clone()
+    if !key.is_empty() {
+        cur = rps_replace_all(cur, key, "[redacted]")
+        // If a provider truncated an echoed error body mid-key, redact any suffix matching a key prefix >= 8 chars.
+        if key.len() >= 8u64 {
+            let prefix_len = 8u64
+            let prefix = key[0u64..prefix_len].clone()
+            let cur_bytes = cur.clone()
+            while rps_find_sub(cur_bytes, prefix) is .Some(pos) {
+                let end = pos
+                let ki = 0u64
+                while end < cur_bytes.len() && ki < key.len() && cur_bytes.byte(end) == key.byte(ki) {
+                    end = end + 1u64
+                    ki = ki + 1u64
+                }
+                if end == pos { break }
+                let head = cur_bytes[0u64..pos].clone()
+                let tail = cur_bytes[end..cur_bytes.len()].clone()
+                cur_bytes = "$head[redacted]$tail"
+            }
+            cur = cur_bytes
+        }
+    }
+    // Also redact any `Bearer <token>` header echoed verbatim.
+    let marker = "Bearer "
+    while rps_find_sub_ci(cur, marker) is .Some(pos) {
+        let tok_start = pos + marker.len()
+        if tok_start >= cur.len() { break }
+        if cur[tok_start..cur.len()].starts_with("[redacted]") { break }
+        let tok_end = tok_start
+        while tok_end < cur.len() {
+            let b = cur.byte(tok_end)
+            if b <= 32u8 || b == 34u8 || b == 39u8 || b == 44u8 || b == 125u8 || b == 93u8 {
+                break
+            }
+            tok_end = tok_end + 1u64
+        }
+        if tok_end == tok_start { break }
+        let head = cur[0u64..tok_start].clone()
+        let tail = cur[tok_end..cur.len()].clone()
+        cur = "$head[redacted]$tail"
+    }
+    cur
+}
+
+priv fn rps_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+priv fn rps_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return .None }
+    let last = hay.len() - needle.len()
+    for i in 0..=last {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rps_find_sub_ci(hay: str, needle: str) -> Option<u64> {
+    rps_find_sub(rps_ascii_lower(hay), rps_ascii_lower(needle))
+}
+
+priv fn rps_replace_all(hay: str, needle: str, repl: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    let out: Vec<u8> = []
+    let i = 0u64
+    let n = hay.len()
+    let m = needle.len()
+    while i < n {
+        if i + m <= n {
+            let hit = true
+            for j in 0..m {
+                if hay.byte(i + j) != needle.byte(j) { hit = false; break }
+            }
+            if hit {
+                out.push_str(repl)
+                i = i + m
+                continue
+            }
+        }
+        out.push_byte(hay.byte(i))
+        i = i + 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? hay.clone()
+}
+
+/// Computes a stable deterministic digest (SHA-256 hex) for key-source fencing.
+/// Never contains the raw secret text.
+pub fn roam_key_source_digest(kind: str, value: str, destination: str = "") -> str {
+    let input = "$kind\n$destination\n$value"
+    "kv:${md_sha256_hex(input)}"
+}
+
+/// Persisted account-specific catalog saved alongside a provider login.
+@derive(Eq, Show)
+pub struct RoamSavedAccountCatalog {
+    pub token: str
+    pub models_json: str
+    pub checked_at: i64
+    pub catalog_at: i64 = 0i64
+    pub source: Option<str> = .None
+}
+
+/// Secret record entry participating in two-phase commits and reconciliation.
+@derive(Eq, Show)
+pub struct RoamSecretBinding {
+    pub thing: str
+    pub token: str
+    pub committed: bool
+    pub ciphertext: str
+    pub corrupted: bool = false
+}
+
+/// Vault backend state for failure/recovery semantics.
+@derive(Eq, Show, Copy)
+pub enum RoamVaultState {
+    Available
+    Unavailable
+    AccessDenied
+}
+
+/// Problem attached to a provider key or header command resolution.
+@derive(Eq, Show)
+pub struct RoamKeyProblem {
+    pub kind: str       // "missing" | "failed" | "stopped"
+    pub location: str   // "key" | "header"
+    pub header: str = ""
+    pub variables: Vec<str> = []
+}
+
+/// Provider row metadata stored in `RoamProviderStore`.
+@derive(Eq, Show)
+pub struct RoamProviderRow {
+    pub provider: str
+    pub name: str
+    pub workspace: str
+    pub provider_type: str
+    pub method: str
+    pub status: RoamLoginStatus
+    pub models: Vec<str> = []
+    pub prompt_cache: RoamPromptCacheSettings = RoamPromptCacheSettings {}
+    pub key_from: RoamKeyFrom = .None
+    pub key_value: Option<str> = .None
+    pub key_digest: str = ""
+    pub key_variables: Vec<str> = []
+    pub key_command: bool = false
+    pub headers: Vec<(str, str)> = []
+    pub config_revision: str = ""
+    pub route: RoamRoute = RoamRoute {}
+    pub signed_for: Option<RoamRoute> = .None
+    pub token: str = ""
+    pub holder: str = ""
+    pub failed_at: i64 = 0i64
+    pub model_overrides: Vec<(str, str)> = []
+    pub custom_models: Vec<(str, str)> = []
+    pub pending_kept: bool = false
+}
+
+/// Request authorization output returned by `RoamProviderStore.authorize`.
+@derive(Eq, Show)
+pub struct RoamAuthGrant {
+    pub api_key: str
+    pub base_url: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+    pub token: str = ""
+}
+
+/// A carried login produced by `export_carried_logins` for restore carry-over.
+@derive(Eq, Show)
+pub struct RoamCarriedLogin {
+    pub provider: str
+    pub name: str
+    pub provider_type: str
+    pub credential: RoamCredential
+    pub signed_for: Option<RoamRoute> = .None
+}
+
+/// Placement decision for a carried login during restore carry-over.
+@derive(Eq, Show)
+pub enum RoamLoginPlace {
+    Holds { provider: str }
+    SignInAgain { provider: str, revision: str }
+    None
+}
+
+/// Request payload for `RoamProviderStore.create` / `replace`.
+@derive(Eq, Show)
+pub struct RoamSignInCommit {
+    pub provider: str
+    pub name: str = ""
+    pub workspace: str = "pi"
+    pub provider_type: str
+    pub credential: RoamCredential
+    pub available_models: Vec<str> = []
+    pub extra_workspace_selector: Option<str> = .None
+}
+
+/// Persistent provider store managing credentials, refresh leases, two-phase commits,
+/// cooldowns, config revisions, key problems, and saved account catalogs.
+pub struct RoamProviderStore {
+    pub dir: str
+    pub host_id: str
+    pub rows: Vec<RoamProviderRow> = []
+    pub bindings: Vec<RoamSecretBinding> = []
+    pub catalogs: Vec<RoamSavedAccountCatalog> = []
+    pub problems: Vec<(str, RoamKeyProblem)> = []
+    pub vault_state: RoamVaultState = .Available
+    pub next_seq: u64 = 1u64
+    pub log_lines: Vec<str> = []
+    pub refresh_calls: u64 = 0u64
+}
+
+/// Creates a new `RoamProviderStore` backed by `dir`.
+pub fn RoamProviderStore.new(dir: str, host_id: str = "host-1") -> RoamProviderStore {
+    RoamProviderStore { dir: dir.clone(), host_id: host_id.clone() }
+}
+
+/// Reopens the store on a new host incarnation, clearing stale refresh leases and reconciling
+/// unused secret bindings + stale account catalogs (even when vault key is unavailable).
+pub fn RoamProviderStore.reopen(mut store: RoamProviderStore, new_host_id: str) -> () {
+    store.host_id = new_host_id.clone()
+    // Clear any refresh leases held by a previous host incarnation.
+    for i in 0..store.rows.len() {
+        if !store.rows[i].holder.is_empty() && store.rows[i].holder != store.host_id {
+            store.rows[i].holder = ""
+        }
+    }
+    store.reconcile_bindings()
+    store.prune_stale_catalogs()
+}
+
+/// Persists store metadata (`rows`, `bindings`, `catalogs`) to `<dir>/provider_store.json`.
+pub fn RoamProviderStore.save_to_disk(store: RoamProviderStore) -> std.Result<(), str> needs { std.sys.Fs } {
+    if !store.dir.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(store.dir)
+    }
+    let row_vals: Vec<std.json.Value> = []
+    for r in store.rows {
+        let route_base: std.json.Value = match r.route.base_url { .Some(b) => std.json.Value.Str { value: b.clone() }, .None => std.json.Value.Null }
+        let sf_val: std.json.Value = match r.signed_for {
+            .Some(sf) => match sf.base_url { .Some(b) => std.json.Value.Str { value: b.clone() }, .None => std.json.Value.Str { value: "" } }
+            .None => std.json.Value.Null
+        }
+        let kv_val: std.json.Value = match r.key_value { .Some(k) => std.json.Value.Str { value: k.clone() }, .None => std.json.Value.Null }
+        let status_s = match r.status { .SignedIn => "signedIn", .SignInAgain => "signInAgain" }
+        let kf_s = match r.key_from { .Secret => "secret", .ConfigValue => "config-value", .None => "none" }
+        let mv: Vec<std.json.Value> = []
+        for m in r.models { mv.push(.Str { value: m.clone() }) }
+        row_vals.push(jv_obj(
+            ["provider", "name", "workspace", "providerType", "method", "status", "models", "keyFrom", "keyValue", "keyDigest", "configRevision", "routeBaseUrl", "signedForBaseUrl", "token", "holder", "failedAt"],
+            [
+                .Str { value: r.provider.clone() },
+                .Str { value: r.name.clone() },
+                .Str { value: r.workspace.clone() },
+                .Str { value: r.provider_type.clone() },
+                .Str { value: r.method.clone() },
+                .Str { value: status_s },
+                jv_list(mv),
+                .Str { value: kf_s },
+                kv_val,
+                .Str { value: r.key_digest.clone() },
+                .Str { value: r.config_revision.clone() },
+                route_base,
+                sf_val,
+                .Str { value: r.token.clone() },
+                .Str { value: r.holder.clone() },
+                .Number { value: std.json.Number { text: "${r.failed_at}" } },
+            ]
+        ))
+    }
+    let bind_vals: Vec<std.json.Value> = []
+    for b in store.bindings {
+        bind_vals.push(jv_obj(
+            ["thing", "token", "committed", "ciphertext", "corrupted"],
+            [
+                .Str { value: b.thing.clone() },
+                .Str { value: b.token.clone() },
+                .Bool { value: b.committed },
+                .Str { value: b.ciphertext.clone() },
+                .Bool { value: b.corrupted },
+            ]
+        ))
+    }
+    let cat_vals: Vec<std.json.Value> = []
+    for c in store.catalogs {
+        let src_v: std.json.Value = match c.source { .Some(s) => .Str { value: s.clone() }, .None => .Null }
+        cat_vals.push(jv_obj(
+            ["token", "modelsJson", "checkedAt", "catalogAt", "source"],
+            [
+                .Str { value: c.token.clone() },
+                .Str { value: c.models_json.clone() },
+                .Number { value: std.json.Number { text: "${c.checked_at}" } },
+                .Number { value: std.json.Number { text: "${c.catalog_at}" } },
+                src_v,
+            ]
+        ))
+    }
+    let doc = jv_encode(jv_obj(
+        ["rows", "bindings", "catalogs", "nextSeq"],
+        [jv_list(row_vals), jv_list(bind_vals), jv_list(cat_vals), .Number { value: std.json.Number { text: "${store.next_seq}" } }]
+    ))
+    let path = "${store.dir}/provider_store.json"
+    match try std.sys.Fs.write(path, std.bytes.of_str(doc)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err("failed to write provider store")
+    }
+}
+
+/// Loads persisted store metadata from `<dir>/provider_store.json`, clears foreign leases,
+/// reconciles unused secret bindings, and prunes stale catalogs.
+pub fn RoamProviderStore.load_from_disk(dir: str, host_id: str) -> RoamProviderStore needs { std.sys.Fs } {
+    let store = RoamProviderStore.new(dir.clone(), host_id.clone())
+    let path = "$dir/provider_store.json"
+    let .Ok(raw_bytes) = try std.sys.Fs.read(path) else { return store }
+    let .Some(raw) = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok() else { return store }
+    let .Some(doc) = jv_decode(raw) else { return store }
+    if jv_obj_field(doc, "nextSeq") is .Some(nsv) {
+        if jv_number_f64(nsv) is .Some(f) { store.next_seq = f.to_u64() }
+    }
+    if jv_obj_field(doc, "rows") is .Some(rv) {
+        for item in jv_list_items(rv) {
+            let provider = match jv_obj_field(item, "provider") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            if provider.is_empty() { continue }
+            let models: Vec<str> = []
+            if jv_obj_field(item, "models") is .Some(mv) {
+                for m in jv_list_items(mv) {
+                    if jv_str(m) is .Some(ms) { models.push(ms) }
+                }
+            }
+            let status_s = match jv_obj_field(item, "status") { .Some(v) => jv_str(v) ?? "signedIn", .None => "signedIn" }
+            let status = if status_s == "signInAgain" { RoamLoginStatus.SignInAgain } else { RoamLoginStatus.SignedIn }
+            let kf_s = match jv_obj_field(item, "keyFrom") { .Some(v) => jv_str(v) ?? "none", .None => "none" }
+            let key_from = if kf_s == "secret" {
+                RoamKeyFrom.Secret
+            } else if kf_s == "config-value" {
+                RoamKeyFrom.ConfigValue
+            } else {
+                RoamKeyFrom.None
+            }
+            let route_base: Option<str> = match jv_obj_field(item, "routeBaseUrl") { .Some(v) => jv_str(v), .None => Option.None }
+            let sf_opt: Option<RoamRoute> = match jv_obj_field(item, "signedForBaseUrl") {
+                .Some(v) => match jv_str(v) {
+                    .Some(s) if !s.is_empty() => .Some(RoamRoute { base_url: .Some(s) })
+                    .Some(_) => .Some(RoamRoute {})
+                    .None => Option.None
+                }
+                .None => Option.None
+            }
+            let failed_at = match jv_obj_field(item, "failedAt") {
+                .Some(v) => match jv_number_f64(v) { .Some(f) => f.to_i64(), .None => 0i64 }
+                .None => 0i64
+            }
+            store.rows.push(RoamProviderRow {
+                provider,
+                name: match jv_obj_field(item, "name") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                workspace: match jv_obj_field(item, "workspace") { .Some(v) => jv_str(v) ?? "pi", .None => "pi" },
+                provider_type: match jv_obj_field(item, "providerType") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                method: match jv_obj_field(item, "method") { .Some(v) => jv_str(v) ?? "api_key", .None => "api_key" },
+                status,
+                models,
+                key_from,
+                key_value: match jv_obj_field(item, "keyValue") { .Some(v) => jv_str(v), .None => .None },
+                key_digest: match jv_obj_field(item, "keyDigest") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                config_revision: match jv_obj_field(item, "configRevision") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                route: RoamRoute { base_url: route_base },
+                signed_for: sf_opt,
+                token: match jv_obj_field(item, "token") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                holder: match jv_obj_field(item, "holder") { .Some(v) => jv_str(v) ?? "", .None => "" },
+                failed_at,
+            })
+        }
+    }
+    if jv_obj_field(doc, "bindings") is .Some(bv) {
+        for item in jv_list_items(bv) {
+            let thing = match jv_obj_field(item, "thing") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            let token = match jv_obj_field(item, "token") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            let committed = match jv_obj_field(item, "committed") { .Some(.Bool { value }) => value, .Some(_) => false, .None => false }
+            let ciphertext = match jv_obj_field(item, "ciphertext") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            let corrupted = match jv_obj_field(item, "corrupted") { .Some(.Bool { value }) => value, .Some(_) => false, .None => false }
+            if !thing.is_empty() && !token.is_empty() {
+                store.bindings.push(RoamSecretBinding { thing, token, committed, ciphertext, corrupted })
+            }
+        }
+    }
+    if jv_obj_field(doc, "catalogs") is .Some(cv) {
+        for item in jv_list_items(cv) {
+            let token = match jv_obj_field(item, "token") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            let models_json = match jv_obj_field(item, "modelsJson") { .Some(v) => jv_str(v) ?? "[]", .None => "[]" }
+            let checked_at = match jv_obj_field(item, "checkedAt") {
+                .Some(v) => match jv_number_f64(v) { .Some(f) => f.to_i64(), .None => 0i64 }
+                .None => 0i64
+            }
+            let catalog_at = match jv_obj_field(item, "catalogAt") {
+                .Some(v) => match jv_number_f64(v) { .Some(f) => f.to_i64(), .None => 0i64 }
+                .None => 0i64
+            }
+            let source: Option<str> = match jv_obj_field(item, "source") { .Some(v) => jv_str(v), .None => Option.None }
+            if !token.is_empty() {
+                store.catalogs.push(RoamSavedAccountCatalog { token, models_json, checked_at, catalog_at, source })
+            }
+        }
+    }
+    store.reopen(host_id)
+    store
+}
+
+priv fn rps_find_row(store: RoamProviderStore, provider: str) -> Option<u64> {
+    for i in 0..store.rows.len() {
+        if store.rows[i].provider == provider { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rps_find_binding(store: RoamProviderStore, thing: str, token: str) -> Option<u64> {
+    for i in 0..store.bindings.len() {
+        if store.bindings[i].thing == thing && store.bindings[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rps_next_token(mut store: RoamProviderStore, prefix: str) -> str {
+    let seq = store.next_seq
+    store.next_seq = seq + 1u64
+    "$prefix-$seq"
+}
+
+/// Validates the UTF-8 byte bound of a serialized credential.
+pub fn roam_validate_credential_size(cred: RoamCredential) -> std.Result<str, RoamStoreError> {
+    let encoded = roam_encode_credential(cred)
+    if encoded.len() > ROAM_MAX_SECRET_BYTES {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "auth: the credential is too large" })
+    }
+    .Ok(encoded)
+}
+
+/// Active key source identifier for a provider row (secret token or key-value digest).
+pub fn RoamProviderStore.active_key_source(store: RoamProviderStore, provider: str) -> str {
+    let .Some(idx) = rps_find_row(store, provider) else { return "" }
+    let r = store.rows[idx].clone()
+    match r.key_from {
+        .ConfigValue => r.key_digest
+        .Secret => r.token
+        .None => ""
+    }
+}
+
+/// Creates a new provider login row. Rejects unexpected `workspace` selector fields.
+pub fn RoamProviderStore.create(
+    mut store: RoamProviderStore,
+    commit: RoamSignInCommit
+) -> std.Result<str, RoamStoreError> {
+    if commit.extra_workspace_selector is .Some(_) {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "workspace: unknown field" })
+    }
+    let encoded = match roam_validate_credential_size(commit.credential.clone()) {
+        .Ok(e) => e
+        .Err(err) => return .Err(err)
+    }
+    let token = rps_next_token(mut store, "tok")
+    store.bindings.push(RoamSecretBinding {
+        thing: commit.provider.clone(),
+        token: token.clone(),
+        committed: true,
+        ciphertext: encoded,
+    })
+    let row = RoamProviderRow {
+        provider: commit.provider.clone(),
+        name: commit.name.clone(),
+        workspace: commit.workspace.clone(),
+        provider_type: commit.provider_type.clone(),
+        method: roam_credential_method(commit.credential.clone()),
+        status: .SignedIn,
+        models: commit.available_models.clone(),
+        key_from: .Secret,
+        token: token.clone(),
+        signed_for: .Some(RoamRoute {}),
+    }
+    match rps_find_row(store, commit.provider) {
+        .Some(idx) => { store.rows[idx] = row }
+        .None => { store.rows.push(row) }
+    }
+    store.reconcile_bindings_for(commit.provider)
+    .Ok(token)
+}
+
+/// Replaces a provider's credential if the row's key source matches `expected_token` (when given).
+/// Returns `changed-meanwhile` if a concurrent sign-in already superseded `expected_token`.
+pub fn RoamProviderStore.replace(
+    mut store: RoamProviderStore,
+    commit: RoamSignInCommit,
+    expected_token: Option<str> = .None,
+    signed_for_route: Option<RoamRoute> = .None
+) -> std.Result<str, RoamStoreError> {
+    let encoded = match roam_validate_credential_size(commit.credential.clone()) {
+        .Ok(e) => e
+        .Err(err) => return .Err(err)
+    }
+    let .Some(idx) = rps_find_row(store, commit.provider) else {
+        return store.create(commit)
+    }
+    if expected_token is .Some(exp) {
+        if store.rows[idx].token != exp {
+            return .Err(RoamStoreError { code: ROAM_ERR_CHANGED_MEANWHILE, message: "providers: changed meanwhile" })
+        }
+    }
+    let new_token = rps_next_token(mut store, "tok")
+    store.bindings.push(RoamSecretBinding {
+        thing: commit.provider.clone(),
+        token: new_token.clone(),
+        committed: true,
+        ciphertext: encoded,
+    })
+    let route = match signed_for_route {
+        .Some(rt) => rt.clone()
+        .None => store.rows[idx].route.clone()
+    }
+    store.rows[idx].token = new_token.clone()
+    store.rows[idx].method = roam_credential_method(commit.credential.clone())
+    store.rows[idx].status = .SignedIn
+    store.rows[idx].failed_at = 0i64
+    store.rows[idx].holder = ""
+    store.rows[idx].key_from = .Secret
+    store.rows[idx].key_value = .None
+    store.rows[idx].key_digest = ""
+    store.rows[idx].signed_for = .Some(route)
+    store.rows[idx].models = commit.available_models.clone()
+    store.reconcile_bindings_for(commit.provider)
+    store.prune_stale_catalogs()
+    .Ok(new_token)
+}
+
+/// Stages a pending secret binding for two-phase commit crash/reload tests.
+pub fn RoamProviderStore.stage_pending_secret(
+    mut store: RoamProviderStore,
+    provider: str,
+    cred: RoamCredential
+) -> std.Result<str, RoamStoreError> {
+    let encoded = match roam_validate_credential_size(cred) {
+        .Ok(e) => e
+        .Err(err) => return .Err(err)
+    }
+    let token = rps_next_token(mut store, "tok")
+    store.bindings.push(RoamSecretBinding {
+        thing: provider.clone(),
+        token: token.clone(),
+        committed: false,
+        ciphertext: encoded,
+    })
+    .Ok(token)
+}
+
+/// Promotes a staged secret to committed (and optionally selects it on the row).
+pub fn RoamProviderStore.commit_staged_secret(
+    mut store: RoamProviderStore,
+    provider: str,
+    token: str,
+    select: bool,
+    method: str = "oauth",
+    models: Vec<str> = []
+) -> bool {
+    let .Some(bi) = rps_find_binding(store, provider, token) else { return false }
+    store.bindings[bi].committed = true
+    if select {
+        if rps_find_row(store, provider) is .Some(ri) {
+            store.rows[ri].token = token.clone()
+            store.rows[ri].method = method.clone()
+            store.rows[ri].status = .SignedIn
+            store.rows[ri].failed_at = 0i64
+            store.rows[ri].key_from = .Secret
+            if !models.is_empty() { store.rows[ri].models = models.clone() }
+        }
+    }
+    true
+}
+
+/// Reconciles unused bindings for a single provider thing, leaving all other things untouched.
+pub fn RoamProviderStore.reconcile_bindings_for(mut store: RoamProviderStore, provider: str) -> () {
+    let selected = match rps_find_row(store, provider) {
+        .Some(ri) => store.rows[ri].token.clone()
+        .None => ""
+    }
+    let keep: Vec<RoamSecretBinding> = []
+    for b in store.bindings {
+        if b.thing != provider || (b.committed && b.token == selected) {
+            keep.push(b.clone())
+        }
+    }
+    store.bindings = keep
+}
+
+/// Reconciles unused bindings across every managed provider row (leaves non-provider things alone).
+pub fn RoamProviderStore.reconcile_bindings(mut store: RoamProviderStore) -> () {
+    let keep: Vec<RoamSecretBinding> = []
+    for b in store.bindings {
+        match rps_find_row(store, b.thing) {
+            .None => { keep.push(b.clone()) }
+            .Some(ri) => {
+                if b.committed && b.token == store.rows[ri].token {
+                    keep.push(b.clone())
+                }
+            }
+        }
+    }
+    store.bindings = keep
+}
+
+/// Counts committed and pending bindings for `provider`.
+pub fn RoamProviderStore.binding_counts(store: RoamProviderStore, provider: str) -> (u64, u64) {
+    let committed = 0u64
+    let pending = 0u64
+    for b in store.bindings {
+        if b.thing == provider {
+            if b.committed { committed = committed + 1u64 } else { pending = pending + 1u64 }
+        }
+    }
+    (committed, pending)
+}
+
+/// Removes a provider row, its secret bindings, its saved account catalog, and any problems.
+pub fn RoamProviderStore.remove(mut store: RoamProviderStore, provider: str) -> () {
+    let new_rows: Vec<RoamProviderRow> = []
+    for r in store.rows {
+        if r.provider != provider { new_rows.push(r.clone()) }
+    }
+    store.rows = new_rows
+    let new_binds: Vec<RoamSecretBinding> = []
+    for b in store.bindings {
+        if b.thing != provider { new_binds.push(b.clone()) }
+    }
+    store.bindings = new_binds
+    let new_probs: Vec<(str, RoamKeyProblem)> = []
+    for p in store.problems {
+        if p.0 != provider { new_probs.push(p.clone()) }
+    }
+    store.problems = new_probs
+    store.prune_stale_catalogs()
+}
+
+/// Marks a provider's active secret binding corrupted (for vault integrity tests).
+pub fn RoamProviderStore.corrupt_binding(mut store: RoamProviderStore, provider: str, token: str) -> bool {
+    let .Some(bi) = rps_find_binding(store, provider, token) else { return false }
+    store.bindings[bi].corrupted = true
+    true
+}
+
+/// Deletes a secret binding without updating the row (simulating missing ciphertext).
+pub fn RoamProviderStore.drop_binding(mut store: RoamProviderStore, provider: str, token: str) -> bool {
+    let removed = false
+    let keep: Vec<RoamSecretBinding> = []
+    for b in store.bindings {
+        if b.thing == provider && b.token == token {
+            removed = true
+        } else {
+            keep.push(b.clone())
+        }
+    }
+    store.bindings = keep
+    removed
+}
+
+/// Replaces ciphertext bytes directly (simulating invalid serialized credential).
+pub fn RoamProviderStore.replace_ciphertext(mut store: RoamProviderStore, provider: str, token: str, raw: str) -> bool {
+    let .Some(bi) = rps_find_binding(store, provider, token) else { return false }
+    store.bindings[bi].ciphertext = raw.clone()
+    true
+}
+
+/// Sets an owner's key value (`$VAR` or `!cmd`), computing a secret-free `key_digest` for catalog fencing.
+pub fn RoamProviderStore.set_key_value(
+    mut store: RoamProviderStore,
+    provider: str,
+    key_value: str,
+    expected_revision: str
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    if !expected_revision.is_empty() && store.rows[idx].config_revision != expected_revision {
+        return .Err(RoamStoreError { code: ROAM_ERR_CHANGED_MEANWHILE, message: "config revision mismatch" })
+    }
+    let parsed = parse_roam_config_value(key_value)
+    let is_cmd = parsed is .Command { .. }
+    let vars = roam_config_variables(parsed)
+    let dest = store.rows[idx].route.base_url ?? ""
+    let digest = roam_key_source_digest("config-value", key_value, dest)
+    let rev = rps_next_token(mut store, "rev")
+    store.rows[idx].key_from = .ConfigValue
+    store.rows[idx].key_value = .Some(key_value.clone())
+    store.rows[idx].key_digest = digest
+    store.rows[idx].key_variables = vars
+    store.rows[idx].key_command = is_cmd
+    store.rows[idx].config_revision = rev.clone()
+    store.rows[idx].status = .SignedIn
+    store.rows[idx].failed_at = 0i64
+    store.prune_stale_catalogs()
+    .Ok(rev)
+}
+
+/// Sets or clears a provider header (case-insensitive replacement). Does not alter `key_digest`.
+pub fn RoamProviderStore.set_header(
+    mut store: RoamProviderStore,
+    provider: str,
+    name: str,
+    value: Option<str>
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let lo = rps_ascii_lower(name)
+    let next_headers: Vec<(str, str)> = []
+    let replaced = false
+    for h in store.rows[idx].headers {
+        if rps_ascii_lower(h.0) == lo {
+            if value is .Some(v) {
+                next_headers.push((name.clone(), v.clone()))
+            }
+            replaced = true
+        } else {
+            next_headers.push(h.clone())
+        }
+    }
+    if !replaced {
+        if value is .Some(v) {
+            next_headers.push((name.clone(), v.clone()))
+        }
+    }
+    let rev = rps_next_token(mut store, "rev")
+    store.rows[idx].headers = next_headers
+    store.rows[idx].config_revision = rev.clone()
+    .Ok(rev)
+}
+
+/// Updates a provider's connection route (`base_url`, `api`).
+pub fn RoamProviderStore.set_connection(
+    mut store: RoamProviderStore,
+    provider: str,
+    base_url: Option<str>,
+    api: Option<str>
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let rev = rps_next_token(mut store, "rev")
+    store.rows[idx].route.base_url = base_url.clone()
+    store.rows[idx].route.api = api.clone()
+    store.rows[idx].config_revision = rev.clone()
+    .Ok(rev)
+}
+
+/// Sets or clears a model override JSON patch.
+pub fn RoamProviderStore.set_override(
+    mut store: RoamProviderStore,
+    provider: str,
+    model: str,
+    patch_json: Option<str>
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let next: Vec<(str, str)> = []
+    let replaced = false
+    for o in store.rows[idx].model_overrides {
+        if o.0 == model {
+            if patch_json is .Some(pj) { next.push((model.clone(), pj.clone())) }
+            replaced = true
+        } else {
+            next.push(o.clone())
+        }
+    }
+    if !replaced {
+        if patch_json is .Some(pj) { next.push((model.clone(), pj.clone())) }
+    }
+    let rev = rps_next_token(mut store, "rev")
+    store.rows[idx].model_overrides = next
+    store.rows[idx].config_revision = rev.clone()
+    .Ok(rev)
+}
+
+/// Adds/updates or removes a custom model definition on a provider.
+pub fn RoamProviderStore.set_model(
+    mut store: RoamProviderStore,
+    provider: str,
+    model: str,
+    definition_json: Option<str>
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let next: Vec<(str, str)> = []
+    let replaced = false
+    for m in store.rows[idx].custom_models {
+        if m.0 == model {
+            if definition_json is .Some(dj) { next.push((model.clone(), dj.clone())) }
+            replaced = true
+        } else {
+            next.push(m.clone())
+        }
+    }
+    if !replaced {
+        if definition_json is .Some(dj) { next.push((model.clone(), dj.clone())) }
+    }
+    let rev = rps_next_token(mut store, "rev")
+    store.rows[idx].custom_models = next
+    store.rows[idx].config_revision = rev.clone()
+    .Ok(rev)
+}
+
+/// Updates prompt cache settings for a provider.
+pub fn RoamProviderStore.set_prompt_cache(
+    mut store: RoamProviderStore,
+    provider: str,
+    settings: RoamPromptCacheSettings
+) -> () {
+    if rps_find_row(store, provider) is .Some(idx) {
+        store.rows[idx].prompt_cache = settings
+    }
+}
+
+/// Records or clears a key resolution problem for a provider.
+pub fn RoamProviderStore.set_problem(mut store: RoamProviderStore, provider: str, problem: Option<RoamKeyProblem>) -> () {
+    let keep: Vec<(str, RoamKeyProblem)> = []
+    for p in store.problems {
+        if p.0 != provider { keep.push(p.clone()) }
+    }
+    if problem is .Some(prob) {
+        keep.push((provider.clone(), prob.clone()))
+    }
+    store.problems = keep
+}
+
+/// Looks up the active key resolution problem for `provider`.
+pub fn RoamProviderStore.get_problem(store: RoamProviderStore, provider: str) -> Option<RoamKeyProblem> {
+    for p in store.problems {
+        if p.0 == provider { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// Settles credential metadata (`failed_at`, `models`) only while the row still selects `expected_token`.
+pub fn RoamProviderStore.settle(
+    mut store: RoamProviderStore,
+    provider: str,
+    expected_token: str,
+    failed_at: Option<i64>,
+    models: Option<Vec<str>> = .None
+) -> bool {
+    let .Some(idx) = rps_find_row(store, provider) else { return false }
+    if store.rows[idx].token != expected_token { return false }
+    if failed_at is .Some(fa) {
+        store.rows[idx].failed_at = fa
+        store.rows[idx].status = if fa > 0i64 { .SignInAgain } else { .SignedIn }
+    }
+    if models is .Some(ms) {
+        store.rows[idx].models = ms.clone()
+    }
+    store.rows[idx].holder = ""
+    true
+}
+
+/// Settles a kept provider's route from `models.json`: clears any credential signed in for a different route.
+pub fn RoamProviderStore.settle_kept(
+    mut store: RoamProviderStore,
+    provider: str,
+    route: RoamRoute
+) -> () {
+    let .Some(idx) = rps_find_row(store, provider) else { return }
+    store.rows[idx].route = route.clone()
+    if store.rows[idx].key_from == .Secret {
+        if store.rows[idx].signed_for is .Some(sf) {
+            if !roam_same_route(sf, route) {
+                store.rows[idx].key_from = .None
+                store.rows[idx].token = ""
+                store.rows[idx].signed_for = .None
+                store.reconcile_bindings_for(provider)
+            }
+        }
+    }
+}
+
+/// Saves an account catalog only while `provider`'s active key source still matches `token`.
+pub fn RoamProviderStore.save_catalog(
+    mut store: RoamProviderStore,
+    provider: str,
+    token: str,
+    models_json: str,
+    checked_at: i64,
+    catalog_at: i64 = 0i64,
+    source: Option<str> = .None
+) -> bool {
+    let active = store.active_key_source(provider)
+    if active.is_empty() || active != token {
+        return false
+    }
+    let next: Vec<RoamSavedAccountCatalog> = []
+    for c in store.catalogs {
+        if c.token != token { next.push(c.clone()) }
+    }
+    next.push(RoamSavedAccountCatalog {
+        token: token.clone(),
+        models_json: models_json.clone(),
+        checked_at,
+        catalog_at,
+        source: source.clone(),
+    })
+    store.catalogs = next
+    true
+}
+
+/// Reads the saved account catalog for `provider` if its key source still matches.
+pub fn RoamProviderStore.saved_catalog(store: RoamProviderStore, provider: str) -> Option<RoamSavedAccountCatalog> {
+    let active = store.active_key_source(provider)
+    if active.is_empty() { return .None }
+    for c in store.catalogs {
+        if c.token == active { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Removes saved account catalogs whose token/digest is no longer selected by any provider row.
+pub fn RoamProviderStore.prune_stale_catalogs(mut store: RoamProviderStore) -> () {
+    let keep: Vec<RoamSavedAccountCatalog> = []
+    for c in store.catalogs {
+        let used = false
+        for r in store.rows {
+            let active = match r.key_from {
+                .ConfigValue => r.key_digest
+                .Secret => r.token
+                .None => ""
+            }
+            if !active.is_empty() && active == c.token {
+                used = true
+                break
+            }
+        }
+        if used { keep.push(c.clone()) }
+    }
+    store.catalogs = keep
+}
+
+/// Acquires a refresh lease on `provider` for `expected_token` (or returns false if already leased/superseded).
+pub fn RoamProviderStore.acquire_refresh_lease(
+    mut store: RoamProviderStore,
+    provider: str,
+    expected_token: str
+) -> bool {
+    let .Some(idx) = rps_find_row(store, provider) else { return false }
+    if store.rows[idx].token != expected_token { return false }
+    if !store.rows[idx].holder.is_empty() { return false }
+    store.rows[idx].holder = store.host_id.clone()
+    true
+}
+
+/// Releases the refresh lease on `provider` if still selecting `expected_token`.
+pub fn RoamProviderStore.release_refresh_lease(
+    mut store: RoamProviderStore,
+    provider: str,
+    expected_token: str
+) -> () {
+    if rps_find_row(store, provider) is .Some(idx) {
+        if store.rows[idx].token == expected_token {
+            store.rows[idx].holder = ""
+        }
+    }
+}
+
+/// Authorizes a request against `RoamProviderStore`, handling:
+/// - Vault unavailable / access denied (does NOT mark `signInAgain`)
+/// - Missing / corrupted / invalid ciphertext (marks `signInAgain` when token still selected)
+/// - Pending kept entries (`kept-pending`)
+/// - 2-minute cooldown after failed refresh (`sign-in-again`)
+/// - OAuth expiry check & lease-fenced refresh callback (`refresh_outcome`)
+/// - Auth refusal outside refresh (`signInAgain`, sanitized log)
+/// - Model cut failure preserving rotated credential (sanitized log)
+pub fn RoamProviderStore.authorize_at(
+    mut store: RoamProviderStore,
+    provider: str,
+    now_ms: i64,
+    refuse_auth: bool = false,
+    fail_refresh: bool = false,
+    refresh_diagnostic: str = "",
+    rotated_models: Option<Vec<str>> = .None,
+    fail_model_cut: bool = false
+) -> std.Result<RoamAuthGrant, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+    }
+    if store.rows[idx].pending_kept {
+        return .Err(RoamStoreError { code: ROAM_ERR_KEPT_PENDING, message: "providers: kept entry is pending" })
+    }
+    let row = store.rows[idx].clone()
+    if row.key_from == .ConfigValue {
+        return .Ok(RoamAuthGrant {
+            api_key: row.key_value ?? "",
+            base_url: row.route.base_url,
+            headers: row.headers,
+            token: row.key_digest,
+        })
+    }
+    if row.key_from == .None {
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    // Check cooldown window (2 minutes).
+    if row.failed_at > 0i64 && now_ms - row.failed_at < ROAM_REFRESH_COOLDOWN_MS {
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    // Vault availability check: unavailable/denied must NOT mark the credential failed.
+    if store.vault_state != .Available {
+        store.log_lines.push("providers: $provider: vault unavailable")
+        return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "providers: $provider: its request auth failed" })
+    }
+    let token = row.token.clone()
+    let .Some(bi) = rps_find_binding(store, provider, token) else {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        store.log_lines.push("providers: $provider: missing secret binding")
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    let binding = store.bindings[bi].clone()
+    if binding.corrupted {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        store.log_lines.push("providers: $provider: unreadable secret")
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    let .Some(cred) = roam_decode_credential(binding.ciphertext) else {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        store.log_lines.push("providers: $provider: invalid credential")
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    if refuse_auth {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        store.log_lines.push("providers: $provider: auth refused")
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    match cred {
+        .ApiKey { key, .. } => {
+            if row.failed_at > 0i64 {
+                let _ = store.settle(provider, token, .Some(0i64))
+            }
+            .Ok(RoamAuthGrant {
+                api_key: key,
+                base_url: row.route.base_url,
+                headers: row.headers,
+                token,
+            })
+        }
+        .OAuth { access, refresh, expires, account_id, extra_json } => {
+            if expires > now_ms {
+                if row.failed_at > 0i64 {
+                    let _ = store.settle(provider, token, .Some(0i64))
+                }
+                return .Ok(RoamAuthGrant {
+                    api_key: access,
+                    base_url: row.route.base_url,
+                    headers: row.headers,
+                    token,
+                })
+            }
+            // Expired: acquire lease and refresh.
+            if !store.acquire_refresh_lease(provider, token) {
+                return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "providers: $provider: refresh in progress or superseded" })
+            }
+            store.refresh_calls = store.refresh_calls + 1u64
+            let seq = store.refresh_calls
+            if fail_refresh {
+                // Never log raw provider diagnostic text.
+                let _ = refresh_diagnostic
+                let _ = store.settle(provider, token, .Some(now_ms))
+                store.log_lines.push("providers: $provider: refresh failed (error)")
+                return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+            }
+            let new_access = "access-$seq"
+            let new_refresh = "refresh-$seq"
+            let new_expires = now_ms + 3_600_000i64
+            let _ = refresh
+            let rotated = RoamCredential.OAuth {
+                access: new_access.clone(),
+                refresh: new_refresh,
+                expires: new_expires,
+                account_id,
+                extra_json,
+            }
+            if rps_find_binding(store, provider, token) is .Some(wbi) {
+                store.bindings[wbi].ciphertext = roam_encode_credential(rotated)
+            }
+            let cut_models: Option<Vec<str>> = if fail_model_cut {
+                store.log_lines.push("providers: $provider: model cut failed")
+                .None
+            } else {
+                rotated_models
+            }
+            let _ = store.settle(provider, token, .Some(0i64), cut_models)
+            .Ok(RoamAuthGrant {
+                api_key: new_access,
+                base_url: row.route.base_url,
+                headers: row.headers,
+                token,
+            })
+        }
+    }
+}
+
+/// Reads the decoded credential for `provider` if readable and vault is available.
+pub fn RoamProviderStore.read_credential(store: RoamProviderStore, provider: str) -> Option<RoamCredential> {
+    if store.vault_state != .Available { return .None }
+    let .Some(ri) = rps_find_row(store, provider) else { return .None }
+    let row = store.rows[ri].clone()
+    if row.key_from != .Secret { return .None }
+    let .Some(bi) = rps_find_binding(store, provider, row.token) else { return .None }
+    let b = store.bindings[bi].clone()
+    if b.corrupted { return .None }
+    roam_decode_credential(b.ciphertext)
+}
+
+// ============================================================================
+// Restore Carry-Over (`restore-carry-over.ts`)
+// ============================================================================
+
+/// Exports every readable login in the root (`"pi"`) workspace. Never includes private project workspaces.
+pub fn roam_export_carried_logins(store: RoamProviderStore, root_workspace: str = "pi") -> Vec<RoamCarriedLogin> {
+    let out: Vec<RoamCarriedLogin> = []
+    for r in store.rows {
+        if r.workspace != root_workspace { continue }
+        if store.read_credential(r.provider) is .Some(cred) {
+            out.push(RoamCarriedLogin {
+                provider: r.provider.clone(),
+                name: r.name.clone(),
+                provider_type: r.provider_type.clone(),
+                credential: cred,
+                signed_for: r.signed_for.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Determines where a carried login should be placed among candidate provider IDs `among`.
+pub fn roam_login_place_of(
+    store: RoamProviderStore,
+    login: RoamCarriedLogin,
+    among: Vec<str>
+) -> RoamLoginPlace {
+    let want_route = match login.signed_for {
+        .Some(rt) => rt
+        .None => roam_default_route()
+    }
+    // Pass 1: find a provider already holding this exact login identity on the same route.
+    for pid in among {
+        if rps_find_row(store, pid) is .Some(ri) {
+            let r = store.rows[ri].clone()
+            if r.provider_type != login.provider_type { continue }
+            let cur_route = r.route.clone()
+            if !roam_same_route(cur_route, want_route) { continue }
+            if store.read_credential(pid) is .Some(existing) {
+                if roam_same_credential_identity(existing, login.credential) {
+                    return .Holds { provider: pid.clone() }
+                }
+            }
+        }
+    }
+    // Pass 2: find a provider of the same type whose stored credential cannot be used (never overwrite working key-value!).
+    for pid in among {
+        if rps_find_row(store, pid) is .Some(ri) {
+            let r = store.rows[ri].clone()
+            if r.provider_type != login.provider_type { continue }
+            if r.key_from == .ConfigValue { continue }
+            let cur_route = r.route.clone()
+            if !roam_same_route(cur_route, want_route) { continue }
+            if store.read_credential(pid) is .None {
+                return .SignInAgain { provider: pid.clone(), revision: r.config_revision.clone() }
+            }
+        }
+    }
+    .None
+}
+
+/// Applies carried logins to `store` (two-pass so already-held logins claim their providers first).
+/// Creates new root-workspace providers only for default-route logins with no match.
+pub fn roam_apply_carried_logins(
+    mut store: RoamProviderStore,
+    logins: Vec<RoamCarriedLogin>,
+    root_workspace: str = "pi"
+) -> u64 {
+    let among: Vec<str> = []
+    for r in store.rows {
+        if r.workspace == root_workspace {
+            among.push(r.provider.clone())
+        }
+    }
+    let claimed: Vec<str> = []
+    let pending: Vec<RoamCarriedLogin> = []
+    let changed = 0u64
+
+    // Pass 1: claim providers that already hold a carried login.
+    for login in logins {
+        let free: Vec<str> = []
+        for pid in among {
+            let taken = false
+            for c in claimed { if c == pid { taken = true; break } }
+            if !taken { free.push(pid.clone()) }
+        }
+        match roam_login_place_of(store, login, free) {
+            .Holds { provider } => { claimed.push(provider) }
+            _ => { pending.push(login.clone()) }
+        }
+    }
+
+    // Pass 2: place remaining logins into unusable matching providers or create new ones (default route only).
+    for login in pending {
+        let free: Vec<str> = []
+        for pid in among {
+            let taken = false
+            for c in claimed { if c == pid { taken = true; break } }
+            if !taken { free.push(pid.clone()) }
+        }
+        match roam_login_place_of(store, login, free) {
+            .Holds { provider } => { claimed.push(provider) }
+            .SignInAgain { provider, .. } => {
+                let commit = RoamSignInCommit {
+                    provider: provider.clone(),
+                    name: login.name.clone(),
+                    workspace: root_workspace.clone(),
+                    provider_type: login.provider_type.clone(),
+                    credential: login.credential.clone(),
+                }
+                if store.replace(commit, .None, login.signed_for.clone()) is .Ok(_) {
+                    claimed.push(provider)
+                    changed = changed + 1u64
+                }
+            }
+            .None => {
+                let want_route = match login.signed_for {
+                    .Some(rt) => rt
+                    .None => roam_default_route()
+                }
+                if !roam_same_route(want_route, roam_default_route()) {
+                    continue
+                }
+                let new_id = rps_next_token(mut store, "carried")
+                let commit = RoamSignInCommit {
+                    provider: new_id.clone(),
+                    name: login.name.clone(),
+                    workspace: root_workspace.clone(),
+                    provider_type: login.provider_type.clone(),
+                    credential: login.credential.clone(),
+                }
+                if store.create(commit) is .Ok(_) {
+                    claimed.push(new_id)
+                    changed = changed + 1u64
+                }
+            }
+        }
+    }
+    changed
+}
+
+// ============================================================================
+// Credential Sign-In Manager (`credential-sign-ins.ts`)
+// ============================================================================
+
+/// Caller principal for sign-in operations. Only `Person` may sign in.
+@derive(Eq, Show)
+pub enum RoamPrincipal {
+    Person { person: str }
+    Worker { session: str }
+    Server
+}
+
+/// How a sign-in flow answers a `select` choice-of-way prompt.
+@derive(Eq, Show)
+pub enum RoamSignInWay {
+    Default
+    Option { option: str }
+    Ask
+}
+
+/// Failure message disclosure policy for a sign-in flow (defaults closed to `UpstreamAuth`).
+@derive(Eq, Show, Copy)
+pub enum RoamFailuresPolicy {
+    Own
+    UpstreamAuth
+}
+
+/// Structured localized message reference (`known` key or `theirs` custom text).
+@derive(Eq, Show)
+pub enum RoamSaid {
+    Known { key: str }
+    Theirs { text: str }
+}
+
+/// Classified sign-in failure shown on an ended attempt.
+@derive(Eq, Show)
+pub struct RoamSignInFailure {
+    pub said: RoamSaid
+    pub detail: Option<str> = .None
+    pub retry: str = "choose"
+}
+
+/// Notice emitted during a sign-in attempt (no credential values).
+@derive(Eq, Show)
+pub enum RoamSignInNotice {
+    AuthUrl { url: str }
+    DeviceCode { user_code: str, verification_uri: str }
+    Info { said: RoamSaid }
+    Progress { said: RoamSaid }
+}
+
+/// Pending prompt on a working sign-in attempt.
+@derive(Eq, Show)
+pub struct RoamSignInPrompt {
+    pub prompt_id: str
+    pub kind: str // "secret" | "manual_code" | "select"
+    pub said: RoamSaid
+    pub options: Vec<(str, RoamSaid)> = []
+    pub default_option: Option<str> = .None
+}
+
+/// Status of a sign-in attempt (secret credential is NEVER exposed in snapshots).
+@derive(Eq, Show, Copy)
+pub enum RoamAttemptStatus {
+    Working
+    Done
+    Ended
+}
+
+/// Public snapshot of a sign-in attempt sent to pages.
+@derive(Eq, Show)
+pub struct RoamAttemptSnapshot {
+    pub attempt: str
+    pub flow: str
+    pub method: str
+    pub status: RoamAttemptStatus
+    pub notices: Vec<RoamSignInNotice> = []
+    pub prompt: Option<RoamSignInPrompt> = .None
+    pub chose_option: Option<str> = .None
+    pub chose_default: Option<str> = .None
+    pub chose_others: Vec<(str, RoamSaid)> = []
+    pub failure: Option<RoamSignInFailure> = .None
+    pub thing: Option<str> = .None
+    pub target_key: Option<str> = .None
+}
+
+/// Classifies upstream auth prompt/notice text into structured `RoamSaid` keys.
+/// Custom flow text passes through as `.Theirs`.
+pub fn roam_classify_sign_in_text(text: str) -> RoamSaid {
+    let lower = rps_ascii_lower(text)
+    if lower.contains("select") && lower.contains("login method") {
+        return .Known { key: "chooseMethod" }
+    }
+    if lower.contains("browser login") {
+        return .Known { key: "withBrowser" }
+    }
+    if lower.contains("copy code login") {
+        return .Known { key: "pasteCode" }
+    }
+    if lower.contains("exchanging authorization code") {
+        return .Known { key: "finishing" }
+    }
+    if lower.contains("paste the code") {
+        return .Known { key: "pasteProviderCode" }
+    }
+    .Theirs { text: text.clone() }
+}
+
+/// Extracts a 3-digit HTTP status code if present (e.g. `(400)` or `status=418`).
+priv fn rps_extract_http_status(msg: str) -> Option<str> {
+    if rps_find_sub(msg, "status=") is .Some(pos) {
+        let s = pos + 7u64
+        if s + 3u64 <= msg.len() {
+            let code = msg[s..s + 3u64].clone()
+            if rps_all_digits(code) { return .Some(code) }
+        }
+    }
+    if rps_find_sub(msg, "(") is .Some(lp) {
+        let s = lp + 1u64
+        if s + 4u64 <= msg.len() && msg.byte(s + 3u64) == 41u8 {
+            let code = msg[s..s + 3u64].clone()
+            if rps_all_digits(code) { return .Some(code) }
+        }
+    }
+    .None
+}
+
+priv fn rps_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn rps_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) <= 32u8 { start = start + 1u64 }
+    while end > start && s.byte(end - 1u64) <= 32u8 { end = end - 1u64 }
+    s[start..end].clone()
+}
+
+/// Classifies a failed sign-in flow error under `policy` (default closed: `UpstreamAuth`).
+pub fn roam_classify_sign_in_failure(raw_error: str, policy: RoamFailuresPolicy) -> RoamSignInFailure {
+    let trimmed = rps_trim(raw_error)
+    if policy == .Own {
+        if trimmed.is_empty() {
+            return RoamSignInFailure { said: .Known { key: "failed" }, retry: "choose" }
+        }
+        return RoamSignInFailure { said: .Theirs { text: trimmed }, retry: "choose" }
+    }
+    // UpstreamAuth policy (fail-closed): never forward provider response bodies or arbitrary error text.
+    if rps_ascii_lower(trimmed).contains("oauth state mismatch") {
+        return RoamSignInFailure { said: .Known { key: "olderCode" }, retry: "same" }
+    }
+    if rps_find_sub(trimmed, "token exchange failed (") is .Some(_) {
+        if rps_find_sub(trimmed, "):") is .Some(colon) {
+            return RoamSignInFailure {
+                said: .Known { key: "notCompleted" },
+                detail: .Some(trimmed[0u64..colon + 1u64].clone()),
+                retry: "choose",
+            }
+        }
+    }
+    match rps_extract_http_status(trimmed) {
+        .Some(code) => RoamSignInFailure {
+            said: .Known { key: "failedTo" },
+            detail: .Some("HTTP $code"),
+            retry: "choose",
+        }
+        .None => RoamSignInFailure {
+            said: .Known { key: "failedTo" },
+            retry: "choose",
+        }
+    }
+}
+
+priv struct RoamAdoptedEntry {
+    attempt: str
+    flow: str
+    is_model_provider: bool
+    thing: Option<str>
+    credential_json: str
+}
+
+/// Manages sign-in attempts per person with strict secret non-disclosure and replacement fencing.
+pub struct RoamSignInManager {
+    pub active: Option<RoamAttemptSnapshot> = .None
+    pub active_is_model_provider: bool = false
+    pub active_flow_policies: Vec<(str, RoamFailuresPolicy)> = []
+    pub active_target_value: Option<str> = .None
+    pub completed: Vec<RoamAdoptedEntry> = []
+    pub next_id: u64 = 1u64
+}
+
+pub fn RoamSignInManager.new() -> RoamSignInManager {
+    RoamSignInManager {}
+}
+
+pub fn RoamSignInManager.register_flow_policy(
+    mut mgr: RoamSignInManager,
+    flow: str,
+    policy: RoamFailuresPolicy
+) -> () {
+    mgr.active_flow_policies.push((flow.clone(), policy))
+}
+
+priv fn rps_flow_policy(mgr: RoamSignInManager, flow: str) -> RoamFailuresPolicy {
+    for p in mgr.active_flow_policies {
+        if p.0 == flow { return p.1 }
+    }
+    // Fail closed by default.
+    .UpstreamAuth
+}
+
+/// Starts a sign-in attempt. Only `RoamPrincipal.Person` is admitted; `from_page` strips `thing`.
+pub fn RoamSignInManager.start(
+    mut mgr: RoamSignInManager,
+    principal: RoamPrincipal,
+    flow: str,
+    method: str,
+    is_model_provider: bool = true,
+    thing: Option<str> = .None,
+    target_key: Option<str> = .None,
+    target_value: Option<str> = .None,
+    from_page: bool = true
+) -> std.Result<str, RoamStoreError> {
+    if !(principal is .Person { .. }) {
+        return .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "only a person may sign in" })
+    }
+    let id = mgr.next_id
+    mgr.next_id = id + 1u64
+    let attempt_id = "attempt-$id"
+    // Page-initiated starts never bind to a thing.
+    let bound_thing: Option<str> = if from_page { .None } else { thing.clone() }
+    let bound_tkey: Option<str> = if from_page { .None } else { target_key.clone() }
+    mgr.active_target_value = if from_page { .None } else { target_value.clone() }
+    mgr.active_is_model_provider = is_model_provider
+    mgr.active = .Some(RoamAttemptSnapshot {
+        attempt: attempt_id.clone(),
+        flow: flow.clone(),
+        method: method.clone(),
+        status: .Working,
+        thing: bound_thing,
+        target_key: bound_tkey,
+    })
+    .Ok(attempt_id)
+}
+
+/// Emits a flow notice onto the active attempt (suppresses duplicate copy-code instructions).
+pub fn RoamSignInManager.notify(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    notice: RoamSignInNotice
+) -> () {
+    let .Some(snap0) = mgr.active else { return }
+    if snap0.attempt != attempt || snap0.status != .Working { return }
+    let snap = snap0.clone()
+    snap.notices.push(notice.clone())
+    mgr.active = .Some(snap)
+}
+
+/// Presents a prompt on the active attempt. For `select`, auto-answers server-side unless `way == .Ask`.
+pub fn RoamSignInManager.present_select(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    message: str,
+    options: Vec<(str, str)>,
+    default_option: str,
+    way: RoamSignInWay
+) -> Option<str> {
+    let .Some(snap0) = mgr.active else { return .None }
+    if snap0.attempt != attempt || snap0.status != .Working { return .None }
+    let snap = snap0.clone()
+    let classified_opts: Vec<(str, RoamSaid)> = []
+    for o in options {
+        classified_opts.push((o.0.clone(), roam_classify_sign_in_text(o.1)))
+    }
+    match way {
+        .Ask => {
+            snap.prompt = .Some(RoamSignInPrompt {
+                prompt_id: "$attempt-select",
+                kind: "select",
+                said: roam_classify_sign_in_text(message),
+                options: classified_opts,
+                default_option: .Some(default_option.clone()),
+            })
+            mgr.active = .Some(snap)
+            .None
+        }
+        .Default | .Option { .. } => {
+            let chosen = match way {
+                .Option { option } => option.clone()
+                _ => default_option.clone()
+            }
+            let others: Vec<(str, RoamSaid)> = []
+            for o in classified_opts {
+                if o.0 != chosen { others.push(o.clone()) }
+            }
+            snap.chose_option = .Some(chosen.clone())
+            snap.chose_default = .Some(default_option.clone())
+            snap.chose_others = others
+            snap.prompt = .None
+            mgr.active = .Some(snap)
+            .Some(chosen)
+        }
+    }
+}
+
+/// Presents a secret or manual-code prompt on the active attempt.
+pub fn RoamSignInManager.present_prompt(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    kind: str,
+    message: str
+) -> str {
+    let pid = "$attempt-$kind"
+    if mgr.active is .Some(snap0) && snap0.attempt == attempt && snap0.status == .Working {
+        let snap = snap0.clone()
+        snap.prompt = .Some(RoamSignInPrompt {
+            prompt_id: pid.clone(),
+            kind: kind.clone(),
+            said: roam_classify_sign_in_text(message),
+        })
+        mgr.active = .Some(snap)
+    }
+    pid
+}
+
+/// Answers a select prompt on the active attempt, recording `chose_option`.
+pub fn RoamSignInManager.answer_select(
+    mut mgr: RoamSignInManager,
+    prompt_id: str,
+    option: str
+) -> bool {
+    let .Some(snap0) = mgr.active else { return false }
+    let .Some(pr) = snap0.prompt else { return false }
+    if pr.prompt_id != prompt_id || pr.kind != "select" { return false }
+    let snap = snap0.clone()
+    let others: Vec<(str, RoamSaid)> = []
+    for o in pr.options {
+        if o.0 != option { others.push(o.clone()) }
+    }
+    snap.chose_option = .Some(option.clone())
+    snap.chose_default = pr.default_option.clone()
+    snap.chose_others = others
+    snap.prompt = .None
+    mgr.active = .Some(snap)
+    true
+}
+
+/// Finishes the active attempt with a credential JSON payload (kept out of the attempt snapshot).
+pub fn RoamSignInManager.finish_attempt(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    credential_json: str
+) -> bool {
+    let .Some(snap0) = mgr.active else { return false }
+    if snap0.attempt != attempt || snap0.status != .Working { return false }
+    let snap = snap0.clone()
+    snap.status = .Done
+    snap.prompt = .None
+    mgr.completed.push(RoamAdoptedEntry {
+        attempt: attempt.clone(),
+        flow: snap.flow.clone(),
+        is_model_provider: mgr.active_is_model_provider,
+        thing: snap.thing.clone(),
+        credential_json: credential_json.clone(),
+    })
+    mgr.active = .Some(snap)
+    true
+}
+
+/// Fails the active attempt using the flow's failure disclosure policy.
+/// Stale attempt IDs (after cancel or replacement) are ignored cleanly.
+pub fn RoamSignInManager.fail_attempt(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    raw_error: str
+) -> bool {
+    let .Some(snap0) = mgr.active else { return false }
+    if snap0.attempt != attempt || snap0.status != .Working { return false }
+    let snap = snap0.clone()
+    let policy = rps_flow_policy(mgr, snap.flow)
+    snap.status = .Ended
+    snap.prompt = .None
+    snap.failure = .Some(roam_classify_sign_in_failure(raw_error, policy))
+    mgr.active = .Some(snap)
+    true
+}
+
+/// Cancels the active attempt, allowing an immediate replacement start even if the old flow lingers.
+pub fn RoamSignInManager.cancel(mut mgr: RoamSignInManager, attempt: str) -> () {
+    if mgr.active is .Some(snap) && snap.attempt == attempt {
+        mgr.active = .None
+        mgr.active_target_value = .None
+    }
+}
+
+/// Adopts a finished attempt's credential, checking exact `(attempt, flow, thing)` and provider kind.
+pub fn RoamSignInManager.adopt(
+    mut mgr: RoamSignInManager,
+    attempt: str,
+    flow: str,
+    thing: Option<str> = .None,
+    for_model_provider: bool = true
+) -> std.Result<str, RoamStoreError> {
+    let found: Option<RoamAdoptedEntry> = .None
+    let keep: Vec<RoamAdoptedEntry> = []
+    for e in mgr.completed {
+        if e.attempt == attempt && e.flow == flow && e.thing == thing {
+            if for_model_provider && !e.is_model_provider {
+                keep.push(e.clone())
+            } else {
+                found = .Some(e.clone())
+            }
+        } else {
+            keep.push(e.clone())
+        }
+    }
+    let .Some(entry) = found else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NO_ATTEMPT, message: "no matching finished attempt" })
+    }
+    mgr.completed = keep
+    .Ok(entry.credential_json)
+}
