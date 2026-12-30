@@ -1,0 +1,847 @@
+/// Wave 49D Round 28 SQLite telemetry store (`telemetry-sqlite.test.ts`): v1 -> v2 microsecond
+/// migration, buffered recording, interval metric aggregation, capacity accounting, retention,
+/// permanent failure stop, atomic rollback and multi-adapter merge over real SQLite.
+namespace marrow.ribo_chord
+
+pub const R28_TELEMETRY_INTERVAL_MS: i64 = 10000i64
+
+fn r28_sq_err(e: marrow.cyto_sqlite.SqlError) -> ChordError {
+    .Storage { msg: "$e" }
+}
+
+fn r28_sq_exec_plain(db: marrow.cyto_sqlite.Db, sql: str) -> Result<(), ChordError>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match try db.exec(sql) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(r28_sq_err(e))
+    }
+}
+
+fn r28_sq_migrations() -> Vec<SqliteMigration> {
+    let m1: [str] = [
+        "CREATE TABLE telemetry_spans (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_id TEXT, name TEXT, started_ms REAL, ended_ms REAL NOT NULL, attributes TEXT, events TEXT, links TEXT, status TEXT)",
+        "CREATE INDEX telemetry_spans_ended_ms ON telemetry_spans(ended_ms)",
+        "CREATE INDEX telemetry_spans_trace_started ON telemetry_spans(trace_id, started_ms)",
+        "CREATE INDEX telemetry_spans_started_ms ON telemetry_spans(started_ms)",
+        "CREATE TABLE telemetry_metrics (interval_ms INTEGER, series_key TEXT, name TEXT, kind TEXT, unit TEXT, attributes TEXT, count INTEGER, sum REAL, min REAL, max REAL, PRIMARY KEY(interval_ms, series_key))",
+    ]
+    let m2: [str] = [
+        "CREATE TABLE telemetry_spans_us (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_id TEXT, name TEXT, started_us INTEGER, ended_us INTEGER NOT NULL, attributes TEXT, events TEXT, links TEXT, status TEXT)",
+        "INSERT INTO telemetry_spans_us SELECT id, trace_id, parent_id, name, CAST(round(started_ms * 1000) AS INTEGER), CAST(round(ended_ms * 1000) AS INTEGER), attributes, events, links, status FROM telemetry_spans",
+        "DROP TABLE telemetry_spans",
+        "ALTER TABLE telemetry_spans_us RENAME TO telemetry_spans",
+        "CREATE INDEX telemetry_spans_ended_us ON telemetry_spans(ended_us)",
+        "CREATE INDEX telemetry_spans_trace_started ON telemetry_spans(trace_id, started_us)",
+        "CREATE INDEX telemetry_spans_started_us ON telemetry_spans(started_us)",
+    ]
+    let out: Vec<SqliteMigration> = []
+    out.push(SqliteMigration.new(1u64, m1))
+    out.push(SqliteMigration.new(2u64, m2))
+    out
+}
+
+fn r28_sq_migrate(db: marrow.cyto_sqlite.Db) -> Result<(), ChordError>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let ms = r28_sq_migrations()
+    match try apply_sqlite_migrations(db, ms.view_of(), "telemetry_schema") {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+pub linear struct R28SqliteTelemetry {
+    pub db: marrow.cyto_sqlite.Db,
+    pub recorder_id: u64,
+    pub prefix: str,
+    pub sequence: u64,
+    pub retention_ms: i64,
+    pub capacity: u64,
+    pub spans: Vec<R28StoredSpan>,
+    pub pending_metrics: Vec<R28StoredMetric>,
+    pub inflight_spans: u64,
+    pub inflight_metrics: u64,
+    pub dropped_spans: u64,
+    pub dropped_measurements: u64,
+    pub failed: Option<str>,
+    pub stopped: bool,
+    pub closed: bool,
+    pub close_done: bool,
+    pub last_flush_ms: i64
+}
+
+pub fn r28_sq_adopt(
+    move db: marrow.cyto_sqlite.Db,
+    recorder_id: u64,
+    retention_ms: i64,
+    capacity: u64
+) -> R28SqliteTelemetry needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    match r28_sq_migrate(db) {
+        .Ok(_) => {}
+        .Err(e) => { db.close(); fail e }
+    }
+    R28SqliteTelemetry {
+        db: move db, recorder_id, prefix: "sq${recorder_id}", sequence: 0u64,
+        retention_ms, capacity, spans: [], pending_metrics: [],
+        inflight_spans: 0u64, inflight_metrics: 0u64, dropped_spans: 0u64, dropped_measurements: 0u64,
+        failed: .None, stopped: false, closed: false, close_done: false, last_flush_ms: 0i64
+    }
+}
+
+pub fn r28_sq_open(
+    path: str,
+    recorder_id: u64,
+    retention_ms: i64,
+    capacity: u64
+) -> R28SqliteTelemetry needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail r28_sq_err(e)
+    }
+    match try r28_sq_adopt(move db, recorder_id, retention_ms, capacity) {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+pub fn r28_sq_dispose(move s: R28SqliteTelemetry) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R28SqliteTelemetry {
+        db, recorder_id: _, prefix: _, sequence: _, retention_ms: _, capacity: _, spans: _,
+        pending_metrics: _, inflight_spans: _, inflight_metrics: _, dropped_spans: _,
+        dropped_measurements: _, failed: _, stopped: _, closed: _, close_done: _, last_flush_ms: _
+    } = move s
+    db.close()
+}
+
+// ============================================================================
+// JSON serialization for attributes, events, links, status
+// ============================================================================
+
+fn r28_attr_to_json(move v: R28AttrVal) -> std.json.Value {
+    match move v {
+        .Str { value } => r25_str(value.clone())
+        .Num { value } => .Number { value: std.json.Number { text: value.clone() } }
+        .Bool { value } => r25_bool(value)
+        .Arr { items } => {
+            let xs: Vec<std.json.Value> = []
+            for i in 0..items.len() { xs.push(r25_str(items[i].clone())) }
+            r25_jarr(xs.view_of())
+        }
+    }
+}
+
+fn r28_attr_from_json(v: std.json.Value) -> Option<R28AttrVal> {
+    match v {
+        .Str { value } => .Some(.Str { value: value.clone() })
+        .Number { value } => .Some(.Num { value: value.text.clone() })
+        .Bool { value } => .Some(.Bool { value })
+        .List { items } => {
+            let xs: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => xs.push(value.clone())
+                    _ => {}
+                }
+            }
+            .Some(.Arr { items: xs })
+        }
+        _ => .None
+    }
+}
+
+fn r28_attrs_json(attrs: [(str, R28AttrVal)], sort_keys: bool) -> str {
+    let keys: Vec<str> = []
+    let vals: Vec<R28AttrVal> = []
+    for i in 0..attrs.len() {
+        keys.push(attrs[i].0.clone())
+        vals.push(r28_clone_attr(attrs[i].1))
+    }
+    if sort_keys {
+        let n = keys.len()
+        for i in 1u64..n {
+            let k = keys[i].clone()
+            let v = r28_clone_attr(vals[i])
+            let j = i
+            while j > 0u64 && keys[j - 1u64] > k {
+                keys[j] = keys[j - 1u64].clone()
+                vals[j] = r28_clone_attr(vals[j - 1u64])
+                j -= 1u64
+            }
+            keys[j] = k
+            vals[j] = v
+        }
+    }
+    let entries: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        entries.push((keys[i].clone(), r28_attr_to_json(r28_clone_attr(vals[i]))))
+    }
+    r25_jobj(entries.view_of()).encode()
+}
+
+fn r28_attrs_from_json(text: str) -> Vec<(str, R28AttrVal)> {
+    let out: Vec<(str, R28AttrVal)> = []
+    match try std.json.Value.parse(text) {
+        .Ok(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                match r28_attr_from_json(r25_jclone(values[i])) {
+                    .Some(v) => out.push((keys[i].clone(), v))
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn r28_events_json(events: [R28SpanEvent]) -> str {
+    let items: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        items.push(r25_jobj([
+            ("name", r25_str(events[i].name.clone())),
+            ("time_ms", .Number { value: std.json.Number { text: "${events[i].time_ms}" } }),
+            ("attributes", r25_jobj([])),
+        ]))
+    }
+    r25_jarr(items.view_of()).encode()
+}
+
+fn r28_events_from_json(text: str) -> Vec<R28SpanEvent> {
+    let out: Vec<R28SpanEvent> = []
+    match try std.json.Value.parse(text) {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let nm = r25_jget_str(r25_jclone(item.clone()), "name") ?? ""
+                let tm = match r25_jget(r25_jclone(item.clone()), "time_ms") {
+                    .Some(.Number { value }) => {
+                        match try std.num.parse_f64(value.text) { .Ok(f) => f, .Err(_) => 0.0 }
+                    }
+                    _ => 0.0
+                }
+                let attrs_text = match r25_jget(r25_jclone(item), "attributes") {
+                    .Some(v) => v.encode()
+                    .None => "{}"
+                }
+                out.push(R28SpanEvent { name: nm, time_ms: tm, attributes: r28_attrs_from_json(attrs_text) })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn r28_links_json(links: [R28SpanLink]) -> str {
+    let items: Vec<std.json.Value> = []
+    for i in 0..links.len() {
+        items.push(r25_jobj([
+            ("trace_id", r25_str(links[i].trace_id.clone())),
+            ("span_id", r25_str(links[i].span_id.clone())),
+            ("attributes", r25_jobj([])),
+        ]))
+    }
+    r25_jarr(items.view_of()).encode()
+}
+
+fn r28_links_from_json(text: str) -> Vec<R28SpanLink> {
+    let out: Vec<R28SpanLink> = []
+    match try std.json.Value.parse(text) {
+        .Ok(.List { items }) => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let trace = r25_jget_str(r25_jclone(item.clone()), "trace_id") ?? ""
+                let span = r25_jget_str(r25_jclone(item), "span_id") ?? ""
+                out.push(R28SpanLink { trace_id: trace, span_id: span, attributes: [] })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn r28_status_json(s: R28SpanStatus) -> str {
+    match s {
+        .Ok => "{\"status\":\"ok\"}"
+        .Error { name, message } => r25_jobj([
+            ("status", r25_str("error")),
+            ("error", r25_jobj([("name", r25_str(name)), ("message", r25_str(message))]))
+        ]).encode()
+    }
+}
+
+fn r28_status_from_json(text: str) -> R28SpanStatus {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => {
+            let st = r25_jget_str(r25_jclone(v.clone()), "status") ?? "ok"
+            if st == "error" {
+                let err = r25_jget(v, "error") ?? r25_jobj([])
+                return .Error {
+                    name: r25_jget_str(r25_jclone(err.clone()), "name") ?? "",
+                    message: r25_jget_str(err, "message") ?? ""
+                }
+            }
+            .Ok
+        }
+        _ => .Ok
+    }
+}
+
+fn r28_micros(ms: f64) -> i64 {
+    if ms >= 0.0 { ((ms * 1000.0) + 0.5).to_i64() } else { ((ms * 1000.0) - 0.5).to_i64() }
+}
+
+fn r28_us_to_ms(us: i64) -> f64 {
+    us.to_f64() / 1000.0
+}
+
+fn r28_series_key(m: R28StoredMetric) -> str {
+    let unit = match m.unit { .Some(u) => r25_str(u), .None => r25_null() }
+    let items: Vec<std.json.Value> = []
+    items.push(r25_str(m.name.clone()))
+    items.push(r25_str(m.kind.clone()))
+    items.push(unit)
+    items.push(r25_str(r28_attrs_json(m.attributes.view_of(), true)))
+    r25_jarr(items.view_of()).encode()
+}
+
+fn r28_metric_equal_series(a: R28StoredMetric, b: R28StoredMetric) -> bool {
+    r28_series_key(r28_clone_metric(a)) == r28_series_key(r28_clone_metric(b))
+}
+
+// ============================================================================
+// Recording (never executes SQL)
+// ============================================================================
+
+pub fn r28_sq_start_span(
+    mut s: R28SqliteTelemetry,
+    name: str,
+    parent: R28TraceContext,
+    attributes: [(str, R28AttrVal)],
+    started_ms: f64
+) -> u64 {
+    if s.stopped { return s.spans.len() }
+    s.sequence += 1u64
+    let id = "${s.prefix}:${s.sequence}"
+    let mut_parent: Option<str> = .None
+    let mut_trace = id.clone()
+    match parent {
+        .Span { recorder, span_id, trace_id } => {
+            if recorder == s.recorder_id {
+                mut_parent = .Some(span_id.clone())
+                mut_trace = trace_id.clone()
+            }
+        }
+        _ => {}
+    }
+    let idx = s.spans.len()
+    s.spans.push(R28StoredSpan {
+        id, trace_id: mut_trace, parent_id: mut_parent, name: name.clone(),
+        started_ms, ended_ms: started_ms,
+        attributes: r28_clone_attrs(attributes),
+        events: [], links: [], status: .Ok, settled: false, flushed: false
+    })
+    idx
+}
+
+pub fn r28_sq_span_context(s: R28SqliteTelemetry, idx: u64) -> R28TraceContext {
+    if idx < s.spans.len() {
+        return .Span { recorder: s.recorder_id, span_id: s.spans[idx].id.clone(), trace_id: s.spans[idx].trace_id.clone() }
+    }
+    .Root { recorder: s.recorder_id }
+}
+
+pub fn r28_sq_inject(s: R28SqliteTelemetry, idx: u64) -> Option<R28TelemetryCarrier> {
+    r28_carrier_of(r28_sq_span_context(s, idx))
+}
+
+pub fn r28_sq_add_event(
+    mut s: R28SqliteTelemetry,
+    idx: u64,
+    name: str,
+    time_ms: f64,
+    attrs: [(str, R28AttrVal)]
+) -> () {
+    if idx >= s.spans.len() || s.spans[idx].settled || s.stopped { return }
+    s.spans[idx].events.push(R28SpanEvent {
+        name: name.clone(), time_ms, attributes: r28_clone_attrs(attrs)
+    })
+}
+
+fn r28_sq_queued_spans(s: R28SqliteTelemetry) -> u64 {
+    let n = 0u64
+    for i in 0..s.spans.len() {
+        if s.spans[i].settled && !s.spans[i].flushed { n += 1u64 }
+    }
+    n
+}
+
+pub fn r28_sq_end_span(
+    mut s: R28SqliteTelemetry,
+    idx: u64,
+    move status: R28SpanStatus,
+    ended_ms: f64
+) -> () {
+    if idx >= s.spans.len() || s.spans[idx].settled || s.stopped { return }
+    s.spans[idx].ended_ms = ended_ms
+    s.spans[idx].status = status
+    if r28_sq_queued_spans(s) + s.inflight_spans >= s.capacity {
+        s.dropped_spans += 1u64
+        s.spans[idx].flushed = true
+        return
+    }
+    s.spans[idx].settled = true
+}
+
+pub fn r28_sq_record_metric(
+    mut s: R28SqliteTelemetry,
+    kind: str,
+    name: str,
+    unit: Option<str>,
+    attrs: [(str, R28AttrVal)],
+    value: f64,
+    now_ms: i64
+) -> () {
+    if s.stopped { return }
+    let interval = (now_ms / R28_TELEMETRY_INTERVAL_MS) * R28_TELEMETRY_INTERVAL_MS
+    let incoming = R28StoredMetric {
+        interval_ms: interval, name: name.clone(), kind: kind.clone(),
+        unit: match unit { .Some(u) => .Some(u.clone()), .None => .None },
+        attributes: r28_clone_attrs(attrs),
+        count: 1i64, sum: value, min: value, max: value
+    }
+    for i in 0..s.pending_metrics.len() {
+        if s.pending_metrics[i].interval_ms == incoming.interval_ms
+            && r28_metric_equal_series(s.pending_metrics[i], r28_clone_metric(incoming)) {
+            let prev = s.pending_metrics[i]
+            s.pending_metrics[i] = R28StoredMetric {
+                interval_ms: prev.interval_ms, name: prev.name.clone(), kind: prev.kind.clone(),
+                unit: match prev.unit { .Some(u) => .Some(u.clone()), .None => .None },
+                attributes: r28_clone_attrs(prev.attributes.view_of()),
+                count: prev.count + 1i64,
+                sum: prev.sum + value,
+                min: if value < prev.min { value } else { prev.min },
+                max: if value > prev.max { value } else { prev.max }
+            }
+            return
+        }
+    }
+    if s.pending_metrics.len() + s.inflight_metrics >= s.capacity {
+        s.dropped_measurements += 1u64
+        return
+    }
+    s.pending_metrics.push(incoming)
+}
+
+pub fn r28_sq_ingest(mut s: R28SqliteTelemetry, batch: R28TelemetryBatch) -> u64 {
+    if s.stopped { return 0u64 }
+    let mut_queued = 0u64
+    for i in 0..batch.spans.len() {
+        if r28_sq_queued_spans(s) + s.inflight_spans >= s.capacity {
+            s.dropped_spans += 1u64
+            continue
+        }
+        let mut_span = r28_clone_span(batch.spans[i])
+        mut_span.settled = true
+        mut_span.flushed = false
+        s.spans.push(mut_span)
+        mut_queued += 1u64
+    }
+    for i in 0..batch.metrics.len() {
+        let m = r28_clone_metric(batch.metrics[i])
+        let mut_found = false
+        for j in 0..s.pending_metrics.len() {
+            if s.pending_metrics[j].interval_ms == m.interval_ms
+                && r28_metric_equal_series(s.pending_metrics[j], r28_clone_metric(m)) {
+                let prev = s.pending_metrics[j]
+                s.pending_metrics[j] = R28StoredMetric {
+                    interval_ms: prev.interval_ms, name: prev.name.clone(), kind: prev.kind.clone(),
+                    unit: match prev.unit { .Some(u) => .Some(u.clone()), .None => .None },
+                    attributes: r28_clone_attrs(prev.attributes.view_of()),
+                    count: prev.count + m.count,
+                    sum: prev.sum + m.sum,
+                    min: if m.min < prev.min { m.min } else { prev.min },
+                    max: if m.max > prev.max { m.max } else { prev.max }
+                }
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            if s.pending_metrics.len() + s.inflight_metrics >= s.capacity {
+                s.dropped_measurements += 1u64
+                continue
+            }
+            s.pending_metrics.push(m)
+        }
+    }
+    mut_queued
+}
+
+// ============================================================================
+// Batching, committing and flushing
+// ============================================================================
+
+pub fn r28_sq_take_batch(mut s: R28SqliteTelemetry, partial: bool, now_ms: i64) -> R28TelemetryBatch {
+    let spans: Vec<R28StoredSpan> = []
+    let mut_before = r28_sq_queued_spans(s)
+    for i in 0..s.spans.len() {
+        if s.spans[i].settled && !s.spans[i].flushed {
+            spans.push(r28_clone_span(s.spans[i]))
+            s.spans[i].flushed = true
+        }
+    }
+    s.inflight_spans = mut_before
+    let current_interval = (now_ms / R28_TELEMETRY_INTERVAL_MS) * R28_TELEMETRY_INTERVAL_MS
+    let metrics: Vec<R28StoredMetric> = []
+    let remaining: Vec<R28StoredMetric> = []
+    for i in 0..s.pending_metrics.len() {
+        let m = r28_clone_metric(s.pending_metrics[i])
+        if partial || m.interval_ms < current_interval {
+            metrics.push(m)
+        } else {
+            remaining.push(r28_clone_metric(s.pending_metrics[i]))
+        }
+    }
+    s.pending_metrics = remaining
+    s.inflight_metrics = metrics.len()
+    R28TelemetryBatch { spans, metrics }
+}
+
+fn r28_sq_sql_run(
+    db: marrow.cyto_sqlite.Db,
+    sql: str,
+    params: [R25Bind]
+) -> i64 needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    let st = match try db.prepare(sql) {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    match try r25_bind_stmt(st, params) {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    match try st.step() {
+        .Ok(_) => {}
+        .Err(e) => fail r28_sq_err(e)
+    }
+    db.changes()
+}
+
+fn r28_sq_write_batch(db: marrow.cyto_sqlite.Db, batch: R28TelemetryBatch, now_ms: i64, retention_ms: i64)
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    match try db.begin_immediate() {
+        .Ok(_) => {}
+        .Err(e) => fail r28_sq_err(e)
+    }
+    for i in 0..batch.spans.len() {
+        let sp = batch.spans[i]
+        let parent: R25Bind = match sp.parent_id {
+            .Some(p) => .Str { s: p.clone() }
+            .None => .Null
+        }
+        let _ = match try r28_sq_sql_run(
+            db,
+            "INSERT OR IGNORE INTO telemetry_spans VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            [
+                .Str { s: sp.id.clone() }, .Str { s: sp.trace_id.clone() }, parent,
+                .Str { s: sp.name.clone() }, .Int { n: r28_micros(sp.started_ms) },
+                .Int { n: r28_micros(sp.ended_ms) },
+                .Str { s: r28_attrs_json(sp.attributes.view_of(), false) },
+                .Str { s: r28_events_json(sp.events.view_of()) },
+                .Str { s: r28_links_json(sp.links.view_of()) },
+                .Str { s: r28_status_json(sp.status) },
+            ]
+        ) {
+            .Ok(v) => v,
+            .Err(e) => { db.rollback(); fail e }
+        }
+    }
+    for i in 0..batch.metrics.len() {
+        let m = batch.metrics[i]
+        let unit_bind: R25Bind = match m.unit {
+            .Some(u) => .Str { s: u.clone() }
+            .None => .Null
+        }
+        let key = r28_series_key(r28_clone_metric(m))
+        let _ = match try r28_sq_sql_run(
+            db,
+            "INSERT INTO telemetry_metrics VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(interval_ms, series_key) DO UPDATE SET count = count + excluded.count,
+             sum = sum + excluded.sum, min = min(min, excluded.min), max = max(max, excluded.max);",
+            [
+                .Int { n: m.interval_ms }, .Str { s: key }, .Str { s: m.name.clone() },
+                .Str { s: m.kind.clone() }, unit_bind,
+                .Str { s: r28_attrs_json(m.attributes.view_of(), true) },
+                .Int { n: m.count }, .Num { text: "${m.sum}" }, .Num { text: "${m.min}" }, .Num { text: "${m.max}" },
+            ]
+        ) {
+            .Ok(v) => v,
+            .Err(e) => { db.rollback(); fail e }
+        }
+    }
+    // Retention pruning runs in the same flush transaction.
+    let cutoff_ms = now_ms - retention_ms
+    let _ = match try r28_sq_sql_run(db, "DELETE FROM telemetry_spans WHERE ended_us < ?1;", [.Int { n: cutoff_ms * 1000i64 }]) {
+        .Ok(v) => v,
+        .Err(e) => { db.rollback(); fail e }
+    }
+    let _ = match try r28_sq_sql_run(db, "DELETE FROM telemetry_metrics WHERE interval_ms < ?1;", [.Int { n: cutoff_ms }]) {
+        .Ok(v) => v,
+        .Err(e) => { db.rollback(); fail e }
+    }
+    match try db.commit() {
+        .Ok(_) => {}
+        .Err(e) => { db.rollback(); fail r28_sq_err(e) }
+    }
+}
+
+fn r28_sq_fail_permanently(mut s: R28SqliteTelemetry, msg: str) -> () {
+    s.failed = .Some(msg.clone())
+    s.stopped = true
+    s.inflight_spans = 0u64
+    s.inflight_metrics = 0u64
+    // Discard everything queued (a failed store records nothing more).
+    for i in 0..s.spans.len() {
+        if !s.spans[i].flushed { s.spans[i].flushed = true }
+    }
+    s.pending_metrics.clear()
+}
+
+pub fn r28_sq_commit_batch(
+    mut s: R28SqliteTelemetry,
+    batch: R28TelemetryBatch,
+    now_ms: i64
+) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    match s.failed {
+        .Some(err) => {
+            s.inflight_spans = 0u64
+            s.inflight_metrics = 0u64
+            return .Err(err.clone())
+        }
+        .None => {}
+    }
+    let rr: Result<(), ChordError> = try {
+        r28_sq_write_batch(s.db, r28_batch(batch.spans.view_of(), batch.metrics.view_of()), now_ms, s.retention_ms)?
+    }
+    match rr {
+        .Ok(_) => {
+            s.inflight_spans = 0u64
+            s.inflight_metrics = 0u64
+            s.last_flush_ms = now_ms
+            .Ok(())
+        }
+        .Err(e) => {
+            let msg = "$e"
+            r28_sq_fail_permanently(mut s, msg.clone())
+            .Err(msg)
+        }
+    }
+}
+
+pub fn r28_sq_flush(mut s: R28SqliteTelemetry, partial: bool, now_ms: i64) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match s.failed {
+        .Some(err) => return .Err(err.clone())
+        .None => {}
+    }
+    if s.closed && s.close_done { return .Ok(()) }
+    let batch = r28_sq_take_batch(mut s, partial, now_ms)
+    r28_sq_commit_batch(mut s, batch, now_ms)
+}
+
+pub fn r28_sq_close(mut s: R28SqliteTelemetry, now_ms: i64) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match s.failed {
+        .Some(err) => {
+            s.closed = true
+            s.close_done = true
+            return .Err(err.clone())
+        }
+        .None => {}
+    }
+    if s.closed { return .Ok(()) }
+    s.closed = true
+    s.stopped = true
+    // Active (unsettled) spans are abandoned; late completions are ignored.
+    for i in 0..s.spans.len() {
+        if !s.spans[i].settled && !s.spans[i].flushed { s.spans[i].flushed = true }
+    }
+    let batch = r28_sq_take_batch(mut s, true, now_ms)
+    let res = r28_sq_commit_batch(mut s, batch, now_ms)
+    s.close_done = true
+    res
+}
+
+pub fn r28_sq_tick(mut s: R28SqliteTelemetry, now_ms: i64) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if now_ms - s.last_flush_ms >= 1000i64 {
+        return r28_sq_flush(mut s, false, now_ms)
+    }
+    .Ok(())
+}
+
+pub fn r28_sq_exec_raw(mut s: R28SqliteTelemetry, sql: str) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match r28_sq_exec_plain(s.db, sql) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("$e")
+    }
+}
+
+// ============================================================================
+// Reads
+// ============================================================================
+
+fn r28_sq_row_span(st: marrow.cyto_sqlite.Stmt) -> R28StoredSpan needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    let id = match try st.col_text(0) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let trace_id = match try st.col_text(1) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let parent_text = match try st.col_text(2) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let parent_id: Option<str> = if parent_text == "" { .None } else { .Some(parent_text) }
+    let name = match try st.col_text(3) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let started_us = st.col_i64(4)
+    let ended_us = st.col_i64(5)
+    let attrs_text = match try st.col_text(6) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let events_text = match try st.col_text(7) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let links_text = match try st.col_text(8) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let status_text = match try st.col_text(9) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    R28StoredSpan {
+        id, trace_id, parent_id, name,
+        started_ms: r28_us_to_ms(started_us), ended_ms: r28_us_to_ms(ended_us),
+        attributes: r28_attrs_from_json(attrs_text),
+        events: r28_events_from_json(events_text),
+        links: r28_links_from_json(links_text),
+        status: r28_status_from_json(status_text),
+        settled: true, flushed: true
+    }
+}
+
+const R28_SQ_SPAN_COLS: str = "id, trace_id, COALESCE(parent_id, ''), name, started_us, ended_us, attributes, events, links, status"
+
+pub fn r28_sq_query_spans_by_trace(s: R28SqliteTelemetry, trace_id: str) -> Vec<R28StoredSpan>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let out: Vec<R28StoredSpan> = []
+    let st = match try s.db.prepare("SELECT ${R28_SQ_SPAN_COLS} FROM telemetry_spans WHERE trace_id = ?1 ORDER BY started_us, length(id), id;") {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    match try st.bind_text(1, trace_id) { .Ok(_) => {}, .Err(e) => fail r28_sq_err(e) }
+    loop {
+        let step = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+        if step != .Row { break }
+        out.push(r28_sq_row_span(st)?)
+    }
+    out
+}
+
+pub fn r28_sq_query_span(s: R28SqliteTelemetry, id: str) -> Option<R28StoredSpan>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let st = match try s.db.prepare("SELECT ${R28_SQ_SPAN_COLS} FROM telemetry_spans WHERE id = ?1;") {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    match try st.bind_text(1, id) { .Ok(_) => {}, .Err(e) => fail r28_sq_err(e) }
+    let step = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+    if step != .Row { return .None }
+    .Some(r28_sq_row_span(st)?)
+}
+
+pub fn r28_sq_all_span_names(s: R28SqliteTelemetry) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let out: Vec<str> = []
+    let st = match try s.db.prepare("SELECT name FROM telemetry_spans ORDER BY rowid;") {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    loop {
+        let step = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+        if step != .Row { break }
+        let nm = match try st.col_text(0) { .Ok(n) => n, .Err(e) => fail r28_sq_err(e) }
+        out.push(nm)
+    }
+    out
+}
+
+pub fn r28_sq_span_count(s: R28SqliteTelemetry) -> i64
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let st = match try s.db.prepare("SELECT COUNT(*) FROM telemetry_spans;") {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    let _ = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+    st.col_i64(0)
+}
+
+pub fn r28_sq_schema_version(s: R28SqliteTelemetry) -> i64
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let st = match try s.db.prepare("SELECT version FROM telemetry_schema WHERE singleton = 1;") {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    let _ = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+    st.col_i64(0)
+}
+
+fn r28_sq_row_metric(st: marrow.cyto_sqlite.Stmt) -> R28StoredMetric needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    let interval_ms = st.col_i64(0)
+    let name = match try st.col_text(2) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let kind = match try st.col_text(3) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let unit_text = match try st.col_text(4) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let unit: Option<str> = if unit_text == "" { .None } else { .Some(unit_text) }
+    let attrs_text = match try st.col_text(5) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let count = st.col_i64(6)
+    let sum_text = match try st.col_text(7) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let min_text = match try st.col_text(8) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let max_text = match try st.col_text(9) { .Ok(s) => s, .Err(e) => fail r28_sq_err(e) }
+    let sum = match try std.num.parse_f64(sum_text) { .Ok(f) => f, .Err(_) => 0.0 }
+    let min = match try std.num.parse_f64(min_text) { .Ok(f) => f, .Err(_) => 0.0 }
+    let max = match try std.num.parse_f64(max_text) { .Ok(f) => f, .Err(_) => 0.0 }
+    R28StoredMetric {
+        interval_ms, name, kind, unit, attributes: r28_attrs_from_json(attrs_text),
+        count, sum, min, max
+    }
+}
+
+pub fn r28_sq_query_metrics(s: R28SqliteTelemetry, name_opt: Option<str>) -> Vec<R28StoredMetric>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let out: Vec<R28StoredMetric> = []
+    let base = "SELECT interval_ms, series_key, name, kind, COALESCE(unit, ''), attributes, count, CAST(sum AS TEXT), CAST(min AS TEXT), CAST(max AS TEXT) FROM telemetry_metrics"
+    let sql = match name_opt {
+        .Some(_) => "${base} WHERE name = ?1 ORDER BY interval_ms, series_key;"
+        .None => "${base} ORDER BY interval_ms, series_key;"
+    }
+    let st = match try s.db.prepare(sql) {
+        .Ok(x) => x
+        .Err(e) => fail r28_sq_err(e)
+    }
+    defer st.finalize()
+    match name_opt {
+        .Some(name) => match try st.bind_text(1, name) {
+            .Ok(_) => {}
+            .Err(e) => fail r28_sq_err(e)
+        }
+        .None => {}
+    }
+    loop {
+        let step = match try st.step() { .Ok(v) => v, .Err(e) => fail r28_sq_err(e) }
+        if step != .Row { break }
+        out.push(r28_sq_row_metric(st)?)
+    }
+    out
+}
