@@ -1,0 +1,430 @@
+/// Wave 25E upstream parity tests for `marrow.ribo_auth` covering:
+/// - `apps/roam/plugins/auth/test/callback-route.test.ts` (#319, #320, #321, #322)
+/// - `apps/roam/plugins/onboarding/test/server.test.ts` (#3731 — real `fork` + concurrent WAL SQLite DBs)
+/// - `apps/roam/plugins/sign-in/test/flow.test.ts` (#5907 — real `fork` + concurrent WAL SQLite DBs)
+/// - `apps/roam/plugins/sign-in/test/invite.test.ts` (#5932 — real `fork` + concurrent WAL SQLite DBs)
+///
+/// Chromium DOM / browser E2E (`BROWSER_SKIP` / `pageWorld` / `componentPage`) and cross-package
+/// flows (`#356`-`#358` Copilot driver in `pkg/mito_ai`, `#370` Radius server in `pkg/ribo_radius`)
+/// are held back cleanly as `GAP-OPEN`.
+namespace marrow.ribo_auth
+
+priv fn open_w25e_db(path: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    match try db.exec("PRAGMA busy_timeout = 5000;") {
+        .Ok(_) => db
+        .Err(e) => {
+            db.close()
+            fail e
+        }
+    }
+}
+
+priv fn init_w25e_schema(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    init_sign_ins_table(db)?
+    init_sign_in_links_table(db)?
+    init_identities_table(db)?
+    init_invite_and_people_tables(db)?
+    init_onboarding_tables(db)?
+}
+
+priv fn count_table_rows(db: marrow.cyto_sqlite.Db, sql: str) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let st = db.prepare(sql)?
+    defer st.finalize()
+    if st.step()? == .Row {
+        st.col_i64(0)
+    } else {
+        0
+    }
+}
+
+priv struct InviteRaceOutcome {
+    pub status: u16
+    pub token: Option<str>
+    pub refused: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Auth callback-route (#319, #320, #321, #322)
+// ---------------------------------------------------------------------------
+
+test "parity(roam-auth): [callback-route.test.ts] #319 returns the browser to a loopback page's own origin" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let origins: [str; 2] = ["http://127.0.0.1:4123", "http://localhost:4123"]
+        let r = OAuthReturns.new()
+        for i in 0..2u64 {
+            let origin = origins[i]
+            let state = "st-loop-$i"
+            let caught_opt = redirect_catcher_expect(mut r, origin, .Loopback { path: .None }, .Some(state.clone()))?
+            let .Some(caught) = caught_opt else { assert false; return }
+            assert caught.uri == "$origin$OAUTH_CALLBACK_PATH"
+
+            let resp = callback_route_response("GET", mut r, origin, OAUTH_CALLBACK_PATH, "state=$state&code=code-$i")?
+            assert resp.status == 200u16
+            let resolved = resolve_caught_redirect(r, caught, false)?
+            assert resolved == .Some("$origin$OAUTH_CALLBACK_PATH?code=code-$i&state=$state")
+
+            // Single-use: replaying the same return is rejected.
+            let replay = callback_route_response("GET", mut r, origin, OAUTH_CALLBACK_PATH, "state=$state&code=code-$i")?
+            assert replay.status == 400u16
+        }
+    }
+}
+
+test "parity(roam-auth): [callback-route.test.ts] #320 leaves a loopback flow to itself on an https host, and returns an any flow there" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let https_host = "https://probe.example.test"
+        let r = OAuthReturns.new()
+        let loopback_caught = redirect_catcher_expect(mut r, https_host, .Loopback { path: .None }, .Some("st-lb-https"))?
+        assert loopback_caught.is_none()
+        assert r.entries.len() == 0u64
+
+        let any_opt = redirect_catcher_expect(mut r, https_host, .Any, .Some("st-any-https"))?
+        let .Some(any_caught) = any_opt else { assert false; return }
+        assert any_caught.uri == "$https_host$OAUTH_CALLBACK_PATH"
+        let resp = callback_route_response("GET", mut r, https_host, OAUTH_CALLBACK_PATH, "state=st-any-https&code=ok-any")?
+        assert resp.status == 200u16
+        assert resolve_caught_redirect(r, any_caught, false)? == .Some("$https_host$OAUTH_CALLBACK_PATH?code=ok-any&state=st-any-https")
+    }
+}
+
+test "parity(roam-auth): [callback-route.test.ts] #321 leaves an exact flow to itself" {
+    let local = "http://127.0.0.1:4123"
+    let r = OAuthReturns.new()
+    let caught = redirect_catcher_expect(
+        mut r,
+        local,
+        .Exact { uri: "http://localhost:1455/auth/callback" },
+        .Some("st-exact")
+    )?
+    assert caught.is_none()
+    assert r.entries.len() == 0u64
+}
+
+test "parity(roam-auth): [callback-route.test.ts] #322 is not given to a sign-in no page started" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let r = OAuthReturns.new()
+        let caught = redirect_catcher_expect(mut r, "", .Loopback { path: .None }, .Some("st-no-page"))?
+        assert caught.is_none()
+        assert r.entries.len() == 0u64
+        let resp = callback_route_response("GET", mut r, "http://127.0.0.1:4123", OAUTH_CALLBACK_PATH, "state=st-no-page&code=x")?
+        assert resp.status == 400u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real concurrent WAL SQLite races (#3731, #5907, #5932)
+// ---------------------------------------------------------------------------
+
+test "parity(roam-onboarding): [server.test.ts] #3731 makes one session when two tabs open the track at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "onb-race.sqlite")
+        {
+            let setup_db = open_w25e_db(db_path)?
+            defer setup_db.close()
+            init_w25e_schema(setup_db)?
+        }
+
+        let ready_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let go_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move go_ch)
+
+        let results = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move results)
+        let results_a = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_a)
+        let results_b = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_b)
+
+        scope {
+            let task_a = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(1u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try onboarding_open_session(db, true, "kim", "coding", "pi", "ws-kim-a")) is .Ok(ws) {
+                            std.sync.Shared.with_mutex(results_a) { mut v => v.push(ws) }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(1u8)
+                    }
+                }
+            }
+            let task_b = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(2u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try onboarding_open_session(db, true, "kim", "coding", "pi", "ws-kim-b")) is .Ok(ws) {
+                            std.sync.Shared.with_mutex(results_b) { mut v => v.push(ws) }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(2u8)
+                    }
+                }
+            }
+
+            let _ = (try ready_ch.recv()).ok()
+            let _ = (try ready_ch.recv()).ok()
+            assert go_ch.send(1u8).is_ok()
+            assert go_ch.send(1u8).is_ok()
+
+            let _ = std.tasks.Task.join(move task_a)
+            let _ = std.tasks.Task.join(move task_b)
+        }
+
+        let got: Vec<str> = []
+        std.sync.Shared.with_mutex(results) { mut v =>
+            for i in 0..v.len() {
+                got.push(v[i].clone())
+            }
+        }
+        assert got.len() == 2u64
+        assert got[0] == got[1]
+        assert got[0] == "ws-kim-a" || got[0] == "ws-kim-b"
+        let loser = if got[0] == "ws-kim-a" { "ws-kim-b" } else { "ws-kim-a" }
+
+        let check_db = open_w25e_db(db_path)?
+        defer check_db.close()
+        assert count_table_rows(check_db, "SELECT COUNT(*) FROM roam_onboarding_workspaces;")? == 1
+        assert onboarding_workspace_info(check_db, got[0])? == .Some(("pi", false, false))
+        assert onboarding_workspace_info(check_db, loser)?.is_none()
+        assert onboarding_tracks_of(check_db, true, "kim")? == [
+            OnboardingTrackProgress { track: "coding", workspace: .Some(got[0].clone()), step: "things", finished: false }
+        ]
+    }
+}
+
+test "parity(roam-sign-in): [flow.test.ts] #5907 makes one person of two first completions of one subject at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "flow-race.sqlite")
+        {
+            let setup_db = open_w25e_db(db_path)?
+            defer setup_db.close()
+            init_w25e_schema(setup_db)?
+        }
+
+        let t0: i64 = 1700000000000
+        let ready_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let go_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move go_ch)
+
+        let results = std.sync.Shared.new_mutex<Vec<(str, str, str)>>([])
+        defer std.sync.Shared.release_mutex(move results)
+        let results_a = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_a)
+        let results_b = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_b)
+
+        scope {
+            let task_a = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(1u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try complete_identity_sign_in_atomic(db, "idp", "kim@idp", "Kim", "p-kim-a", .None, "tab-a", .Browser, t0)) is .Ok(res) {
+                            match move res {
+                                .SignedIn { person, issued } => {
+                                    std.sync.Shared.with_mutex(results_a) { mut v =>
+                                        v.push((person, issued.sign_in, issued.wire_token))
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(1u8)
+                    }
+                }
+            }
+            let task_b = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(2u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try complete_identity_sign_in_atomic(db, "idp", "kim@idp", "Kim", "p-kim-b", .None, "tab-b", .Browser, t0 + 50)) is .Ok(res) {
+                            match move res {
+                                .SignedIn { person, issued } => {
+                                    std.sync.Shared.with_mutex(results_b) { mut v =>
+                                        v.push((person, issued.sign_in, issued.wire_token))
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(2u8)
+                    }
+                }
+            }
+
+            let _ = (try ready_ch.recv()).ok()
+            let _ = (try ready_ch.recv()).ok()
+            assert go_ch.send(1u8).is_ok()
+            assert go_ch.send(1u8).is_ok()
+
+            let _ = std.tasks.Task.join(move task_a)
+            let _ = std.tasks.Task.join(move task_b)
+        }
+
+        let got: Vec<(str, str, str)> = []
+        std.sync.Shared.with_mutex(results) { mut v =>
+            for i in 0..v.len() {
+                got.push((v[i].0.clone(), v[i].1.clone(), v[i].2.clone()))
+            }
+        }
+        assert got.len() == 2u64
+        assert got[0].0 == got[1].0
+        assert got[0].0 == "p-kim-a" || got[0].0 == "p-kim-b"
+        assert got[0].1 != got[1].1
+
+        let check_db = open_w25e_db(db_path)?
+        defer check_db.close()
+        assert count_table_rows(check_db, "SELECT COUNT(*) FROM roam_persons;")? == 1
+        assert count_table_rows(check_db, "SELECT COUNT(*) FROM roam_identities;")? == 1
+        assert count_table_rows(check_db, "SELECT COUNT(*) FROM roam_sign_ins;")? == 2
+        assert verify_sign_in(check_db, got[0].2, t0 + 100)? is .Valid { .. }
+        assert verify_sign_in(check_db, got[1].2, t0 + 100)? is .Valid { .. }
+    }
+}
+
+test "parity(roam-sign-in): [invite.test.ts] #5932 two completions of a one-use link at once: one signs in and keeps it, the other is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "inv-race.sqlite")
+        let t0: i64 = 1700000000000
+        let inv = ""
+        {
+            let setup_db = open_w25e_db(db_path)?
+            defer setup_db.close()
+            init_w25e_schema(setup_db)?
+            create_workspace_row(setup_db, "pi", "", "Pi")?
+            create_workspace_row(setup_db, "fam", "pi", "Family")?
+            create_person_row(setup_db, "p-anna", "Anna", "test")?
+            set_workspace_role(setup_db, "fam", "p-anna", "admin")?
+            inv = create_invite_row(setup_db, InviteCreateSpec {
+                workspace: "fam",
+                thing: "",
+                role: "editor",
+                note: "",
+                inviter: "p-anna",
+                inviter_is_plugin: false,
+                uses_limit: 1,
+                expires_at: .None,
+            })?
+        }
+
+        let ready_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let go_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move go_ch)
+
+        let results = std.sync.Shared.new_mutex<Vec<InviteRaceOutcome>>([])
+        defer std.sync.Shared.release_mutex(move results)
+        let results_a = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_a)
+        let results_b = std.sync.Shared.share(results)
+        defer std.sync.Shared.release_mutex(move results_b)
+
+        scope {
+            let task_a = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(1u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try redeem_invite_http(db, true, inv, true, true, "Leo", .None, "tab-a", t0)) is .Ok(r) {
+                            std.sync.Shared.with_mutex(results_a) { mut v =>
+                                v.push(InviteRaceOutcome { status: r.status, token: r.issued_token, refused: r.refused })
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(1u8)
+                    }
+                }
+            }
+            let task_b = fork {
+                match try open_w25e_db(db_path) {
+                    .Ok(db) => {
+                        defer db.close()
+                        let _ = ready_ch.send(2u8)
+                        let _ = (try go_ch.recv()).ok()
+                        if (try redeem_invite_http(db, true, inv, true, true, "Leo", .None, "tab-b", t0)) is .Ok(r) {
+                            std.sync.Shared.with_mutex(results_b) { mut v =>
+                                v.push(InviteRaceOutcome { status: r.status, token: r.issued_token, refused: r.refused })
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let _ = ready_ch.send(2u8)
+                    }
+                }
+            }
+
+            let _ = (try ready_ch.recv()).ok()
+            let _ = (try ready_ch.recv()).ok()
+            assert go_ch.send(1u8).is_ok()
+            assert go_ch.send(1u8).is_ok()
+
+            let _ = std.tasks.Task.join(move task_a)
+            let _ = std.tasks.Task.join(move task_b)
+        }
+
+        let got: Vec<InviteRaceOutcome> = []
+        std.sync.Shared.with_mutex(results) { mut v =>
+            for i in 0..v.len() {
+                got.push(InviteRaceOutcome {
+                    status: v[i].status,
+                    token: v[i].token.clone(),
+                    refused: v[i].refused.clone(),
+                })
+            }
+        }
+        assert got.len() == 2u64
+        let winner_tok = if got[0].status == 200u16 {
+            assert got[1].status == 403u16
+            assert got[1].refused == .Some("invalid")
+            assert got[1].token.is_none()
+            got[0].token.clone()
+        } else {
+            assert got[0].status == 403u16
+            assert got[0].refused == .Some("invalid")
+            assert got[0].token.is_none()
+            assert got[1].status == 200u16
+            got[1].token.clone()
+        }
+        let .Some(tok) = winner_tok else { assert false; return }
+
+        let check_db = open_w25e_db(db_path)?
+        defer check_db.close()
+        assert count_persons_named(check_db, "Leo")? == 1
+        assert count_table_rows(check_db, "SELECT COUNT(*) FROM roam_sign_ins;")? == 1
+        assert read_invite_state(check_db, inv)? == .Some((1, ""))
+        assert verify_sign_in(check_db, tok, t0 + 100)? is .Valid { .. }
+    }
+}
