@@ -126,7 +126,7 @@ typedef struct {
     uint32_t img_flags;
     bool valid;
     bool is_dmabuf;
-    bool needs_foreign_acquire;
+    bool acquired;
     int wait_fence_fd;
     void *wpe_buffer;
     BpBufferReleaseFn release_fn;
@@ -548,7 +548,13 @@ BpVkDevice *bp_vk_device_get(const char *preferred_render_node) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    // glslc targeting Vulkan 1.3 emits DemoteToHelperInvocation for fragment discard.
+    VkPhysicalDeviceVulkan13Features features13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .shaderDemoteToHelperInvocation = VK_TRUE,
+    };
     VkDeviceCreateInfo dci = {
+        .pNext = &features13,
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
@@ -570,7 +576,8 @@ BpVkDevice *bp_vk_device_get(const char *preferred_render_node) {
         dev->has_explicit_sync = (dev->pfn_import_sem_fd != NULL);
     }
 
-    bp_probe_dmabuf_formats(dev);
+    // Without foreign queue ownership transfers we cannot preserve WPE's image contents.
+    if (dev->has_queue_foreign && dev->pfn_get_mem_fd_props) bp_probe_dmabuf_formats(dev);
     g_vk_dev = dev;
     return dev;
 }
@@ -847,7 +854,7 @@ static void bp_destroy_tex_res(BpVkDevice *dev, BpVkTex *t) {
     if (t->mem) { vkFreeMemory(dev->device, t->mem, NULL); t->mem = VK_NULL_HANDLE; }
     t->valid = false;
     t->is_dmabuf = false;
-    t->needs_foreign_acquire = false;
+    t->acquired = false;
     t->wpe_buffer = NULL;
     t->release_fn = NULL;
     t->release_ctx = NULL;
@@ -890,7 +897,7 @@ static void bp_retire_tex_deferred(BpVkTarget *tgt, BpVkTex *t) {
         t->dset = VK_NULL_HANDLE;
         t->valid = false;
         t->is_dmabuf = false;
-        t->needs_foreign_acquire = false;
+        t->acquired = false;
         t->wpe_buffer = NULL;
         t->release_fn = NULL;
         t->release_ctx = NULL;
@@ -1750,7 +1757,7 @@ bool bp_vk_target_import_dmabuf(BpVkTarget *tgt, uint32_t ext_slot,
     t->img_flags = img_flags;
     t->valid = true;
     t->is_dmabuf = true;
-    t->needs_foreign_acquire = true;
+    t->acquired = false;
     t->wait_fence_fd = wait_fd;
     t->wpe_buffer = wpe_buffer;
     t->release_fn = release_fn;
@@ -1815,7 +1822,7 @@ bool bp_vk_target_upload_external_shm(BpVkTarget *tgt, uint32_t ext_slot,
     t->img_flags = img_flags;
     t->valid = true;
     t->is_dmabuf = false;
-    t->needs_foreign_acquire = false;
+    t->acquired = false;
     t->wpe_buffer = wpe_buffer;
     t->release_fn = release_fn;
     t->release_ctx = release_ctx;
@@ -1841,7 +1848,7 @@ void bp_vk_target_release_external_sync(BpVkTarget *tgt, uint32_t ext_slot) {
     bp_destroy_tex_res(dev, t);
     t->valid = false;
     t->is_dmabuf = false;
-    t->needs_foreign_acquire = false;
+    t->acquired = false;
     t->wpe_buffer = NULL;
     t->release_fn = NULL;
     t->release_ctx = NULL;
@@ -1873,6 +1880,28 @@ static void bp_draw_images_range(BpVkTarget *tgt, VkCommandBuffer cb, uint32_t s
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tgt->image_pl, 1, 1, &ds, 0, NULL);
         vkCmdDraw(cb, 6, 1, 0, i);
     }
+}
+
+// Foreign producers hand off populated DMA-BUFs in GENERAL. Acquiring from
+// UNDEFINED permits the driver to discard the very pixels we are about to sample.
+// Return ownership in the same submission before the fence permits WPE reuse.
+static void bp_transfer_dmabuf(VkCommandBuffer cb, BpVkDevice *dev, BpVkTex *tex, bool acquire) {
+    VkImageMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = acquire ? 0 : VK_ACCESS_SHADER_READ_BIT,
+        .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
+        .oldLayout = acquire ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .newLayout = acquire ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : dev->queue_family,
+        .dstQueueFamilyIndex = acquire ? dev->queue_family : VK_QUEUE_FAMILY_FOREIGN_EXT,
+        .image = tex->image,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cb,
+                         acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         acquire ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 0, NULL, 0, NULL, 1, &bar);
+    tex->acquired = acquire;
 }
 
 uint64_t bp_vk_target_render(
@@ -2224,7 +2253,7 @@ uint64_t bp_vk_target_render(
                 };
                 if (dev->pfn_import_sem_fd(d, &isfi) == VK_SUCCESS) {
                     wait_sems[n_wait] = sem;
-                    wait_stages[n_wait] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                    wait_stages[n_wait] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                     n_wait++;
                     tgt->frame_sems[fi][tgt->frame_sem_count[fi]++] = sem;
                     tex->wait_fence_fd = -1;
@@ -2235,22 +2264,8 @@ uint64_t bp_vk_target_render(
                 }
             }
         }
-        if (tex->needs_foreign_acquire) {
-            VkImageMemoryBarrier bar = {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .srcAccessMask = 0,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                .srcQueueFamilyIndex = dev->has_queue_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = dev->has_queue_foreign ? dev->queue_family : VK_QUEUE_FAMILY_IGNORED,
-                .image = tex->image,
-                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-            };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 0, 0, NULL, 0, NULL, 1, &bar);
-            tex->needs_foreign_acquire = false;
+        if (!tex->acquired) {
+            bp_transfer_dmabuf(cb, dev, tex, true);
         }
     }
 
@@ -2298,6 +2313,12 @@ uint64_t bp_vk_target_render(
     }
 
     vkCmdEndRenderPass(cb);
+    for (uint32_t i = 0; i < i_total; i++) {
+        int32_t ix = bp_resolve_tex_slot(tgt->img_scratch[i].image);
+        if (ix >= 0 && tgt->textures[ix].acquired) {
+            bp_transfer_dmabuf(cb, dev, &tgt->textures[ix], false);
+        }
+    }
     vkEndCommandBuffer(cb);
 
     VkSubmitInfo si = {

@@ -350,6 +350,15 @@ static gboolean bp_display_connect(WPEDisplay *display, GError **error) {
             BpVkDevice *vk = bp_vk_device_get(g_wpe_render_node);
             uint32_t count = 0;
             const BpDrmFmtMod *fmts = bp_vk_device_dmabuf_formats(vk, &count);
+            // WPE_BUFFER_FORMAT overrides the advertised Vulkan list. If its DRM
+            // fourcc cannot be sampled, negotiate SHM before the web process starts.
+            const char *override = g_getenv("WPE_BUFFER_FORMAT");
+            if (override && strlen(override) >= 4) {
+                uint32_t fourcc = fourcc_code(override[0], override[1], override[2], override[3]);
+                uint32_t i = 0;
+                while (i < count && fmts[i].fourcc != fourcc) i++;
+                if (i == count) count = 0;
+            }
             if (fmts && count > 0) {
                 WPEBufferFormatsBuilder *builder = wpe_buffer_formats_builder_new(self->drm_device);
                 wpe_buffer_formats_builder_append_group(builder, NULL, WPE_BUFFER_FORMAT_USAGE_RENDERING);
@@ -392,7 +401,9 @@ static WPEDRMDevice *bp_display_get_drm_device(WPEDisplay *display) {
 }
 
 static WPEBufferFormats *bp_display_get_preferred_buffer_formats(WPEDisplay *display) {
-    return g_wpe_force_shm ? NULL : BP_WPE_DISPLAY(display)->formats;
+    // WPEDisplay caches and releases the vfunc result independently of our display.
+    WPEBufferFormats *formats = BP_WPE_DISPLAY(display)->formats;
+    return !g_wpe_force_shm && formats ? g_object_ref(formats) : NULL;
 }
 
 // Keep n_screens = 0 (proven requirement for libWPEWebKit 2.54.6 to avoid SIGABRT on load_uri).
@@ -1196,6 +1207,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     webkit_user_script_unref(us);
 
     wv->settings = webkit_settings_new();
+    webkit_settings_set_user_agent_with_application_details(wv->settings, "RiboWPE", "1");
     webkit_settings_set_enable_developer_extras(wv->settings, TRUE);
     webkit_settings_set_enable_write_console_messages_to_stdout(wv->settings, TRUE);
 
