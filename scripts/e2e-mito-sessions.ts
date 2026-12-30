@@ -1,0 +1,2223 @@
+#!/usr/bin/env bun
+/**
+ * Black-box live E2E suite for `mito` sessions, tree traversal/branching, compaction,
+ * prompt queueing, and settings persistence through the REAL compiled `mito` binary.
+ *
+ * Usage:
+ *   bun scripts/e2e-mito-sessions.ts --bin /path/to/mito [--verbose] [--filter <substr>]
+ *
+ * Safety:
+ *   - Requires an explicit --bin path (exits 2 if omitted/missing).
+ *   - Uses isolated temp HOME, PI_CODING_AGENT_DIR, workspace, and session dirs.
+ *   - Drives --print, --mode json, --mode rpc, --session, --continue, --no-session,
+ *     against a single loopback OpenAI-compatible SSE server on 127.0.0.1:0.
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+interface ToolCallTurn {
+  id: string;
+  name: string;
+  arguments?: Record<string, unknown> | string;
+}
+
+interface TurnUsage {
+  input?: number;
+  output?: number;
+  total?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+interface HoldGate {
+  wait: Promise<void>;
+  onEnter: () => void;
+}
+
+interface MockTurn {
+  text?: string | string[];
+  toolCalls?: ToolCallTurn[];
+  finishReason?: string;
+  usage?: TurnUsage;
+  httpStatus?: number;
+  httpBody?: string;
+  contentType?: string;
+  hold?: HoldGate;
+}
+
+interface CapturedRequest {
+  path: string;
+  method: string;
+  headers: Record<string, string>;
+  rawBody: string;
+  body: Record<string, unknown>;
+}
+
+interface ScenarioResult {
+  name: string;
+  passed: boolean;
+  ms: number;
+  detail: string;
+}
+
+function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: string } {
+  let bin = "";
+  let verbose = false;
+  let filter = "";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bin") {
+      if (i + 1 >= argv.length) {
+        console.error("Error: --bin requires a path.\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
+        process.exit(2);
+      }
+      bin = argv[++i];
+    } else if (arg.startsWith("--bin=")) {
+      bin = arg.slice("--bin=".length);
+    } else if (arg === "--verbose" || arg === "-v") {
+      verbose = true;
+    } else if (arg === "--filter" || arg === "-f") {
+      if (i + 1 >= argv.length) {
+        console.error("Error: --filter requires a substring.\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
+        process.exit(2);
+      }
+      filter = argv[++i];
+    } else if (arg.startsWith("--filter=")) {
+      filter = arg.slice("--filter=".length);
+    } else if (arg === "--help" || arg === "-h") {
+      console.log("Usage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
+      process.exit(0);
+    } else {
+      console.error(`Error: unknown argument: ${arg}\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]`);
+      process.exit(2);
+    }
+  }
+  if (!bin) {
+    console.error("Error: --bin <path-to-compiled-mito> is required.\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
+    process.exit(2);
+  }
+  if (!existsSync(bin)) {
+    console.error(`Error: compiled mito binary not found: "${bin}". Pass --bin <path-to-compiled-mito>.`);
+    process.exit(2);
+  }
+  return { bin: resolve(bin), verbose, filter };
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+function sseFrame(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function chunkList(value: string | string[] | undefined, parts = 2): string[] {
+  if (value === undefined) return [];
+  if (Array.isArray(value)) return value;
+  if (value.length <= 2) return [value];
+  const n = Math.max(1, Math.min(parts, value.length));
+  const size = Math.ceil(value.length / n);
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += size) out.push(value.slice(i, i + size));
+  return out;
+}
+
+function createMockAiServer() {
+  let queue: MockTurn[] = [];
+  const requests: CapturedRequest[] = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method !== "POST") {
+        return new Response(`Not found: ${url.pathname}`, { status: 404 });
+      }
+      const rawBody = await req.text();
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const headers: Record<string, string> = {};
+      req.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      const captured: CapturedRequest = {
+        path: url.pathname,
+        method: req.method,
+        headers,
+        rawBody,
+        body,
+      };
+      requests.push(captured);
+
+      if (queue.length === 0) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: `Unexpected mock request #${requests.length}: ${url.pathname} (no scripted turn remaining)`,
+            },
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const turn = queue.shift()!;
+
+      if (turn.httpStatus !== undefined) {
+        const status = turn.httpStatus;
+        const errBody = turn.httpBody ?? '{"error":{"message":"s9 mock provider error"}}';
+        return new Response(errBody, {
+          status,
+          headers: {
+            "Content-Type": turn.contentType ?? "application/json",
+            ...(status === 429 ? { "Retry-After": "0" } : {}),
+          },
+        });
+      }
+
+      if (!url.pathname.endsWith("/chat/completions")) {
+        return new Response(`Unsupported path: ${url.pathname}`, { status: 404 });
+      }
+      const model = typeof body.model === "string" ? body.model : "mock-model";
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          let closed = false;
+          const send = (frame: string): boolean => {
+            if (closed || req.signal.aborted) return false;
+            try {
+              controller.enqueue(encoder.encode(frame));
+              return true;
+            } catch {
+              closed = true;
+              return false;
+            }
+          };
+          const sendDelta = (delta: Record<string, unknown>, finish: string | null = null, extra: Record<string, unknown> = {}) =>
+            send(
+              sseFrame({
+                id: "chatcmpl-s9",
+                object: "chat.completion.chunk",
+                created: 1,
+                model,
+                ...extra,
+                choices: [{ index: 0, delta, finish_reason: finish }],
+              }),
+            );
+
+          if (!sendDelta({ role: "assistant" })) return;
+          const chunks = chunkList(turn.text, 2);
+          if (turn.hold) {
+            if (chunks.length === 0) chunks.push("held-chunk");
+            if (!sendDelta({ content: chunks[0] })) return;
+            turn.hold.onEnter();
+            await turn.hold.wait;
+            for (let i = 1; i < chunks.length; i++) {
+              if (req.signal.aborted) {
+                closed = true;
+                break;
+              }
+              if (!sendDelta({ content: chunks[i] })) return;
+            }
+          } else {
+            for (const chunk of chunks) {
+              if (!sendDelta({ content: chunk })) return;
+            }
+          }
+          if (closed || req.signal.aborted) return;
+
+          if (turn.toolCalls && turn.toolCalls.length > 0) {
+            for (let idx = 0; idx < turn.toolCalls.length; idx++) {
+              const tc = turn.toolCalls[idx];
+              const rawArgs = typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments ?? {});
+              if (!sendDelta({
+                tool_calls: [
+                  {
+                    index: idx,
+                    id: tc.id,
+                    type: "function",
+                    function: { name: tc.name, arguments: rawArgs },
+                  },
+                ],
+              })) return;
+            }
+          }
+          const finish = turn.finishReason ?? (turn.toolCalls && turn.toolCalls.length > 0 ? "tool_calls" : "stop");
+          const u = turn.usage ?? {};
+          const prompt = u.input ?? 12;
+          const cached = u.cacheRead ?? 0;
+          const completion = u.output ?? 5;
+          const usage: Record<string, unknown> = {
+            prompt_tokens: prompt + cached + (u.cacheWrite ?? 0),
+            completion_tokens: completion,
+            total_tokens: u.total ?? prompt + cached + (u.cacheWrite ?? 0) + completion,
+          };
+          if (cached > 0 || u.cacheWrite) {
+            usage.prompt_tokens_details = {
+              cached_tokens: cached,
+              ...(u.cacheWrite ? { cache_write_tokens: u.cacheWrite } : {}),
+            };
+          }
+          if (!sendDelta({}, finish, { usage })) return;
+          send("data: [DONE]\n\n");
+          if (!closed && !req.signal.aborted) {
+            controller.close();
+            closed = true;
+          }
+        },
+        cancel() {
+          // client aborted
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      });
+    },
+  });
+
+  return {
+    origin: `http://127.0.0.1:${server.port}`,
+    requests,
+    setTurns(turns: MockTurn[]) {
+      queue = [...turns];
+    },
+    reset() {
+      queue = [];
+      requests.length = 0;
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+interface IsolatedEnv {
+  root: string;
+  home: string;
+  agentDir: string;
+  cwd: string;
+  sessionsDir: string;
+  modelsJsonPath: string;
+  settingsJsonPath: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+function defaultSettingsObj(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
+    cacheWarming: "off",
+    autoCompact: true,
+    ...overrides,
+  };
+}
+
+function defaultModelsConfig(origin: string) {
+  return {
+    providers: {
+      "s9-oai": {
+        name: "S9 OpenAI Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        apiKey: "sk-s9-key",
+        models: [
+          {
+            id: "mock-model",
+            name: "S9 Mock Model",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+          },
+          {
+            id: "reasoning-model",
+            name: "S9 Reasoning Model",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 8192,
+            thinkingLevelMap: { xhigh: "xhigh" },
+          },
+          {
+            id: "alt-model",
+            name: "S9 Alt Model",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+            thinkingLevelMap: { xhigh: "xhigh" },
+          },
+        ],
+      },
+      "s9-alt": {
+        name: "S9 Alt Provider Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        apiKey: "sk-s9-alt-key",
+        models: [
+          {
+            id: "alt-model",
+            name: "S9 Alt Provider Model",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+            thinkingLevelMap: { xhigh: "xhigh" },
+          },
+        ],
+      },
+    },
+  };
+}
+
+function createIsolatedEnv(
+  origin: string,
+  opts: { modelsRaw?: string; settingsRaw?: string; settingsObj?: Record<string, unknown> } = {},
+): IsolatedEnv {
+  const root = mkdtempSync(join(tmpdir(), "mito-sessions-e2e-"));
+  const home = join(root, "home");
+  const agentDir = join(home, [".pi", "agent"].join("/"));
+  const cwd = join(root, "workspace");
+  const sessionsDir = join(root, "sessions");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+
+  const modelsJsonPath = join(agentDir, "models.json");
+  writeFileSync(
+    modelsJsonPath,
+    opts.modelsRaw ?? `${JSON.stringify(defaultModelsConfig(origin), null, 2)}\n`,
+    "utf8",
+  );
+  const settingsJsonPath = join(agentDir, "settings.json");
+  const settingsRaw = opts.settingsRaw ?? `${JSON.stringify(defaultSettingsObj(opts.settingsObj), null, 2)}\n`;
+  writeFileSync(settingsJsonPath, settingsRaw, "utf8");
+
+  writeFileSync(join(cwd, "a.txt"), "ALPHA_FILE_CONTENT\n", "utf8");
+  writeFileSync(join(cwd, "b.txt"), "BETA_FILE_CONTENT\n", "utf8");
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    PI_CODING_AGENT_DIR: agentDir,
+    TERM: "xterm-256color",
+    NO_COLOR: "1",
+  };
+  return {
+    root,
+    home,
+    agentDir,
+    cwd,
+    sessionsDir,
+    modelsJsonPath,
+    settingsJsonPath,
+    env,
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function writeProjectSettings(env: IsolatedEnv, obj: Record<string, unknown>): string {
+  const piDir = join(env.cwd, ".pi");
+  mkdirSync(piDir, { recursive: true });
+  const p = join(piDir, "settings.json");
+  writeFileSync(p, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+  return p;
+}
+
+function writeProjectSettingsRaw(env: IsolatedEnv, raw: string): string {
+  const piDir = join(env.cwd, ".pi");
+  mkdirSync(piDir, { recursive: true });
+  const p = join(piDir, "settings.json");
+  writeFileSync(p, raw, "utf8");
+  return p;
+}
+
+async function runMito(
+  bin: string,
+  args: string[],
+  env: IsolatedEnv,
+  timeoutMs = 25_000,
+  stdinData?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn([bin, ...args], {
+    cwd: env.cwd,
+    env: env.env,
+    stdin: stdinData === undefined ? "ignore" : "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (stdinData !== undefined) {
+    try {
+      proc.stdin.write(stdinData);
+      proc.stdin.end();
+    } catch {
+      // ignore
+    }
+  }
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  if (timedOut) {
+    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+  }
+  return { code, stdout, stderr };
+}
+
+const COMMON_FLAGS = [
+  "--no-extensions",
+  "--no-mcp",
+  "--no-skills",
+  "--no-prompt-templates",
+  "--no-themes",
+  "--no-context-files",
+];
+
+function cliArgs(provider: string, model: string, extra: string[] = []): string[] {
+  return [...COMMON_FLAGS, "--provider", provider, "--model", model, ...extra];
+}
+
+function noTools(): string[] {
+  return ["--tools", "none"];
+}
+
+function parseJsonLines(text: string): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const obj = JSON.parse(line);
+    if (obj && typeof obj === "object") out.push(obj as Record<string, unknown>);
+  }
+  return out;
+}
+
+function walkFiles(dir: string, ext?: string): string[] {
+  const out: string[] = [];
+  if (!existsSync(dir)) return out;
+  const visit = (current: string) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(current);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const full = join(current, name);
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) visit(full);
+      else if (st.isFile() && (!ext || full.endsWith(ext))) out.push(full);
+    }
+  };
+  visit(dir);
+  return out.sort();
+}
+
+function jsonlFiles(env: IsolatedEnv): string[] {
+  return walkFiles(env.root, ".jsonl");
+}
+
+function readSession(path: string): { header: Record<string, unknown>; entries: Array<Record<string, unknown>>; raw: string } {
+  const raw = readFileSync(path, "utf8");
+  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+  assert(lines.length > 0, `session file is empty: ${path}`);
+  const header = JSON.parse(lines[0]) as Record<string, unknown>;
+  const entries = lines.slice(1).map((l) => JSON.parse(l) as Record<string, unknown>);
+  return { header, entries, raw };
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "text")
+    .map((b) => String((b as Record<string, unknown>).text ?? ""))
+    .join("");
+}
+
+function entryRole(e: Record<string, unknown>): string {
+  if (e.type === "message") {
+    const m = e.message as Record<string, unknown> | undefined;
+    return String(m?.role ?? "");
+  }
+  return String(e.type ?? "");
+}
+
+function entryMessageText(e: Record<string, unknown>): string {
+  if (e.type !== "message") return "";
+  const m = e.message as Record<string, unknown> | undefined;
+  if (!m) return "";
+  const role = String(m.role ?? "");
+  if (role === "toolResult") {
+    return `${String(m.toolName ?? "")}:${contentText(m.content)}`;
+  }
+  return contentText(m.content);
+}
+
+function entriesOfRole(entries: Array<Record<string, unknown>>, role: string): Array<Record<string, unknown>> {
+  return entries.filter((e) => entryRole(e) === role);
+}
+
+function requestMessagesJson(req: CapturedRequest): string {
+  return JSON.stringify(req.body.messages ?? []);
+}
+
+function requestUserTexts(req: CapturedRequest): string[] {
+  const msgs = (req.body.messages as Array<Record<string, unknown>> | undefined) ?? [];
+  return msgs
+    .filter((m) => m.role === "user")
+    .map((m) => contentText(m.content));
+}
+
+function makeGate(): { hold: HoldGate; entered: Promise<void>; release: () => void } {
+  let markEntered = () => {};
+  const entered = new Promise<void>((resolveEntered) => {
+    markEntered = resolveEntered;
+  });
+  let releaseGate = () => {};
+  const wait = new Promise<void>((resolveWait) => {
+    releaseGate = resolveWait;
+  });
+  return {
+    hold: {
+      wait,
+      onEnter: () => markEntered(),
+    },
+    entered,
+    release: () => releaseGate(),
+  };
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 4_000, label = "condition"): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (pred()) return;
+    await Bun.sleep(15);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+class RpcClient {
+  private proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
+  private buffer = "";
+  private lines: Array<Record<string, unknown>> = [];
+  private waiters: Array<{
+    pred: (ev: Record<string, unknown>) => boolean;
+    resolve: (ev: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private closed = false;
+  private fatalError: Error | null = null;
+  private stderrBuf = "";
+  private readerPromise: Promise<void>;
+  readonly transcript: Array<Record<string, unknown>> = [];
+
+  constructor(bin: string, args: string[], env: IsolatedEnv) {
+    this.proc = Bun.spawn([bin, ...args], {
+      cwd: env.cwd,
+      env: env.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    this.readerPromise = this.pumpStdout();
+    this.pumpStderr();
+  }
+
+  private async pumpStderr() {
+    const reader = this.proc.stderr.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.stderrBuf += dec.decode(value, { stream: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async pumpStdout() {
+    const reader = this.proc.stdout.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.buffer += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = this.buffer.indexOf("\n")) !== -1) {
+          const rawLine = this.buffer.slice(0, nl).trim();
+          this.buffer = this.buffer.slice(nl + 1);
+          if (!rawLine) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(rawLine) as Record<string, unknown>;
+          } catch (err) {
+            const parseErr = new Error(`Invalid RPC JSONL line: ${rawLine} (${String(err)})`);
+            this.fatalError = parseErr;
+            this.failAll(parseErr);
+            try {
+              this.proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          this.transcript.push(obj);
+          let matched = false;
+          for (let i = 0; i < this.waiters.length; i++) {
+            const w = this.waiters[i];
+            if (w.pred(obj)) {
+              this.waiters.splice(i, 1);
+              clearTimeout(w.timer);
+              w.resolve(obj);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) this.lines.push(obj);
+        }
+      }
+    } finally {
+      this.closed = true;
+      const closeErr = this.fatalError ?? new Error(`RPC stdout closed unexpectedly. stderr=${this.stderrBuf}`);
+      this.failAll(closeErr);
+    }
+  }
+
+  private failAll(err: Error) {
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+  }
+
+  send(cmd: Record<string, unknown>) {
+    this.proc.stdin.write(`${JSON.stringify(cmd)}\n`);
+    this.proc.stdin.flush();
+  }
+
+  waitFor(
+    pred: (ev: Record<string, unknown>) => boolean,
+    label: string,
+    timeoutMs = 15_000,
+  ): Promise<Record<string, unknown>> {
+    if (this.fatalError) {
+      return Promise.reject(this.fatalError);
+    }
+    for (let i = 0; i < this.lines.length; i++) {
+      if (pred(this.lines[i])) {
+        const [hit] = this.lines.splice(i, 1);
+        return Promise.resolve(hit);
+      }
+    }
+    if (this.closed) {
+      return Promise.reject(new Error(`RPC already closed while waiting for ${label}; stderr=${this.stderrBuf}`));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}; stderr=${this.stderrBuf}`));
+      }, timeoutMs);
+      this.waiters.push({ pred, resolve, reject, timer });
+    });
+  }
+
+  async waitForResponse(id: string, timeoutMs = 15_000): Promise<Record<string, unknown>> {
+    return this.waitFor((ev) => ev.type === "response" && ev.id === id, `response id=${id}`, timeoutMs);
+  }
+
+  async close(): Promise<number> {
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // ignore
+    }
+    const timer = setTimeout(() => {
+      try {
+        this.proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 5_000);
+    const code = await this.proc.exited;
+    clearTimeout(timer);
+    await Promise.race([this.readerPromise, Bun.sleep(200)]);
+    return code;
+  }
+
+  get stderr() {
+    return this.stderrBuf;
+  }
+}
+
+function isResponse(ev: Record<string, unknown>, command: string): boolean {
+  return ev.type === "response" && ev.command === command;
+}
+
+async function main() {
+  const { bin, verbose, filter } = parseArgs(process.argv.slice(2));
+  const mock = createMockAiServer();
+  const results: ScenarioResult[] = [];
+  let matched = 0;
+
+  const runScenario = async (
+    name: string,
+    fn: (env: IsolatedEnv) => Promise<string>,
+    envOpts: { modelsRaw?: string; settingsRaw?: string; settingsObj?: Record<string, unknown> } = {},
+  ) => {
+    if (filter && !name.includes(filter)) return;
+    matched++;
+    const t0 = performance.now();
+    const env = createIsolatedEnv(mock.origin, envOpts);
+    mock.reset();
+    try {
+      const detail = await fn(env);
+      const ms = Math.round(performance.now() - t0);
+      results.push({ name, passed: true, ms, detail });
+      if (verbose) console.log(`[PASS] ${name} (${ms}ms): ${detail}`);
+    } catch (err) {
+      const ms = Math.round(performance.now() - t0);
+      const msg = err instanceof Error ? err.message : String(err);
+      results.push({ name, passed: false, ms, detail: msg });
+      console.error(`[FAIL] ${name} (${ms}ms): ${msg}`);
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  try {
+    // ======================================================================
+    // Session JSONL v3 creation, deferred flush, and resume
+    // ======================================================================
+
+    await runScenario("01. --no-session creates zero session files on disk", async (env) => {
+      mock.setTurns([{ text: "EPHEMERAL_OK", usage: { input: 9, output: 4, total: 13 } }]);
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--no-session", "--mode", "json", "ephemeral prompt"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("EPHEMERAL_OK"), `missing reply: ${res.stdout.slice(0, 300)}`);
+      const events = parseJsonLines(res.stdout);
+      const sessEv = events.find((e) => e.type === "session");
+      assert(sessEv !== undefined && sessEv.version === 3, `missing session v3 event: ${JSON.stringify(events[0])}`);
+      const files = jsonlFiles(env);
+      assert(files.length === 0, `expected zero .jsonl files, found ${files.join(", ")}`);
+      return "ephemeral mode emitted session header, persisted 0 files";
+    });
+
+    await runScenario("02. persistent --print writes JSONL v3 header, cwd, parentId chain, roles and usage", async (env) => {
+      mock.setTurns([
+        { text: "PERSIST_REPLY", usage: { input: 21, output: 7, cacheRead: 3, cacheWrite: 1, total: 32 } },
+      ]);
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "PERSIST_USER"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("PERSIST_REPLY"), `stdout missing reply: ${JSON.stringify(res.stdout)}`);
+      const files = walkFiles(join(env.agentDir, "sessions"), ".jsonl");
+      assert(files.length === 1, `expected 1 default session file, found ${files.length}: ${files.join(", ")}`);
+      const { header, entries, raw } = readSession(files[0]);
+      assert(header.type === "session", `header.type=${String(header.type)}`);
+      assert(header.version === 3, `header.version=${String(header.version)}`);
+      assert(typeof header.id === "string" && String(header.id).length > 0, `header.id missing: ${JSON.stringify(header)}`);
+      assert(typeof header.timestamp === "string" && String(header.timestamp).length > 0, "header.timestamp missing");
+      assert(header.cwd === env.cwd, `header.cwd=${String(header.cwd)} expected=${env.cwd}`);
+      assert(raw.endsWith("\n"), "session file does not end with newline");
+
+      const modelChanges = entries.filter((e) => e.type === "model_change");
+      assert(modelChanges.length === 1, `expected 1 model_change, got ${modelChanges.length}`);
+      assert(modelChanges[0].provider === "s9-oai" && modelChanges[0].modelId === "mock-model", `model_change mismatch: ${JSON.stringify(modelChanges[0])}`);
+      const thinking = entries.filter((e) => e.type === "thinking_level_change");
+      assert(thinking.length === 1, `expected 1 thinking_level_change, got ${thinking.length}`);
+      const userEntries = entriesOfRole(entries, "user");
+      const asstEntries = entriesOfRole(entries, "assistant");
+      assert(userEntries.length === 1 && entryMessageText(userEntries[0]) === "PERSIST_USER", `user entry mismatch: ${JSON.stringify(userEntries)}`);
+      assert(asstEntries.length === 1 && entryMessageText(asstEntries[0]) === "PERSIST_REPLY", `assistant entry mismatch: ${JSON.stringify(asstEntries)}`);
+
+      const asstMsg = asstEntries[0].message as Record<string, unknown>;
+      const usage = asstMsg.usage as Record<string, unknown>;
+      assert(asstMsg.role === "assistant" && asstMsg.stopReason === "stop", `assistant metadata mismatch: ${JSON.stringify(asstMsg)}`);
+      assert(asstMsg.api === "openai-completions" && asstMsg.provider === "s9-oai" && asstMsg.model === "mock-model", `assistant model metadata mismatch: ${JSON.stringify(asstMsg)}`);
+      assert(usage.input === 21 && usage.output === 7 && usage.cacheRead === 3 && usage.cacheWrite === 1 && usage.totalTokens === 32, `usage mismatch: ${JSON.stringify(usage)}`);
+      assert(typeof asstMsg.timestamp === "number" && (asstMsg.timestamp as number) > 1_000_000_000_000, `assistant timestamp not epoch ms: ${String(asstMsg.timestamp)}`);
+
+      for (let i = 1; i < entries.length; i++) {
+        assert(entries[i].parentId === entries[i - 1].id, `parentId chain broken at index ${i}: ${JSON.stringify(entries[i])}`);
+      }
+      assert(entries[0].parentId === null, `first entry parentId must be null: ${JSON.stringify(entries[0])}`);
+      return `1 file, v3 header, ${entries.length} entries, parentId chain intact, assistant usage=${JSON.stringify(usage)}`;
+    });
+
+    await runScenario("03. --mode json stdout session header matches persisted header and emits structured events", async (env) => {
+      const sessPath = join(env.root, "json-mode-session.jsonl");
+      mock.setTurns([{ text: "JSON_MODE_REPLY", usage: { input: 5, output: 2, total: 7 } }]);
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "json", "--session", sessPath, "JSON_MODE_PROMPT"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const headerEv = events.find((e) => e.type === "session");
+      assert(headerEv !== undefined && headerEv.version === 3, `missing stdout session header: ${JSON.stringify(events[0])}`);
+      assert(events.some((e) => e.type === "message_end" && (e.message as Record<string, unknown>)?.role === "assistant"), "missing assistant message_end");
+      assert(events.some((e) => e.type === "agent_end"), "missing agent_end");
+      assert(events[events.length - 1]?.type === "agent_settled", `last event=${String(events[events.length - 1]?.type)}`);
+      const { header, entries } = readSession(sessPath);
+      assert(header.id === headerEv.id, `stdout id ${String(headerEv.id)} != file id ${String(header.id)}`);
+      assert(entries.some((e) => entryMessageText(e) === "JSON_MODE_PROMPT"), "file missing user prompt");
+      assert(entries.some((e) => entryMessageText(e) === "JSON_MODE_REPLY"), "file missing assistant reply");
+      return `stdout ${events.length} events, header id=${String(header.id)}, persisted entries=${entries.length}`;
+    });
+
+    await runScenario("04. --session <path> creates explicit file and multi-process resume replays history on wire", async (env) => {
+      const sessPath = join(env.root, "explicit", "resume.jsonl");
+      mock.setTurns([{ text: "Remembered token is COBALT-77." }]);
+      const t1 = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "My token is COBALT-77."]), env);
+      assert(t1.code === 0, `turn1 exit ${t1.code}: ${t1.stderr}`);
+      assert(existsSync(sessPath), `explicit session file missing: ${sessPath}`);
+      const first = readSession(sessPath);
+      assert(first.entries.some((e) => entryMessageText(e) === "My token is COBALT-77."), "turn1 user entry missing");
+
+      mock.reset();
+      mock.setTurns([{ text: "Your token was COBALT-77." }]);
+      const t2 = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "What was my token?"]), env);
+      assert(t2.code === 0, `turn2 exit ${t2.code}: ${t2.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 turn2 LLM request, got ${mock.requests.length}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("My token is COBALT-77."), `turn2 wire missing turn1 user: ${wire.slice(0, 500)}`);
+      assert(wire.includes("Remembered token is COBALT-77."), `turn2 wire missing turn1 assistant: ${wire.slice(0, 500)}`);
+      assert(wire.includes("What was my token?"), `turn2 wire missing new prompt: ${wire.slice(0, 500)}`);
+      const second = readSession(sessPath);
+      assert(second.header.id === first.header.id, "resume changed session id");
+      const rawHeaders = second.raw.split("\n").filter((l) => l.includes('"type":"session"'));
+      assert(rawHeaders.length === 1, `expected single header line, got ${rawHeaders.length}`);
+      assert(entriesOfRole(second.entries, "user").length === 2 && entriesOfRole(second.entries, "assistant").length === 2, "resumed session did not append turn2 entries");
+      return `explicit path resumed; turn2 request had ${(mock.requests[0].body.messages as unknown[]).length} messages; file entries=${second.entries.length}`;
+    });
+
+    await runScenario("05. --continue resumes most recent session from --session-dir", async (env) => {
+      mock.setTurns([{ text: "Saved marker is AMBER-99." }]);
+      const c1 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "Marker is AMBER-99."]),
+        env,
+      );
+      assert(c1.code === 0, `turn1 exit ${c1.code}: ${c1.stderr}`);
+      await Bun.sleep(15);
+      mock.reset();
+      mock.setTurns([{ text: "AMBER-99 confirmed." }]);
+      const c2 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--continue", "Repeat marker"]),
+        env,
+      );
+      assert(c2.code === 0, `continue exit ${c2.code}: ${c2.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 continue request, got ${mock.requests.length}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("Marker is AMBER-99.") && wire.includes("Saved marker is AMBER-99."), `--continue did not replay history: ${wire.slice(0, 500)}`);
+      const files = walkFiles(env.sessionsDir, ".jsonl");
+      assert(files.length === 1, `--continue should reuse existing file, found ${files.length}`);
+      return `--continue resumed ${files[0].split("/").pop()} with history replayed`;
+    });
+
+    await runScenario("06. --continue picks newest valid session and ignores invalid/non-jsonl files", async (env) => {
+      mock.setTurns([{ text: "OLD_REPLY" }]);
+      const oldRun = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "OLD_MARKER"]),
+        env,
+      );
+      assert(oldRun.code === 0, `old session exit ${oldRun.code}: ${oldRun.stderr}`);
+      await Bun.sleep(25);
+      mock.reset();
+      mock.setTurns([{ text: "NEW_REPLY" }]);
+      const newRun = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "NEW_MARKER"]),
+        env,
+      );
+      assert(newRun.code === 0, `new session exit ${newRun.code}: ${newRun.stderr}`);
+      writeFileSync(join(env.sessionsDir, "invalid.jsonl"), '{"type":"message","id":"e1"}\n', "utf8");
+      writeFileSync(join(env.sessionsDir, "notes.txt"), "not a session\n", "utf8");
+      mock.reset();
+      mock.setTurns([{ text: "CONTINUE_NEWEST_OK" }]);
+      const cont = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--continue", "Continue newest"]),
+        env,
+      );
+      assert(cont.code === 0, `continue exit ${cont.code}: ${cont.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("NEW_MARKER") && wire.includes("NEW_REPLY"), `did not pick newest session: ${wire.slice(0, 500)}`);
+      assert(!wire.includes("OLD_MARKER") && !wire.includes("OLD_REPLY"), `picked stale session: ${wire.slice(0, 500)}`);
+      return "newest valid session selected; invalid.jsonl and notes.txt ignored";
+    });
+
+    await runScenario("07. corrupt trailing truncated JSONL line is skipped/repaired on resume", async (env) => {
+      const sessPath = join(env.root, "corrupt-tail.jsonl");
+      mock.setTurns([{ text: "BEFORE_CORRUPTION_REPLY" }]);
+      const t1 = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "BEFORE_CORRUPTION"]), env);
+      assert(t1.code === 0, `turn1 exit ${t1.code}: ${t1.stderr}`);
+      const original = readSession(sessPath);
+      // Simulate a crash mid-append: truncated final JSON record with no trailing newline.
+      writeFileSync(sessPath, `${original.raw}{"type":"message","id":"e99","parentId":"${String(original.entries[original.entries.length - 1].id)}","timestamp":"bad","message":{"role":"user"`, "utf8");
+
+      mock.reset();
+      mock.setTurns([{ text: "RESUMED_AFTER_TRUNCATION" }]);
+      const t2 = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "AFTER_TRUNCATION"]), env);
+      assert(t2.code === 0, `resume after corrupt tail exit ${t2.code}: ${t2.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 resumed request, got ${mock.requests.length}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("BEFORE_CORRUPTION") && wire.includes("BEFORE_CORRUPTION_REPLY"), `history lost after corrupt tail: ${wire.slice(0, 500)}`);
+      const repaired = readSession(sessPath);
+      assert(!repaired.raw.includes("e99"), `corrupt fragment still present after repair: ${repaired.raw.slice(-200)}`);
+      assert(repaired.raw.endsWith("\n"), "repaired session missing trailing newline");
+      assert(repaired.entries.some((e) => entryMessageText(e) === "AFTER_TRUNCATION"), "new turn missing from repaired file");
+      const lastId = repaired.entries[repaired.entries.length - 1].id;
+      assert(typeof lastId === "string" && !String(lastId).includes("e99"), "new entry id suspicious");
+      return "truncated trailing JSONL skipped, file repaired, history replayed, new turn appended";
+    });
+
+    await runScenario("08. corrupt trailing JSONL garbage line with newline is skipped on --continue", async (env) => {
+      mock.setTurns([{ text: "GARBAGE_BASE_REPLY" }]);
+      const t1 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "GARBAGE_BASE_PROMPT"]),
+        env,
+      );
+      assert(t1.code === 0, `base session exit ${t1.code}: ${t1.stderr}`);
+      const files = walkFiles(env.sessionsDir, ".jsonl");
+      assert(files.length === 1, `expected 1 file, got ${files.length}`);
+      writeFileSync(files[0], `${readFileSync(files[0], "utf8")}not-valid-json-at-all\n`, "utf8");
+
+      mock.reset();
+      mock.setTurns([{ text: "CONTINUED_AFTER_GARBAGE" }]);
+      const t2 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--continue", "AFTER_GARBAGE"]),
+        env,
+      );
+      assert(t2.code === 0, `continue after garbage exit ${t2.code}: ${t2.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("GARBAGE_BASE_PROMPT") && wire.includes("GARBAGE_BASE_REPLY"), `history lost after trailing garbage: ${wire.slice(0, 500)}`);
+      const repaired = readSession(files[0]);
+      assert(!repaired.raw.includes("not-valid-json-at-all"), "trailing garbage not repaired");
+      assert(repaired.entries.some((e) => entryMessageText(e) === "AFTER_GARBAGE"), "continued turn missing");
+      return "trailing garbage line removed; --continue replayed valid history and appended new turn";
+    });
+
+    await runScenario("09. invalid non-session header is rejected cleanly without modifying file", async (env) => {
+      const badPath = join(env.root, "not-a-session.jsonl");
+      const original = '{"type":"message","id":"abc","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi","timestamp":1}}\n';
+      writeFileSync(badPath, original, "utf8");
+      mock.setTurns([{ text: "SHOULD_NOT_RUN" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", badPath, "hello"]), env);
+      assert(res.code !== 0, `expected non-zero exit, got ${res.code}`);
+      assert(mock.requests.length === 0, `LLM should not be called, got ${mock.requests.length}`);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert(combined.includes("not a valid") || combined.includes("Invalid session") || combined.includes("Failed to open session"), `unexpected error output: ${combined.slice(0, 400)}`);
+      assert(readFileSync(badPath, "utf8") === original, "invalid session file was modified");
+      return `exit=${res.code}, file preserved byte-for-byte`;
+    });
+
+    await runScenario("10. --mode json with no prompt emits session header and writes no file (deferred flush)", async (env) => {
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "json"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      assert(events.length === 1 && events[0].type === "session" && events[0].version === 3, `unexpected events: ${JSON.stringify(events)}`);
+      assert(jsonlFiles(env).length === 0, `deferred session should not touch disk: ${jsonlFiles(env).join(", ")}`);
+      return "empty session emitted header only, zero files written";
+    });
+
+    // ======================================================================
+    // RPC state, session naming, tree/entries, fork/clone/switch
+    // ======================================================================
+
+    await runScenario("11. RPC get_state reports model/thinking/session metadata and deferred session file", async (env) => {
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "reasoning-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "s1", type: "get_state" });
+        const s1 = await rpc.waitForResponse("s1");
+        assert(s1.success === true, `get_state failed: ${JSON.stringify(s1)}`);
+        const data = s1.data as Record<string, unknown>;
+        const model = data.model as Record<string, unknown>;
+        assert(model.provider === "s9-oai" && model.id === "reasoning-model", `state model mismatch: ${JSON.stringify(model)}`);
+        assert(data.thinkingLevel === "off", `thinkingLevel=${String(data.thinkingLevel)}`);
+        assert(data.autoCompactionEnabled === true, `autoCompactionEnabled=${String(data.autoCompactionEnabled)}`);
+        assert(data.isStreaming === false && data.isCompacting === false, `streaming flags mismatch: ${JSON.stringify(data)}`);
+        assert(data.steeringMode === "one-at-a-time" && data.followUpMode === "one-at-a-time", `queue modes mismatch`);
+        assert(data.messageCount === 0 && data.pendingMessageCount === 0, `counts mismatch: ${JSON.stringify(data)}`);
+        assert(data.sessionName === null, `sessionName expected null: ${JSON.stringify(data.sessionName)}`);
+        assert(typeof data.sessionId === "string" && String(data.sessionId).length > 0, "sessionId missing");
+        assert(typeof data.sessionFile === "string" && String(data.sessionFile).startsWith(env.sessionsDir), `sessionFile mismatch: ${String(data.sessionFile)}`);
+        assert(!existsSync(String(data.sessionFile)), "setup-only RPC session should not have flushed a file yet");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "get_state model/thinking/queue modes/counts/deferred file verified";
+    });
+
+    await runScenario("12. RPC new_session creates fresh deferred session preserving old file + parentSession", async (env) => {
+      mock.setTurns([{ text: "OLD_SESSION_REPLY" }, { text: "NEW_SESSION_REPLY" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "OLD_SESSION_PROMPT" });
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "old agent_end");
+        rpc.send({ id: "st1", type: "get_state" });
+        const st1 = await rpc.waitForResponse("st1");
+        const d1 = st1.data as Record<string, unknown>;
+        const oldPath = String(d1.sessionFile);
+        assert(existsSync(oldPath), `old session file missing: ${oldPath}`);
+        assert(readSession(oldPath).entries.some((e) => entryMessageText(e) === "OLD_SESSION_PROMPT"), "old file missing prompt");
+
+        rpc.send({ id: "n1", type: "new_session", parentSession: oldPath });
+        const n1 = await rpc.waitForResponse("n1");
+        assert(n1.success === true, `new_session failed: ${JSON.stringify(n1)}`);
+        rpc.send({ id: "st2", type: "get_state" });
+        const st2 = await rpc.waitForResponse("st2");
+        const d2 = st2.data as Record<string, unknown>;
+        assert(d2.sessionId !== d1.sessionId, "new_session reused session id");
+        assert(d2.sessionFile !== oldPath, "new_session reused session file");
+        assert(d2.messageCount === 0 && d2.sessionName === null, `new session not empty: ${JSON.stringify(d2)}`);
+        assert(!existsSync(String(d2.sessionFile)), "fresh new_session file should still be deferred");
+
+        rpc.send({ id: "p2", type: "prompt", message: "NEW_SESSION_PROMPT" });
+        const p2 = await rpc.waitForResponse("p2");
+        assert(p2.success === true, `new prompt failed: ${JSON.stringify(p2)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "new agent_end");
+        const newPath = String(d2.sessionFile);
+        assert(existsSync(newPath), "new session file not created after prompt");
+        const newLoaded = readSession(newPath);
+        assert(newLoaded.header.parentSession === oldPath, `parentSession=${String(newLoaded.header.parentSession)}`);
+        const newWire = requestMessagesJson(mock.requests[1]);
+        assert(newWire.includes("NEW_SESSION_PROMPT") && !newWire.includes("OLD_SESSION_PROMPT"), `new session leaked old history: ${newWire.slice(0, 400)}`);
+        assert(readSession(oldPath).entries.some((e) => entryMessageText(e) === "OLD_SESSION_PROMPT"), "old session file was overwritten");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "new_session switched id/path, parentSession recorded, old file intact, new wire isolated";
+    });
+
+    await runScenario("13. RPC set_session_name persists session_info and restores on reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "named-session.jsonl");
+      mock.setTurns([{ text: "NAME_REPLY" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      let sid = "";
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "NAME_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "name agent_end");
+        rpc.send({ id: "n1", type: "set_session_name", name: "Sprint 9 Session" });
+        const n1 = await rpc.waitForResponse("n1");
+        assert(n1.success === true, `set_session_name failed: ${JSON.stringify(n1)}`);
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const data = st.data as Record<string, unknown>;
+        sid = String(data.sessionId);
+        assert(data.sessionName === "Sprint 9 Session", `sessionName=${String(data.sessionName)}`);
+      } finally {
+        await rpc.close();
+      }
+      const loaded = readSession(sessPath);
+      assert(loaded.entries.some((e) => e.type === "session_info" && e.name === "Sprint 9 Session"), `session_info missing: ${JSON.stringify(loaded.entries)}`);
+      assert(loaded.entries.some((e) => e.type === "session_info" && e.parentId !== undefined), "session_info not parented in tree");
+
+      const rpc2 = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc2.send({ id: "s1", type: "get_state" });
+        const s1 = await rpc2.waitForResponse("s1");
+        const data = s1.data as Record<string, unknown>;
+        assert(s1.success === true && data.sessionName === "Sprint 9 Session", `name not restored: ${JSON.stringify(data)}`);
+        assert(data.sessionId === sid, `session id changed on reopen: ${String(data.sessionId)} vs ${sid}`);
+      } finally {
+        const code = await rpc2.close();
+        assert(code === 0, `rpc2 exit ${code}: ${rpc2.stderr}`);
+      }
+      return "session_info persisted in JSONL, get_state name restored on reopen";
+    });
+
+    await runScenario("14. RPC get_messages/get_entries/get_tree expose system + linear parent chain and last assistant text", async (env) => {
+      const sessPath = join(env.sessionsDir, "tree-session.jsonl");
+      mock.setTurns([{ text: "TREE_REPLY_1" }, { text: "TREE_REPLY_2" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (const [id, msg] of [["p1", "TREE_PROMPT_1"], ["p2", "TREE_PROMPT_2"]] as const) {
+          rpc.send({ id, type: "prompt", message: msg });
+          const resp = await rpc.waitForResponse(id);
+          assert(resp.success === true, `${id} failed: ${JSON.stringify(resp)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `${id} agent_end`);
+        }
+        rpc.send({ id: "m1", type: "get_messages" });
+        const m1 = await rpc.waitForResponse("m1");
+        const msgs = ((m1.data as Record<string, unknown>).messages as Array<Record<string, unknown>>) ?? [];
+        assert(msgs.length > 0 && msgs[0].role === "system", `expected leading system message: ${JSON.stringify(msgs.slice(0, 2))}`);
+        const roles = msgs.map((m) => String(m.role));
+        const u1 = roles.indexOf("user");
+        assert(u1 >= 0 && roles[u1 + 1] === "assistant", `unexpected message roles: ${roles.join(",")}`);
+        const userTexts = msgs.filter((m) => m.role === "user").map((m) => contentText(m.content));
+        assert(userTexts[0] === "TREE_PROMPT_1" && userTexts[1] === "TREE_PROMPT_2", `user texts mismatch: ${JSON.stringify(userTexts)}`);
+        const asstTexts = msgs.filter((m) => m.role === "assistant").map((m) => contentText(m.content));
+        assert(asstTexts[0] === "TREE_REPLY_1" && asstTexts[1] === "TREE_REPLY_2", `assistant texts mismatch: ${JSON.stringify(asstTexts)}`);
+
+        rpc.send({ id: "e1", type: "get_entries" });
+        const e1 = await rpc.waitForResponse("e1");
+        const ed = e1.data as Record<string, unknown>;
+        const entries = ed.entries as Array<Record<string, unknown>>;
+        assert(entries.length >= 6, `expected entries incl metadata, got ${entries.length}`);
+        assert(ed.leafId === entries[entries.length - 1].id, "leafId is not last entry");
+        for (let i = 1; i < entries.length; i++) {
+          assert(entries[i].parentId === entries[i - 1].id, `get_entries parent chain broken at ${i}`);
+        }
+
+        rpc.send({ id: "t1", type: "get_tree" });
+        const t1 = await rpc.waitForResponse("t1");
+        const td = t1.data as Record<string, unknown>;
+        const tree = td.tree as Array<Record<string, unknown>>;
+        assert(tree.length === 1, `expected single root, got ${tree.length}`);
+        let node = tree[0];
+        let nodeCount = 1;
+        const treeIds: string[] = [String((node.entry as Record<string, unknown>).id)];
+        while (Array.isArray(node.children) && node.children.length > 0) {
+          assert(node.children.length === 1, `unexpected branch in linear session at ${String((node.entry as Record<string, unknown>).id)}`);
+          node = node.children[0] as Record<string, unknown>;
+          nodeCount++;
+          treeIds.push(String((node.entry as Record<string, unknown>).id));
+        }
+        assert(nodeCount === entries.length, `tree node count ${nodeCount} != entries ${entries.length}`);
+        const entryIds = entries.map((e) => String(e.id));
+        assert(
+          treeIds.length === entryIds.length && treeIds.every((id, idx) => id === entryIds[idx]),
+          `get_tree entry IDs ${JSON.stringify(treeIds)} != get_entries IDs ${JSON.stringify(entryIds)}`,
+        );
+        assert(td.leafId === ed.leafId, "get_tree leafId mismatch");
+
+        rpc.send({ id: "l1", type: "get_last_assistant_text" });
+        const l1 = await rpc.waitForResponse("l1");
+        assert((l1.data as Record<string, unknown>).text === "TREE_REPLY_2", `last assistant text mismatch: ${JSON.stringify(l1.data)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "messages (system+2 turns), entries parent chain, linear tree, last assistant text verified";
+    });
+
+    await runScenario("15. RPC get_fork_messages + fork from earlier user drops later turns on wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "fork-user.jsonl");
+      mock.setTurns([{ text: "FIRST_ANSWER" }, { text: "SECOND_ANSWER" }, { text: "EDITED_ANSWER" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      let oldPath = sessPath;
+      let oldId = "";
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "FIRST_QUESTION" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "fork p1");
+        rpc.send({ id: "p2", type: "prompt", message: "SECOND_QUESTION" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "fork p2");
+
+        rpc.send({ id: "gf", type: "get_fork_messages" });
+        const gf = await rpc.waitForResponse("gf");
+        const messages = (gf.data as Record<string, unknown>).messages as Array<Record<string, unknown>>;
+        assert(messages.length === 2, `expected 2 forkable messages, got ${messages.length}`);
+        assert(messages[0].text === "FIRST_QUESTION" && messages[1].text === "SECOND_QUESTION", `fork messages mismatch: ${JSON.stringify(messages)}`);
+        const firstUserId = String(messages[0].entryId);
+
+        rpc.send({ id: "f1", type: "fork", entryId: firstUserId });
+        const f1 = await rpc.waitForResponse("f1");
+        assert(f1.success === true, `fork failed: ${JSON.stringify(f1)}`);
+        const fdata = f1.data as Record<string, unknown>;
+        assert(fdata.text === "FIRST_QUESTION", `fork extracted text mismatch: ${JSON.stringify(fdata)}`);
+
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const sd = st.data as Record<string, unknown>;
+        oldId = String(sd.sessionId);
+        const forkPath = String(sd.sessionFile);
+        assert(forkPath !== oldPath, "fork reused original session file");
+        assert(existsSync(forkPath), `forked file missing: ${forkPath}`);
+        const forked = readSession(forkPath);
+        assert(forked.header.parentSession === oldPath, `fork parentSession=${String(forked.header.parentSession)}`);
+        assert(!forked.raw.includes("SECOND_QUESTION") && !forked.raw.includes("FIRST_ANSWER"), "forged fork retained later turns");
+        assert(!forked.entries.some((e) => entryMessageText(e) === "FIRST_QUESTION"), "fork at user should drop that user entry");
+
+        rpc.send({ id: "p3", type: "prompt", message: "EDITED_PROMPT" });
+        const p3 = await rpc.waitForResponse("p3");
+        assert(p3.success === true, `forked prompt failed: ${JSON.stringify(p3)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "fork p3");
+        const wire = requestMessagesJson(mock.requests[2]);
+        assert(wire.includes("EDITED_PROMPT"), `edited prompt missing: ${wire.slice(0, 400)}`);
+        assert(!wire.includes("FIRST_QUESTION") && !wire.includes("SECOND_QUESTION") && !wire.includes("FIRST_ANSWER") && !wire.includes("SECOND_ANSWER"), `fork wire leaked dropped turns: ${wire.slice(0, 500)}`);
+        assert(oldId.length > 0, "old session id missing");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "fork at user extracted text, created parent-linked file, dropped later/edited turn on wire";
+    });
+
+    await runScenario("16. RPC fork from assistant entry retains earlier history and drops later turns", async (env) => {
+      const sessPath = join(env.sessionsDir, "fork-assistant.jsonl");
+      mock.setTurns([{ text: "REPLY_A1" }, { text: "REPLY_A2" }, { text: "REPLY_A3" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "QUESTION_A1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "asst p1");
+        rpc.send({ id: "p2", type: "prompt", message: "QUESTION_A2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "asst p2");
+
+        rpc.send({ id: "e1", type: "get_entries" });
+        const e1 = await rpc.waitForResponse("e1");
+        const entries = ((e1.data as Record<string, unknown>).entries as Array<Record<string, unknown>>) ?? [];
+        const asst1 = entries.find((e) => entryRole(e) === "assistant" && entryMessageText(e) === "REPLY_A1");
+        assert(asst1 !== undefined, "could not find assistant A1 entry");
+        const asst1Id = String(asst1.id);
+
+        rpc.send({ id: "f1", type: "fork", entryId: asst1Id });
+        const f1 = await rpc.waitForResponse("f1");
+        assert(f1.success === true, `fork assistant failed: ${JSON.stringify(f1)}`);
+        const fd = f1.data as Record<string, unknown>;
+        assert(fd.leafId === asst1Id, `fork assistant leafId=${String(fd.leafId)} expected=${asst1Id}`);
+
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const sd = st.data as Record<string, unknown>;
+        const forkPath = String(sd.sessionFile);
+        const forked = readSession(forkPath);
+        assert(forked.header.parentSession === sessPath, `fork parentSession mismatch: ${String(forked.header.parentSession)}`);
+        assert(forked.raw.includes("QUESTION_A1") && forked.raw.includes("REPLY_A1"), "fork missing retained first turn");
+        assert(!forked.raw.includes("QUESTION_A2") && !forked.raw.includes("REPLY_A2"), "fork retained later second turn");
+
+        rpc.send({ id: "p3", type: "prompt", message: "QUESTION_A3" });
+        const p3 = await rpc.waitForResponse("p3");
+        assert(p3.success === true, `fork assistant prompt failed: ${JSON.stringify(p3)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "asst p3");
+        const wire = requestMessagesJson(mock.requests[2]);
+        assert(wire.includes("QUESTION_A1") && wire.includes("REPLY_A1") && wire.includes("QUESTION_A3"), `fork wire missing retained/next messages: ${wire.slice(0, 500)}`);
+        assert(!wire.includes("QUESTION_A2") && !wire.includes("REPLY_A2"), `fork wire leaked dropped turn: ${wire.slice(0, 500)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "fork at assistant kept through target, dropped second turn, next wire replayed retained history";
+    });
+
+    await runScenario("17. RPC clone copies full branch into parent-linked session file", async (env) => {
+      const sessPath = join(env.sessionsDir, "clone-src.jsonl");
+      mock.setTurns([{ text: "CLONE_ANSWER" }, { text: "CLONE_NEXT_ANSWER" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CLONE_QUESTION" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "clone p1");
+        rpc.send({ id: "c1", type: "clone" });
+        const c1 = await rpc.waitForResponse("c1");
+        assert(c1.success === true, `clone failed: ${JSON.stringify(c1)}`);
+        const cd = c1.data as Record<string, unknown>;
+        const clonePath = String(cd.sessionFile);
+        assert(clonePath !== sessPath && existsSync(clonePath), `clone file missing: ${clonePath}`);
+        const cloned = readSession(clonePath);
+        assert(cloned.header.parentSession === sessPath, `clone parentSession=${String(cloned.header.parentSession)}`);
+        assert(cloned.raw.includes("CLONE_QUESTION") && cloned.raw.includes("CLONE_ANSWER"), "clone missing copied history");
+
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const sd = st.data as Record<string, unknown>;
+        assert(sd.sessionFile === clonePath && sd.sessionId === cd.sessionId, "get_state not pointing at clone");
+        rpc.send({ id: "p2", type: "prompt", message: "CLONE_NEXT" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "clone p2");
+        const wire = requestMessagesJson(mock.requests[1]);
+        assert(wire.includes("CLONE_QUESTION") && wire.includes("CLONE_ANSWER") && wire.includes("CLONE_NEXT"), `clone wire missing history: ${wire.slice(0, 500)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "clone created parent-linked copy with full history replayed on next request";
+    });
+
+    await runScenario("18. RPC switch_session loads another file and next prompt replays its history", async (env) => {
+      const fileA = join(env.sessionsDir, "switch-target.jsonl");
+      mock.setTurns([{ text: "SWITCH_TARGET_REPLY" }]);
+      const createA = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", fileA, "SWITCH_TARGET_MARKER"]),
+        env,
+      );
+      assert(createA.code === 0, `create A exit ${createA.code}: ${createA.stderr}`);
+      const loadedA = readSession(fileA);
+
+      mock.reset();
+      mock.setTurns([{ text: "RPC_OWN_REPLY" }, { text: "AFTER_SWITCH_REPLY" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "RPC_OWN_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "switch p1");
+
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: fileA });
+        const sw = await rpc.waitForResponse("sw");
+        assert(sw.success === true, `switch_session failed: ${JSON.stringify(sw)}`);
+
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const sd = st.data as Record<string, unknown>;
+        assert(sd.sessionId === loadedA.header.id, `switched sessionId=${String(sd.sessionId)} expected=${String(loadedA.header.id)}`);
+        assert(sd.sessionFile === fileA, `switched sessionFile=${String(sd.sessionFile)}`);
+        assert((sd.messageCount as number) >= 2, `switched messageCount=${String(sd.messageCount)}`);
+
+        rpc.send({ id: "p2", type: "prompt", message: "AFTER_SWITCH" });
+        const p2 = await rpc.waitForResponse("p2");
+        assert(p2.success === true, `after switch prompt failed: ${JSON.stringify(p2)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "switch p2");
+        const wire = requestMessagesJson(mock.requests[1]);
+        assert(wire.includes("SWITCH_TARGET_MARKER") && wire.includes("SWITCH_TARGET_REPLY"), `switched history missing: ${wire.slice(0, 500)}`);
+        assert(!wire.includes("RPC_OWN_PROMPT"), `previous session leaked after switch: ${wire.slice(0, 500)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "switch_session loaded target id/path/history and replaced context on next LLM request";
+    });
+
+    // ======================================================================
+    // Compaction (manual RPC, custom instructions, overflow auto, tool pairs)
+    // ======================================================================
+
+    await runScenario("19. RPC compact calls loopback LLM, persists compaction entry, and replays summary+kept on next turn", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-manual.jsonl");
+      mock.setTurns([
+        { text: "reply-turn-1" },
+        { text: "reply-turn-2" },
+        { text: "reply-turn-3" },
+        { text: "LLM_COMPACT_SUMMARY_XYZ", usage: { input: 40, output: 9, total: 49 } },
+        { text: "AFTER_COMPACT_REPLY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `user-turn-${i}` });
+          const pr = await rpc.waitForResponse(`p${i}`);
+          assert(pr.success === true, `p${i} failed: ${JSON.stringify(pr)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `compact p${i}`);
+        }
+        assert(mock.requests.length === 3, `expected 3 pre-compact requests, got ${mock.requests.length}`);
+
+        rpc.send({ id: "cmp", type: "compact" });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `compact failed: ${JSON.stringify(cmp)}`);
+        const cd = cmp.data as Record<string, unknown>;
+        assert(cd.summary === "LLM_COMPACT_SUMMARY_XYZ", `compact summary=${String(cd.summary)}`);
+        assert(typeof cd.firstKeptEntryId === "string" && String(cd.firstKeptEntryId).length > 0, `firstKeptEntryId missing: ${JSON.stringify(cd)}`);
+        assert(typeof cd.tokensBefore === "number" && (cd.tokensBefore as number) > 0, `tokensBefore=${String(cd.tokensBefore)}`);
+        assert(mock.requests.length === 4, `expected compaction summary request, got ${mock.requests.length}`);
+        const summaryReq = mock.requests[3];
+        assert(summaryReq.rawBody.includes("Summarize the earlier conversation"), `summary instruction missing: ${summaryReq.rawBody.slice(0, 500)}`);
+        assert(summaryReq.rawBody.includes("user-turn-1") || summaryReq.rawBody.includes("reply-turn-1"), `summary transcript missing old turns: ${summaryReq.rawBody.slice(0, 700)}`);
+
+        const afterCompact = readSession(sessPath);
+        const compEntry = afterCompact.entries.find((e) => e.type === "compaction");
+        assert(compEntry !== undefined, "no compaction entry on disk");
+        assert(compEntry.summary === "LLM_COMPACT_SUMMARY_XYZ", `disk summary=${String(compEntry.summary)}`);
+        assert(compEntry.firstKeptEntryId === cd.firstKeptEntryId, `disk firstKeptEntryId=${String(compEntry.firstKeptEntryId)} response=${String(cd.firstKeptEntryId)}`);
+        assert(typeof compEntry.tokensBefore === "number" && (compEntry.tokensBefore as number) > 0, `disk tokensBefore=${String(compEntry.tokensBefore)}`);
+
+        rpc.send({ id: "p4", type: "prompt", message: "AFTER_COMPACT_PROMPT" });
+        const p4 = await rpc.waitForResponse("p4");
+        assert(p4.success === true, `after compact prompt failed: ${JSON.stringify(p4)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "after compact agent_end");
+        assert(mock.requests.length === 5, `expected 5 total requests, got ${mock.requests.length}`);
+        const wireMsgs = JSON.stringify(mock.requests[4].body.messages);
+        assert(wireMsgs.includes("LLM_COMPACT_SUMMARY_XYZ") && wireMsgs.includes("[Compaction Summary]"), `compaction summary not injected: ${wireMsgs.slice(0, 600)}`);
+        assert(wireMsgs.includes("user-turn-2") && wireMsgs.includes("reply-turn-2"), `kept turns missing from post-compact wire: ${wireMsgs.slice(0, 700)}`);
+        assert(wireMsgs.includes("AFTER_COMPACT_PROMPT"), "new post-compact prompt missing");
+        assert(!wireMsgs.includes("user-turn-1") && !wireMsgs.includes("reply-turn-1"), `dropped pre-compaction turns leaked: ${wireMsgs.slice(0, 700)}`);
+        assert(rpc.transcript.some((e) => e.type === "auto_compaction_start"), "missing compaction start event");
+        assert(rpc.transcript.some((e) => e.type === "auto_compaction_end"), "missing compaction end event");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "manual compact summarized via LLM, wrote compaction entry, next turn sent summary+kept only";
+    });
+
+    await runScenario("20. RPC compact on tiny session returns clean NothingToCompact error and keeps session usable", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-tiny.jsonl");
+      mock.setTurns([{ text: "TINY_REPLY" }, { text: "NEXT_TINY_REPLY" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "tiny prompt" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tiny agent_end");
+        rpc.send({ id: "cmp", type: "compact" });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `expected compact failure: ${JSON.stringify(cmp)}`);
+        assert(String(cmp.error ?? "").includes("Nothing to compact"), `unexpected error: ${String(cmp.error)}`);
+        assert(mock.requests.length === 1, `compaction should not call LLM on tiny session, got ${mock.requests.length}`);
+        const loaded = readSession(sessPath);
+        assert(!loaded.entries.some((e) => e.type === "compaction"), "unexpected compaction entry");
+
+        rpc.send({ id: "p2", type: "prompt", message: "still usable" });
+        const p2 = await rpc.waitForResponse("p2");
+        assert(p2.success === true, `session unusable after failed compact: ${JSON.stringify(p2)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "post-fail agent_end");
+        assert(mock.requests.length === 2, `expected 2 normal requests, got ${mock.requests.length}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "tiny compact rejected cleanly with no compaction entry; subsequent prompt succeeded";
+    });
+
+    await runScenario("21. Custom compaction instructions reach the summarizer via /compact prompt", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-custom.jsonl");
+      mock.setTurns([
+        { text: "reply-1" },
+        { text: "reply-2" },
+        { text: "reply-3" },
+        { text: "CUSTOM_FOCUS_SUMMARY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `focus-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `focus p${i}`);
+        }
+        rpc.send({ id: "slash", type: "prompt", message: "/compact preserve auth decisions specifically" });
+        const slash = await rpc.waitForResponse("slash");
+        assert(slash.success === true, `/compact prompt failed: ${JSON.stringify(slash)}`);
+        await rpc.waitFor(
+          (e) => e.type === "auto_compaction_end" && e.summary === "CUSTOM_FOCUS_SUMMARY",
+          "custom compaction end",
+          15_000,
+        );
+        assert(mock.requests.length === 4, `expected compaction LLM call, got ${mock.requests.length}`);
+        const raw = mock.requests[3].rawBody;
+        assert(raw.includes("Additional focus: preserve auth decisions specifically"), `custom instructions missing on wire: ${raw.slice(0, 800)}`);
+        const loaded = readSession(sessPath);
+        const comp = loaded.entries.find((e) => e.type === "compaction");
+        assert(comp !== undefined && comp.summary === "CUSTOM_FOCUS_SUMMARY", `custom compaction entry mismatch: ${JSON.stringify(comp)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "custom compaction focus instruction reached loopback LLM; compaction entry persisted";
+    });
+
+    await runScenario("22. Auto-compaction on context overflow error summarizes via LLM and retries cleanly", async (env) => {
+      const sessPath = join(env.sessionsDir, "auto-overflow.jsonl");
+      mock.setTurns([
+        { text: "reply-turn-1" },
+        { text: "reply-turn-2" },
+        { text: "reply-turn-3" },
+        {
+          httpStatus: 400,
+          httpBody: JSON.stringify({ error: { message: "maximum context length exceeded: reduce the length of the messages", type: "invalid_request_error" } }),
+        },
+        { text: "AUTO_OVERFLOW_SUMMARY", usage: { input: 35, output: 8, total: 43 } },
+        { text: "RECOVERED_AFTER_OVERFLOW" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `turn${i}`, type: "prompt", message: `user-turn-${i}` });
+          const pr = await rpc.waitForResponse(`turn${i}`);
+          assert(pr.success === true, `turn${i} failed: ${JSON.stringify(pr)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `overflow turn${i}`);
+        }
+        assert(mock.requests.length === 3, `expected 3 pre-overflow requests, got ${mock.requests.length}`);
+        rpc.send({ id: "turn4", type: "prompt", message: "user-turn-4" });
+        const p4 = await rpc.waitForResponse("turn4");
+        assert(p4.success === true, `turn4 prompt failed: ${JSON.stringify(p4)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "overflow recovery agent_end", 20_000);
+        assert(mock.requests.length === 6, `expected error+summary+retry requests (6 total), got ${mock.requests.length}`);
+        const summaryReq = mock.requests[4];
+        assert(summaryReq.rawBody.includes("Summarize the earlier conversation"), `overflow summary instruction missing: ${summaryReq.rawBody.slice(0, 600)}`);
+        assert(summaryReq.rawBody.includes("user-turn-1"), `overflow summary transcript missing old turns: ${summaryReq.rawBody.slice(0, 700)}`);
+        const retryRequests = mock.requests[5];
+        const retryWire = JSON.stringify(retryRequests.body.messages);
+        assert(retryWire.includes("AUTO_OVERFLOW_SUMMARY") && retryWire.includes("[Compaction Summary]"), `retry missing compaction summary: ${retryWire.slice(0, 700)}`);
+        assert(retryWire.includes("user-turn-3") && retryWire.includes("reply-turn-3"), `retry missing kept recent turns: ${retryWire.slice(0, 700)}`);
+        assert(retryWire.includes("user-turn-4"), `retry missing triggering prompt: ${retryWire.slice(0, 700)}`);
+        assert(!retryWire.includes("user-turn-1") && !retryWire.includes("reply-turn-1"), `retry leaked summarized turns: ${retryWire.slice(0, 700)}`);
+
+        const loaded = readSession(sessPath);
+        const comp = loaded.entries.find((e) => e.type === "compaction");
+        assert(comp !== undefined, "auto-compaction did not persist compaction entry");
+        assert(comp.summary === "AUTO_OVERFLOW_SUMMARY", `auto compaction summary=${String(comp.summary)}`);
+        assert(typeof comp.firstKeptEntryId === "string" && String(comp.firstKeptEntryId).length > 0, "auto compaction firstKeptEntryId missing");
+        const assts = entriesOfRole(loaded.entries, "assistant");
+        assert(assts.some((e) => entryMessageText(e) === "RECOVERED_AFTER_OVERFLOW"), "recovered assistant reply not persisted");
+        assert(rpc.transcript.some((e) => e.type === "auto_compaction_start"), "missing auto_compaction_start event");
+        assert(rpc.transcript.some((e) => e.type === "auto_compaction_end" && e.summary === "AUTO_OVERFLOW_SUMMARY"), "missing auto_compaction_end summary");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "overflow error triggered LLM compaction + clean retry; JSONL compaction entry and events verified";
+    });
+
+    await runScenario("23. autoCompact=false leaves overflow error un-compacted (no summary LLM call)", async (env) => {
+      const sessPath = join(env.sessionsDir, "auto-disabled.jsonl");
+      mock.setTurns([
+        {
+          httpStatus: 400,
+          httpBody: JSON.stringify({ error: { message: "context length exceeded marker", type: "invalid_request_error" } }),
+        },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as Record<string, unknown>).autoCompactionEnabled === false, `autoCompactionEnabled=${String((st.data as Record<string, unknown>).autoCompactionEnabled)}`);
+        rpc.send({ id: "p1", type: "prompt", message: "overflow while disabled" });
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed unexpectedly: ${JSON.stringify(p1)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "disabled overflow agent_end");
+        assert(mock.requests.length === 1, `disabled auto-compaction still made extra request: ${mock.requests.length}`);
+        assert(!rpc.transcript.some((e) => e.type === "auto_compaction_start"), "unexpected compaction start event");
+        const loaded = readSession(sessPath);
+        assert(!loaded.entries.some((e) => e.type === "compaction"), "unexpected compaction entry when disabled");
+        const asst = entriesOfRole(loaded.entries, "assistant")[0];
+        assert(asst !== undefined && (asst.message as Record<string, unknown>).stopReason === "error", `assistant error not persisted: ${JSON.stringify(asst)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "autoCompact=false disabled compaction; single error request persisted, no compaction entry";
+    }, { settingsObj: { autoCompact: false } });
+
+    await runScenario("24. compaction cut never splits assistant tool call from its tool result", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-toolpair.jsonl");
+      mock.setTurns([
+        { toolCalls: [{ id: "call_pair_1", name: "read", arguments: { path: "a.txt" } }] },
+        { text: "after-tool-reply" },
+        { text: "second-turn-reply" },
+        { text: "TOOL_PAIR_SUMMARY" },
+        { text: "AFTER_TOOL_PAIR_COMPACT" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "read a.txt please" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tool p1");
+        rpc.send({ id: "p2", type: "prompt", message: "second prompt" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tool p2");
+        assert(mock.requests.length === 3, `expected tool+followup+second prompt requests, got ${mock.requests.length}`);
+
+        rpc.send({ id: "e1", type: "get_entries" });
+        const e1 = await rpc.waitForResponse("e1");
+        const entries = ((e1.data as Record<string, unknown>).entries as Array<Record<string, unknown>>) ?? [];
+        const toolAssistant = entries.find((e) => {
+          if (entryRole(e) !== "assistant") return false;
+          const content = (e.message as Record<string, unknown>).content as Array<Record<string, unknown>> | undefined;
+          return Array.isArray(content) && content.some((b) => b.type === "toolCall" && b.id === "call_pair_1");
+        });
+        assert(toolAssistant !== undefined, `could not find assistant toolCall entry in ${JSON.stringify(entries.map((e) => [e.id, entryRole(e)]))}`);
+        const toolAssistantId = String(toolAssistant.id);
+
+        rpc.send({ id: "cmp", type: "compact" });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `tool-pair compact failed: ${JSON.stringify(cmp)}`);
+        const cd = cmp.data as Record<string, unknown>;
+        assert(cd.firstKeptEntryId === toolAssistantId, `firstKeptEntryId=${String(cd.firstKeptEntryId)} expected assistant toolCall ${toolAssistantId}`);
+        assert(cd.summary === "TOOL_PAIR_SUMMARY", `summary=${String(cd.summary)}`);
+
+        rpc.send({ id: "p3", type: "prompt", message: "after tool pair compact" });
+        await rpc.waitForResponse("p3");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tool p3");
+        const msgs = ((mock.requests[mock.requests.length - 1].body.messages as Array<Record<string, unknown>>) ?? []);
+        let sawToolCall = false;
+        for (let i = 0; i < msgs.length; i++) {
+          const m = msgs[i];
+          if (m.role === "assistant" && Array.isArray(m.tool_calls) && (m.tool_calls as Array<Record<string, unknown>>).some((tc) => tc.id === "call_pair_1")) {
+            sawToolCall = true;
+            assert(msgs[i + 1]?.role === "tool" && msgs[i + 1]?.tool_call_id === "call_pair_1", `tool result not immediately after assistant tool call: ${JSON.stringify(msgs.slice(i, i + 2))}`);
+          }
+          if (m.role === "tool" && m.tool_call_id === "call_pair_1") {
+            assert(sawToolCall, "orphaned tool result appeared before its assistant tool call");
+          }
+        }
+        assert(sawToolCall, `retained assistant tool call missing after compaction: ${JSON.stringify(msgs).slice(0, 800)}`);
+        assert(JSON.stringify(msgs).includes("TOOL_PAIR_SUMMARY"), "compaction summary missing after tool-pair compact");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction moved cut back to assistant toolCall, preserving tool_call/tool_result pair on wire";
+    });
+
+    // ======================================================================
+    // Prompt queueing & steering
+    // ======================================================================
+
+    await runScenario("25. RPC steer + follow_up during gated SSE stream delivered in exact order", async (env) => {
+      const sessPath = join(env.sessionsDir, "steer-order.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T1_DONE", hold: gate.hold },
+        { text: "STEER_REPLY" },
+        { text: "FOLLOWUP_REPLY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "ORIGINAL_PROMPT" });
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "first streamed chunk");
+
+        rpc.send({ id: "st1", type: "steer", message: "STEER_MIDSTREAM" });
+        const st1 = await rpc.waitForResponse("st1");
+        assert(st1.success === true && (st1.data as Record<string, unknown>).disposition === "queued", `steer response mismatch: ${JSON.stringify(st1)}`);
+        rpc.send({ id: "fu1", type: "follow_up", message: "FOLLOWUP_AFTER" });
+        const fu1 = await rpc.waitForResponse("fu1");
+        assert(fu1.success === true && (fu1.data as Record<string, unknown>).disposition === "queued", `follow_up response mismatch: ${JSON.stringify(fu1)}`);
+
+        rpc.send({ id: "gs", type: "get_state" });
+        const gs = await rpc.waitForResponse("gs");
+        const gd = gs.data as Record<string, unknown>;
+        assert(gd.isStreaming === true, `get_state while streaming isStreaming=${String(gd.isStreaming)}`);
+        assert((gd.pendingMessageCount as number) >= 2, `pendingMessageCount=${String(gd.pendingMessageCount)} expected >=2`);
+
+        // Release gated SSE stream; queued steer then follow_up must drive two more requests.
+        const waitForDone = rpc.waitFor((ev) => ev.type === "agent_end", "steer/followup agent_end", 20_000);
+        gate.release();
+        await waitForDone;
+        assert(mock.requests.length === 3, `expected 3 total LLM requests, got ${mock.requests.length}`);
+        const req1Users = requestUserTexts(mock.requests[0]);
+        const req2Users = requestUserTexts(mock.requests[1]);
+        const req3Users = requestUserTexts(mock.requests[2]);
+        assert(req1Users[req1Users.length - 1] === "ORIGINAL_PROMPT", `req1 users=${JSON.stringify(req1Users)}`);
+        assert(req2Users[req2Users.length - 1] === "STEER_MIDSTREAM", `req2 users=${JSON.stringify(req2Users)}`);
+        assert(req3Users[req3Users.length - 1] === "FOLLOWUP_AFTER", `req3 users=${JSON.stringify(req3Users)}`);
+        const req2Wire = requestMessagesJson(mock.requests[1]);
+        assert(req2Wire.includes("T1_DONE"), `req2 missing gated reply: ${req2Wire.slice(0, 600)}`);
+        assert(!req2Wire.includes("FOLLOWUP_AFTER"), `req2 delivered follow_up too early: ${req2Wire.slice(0, 600)}`);
+        const req3Wire = requestMessagesJson(mock.requests[2]);
+        assert(req3Wire.includes("STEER_MIDSTREAM") && req3Wire.includes("STEER_REPLY"), `req3 missing steer turn: ${req3Wire.slice(0, 700)}`);
+        assert(req3Wire.includes("FOLLOWUP_AFTER"), `req3 missing follow_up: ${req3Wire.slice(0, 700)}`);
+
+        const loaded = readSession(sessPath);
+        const userTexts = entriesOfRole(loaded.entries, "user").map((e) => entryMessageText(e));
+        assert(JSON.stringify(userTexts) === JSON.stringify(["ORIGINAL_PROMPT", "STEER_MIDSTREAM", "FOLLOWUP_AFTER"]), `JSONL user order mismatch: ${JSON.stringify(userTexts)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "gated stream accepted steer+follow_up; wire and JSONL delivered steer then follow_up in order";
+    });
+
+    await runScenario("26. RPC busy prompt rejected without streamingBehavior and queued with streamingBehavior=steer", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "GATED_DONE", hold: gate.hold },
+        { text: "BEHAVIOR_STEER_REPLY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "GATED_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "gated first chunk");
+
+        rpc.send({ id: "p2", type: "prompt", message: "BUSY_PROMPT" });
+        const p2 = await rpc.waitForResponse("p2");
+        assert(p2.success === false, `busy prompt should fail: ${JSON.stringify(p2)}`);
+        assert(String(p2.error ?? "").includes("already processing"), `unexpected busy error: ${String(p2.error)}`);
+
+        rpc.send({ id: "p3", type: "prompt", message: "BEHAVIOR_STEER_PROMPT", streamingBehavior: "steer" });
+        const p3 = await rpc.waitForResponse("p3");
+        assert(p3.success === true, `steer behavior prompt failed: ${JSON.stringify(p3)}`);
+
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "busy/steer agent_end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+        const req2 = requestMessagesJson(mock.requests[1]);
+        assert(req2.includes("BEHAVIOR_STEER_PROMPT") && !req2.includes("BUSY_PROMPT"), `wire mismatch: ${req2.slice(0, 500)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "busy prompt rejected, streamingBehavior=steer queued and delivered next turn";
+    });
+
+    await runScenario("27. RPC clear_queue removes queued follow_up and steer before delivery", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([{ text: "CLEAR_GATE_DONE", hold: gate.hold }]);
+      const sessPath = join(env.sessionsDir, "clear-queue.jsonl");
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CLEAR_ORIGINAL" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "clear first chunk");
+        rpc.send({ id: "st", type: "steer", message: "DROP_STEER" });
+        await rpc.waitForResponse("st");
+        rpc.send({ id: "fu", type: "follow_up", message: "DROP_FOLLOWUP" });
+        await rpc.waitForResponse("fu");
+        rpc.send({ id: "cq", type: "clear_queue" });
+        const cq = await rpc.waitForResponse("cq");
+        assert(cq.success === true, `clear_queue failed: ${JSON.stringify(cq)}`);
+        const cd = cq.data as Record<string, unknown>;
+        assert(JSON.stringify(cd.steering) === JSON.stringify(["DROP_STEER"]), `steering queue mismatch: ${JSON.stringify(cd)}`);
+        assert(JSON.stringify(cd.followUp) === JSON.stringify(["DROP_FOLLOWUP"]), `followUp queue mismatch: ${JSON.stringify(cd)}`);
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "clear agent_end", 15_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 1, `dropped queued messages triggered extra LLM request: ${mock.requests.length}`);
+        const loaded = readSession(sessPath);
+        assert(!loaded.raw.includes("DROP_STEER") && !loaded.raw.includes("DROP_FOLLOWUP"), "cleared queued messages leaked into JSONL");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "clear_queue returned dropped steering/followUp and prevented delivery";
+    });
+
+    // ======================================================================
+    // Settings persistence and precedence
+    // ======================================================================
+
+    await runScenario("28. global settings provide default provider/model/thinking and persist session metadata", async (env) => {
+      mock.setTurns([{ text: "SETTINGS_REPLY" }]);
+      const sessPath = join(env.sessionsDir, "settings-default.jsonl");
+      const res = await runMito(
+        bin,
+        [...COMMON_FLAGS, ...noTools(), "--print", "--session", sessPath, "SETTINGS_PROMPT"],
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(mock.requests[0].body.model === "reasoning-model", `model=${String(mock.requests[0].body.model)}`);
+      assert(mock.requests[0].body.reasoning_effort === "high", `reasoning_effort=${String(mock.requests[0].body.reasoning_effort)}`);
+      const loaded = readSession(sessPath);
+      const mc = loaded.entries.find((e) => e.type === "model_change");
+      const tc = loaded.entries.find((e) => e.type === "thinking_level_change");
+      assert(mc?.provider === "s9-oai" && mc?.modelId === "reasoning-model", `model_change mismatch: ${JSON.stringify(mc)}`);
+      assert(tc?.thinkingLevel === "high", `thinking_level_change mismatch: ${JSON.stringify(tc)}`);
+      return "global defaults drove wire model/reasoning_effort=high and session model/thinking entries";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "high" } });
+
+    await runScenario("29. trusted project settings override global defaults for model and thinking", async (env) => {
+      writeProjectSettings(env, {
+        defaultProvider: "s9-alt",
+        defaultModel: "alt-model",
+        defaultThinkingLevel: "high",
+      });
+      mock.setTurns([{ text: "PROJECT_OVERRIDE_REPLY" }]);
+      const sessPath = join(env.sessionsDir, "project-settings.jsonl");
+      const res = await runMito(
+        bin,
+        [...COMMON_FLAGS, ...noTools(), "--approve", "--print", "--session", sessPath, "PROJECT_OVERRIDE_PROMPT"],
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(mock.requests[0].body.model === "alt-model", `project model did not override global: ${String(mock.requests[0].body.model)}`);
+      assert(mock.requests[0].body.reasoning_effort === "high", `reasoning_effort=${String(mock.requests[0].body.reasoning_effort)}`);
+      const loaded = readSession(sessPath);
+      const mc = loaded.entries.find((e) => e.type === "model_change");
+      assert(mc?.provider === "s9-alt" && mc?.modelId === "alt-model", `project model_change mismatch: ${JSON.stringify(mc)}`);
+      return "project settings overrode global provider/model/thinking with --approve";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model", defaultThinkingLevel: "low" } });
+
+    await runScenario("30. trusted project settings override global autoCompact=true with false", async (env) => {
+      writeProjectSettings(env, { compaction: { enabled: false } });
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--approve", "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const d = st.data as Record<string, unknown>;
+        assert(d.autoCompactionEnabled === false, `project autoCompact=false did not override global true: ${JSON.stringify(d)}`);
+        assert((d.model as Record<string, unknown>).id === "mock-model", "global model fallback changed unexpectedly");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "project autoCompact=false overrode global autoCompact=true in RPC state";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model", autoCompact: true } });
+
+    await runScenario("31. untrusted project settings are ignored fail-closed", async (env) => {
+      writeProjectSettings(env, {
+        defaultProvider: "s9-alt",
+        defaultModel: "alt-model",
+        defaultThinkingLevel: "high",
+        autoCompact: false,
+      });
+      mock.setTurns([{ text: "UNTRUSTED_PROJECT_REPLY" }]);
+      const sessPath = join(env.sessionsDir, "untrusted-project.jsonl");
+      const res = await runMito(
+        bin,
+        [...COMMON_FLAGS, ...noTools(), "--print", "--session", sessPath, "UNTRUSTED_PROJECT_PROMPT"],
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(mock.requests[0].body.model === "mock-model", `untrusted project model leaked: ${String(mock.requests[0].body.model)}`);
+      assert(mock.requests[0].body.reasoning_effort === undefined, `untrusted project thinking leaked: ${String(mock.requests[0].body.reasoning_effort)}`);
+      const loaded = readSession(sessPath);
+      const mc = loaded.entries.find((e) => e.type === "model_change");
+      assert(mc?.provider === "s9-oai" && mc?.modelId === "mock-model", `untrusted project model_change leaked: ${JSON.stringify(mc)}`);
+      return "untrusted .pi/settings.json ignored; global provider/model/thinking applied";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model", defaultThinkingLevel: "off" } });
+
+    await runScenario("32. malformed global settings.json warns and falls back cleanly with CLI model", async (env) => {
+      mock.setTurns([{ text: "MALFORMED_GLOBAL_OK" }]);
+      const sessPath = join(env.sessionsDir, "malformed-global.jsonl");
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "MALFORMED_GLOBAL_PROMPT"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(res.stdout.includes("MALFORMED_GLOBAL_OK"), `reply missing: ${res.stdout}`);
+      assert(
+        res.stderr.includes(`Warning: Invalid settings file ${env.settingsJsonPath}:`),
+        `missing global malformed-settings diagnostic naming exact path: stderr=${res.stderr}`,
+      );
+      assert(
+        res.stderr.includes("Malformed settings.json"),
+        `missing malformed JSON detail in global settings diagnostic: stderr=${res.stderr}`,
+      );
+      const loaded = readSession(sessPath);
+      assert(loaded.entries.some((e) => entryMessageText(e) === "MALFORMED_GLOBAL_PROMPT"), "session not written with fallback defaults");
+      return `warning surfaced (${res.stderr.trim().split("\n")[0]}), turn succeeded with defaults`;
+    }, { settingsRaw: '{ "defaultModel": "broken", "defaultProvider": ' });
+
+    await runScenario("33. malformed trusted project settings.json warns and still runs", async (env) => {
+      const projectSettingsPath = writeProjectSettingsRaw(env, '{ "defaultModel": ');
+      mock.setTurns([{ text: "MALFORMED_PROJECT_OK" }]);
+      const sessPath = join(env.sessionsDir, "malformed-project.jsonl");
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--approve", "--print", "--session", sessPath, "MALFORMED_PROJECT_PROMPT"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(res.stdout.includes("MALFORMED_PROJECT_OK"), `reply missing: ${res.stdout}`);
+      assert(
+        res.stderr.includes(`Warning: Invalid settings file ${projectSettingsPath}:`),
+        `missing project malformed-settings diagnostic naming exact path: stderr=${res.stderr}`,
+      );
+      assert(
+        res.stderr.includes("Malformed settings.json"),
+        `missing malformed JSON detail in project settings diagnostic: stderr=${res.stderr}`,
+      );
+      return `project settings warning named ${projectSettingsPath}, turn succeeded with CLI --model`;
+    });
+
+    await runScenario("34. --session-id custom id persists exact header id and reopens by id", async (env) => {
+      mock.setTurns([{ text: "CUSTOM_ID_REPLY" }]);
+      const res1 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--session-id", "custom-sess-9001", "CUSTOM_ID_PROMPT"]),
+        env,
+      );
+      assert(res1.code === 0, `turn1 exit ${res1.code}: ${res1.stderr}`);
+      const files = walkFiles(env.sessionsDir, ".jsonl");
+      assert(files.length === 1, `expected 1 custom session file, got ${files.length}`);
+      assert(files[0].includes("custom-sess-9001"), `filename missing custom id: ${files[0]}`);
+      const loaded1 = readSession(files[0]);
+      assert(loaded1.header.id === "custom-sess-9001", `header id=${String(loaded1.header.id)}`);
+
+      mock.reset();
+      mock.setTurns([{ text: "CUSTOM_ID_RESUMED" }]);
+      const res2 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--session", "custom-sess-9001", "REOPEN_BY_ID"]),
+        env,
+      );
+      assert(res2.code === 0, `turn2 exit ${res2.code}: ${res2.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("CUSTOM_ID_PROMPT") && wire.includes("CUSTOM_ID_REPLY"), `reopen by id did not replay history: ${wire.slice(0, 500)}`);
+      const loaded2 = readSession(files[0]);
+      assert(loaded2.entries.some((e) => entryMessageText(e) === "REOPEN_BY_ID"), "new turn not appended to custom id session");
+      return "custom --session-id header id exact; --session <id> resolved and replayed history";
+    });
+
+    await runScenario("35. RPC set_thinking_level persists thinking_level_change and restores on reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "thinking-session.jsonl");
+      mock.setTurns([{ text: "THINK_REPLY" }, { text: "THINK_REOPEN_REPLY" }]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "reasoning-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "THINK_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "think p1");
+        rpc.send({ id: "th", type: "set_thinking_level", level: "high" });
+        const th = await rpc.waitForResponse("th");
+        assert(th.success === true, `set_thinking_level failed: ${JSON.stringify(th)}`);
+        await rpc.waitFor((ev) => ev.type === "thinking_level_changed" && ev.level === "high", "thinking_level_changed high");
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as Record<string, unknown>).thinkingLevel === "high", `state thinkingLevel mismatch: ${JSON.stringify(st.data)}`);
+        rpc.send({ id: "p2", type: "prompt", message: "THINK_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "think p2");
+        assert(mock.requests[1].body.reasoning_effort === "high", `thinking level not applied on wire: ${String(mock.requests[1].body.reasoning_effort)}`);
+      } finally {
+        await rpc.close();
+      }
+      const loaded = readSession(sessPath);
+      const levels = loaded.entries.filter((e) => e.type === "thinking_level_change" && e.thinkingLevel === "high");
+      assert(levels.length >= 1, `thinking_level_change high not persisted: ${JSON.stringify(loaded.entries.filter((e) => e.type === "thinking_level_change"))}`);
+
+      mock.reset();
+      mock.setTurns([{ text: "REOPENED_THINK_REPLY" }]);
+      const rpc2 = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "reasoning-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc2.send({ id: "s1", type: "get_state" });
+        const s1 = await rpc2.waitForResponse("s1");
+        assert((s1.data as Record<string, unknown>).thinkingLevel === "high", `thinking level not restored on reopen: ${JSON.stringify(s1.data)}`);
+        rpc2.send({ id: "p3", type: "prompt", message: "REOPENED_THINK_PROMPT" });
+        await rpc2.waitForResponse("p3");
+        await rpc2.waitFor((ev) => ev.type === "agent_end", "reopen think p3");
+        assert(mock.requests[0].body.reasoning_effort === "high", `reopened thinking level not on wire: ${String(mock.requests[0].body.reasoning_effort)}`);
+      } finally {
+        const code = await rpc2.close();
+        assert(code === 0, `rpc2 exit ${code}: ${rpc2.stderr}`);
+      }
+      return "set_thinking_level persisted high, applied on wire, and restored across reopen";
+    });
+
+    await runScenario("36. --print exits non-zero on terminal assistant error (print-mode parity)", async (env) => {
+      mock.setTurns([
+        {
+          httpStatus: 400,
+          httpBody: JSON.stringify({ error: { message: "provider failure" } }),
+        },
+      ]);
+      const sessPath = join(env.sessionsDir, "print-error.jsonl");
+      const res = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "PRINT_ERROR_PROMPT"]),
+        env,
+      );
+      assert(res.code === 1, `expected exit code 1 on terminal assistant error, got ${res.code}; stderr=${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      assert(res.stderr.includes("provider failure"), `stderr missing assistant error message: ${res.stderr}`);
+      const loaded = readSession(sessPath);
+      assert(
+        loaded.entries.some((e) => entryMessageText(e) === "PRINT_ERROR_PROMPT"),
+        "user prompt was not persisted before failure",
+      );
+      const asst = entriesOfRole(loaded.entries, "assistant")[0];
+      assert(asst !== undefined, `assistant error entry missing: ${JSON.stringify(loaded.entries)}`);
+      const msg = asst.message as Record<string, unknown>;
+      assert(msg.stopReason === "error", `expected persisted stopReason=error, got ${JSON.stringify(msg)}`);
+      assert(String(msg.errorMessage ?? "").includes("provider failure"), `persisted error message mismatch: ${JSON.stringify(msg)}`);
+      return "terminal assistant error produced exit code 1, stderr diagnostic, and persisted error entry";
+    });
+
+    await runScenario("37. repeated overflow hits one-retry ceiling and terminates without infinite loop", async (env) => {
+      const sessPath = join(env.sessionsDir, "auto-overflow-ceiling.jsonl");
+      const overflowBody = JSON.stringify({
+        error: { message: "maximum context length exceeded: reduce the length of the messages", type: "invalid_request_error" },
+      });
+      mock.setTurns([
+        { text: "reply-turn-1" },
+        { text: "reply-turn-2" },
+        { text: "reply-turn-3" },
+        { httpStatus: 400, httpBody: overflowBody },
+        { text: "CEILING_SUMMARY", usage: { input: 30, output: 8, total: 38 } },
+        { httpStatus: 400, httpBody: overflowBody },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `turn${i}`, type: "prompt", message: `user-turn-${i}` });
+          const pr = await rpc.waitForResponse(`turn${i}`);
+          assert(pr.success === true, `turn${i} failed: ${JSON.stringify(pr)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `ceiling turn${i}`);
+        }
+        assert(mock.requests.length === 3, `expected 3 pre-overflow requests, got ${mock.requests.length}`);
+        rpc.send({ id: "turn4", type: "prompt", message: "user-turn-4" });
+        const p4 = await rpc.waitForResponse("turn4");
+        assert(p4.success === true, `turn4 prompt failed: ${JSON.stringify(p4)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "overflow ceiling agent_end", 20_000);
+        assert(
+          mock.requests.length === 6,
+          `repeated overflow did not stop at one compact-and-retry (expected 6 requests, got ${mock.requests.length})`,
+        );
+        const compStarts = rpc.transcript.filter((ev) => ev.type === "auto_compaction_start");
+        const compEnds = rpc.transcript.filter((ev) => ev.type === "auto_compaction_end");
+        assert(compStarts.length === 1, `expected exactly one compaction attempt, got ${compStarts.length}`);
+        assert(compEnds.length === 1, `expected exactly one compaction completion, got ${compEnds.length}`);
+        assert(
+          String(compEnds[0].summary ?? "") === "CEILING_SUMMARY",
+          `unexpected compaction summary: ${JSON.stringify(compEnds[0])}`,
+        );
+        assert(rpc.transcript.some((ev) => ev.type === "agent_end"), "missing terminal agent_end event");
+        const loaded = readSession(sessPath);
+        const comps = loaded.entries.filter((e) => e.type === "compaction");
+        assert(comps.length === 1, `expected exactly one persisted compaction entry, got ${comps.length}`);
+        const assts = entriesOfRole(loaded.entries, "assistant");
+        const lastAsst = assts[assts.length - 1];
+        assert(
+          lastAsst !== undefined && (lastAsst.message as Record<string, unknown>).stopReason === "error",
+          `final assistant entry should remain error: ${JSON.stringify(lastAsst)}`,
+        );
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "second overflow terminated cleanly at 6 requests after one compaction attempt with persisted error";
+    });
+  } finally {
+    mock.stop();
+  }
+
+  console.log("\n=== mito Sessions/Compaction/Settings Live-Binary E2E Summary ===");
+  const nameWidth = Math.max(...results.map((r) => r.name.length), 10);
+  for (const r of results) {
+    const status = r.passed ? "PASS" : "FAIL";
+    console.log(`  [${status}] ${r.name.padEnd(nameWidth)}  ${String(r.ms).padStart(5)}ms  ${r.detail}`);
+  }
+  const failed = results.filter((r) => !r.passed).length;
+  console.log(`\nTotal: ${results.length - failed}/${results.length} passed`);
+  if (matched === 0) {
+    console.error(`Error: --filter "${filter}" matched 0 scenarios.`);
+    process.exit(1);
+  }
+  if (failed > 0) process.exit(1);
+}
+
+await main();

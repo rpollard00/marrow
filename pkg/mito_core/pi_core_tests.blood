@@ -12,6 +12,22 @@ priv layer MockTools: ToolRunner {
     }
 }
 
+priv layer RacingAbortErrorTransport(
+    flag: std.sync.Shared<std.sync.Atomic<bool>>
+): marrow.mito_ai.LlmTransport {
+    fn stream(
+        req: marrow.mito_ai.StreamRequest,
+        sink: std.sync.Sink<marrow.mito_ai.AiEvent>
+    ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
+        let _ = req
+        let _ = sink
+        // Simulate an abort arriving while the transport races to fail.
+        flag.with { a => a.store(true, .Release) }
+        fail .Network { detail: "racing transport failure" }
+    }
+    fn streams_live_to_observer() -> bool { false }
+}
+
 priv fn dummy_model() -> marrow.mito_ai.Model {
     marrow.mito_ai.Model {
         id: "test-model",
@@ -292,6 +308,10 @@ test "compact_with_llm and summarize_branch_with_llm use LLM summary and fall ba
         assert eng.total_usage.total_tokens == 72u64
 
         // 3. Transport now exhausted -> compact_with_llm falls back cleanly to cumulative extractive summary
+        // Keep a real trailing message so the metadata-only BranchSummary cannot be a cut boundary.
+        let .Ok(_) = try eng.store.append("2026-12-29T00:00:05Z", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "follow-up question" }] } },
+        }) else { assert false; return }
         let evs2: Vec<SessionEvent> = []
         let .Ok(sum2) = try eng.compact_with_llm("2026-12-29T00:00:06Z", 1u64, mut evs2) else {
             assert false
@@ -1495,4 +1515,360 @@ test "assemble_system_prompt renders real absolute docs and examples paths and n
     assert ribo_docs.contains("/home/reese/.marrow/versions/0.1.2/share/marrow/docs/marrow.md")
     assert ribo_docs.contains("/home/reese/.marrow/versions/0.1.2/share/marrow/docs/extensions.md")
     assert ribo_docs.contains("/home/reese/.marrow/versions/0.1.2/share/marrow/examples/extensions/hello.ts")
+}
+
+test "SessionStore.open_file recovers truncated trailing JSONL record and repairs file for append" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-s9-open-trailing-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let spath = "${tmp.path()}/trailing.jsonl"
+        let hdr = encode_header_line(SessionHeader { id: "s9-trailing", timestamp: "2026-12-30T00:00:00Z", cwd: "/tmp" })
+        let e1 = encode_entry_line(SessionEntry {
+            id: "e1", parent_id: .None, timestamp: "t1",
+            payload: .Message { message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "kept question" }] } } },
+        })
+        assert (try std.sys.write_text(spath, "$hdr\n$e1\n{\"type\":\"message\",\"id\":\"e2\",\"parentId\"")).is_ok()
+
+        let .Ok(opened) = try SessionStore.open_file(spath) else { assert false; return }
+        assert opened.entries.len() == 1u64
+        assert opened.leaf_id == .Some("e1")
+        let repaired = (try std.sys.Fs.read_text(spath)).ok() ?? ""
+        let repaired_lines = repaired.trim().split("\n")
+        assert repaired_lines.len() == 2u64 && repaired.ends_with("\n")
+        assert repaired_lines[1u64].contains("\"id\":\"e1\"")
+
+        let store = opened
+        let _ = try store.append("t2", .Message { message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "resumed question" }] } } })
+        let .Ok(reopened) = try SessionStore.open_file(spath) else { assert false; return }
+        assert reopened.entries.len() == 2u64
+        assert reopened.entries[1].parent_id == .Some("e1")
+    }
+}
+
+test "SessionStore.append rolls back in-memory state when disk write fails (upstream file-operations parity)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-s9-append-fail-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let spath = "${tmp.path()}/rollback.jsonl"
+        let store = SessionStore.with_file(spath, "s9-rollback", tmp.path(), "2026-12-30T00:00:00Z")
+        let .Ok(first_id) = try store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "first question" }] } },
+        }) else { assert false; return }
+        assert first_id == "e1"
+        assert store.next_seq == 2u64
+        assert (try std.sys.Fs.exists(spath)).ok() ?? false
+
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "0444")
+        std.sys.arg(mut chmod, spath)
+        let _ = (try std.sys.Process.run(chmod)).ok()
+        let failed = try store.append("t2", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "lost answer" }], stop_reason: .Stop } },
+        })
+        assert failed.is_err()
+        assert store.leaf_id == .Some(first_id.clone())
+        assert store.entries.len() == 1u64
+        assert store.next_seq == 2u64
+
+        let chmod2 = std.sys.command("chmod")
+        std.sys.arg(mut chmod2, "0644")
+        std.sys.arg(mut chmod2, spath)
+        let _ = (try std.sys.Process.run(chmod2)).ok()
+        let .Ok(second_id) = try store.append("t3", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "second answer" }], stop_reason: .Stop } },
+        }) else { assert false; return }
+        // Exact next_seq reuse after rollback: the failed append must not burn `e2`.
+        assert second_id == "e2"
+        assert store.next_seq == 3u64
+        assert store.entries.len() == 2u64
+        let .Ok(reopened) = try SessionStore.open_file(spath) else { assert false; return }
+        assert reopened.entries.len() == 2u64
+        assert reopened.entries[0].id == first_id
+        assert reopened.entries[1].id == second_id
+        assert reopened.entries[1].parent_id == .Some(first_id)
+    }
+}
+
+test "compact_with_llm never splits an assistant tool call from its tool result" {
+    let m = dummy_model()
+    let comp_reply = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "tool pair safe summary" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+        usage: marrow.mito_ai.Usage { input: 10u64, output: 5u64, total_tokens: 15u64 },
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [[.Done { reason: .Stop, message: comp_reply }]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide { std.sys.Host, marrow.mito_ai.ScriptedTransport(scripted), MockTools } {
+        let store = SessionStore.in_memory("s9-pairs", "/tmp", "2026-12-30T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        let u1 = (try eng.store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "read file" }] } },
+        })).ok() ?? ""
+        let a1 = (try eng.store.append("t2", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage {
+                content: [.ToolCall { id: "call_pair_1", name: "read", arguments_json: "{\"path\":\"a\"}" }],
+                stop_reason: .ToolUse,
+            } },
+        })).ok() ?? ""
+        let tr = (try eng.store.append("t3", .Message {
+            message: .ToolResult { msg: marrow.mito_ai.ToolResultMessage {
+                tool_call_id: "call_pair_1", tool_name: "read",
+                content: [.Text { text: "file body" }],
+            } },
+        })).ok() ?? ""
+        let u2 = (try eng.store.append("t4", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "next" }] } },
+        })).ok() ?? ""
+        let a2 = (try eng.store.append("t5", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "done" }], stop_reason: .Stop } },
+        })).ok() ?? ""
+        assert u1 != "" && a1 != "" && tr != "" && u2 != "" && a2 != ""
+
+        // Raw split would land on the ToolResult (index 2 = 5 - 3); it must move back to include a1.
+        let evs: Vec<SessionEvent> = []
+        let .Ok(_sum) = try eng.compact_with_llm("t6", 3u64, mut evs) else { assert false; return }
+        let n = eng.store.entries.len()
+        let last = eng.store.entries[n - 1u64]
+        if last.payload is .Compaction { summary, first_kept_entry_id, .. } {
+            assert summary == "tool pair safe summary"
+            assert first_kept_entry_id == a1
+        } else {
+            assert false
+        }
+        let ctx = eng.store.build_context_messages(.None)
+        assert ctx.len() == 5u64
+        assert ctx[0] is .User { .. }
+        assert ctx[1] is .Assistant { msg: am } && am.content[0u64] is .ToolCall { id: "call_pair_1", .. }
+        assert ctx[2] is .ToolResult { msg: trm } && trm.tool_call_id == "call_pair_1"
+    }
+}
+
+test "SessionStore.append first flush failure rolls back buffered state and reuses sequence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-s9-first-flush-fail-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let blocked_path = "${tmp.path()}/blocked.jsonl"
+        // A directory at the session path makes the very first flush open fail deterministically.
+        assert (try std.sys.Fs.create_dir(blocked_path)).is_ok()
+        let store = SessionStore.with_file(blocked_path, "s9-first-flush", tmp.path(), "2026-12-30T00:00:00Z")
+        let failed = try store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "never persisted" }] } },
+        })
+        assert failed.is_err()
+        assert !store.flushed
+        assert store.entries.len() == 0u64
+        assert store.leaf_id.is_none()
+        assert store.next_seq == 1u64
+
+        assert (try std.sys.Fs.remove(blocked_path)).is_ok()
+        let .Ok(first_id) = try store.append("t2", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "first persisted" }] } },
+        }) else { assert false; return }
+        assert first_id == "e1"
+        assert store.flushed
+        assert store.entries.len() == 1u64
+        assert store.next_seq == 2u64
+        let .Ok(reopened) = try SessionStore.open_file(blocked_path) else { assert false; return }
+        assert reopened.entries.len() == 1u64
+        assert reopened.entries[0].id == "e1"
+        assert reopened.entries[0].parent_id == .None
+    }
+}
+
+test "SessionStore.open_file propagates repair write failure instead of returning a flushed store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-s9-repair-fail-")?
+        defer {
+            let chmod = std.sys.command("chmod")
+            std.sys.arg(mut chmod, "0755")
+            std.sys.arg(mut chmod, tmp.path())
+            let _ = (try std.sys.Process.run(chmod)).ok()
+            let _ = (try std.r#test.TempDir.close(move tmp)).ok()
+        }
+        let spath = "${tmp.path()}/repair-fail.jsonl"
+        let hdr = encode_header_line(SessionHeader { id: "s9-repair-fail", timestamp: "2026-12-30T00:00:00Z", cwd: "/tmp" })
+        let e1 = encode_entry_line(SessionEntry {
+            id: "e1", parent_id: .None, timestamp: "t1",
+            payload: .Message { message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "kept question" }] } } },
+        })
+        let corrupt_tail = "{\"type\":\"message\",\"id\":\"e2\",\"parentId\""
+        assert (try std.sys.write_text(spath, "$hdr\n$e1\n$corrupt_tail")).is_ok()
+
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "0555")
+        std.sys.arg(mut chmod, tmp.path())
+        let _ = (try std.sys.Process.run(chmod)).ok()
+
+        let res = try SessionStore.open_file(spath)
+        assert res is .Err(.Io { .. })
+
+        let chmod2 = std.sys.command("chmod")
+        std.sys.arg(mut chmod2, "0755")
+        std.sys.arg(mut chmod2, tmp.path())
+        let _ = (try std.sys.Process.run(chmod2)).ok()
+        let raw = (try std.sys.Fs.read_text(spath)).ok() ?? ""
+        // Failed repair must leave the original file untouched.
+        assert raw.contains(corrupt_tail)
+    }
+}
+
+test "compact_with_llm_live returns Cancelled on aborted summarization without extractive append" {
+    let m = dummy_model()
+    let aborted_reply = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "partial summary" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Aborted,
+        error_message: .Some("Operation aborted"),
+        usage: marrow.mito_ai.Usage { input: 4u64, output: 2u64, total_tokens: 6u64 },
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [[.Done { reason: .Aborted, message: aborted_reply }]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide { std.sys.Host, marrow.mito_ai.ScriptedTransport(scripted), MockTools } {
+        let store = SessionStore.in_memory("s9-cancel", "/tmp", "2026-12-30T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        let .Ok(_) = try eng.store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "plan migration" }] } },
+        }) else { assert false; return }
+        let .Ok(_) = try eng.store.append("t2", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "draft migration plan" }],
+                stop_reason: .Stop,
+            } },
+        }) else { assert false; return }
+        let .Ok(_) = try eng.store.append("t3", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "final answer" }] } },
+        }) else { assert false; return }
+
+        let before = eng.store.entries.len()
+        let evs: Vec<SessionEvent> = []
+        let res = try eng.compact_with_llm("t4", 1u64, mut evs)
+        assert res is .Err(.Ai { err: .Cancelled })
+        assert eng.last_compaction_aborted
+        assert eng.store.entries.len() == before
+        for e in eng.store.entries {
+            assert !(e.payload is .Compaction { .. })
+        }
+        assert scripted.with_mutex { s => s.captured_requests.len() } == 1u64
+
+        // Pre-aborted engine must cancel before issuing any summarization request.
+        eng.request_abort()
+        let evs2: Vec<SessionEvent> = []
+        let res2 = try eng.compact_with_llm("t5", 1u64, mut evs2)
+        assert res2 is .Err(.Ai { err: .Cancelled })
+        assert eng.last_compaction_aborted
+        assert eng.store.entries.len() == before
+        assert scripted.with_mutex { s => s.captured_requests.len() } == 1u64
+    }
+}
+
+test "compaction cut rejects metadata-only tail and walks back to a real message boundary" {
+    let m = dummy_model()
+    let comp_reply = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "metadata-safe summary" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+        usage: marrow.mito_ai.Usage { input: 8u64, output: 4u64, total_tokens: 12u64 },
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [[.Done { reason: .Stop, message: comp_reply }]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide { std.sys.Host, marrow.mito_ai.ScriptedTransport(scripted), MockTools } {
+        let store = SessionStore.in_memory("s9-meta-cut", "/tmp", "2026-12-30T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m.clone() }, store)
+        let .Ok(_) = try eng.store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "old question" }] } },
+        }) else { assert false; return }
+        let .Ok(a1) = try eng.store.append("t2", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "kept answer" }], stop_reason: .Stop } },
+        }) else { assert false; return }
+        let .Ok(_) = try eng.store.append("t3", .ModelChange { provider: "test", model_id: "test-model" }) else { assert false; return }
+        let .Ok(_) = try eng.store.append("t4", .Label { target_id: a1.clone(), label: .Some("keep") }) else { assert false; return }
+
+        // Raw split at keep_tail=2 lands on metadata-only suffix [ModelChange, Label]; the cut
+        // must walk back to include assistant a1 as the retained message boundary.
+        let evs: Vec<SessionEvent> = []
+        let .Ok(_) = try eng.compact_with_llm("t5", 2u64, mut evs) else { assert false; return }
+        let n = eng.store.entries.len()
+        let last = eng.store.entries[n - 1u64]
+        if last.payload is .Compaction { summary, first_kept_entry_id, .. } {
+            assert summary == "metadata-safe summary"
+            assert first_kept_entry_id == a1
+        } else {
+            assert false
+        }
+
+        // Metadata-only tail with no real message ahead of it fails cleanly with NothingToCompact.
+        let store2 = SessionStore.in_memory("s9-meta-cut-none", "/tmp", "2026-12-30T00:00:00Z")
+        let eng2 = SessionEngine.new(EngineConfig { model: m.clone() }, store2)
+        let .Ok(_) = try eng2.store.append("t1", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "solo question" }] } },
+        }) else { assert false; return }
+        let .Ok(_) = try eng2.store.append("t2", .ModelChange { provider: "test", model_id: "test-model" }) else { assert false; return }
+        let .Ok(_) = try eng2.store.append("t3", .Label { target_id: "e1", label: .Some("solo") }) else { assert false; return }
+        let before2 = eng2.store.entries.len()
+        let evs2: Vec<SessionEvent> = []
+        let res2 = try eng2.compact_with_llm("t4", 2u64, mut evs2)
+        assert res2 is .Err(.NothingToCompact { .. })
+        assert eng2.store.entries.len() == before2
+        assert scripted.with_mutex { s => s.captured_requests.len() } == 1u64
+    }
+}
+
+test "abort takes precedence over a racing transport error in prompt_with_options" {
+    let m = dummy_model()
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    let flag_sig = abort_flag.share()
+    let flag_tr = abort_flag.share()
+    defer {
+        std.sync.Shared.release_atomic(move flag_sig)
+        std.sync.Shared.release_atomic(move flag_tr)
+        std.sync.Shared.release_atomic(move abort_flag)
+    }
+
+    provide {
+        std.sys.Host,
+        marrow.mito_ai.AtomicAbortSignal(flag_sig),
+        RacingAbortErrorTransport(flag_tr),
+        NoopQueueSource,
+        NoopEngineHooks,
+        NoopObserver,
+        MockTools,
+    } {
+        let store = SessionStore.in_memory("s9-abort-race", "/tmp", "2026-12-30T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        let evs: Vec<SessionEvent> = []
+        let res = eng.prompt_with_options(
+            "race abort",
+            PromptOptions {},
+            [],
+            [],
+            "2026-12-30T00:00:01Z",
+            mut evs
+        )
+        let .Ok((_verdict, last_opt)) = res else { assert false; return }
+        assert last_opt is .Some(am) && am.stop_reason == .Aborted && am.error_message == .Some("Operation aborted")
+        let n = eng.store.entries.len()
+        let last = eng.store.entries[n - 1u64]
+        if last.payload is .Message { message: .Assistant { msg } } {
+            assert msg.stop_reason == .Aborted
+            assert msg.error_message == .Some("Operation aborted")
+        } else {
+            assert false
+        }
+    }
 }

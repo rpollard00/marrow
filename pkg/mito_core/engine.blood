@@ -2455,11 +2455,17 @@ priv fn build_extractive_summary(branch: Vec<SessionEntry>, end_idx: u64, empty_
     }
 }
 
-priv fn request_llm_summary(
+priv enum LlmSummaryOutcome {
+    Summary { text: str, usage: marrow.mito_ai.Usage }
+    Cancelled
+    Failed
+}
+
+priv fn request_llm_summary_outcome(
     cfg: EngineConfig,
     instruction: str,
     transcript: str
-) -> Option<(str, marrow.mito_ai.Usage)> needs { marrow.mito_ai.LlmTransport } {
+) -> LlmSummaryOutcome needs { marrow.mito_ai.LlmTransport } {
     let req = marrow.mito_ai.StreamRequest {
         model: cfg.model.clone(),
         system: marrow.mito_ai.SystemMessage.plain(instruction),
@@ -2482,17 +2488,32 @@ priv fn request_llm_summary(
     let _ = std.sync.Channel.into_vec(move ch)
     match stream_res {
         .Ok(am) => {
-            if am.stop_reason == .Error || am.stop_reason == .Aborted || am.stop_reason == .Length {
-                return .None
+            if am.stop_reason == .Aborted {
+                return .Cancelled
+            }
+            if am.stop_reason == .Error || am.stop_reason == .Length {
+                return .Failed
             }
             let text = am.text_concat().trim()
             if text.is_empty() {
-                .None
+                .Failed
             } else {
-                .Some((text, am.usage))
+                .Summary { text: text, usage: am.usage }
             }
         }
-        .Err(_) => .None
+        .Err(.Cancelled) => .Cancelled
+        .Err(_) => .Failed
+    }
+}
+
+priv fn request_llm_summary(
+    cfg: EngineConfig,
+    instruction: str,
+    transcript: str
+) -> Option<(str, marrow.mito_ai.Usage)> needs { marrow.mito_ai.LlmTransport } {
+    match request_llm_summary_outcome(cfg, instruction, transcript) {
+        .Summary { text, usage } => .Some((text, usage)),
+        _ => .None,
     }
 }
 
@@ -2548,6 +2569,41 @@ priv fn eng_set_navigating_tree(mut eng: SessionEngine, active: bool) -> () need
     EngineHooks.on_op_state_changed("navigating_tree", active)
 }
 
+/// Walks a candidate compaction cut backwards until the retained suffix begins with a real
+/// non-tool-result message boundary:
+/// - a suffix containing only non-message metadata entries is never accepted (walk back to
+///   include a real message), and
+/// - an orphaned leading `ToolResult` never splits an assistant tool call from its result.
+/// Returns 0 when no valid retained message boundary exists (caller fails NothingToCompact).
+priv fn adjust_compaction_split_for_tool_pairs(active: Vec<SessionEntry>, raw_split: u64) -> u64 {
+    if raw_split >= active.len() { return raw_split }
+    let split = raw_split
+    while split > 0u64 {
+        let first_msg_idx = split
+        let found = false
+        while first_msg_idx < active.len() {
+            if active[first_msg_idx].payload is .Message { .. } {
+                found = true
+                break
+            }
+            first_msg_idx = first_msg_idx + 1u64
+        }
+        if !found {
+            // Metadata-only suffix: move the cut earlier until a real message is retained.
+            split = split - 1u64
+            continue
+        }
+        if active[first_msg_idx].payload is .Message { message } {
+            if message is .ToolResult { .. } {
+                split = split - 1u64
+                continue
+            }
+        }
+        break
+    }
+    split
+}
+
 /// Deterministic compaction summary builder: preserves the most recent `keep_tail` entries
 /// since the last compaction boundary and summarizes older active messages into a `Compaction` entry.
 /// Fails with `EngineError.NothingToCompact` if there are too few active messages to compact.
@@ -2560,12 +2616,14 @@ pub fn SessionEngine.compact(
     eng.is_compacting = true
     defer { eng.is_compacting = false }
     let branch = eng.store.branch_entries(.None)
+    let est_before = estimate_projected_context_tokens(eng.store.build_session_projection(.None), branch)
+    let tokens_before = if est_before.tokens > 0u64 { est_before.tokens } else { eng.total_usage.total_tokens }
     let (active, prev_summary) = collect_active_compaction_window(move branch)
     if active.len() <= keep_tail {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
-    let split_idx = active.len() - keep_tail
-    if count_messages_in_prefix(active, split_idx) == 0u64 {
+    let split_idx = adjust_compaction_split_for_tool_pairs(active, active.len() - keep_tail)
+    if split_idx == 0u64 || count_messages_in_prefix(active, split_idx) == 0u64 {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
 
@@ -2583,7 +2641,7 @@ pub fn SessionEngine.compact(
     let .Ok(_) = try eng.store.append(timestamp, .Compaction {
         summary: summary.clone(),
         first_kept_entry_id: first_kept,
-        tokens_before: eng.total_usage.total_tokens,
+        tokens_before,
         from_hook: false,
     }) else {
         fail .Store { err: .Io { detail: "failed to append compaction entry" } }
@@ -2600,17 +2658,22 @@ pub fn SessionEngine.compact_with_llm_live(
     mut eng: SessionEngine,
     timestamp: str,
     keep_tail: u64,
-    mut events: Vec<SessionEvent>
+    mut events: Vec<SessionEvent>,
+    custom_instructions: Option<str> = .None
 ) -> str needs { std.sys.Fs, marrow.mito_ai.LlmTransport, SessionObserver, EngineHooks } fails { EngineError } {
+    eng.last_compaction_aborted = false
+    eng.compaction_aborted = false
     eng_set_compacting(mut eng, true)
     defer { eng_set_compacting(mut eng, false) }
     let branch = eng.store.branch_entries(.None)
+    let est_before = estimate_projected_context_tokens(eng.store.build_session_projection(.None), branch)
+    let tokens_before = if est_before.tokens > 0u64 { est_before.tokens } else { eng.total_usage.total_tokens }
     let (active, prev_summary) = collect_active_compaction_window(move branch)
     if active.len() <= keep_tail {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
-    let split_idx = active.len() - keep_tail
-    if count_messages_in_prefix(active, split_idx) == 0u64 {
+    let split_idx = adjust_compaction_split_for_tool_pairs(active, active.len() - keep_tail)
+    if split_idx == 0u64 || count_messages_in_prefix(active, split_idx) == 0u64 {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
 
@@ -2624,24 +2687,38 @@ pub fn SessionEngine.compact_with_llm_live(
     }
 
     emit_session_event_live(mut events, .CompactionStart)
+    EngineHooks.on_compaction_started()
+    if eng.aborted || eng.compaction_aborted || EngineHooks.on_compaction_cancelled() {
+        eng.last_compaction_aborted = true
+        fail .Ai { err: .Cancelled }
+    }
     let first_kept = if split_idx < active.len() { active[split_idx].id.clone() } else { "" }
 
-    let summary = match request_llm_summary(
-        eng.config,
-        "Summarize the earlier conversation concisely for future turns. Preserve goals, key decisions, modified files, tool outcomes, constraints, and open tasks.",
-        extractive
-    ) {
-        .Some((llm_summary, usage)) => {
+    let base_instruction = "Summarize the earlier conversation concisely for future turns. Preserve goals, key decisions, modified files, tool outcomes, constraints, and open tasks."
+    let instruction = match custom_instructions {
+        .Some(ci) if !ci.trim().is_empty() => "$base_instruction\n\nAdditional focus: ${ci.trim()}"
+        _ => base_instruction.clone()
+    }
+    let summary = match request_llm_summary_outcome(eng.config, instruction, extractive) {
+        .Summary { text, usage } => {
             add_usage(mut eng.total_usage, usage)
-            llm_summary
+            text
         }
-        .None => extractive
+        .Cancelled => {
+            eng.last_compaction_aborted = true
+            fail .Ai { err: .Cancelled }
+        }
+        .Failed => extractive
+    }
+    if eng.aborted || eng.compaction_aborted || EngineHooks.on_compaction_cancelled() {
+        eng.last_compaction_aborted = true
+        fail .Ai { err: .Cancelled }
     }
 
     let .Ok(cmp_id) = try eng.store.append(timestamp, .Compaction {
         summary: summary.clone(),
         first_kept_entry_id: first_kept,
-        tokens_before: eng.total_usage.total_tokens,
+        tokens_before,
         from_hook: false,
     }) else {
         fail .Store { err: .Io { detail: "failed to append compaction entry" } }
@@ -2817,6 +2894,26 @@ pub fn SessionEngine.prompt_live_with_hooks(
     }
     fails { EngineError }
 {
+    // Manual `/compact [custom instructions]` slash command (interactive/RPC prompt path):
+    // runs an LLM-backed compaction without starting an agent turn.
+    let compact_cmd = prompt_text.trim()
+    if compact_cmd == "/compact" || compact_cmd.starts_with("/compact ") {
+        if eng.is_compacting {
+            fail .Ai { err: .Config { detail: "Compaction is already in progress." } }
+        }
+        let custom_opt: Option<str> = if compact_cmd.len() > 9u64 {
+            let rest = compact_cmd[9u64..compact_cmd.len()].trim()
+            if rest.is_empty() { .None } else { .Some(rest.clone()) }
+        } else {
+            .None
+        }
+        let comp_res = try eng.compact_with_llm_live(timestamp, 4u64, mut events, custom_opt)
+        match comp_res {
+            .Ok(_) => ()
+            .Err(err) => fail err
+        }
+        return .None
+    }
     if eng.is_streaming || !eng.try_begin_streaming() {
         fail .Ai {
             err: .Config {
@@ -3185,11 +3282,21 @@ priv fn SessionEngine.run_turn_loop(
                 error_message: .Some("Operation aborted"),
                 timestamp_ms: resolve_epoch_ms(timestamp),
             }
-            .Err(err) => fail .Ai { err }
+            .Err(err) => marrow.mito_ai.AssistantMessage {
+                api: eng.config.model.api,
+                provider: eng.config.model.provider.clone(),
+                model: eng.config.model.id.clone(),
+                stop_reason: .Error,
+                error_message: .Some(format_engine_error(.Ai { err: err.clone() })),
+                timestamp_ms: resolve_epoch_ms(timestamp),
+            }
         }
 
         // If abort was requested while streaming `MessageUpdate` events (#21545), persist as `.Aborted`.
-        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()) && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending) {
+        // Abort takes precedence over a racing transport error too (never surface `.Error` after abort).
+        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted())
+            && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending || assistant.stop_reason == .Error)
+        {
             assistant.stop_reason = .Aborted
             assistant.error_message = .Some("Operation aborted")
         }
@@ -4841,14 +4948,21 @@ priv fn SessionEngine.run_actionable_run(
                 error_message: .Some("Operation aborted"),
                 timestamp_ms: resolve_epoch_ms(timestamp),
             }
-            .Err(err) => {
-                eng.end_streaming()
-                fail .Ai { err }
+            .Err(err) => marrow.mito_ai.AssistantMessage {
+                api: eng.config.model.api,
+                provider: eng.config.model.provider.clone(),
+                model: eng.config.model.id.clone(),
+                stop_reason: .Error,
+                error_message: .Some(format_engine_error(.Ai { err: err.clone() })),
+                timestamp_ms: resolve_epoch_ms(timestamp),
             }
         }
 
         // If abort was requested while streaming `MessageUpdate` events (#21545), persist as `.Aborted`.
-        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()) && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending) {
+        // Abort takes precedence over a racing transport error too (never surface `.Error` after abort).
+        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted())
+            && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending || assistant.stop_reason == .Error)
+        {
             assistant.stop_reason = .Aborted
             assistant.error_message = .Some("Operation aborted")
         }
