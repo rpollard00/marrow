@@ -760,6 +760,20 @@ pub struct DocWatchDelivery {
     pub context_values: Vec<(str, str)>
 }
 
+@derive(Eq, Show)
+pub struct CommitObserverEvent {
+    pub seq: u64
+    pub writes: Vec<DocWriteRecord>
+    pub ended: Option<WatchEndKind>
+}
+
+priv struct RegisteredCommitObserver {
+    id: u64
+    active: bool
+    events: Vec<CommitObserverEvent>
+    closed_end: Option<WatchEndKind>
+}
+
 priv struct RegisteredDocObserver {
     id: u64
     kind: str
@@ -772,6 +786,7 @@ priv struct RegisteredDocObserver {
     is_watch: bool
     started: bool
     in_flight: bool
+    in_flight_retired: bool
     closed_end: Option<WatchEndKind>
     current_value_json: str
     has_pending: bool
@@ -861,10 +876,13 @@ pub struct SessionDocEngine {
     pub cache_hits: u64
     pub cache_misses: u64
     pub document_reads: u64
+    pub failed_error: Option<str>
     priv cache: Map<marrow.cyto_core.DocumentId, CachedVersionedDoc>
     priv held: Map<marrow.cyto_core.DocumentId, HeldDeferredEntry>
     priv observers: Vec<RegisteredDocObserver>
+    priv commit_observers: Vec<RegisteredCommitObserver>
     priv next_obs_id: u64
+    priv next_commit_obs_id: u64
 }
 
 pub fn SessionDocEngine.new() -> SessionDocEngine {
@@ -883,10 +901,13 @@ pub fn SessionDocEngine.new() -> SessionDocEngine {
         cache_hits: 0u64
         cache_misses: 0u64
         document_reads: 0u64
+        failed_error: .None
         cache: Map.new()
         held: Map.new()
         observers: []
+        commit_observers: []
         next_obs_id: 1u64
+        next_commit_obs_id: 1u64
     }
 }
 
@@ -1053,6 +1074,7 @@ pub fn SessionDocEngine.observe_doc(
         is_watch: false
         started: false
         in_flight: false
+        in_flight_retired: false
         closed_end: .None
         current_value_json: val_json.clone()
         has_pending: false
@@ -1136,6 +1158,7 @@ pub fn SessionDocEngine.watch_doc_with_cancel(
         is_watch: true
         started: false
         in_flight: false
+        in_flight_retired: false
         closed_end: .None
         current_value_json: val_json
         has_pending: false
@@ -1169,8 +1192,8 @@ pub fn SessionDocEngine.watch_doc(
 
 /// Acquires a watch across a real channel synchronization gate (e.g., modeling a held
 /// `findDocument` read). Signals `gate_entered`, waits for `gate_release`, and guarantees
-/// zero leaked watches if `abort_flag` is tripped before acquisition finishes.
-pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
+/// zero leaked watches or pinned cache entries if `abort_flag` or `close_flag` trips while waiting.
+pub fn SessionDocEngine.watch_doc_cancellable_with_close_gate(
     mut eng: SessionDocEngine,
     mut sess: DurableSession,
     def: DocDefinition,
@@ -1178,6 +1201,7 @@ pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
     key: str,
     now_ms: i64,
     abort_flag: std.sync.Atomic<bool>,
+    close_flag: std.sync.Atomic<bool>,
     gate_entered: std.sync.Sink<bool>,
     gate_release: std.sync.Receiver<bool>,
     migrate_fn: (str, u32) -> Result<str, str>
@@ -1189,7 +1213,12 @@ pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
     let val_opt = eng.snapshot_doc(mut sess, def.clone(), scope, key.clone(), now_ms, migrate_fn)?
     let _ = gate_entered.send(true)
     let _ = (try gate_release.recv()).ok()
+    if close_flag.load(.Acquire) || sess.closed {
+        let _ = eng.sweep(now_ms)
+        return .Err("session closed")
+    }
     if abort_flag.load(.Acquire) {
+        let _ = eng.sweep(now_ms)
         return .Err("cancel acquisition")
     }
     let val_json = match val_opt {
@@ -1211,6 +1240,7 @@ pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
         is_watch: true
         started: false
         in_flight: false
+        in_flight_retired: false
         closed_end: .None
         current_value_json: val_json
         has_pending: false
@@ -1223,6 +1253,30 @@ pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
         pending_context_values: []
     })
     .Ok(.Some(oid))
+}
+
+/// Acquires a watch across a real channel synchronization gate (e.g., modeling a held
+/// `findDocument` read). Signals `gate_entered`, waits for `gate_release`, and guarantees
+/// zero leaked watches if `abort_flag` is tripped before acquisition finishes.
+pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    def: DocDefinition,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    now_ms: i64,
+    abort_flag: std.sync.Atomic<bool>,
+    gate_entered: std.sync.Sink<bool>,
+    gate_release: std.sync.Receiver<bool>,
+    migrate_fn: (str, u32) -> Result<str, str>
+) -> Result<Option<u64>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let no_close = std.sync.Atomic.new<bool>(false)
+    eng.watch_doc_cancellable_with_close_gate(
+        mut sess, def, scope, key, now_ms, abort_flag, no_close, gate_entered, gate_release, migrate_fn
+    )?
 }
 
 
@@ -1388,6 +1442,7 @@ pub fn SessionDocEngine.begin_watch_delivery(mut eng: SessionDocEngine, obs_id: 
         eng.observers[i].pending_retired = false
         eng.observers[i].pending_context_values = []
         eng.observers[i].in_flight = true
+        eng.observers[i].in_flight_retired = retired
         eng.observers[i].current_value_json = val.clone()
         return .Some(DocWatchDelivery {
             value_json: val
@@ -1407,14 +1462,169 @@ pub fn SessionDocEngine.begin_watch_delivery(mut eng: SessionDocEngine, obs_id: 
 pub fn SessionDocEngine.finish_watch_delivery(mut eng: SessionDocEngine, obs_id: u64) -> () {
     for i in 0..eng.observers.len() {
         if eng.observers[i].id == obs_id {
+            let was_retired = eng.observers[i].in_flight_retired
             eng.observers[i].in_flight = false
-            if eng.observers[i].pending_retired && eng.observers[i].closed_end is .None {
+            eng.observers[i].in_flight_retired = false
+            let is_task_watch = eng.observers[i].scope is .Task { .. }
+            if is_task_watch && (was_retired || eng.observers[i].pending_retired) && eng.observers[i].closed_end is .None {
                 eng.observers[i].active = false
                 eng.observers[i].closed_end = .Some(.Ended { reason: "retired", close_token: eng.close_token })
             }
             return
         }
     }
+}
+
+/// Delivers the next queued watch frame to `handler`. If `handler` returns `.Err(msg)`,
+/// records `listener_error`, detaches the observer, and sets `closed_end` to `ListenerError`
+/// so subsequent commits never call it again (`#23761`).
+pub fn SessionDocEngine.deliver_watch_next(
+    mut eng: SessionDocEngine,
+    obs_id: u64,
+    handler: (DocWatchDelivery) -> Result<(), str>
+) -> bool {
+    let .Some(deliv) = eng.begin_watch_delivery(obs_id) else {
+        return false
+    }
+    match handler(deliv) {
+        .Ok(()) => {
+            eng.finish_watch_delivery(obs_id)
+        }
+        .Err(msg) => {
+            for i in 0..eng.observers.len() {
+                if eng.observers[i].id == obs_id {
+                    eng.observers[i].active = false
+                    eng.observers[i].in_flight = false
+                    eng.observers[i].in_flight_retired = false
+                    eng.observers[i].has_pending = false
+                    eng.observers[i].pending_ops = []
+                    eng.observers[i].pending_context_values = []
+                    eng.observers[i].closed_end = .Some(.ListenerError { message: msg.clone() })
+                    eng.reports.push("listener_error:$msg")
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Registers a commit observer that receives every stored commit publication and ends
+/// `Ended` on clean close or `Failed` on Session failure (`#23763`, `#23765`).
+pub fn SessionDocEngine.observe_commits(mut eng: SessionDocEngine) -> u64 {
+    let oid = eng.next_commit_obs_id
+    eng.next_commit_obs_id += 1u64
+    eng.commit_observers.push(RegisteredCommitObserver {
+        id: oid
+        active: true
+        events: []
+        closed_end: .None
+    })
+    oid
+}
+
+/// Detaches a commit observer idempotently. A detached observer receives nothing further,
+/// not even its terminal end notification.
+pub fn SessionDocEngine.detach_commit_observer(mut eng: SessionDocEngine, obs_id: u64) -> bool {
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].id == obs_id {
+            let was = eng.commit_observers[i].active
+            eng.commit_observers[i].active = false
+            eng.commit_observers[i].events = []
+            return was
+        }
+    }
+    false
+}
+
+/// Returns the terminal end reason of a commit observer once ended, or `.None` while open.
+pub fn SessionDocEngine.commit_observer_closed(eng: SessionDocEngine, obs_id: u64) -> Option<WatchEndKind> {
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].id == obs_id {
+            return eng.commit_observers[i].closed_end.clone()
+        }
+    }
+    .None
+}
+
+/// Returns queued commit-observer events (including any terminal `ended` marker).
+pub fn SessionDocEngine.commit_observer_events(eng: SessionDocEngine, obs_id: u64) -> Vec<CommitObserverEvent> {
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].id == obs_id {
+            return eng.commit_observers[i].events.clone()
+        }
+    }
+    []
+}
+
+priv fn notify_commit_observers(mut eng: SessionDocEngine, seq: u64, writes: Vec<DocWriteRecord>) -> () {
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].active {
+            eng.commit_observers[i].events.push(CommitObserverEvent {
+                seq
+                writes: writes.clone()
+                ended: .None
+            })
+        }
+    }
+}
+
+/// Dispatches queued commit-observer events in registration order. If `handler` returns
+/// `.Err(msg)`, reports `listener_error`, detaches the throwing observer, records
+/// `WatchEndKind.ListenerError`, and continues delivering to all other observers (`#23765`).
+pub fn SessionDocEngine.dispatch_commit_observers(
+    mut eng: SessionDocEngine,
+    handler: (u64, CommitObserverEvent) -> Result<(), str>
+) -> u64 {
+    let delivered: u64 = 0u64
+    for i in 0..eng.commit_observers.len() {
+        if !eng.commit_observers[i].active { continue }
+        let oid = eng.commit_observers[i].id
+        let batch = eng.commit_observers[i].events.clone()
+        eng.commit_observers[i].events = []
+        for j in 0..batch.len() {
+            if !eng.commit_observers[i].active { break }
+            let ev = batch[j].clone()
+            delivered += 1u64
+            match handler(oid, ev) {
+                .Ok(()) => ()
+                .Err(msg) => {
+                    eng.commit_observers[i].active = false
+                    eng.commit_observers[i].events = []
+                    eng.commit_observers[i].closed_end = .Some(.ListenerError { message: msg.clone() })
+                    eng.reports.push("listener_error:$msg")
+                }
+            }
+        }
+    }
+    delivered
+}
+
+/// Records the first fatal Session failure, ends all active commit observers and
+/// unstarted/retirement-pending watches with `Failed { error }`, and closes `sess` (`#23763`).
+pub fn SessionDocEngine.fail_engine(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    error: str
+) -> () {
+    if eng.failed_error is .None {
+        eng.failed_error = .Some(error.clone())
+    }
+    let cause = eng.failed_error.clone() ?? error.clone()
+    let end = WatchEndKind.Failed { error: cause.clone() }
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].active {
+            eng.commit_observers[i].active = false
+            eng.commit_observers[i].closed_end = .Some(end.clone())
+            eng.commit_observers[i].events.push(CommitObserverEvent {
+                seq: 0u64
+                writes: []
+                ended: .Some(end.clone())
+            })
+        }
+    }
+    let _ = eng.fail_watches(cause.clone())
+    sess.close("failed: $cause")
 }
 
 /// Fails all active watches when the Harness/Storage fails (`#22899`, `#22900`):
@@ -1733,7 +1943,7 @@ pub fn SessionDocEngine.flush_held_documents(
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
         .Ok(r) => r
         .Err(e) => {
-            sess.close("failed: $e")
+            eng.fail_engine(mut sess, "$e")
             return .Err(e)
         }
     }
@@ -1757,6 +1967,7 @@ pub fn SessionDocEngine.flush_held_documents(
     eng.next_deferred_deadline_ms = .None
     eng.storage_commits.push(writes.clone())
     eng.host_publications.push((seq, writes.clone()))
+    notify_commit_observers(mut eng, seq, writes.clone())
     let all_ops: Vec<DocOp> = []
     for i in 0..writes.len() {
         for j in 0..writes[i].ops.len() {
@@ -1822,6 +2033,30 @@ pub fn SessionDocEngine.close_engine(
                 close_token: tok
             })
         }
+    }
+    let cend: WatchEndKind = match eng.failed_error.clone() {
+        .Some(err) => .Failed { error: err }
+        .None => .Ended { reason: reason.clone(), close_token: tok }
+    }
+    for i in 0..eng.commit_observers.len() {
+        if eng.commit_observers[i].active {
+            eng.commit_observers[i].active = false
+            eng.commit_observers[i].closed_end = .Some(cend.clone())
+            eng.commit_observers[i].events.push(CommitObserverEvent {
+                seq: 0u64
+                writes: []
+                ended: .Some(cend.clone())
+            })
+        }
+    }
+    let drop_ids: Vec<marrow.cyto_core.DocumentId> = []
+    eng.cache.for_each { did, c =>
+        if !doc_engine_is_pinned(eng, c) {
+            drop_ids.push(did)
+        }
+    }
+    for i in 0..drop_ids.len() {
+        let _ = eng.cache.remove(drop_ids[i])
     }
     sess.close(reason)
     .Ok(tok)
@@ -2552,7 +2787,7 @@ pub fn SessionDocEngine.commit_doc_mutations_with_ctx(
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
         .Ok(r) => r
         .Err(e) => {
-            sess.close("failed: $e")
+            eng.fail_engine(mut sess, "$e")
             fail e
         }
     }
@@ -2649,6 +2884,7 @@ pub fn SessionDocEngine.commit_doc_mutations_with_ctx(
     recompute_defer_deadline(mut eng)
     eng.storage_commits.push(writes.clone())
     eng.host_publications.push((seq, writes.clone()))
+    notify_commit_observers(mut eng, seq, writes.clone())
     eng.observer_publications.push((false, all_obs_ops.clone()))
     let _ = eng.sweep(now_ms)
     .Ok(DocCommitOutcome {
@@ -2906,7 +3142,7 @@ pub fn SessionDocEngine.fork_with_policies(
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
         .Ok(r) => r
         .Err(e) => {
-            sess.close("failed: $e")
+            eng.fail_engine(mut sess, "$e")
             fail e
         }
     }
@@ -2916,6 +3152,7 @@ pub fn SessionDocEngine.fork_with_policies(
     }
     eng.storage_commits.push(writes.clone())
     eng.host_publications.push((seq.raw, writes.clone()))
+    notify_commit_observers(mut eng, seq.raw, writes.clone())
     .Ok((
         ForkResult {
             fork_conversation_id: fork_conv_id
