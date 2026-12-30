@@ -311,3 +311,139 @@ test "parity(coding-agent): [read-streaming.test.ts] [#20785] reads a local file
         assert on_disk.len() == initial_len + 6u64
     }
 }
+
+priv fn r10_abort_before_first_probe(_probes: u64) -> bool { false }
+
+priv fn r10_abort_after_first_probe(probes: u64) -> bool { probes < 1u64 }
+
+priv fn r10_assert_never_probed(_p: str) -> Result<bool, std.sys.IoKind> {
+    assert false
+    .Err(std.sys.IoKind.NotFound)
+}
+
+priv fn r10_missing_dir_probe(_p: str) -> Result<bool, std.sys.IoKind> {
+    .Err(std.sys.IoKind.NotFound)
+}
+
+priv fn r10_feed_chunks(chunks: Vec<Vec<u8>>) -> str {
+    let dec = StreamingUtf8Decoder.new()
+    let pending_ansi = ""
+    let out = std.bytes.Bytes.new()
+    for ch in chunks {
+        let decoded = dec.push(ch.view_of(), false)
+        let joined = "${pending_ansi}${decoded}"
+        let (complete, pending) = split_incomplete_ansi_suffix(joined)
+        pending_ansi = pending
+        let clean = sanitize_bash_text(complete)
+        if !clean.is_empty() {
+            out.push_str(clean)
+        }
+    }
+    let rest = "${pending_ansi}${dec.push([], true)}"
+    let clean_rest = sanitize_bash_text(rest)
+    if !clean_rest.is_empty() {
+        out.push_str(clean_rest)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+test "parity(coding-agent): [agent-session-bash-persistence.test.ts] [#21320] strips split ANSI/OSC sequences and flushes incomplete UTF-8" {
+    let c1 = r10_feed_chunks([
+        std.bytes.of_str("\x1b[31mERROR: file.py:1\x1b[0"),
+        std.bytes.of_str("m\n"),
+    ])
+    assert c1 == "ERROR: file.py:1\n"
+
+    let c2 = r10_feed_chunks([
+        std.bytes.of_str("before\x1b"),
+        std.bytes.of_str("[32mafter\n"),
+    ])
+    assert c2 == "beforeafter\n"
+
+    let c3 = r10_feed_chunks([
+        std.bytes.of_str("a\x1b]0;window "),
+        std.bytes.of_str("title\x1b"),
+        std.bytes.of_str("\\b\n"),
+    ])
+    assert c3 == "ab\n"
+
+    let c4 = r10_feed_chunks([
+        std.bytes.of_str("ok"),
+        [0xC3u8],
+    ])
+    assert c4 == "ok\u{fffd}"
+
+    let long_b = std.bytes.Bytes.with_capacity(302u64)
+    long_b.push_str("\x1b]")
+    for _ in 0..300u64 { long_b.push_byte(120u8) }
+    let long_str = (try std.text.from_utf8_slice(long_b.view_of())).ok() ?? ""
+    let (complete_long, pending_long) = split_incomplete_ansi_suffix(long_str)
+    assert pending_long.is_empty()
+    let sanitized_long = sanitize_bash_text(complete_long)
+    assert sanitized_long.len() == 301u64
+    assert sanitized_long.starts_with("]")
+}
+
+test "parity(coding-agent): [tools.test.ts] [#22064] asks nothing once lookup is already aborted" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("mt10-ab") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let cwd = td.path()
+        let fpath = "${cwd}/existing.txt"
+        let _ = try std.sys.Fs.write(fpath, std.bytes.of_str("before\n"))
+
+        let locks = new_shared_path_lock_table()
+        defer release_path_lock_table(move locks)
+
+        let args = "{\"path\":\"meeting\\u3000notes.md\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
+
+        // 1. Pre-aborted via callback: live edit_tool path performs 0 probes and never acquires lock.
+        let ops_cb_abort = EditPathOperations {
+            is_directory: .Some(r10_assert_never_probed),
+            on_abort_check: r10_abort_before_first_probe,
+        }
+        let r_cb = provide { marrow.mito_ai.NoopAbortSignal } {
+            exec_edit_with_ops(args, cwd, locks, default_edit_diff, ops_cb_abort)
+        }
+        assert r_cb.outcome.is_error
+        assert r_cb.outcome.text_concat() == "Operation aborted"
+        assert r_cb.path_probes == 0u64
+        assert !r_cb.lock_acquired
+
+        // 2. Pre-aborted via AbortSignal: live edit_tool path performs 0 probes before lookup callback.
+        let aborted_flag = std.sync.Shared.new_atomic<bool>(true)
+        defer std.sync.Shared.release_atomic(move aborted_flag)
+        let ops_sig_abort = EditPathOperations {
+            is_directory: .Some(r10_assert_never_probed),
+            on_abort_check: never_abort_probe,
+        }
+        provide { marrow.mito_ai.AtomicAbortSignal(aborted_flag) } {
+            let r_sig = exec_edit_with_ops(args, cwd, locks, default_edit_diff, ops_sig_abort)
+            assert r_sig.outcome.is_error
+            assert r_sig.outcome.text_concat() == "Operation aborted"
+            assert r_sig.path_probes == 0u64
+            assert !r_sig.lock_acquired
+
+            // 3. Live exec_edit entrypoint with already-aborted AbortSignal leaves existing file untouched.
+            let existing_args = "{\"path\":\"existing.txt\",\"edits\":[{\"oldText\":\"before\",\"newText\":\"after\"}]}"
+            let r_live = exec_edit(existing_args, cwd, locks)
+            assert r_live.is_error
+            assert r_live.text_concat() == "Operation aborted"
+        }
+        let after = (try std.sys.Fs.read_text(fpath)).ok() ?? ""
+        assert after == "before\n"
+
+        // 4. Aborted after the first missing candidate stops at exactly 1 probe without trying fallbacks.
+        let ops_after_one = EditPathOperations {
+            is_directory: .Some(r10_missing_dir_probe),
+            on_abort_check: r10_abort_after_first_probe,
+        }
+        let r_one = provide { marrow.mito_ai.NoopAbortSignal } {
+            exec_edit_with_ops(args, cwd, locks, default_edit_diff, ops_after_one)
+        }
+        assert r_one.outcome.is_error
+        assert r_one.outcome.text_concat() == "Operation aborted"
+        assert r_one.path_probes == 1u64
+        assert !r_one.lock_acquired
+    }
+}

@@ -1,0 +1,1234 @@
+#!/usr/bin/env bun
+/**
+ * Black-box E2E test harness for the real compiled `mito` binary.
+ *
+ * Usage:
+ *   bun scripts/e2e-mito.ts --bin /path/to/mito
+ *   MITO_BIN=/path/to/mito bun scripts/e2e-mito.ts
+ *
+ * Safety:
+ *   - Uses an isolated `mkdtempSync` HOME + PI_CODING_AGENT_DIR + cwd workspace.
+ *   - Never touches the developer's home agent config directory.
+ *   - Binds an ephemeral loopback HTTP server on 127.0.0.1:0 implementing the
+ *     OpenAI-compatible `/v1/chat/completions` SSE streaming protocol.
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+interface ToolCallSpec {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface MockTurn {
+  text?: string;
+  reasoning?: string;
+  toolCalls?: ToolCallSpec[];
+  /** Emit chunked SSE slowly so RPC abort can cancel mid-stream. */
+  slowChunks?: number;
+  slowDelayMs?: number;
+  finishReason?: string;
+}
+
+interface CapturedRequest {
+  path: string;
+  method: string;
+  body: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  sseChunksSent: number;
+  contentChunksSent: number;
+}
+
+interface ScenarioResult {
+  name: string;
+  passed: boolean;
+  ms: number;
+  detail: string;
+}
+
+const spillFilesToClean = new Set<string>();
+
+function parseArgs(argv: string[]): { bin: string; verbose: boolean } {
+  let bin = process.env.MITO_BIN ?? "";
+  let verbose = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bin" && i + 1 < argv.length) {
+      bin = argv[++i];
+    } else if (arg.startsWith("--bin=")) {
+      bin = arg.slice("--bin=".length);
+    } else if (arg === "--verbose" || arg === "-v") {
+      verbose = true;
+    } else if (arg === "--help" || arg === "-h") {
+      console.log("Usage: bun scripts/e2e-mito.ts --bin <path-to-mito> [--verbose]");
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!bin) {
+    const candidates = [
+      "/tmp/mito-live1",
+      resolve(process.cwd(), "target/release/mito"),
+      resolve(process.cwd(), "target/debug/mito"),
+    ];
+    for (const cand of candidates) {
+      if (existsSync(cand)) {
+        bin = cand;
+        break;
+      }
+    }
+  }
+  if (!bin || !existsSync(bin)) {
+    throw new Error(
+      `Compiled mito binary not found: "${bin}". Pass --bin <path-to-compiled-mito>.`,
+    );
+  }
+  return { bin: resolve(bin), verbose };
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+function sseLine(payload: unknown): Uint8Array {
+  return new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+function createMockOpenAIServer() {
+  let queue: MockTurn[] = [];
+  const requests: CapturedRequest[] = [];
+  let inFlightCount = 0;
+  let abortedCount = 0;
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/models" && req.method === "GET") {
+        return Response.json({
+          object: "list",
+          data: [{ id: "mock-model", object: "model", created: 0, owned_by: "mock" }],
+        });
+      }
+      if (!url.pathname.endsWith("/chat/completions") || req.method !== "POST") {
+        return new Response(`Not found: ${url.pathname}`, { status: 404 });
+      }
+
+      const rawBody = await req.text();
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const messages = Array.isArray(body.messages)
+        ? (body.messages as Array<Record<string, unknown>>)
+        : [];
+      const captured: CapturedRequest = {
+        path: url.pathname,
+        method: req.method,
+        body,
+        messages,
+        sseChunksSent: 0,
+        contentChunksSent: 0,
+      };
+      requests.push(captured);
+
+      const turn = queue.shift() ?? { text: "mock default response" };
+      const isStream = body.stream !== false;
+      const model = typeof body.model === "string" ? body.model : "mock-model";
+      const finishReason =
+        turn.finishReason ?? (turn.toolCalls && turn.toolCalls.length > 0 ? "tool_calls" : "stop");
+
+      if (!isStream) {
+        const message: Record<string, unknown> = {
+          role: "assistant",
+          content: turn.text ?? "",
+        };
+        if (turn.toolCalls && turn.toolCalls.length > 0) {
+          message.tool_calls = turn.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+          }));
+        }
+        return Response.json({
+          id: "chatcmpl-mock",
+          object: "chat.completion",
+          created: 1,
+          model,
+          choices: [{ index: 0, message, finish_reason: finishReason }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        });
+      }
+
+      inFlightCount++;
+      const signal = req.signal;
+      let closed = false;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const onAbort = () => {
+            abortedCount++;
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+
+          const send = (obj: unknown) => {
+            if (closed || signal.aborted) return false;
+            try {
+              controller.enqueue(sseLine(obj));
+              captured.sseChunksSent++;
+              return true;
+            } catch {
+              closed = true;
+              return false;
+            }
+          };
+
+          const baseChunk = (delta: Record<string, unknown>, fr: string | null = null) => ({
+            id: "chatcmpl-mock",
+            object: "chat.completion.chunk",
+            created: 1,
+            model,
+            choices: [{ index: 0, delta, finish_reason: fr }],
+          });
+
+          try {
+            if (!send(baseChunk({ role: "assistant" }))) return;
+
+            if (turn.reasoning) {
+              if (!send(baseChunk({ reasoning_content: turn.reasoning }))) return;
+            }
+
+            if (turn.slowChunks && turn.slowChunks > 0) {
+              const delay = turn.slowDelayMs ?? 120;
+              for (let i = 0; i < turn.slowChunks; i++) {
+                if (closed || signal.aborted) return;
+                if (!send(baseChunk({ content: `chunk-${i} ` }))) return;
+                captured.contentChunksSent++;
+                await Bun.sleep(delay);
+              }
+            } else if (turn.text) {
+              const mid = Math.ceil(turn.text.length / 2);
+              const parts =
+                turn.text.length > 4
+                  ? [turn.text.slice(0, mid), turn.text.slice(mid)]
+                  : [turn.text];
+              for (const part of parts) {
+                if (!send(baseChunk({ content: part }))) return;
+                captured.contentChunksSent++;
+              }
+            }
+
+            if (turn.toolCalls && turn.toolCalls.length > 0) {
+              for (let idx = 0; idx < turn.toolCalls.length; idx++) {
+                const tc = turn.toolCalls[idx];
+                const argJson = JSON.stringify(tc.args);
+                if (
+                  !send(
+                    baseChunk({
+                      tool_calls: [
+                        {
+                          index: idx,
+                          id: tc.id,
+                          type: "function",
+                          function: { name: tc.name, arguments: "" },
+                        },
+                      ],
+                    }),
+                  )
+                ) {
+                  return;
+                }
+                if (
+                  !send(
+                    baseChunk({
+                      tool_calls: [
+                        {
+                          index: idx,
+                          function: { arguments: argJson },
+                        },
+                      ],
+                    }),
+                  )
+                ) {
+                  return;
+                }
+              }
+            }
+
+            if (
+              !send({
+                id: "chatcmpl-mock",
+                object: "chat.completion.chunk",
+                created: 1,
+                model,
+                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+                usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+              })
+            ) {
+              return;
+            }
+            if (!closed && !signal.aborted) {
+              controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+              controller.close();
+              closed = true;
+            }
+          } finally {
+            signal.removeEventListener("abort", onAbort);
+            inFlightCount--;
+          }
+        },
+        cancel() {
+          closed = true;
+          abortedCount++;
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    port: server.port,
+    requests,
+    setTurns(turns: MockTurn[]) {
+      queue = [...turns];
+    },
+    reset() {
+      queue = [];
+      requests.length = 0;
+      abortedCount = 0;
+    },
+    get inFlightCount() {
+      return inFlightCount;
+    },
+    get abortedCount() {
+      return abortedCount;
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+interface IsolatedEnv {
+  root: string;
+  home: string;
+  agentDir: string;
+  cwd: string;
+  sessionsDir: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+function createIsolatedEnv(baseUrl: string): IsolatedEnv {
+  const root = mkdtempSync(join(tmpdir(), "mito-e2e-"));
+  const home = join(root, "home");
+  // Construct config path dynamically instead of embedding a literal home agent path.
+  const agentDir = join(home, [".pi", "agent"].join("/"));
+  const cwd = join(root, "workspace");
+  const sessionsDir = join(root, "sessions");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+
+  writeFileSync(
+    join(agentDir, "models.json"),
+    JSON.stringify(
+      {
+        providers: {
+          local: {
+            baseUrl,
+            api: "openai-completions",
+            apiKey: "test-key",
+            models: [
+              {
+                id: "mock-model",
+                name: "Mock Loopback Model",
+                reasoning: true,
+                contextWindow: 128000,
+                maxTokens: 4096,
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    PI_CODING_AGENT_DIR: agentDir,
+    TERM: "xterm-256color",
+    NO_COLOR: "1",
+  };
+  return {
+    root,
+    home,
+    agentDir,
+    cwd,
+    sessionsDir,
+    env,
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function runMito(
+  bin: string,
+  args: string[],
+  env: IsolatedEnv,
+  timeoutMs = 20_000,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn([bin, ...args], {
+    cwd: env.cwd,
+    env: env.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  if (timedOut) {
+    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+  }
+  return { code, stdout, stderr };
+}
+
+function parseJsonLines(text: string): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object") {
+        out.push(obj as Record<string, unknown>);
+      }
+    } catch (err) {
+      throw new Error(`Non-JSON line in stream: ${line} (${String(err)})`);
+    }
+  }
+  return out;
+}
+
+class RpcClient {
+  private proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
+  private buffer = "";
+  private lines: Array<Record<string, unknown>> = [];
+  private waiters: Array<{
+    pred: (ev: Record<string, unknown>) => boolean;
+    resolve: (ev: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private closed = false;
+  private stderrBuf = "";
+  private readerPromise: Promise<void>;
+
+  constructor(bin: string, args: string[], env: IsolatedEnv) {
+    this.proc = Bun.spawn([bin, ...args], {
+      cwd: env.cwd,
+      env: env.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    this.readerPromise = this.pumpStdout();
+    this.pumpStderr();
+  }
+
+  private async pumpStderr() {
+    const reader = this.proc.stderr.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.stderrBuf += dec.decode(value, { stream: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async pumpStdout() {
+    const reader = this.proc.stdout.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.buffer += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = this.buffer.indexOf("\n")) !== -1) {
+          const rawLine = this.buffer.slice(0, nl).trim();
+          this.buffer = this.buffer.slice(nl + 1);
+          if (!rawLine) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(rawLine) as Record<string, unknown>;
+          } catch (err) {
+            this.failAll(new Error(`Invalid RPC JSONL line: ${rawLine} (${String(err)})`));
+            continue;
+          }
+          let matched = false;
+          for (let i = 0; i < this.waiters.length; i++) {
+            const w = this.waiters[i];
+            if (w.pred(obj)) {
+              this.waiters.splice(i, 1);
+              clearTimeout(w.timer);
+              w.resolve(obj);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            this.lines.push(obj);
+          }
+        }
+      }
+    } finally {
+      this.closed = true;
+      this.failAll(new Error(`RPC stdout closed unexpectedly. stderr=${this.stderrBuf}`));
+    }
+  }
+
+  private failAll(err: Error) {
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+  }
+
+  send(cmd: Record<string, unknown>) {
+    this.proc.stdin.write(`${JSON.stringify(cmd)}\n`);
+    this.proc.stdin.flush();
+  }
+
+  drainBuffered(): Array<Record<string, unknown>> {
+    const out = this.lines.slice();
+    this.lines.length = 0;
+    return out;
+  }
+
+  waitFor(
+    pred: (ev: Record<string, unknown>) => boolean,
+    label: string,
+    timeoutMs = 15_000,
+  ): Promise<Record<string, unknown>> {
+    for (let i = 0; i < this.lines.length; i++) {
+      if (pred(this.lines[i])) {
+        const [hit] = this.lines.splice(i, 1);
+        return Promise.resolve(hit);
+      }
+    }
+    if (this.closed) {
+      return Promise.reject(new Error(`RPC already closed while waiting for ${label}; stderr=${this.stderrBuf}`));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}; stderr=${this.stderrBuf}`));
+      }, timeoutMs);
+      this.waiters.push({ pred, resolve, reject, timer });
+    });
+  }
+
+  async waitForResponse(id: string, timeoutMs = 15_000): Promise<Record<string, unknown>> {
+    return this.waitFor(
+      (ev) => ev.type === "response" && ev.id === id,
+      `response id=${id}`,
+      timeoutMs,
+    );
+  }
+
+  async close(): Promise<number> {
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // ignore
+    }
+    const timer = setTimeout(() => {
+      try {
+        this.proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 5_000);
+    const code = await this.proc.exited;
+    clearTimeout(timer);
+    await Promise.race([this.readerPromise, Bun.sleep(200)]);
+    return code;
+  }
+
+  get stderr() {
+    return this.stderrBuf;
+  }
+}
+
+function modelArgs(baseUrl: string, extra: string[] = []): string[] {
+  return [
+    "--provider",
+    "local",
+    "--api",
+    "openai-completions",
+    "--base-url",
+    baseUrl,
+    "--model",
+    "mock-model",
+    "--api-key",
+    "test-key",
+    "--no-extensions",
+    "--no-mcp",
+    ...extra,
+  ];
+}
+
+function extractToolResultText(messages: Array<Record<string, unknown>>, toolCallId: string): string {
+  for (const m of messages) {
+    if (m.role === "tool" && m.tool_call_id === toolCallId) {
+      if (typeof m.content === "string") return m.content;
+      if (Array.isArray(m.content)) {
+        return m.content
+          .map((c) => (c && typeof c === "object" && "text" in c ? String((c as { text: unknown }).text) : ""))
+          .join("\n");
+      }
+    }
+  }
+  return "";
+}
+
+function collectToolExecutionEnds(events: Array<Record<string, unknown>>) {
+  const map = new Map<string, { isError: boolean; text: string; toolName: string }>();
+  for (const ev of events) {
+    if (ev.type === "tool_execution_end") {
+      const id = String(ev.toolCallId ?? "");
+      const res = ev.result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+      const text = (res?.content ?? [])
+        .filter((b) => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text!)
+        .join("\n");
+      map.set(id, {
+        isError: ev.isError === true,
+        text,
+        toolName: String(ev.toolName ?? ""),
+      });
+    }
+  }
+  return map;
+}
+
+async function main() {
+  const { bin, verbose } = parseArgs(process.argv.slice(2));
+  const mock = createMockOpenAIServer();
+  const results: ScenarioResult[] = [];
+
+  const runScenario = async (name: string, fn: (env: IsolatedEnv) => Promise<string>) => {
+    const t0 = performance.now();
+    const env = createIsolatedEnv(mock.baseUrl);
+    mock.reset();
+    try {
+      const detail = await fn(env);
+      const ms = Math.round(performance.now() - t0);
+      results.push({ name, passed: true, ms, detail });
+      if (verbose) console.log(`[PASS] ${name} (${ms}ms): ${detail}`);
+    } catch (err) {
+      const ms = Math.round(performance.now() - t0);
+      const msg = err instanceof Error ? err.message : String(err);
+      results.push({ name, passed: false, ms, detail: msg });
+      console.error(`[FAIL] ${name} (${ms}ms): ${msg}`);
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  try {
+    // 1. CLI flags: --version, --help, invalid flags
+    await runScenario("1. CLI --version / --help / invalid flags", async (env) => {
+      const v = await runMito(bin, ["--version"], env);
+      assert(v.code === 0, `--version exited ${v.code}: ${v.stderr}`);
+      assert(v.stdout.trim().length > 0 && v.stdout.includes("mito"), `unexpected version: ${v.stdout}`);
+
+      const h = await runMito(bin, ["--help"], env);
+      assert(h.code === 0, `--help exited ${h.code}: ${h.stderr}`);
+      assert(h.stdout.includes("Usage:") && h.stdout.includes("--mode"), `help missing usage: ${h.stdout}`);
+
+      const bad1 = await runMito(bin, ["--definitely-not-a-flag"], env);
+      assert(bad1.code !== 0, `expected non-zero exit for unknown flag, got ${bad1.code}`);
+
+      const bad2 = await runMito(bin, ["--mode", "bogus-mode"], env);
+      assert(bad2.code !== 0, `expected non-zero exit for invalid --mode, got ${bad2.code}`);
+
+      const bad3 = await runMito(bin, ["--model"], env);
+      assert(bad3.code !== 0, `expected non-zero exit for missing --model value, got ${bad3.code}`);
+
+      return `version="${v.stdout.trim()}", invalid exits=[${bad1.code},${bad2.code},${bad3.code}]`;
+    });
+
+    // 2. --print single-turn SSE streaming over loopback 127.0.0.1
+    await runScenario("2. --print loopback SSE streaming", async (env) => {
+      mock.setTurns([{ text: "Hello from loopback SSE server!" }]);
+      const res = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--print", "--no-session", "Say hello"]),
+        env,
+      );
+      assert(res.code === 0, `--print exited ${res.code}: stderr=${res.stderr}`);
+      assert(
+        res.stdout.includes("Hello from loopback SSE server!"),
+        `missing streamed text in stdout: ${JSON.stringify(res.stdout)}`,
+      );
+      assert(mock.requests.length === 1, `expected 1 HTTP request, got ${mock.requests.length}`);
+      const req0 = mock.requests[0];
+      assert(req0.body.stream === true, `expected stream: true in request body, got ${JSON.stringify(req0.body.stream)}`);
+      assert(
+        req0.contentChunksSent >= 2 && req0.sseChunksSent >= 3,
+        `expected multi-chunk SSE delivery, got contentChunksSent=${req0.contentChunksSent}, sseChunksSent=${req0.sseChunksSent}`,
+      );
+      return `1 req (stream=true, ${req0.contentChunksSent} content / ${req0.sseChunksSent} SSE chunks), stdout=${JSON.stringify(res.stdout.trim())}`;
+    });
+
+    // 3. --mode json structured event stream (with reasoning deltas + no leaked partial)
+    await runScenario("3. --mode json structured events", async (env) => {
+      mock.setTurns([{ reasoning: "thinking step", text: "JSON mode reply" }]);
+      const res = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "Explain briefly"]),
+        env,
+      );
+      assert(res.code === 0, `--mode json exited ${res.code}: stderr=${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const types = new Set(events.map((e) => String(e.type ?? "")));
+      for (const reqType of [
+        "session",
+        "turn_start",
+        "message_start",
+        "message_update",
+        "turn_end",
+        "agent_end",
+      ]) {
+        assert(types.has(reqType), `missing event type "${reqType}" in: ${[...types].join(", ")}`);
+      }
+      const hasPartial = events.some((e) => {
+        if (e.type !== "message_update") return false;
+        const ame = e.assistantMessageEvent as Record<string, unknown> | undefined;
+        return ame !== undefined && "partial" in ame;
+      });
+      assert(!hasPartial, "message_update leaked forbidden `partial` field");
+      assert(res.stdout.includes("JSON mode reply"), "missing assistant text in JSON events");
+      const thinkingDeltas = events
+        .filter((e) => e.type === "message_update")
+        .map((e) => e.assistantMessageEvent as Record<string, unknown> | undefined)
+        .filter((ame) => {
+          if (!ame) return false;
+          const t = String(ame.type ?? "");
+          return t === "thinking_delta" || t === "reasoning_delta";
+        });
+      const thinkingText = thinkingDeltas
+        .map((ame) => (typeof ame?.delta === "string" ? ame.delta : ""))
+        .join("");
+      assert(
+        thinkingDeltas.length > 0 && thinkingText === "thinking step",
+        `expected thinking_delta/reasoning_delta with delta="thinking step", got: ${JSON.stringify(thinkingDeltas)}`,
+      );
+      return `${events.length} events, types=[${[...types].join(",")}], thinking=${JSON.stringify(thinkingText)}`;
+    });
+
+    // 4. Multi-turn real tool loop: write -> read -> edit -> grep -> find -> bash
+    await runScenario("4. Multi-turn tools (write/read/edit/grep/find/bash)", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_write",
+              name: "write",
+              args: { path: "src/hello.txt", content: "line one\nalpha marker\nline three\n" },
+            },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: "tc_read", name: "read", args: { path: "src/hello.txt" } },
+          ],
+        },
+        {
+          toolCalls: [
+            {
+              id: "tc_edit",
+              name: "edit",
+              args: {
+                path: "src/hello.txt",
+                edits: [{ oldText: "alpha marker", newText: "beta UPDATED" }],
+              },
+            },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: "tc_grep", name: "grep", args: { pattern: "beta UPDATED", path: "src" } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: "tc_find", name: "find", args: { pattern: "*.txt", path: "." } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: "tc_bash", name: "bash", args: { command: "cat src/hello.txt | wc -l | tr -d ' '" } },
+          ],
+        },
+        { text: "ALL_TOOLS_VERIFIED" },
+      ]);
+
+      const res = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "--tools", "all", "Run tools"]),
+        env,
+        30_000,
+      );
+      assert(res.code === 0, `tool loop exited ${res.code}: stderr=${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const types = new Set(events.map((e) => String(e.type ?? "")));
+      assert(types.has("tool_execution_start"), "missing tool_execution_start");
+      assert(types.has("tool_execution_end"), "missing tool_execution_end");
+      assert(mock.requests.length === 7, `expected 7 LLM round-trips, got ${mock.requests.length}`);
+
+      const ends = collectToolExecutionEnds(events);
+      for (const id of ["tc_write", "tc_read", "tc_edit", "tc_grep", "tc_find", "tc_bash"]) {
+        const end = ends.get(id);
+        assert(end !== undefined, `missing tool_execution_end for ${id}`);
+        assert(!end.isError, `tool ${id} (${end.toolName}) returned error: ${end.text}`);
+      }
+      assert(ends.get("tc_read")!.text.includes("alpha marker"), `read mismatch: ${ends.get("tc_read")!.text}`);
+      assert(ends.get("tc_grep")!.text.includes("beta UPDATED"), `grep mismatch: ${ends.get("tc_grep")!.text}`);
+      assert(ends.get("tc_find")!.text.includes("hello.txt"), `find mismatch: ${ends.get("tc_find")!.text}`);
+      assert(ends.get("tc_bash")!.text.trim() === "3", `bash wc -l mismatch: ${ends.get("tc_bash")!.text}`);
+
+      const onDisk = readFileSync(join(env.cwd, "src/hello.txt"), "utf8");
+      assert(onDisk.includes("beta UPDATED"), `disk file not edited: ${onDisk}`);
+      assert(res.stdout.includes("ALL_TOOLS_VERIFIED"), "missing final assistant message");
+
+      // Also verify tool result made it back to mock server
+      const lastReqMsgs = mock.requests[mock.requests.length - 1].messages;
+      assert(
+        extractToolResultText(lastReqMsgs, "tc_bash").trim() === "3",
+        "mock server did not receive bash tool result in next turn",
+      );
+      return "6/6 tools executed live across 7 turns";
+    });
+
+    // 5. --mode rpc interactive JSON-RPC over stdin/stdout
+    await runScenario("5. --mode rpc lifecycle + abort + thinking + new_session", async (env) => {
+      const rpc = new RpcClient(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        // Initial get_state
+        rpc.send({ id: "s1", type: "get_state" });
+        const s1 = await rpc.waitForResponse("s1");
+        assert(s1.success === true, `get_state failed: ${JSON.stringify(s1)}`);
+
+        // set_thinking_level
+        rpc.send({ id: "t1", type: "set_thinking_level", level: "high" });
+        const t1 = await rpc.waitForResponse("t1");
+        assert(t1.success === true, `set_thinking_level failed: ${JSON.stringify(t1)}`);
+
+        // Normal prompt turn
+        mock.setTurns([{ text: "RPC_FIRST_REPLY" }]);
+        rpc.send({ id: "p1", type: "prompt", message: "Say RPC_FIRST_REPLY" });
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+        await rpc.waitFor(
+          (ev) => ev.type === "agent_end" && ev.aborted === false,
+          "agent_end after p1",
+        );
+        // Drain all turn-1 events so turn-2 waits cannot match stale buffered updates.
+        const turn1Buffered = rpc.drainBuffered();
+        assert(
+          turn1Buffered.length === 0 || turn1Buffered.every((ev) => !JSON.stringify(ev).includes("chunk-0")),
+          "unexpected turn-2 chunk seen before p2 was sent",
+        );
+
+        // Slow prompt + abort mid-stream specifically after turn-2's first streamed chunk arrives
+        const t2Start = performance.now();
+        mock.setTurns([{ slowChunks: 50, slowDelayMs: 120 }]);
+        rpc.send({ id: "p2", type: "prompt", message: "Stream slowly" });
+        const p2 = await rpc.waitForResponse("p2");
+        assert(p2.success === true, `slow prompt failed: ${JSON.stringify(p2)}`);
+        const firstT2Chunk = await rpc.waitFor(
+          (ev) => ev.type === "message_update" && JSON.stringify(ev).includes("chunk-0"),
+          "turn-2 message_update containing chunk-0",
+        );
+        assert(
+          firstT2Chunk.type === "message_update" && JSON.stringify(firstT2Chunk).includes("chunk-0"),
+          `unexpected turn-2 update event: ${JSON.stringify(firstT2Chunk)}`,
+        );
+        rpc.send({ id: "a1", type: "abort" });
+        const a1 = await rpc.waitForResponse("a1");
+        assert(a1.success === true, `abort failed: ${JSON.stringify(a1)}`);
+        const abortedEnd = await rpc.waitFor(
+          (ev) => ev.type === "agent_end" && ev.aborted === true,
+          "agent_end(aborted=true)",
+          10_000,
+        );
+        assert(abortedEnd.aborted === true, `expected aborted agent_end: ${JSON.stringify(abortedEnd)}`);
+        const abortElapsedMs = Math.round(performance.now() - t2Start);
+        assert(abortElapsedMs < 4000, `abort took too long (${abortElapsedMs}ms), may not have cancelled mid-stream`);
+        assert(
+          !JSON.stringify(abortedEnd).includes("chunk-49"),
+          `aborted turn still completed final chunk-49: ${JSON.stringify(abortedEnd).slice(0, 300)}`,
+        );
+
+        // new_session
+        rpc.send({ id: "n1", type: "new_session" });
+        const n1 = await rpc.waitForResponse("n1");
+        assert(n1.success === true, `new_session failed: ${JSON.stringify(n1)}`);
+
+        const exitCode = await rpc.close();
+        assert(exitCode === 0, `rpc exited ${exitCode}: stderr=${rpc.stderr}`);
+        return `get_state, set_thinking_level, prompt, mid-stream abort (${abortElapsedMs}ms after chunk-0), new_session, clean exit`;
+      } finally {
+        await rpc.close().catch(() => {});
+      }
+    });
+
+    // 6. Real session persistence & resume (--session and --continue)
+    await runScenario("6. Session persistence & resume (--session + --continue)", async (env) => {
+      const sessPath = join(env.sessionsDir, "explicit-session.jsonl");
+      mock.setTurns([{ text: "Remembered token is COBALT-77." }]);
+      const t1 = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--print", "--session", sessPath, "My token is COBALT-77."]),
+        env,
+      );
+      assert(t1.code === 0, `turn 1 exited ${t1.code}: ${t1.stderr}`);
+      assert(existsSync(sessPath), `session file was not created at ${sessPath}`);
+
+      mock.setTurns([{ text: "Your token was COBALT-77." }]);
+      const t2 = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--print", "--session", sessPath, "What was my token?"]),
+        env,
+      );
+      assert(t2.code === 0, `turn 2 exited ${t2.code}: ${t2.stderr}`);
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const turn2Json = JSON.stringify(mock.requests[1].messages);
+      assert(
+        turn2Json.includes("COBALT-77"),
+        `turn 2 request did not contain turn 1 history: ${turn2Json.slice(0, 400)}`,
+      );
+
+      // Now test default --session-dir + --continue
+      const contDir = join(env.root, "cont-sessions");
+      mkdirSync(contDir, { recursive: true });
+      mock.reset();
+      mock.setTurns([{ text: "Saved marker is AMBER-99." }]);
+      const c1 = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--print", "--session-dir", contDir, "Marker is AMBER-99."]),
+        env,
+      );
+      assert(c1.code === 0, `--continue turn 1 exited ${c1.code}: ${c1.stderr}`);
+      mock.setTurns([{ text: "AMBER-99" }]);
+      const c2 = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--print", "--session-dir", contDir, "--continue", "Repeat marker"]),
+        env,
+      );
+      assert(c2.code === 0, `--continue turn 2 exited ${c2.code}: ${c2.stderr}`);
+      const contJson = JSON.stringify(mock.requests[1].messages);
+      assert(
+        contJson.includes("AMBER-99"),
+        `--continue turn 2 missing turn 1 history: ${contJson.slice(0, 400)}`,
+      );
+      return "--session and --continue both replayed turn-1 history";
+    });
+
+    // 7. Bash long-output spill-file persistence + RPC bash ANSI/UTF-8 sanitization (#21320)
+    await runScenario("7. Bash spill-file persistence + RPC sanitization (#21320)", async (env) => {
+      // 7a. Live bash tool call emitting > 50KB / 2500 lines
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_big_bash",
+              name: "bash",
+              args: { command: "seq 1 2500 | awk '{printf \"LINE-%04d: abcdefghijklmnopqrstuvwxyz\\n\", $1}'" },
+            },
+          ],
+        },
+        { text: "SPILL_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "--tools", "bash", "Run big bash"]),
+        env,
+      );
+      assert(res.code === 0, `big bash exited ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const ends = collectToolExecutionEnds(events);
+      const bashEnd = ends.get("tc_big_bash");
+      assert(bashEnd !== undefined && !bashEnd.isError, `big bash failed: ${JSON.stringify(bashEnd)}`);
+      assert(bashEnd.text.includes("LINE-2500:"), "truncated output missing tail line");
+      assert(!bashEnd.text.includes("LINE-0001:"), "output was not truncated from head");
+      const m = bashEnd.text.match(/Full output:\s*(\/tmp\/pi-bash-[A-Za-z0-9_.-]+\.log)/);
+      assert(m !== null, `missing spill-file path in tool output: ${bashEnd.text.slice(-300)}`);
+      const spillPath = m[1];
+      spillFilesToClean.add(spillPath);
+      assert(existsSync(spillPath), `spill file does not exist on disk: ${spillPath}`);
+      const spillText = readFileSync(spillPath, "utf8");
+      assert(spillText.includes("LINE-0001:"), "spill file missing first line");
+      assert(spillText.includes("LINE-2500:"), "spill file missing last line");
+      const spillLines = spillText.trimEnd().split("\n").length;
+      assert(spillLines === 2500, `expected 2500 lines in spill file, got ${spillLines}`);
+
+      // 7b. Live RPC bash command emitting > 50KB / 2500 lines + ANSI/OSC + incomplete UTF-8
+      const rpc = new RpcClient(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "rpc", "--no-session"]),
+        env,
+      );
+      try {
+        rpc.send({
+          id: "b_big",
+          type: "bash",
+          command: "seq 1 2500 | awk '{printf \"RPC-%04d: 01234567890123456789\\n\", $1}'",
+        });
+        const bBig = await rpc.waitForResponse("b_big");
+        assert(bBig.success === true, `rpc bash failed: ${JSON.stringify(bBig)}`);
+        const bData = bBig.data as Record<string, unknown>;
+        assert(bData.truncated === true, `expected truncated=true, got ${JSON.stringify(bData)}`);
+        assert(
+          typeof bData.fullOutputPath === "string" && bData.fullOutputPath.startsWith("/tmp/pi-bash-"),
+          `rpc bash missing fullOutputPath: ${JSON.stringify(bData)}`,
+        );
+        const rpcSpill = bData.fullOutputPath as string;
+        spillFilesToClean.add(rpcSpill);
+        assert(existsSync(rpcSpill), `rpc spill file missing on disk: ${rpcSpill}`);
+        const rpcSpillText = readFileSync(rpcSpill, "utf8");
+        assert(rpcSpillText.includes("RPC-0001:") && rpcSpillText.includes("RPC-2500:"), "rpc spill incomplete");
+
+        // Exact 3-chunk split OSC boundary across separate pipe reads (matching agent-session-bash-persistence.test.ts:379)
+        rpc.send({
+          id: "b_osc_split",
+          type: "bash",
+          command: "printf '\\033]99;hello'; sleep 0.15; printf ' world\\033'; sleep 0.15; printf '\\\\after'",
+        });
+        const bOscSplit = await rpc.waitForResponse("b_osc_split");
+        assert(bOscSplit.success === true, `rpc split OSC bash failed: ${JSON.stringify(bOscSplit)}`);
+        const oscSplitOut = String((bOscSplit.data as Record<string, unknown>).output ?? "");
+        assert(
+          oscSplitOut === "after",
+          `unexpected split 3-chunk OSC output (leaked payload?): ${JSON.stringify(oscSplitOut)}`,
+        );
+
+        // ANSI + OSC + incomplete trailing UTF-8 byte (0xC3 from U+00E9) + CR/binary ctrl
+        rpc.send({
+          id: "b_ansi",
+          type: "bash",
+          command: "printf '\\033[31mERR\\033[0m:\\033]0;title\\033\\\\ok\\r\\001\\303'",
+        });
+        const bAnsi = await rpc.waitForResponse("b_ansi");
+        assert(bAnsi.success === true, `rpc ansi bash failed: ${JSON.stringify(bAnsi)}`);
+        const ansiOut = String((bAnsi.data as Record<string, unknown>).output ?? "");
+        assert(ansiOut === "ERR:ok\uFFFD", `unexpected sanitized RPC bash output: ${JSON.stringify(ansiOut)}`);
+
+        // Long unterminated OSC (>256 bytes) is not held back / dropped
+        const longX = "x".repeat(300);
+        rpc.send({
+          id: "b_long_osc",
+          type: "bash",
+          command: `printf '\\033]${longX}'`,
+        });
+        const bLongOsc = await rpc.waitForResponse("b_long_osc");
+        assert(bLongOsc.success === true, `rpc long osc failed: ${JSON.stringify(bLongOsc)}`);
+        const longOscOut = String((bLongOsc.data as Record<string, unknown>).output ?? "");
+        assert(longOscOut === `]${longX}`, `unexpected long unterminated OSC output len=${longOscOut.length}`);
+
+        const exitCode = await rpc.close();
+        assert(exitCode === 0, `rpc exited ${exitCode}`);
+      } finally {
+        await rpc.close().catch(() => {});
+      }
+
+      return `tool spill=2500 lines, rpc spill=2500 lines, 3-chunk split OSC="after", rpc ANSI/UTF-8 sanitized`;
+    });
+
+    // 8. read / grep / find / edit edge cases (#22064)
+    await runScenario("8. read / grep / find / edit edge cases (#22064)", async (env) => {
+      // Create test fixtures
+      const lines2500 = Array.from({ length: 2500 }, (_, i) => `row-${i + 1}: payload`).join("\n") + "\n";
+      writeFileSync(join(env.cwd, "big.txt"), lines2500, "utf8");
+      writeFileSync(join(env.cwd, "utf8.txt"), "café naïve — 日本語 🚀\nsecond line\n", "utf8");
+      writeFileSync(join(env.cwd, "bin.dat"), Buffer.from([0x41, 0x42, 0x00, 0x43, 0x44]));
+      mkdirSync(join(env.cwd, "nested"), { recursive: true });
+      writeFileSync(join(env.cwd, "nested", "hit.ts"), "export const NEEDLE = 42;\n", "utf8");
+      writeFileSync(join(env.cwd, "nested", "other.md"), "no match here\n", "utf8");
+      writeFileSync(join(env.cwd, "edit_dup.txt"), "dup\ndup\n", "utf8");
+      writeFileSync(join(env.cwd, "edit_bom.txt"), "\uFEFFalpha\r\nbeta\r\n", "utf8");
+      writeFileSync(join(env.cwd, "edit plain.txt"), "before\n", "utf8");
+
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "r_slice", name: "read", args: { path: "big.txt", offset: 10, limit: 3 } },
+            { id: "r_big", name: "read", args: { path: "big.txt" } },
+            { id: "r_miss", name: "read", args: { path: "does-not-exist.txt" } },
+            { id: "r_bin", name: "read", args: { path: "bin.dat" } },
+            { id: "r_utf8", name: "read", args: { path: "utf8.txt" } },
+            { id: "g_hit", name: "grep", args: { pattern: "NEEDLE", path: "nested" } },
+            { id: "g_none", name: "grep", args: { pattern: "ZZZ_MISSING_ZZZ", path: "nested" } },
+            { id: "g_miss", name: "grep", args: { pattern: "x", path: "no-such-dir" } },
+            { id: "f_hit", name: "find", args: { pattern: "*.ts", path: "." } },
+            { id: "f_miss", name: "find", args: { pattern: "*.ts", path: "no-such-dir" } },
+            { id: "e_miss", name: "edit", args: { path: "no-such-edit.txt", edits: [{ oldText: "a", newText: "b" }] } },
+            { id: "e_nomatch", name: "edit", args: { path: "edit_dup.txt", edits: [{ oldText: "missing", newText: "b" }] } },
+            { id: "e_ambig", name: "edit", args: { path: "edit_dup.txt", edits: [{ oldText: "dup", newText: "one" }] } },
+            { id: "e_noop", name: "edit", args: { path: "edit_dup.txt", edits: [{ oldText: "dup\ndup", newText: "dup\ndup" }] } },
+            { id: "e_bom", name: "edit", args: { path: "edit_bom.txt", edits: [{ oldText: "alpha", newText: "ALPHA" }] } },
+            { id: "e_nbsp", name: "edit", args: { path: "edit\u00A0plain.txt", edits: [{ oldText: "before", newText: "after" }] } },
+          ],
+        },
+        { text: "EDGE_CASES_DONE" },
+      ]);
+
+      const res = await runMito(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "--tools", "read,grep,find,edit", "Edge cases"]),
+        env,
+      );
+      assert(res.code === 0, `edge cases exited ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const ends = collectToolExecutionEnds(events);
+
+      const rSlice = ends.get("r_slice")!;
+      assert(!rSlice.isError && rSlice.text.includes("row-10:") && rSlice.text.includes("row-12:"), `r_slice bad: ${rSlice.text}`);
+      assert(!rSlice.text.includes("row-13:") && rSlice.text.includes("offset=13"), `r_slice limit/notice bad: ${rSlice.text}`);
+
+      const rBig = ends.get("r_big")!;
+      assert(!rBig.isError && rBig.text.includes("row-1:") && rBig.text.includes("row-2000:"), "r_big missing expected range");
+      assert(!rBig.text.includes("row-2001:") && rBig.text.includes("offset=2001"), `r_big truncation notice bad: ${rBig.text.slice(-200)}`);
+
+      const rMiss = ends.get("r_miss")!;
+      assert(rMiss.isError, `expected missing file error, got: ${JSON.stringify(rMiss)}`);
+
+      const rBin = ends.get("r_bin")!;
+      assert(rBin.isError && rBin.text.toLowerCase().includes("binary"), `expected binary file error, got: ${JSON.stringify(rBin)}`);
+
+      const rUtf8 = ends.get("r_utf8")!;
+      assert(!rUtf8.isError && rUtf8.text.includes("café naïve — 日本語 🚀"), `utf8 corrupted: ${rUtf8.text}`);
+
+      const gHit = ends.get("g_hit")!;
+      assert(!gHit.isError && gHit.text.includes("NEEDLE"), `grep hit bad: ${gHit.text}`);
+
+      const gNone = ends.get("g_none")!;
+      assert(!gNone.isError && gNone.text.includes("No matches"), `grep none bad: ${gNone.text}`);
+
+      const gMiss = ends.get("g_miss")!;
+      assert(gMiss.isError, `grep missing path should error: ${JSON.stringify(gMiss)}`);
+
+      const fHit = ends.get("f_hit")!;
+      assert(!fHit.isError && fHit.text.includes("hit.ts"), `find hit bad: ${fHit.text}`);
+
+      const fMiss = ends.get("f_miss")!;
+      assert(fMiss.isError, `find missing dir should error: ${JSON.stringify(fMiss)}`);
+
+      const eMiss = ends.get("e_miss")!;
+      assert(eMiss.isError, `edit missing file should error: ${JSON.stringify(eMiss)}`);
+
+      const eNomatch = ends.get("e_nomatch")!;
+      assert(eNomatch.isError, `edit no-match should error: ${JSON.stringify(eNomatch)}`);
+
+      const eAmbig = ends.get("e_ambig")!;
+      assert(eAmbig.isError, `edit ambiguous match should error: ${JSON.stringify(eAmbig)}`);
+
+      const eNoop = ends.get("e_noop")!;
+      assert(eNoop.isError, `edit noop should error: ${JSON.stringify(eNoop)}`);
+
+      assert(readFileSync(join(env.cwd, "edit_dup.txt"), "utf8") === "dup\ndup\n", "failed edits mutated edit_dup.txt");
+
+      const eBom = ends.get("e_bom")!;
+      assert(!eBom.isError, `edit BOM+CRLF failed: ${JSON.stringify(eBom)}`);
+      assert(
+        readFileSync(join(env.cwd, "edit_bom.txt"), "utf8") === "\uFEFFALPHA\r\nbeta\r\n",
+        `edit BOM+CRLF corrupted file: ${JSON.stringify(readFileSync(join(env.cwd, "edit_bom.txt"), "utf8"))}`,
+      );
+
+      const eNbsp = ends.get("e_nbsp")!;
+      assert(!eNbsp.isError, `edit NBSP fallback failed: ${JSON.stringify(eNbsp)}`);
+      assert(
+        readFileSync(join(env.cwd, "edit plain.txt"), "utf8") === "after\n",
+        "edit NBSP fallback did not update edit plain.txt",
+      );
+
+      return "16/16 read/grep/find/edit edge cases verified";
+    });
+  } finally {
+    mock.stop();
+    for (const sp of spillFilesToClean) {
+      try {
+        rmSync(sp, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  console.log("\n=== mito Live-Binary E2E Summary ===");
+  const nameWidth = Math.max(...results.map((r) => r.name.length), 10);
+  for (const r of results) {
+    const status = r.passed ? "PASS" : "FAIL";
+    console.log(`  [${status}] ${r.name.padEnd(nameWidth)}  ${String(r.ms).padStart(5)}ms  ${r.detail}`);
+  }
+  const failed = results.filter((r) => !r.passed).length;
+  console.log(`\nTotal: ${results.length - failed}/${results.length} passed`);
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+await main();

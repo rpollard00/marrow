@@ -2527,14 +2527,35 @@ priv fn kill_tracked_detached_bash_groups(
     }
 }
 
+priv fn count_nl_bytes(data: [u8]) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..data.len() {
+        if data[i] == 10u8 { c = c + 1u64 }
+    }
+    c
+}
+
+priv fn trim_rpc_tail_ring(mut ring: std.bytes.Bytes, keep_bytes: u64) -> () {
+    let n = ring.len()
+    if n <= keep_bytes { return }
+    let start = n - keep_bytes
+    while start < n && (ring.view_of()[start] & 0xC0u8) == 0x80u8 {
+        start = start + 1u64
+    }
+    let kept = std.bytes.Bytes.with_capacity(n - start)
+    kept.push_bytes(ring.view_of()[start..n])
+    ring.clear()
+    ring.push_bytes(kept.view_of())
+}
+
 priv fn exec_rpc_bash_abortable(
     command: str,
     cwd: str,
     bash_pgid: std.sync.Shared<std.sync.Mutex<Option<u32>>>,
     tracked_pgids: std.sync.Shared<std.sync.Mutex<Vec<u32>>>,
     bash_aborted: std.sync.Shared<std.sync.Atomic<bool>>
-) -> (str, i32, bool, bool)
-    needs { std.sys.Process, marrow.sys.PiSysFfi }
+) -> (str, i32, bool, bool, Option<str>)
+    needs { std.sys.Fs, std.sys.Process, marrow.sys.PiSysFfi }
 {
     bash_aborted.with { a => a.store(false, .SeqCst) }
     let cmd = std.sys.command("/bin/sh")
@@ -2546,7 +2567,7 @@ priv fn exec_rpc_bash_abortable(
     let opts = std.sys.SpawnOptions.piped()
     opts.own_group = true
     let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
-        return ("Command execution failed", 1i32, false, false)
+        return ("Command execution failed", 1i32, false, false, .None)
     }
     let pgid = child.pid()
     bash_pgid.with_mutex { mut p => p = .Some(pgid) }
@@ -2556,8 +2577,18 @@ priv fn exec_rpc_bash_abortable(
     }
     child.close_stdin()
 
-    let collected = std.bytes.Bytes.new()
+    let utf8_dec = marrow.mito_tools.StreamingUtf8Decoder.new()
+    let pending_ansi = ""
+    let tail_ring = std.bytes.Bytes.with_capacity(65_536u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let total_raw_bytes: u64 = 0u64
+    let total_clean_bytes: u64 = 0u64
+    let total_newlines: u64 = 0u64
+    let last_byte: u8 = 0u8
+    let trimmed_front = false
+    let spilled = false
+    let spill_path_opt: Option<str> = .None
+    let spill_fd_opt: Option<std.os.Fd> = .None
     let was_cancelled = false
 
     loop {
@@ -2582,7 +2613,45 @@ priv fn exec_rpc_bash_abortable(
             }
             .Ok(n) => {
                 if !(bash_aborted.with { a => a.load(.SeqCst) }) {
-                    collected.push_bytes(chunk.view_of()[0..n])
+                    let raw_slice = chunk.view_of()[0..n]
+                    total_raw_bytes = total_raw_bytes + n
+                    let decoded = utf8_dec.push(raw_slice, false)
+                    let joined = "${pending_ansi}${decoded}"
+                    let (complete, pending) = marrow.mito_tools.split_incomplete_ansi_suffix(joined)
+                    pending_ansi = pending
+                    let clean = marrow.mito_tools.sanitize_bash_text(complete)
+                    if !clean.is_empty() {
+                        let cb = std.bytes.of_str(clean)
+                        let cv = cb.view_of()
+                        total_clean_bytes = total_clean_bytes + cv.len()
+                        total_newlines = total_newlines + count_nl_bytes(cv)
+                        last_byte = cv[cv.len() - 1u64]
+                        if !spilled && (
+                            total_raw_bytes > marrow.mito_tools.DEFAULT_MAX_BYTES
+                            || total_clean_bytes > marrow.mito_tools.DEFAULT_MAX_BYTES
+                            || total_newlines > marrow.mito_tools.DEFAULT_MAX_LINES
+                        ) {
+                            if marrow.mito_tools.open_spill_file() is .Some((sp_path, sp_fd)) {
+                                if tail_ring.len() > 0u64 {
+                                    let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
+                                }
+                                let _ = (try std.sys.Fs.write_all(sp_fd, cv)).ok()
+                                spilled = true
+                                spill_path_opt = .Some(sp_path)
+                                let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
+                                marrow.mito_tools.close_spill_fd(move prev_fd)
+                            }
+                        } else if spilled {
+                            if spill_fd_opt is .Some(sp_fd) {
+                                let _ = (try std.sys.Fs.write_all(sp_fd, cv)).ok()
+                            }
+                        }
+                        tail_ring.push_bytes(cv)
+                        if spilled && tail_ring.len() > 81_920u64 {
+                            trim_rpc_tail_ring(mut tail_ring, 65_536u64)
+                            trimmed_front = true
+                        }
+                    }
                 }
             }
             .Err(_) => {
@@ -2604,9 +2673,49 @@ priv fn exec_rpc_bash_abortable(
     }
 
     if was_cancelled || (bash_aborted.with { a => a.load(.SeqCst) }) {
-        return ("", -1i32, true, false)
+        marrow.mito_tools.close_spill_fd(move spill_fd_opt)
+        return ("", -1i32, true, false, .None)
     }
-    let combined = (try std.text.from_utf8_slice(collected.view_of())).ok() ?? ""
+
+    // Flush trailing UTF-8 byte sequence and any pending incomplete ANSI suffix as-is.
+    let eof_rest = "${pending_ansi}${utf8_dec.push([], true)}"
+    let eof_clean = marrow.mito_tools.sanitize_bash_text(eof_rest)
+    if !eof_clean.is_empty() {
+        let eb = std.bytes.of_str(eof_clean)
+        let ev = eb.view_of()
+        total_clean_bytes = total_clean_bytes + ev.len()
+        total_newlines = total_newlines + count_nl_bytes(ev)
+        last_byte = ev[ev.len() - 1u64]
+        if spilled {
+            if spill_fd_opt is .Some(sp_fd) {
+                let _ = (try std.sys.Fs.write_all(sp_fd, ev)).ok()
+            }
+        }
+        tail_ring.push_bytes(ev)
+    }
+
+    let total_lines_exact: u64 = if total_clean_bytes == 0u64 {
+        0u64
+    } else if last_byte == 10u8 {
+        total_newlines
+    } else {
+        total_newlines + 1u64
+    }
+
+    if !spilled && (total_clean_bytes > marrow.mito_tools.DEFAULT_MAX_BYTES || total_lines_exact > marrow.mito_tools.DEFAULT_MAX_LINES) {
+        if marrow.mito_tools.open_spill_file() is .Some((sp_path, sp_fd)) {
+            if tail_ring.len() > 0u64 {
+                let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
+            }
+            spilled = true
+            spill_path_opt = .Some(sp_path)
+            let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
+            marrow.mito_tools.close_spill_fd(move prev_fd)
+        }
+    }
+    marrow.mito_tools.close_spill_fd(move spill_fd_opt)
+
+    let combined = marrow.mito_tools.decode_utf8_lossy_bytes(tail_ring.view_of(), trimmed_front)
     let code = match exit_opt {
         .Some(.Code { code: c }) => c.to_i32()
         _ => 1i32
@@ -2616,7 +2725,9 @@ priv fn exec_rpc_bash_abortable(
         marrow.mito_tools.DEFAULT_MAX_LINES,
         marrow.mito_tools.DEFAULT_MAX_BYTES
     )
-    (trunc.content, code, false, trunc.truncated)
+    let was_truncated = trimmed_front || spilled || trunc.truncated
+    let out_spill: Option<str> = if was_truncated { spill_path_opt } else { .None }
+    (trunc.content, code, false, was_truncated, out_spill)
 }
 
 priv fn try_exec_rpc_extension_command(
@@ -3057,7 +3168,7 @@ pub fn run_rpc_stdio_async(
                         }
                     }
                 }
-                let (output, exit_code, cancelled, truncated) = exec_rpc_bash_abortable(
+                let (output, exit_code, cancelled, truncated, full_output_path) = exec_rpc_bash_abortable(
                     bjob.command,
                     bw_cwd,
                     bw_pgid,
@@ -3094,6 +3205,9 @@ pub fn run_rpc_stdio_async(
                         w.field_i64("exitCode", exit_code.to_i64())
                         w.field_bool("cancelled", cancelled)
                         w.field_bool("truncated", truncated)
+                        if full_output_path is .Some(fp) {
+                            w.field_str("fullOutputPath", fp)
+                        }
                     }
                 }
                 out_lines.push(w.finish())
@@ -3187,20 +3301,24 @@ pub fn run_rpc_stdio_async(
                             marrow.mito_core.SharedQueueSource(w_steer, w_followup),
                             ExtensionEngineHooks(w_ext, w_cwd, false)
                         } {
-                            let evs: Vec<marrow.mito_core.SessionEvent> = []
-                            let res = try eng.prompt_live_with_hooks(job.message, job.timestamp, mut evs)
-                            for ev in evs {
-                                if ev is .AgentEnd { aborted, .. } {
-                                    was_aborted = aborted
+                            provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
+                                provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
+                                    let evs: Vec<marrow.mito_core.SessionEvent> = []
+                                    let res = try eng.prompt_live_with_hooks(job.message, job.timestamp, mut evs)
+                                    for ev in evs {
+                                        if ev is .AgentEnd { aborted, .. } {
+                                            was_aborted = aborted
+                                        }
+                                    }
+                                    if res is .Err(err) {
+                                        let err_w = std.json.Writer.new()
+                                        err_w.object { mut w =>
+                                            w.field_str("type", "error")
+                                            w.field_str("error", format_engine_error(err))
+                                        }
+                                        let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
+                                    }
                                 }
-                            }
-                            if res is .Err(err) {
-                                let err_w = std.json.Writer.new()
-                                err_w.object { mut w =>
-                                    w.field_str("type", "error")
-                                    w.field_str("error", format_engine_error(err))
-                                }
-                                let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
                             }
                         }
                         std.tasks.CancelSource.close(move cs_http)
