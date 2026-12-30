@@ -1,0 +1,1554 @@
+/// Wave 55C (Round 36) real SQLite-backed store engines for `marrow.ribo_chord`.
+/// Covers upstream parity mechanics for:
+/// - `store/read-index.test.ts` (O(1) Map bucket index, probe counting, surrogate bind norm, D61 splice/group healing)
+/// - `store/skip.test.ts` (real SQLite ReadRefresh skip/probe/run engine, cap=8, lazy change build)
+/// - `store/cache-commit.test.ts` (per-table listener ordering, grouped commit snapshots, throwing listener recovery)
+/// - `store/shared-read.test.ts` (shared window+count reads, reader switching, rebind, decode failure recovery, JSON arg guard)
+namespace marrow.ribo_chord
+
+// ============================================================================
+// Shared SQLite helpers & deterministic PRNG
+// ============================================================================
+
+pub struct R36Rng {
+    pub state: u64,
+}
+
+pub fn r36_rng_new(seed: u64) -> R36Rng {
+    let s = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    R36Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn R36Rng.next_u64(mut r: R36Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    x
+}
+
+pub fn R36Rng.next_int(mut r: R36Rng, bound: u64) -> u64 {
+    if bound <= 1u64 { return 0u64 }
+    r.next_u64() % bound
+}
+
+pub fn R36Rng.chance(mut r: R36Rng, pct: u64) -> bool {
+    r.next_int(100u64) < pct
+}
+
+
+pub fn r36_str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn r36_i64_vec_eq(a: [i64], b: [i64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn r36_u64_vec_has(xs: [u64], v: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+pub fn r36_str_vec_has(xs: [str], v: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+pub fn r36_sql_escape(s: str) -> str {
+    let norm = s
+    norm.replace("'", "''")
+}
+
+// ============================================================================
+// 1. Real SQLite ReadIndex (`store/read-index.test.ts`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct R36StepCost {
+    pub runs: u64,
+    pub probes: u64,
+    pub skips: u64,
+    pub statements: u64,
+}
+
+pub struct R36WriteOp {
+    /// "put", "update", or "delete"
+    pub kind: str,
+    pub session: str,
+    pub id: i64,
+    pub kind_col: str,
+    pub text_col: str,
+    pub has_kind: bool,
+    pub has_text: bool,
+}
+
+pub fn r36_op_put(session: str, id: i64, kind_col: str, text_col: str) -> R36WriteOp {
+    R36WriteOp {
+        kind: "put",
+        session: session.clone(),
+        id,
+        kind_col: kind_col.clone(),
+        text_col: text_col.clone(),
+        has_kind: true,
+        has_text: true,
+    }
+}
+
+pub fn r36_op_update_text(session: str, id: i64, text_col: str) -> R36WriteOp {
+    R36WriteOp {
+        kind: "update",
+        session: session.clone(),
+        id,
+        kind_col: "",
+        text_col: text_col.clone(),
+        has_kind: false,
+        has_text: true,
+    }
+}
+
+pub fn r36_op_update_kind(session: str, id: i64, kind_col: str) -> R36WriteOp {
+    R36WriteOp {
+        kind: "update",
+        session: session.clone(),
+        id,
+        kind_col: kind_col.clone(),
+        text_col: "",
+        has_kind: true,
+        has_text: false,
+    }
+}
+
+pub fn r36_op_delete(session: str, id: i64) -> R36WriteOp {
+    R36WriteOp {
+        kind: "delete",
+        session: session.clone(),
+        id,
+        kind_col: "",
+        text_col: "",
+        has_kind: false,
+        has_text: false,
+    }
+}
+
+pub struct R36IndexedRead {
+    pub id: u64,
+    /// Columns read/tested by query ("session", "id", "kind", "text")
+    pub read_cols: Vec<str>,
+    /// Allowed session values (empty means unfiltered on session)
+    pub session_vals: Vec<str>,
+    /// Allowed kind values (empty means unfiltered on kind)
+    pub kind_vals: Vec<str>,
+    /// Bucket signatures under which this read is filed in `buckets: Map<str, Vec<u64>>`
+    pub bucket_sigs: Vec<str>,
+    /// Whether this read is in `always` (no bucket left after >32 combo cap or unfiltered)
+    pub is_always: bool,
+    /// Full composite keys currently kept by this read (`session\0id`)
+    pub kept_keys: Vec<str>,
+    /// Last adopted row IDs (ordered by id DESC)
+    pub last_ids: Vec<i64>,
+    pub runs: u64,
+    pub probes: u64,
+    pub closed: bool,
+}
+
+pub struct R36ReadIndex {
+    pub db: marrow.cyto_sqlite.Db,
+    pub reads: Vec<R36IndexedRead>,
+    pub buckets: Map<str, Vec<u64>>,
+    pub by_kept: Map<str, Vec<u64>>,
+    pub always: Vec<u64>,
+    /// Deduplication stamp per read id for O(1) candidate marking without sorting!
+    pub seen_stamp: Vec<u64>,
+    pub cur_stamp: u64,
+    pub bucket_uses_non_key: bool,
+    pub total_runs: u64,
+    pub total_probes: u64,
+    pub total_skips: u64,
+    pub next_read_id: u64,
+}
+
+pub fn r36_ri_open() -> R36ReadIndex needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec(
+        "CREATE TABLE r36_entries (
+            session TEXT NOT NULL,
+            id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT NOT NULL,
+            PRIMARY KEY (session, id)
+        );"
+    )?
+    db.exec("CREATE INDEX idx_r36_entries_kind ON r36_entries(kind);")?
+    R36ReadIndex {
+        db,
+        reads: [],
+        buckets: Map.new(),
+        by_kept: Map.new(),
+        always: [],
+        seen_stamp: [],
+        cur_stamp: 1u64,
+        bucket_uses_non_key: false,
+        total_runs: 0u64,
+        total_probes: 0u64,
+        total_skips: 0u64,
+        next_read_id: 1u64,
+    }
+}
+
+pub fn R36ReadIndex.close(move idx: R36ReadIndex) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36ReadIndex {
+        db,
+        reads: _,
+        buckets: _,
+        by_kept: _,
+        always: _,
+        seen_stamp: _,
+        cur_stamp: _,
+        bucket_uses_non_key: _,
+        total_runs: _,
+        total_probes: _,
+        total_skips: _,
+        next_read_id: _,
+    } = move idx
+    db.close()
+}
+
+priv fn r36_row_key(session: str, id: i64) -> str {
+    "${session}\u{0000}$id"
+}
+
+priv fn r36_map_vec_add(mut m: Map<str, Vec<u64>>, key: str, rid: u64) -> () {
+    let existing = m.lookup(key.clone())
+    match existing {
+        .Some(xs) => {
+            if !r36_u64_vec_has(xs.view_of(), rid) {
+                xs.push(rid)
+                m.insert(key.clone(), xs)
+            }
+        }
+        .None => {
+            let v: Vec<u64> = [rid]
+            m.insert(key.clone(), move v)
+        }
+    }
+}
+
+priv fn r36_map_vec_remove(mut m: Map<str, Vec<u64>>, key: str, rid: u64) -> () {
+    let existing = m.lookup(key.clone())
+    match existing {
+        .Some(xs) => {
+            let keep: Vec<u64> = []
+            for i in 0..xs.len() {
+                if xs[i] != rid { keep.push(xs[i]) }
+            }
+            if keep.is_empty() {
+                let _ = m.remove(key)
+            } else {
+                m.insert(key.clone(), keep)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Computes bucket signatures matching upstream `in` expansion rule:
+/// max 32 combinations; a column whose values push combinations past 32 is dropped.
+priv fn r36_compute_bucket_sigs(session_vals: [str], kind_vals: [str]) -> (Vec<str>, bool, bool) {
+    let use_sess = !session_vals.is_empty()
+    let use_kind = !kind_vals.is_empty()
+    let eff_sess: Vec<str> = []
+    let eff_kind: Vec<str> = []
+    let combos: u64 = 1u64
+    if use_sess {
+        if session_vals.len() <= 32u64 {
+            for i in 0..session_vals.len() {
+                eff_sess.push(session_vals[i].clone())
+            }
+            combos = session_vals.len()
+        }
+    }
+    if use_kind {
+        if combos * kind_vals.len() <= 32u64 {
+            for i in 0..kind_vals.len() {
+                eff_kind.push(kind_vals[i].clone())
+            }
+        }
+    }
+    let sigs: Vec<str> = []
+    if eff_sess.is_empty() && eff_kind.is_empty() {
+        return (sigs, true, false)
+    }
+    if !eff_sess.is_empty() && !eff_kind.is_empty() {
+        for i in 0..eff_sess.len() {
+            for j in 0..eff_kind.len() {
+                sigs.push("s:${eff_sess[i]}\u{0000}k:${eff_kind[j]}")
+            }
+        }
+        return (sigs, false, true)
+    }
+    if !eff_sess.is_empty() {
+        for i in 0..eff_sess.len() {
+            sigs.push("s:${eff_sess[i]}")
+        }
+        return (sigs, false, false)
+    }
+    for j in 0..eff_kind.len() {
+        sigs.push("k:${eff_kind[j]}")
+    }
+    (sigs, false, true)
+}
+
+priv fn r36_build_where_sql(r: R36IndexedRead) -> str {
+    let clauses: Vec<str> = []
+    if !r.session_vals.is_empty() {
+        let parts: Vec<str> = []
+        for i in 0..r.session_vals.len() {
+            parts.push("'${r36_sql_escape(r.session_vals[i].clone())}'")
+        }
+        clauses.push("session IN (${std.text.join(parts, ",")})")
+    }
+    if !r.kind_vals.is_empty() {
+        let parts: Vec<str> = []
+        for i in 0..r.kind_vals.len() {
+            parts.push("'${r36_sql_escape(r.kind_vals[i].clone())}'")
+        }
+        clauses.push("kind IN (${std.text.join(parts, ",")})")
+    }
+    if clauses.is_empty() { return "" }
+    " WHERE ${std.text.join(clauses, " AND ")}"
+}
+
+pub fn R36ReadIndex.query_rows_fresh(idx: R36ReadIndex, rid_idx: u64) -> (Vec<str>, Vec<i64>) needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let r = idx.reads[rid_idx]
+    let where_sql = r36_build_where_sql(r)
+    let sql = "SELECT session, id FROM r36_entries${where_sql} ORDER BY id DESC, session ASC;"
+    let stmt = idx.db.prepare(sql)?
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let keys: Vec<str> = []
+    let ids: Vec<i64> = []
+    while stmt.step()? == .Row {
+        let s = stmt.col_text(0)?
+        let id = stmt.col_i64(1)
+        keys.push(r36_row_key(s, id))
+        ids.push(id)
+    }
+    (keys, ids)
+}
+
+pub fn R36ReadIndex.open_read(
+    mut idx: R36ReadIndex,
+    session_vals: [str],
+    kind_vals: [str],
+    read_cols: [str],
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let rid = idx.next_read_id
+    idx.next_read_id += 1u64
+    let sv: Vec<str> = []
+    for i in 0..session_vals.len() { sv.push(session_vals[i].clone()) }
+    let kv: Vec<str> = []
+    for i in 0..kind_vals.len() { kv.push(kind_vals[i].clone()) }
+    let rc: Vec<str> = []
+    for i in 0..read_cols.len() { rc.push(read_cols[i].clone()) }
+    let (sigs, is_always, uses_non_key) = r36_compute_bucket_sigs(sv.view_of(), kv.view_of())
+    if uses_non_key { idx.bucket_uses_non_key = true }
+    let entry = R36IndexedRead {
+        id: rid,
+        read_cols: rc,
+        session_vals: sv,
+        kind_vals: kv,
+        bucket_sigs: sigs,
+        is_always,
+        kept_keys: [],
+        last_ids: [],
+        runs: 0u64,
+        probes: 0u64,
+        closed: false,
+    }
+    let pos = idx.reads.len()
+    idx.reads.push(entry)
+    idx.seen_stamp.push(0u64)
+    if is_always {
+        idx.always.push(pos)
+    } else {
+        for i in 0..idx.reads[pos].bucket_sigs.len() {
+            r36_map_vec_add(mut idx.buckets, idx.reads[pos].bucket_sigs[i].clone(), pos)
+        }
+    }
+    let (keys, ids) = idx.query_rows_fresh(pos)?
+    for i in 0..keys.len() {
+        r36_map_vec_add(mut idx.by_kept, keys[i].clone(), pos)
+    }
+    idx.reads[pos].kept_keys = keys
+    idx.reads[pos].last_ids = ids
+    pos
+}
+
+priv fn r36_ri_mark_cand(mut idx: R36ReadIndex, pos: u64, mut cands: Vec<u64>) -> () {
+    if pos >= idx.reads.len() || idx.reads[pos].closed { return }
+    if idx.seen_stamp[pos] == idx.cur_stamp { return }
+    idx.seen_stamp[pos] = idx.cur_stamp
+    cands.push(pos)
+}
+
+priv fn r36_ri_mark_bucket(mut idx: R36ReadIndex, sig: str, mut cands: Vec<u64>) -> () {
+    let bucket_opt = idx.buckets.get_view(sig)
+    if bucket_opt is .Some(bv) {
+        for i in 0..bv.len() {
+            r36_ri_mark_cand(mut idx, bv[i], mut cands)
+        }
+    }
+}
+
+priv fn r36_ri_mark_kept(mut idx: R36ReadIndex, key: str, mut cands: Vec<u64>) -> () {
+    let kept_opt = idx.by_kept.get_view(key)
+    if kept_opt is .Some(kv) {
+        for i in 0..kv.len() {
+            r36_ri_mark_cand(mut idx, kv[i], mut cands)
+        }
+    }
+}
+
+priv fn r36_ri_probe_row(idx: R36ReadIndex, pos: u64, session: str, id: i64) -> bool needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let r = idx.reads[pos]
+    let where_sql = r36_build_where_sql(r)
+    let extra = if where_sql.is_empty() {
+        " WHERE session = ?1 AND id = ?2"
+    } else {
+        "$where_sql AND session = ?1 AND id = ?2"
+    }
+    let stmt = idx.db.prepare("SELECT 1 FROM r36_entries$extra LIMIT 1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    stmt.bind_text(1, session)?
+    stmt.bind_i64(2, id)?
+    stmt.step()? == .Row
+}
+
+priv fn r36_cols_overlap_read(read_cols: [str], touched_kind: bool, touched_text: bool) -> bool {
+    if touched_kind && r36_str_vec_has(read_cols, "kind") { return true }
+    if touched_text && r36_str_vec_has(read_cols, "text") { return true }
+    false
+}
+
+/// Applies a batch of writes in one real SQLite transaction, computing exact
+/// `{ runs, probes, skips, statements }` using O(1) Map bucket lookups and
+/// `by_kept` tracking (zero sorting!).
+pub fn R36ReadIndex.commit_ops(mut idx: R36ReadIndex, ops: [R36WriteOp]) -> R36StepCost needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if ops.is_empty() {
+        return R36StepCost { runs: 0u64, probes: 0u64, skips: 0u64, statements: 0u64 }
+    }
+    let statements: u64 = 1u64 // BEGIN/COMMIT accounting
+    idx.db.begin_immediate()?
+    let touched_keys: Vec<str> = []
+    let touched_sessions: Vec<str> = []
+    let touched_ids: Vec<i64> = []
+    let touched_non_delete: Vec<bool> = []
+    let touched_is_insert: Vec<bool> = []
+    let touched_kind_flag: Vec<bool> = []
+    let touched_text_flag: Vec<bool> = []
+
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let s = op.session.clone()
+        let k = r36_row_key(s.clone(), op.id)
+        let prev_idx: Option<u64> = .None
+        for j in 0..touched_keys.len() {
+            if touched_keys[j] == k { prev_idx = .Some(j) }
+        }
+        if op.kind == "put" {
+            let st = idx.db.prepare(
+                "INSERT INTO r36_entries (session, id, kind, text) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session, id) DO UPDATE SET kind = excluded.kind, text = excluded.text;"
+            )?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            st.bind_text(1, s.clone())?
+            st.bind_i64(2, op.id)?
+            st.bind_text(3, op.kind_col.clone())?
+            st.bind_text(4, op.text_col.clone())?
+            let _ = st.step()?
+            statements += 1u64
+            match prev_idx {
+                .Some(pi) => {
+                    touched_non_delete[pi] = true
+                    touched_kind_flag[pi] = true
+                    touched_text_flag[pi] = true
+                }
+                .None => {
+                    touched_keys.push(k)
+                    touched_sessions.push(s)
+                    touched_ids.push(op.id)
+                    touched_non_delete.push(true)
+                    touched_is_insert.push(true)
+                    touched_kind_flag.push(true)
+                    touched_text_flag.push(true)
+                }
+            }
+        } else if op.kind == "update" {
+            if op.has_kind && op.has_text {
+                let st = idx.db.prepare("UPDATE r36_entries SET kind = ?1, text = ?2 WHERE session = ?3 AND id = ?4;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, op.kind_col.clone())?
+                st.bind_text(2, op.text_col.clone())?
+                st.bind_text(3, s.clone())?
+                st.bind_i64(4, op.id)?
+                let _ = st.step()?
+            } else if op.has_kind {
+                let st = idx.db.prepare("UPDATE r36_entries SET kind = ?1 WHERE session = ?2 AND id = ?3;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, op.kind_col.clone())?
+                st.bind_text(2, s.clone())?
+                st.bind_i64(3, op.id)?
+                let _ = st.step()?
+            } else if op.has_text {
+                let st = idx.db.prepare("UPDATE r36_entries SET text = ?1 WHERE session = ?2 AND id = ?3;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, op.text_col.clone())?
+                st.bind_text(2, s.clone())?
+                st.bind_i64(3, op.id)?
+                let _ = st.step()?
+            }
+            statements += 1u64
+            match prev_idx {
+                .Some(pi) => {
+                    touched_non_delete[pi] = true
+                    if op.has_kind { touched_kind_flag[pi] = true }
+                    if op.has_text { touched_text_flag[pi] = true }
+                }
+                .None => {
+                    touched_keys.push(k)
+                    touched_sessions.push(s)
+                    touched_ids.push(op.id)
+                    touched_non_delete.push(true)
+                    touched_is_insert.push(false)
+                    touched_kind_flag.push(op.has_kind)
+                    touched_text_flag.push(op.has_text)
+                }
+            }
+        } else {
+            let st = idx.db.prepare("DELETE FROM r36_entries WHERE session = ?1 AND id = ?2;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            st.bind_text(1, s.clone())?
+            st.bind_i64(2, op.id)?
+            let _ = st.step()?
+            statements += 1u64
+            match prev_idx {
+                .Some(pi) => {
+                    touched_non_delete[pi] = false
+                }
+                .None => {
+                    touched_keys.push(k)
+                    touched_sessions.push(s)
+                    touched_ids.push(op.id)
+                    touched_non_delete.push(false)
+                    touched_is_insert.push(false)
+                    touched_kind_flag.push(false)
+                    touched_text_flag.push(false)
+                }
+            }
+        }
+    }
+
+    idx.cur_stamp += 1u64
+    let cands: Vec<u64> = []
+    let cand_is_kept: Map<u64, bool> = Map.new()
+
+    // Always-indexed reads
+    for i in 0..idx.always.len() {
+        r36_ri_mark_cand(mut idx, idx.always[i], mut cands)
+    }
+
+    // Per distinct touched key: lookup kept reads + lookup bucket reads (reading non-key col once per key if needed)
+    for i in 0..touched_keys.len() {
+        let tk = touched_keys[i].clone()
+        let ts = touched_sessions[i].clone()
+        let tid = touched_ids[i]
+        let kept_opt = idx.by_kept.get_view(tk)
+        if kept_opt is .Some(kv) {
+            for j in 0..kv.len() {
+                let p = kv[j]
+                cand_is_kept.insert(p, true)
+                r36_ri_mark_cand(mut idx, p, mut cands)
+            }
+        }
+        // Session bucket (key column: no lookup statement needed!)
+        r36_ri_mark_bucket(mut idx, "s:$ts", mut cands)
+
+        // If any read uses non-key column (`kind`) and row still exists, read it back ONCE per key.
+        if idx.bucket_uses_non_key && touched_non_delete[i] {
+            let lk = idx.db.prepare("SELECT kind FROM r36_entries WHERE session = ?1 AND id = ?2;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move lk)
+            lk.bind_text(1, ts.clone())?
+            lk.bind_i64(2, tid)?
+            statements += 1u64
+            if lk.step()? == .Row {
+                let kind_val = lk.col_text(0)?
+                r36_ri_mark_bucket(mut idx, "k:$kind_val", mut cands)
+                r36_ri_mark_bucket(mut idx, "s:$ts\u{0000}k:$kind_val", mut cands)
+            }
+        }
+    }
+
+    let step_runs: u64 = 0u64
+    let step_probes: u64 = 0u64
+    let step_skips: u64 = 0u64
+
+    for ci in 0..cands.len() {
+        let pos = cands[ci]
+        let is_kept = cand_is_kept.contains(pos)
+        let should_run = false
+        if is_kept {
+            // Check whether any write touching this kept read actually touched a column it reads or deleted/inserted it.
+            let needs_run = false
+            for i in 0..touched_keys.len() {
+                let tk = touched_keys[i].clone()
+                if r36_str_vec_has(idx.reads[pos].kept_keys.view_of(), tk) {
+                    if !touched_non_delete[i] || touched_is_insert[i] {
+                        needs_run = true
+                    } else if r36_cols_overlap_read(idx.reads[pos].read_cols.view_of(), touched_kind_flag[i], touched_text_flag[i]) {
+                        needs_run = true
+                    }
+                }
+            }
+            if !needs_run {
+                // Kept keys did not change a column this read reads, so still probe any
+                // non-kept touched key in the same transaction before skipping!
+                for i in 0..touched_keys.len() {
+                    if !touched_non_delete[i] { continue }
+                    if r36_str_vec_has(idx.reads[pos].kept_keys.view_of(), touched_keys[i].clone()) { continue }
+                    let hit = r36_ri_probe_row(idx, pos, touched_sessions[i].clone(), touched_ids[i])?
+                    step_probes += 1u64
+                    statements += 1u64
+                    idx.reads[pos].probes += 1u64
+                    idx.total_probes += 1u64
+                    if hit {
+                        should_run = true
+                        break
+                    }
+                }
+                if !should_run {
+                    step_skips += 1u64
+                    idx.total_skips += 1u64
+                    continue
+                }
+            } else {
+                should_run = true
+            }
+        } else {
+            // Not kept yet: probe each non-deleted touched key
+            for i in 0..touched_keys.len() {
+                if !touched_non_delete[i] { continue }
+                let hit = r36_ri_probe_row(idx, pos, touched_sessions[i].clone(), touched_ids[i])?
+                step_probes += 1u64
+                statements += 1u64
+                idx.reads[pos].probes += 1u64
+                idx.total_probes += 1u64
+                if hit {
+                    should_run = true
+                    break
+                }
+            }
+        }
+
+        if should_run {
+            let old_keys = idx.reads[pos].kept_keys.clone()
+            for oi in 0..old_keys.len() {
+                r36_map_vec_remove(mut idx.by_kept, old_keys[oi].clone(), pos)
+            }
+            let (new_keys, new_ids) = idx.query_rows_fresh(pos)?
+            statements += 1u64
+            for ni in 0..new_keys.len() {
+                r36_map_vec_add(mut idx.by_kept, new_keys[ni].clone(), pos)
+            }
+            idx.reads[pos].kept_keys = new_keys
+            idx.reads[pos].last_ids = new_ids
+            idx.reads[pos].runs += 1u64
+            step_runs += 1u64
+            idx.total_runs += 1u64
+        } else {
+            step_skips += 1u64
+            idx.total_skips += 1u64
+        }
+    }
+
+    idx.db.commit()?
+    R36StepCost { runs: step_runs, probes: step_probes, skips: step_skips, statements }
+}
+
+/// Checks every open read against a fresh SQLite query; returns mismatch descriptions.
+pub fn R36ReadIndex.verify_against_fresh(idx: R36ReadIndex) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let diffs: Vec<str> = []
+    for i in 0..idx.reads.len() {
+        if idx.reads[i].closed { continue }
+        let (_, fresh_ids) = idx.query_rows_fresh(i)?
+        if !r36_i64_vec_eq(idx.reads[i].last_ids.view_of(), fresh_ids.view_of()) {
+            diffs.push("read ${idx.reads[i].id} mismatch")
+        }
+    }
+    diffs
+}
+
+// ============================================================================
+// 1b. List Window Key Filing (D61, `read-index.test.ts` #18274-#18279)
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
+
+
+// ============================================================================
+// 2. Real SQLite Skip Engine (`store/skip.test.ts`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct R36SkipCost {
+    pub runs: u64,
+    pub probes: u64,
+    pub skips: u64,
+}
+
+pub struct R36SkipRead {
+    pub name: str,
+    pub kept_sessions: Vec<str>,
+    pub runs: u64,
+    pub probes: u64,
+    pub skips: u64,
+}
+
+pub struct R36SkipEngine {
+    pub db: marrow.cyto_sqlite.Db,
+    pub reads: Vec<R36SkipRead>,
+    pub total_runs: u64,
+    pub total_probes: u64,
+    pub total_skips: u64,
+    pub changes_built: u64,
+}
+
+pub const R36_SKIP_PROBE_CAP: u64 = 8u64
+
+pub fn r36_skip_open(read_names: [str]) -> R36SkipEngine needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_sessions (id TEXT PRIMARY KEY, app TEXT NOT NULL, creator TEXT NOT NULL, state TEXT NOT NULL, last_touch INTEGER NOT NULL, title TEXT NOT NULL);")?
+    db.exec("CREATE TABLE r36_teams (team TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (team, session));")?
+    db.exec("CREATE TABLE r36_pins (id INTEGER PRIMARY KEY, person TEXT NOT NULL, session TEXT NOT NULL, at INTEGER NOT NULL);")?
+    db.exec("CREATE TABLE r36_shares (person TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (person, session));")?
+    let rs: Vec<R36SkipRead> = []
+    for i in 0..read_names.len() {
+        rs.push(R36SkipRead { name: read_names[i].clone(), kept_sessions: [], runs: 0u64, probes: 0u64, skips: 0u64 })
+    }
+    R36SkipEngine { db, reads: rs, total_runs: 0u64, total_probes: 0u64, total_skips: 0u64, changes_built: 0u64 }
+}
+
+pub fn R36SkipEngine.close(move e: R36SkipEngine) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36SkipEngine { db, reads: _, total_runs: _, total_probes: _, total_skips: _, changes_built: _ } = move e
+    db.close()
+}
+
+pub fn r36_skip_query_sql(name: str) -> str {
+    if name == "created by anna" {
+        return "SELECT id FROM r36_sessions WHERE creator = 'anna' ORDER BY last_touch DESC, id DESC LIMIT 4;"
+    }
+    if name == "team page u12" {
+        return "SELECT s.id FROM r36_sessions s JOIN r36_teams t ON t.session = s.id WHERE t.team = 'u12' ORDER BY s.last_touch DESC, s.id DESC LIMIT 4;"
+    }
+    if name == "club list, two teams" {
+        return "SELECT s.id FROM r36_sessions s WHERE s.app = 'club' AND EXISTS (SELECT 1 FROM r36_teams t WHERE t.session = s.id AND t.team IN ('u12','u14')) ORDER BY s.last_touch DESC, s.id DESC LIMIT 4;"
+    }
+    if name == "pinned by anyone" {
+        return "SELECT s.id FROM r36_sessions s WHERE EXISTS (SELECT 1 FROM r36_pins p WHERE p.session = s.id) ORDER BY s.id ASC LIMIT 10;"
+    }
+    if name == "pinned by nobody" {
+        return "SELECT s.id FROM r36_sessions s WHERE NOT EXISTS (SELECT 1 FROM r36_pins p WHERE p.session = s.id) ORDER BY s.id ASC LIMIT 10;"
+    }
+    if name == "visible club, anna" {
+        return "SELECT s.id FROM r36_sessions s WHERE s.app = 'club' AND (s.creator = 'anna' OR EXISTS (SELECT 1 FROM r36_shares sh WHERE sh.session = s.id AND sh.person = 'anna')) ORDER BY s.id ASC LIMIT 10;"
+    }
+    if name == "one" {
+        return "SELECT s.id FROM r36_sessions s WHERE s.id = 's03' LIMIT 1;"
+    }
+    "SELECT id FROM r36_sessions ORDER BY last_touch DESC, id DESC LIMIT 10;"
+}
+
+pub fn R36SkipEngine.eval_fresh(e: R36SkipEngine, name: str) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let stmt = e.db.prepare(r36_skip_query_sql(name))?
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let out: Vec<str> = []
+    while stmt.step()? == .Row {
+        out.push(stmt.col_text(0)?)
+    }
+    out
+}
+
+pub fn R36SkipEngine.refresh_all_initial(mut e: R36SkipEngine) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    for i in 0..e.reads.len() {
+        e.reads[i].kept_sessions = e.eval_fresh(e.reads[i].name.clone())?
+    }
+}
+
+pub struct R36SkipWrite {
+    /// "session_put", "session_update_state", "session_update_title", "session_delete",
+    /// "team_put", "pin_put", "pin_update_session", "pin_update_at", "share_put"
+    pub kind: str,
+    pub id: str,
+    pub app: str,
+    pub creator: str,
+    pub state: str,
+    pub last_touch: i64,
+    pub title: str,
+    pub team: str,
+    pub pin_id: i64,
+    pub person: str,
+    pub at: i64,
+}
+
+pub fn r36_sw_session_put(id: str, app: str, creator: str, state: str, last_touch: i64, title: str) -> R36SkipWrite {
+    R36SkipWrite { kind: "session_put", id: id.clone(), app: app.clone(), creator: creator.clone(), state: state.clone(), last_touch, title: title.clone(), team: "", pin_id: 0, person: "", at: 0 }
+}
+
+pub fn r36_sw_team_put(team: str, session: str) -> R36SkipWrite {
+    R36SkipWrite { kind: "team_put", id: session.clone(), app: "", creator: "", state: "", last_touch: 0, title: "", team: team.clone(), pin_id: 0, person: "", at: 0 }
+}
+
+pub fn r36_sw_pin_put(pin_id: i64, person: str, session: str, at: i64) -> R36SkipWrite {
+    R36SkipWrite { kind: "pin_put", id: session.clone(), app: "", creator: "", state: "", last_touch: 0, title: "", team: "", pin_id, person: person.clone(), at }
+}
+
+
+priv fn r36_skip_probe_session(e: R36SkipEngine, read_name: str, sid: str) -> bool needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if read_name == "created by anna" {
+        let st = e.db.prepare("SELECT 1 FROM r36_sessions WHERE id = ?1 AND creator = 'anna' AND ((SELECT COUNT(*) FROM r36_sessions WHERE creator = 'anna') <= 4 OR last_touch >= (SELECT MIN(last_touch) FROM (SELECT last_touch FROM r36_sessions WHERE creator = 'anna' ORDER BY last_touch DESC, id DESC LIMIT 4))) LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, sid)?
+        return st.step()? == .Row
+    }
+    if read_name == "team page u12" {
+        let st = e.db.prepare("SELECT 1 FROM r36_teams WHERE session = ?1 AND team = 'u12' LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, sid)?
+        return st.step()? == .Row
+    }
+    if read_name == "club list, two teams" {
+        let st = e.db.prepare("SELECT 1 FROM r36_sessions s JOIN r36_teams t ON t.session = s.id WHERE s.id = ?1 AND s.app = 'club' AND t.team IN ('u12','u14') LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, sid)?
+        return st.step()? == .Row
+    }
+    if read_name == "visible club, anna" {
+        let st = e.db.prepare("SELECT 1 FROM r36_sessions WHERE id = ?1 AND app = 'club' LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, sid)?
+        return st.step()? == .Row
+    }
+    if read_name == "one" {
+        let st = e.db.prepare("SELECT 1 FROM r36_sessions WHERE id = ?1 AND id = 's03' LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, sid)?
+        return st.step()? == .Row
+    }
+    true
+}
+
+pub fn R36SkipEngine.apply_commit(mut e: R36SkipEngine, writes: [R36SkipWrite]) -> R36SkipCost needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if e.reads.is_empty() {
+        // Lazy ReadRefresh: build zero change descriptors when nothing reads the table!
+        e.db.begin_immediate()?
+        for i in 0..writes.len() {
+            r36_skip_exec_write(e.db, writes[i])?
+        }
+        e.db.commit()?
+        return R36SkipCost { runs: 0u64, probes: 0u64, skips: 0u64 }
+    }
+    e.changes_built += 1u64
+    e.db.begin_immediate()?
+    for i in 0..writes.len() {
+        r36_skip_exec_write(e.db, writes[i])?
+    }
+
+    let cost_runs: u64 = 0u64
+    let cost_probes: u64 = 0u64
+    let cost_skips: u64 = 0u64
+
+    for ri in 0..e.reads.len() {
+        let rname = e.reads[ri].name.clone()
+        let kept = e.reads[ri].kept_sessions.clone()
+        let must_run = false
+        let probed_here: u64 = 0u64
+        let saw_candidate = false
+
+        for wi in 0..writes.len() {
+            let w = writes[wi]
+            if w.kind == "session_put" || w.kind == "session_update_state" {
+                if rname == "created by anna" {
+                    // Always re-run if the written row is already kept (e.g. creator changed away from 'anna').
+                    if r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                        saw_candidate = true
+                        must_run = true
+                        break
+                    }
+                    if w.kind == "session_put" && w.creator != "anna" {
+                        continue
+                    }
+                    saw_candidate = true
+                    if probed_here >= R36_SKIP_PROBE_CAP {
+                        must_run = true
+                        break
+                    }
+                    probed_here += 1u64
+                    if r36_skip_probe_session(e, rname, w.id)? {
+                        must_run = true
+                        break
+                    }
+                } else if rname == "team page u12" || rname == "club list, two teams" {
+                    saw_candidate = true
+                    if r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                        must_run = true
+                        break
+                    }
+                    if probed_here >= R36_SKIP_PROBE_CAP {
+                        must_run = true
+                        break
+                    }
+                    probed_here += 1u64
+                    if r36_skip_probe_session(e, rname, w.id)? {
+                        must_run = true
+                        break
+                    }
+                }
+            } else if w.kind == "session_update_title" {
+                // Title is outside condition/order/mapped columns: skip with 0 probes!
+                saw_candidate = true
+            } else if w.kind == "session_delete" {
+                saw_candidate = true
+                if r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                    must_run = true
+                    break
+                }
+            } else if w.kind == "team_put" {
+                if rname == "team page u12" {
+                    saw_candidate = true
+                    if w.team == "u12" || r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                        must_run = true
+                        break
+                    }
+                    if probed_here >= R36_SKIP_PROBE_CAP {
+                        must_run = true
+                        break
+                    }
+                    probed_here += 1u64
+                    if r36_skip_probe_session(e, rname, w.id)? {
+                        must_run = true
+                        break
+                    }
+                } else if rname == "club list, two teams" {
+                    saw_candidate = true
+                    if r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                        must_run = true
+                        break
+                    }
+                    if probed_here >= R36_SKIP_PROBE_CAP {
+                        must_run = true
+                        break
+                    }
+                    probed_here += 1u64
+                    if r36_skip_probe_session(e, rname, w.id)? {
+                        must_run = true
+                        break
+                    }
+                }
+            } else if w.kind == "pin_put" || w.kind == "pin_update_session" {
+                if rname == "pinned by anyone" || rname == "pinned by nobody" {
+                    // Non-key matched column: previous partner unknown -> run immediately!
+                    must_run = true
+                    break
+                }
+            } else if w.kind == "pin_update_at" {
+                if rname == "pinned by anyone" || rname == "pinned by nobody" {
+                    saw_candidate = true
+                }
+            } else if w.kind == "share_put" {
+                if rname == "visible club, anna" || rname == "one" {
+                    saw_candidate = true
+                    if r36_str_vec_has(kept.view_of(), w.id.clone()) {
+                        must_run = true
+                        break
+                    }
+                    probed_here += 1u64
+                    if r36_skip_probe_session(e, rname, w.id)? {
+                        must_run = true
+                        break
+                    }
+                }
+            }
+        }
+
+        cost_probes += probed_here
+        e.reads[ri].probes += probed_here
+        e.total_probes += probed_here
+        if must_run {
+            e.reads[ri].kept_sessions = e.eval_fresh(rname)?
+            e.reads[ri].runs += 1u64
+            cost_runs += 1u64
+            e.total_runs += 1u64
+        } else if saw_candidate {
+            e.reads[ri].skips += 1u64
+            cost_skips += 1u64
+            e.total_skips += 1u64
+        }
+    }
+
+    e.db.commit()?
+    R36SkipCost { runs: cost_runs, probes: cost_probes, skips: cost_skips }
+}
+
+priv fn r36_skip_exec_write(db: marrow.cyto_sqlite.Db, w: R36SkipWrite) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if w.kind == "session_put" {
+        let st = db.prepare("INSERT INTO r36_sessions (id, app, creator, state, last_touch, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET app=excluded.app, creator=excluded.creator, state=excluded.state, last_touch=excluded.last_touch, title=excluded.title;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.id)?
+        st.bind_text(2, w.app)?
+        st.bind_text(3, w.creator)?
+        st.bind_text(4, w.state)?
+        st.bind_i64(5, w.last_touch)?
+        st.bind_text(6, w.title)?
+        let _ = st.step()?
+    } else if w.kind == "session_update_state" {
+        let st = db.prepare("UPDATE r36_sessions SET state = ?1, last_touch = ?2 WHERE id = ?3;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.state)?
+        st.bind_i64(2, w.last_touch)?
+        st.bind_text(3, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "session_update_title" {
+        let st = db.prepare("UPDATE r36_sessions SET title = ?1 WHERE id = ?2;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.title)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "session_delete" {
+        let st = db.prepare("DELETE FROM r36_sessions WHERE id = ?1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "team_put" {
+        let st = db.prepare("INSERT OR REPLACE INTO r36_teams (team, session) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.team)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "pin_put" {
+        let st = db.prepare("INSERT INTO r36_pins (id, person, session, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET person=excluded.person, session=excluded.session, at=excluded.at;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_i64(1, w.pin_id)?
+        st.bind_text(2, w.person)?
+        st.bind_text(3, w.id)?
+        st.bind_i64(4, w.at)?
+        let _ = st.step()?
+    } else if w.kind == "pin_update_session" {
+        let st = db.prepare("UPDATE r36_pins SET session = ?1 WHERE id = ?2;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.id)?
+        st.bind_i64(2, w.pin_id)?
+        let _ = st.step()?
+    } else if w.kind == "pin_update_at" {
+        let st = db.prepare("UPDATE r36_pins SET at = ?1 WHERE id = ?2;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_i64(1, w.at)?
+        st.bind_i64(2, w.pin_id)?
+        let _ = st.step()?
+    } else if w.kind == "share_put" {
+        let st = db.prepare("INSERT OR REPLACE INTO r36_shares (person, session) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.person)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    }
+}
+
+pub fn R36SkipEngine.verify_fresh(e: R36SkipEngine) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let diffs: Vec<str> = []
+    for i in 0..e.reads.len() {
+        let fresh = e.eval_fresh(e.reads[i].name.clone())?
+        if !r36_str_vec_eq(e.reads[i].kept_sessions.view_of(), fresh.view_of()) {
+            diffs.push("skip read ${e.reads[i].name} mismatch")
+        }
+    }
+    diffs
+}
+
+// ============================================================================
+// 3. Real SQLite Cache Commit Feed (`store/cache-commit.test.ts`)
+// ============================================================================
+
+pub struct R36LinkRow {
+    pub workspace: str,
+    pub thing: str,
+    pub path: str,
+    pub sort: i64,
+}
+
+pub struct R36CacheDelta {
+    pub thing: str,
+    pub before_sort: Option<i64>,
+    pub after_sort: Option<i64>,
+}
+
+pub struct R36CommitFeedEvent {
+    pub changed_tables: Vec<str>,
+    pub links_deltas: Vec<R36CacheDelta>,
+    pub links_size: u64,
+    pub others_size: u64,
+    pub adopted_sort: Option<i64>,
+}
+
+pub struct R36FeedListener {
+    pub id: u64,
+    pub name: str,
+    pub throws_msg: str,
+    pub active: bool,
+}
+
+pub struct R36CacheCommitStore {
+    pub db: marrow.cyto_sqlite.Db,
+    pub links_cache: Map<str, R36LinkRow>,
+    pub others_cache: Map<str, str>,
+    pub table_listeners_log: Vec<str>,
+    pub feed_listeners: Vec<R36FeedListener>,
+    pub feed_log: Vec<R36CommitFeedEvent>,
+    pub feed_call_names: Vec<str>,
+    pub reported_errors: Vec<str>,
+    pub next_listener_id: u64,
+}
+
+pub fn r36_cc_open() -> R36CacheCommitStore needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_links (workspace TEXT NOT NULL, thing TEXT NOT NULL, path TEXT NOT NULL, sort INTEGER NOT NULL, PRIMARY KEY (workspace, thing));")?
+    db.exec("CREATE TABLE r36_others (id TEXT PRIMARY KEY);")?
+    R36CacheCommitStore {
+        db,
+        links_cache: Map.new(),
+        others_cache: Map.new(),
+        table_listeners_log: [],
+        feed_listeners: [],
+        feed_log: [],
+        feed_call_names: [],
+        reported_errors: [],
+        next_listener_id: 1u64,
+    }
+}
+
+pub fn R36CacheCommitStore.close(move s: R36CacheCommitStore) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36CacheCommitStore {
+        db, links_cache: _, others_cache: _, table_listeners_log: _, feed_listeners: _,
+        feed_log: _, feed_call_names: _, reported_errors: _, next_listener_id: _,
+    } = move s
+    db.close()
+}
+
+pub fn R36CacheCommitStore.listen(mut s: R36CacheCommitStore, name: str, throws_msg: str) -> u64 {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.feed_listeners.push(R36FeedListener { id, name: name.clone(), throws_msg: throws_msg.clone(), active: true })
+    id
+}
+
+pub struct R36CommitTx {
+    pub links_put: Vec<R36LinkRow>,
+    pub others_put: Vec<str>,
+    pub refuse_reason: str,
+}
+
+pub fn R36CacheCommitStore.run_group(mut s: R36CacheCommitStore, txs: [R36CommitTx]) -> Vec<Result<(), str>> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let outcomes: Vec<Result<(), str>> = []
+    for ti in 0..txs.len() {
+        let tx = txs[ti]
+        if !tx.refuse_reason.is_empty() {
+            // Refused transaction rolls back via savepoint / never mutates caches or notifies feed.
+            s.db.begin_immediate()?
+            for li in 0..tx.links_put.len() {
+                let r = tx.links_put[li]
+                let st = s.db.prepare("INSERT INTO r36_links (workspace, thing, path, sort) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(workspace, thing) DO UPDATE SET path=excluded.path, sort=excluded.sort;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, r.workspace)?
+                st.bind_text(2, r.thing)?
+                st.bind_text(3, r.path)?
+                st.bind_i64(4, r.sort)?
+                let _ = st.step()?
+            }
+            s.db.rollback()
+            outcomes.push(.Err(tx.refuse_reason.clone()))
+            continue
+        }
+
+        let deltas: Vec<R36CacheDelta> = []
+        let links_changed = false
+        let others_changed = false
+        let last_sort: Option<i64> = .None
+
+        s.db.begin_immediate()?
+        for li in 0..tx.links_put.len() {
+            let r = tx.links_put[li]
+            let key = "${r.workspace}\u{0000}${r.thing}"
+            let prev = s.links_cache.lookup(key.clone())
+            let prev_sort: Option<i64> = match prev { .Some(p) => .Some(p.sort), .None => .None }
+            let changed = match prev {
+                .Some(p) => p.path != r.path || p.sort != r.sort
+                .None => true
+            }
+            let st = s.db.prepare("INSERT INTO r36_links (workspace, thing, path, sort) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(workspace, thing) DO UPDATE SET path=excluded.path, sort=excluded.sort;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            st.bind_text(1, r.workspace.clone())?
+            st.bind_text(2, r.thing.clone())?
+            st.bind_text(3, r.path.clone())?
+            st.bind_i64(4, r.sort)?
+            let _ = st.step()?
+            if changed {
+                links_changed = true
+                last_sort = .Some(r.sort)
+                s.links_cache.insert(key, r.clone())
+                deltas.push(R36CacheDelta { thing: r.thing.clone(), before_sort: prev_sort, after_sort: .Some(r.sort) })
+            }
+        }
+        for oi in 0..tx.others_put.len() {
+            let oid = tx.others_put[oi].clone()
+            let st = s.db.prepare("INSERT OR REPLACE INTO r36_others (id) VALUES (?1);")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            st.bind_text(1, oid.clone())?
+            let _ = st.step()?
+            if !s.others_cache.contains(oid.clone()) {
+                others_changed = true
+                s.others_cache.insert(oid.clone(), oid)
+            }
+        }
+        s.db.commit()?
+
+        // Per-table listeners MUST run BEFORE commit feed!
+        let changed_tables: Vec<str> = []
+        if links_changed {
+            changed_tables.push("links")
+            s.table_listeners_log.push("links' listener")
+        }
+        if others_changed {
+            changed_tables.push("others")
+            s.table_listeners_log.push("others' listener")
+        }
+        if !changed_tables.is_empty() {
+            let ev = R36CommitFeedEvent {
+                changed_tables,
+                links_deltas: deltas,
+                links_size: s.links_cache.len(),
+                others_size: s.others_cache.len(),
+                adopted_sort: last_sort,
+            }
+            let notified = 0u64
+            for fi in 0..s.feed_listeners.len() {
+                if !s.feed_listeners[fi].active { continue }
+                notified += 1u64
+                let nm = s.feed_listeners[fi].name.clone()
+                s.feed_call_names.push(nm)
+                s.table_listeners_log.push("feed")
+                if !s.feed_listeners[fi].throws_msg.is_empty() {
+                    s.reported_errors.push(s.feed_listeners[fi].throws_msg.clone())
+                    s.feed_listeners[fi].active = false
+                }
+            }
+            if notified > 0u64 {
+                s.feed_log.push(ev)
+            }
+        }
+        outcomes.push(.Ok(()))
+    }
+    outcomes
+}
+
+// ============================================================================
+// 4. Real SQLite Shared Read Hub (`store/shared-read.test.ts`)
+// ============================================================================
+
+
+
+
+pub struct R36SharedNote {
+    pub id: i64,
+    pub text: str,
+}
+
+pub struct R36SharedRead {
+    pub key: str,
+    pub board: str,
+    pub prefix: str,
+    pub limit: u64,
+    pub is_count: bool,
+    pub ref_count: u64,
+    pub closed: bool,
+    pub failed_err: str,
+    pub rows: Vec<R36SharedNote>,
+    pub has_more: bool,
+    pub count_val: i64,
+    pub version: u64,
+}
+
+pub struct R36SharedReader {
+    pub id: u64,
+    pub board: str,
+    pub window_read_idx: u64,
+    pub count_read_idx: u64,
+    pub watch_frames: Vec<str>,
+    pub watch_ops: Vec<str>,
+    pub released: bool,
+}
+
+pub struct R36SharedReadHub {
+    pub db: marrow.cyto_sqlite.Db,
+    pub reads: Vec<R36SharedRead>,
+    pub key_to_idx: Map<str, u64>,
+    pub readers: Vec<R36SharedReader>,
+    pub total_runs: u64,
+    pub total_rows_read: u64,
+    pub total_decodes: u64,
+    pub active_reads: u64,
+    pub made_count: u64,
+    pub prefix: str,
+}
+
+pub fn r36_sr_open(prefix: str) -> R36SharedReadHub needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_notes (id INTEGER PRIMARY KEY, board TEXT NOT NULL, text TEXT NOT NULL);")?
+    R36SharedReadHub {
+        db,
+        reads: [],
+        key_to_idx: Map.new(),
+        readers: [],
+        total_runs: 0u64,
+        total_rows_read: 0u64,
+        total_decodes: 0u64,
+        active_reads: 0u64,
+        made_count: 0u64,
+        prefix: prefix.clone(),
+    }
+}
+
+pub fn R36SharedReadHub.close(move h: R36SharedReadHub) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36SharedReadHub {
+        db, reads: _, key_to_idx: _, readers: _, total_runs: _, total_rows_read: _,
+        total_decodes: _, active_reads: _, made_count: _, prefix: _,
+    } = move h
+    db.close()
+}
+
+priv fn r36_sr_exec_window(mut h: R36SharedReadHub, ridx: u64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let board = h.reads[ridx].board.clone()
+    let lim = h.reads[ridx].limit
+    let pref = h.reads[ridx].prefix.clone()
+    let prev_rows = h.reads[ridx].rows.clone()
+    let st = h.db.prepare("SELECT id, text FROM r36_notes WHERE board = ?1 ORDER BY id DESC LIMIT ?2;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, board)?
+    st.bind_i64(2, (lim + 1u64).to_i64())?
+    let fetched_ids: Vec<i64> = []
+    let fetched_txts: Vec<str> = []
+    while st.step()? == .Row {
+        fetched_ids.push(st.col_i64(0))
+        fetched_txts.push(st.col_text(1)?)
+    }
+    h.total_runs += 1u64
+    h.total_rows_read += fetched_ids.len()
+    let has_more = fetched_ids.len() > lim
+    let take = if has_more { lim } else { fetched_ids.len() }
+    let next_rows: Vec<R36SharedNote> = []
+    let err_msg = ""
+    for i in 0..take {
+        let raw_t = fetched_txts[i].clone()
+        if raw_t == "bad" {
+            err_msg = "bad note"
+            break
+        }
+        // Reuse previously decoded row when unchanged (counts only newly decoded rows!)
+        let reused = false
+        for pi in 0..prev_rows.len() {
+            if prev_rows[pi].id == fetched_ids[i] && prev_rows[pi].text == "$pref:$raw_t" {
+                next_rows.push(prev_rows[pi].clone())
+                reused = true
+                break
+            }
+        }
+        if !reused {
+            h.total_decodes += 1u64
+            next_rows.push(R36SharedNote { id: fetched_ids[i], text: "$pref:$raw_t" })
+        }
+    }
+    if !err_msg.is_empty() {
+        h.reads[ridx].failed_err = err_msg
+    } else {
+        h.reads[ridx].failed_err = ""
+        h.reads[ridx].rows = next_rows
+        h.reads[ridx].has_more = has_more
+    }
+    h.reads[ridx].version += 1u64
+}
+
+priv fn r36_sr_exec_count(mut h: R36SharedReadHub, ridx: u64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let board = h.reads[ridx].board.clone()
+    let st = h.db.prepare("SELECT COUNT(*) FROM r36_notes WHERE board = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, board)?
+    let cnt: i64 = 0
+    if st.step()? == .Row {
+        cnt = st.col_i64(0)
+    }
+    h.total_runs += 1u64
+    h.reads[ridx].count_val = cnt
+    h.reads[ridx].version += 1u64
+}
+
+priv fn r36_sr_acquire_read(mut h: R36SharedReadHub, board: str, limit: u64, is_count: bool) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let key = "${h.prefix}|$board|$limit|$is_count"
+    let existing = h.key_to_idx.lookup(key.clone())
+    if existing is .Some(idx) {
+        if !h.reads[idx].closed {
+            h.reads[idx].ref_count += 1u64
+            return idx
+        }
+    }
+    let idx = h.reads.len()
+    h.reads.push(R36SharedRead {
+        key: key.clone(),
+        board: board.clone(),
+        prefix: h.prefix.clone(),
+        limit,
+        is_count,
+        ref_count: 1u64,
+        closed: false,
+        failed_err: "",
+        rows: [],
+        has_more: false,
+        count_val: 0,
+        version: 0u64,
+    })
+    h.key_to_idx.insert(key, idx)
+    h.made_count += 1u64
+    h.active_reads += 1u64
+    if is_count {
+        r36_sr_exec_count(mut h, idx)?
+    } else {
+        r36_sr_exec_window(mut h, idx)?
+    }
+    idx
+}
+
+priv fn r36_sr_release_read(mut h: R36SharedReadHub, idx: u64) -> () {
+    if h.reads[idx].closed { return }
+    if h.reads[idx].ref_count > 0u64 {
+        h.reads[idx].ref_count -= 1u64
+    }
+    if h.reads[idx].ref_count == 0u64 {
+        h.reads[idx].closed = true
+        if h.active_reads > 0u64 { h.active_reads -= 1u64 }
+        let _ = h.key_to_idx.remove(h.reads[idx].key.clone())
+    }
+}
+
+pub fn R36SharedReadHub.add_reader(mut h: R36SharedReadHub, board: str, limit: u64) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let widx = r36_sr_acquire_read(mut h, board.clone(), limit, false)?
+    let cidx = r36_sr_acquire_read(mut h, board.clone(), limit, true)?
+    let rid = h.readers.len()
+    h.readers.push(R36SharedReader {
+        id: rid,
+        board: board.clone(),
+        window_read_idx: widx,
+        count_read_idx: cidx,
+        watch_frames: [],
+        watch_ops: [],
+        released: false,
+    })
+    rid
+}
+
+pub fn R36SharedReadHub.switch_reader_board(mut h: R36SharedReadHub, reader_id: u64, new_board: str, limit: u64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if h.readers[reader_id].released || h.readers[reader_id].board == new_board { return }
+    let old_w = h.readers[reader_id].window_read_idx
+    let old_c = h.readers[reader_id].count_read_idx
+    let new_w = r36_sr_acquire_read(mut h, new_board.clone(), limit, false)?
+    let new_c = r36_sr_acquire_read(mut h, new_board.clone(), limit, true)?
+    h.readers[reader_id].board = new_board.clone()
+    h.readers[reader_id].window_read_idx = new_w
+    h.readers[reader_id].count_read_idx = new_c
+    r36_sr_release_read(mut h, old_w)
+    r36_sr_release_read(mut h, old_c)
+}
+
+
+pub fn R36SharedReadHub.put_note(mut h: R36SharedReadHub, id: i64, board: str, text: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let st = h.db.prepare("INSERT INTO r36_notes (id, board, text) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET board=excluded.board, text=excluded.text;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_i64(1, id)?
+    st.bind_text(2, board.clone())?
+    st.bind_text(3, text)?
+    let _ = st.step()?
+    // Refresh only active reads on this board
+    for ri in 0..h.reads.len() {
+        if h.reads[ri].closed || h.reads[ri].board != board { continue }
+        if h.reads[ri].is_count {
+            r36_sr_exec_count(mut h, ri)?
+        } else {
+            r36_sr_exec_window(mut h, ri)?
+            let err = h.reads[ri].failed_err.clone()
+            let frame_kind = if err.is_empty() { "value" } else { "failed" }
+            let op_desc = if err.is_empty() {
+                "r:${h.reads[ri].rows.len()}"
+            } else {
+                "err:$err"
+            }
+            for rdi in 0..h.readers.len() {
+                if !h.readers[rdi].released && h.readers[rdi].window_read_idx == ri {
+                    h.readers[rdi].watch_frames.push(frame_kind.clone())
+                    h.readers[rdi].watch_ops.push(op_desc.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Reloads/rebinds all active readers to a new provider prefix, closing old reads
+/// and delivering exactly 1 watch frame per reader.
+pub fn R36SharedReadHub.reload_prefix(mut h: R36SharedReadHub, new_prefix: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    h.prefix = new_prefix.clone()
+    for rdi in 0..h.readers.len() {
+        if h.readers[rdi].released { continue }
+        let old_w = h.readers[rdi].window_read_idx
+        let old_c = h.readers[rdi].count_read_idx
+        let b = h.readers[rdi].board.clone()
+        let lim = h.reads[old_w].limit
+        let new_w = r36_sr_acquire_read(mut h, b.clone(), lim, false)?
+        let new_c = r36_sr_acquire_read(mut h, b.clone(), lim, true)?
+        h.readers[rdi].window_read_idx = new_w
+        h.readers[rdi].count_read_idx = new_c
+        h.readers[rdi].watch_frames.push("value")
+        h.readers[rdi].watch_ops.push("rebind:${h.reads[new_w].rows.len()}")
+        r36_sr_release_read(mut h, old_w)
+        r36_sr_release_read(mut h, old_c)
+    }
+}

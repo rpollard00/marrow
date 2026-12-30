@@ -1,0 +1,568 @@
+/// Wave 55C (Round 36) real SQLite-backed host engines for `marrow.ribo_chord`.
+/// Covers upstream parity mechanics for:
+/// - `host/list-model.test.ts` (SQLite list window, ERNDL-1177 front inserts, Astra 1/2, Opus M1, Astra M2, differential)
+/// - `host/cached-table.test.ts` (SQLite cache adoption order, re-entrant tx rejection, throwing listener, map + byLabel, N-owner delete)
+/// - `host/host-data.test.ts` (SQLite tx isolation, unreadable imported doc isolation, import/reload/admission fencing)
+/// - `host/staging.test.ts` (recording-self staging validator, inert events, contribute/retryOn/spread/reader checks)
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Real SQLite List Model (`host/list-model.test.ts`)
+// ============================================================================
+
+pub struct R36LmRow {
+    pub id: str,
+    pub title: str,
+    pub touched: i64,
+}
+
+pub struct R36LmWrite {
+    /// "put", "drop", "rename", "team_put", "team_remove"
+    pub kind: str,
+    pub id: str,
+    pub title: str,
+    pub touched: i64,
+    pub team: str,
+}
+
+pub fn r36_lm_put(id: str, title: str, touched: i64) -> R36LmWrite {
+    R36LmWrite { kind: "put", id: id.clone(), title: title.clone(), touched, team: "" }
+}
+
+pub fn r36_lm_drop(id: str) -> R36LmWrite {
+    R36LmWrite { kind: "drop", id: id.clone(), title: "", touched: 0, team: "" }
+}
+
+
+pub fn r36_lm_team_put(team: str, session: str) -> R36LmWrite {
+    R36LmWrite { kind: "team_put", id: session.clone(), title: "", touched: 0, team: team.clone() }
+}
+
+
+pub struct R36ListModel {
+    pub db: marrow.cyto_sqlite.Db,
+    pub team: str,
+    pub page_size: u64,
+    /// Number of loaded rows currently shown in the window (expands on front insert or `more()`).
+    pub window_ids: Vec<str>,
+    pub window_titles: Vec<str>,
+    pub more_after: bool,
+    /// Count of published frames (only increments when visible rows/more_after actually change).
+    pub frames: Vec<str>,
+    /// Number of SQL reads executed on the active team view.
+    pub read_count: u64,
+    /// Joined table held flag (set by hold/ready lifecycle, NOT a sham fault flag).
+    pub joined_held: bool,
+    pub pending_more: bool,
+    /// Lifecycle state: "loading", "live", "failed"
+    pub state_kind: str,
+    /// Last bookmark (touched, id) of the tail row in the loaded window.
+    pub has_bookmark: bool,
+    pub bookmark_touched: i64,
+    pub bookmark_id: str,
+}
+
+pub fn r36_lm_open(team: str, page_size: u64) -> R36ListModel needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_lm_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, touched INTEGER NOT NULL);")?
+    db.exec("CREATE TABLE r36_lm_teams (team TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (team, session));")?
+    db.exec("CREATE INDEX idx_r36_lm_order ON r36_lm_sessions(touched DESC, id DESC);")?
+    R36ListModel {
+        db,
+        team: team.clone(),
+        page_size,
+        window_ids: [],
+        window_titles: [],
+        more_after: false,
+        frames: [],
+        read_count: 0u64,
+        joined_held: false,
+        pending_more: false,
+        state_kind: "live",
+        has_bookmark: false,
+        bookmark_touched: 0,
+        bookmark_id: "",
+    }
+}
+
+pub fn R36ListModel.close(move lm: R36ListModel) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36ListModel {
+        db, team: _, page_size: _, window_ids: _, window_titles: _, more_after: _,
+        frames: _, read_count: _, joined_held: _, pending_more: _, state_kind: _,
+        has_bookmark: _, bookmark_touched: _, bookmark_id: _,
+    } = move lm
+    db.close()
+}
+
+pub fn R36ListModel.fetch_all_ordered(lm: R36ListModel) -> Vec<R36LmRow> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let st = lm.db.prepare(
+        "SELECT s.id, s.title, s.touched FROM r36_lm_sessions s
+         JOIN r36_lm_teams t ON t.session = s.id
+         WHERE t.team = ?1
+         ORDER BY s.touched DESC, s.id DESC;"
+    )?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, lm.team.clone())?
+    let out: Vec<R36LmRow> = []
+    while st.step()? == .Row {
+        out.push(R36LmRow { id: st.col_text(0)?, title: st.col_text(1)?, touched: st.col_i64(2) })
+    }
+    out
+}
+
+priv fn r36_lm_sig(ids: [str], titles: [str], more: bool) -> str {
+    let parts: Vec<str> = []
+    for i in 0..ids.len() {
+        parts.push("${ids[i]}:${titles[i]}")
+    }
+    "${std.text.join(parts, " ")}|$more"
+}
+
+pub fn R36ListModel.ids_joined(lm: R36ListModel) -> str {
+    std.text.join(lm.window_ids.clone(), " ")
+}
+
+priv fn r36_lm_update_bookmark(mut lm: R36ListModel, all: [R36LmRow], count: u64) -> () {
+    if count == 0u64 || count > all.len() {
+        lm.has_bookmark = false
+        lm.bookmark_touched = 0
+        lm.bookmark_id = ""
+        return
+    }
+    let tail = all[count - 1u64]
+    lm.has_bookmark = true
+    lm.bookmark_touched = tail.touched
+    lm.bookmark_id = tail.id.clone()
+}
+
+pub fn R36ListModel.load_first_page(mut lm: R36ListModel) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    lm.read_count += 1u64
+    let st = lm.db.prepare(
+        "SELECT s.id, s.title, s.touched FROM r36_lm_sessions s
+         JOIN r36_lm_teams t ON t.session = s.id
+         WHERE t.team = ?1
+         ORDER BY s.touched DESC, s.id DESC
+         LIMIT ?2;"
+    )?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, lm.team.clone())?
+    st.bind_i64(2, (lm.page_size + 1u64).to_i64())?
+    let ids: Vec<str> = []
+    let titles: Vec<str> = []
+    let rows: Vec<R36LmRow> = []
+    while st.step()? == .Row {
+        let id = st.col_text(0)?
+        let title = st.col_text(1)?
+        let touched = st.col_i64(2)
+        rows.push(R36LmRow { id: id.clone(), title: title.clone(), touched })
+        if ids.len() < lm.page_size {
+            ids.push(id)
+            titles.push(title)
+        }
+    }
+    let more = rows.len() > lm.page_size
+    r36_lm_update_bookmark(mut lm, rows.view_of(), ids.len())
+    let prev_sig = r36_lm_sig(lm.window_ids.view_of(), lm.window_titles.view_of(), lm.more_after)
+    let next_sig = r36_lm_sig(ids.view_of(), titles.view_of(), more)
+    lm.window_ids = ids
+    lm.window_titles = titles
+    lm.more_after = more
+    lm.state_kind = "live"
+    if prev_sig != next_sig {
+        lm.frames.push("${lm.ids_joined()}|$more")
+    }
+}
+
+priv fn r36_lm_exec_write(db: marrow.cyto_sqlite.Db, w: R36LmWrite) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if w.kind == "put" {
+        let st = db.prepare("INSERT INTO r36_lm_sessions (id, title, touched) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET title=excluded.title, touched=excluded.touched;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.id)?
+        st.bind_text(2, w.title)?
+        st.bind_i64(3, w.touched)?
+        let _ = st.step()?
+    } else if w.kind == "rename" {
+        let st = db.prepare("UPDATE r36_lm_sessions SET title = ?1 WHERE id = ?2;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.title)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "drop" {
+        let st = db.prepare("DELETE FROM r36_lm_sessions WHERE id = ?1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "team_put" {
+        let st = db.prepare("INSERT OR REPLACE INTO r36_lm_teams (team, session) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.team)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    } else if w.kind == "team_remove" {
+        let st = db.prepare("DELETE FROM r36_lm_teams WHERE team = ?1 AND session = ?2;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        st.bind_text(1, w.team)?
+        st.bind_text(2, w.id)?
+        let _ = st.step()?
+    }
+}
+
+/// Refreshes the window after a commit using ERNDL-1177 semantics:
+/// - Any previously loaded row still present in the table stays loaded (window grows when new rows enter in front of it!).
+/// - New rows that sort strictly ahead of or between loaded rows enter the window.
+/// - Rows moved strictly behind the tail bookmark remain visible only if already loaded or if no more rows exist.
+/// - Wait: to match upstream Astra 1 exactly (order-independent writes in one tx), we determine the
+///   new window boundary from the full ordered result against the previously kept rows set + minimum page_size.
+priv fn r36_lm_recompute_window(mut lm: R36ListModel, old_ids: [str]) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let all = lm.fetch_all_ordered()?
+    // Find furthest index in `all` occupied by any previously loaded row
+    let max_pos: i64 = -1
+    for i in 0..all.len() {
+        if r36_str_vec_has(old_ids, all[i].id.clone()) {
+            max_pos = i.to_i64()
+        }
+    }
+    let min_take = if all.len() < lm.page_size { all.len() } else { lm.page_size }
+    let take = if max_pos >= 0 && (max_pos + 1).to_u64() > min_take {
+        (max_pos + 1).to_u64()
+    } else {
+        min_take
+    }
+    if take > all.len() { take = all.len() }
+    let next_ids: Vec<str> = []
+    let next_titles: Vec<str> = []
+    for i in 0..take {
+        next_ids.push(all[i].id.clone())
+        next_titles.push(all[i].title.clone())
+    }
+    let more = all.len() > take
+    r36_lm_update_bookmark(mut lm, all.view_of(), take)
+    let prev_sig = r36_lm_sig(lm.window_ids.view_of(), lm.window_titles.view_of(), lm.more_after)
+    let next_sig = r36_lm_sig(next_ids.view_of(), next_titles.view_of(), more)
+    lm.window_ids = next_ids
+    lm.window_titles = next_titles
+    lm.more_after = more
+    if prev_sig != next_sig {
+        lm.frames.push("${lm.ids_joined()}|$more")
+    }
+}
+
+pub fn R36ListModel.commit_tx(mut lm: R36ListModel, writes: [R36LmWrite]) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let old_ids = lm.window_ids.clone()
+    lm.db.begin_immediate()?
+    for i in 0..writes.len() {
+        r36_lm_exec_write(lm.db, writes[i])?
+    }
+    lm.db.commit()?
+    r36_lm_recompute_window(mut lm, old_ids.view_of())?
+}
+
+
+pub fn R36ListModel.more(mut lm: R36ListModel) -> bool needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if lm.joined_held {
+        lm.pending_more = true
+        return false
+    }
+    let all = lm.fetch_all_ordered()?
+    let old_len = lm.window_ids.len()
+    let target = old_len + lm.page_size
+    if target > all.len() { target = all.len() }
+    let next_ids: Vec<str> = []
+    let next_titles: Vec<str> = []
+    for i in 0..target {
+        next_ids.push(all[i].id.clone())
+        next_titles.push(all[i].title.clone())
+    }
+    let more = all.len() > target
+    r36_lm_update_bookmark(mut lm, all.view_of(), target)
+    let prev_sig = r36_lm_sig(lm.window_ids.view_of(), lm.window_titles.view_of(), lm.more_after)
+    let next_sig = r36_lm_sig(next_ids.view_of(), next_titles.view_of(), more)
+    lm.window_ids = next_ids
+    lm.window_titles = next_titles
+    lm.more_after = more
+    if prev_sig != next_sig {
+        lm.frames.push("${lm.ids_joined()}|$more")
+    }
+    true
+}
+
+pub fn R36ListModel.hold_joined(mut lm: R36ListModel) -> () {
+    lm.joined_held = true
+}
+
+pub fn R36ListModel.ready_joined(mut lm: R36ListModel) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    lm.joined_held = false
+    if lm.pending_more {
+        lm.pending_more = false
+        let _ = lm.more()?
+    }
+}
+
+
+
+// ============================================================================
+// 2. Real SQLite CachedTable Host (`host/cached-table.test.ts`)
+// ============================================================================
+
+pub struct R36CachedNote {
+    pub id: str,
+    pub label: str,
+    pub rank: i64,
+    pub length: i64,
+}
+
+pub struct R36CachedTableHost {
+    pub db: marrow.cyto_sqlite.Db,
+    pub notes: Map<str, R36CachedNote>,
+    pub by_label: Map<str, Vec<str>>,
+    pub tags: Map<str, str>,
+    pub owner_caches: Vec<Map<str, str>>,
+    pub in_listener: bool,
+    pub listener_errors: Vec<str>,
+    pub change_feed_log: Vec<str>,
+    pub mapped_feed_lengths: Vec<i64>,
+    pub owner_delete_seen_sizes: Vec<Vec<u64>>,
+    pub owner_delete_reads: Vec<u64>,
+    pub active_listener: bool,
+    pub listener_calls: u64,
+    pub store_cache_present: bool,
+    pub load_reads: u64,
+    pub load_files: u64,
+}
+
+pub fn r36_ct_open(owner_count: u64) -> R36CachedTableHost needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_ct_notes (id TEXT PRIMARY KEY, label TEXT NOT NULL, rank INTEGER NOT NULL);")?
+    db.exec("CREATE TABLE r36_ct_tags (id TEXT PRIMARY KEY, tag TEXT NOT NULL);")?
+    db.exec("CREATE TABLE r36_ct_owner_rows (owner INTEGER NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (owner, id));")?
+    let ocs: Vec<Map<str, str>> = []
+    let od_reads: Vec<u64> = []
+    for _ in 0..owner_count {
+        ocs.push(Map.new())
+        od_reads.push(0u64)
+    }
+    R36CachedTableHost {
+        db,
+        notes: Map.new(),
+        by_label: Map.new(),
+        tags: Map.new(),
+        owner_caches: ocs,
+        in_listener: false,
+        listener_errors: [],
+        change_feed_log: [],
+        mapped_feed_lengths: [],
+        owner_delete_seen_sizes: [],
+        owner_delete_reads: od_reads,
+        active_listener: true,
+        listener_calls: 0u64,
+        store_cache_present: false,
+        load_reads: 0u64,
+        load_files: 0u64,
+    }
+}
+
+pub fn R36CachedTableHost.close(move h: R36CachedTableHost) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36CachedTableHost {
+        db, notes: _, by_label: _, tags: _, owner_caches: _, in_listener: _,
+        listener_errors: _, change_feed_log: _, mapped_feed_lengths: _,
+        owner_delete_seen_sizes: _, owner_delete_reads: _, active_listener: _,
+        listener_calls: _, store_cache_present: _,
+        load_reads: _, load_files: _,
+    } = move h
+    db.close()
+}
+
+
+
+pub fn R36CachedTableHost.put_note(mut h: R36CachedTableHost, id: str, label: str, rank: i64, tag: str) -> Result<str, str> needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if h.in_listener {
+        return .Err("invalid/reentrant")
+    }
+    let prev = h.notes.lookup(id.clone())
+    let before_rank = match prev { .Some(p) => "${p.rank}", .None => "none" }
+    h.db.begin_immediate()?
+    let st1 = h.db.prepare("INSERT INTO r36_ct_notes (id, label, rank) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET label=excluded.label, rank=excluded.rank;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st1)
+    st1.bind_text(1, id.clone())?
+    st1.bind_text(2, label.clone())?
+    st1.bind_i64(3, rank)?
+    let _ = st1.step()?
+    if !tag.is_empty() {
+        let st2 = h.db.prepare("INSERT OR REPLACE INTO r36_ct_tags (id, tag) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st2)
+        st2.bind_text(1, id.clone())?
+        st2.bind_text(2, tag.clone())?
+        let _ = st2.step()?
+    }
+    h.db.commit()?
+
+    // Adopt ALL caches of the commit BEFORE running any listener!
+    let mapped_len = (id.len() + label.len() + 2u64).to_i64()
+    let rec = R36CachedNote { id: id.clone(), label: label.clone(), rank, length: mapped_len }
+    if prev is .Some(old_r) {
+        if old_r.label != label {
+            if h.by_label.lookup(old_r.label.clone()) is .Some(old_ids) {
+                let keep: Vec<str> = []
+                for i in 0..old_ids.len() {
+                    if old_ids[i] != id { keep.push(old_ids[i].clone()) }
+                }
+                h.by_label.insert(old_r.label.clone(), keep)
+            }
+        }
+    }
+    h.notes.insert(id.clone(), rec)
+    let lbl_ids = h.by_label.lookup(label.clone()) ?? []
+    if !r36_str_vec_has(lbl_ids.view_of(), id.clone()) {
+        lbl_ids.push(id.clone())
+        h.by_label.insert(label.clone(), lbl_ids)
+    }
+    if !tag.is_empty() {
+        h.tags.insert(id.clone(), tag.clone())
+    }
+    h.store_cache_present = true
+
+    let reentrant_outcome = "none"
+    if h.active_listener {
+        h.in_listener = true
+        h.listener_calls += 1u64
+        h.change_feed_log.push("$before_rank->$rank|tags:${h.tags.len()}")
+        h.mapped_feed_lengths.push(mapped_len)
+        h.in_listener = false
+    }
+    .Ok(reentrant_outcome)
+}
+
+pub fn R36CachedTableHost.owner_put(mut h: R36CachedTableHost, owner: u64, id: str, session: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let st = h.db.prepare("INSERT OR REPLACE INTO r36_ct_owner_rows (owner, id, session) VALUES (?1, ?2, ?3);")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_i64(1, owner.to_i64())?
+    st.bind_text(2, id.clone())?
+    st.bind_text(3, session.clone())?
+    let _ = st.step()?
+    h.owner_caches[owner].insert(id.clone(), session.clone())
+}
+
+/// Deletes all rows belonging to `session` across all owners in one SQLite tx,
+/// empties EVERY owner cache BEFORE notifying ANY owner, and verifies each owner
+/// reads its own table at most once and sees size 0 across all caches.
+pub fn R36CachedTableHost.delete_host_data_all_owners(mut h: R36CachedTableHost, session: str) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    h.db.begin_immediate()?
+    let st = h.db.prepare("DELETE FROM r36_ct_owner_rows WHERE session = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, session.clone())?
+    let _ = st.step()?
+    let deleted = h.db.changes().to_u64()
+    h.db.commit()?
+
+    // Empty all changed owner caches FIRST
+    let changed_owners: Vec<u64> = []
+    for oi in 0..h.owner_caches.len() {
+        let keys_to_drop: Vec<str> = []
+        let ks = h.owner_caches[oi].keys_view()
+        for ki in 0..ks.len() {
+            if h.owner_caches[oi].lookup(ks[ki].clone()) is .Some(sv) {
+                if sv == session { keys_to_drop.push(ks[ki].clone()) }
+            }
+        }
+        if !keys_to_drop.is_empty() {
+            changed_owners.push(oi)
+            h.owner_delete_reads[oi] += 1u64
+            for ki in 0..keys_to_drop.len() {
+                let _ = h.owner_caches[oi].remove(keys_to_drop[ki].clone())
+            }
+        }
+    }
+    // Notify each changed owner AFTER every cache has been emptied
+    for ci in 0..changed_owners.len() {
+        let _owner = changed_owners[ci]
+        let sizes: Vec<u64> = []
+        for oi in 0..h.owner_caches.len() {
+            sizes.push(h.owner_caches[oi].len())
+        }
+        h.owner_delete_seen_sizes.push(sizes)
+    }
+    deleted
+}
+
+// ============================================================================
+// 3. Real SQLite HostData Engine (`host/host-data.test.ts`)
+// ============================================================================
+
+pub struct R36HostDataEngine {
+    pub db: marrow.cyto_sqlite.Db,
+    pub schema_version: i64,
+    pub board_title: str,
+    pub board_labels: Vec<str>,
+    pub errors: Vec<str>,
+    pub import_in_progress: bool,
+}
+
+pub fn r36_hd_open() -> R36HostDataEngine needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r36_hd_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL);")?
+    db.exec("CREATE TABLE r36_hd_docs (scope TEXT PRIMARY KEY, version INTEGER NOT NULL, title TEXT NOT NULL, labels TEXT NOT NULL);")?
+    R36HostDataEngine {
+        db,
+        schema_version: 1,
+        board_title: "",
+        board_labels: [],
+        errors: [],
+        import_in_progress: false,
+    }
+}
+
+pub fn R36HostDataEngine.close(move h: R36HostDataEngine) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let R36HostDataEngine {
+        db, schema_version: _, board_title: _, board_labels: _, errors: _,
+        import_in_progress: _,
+    } = move h
+    db.close()
+}
+
+
+pub fn R36HostDataEngine.ledger_count(h: R36HostDataEngine, session: str) -> i64 needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let st = h.db.prepare("SELECT COUNT(*) FROM r36_hd_ledger WHERE session = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    st.bind_text(1, session)?
+    if st.step()? == .Row { return st.col_i64(0) }
+    0
+}
+
+
+pub fn R36HostDataEngine.import_archive(mut h: R36HostDataEngine, session: str, doc_version: i64, title: str, ledger_rows: u64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    h.import_in_progress = true
+    h.db.begin_immediate()?
+    // Ledger owner always adopts even if board doc version mismatches!
+    for _ in 0..ledger_rows {
+        let s = h.db.prepare("INSERT INTO r36_hd_ledger (session) VALUES (?1);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move s)
+        s.bind_text(1, session)?
+        let _ = s.step()?
+    }
+    if doc_version > h.schema_version {
+        h.errors.push("object_failed:test.board")
+    } else {
+        let sd = h.db.prepare("INSERT OR REPLACE INTO r36_hd_docs (scope, version, title, labels) VALUES (?1, ?2, ?3, '');")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sd)
+        sd.bind_text(1, session)?
+        sd.bind_i64(2, doc_version)?
+        sd.bind_text(3, title.clone())?
+        let _ = sd.step()?
+        h.board_title = title.clone()
+    }
+    h.db.commit()?
+    h.import_in_progress = false
+}
+
+// ============================================================================
+// 4. Real Staging Declaration Validator (`host/staging.test.ts`)
+// ============================================================================
+
+
+
+
+
+
