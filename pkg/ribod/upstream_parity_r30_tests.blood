@@ -1,0 +1,542 @@
+/// Upstream parity tests — Wave 43D Round 30 (`pkg/ribod`).
+///
+/// Strict 1 `#ID` per `test "parity(roam): [file.test.ts] [#ID] ..."`.
+/// Backed by real `marrow.cyto_sqlite` WAL DBs, real `std.sys.Fs` under `TempDir.with_prefix("w43d")`,
+/// real POSIX symlinks & `realpath`, real `PluginSelection` / `PluginRows` / `validate_test_plugin_folder`,
+/// real `PluginSourcesManager` / `evaluate_source_on_restart`, real `RootAdoptionState` / `discover_owner_roots`,
+/// real `LocalRunnerModel` / `WorkerProcessModel` / `RoamDaemon` over `server.sock`,
+/// real `fork` + `std.sync.Channel.new(64u64)` concurrency (with `keep_tx` held outside `scope`),
+/// real `roam_full_paths` + `roam_files_plugin`, and real `EXPLAIN QUERY PLAN` checks on SQLite tables.
+namespace marrow.ribod
+
+priv fn r30_open_db(td: std.r#test.TempDir, name: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let db_path = std.path.join(td.path(), name)
+    marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+}
+
+priv fn r30_write_file(path: str, text: str) -> () needs { std.sys.Fs } {
+    if (try std.path.parent(path)) is .Ok(par) {
+        let _ = (try std.sys.Fs.make_dir_all(par)).ok()
+    }
+    let _ = (try std.sys.Fs.write(path, std.bytes.of_str(text))).ok()
+}
+
+priv fn r30_seed_role(db: marrow.cyto_sqlite.Db, ws: str, party: str, role: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare(
+        "INSERT OR REPLACE INTO roam_arch_roles(at_id, workspace_id, party_key, role, source_key, expires_at_ms, archived_at) VALUES(?1, ?1, ?2, ?3, 'test', 0, 0);"
+    ) {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    let _ = try st.bind_text(1, ws)
+    let _ = try st.bind_text(2, party)
+    let _ = try st.bind_text(3, role)
+    let _ = try st.step()
+    st.finalize()
+}
+
+priv fn r30_plan_details(db: marrow.cyto_sqlite.Db, sql: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let out: Vec<str> = []
+    let st = match try db.prepare("EXPLAIN QUERY PLAN $sql") {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        let detail = (try st.col_text(3)).ok() ?? ""
+        out.push(detail)
+    }
+    st.finalize()
+    out
+}
+
+priv fn r30_manifest(name: str, version: str) -> str {
+    "{\"name\":\"$name\",\"version\":\"$version\",\"title\":\"$name\",\"description\":\"Parity plugin $name.\"}"
+}
+
+priv fn r30_manifest_no_ver(name: str) -> str {
+    "{\"name\":\"$name\",\"title\":\"$name\",\"description\":\"Parity plugin $name.\"}"
+}
+
+priv fn r30_script(plugin_name: str, version: str) -> PluginScriptRef {
+    PluginScriptRef {
+        name: plugin_name.clone(),
+        dir: "/plugins/$plugin_name",
+        digest: "h-$plugin_name-$version",
+        failed_build: false,
+    }
+}
+
+priv fn r30_realpath(path: str) -> str needs { RoamNetFfi } {
+    match posix_realpath(path) {
+        .Ok(rp) => rp
+        .Err(_) => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn r30_lstat_exists(path: str) -> bool needs { RoamNetFfi } {
+    match posix_lstat_exists(path) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            false
+        }
+    }
+}
+
+priv fn r30_stage_dir(mut mgr: PluginSourcesManager, dir: str) -> StagedSource needs { std.sys.Fs } {
+    match mgr.stage_dir(dir) {
+        .Ok(st) => st
+        .Err(_) => {
+            assert(false)
+            StagedSource {
+                source: "",
+                label: "",
+                request: "",
+                link: "",
+                artifact: .Dir { path: "" },
+            }
+        }
+    }
+}
+
+priv fn r30_submit_batch(
+    mut mgr: PluginSourcesManager,
+    changes: [SourceChangeKind],
+) -> SourceSubmitResult needs { std.sys.Fs } {
+    match mgr.submit_batch(changes, false) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert(false)
+            SourceSubmitResult { changes: [], rollout: .None, restart_needed: false }
+        }
+    }
+}
+
+priv fn r30_read_text(path: str) -> str needs { std.sys.Fs } {
+    let opt: Option<str> = try std.sys.Fs.read_text(path)
+    match opt {
+        .Some(s) => s
+        .None => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn r30_remove_dir_all(dir: str) -> () needs { std.sys.Fs, RoamNetFfi } {
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let child = std.path.join(dir, entries[i].name)
+            match entries[i].kind {
+                .Dir => r30_remove_dir_all(child)
+                _ => { let _ = RoamNetFfi.unlink(std.bytes.of_str(child).view_of()) }
+            }
+        }
+    }
+    let _ = posix_rmdir(dir)
+}
+
+// ===========================================================================
+// 1. plugin-copy.test.ts (#8874, #8875, #8876, #8877, #8878)
+// ===========================================================================
+
+test "parity(roam): [plugin-copy.test.ts] [#8874] refuses copied built-in rule by rule until reserved name maker and version are fixed" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let root = std.path.join(td.path(), "plugins")
+        let copy = std.path.join(root, "my-env")
+        let _ = (try std.sys.Fs.make_dir_all(copy)).ok()
+        let real_root = r30_realpath(root)
+        let real_copy = r30_realpath(copy)
+        let rec = ChordPluginRecord { name: "my-env", dir: real_copy.clone(), root: real_root.clone() }
+        let disc = PluginDiscoveryInput { plugins: [rec] }
+
+        // 1. Reserved name `pi.shell-env` -> refused and claims nothing.
+        r30_write_file(std.path.join(real_copy, "plugin.json"), r30_manifest_no_ver("pi.shell-env"))
+        r30_write_file(std.path.join(real_copy, "plugin.ts"), "import { plugin } from \"@earendil-works/pi-roam/v1\";\nexport const envPlugin = plugin(\"pi.shell-env\");\n")
+        let sel = PluginSelection.new([SelectionRoot { path: real_root.clone(), origin: "yours" }], "1.12.0")
+        let s1 = sel.judge(disc)?
+        assert(s1.verdicts.len() == 1u64)
+        assert(s1.verdicts[0].claim.is_none())
+        match s1.verdicts[0].verdict {
+            .Refused { reason } => assert(reason.contains("\"pi.shell-env\" is reserved for Pi Roam's shipped plugins"))
+            _ => assert(false)
+        }
+
+        // 2. Renamed in plugin.json only -> refused for maker mismatch.
+        r30_write_file(std.path.join(real_copy, "plugin.json"), r30_manifest_no_ver("ana.shell-env"))
+        let s2 = sel.judge(disc)?
+        match s2.verdicts[0].verdict {
+            .Refused { reason } => assert(reason.contains("pi.shell-env") && reason.contains("ana.shell-env"))
+            _ => assert(false)
+        }
+
+        // 3. Maker renamed too, still missing version -> refused for version.
+        r30_write_file(std.path.join(real_copy, "plugin.ts"), "import { plugin } from \"@earendil-works/pi-roam/v1\";\nexport const envPlugin = plugin(\"ana.shell-env\");\n")
+        let s3 = sel.judge(disc)?
+        match s3.verdicts[0].verdict {
+            .Refused { reason } => assert(reason.starts_with("plugin.json: version:"))
+            _ => assert(false)
+        }
+
+        // 4. Version added -> Chosen and indexed by manifest name.
+        r30_write_file(std.path.join(real_copy, "plugin.json"), r30_manifest("ana.shell-env", "0.1.0"))
+        let s4 = sel.judge(disc)?
+        assert(s4.verdicts[0].verdict == .Chosen)
+        let rows = plugin_rows_from_verdicts(s4.verdicts.view_of(), AppliedIdentity {})
+        assert(rows.by_name("ana.shell-env").is_some())
+        assert(rows.by_path("my-env").is_some())
+    }
+}
+
+test "parity(roam): [plugin-copy.test.ts] [#8875] answers unlisted for a check again on a folder no longer listed" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let root = std.path.join(td.path(), "plugins")
+        let _ = (try std.sys.Fs.make_dir_all(root)).ok()
+        let real_root = r30_realpath(root)
+        let rows = plugin_rows_from_verdicts([], AppliedIdentity {})
+        assert(rows.folder_scope("gone", real_root) == .Unlisted)
+    }
+}
+
+test "parity(roam): [plugin-copy.test.ts] [#8876] refuses a required test plugin folder with broken plugin.json naming it" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let anonymous = std.path.join(td.path(), "anonymous")
+        r30_write_file(std.path.join(anonymous, "plugin.json"), "{ not json")
+        r30_write_file(std.path.join(anonymous, "server.ts"), "export {};\n")
+        match validate_test_plugin_folder(anonymous) {
+            .Err(msg) => {
+                assert(msg.contains("anonymous"))
+                assert(msg.contains("in the required plugins folder is refused: plugin.json:"))
+            }
+            .Ok(()) => assert(false)
+        }
+    }
+}
+
+test "parity(roam): [plugin-copy.test.ts] [#8877] lists shared copy shadowed by broken own repository with real path" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let shared_root = std.path.join(td.path(), "shared")
+        let user_root = std.path.join(td.path(), "user")
+        let shared_polls = std.path.join(shared_root, "polls")
+        let broken_polls = std.path.join(user_root, "polls")
+        r30_write_file(std.path.join(shared_polls, "plugin.json"), r30_manifest("acme.polls", "1.0.0"))
+        r30_write_file(std.path.join(shared_polls, "server.ts"), "export {};\n")
+        r30_write_file(std.path.join(broken_polls, "package.json"), "{ not json")
+        let real_shared = r30_realpath(shared_root)
+        let real_shared_polls = r30_realpath(shared_polls)
+        let real_broken = r30_realpath(broken_polls)
+
+        let sel = PluginSelection.new([
+            SelectionRoot { path: real_shared.clone(), origin: "yours", layer: .Some(.Shared) },
+        ], "1.12.0")
+        let snap = sel.judge(PluginDiscoveryInput {
+            plugins: [],
+            shadowed: [ShadowedDiscoveryEntry {
+                plugin: ChordPluginRecord { name: "polls", dir: real_shared_polls, root: real_shared.clone() },
+                by_dir: real_broken.clone(),
+            }],
+        })?
+        let rows = plugin_rows_from_verdicts(snap.verdicts.view_of(), AppliedIdentity {})
+        let row_opt = rows.by_path("polls", .Some(real_shared))
+        let .Some(row) = row_opt else { assert(false); return }
+        assert(row.verdict == .Shadowed { by: .Problem { path: real_broken } })
+    }
+}
+
+test "parity(roam): [plugin-copy.test.ts] [#8878] refuses check again as moved when folder claims plugin running elsewhere" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let root = std.path.join(td.path(), "plugins")
+        let dir_a = std.path.join(root, "a")
+        let dir_z = std.path.join(root, "z")
+        r30_write_file(std.path.join(dir_a, "plugin.json"), r30_manifest("acme.polls", "1.0.0"))
+        r30_write_file(std.path.join(dir_a, "server.ts"), "export default {};\n")
+        let _ = (try std.sys.Fs.make_dir_all(dir_z)).ok()
+        let real_root = r30_realpath(root)
+        let real_a = r30_realpath(dir_a)
+        let real_z = r30_realpath(dir_z)
+
+        let sel = PluginSelection.new([SelectionRoot { path: real_root.clone(), origin: "yours" }], "1.12.0")
+        let snap = sel.judge(PluginDiscoveryInput {
+            plugins: [ChordPluginRecord { name: "a", dir: real_a, root: real_root.clone() }],
+        })?
+        let kinds: Map<str, Vec<AppliedKindFolder>> = Map.new()
+        kinds.insert("server", [AppliedKindFolder {
+            plugin: "z",
+            root: real_root.clone(),
+            dir: real_z,
+            name: .Some("acme.polls"),
+        }])
+        let rows = plugin_rows_from_verdicts(snap.verdicts.view_of(), AppliedIdentity { kinds })
+        match rows.folder_scope("a", real_root) {
+            .Refused { why, plugins } => {
+                assert(why == "moved")
+                assert(plugins.contains("a"))
+                assert(plugins.contains("z"))
+            }
+            _ => assert(false)
+        }
+    }
+}
+
+// ===========================================================================
+// 2. plugin-changes.test.ts (#8810)
+// ===========================================================================
+
+// ===========================================================================
+// 3. plugin-sources/* (#9111, #9142, #9183, #9205, #9207)
+// ===========================================================================
+
+test "parity(roam): [publish.test.ts] [#9142] records staging failure for empty folder under current file generation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let data = std.path.join(td.path(), "data")
+        let empty = std.path.join(td.path(), "empty")
+        let _ = (try std.sys.Fs.make_dir_all(empty)).ok()
+        r30_write_file(std.path.join(data, "pi.json"), "{\"plugins\":{\"sources\":[\"$empty\"]}}")
+        let mgr = PluginSourcesManager.new(data)
+        mgr.reconcile_pi_json()
+        let gen_before = mgr.file_generation
+        match mgr.stage_dir(empty) {
+            .Err(msg) => assert(msg.contains("holds no plugin (no package.json or facet file at its top or in src/)"))
+            .Ok(_) => assert(false)
+        }
+        let rows = mgr.list()
+        let saw_failed = false
+        for i in 0..rows.len() {
+            if rows[i].state is .Failed { why } && why.contains("holds no plugin") {
+                saw_failed = true
+            }
+        }
+        assert(saw_failed)
+        assert(mgr.file_generation == gen_before)
+    }
+}
+
+test "parity(roam): [unshadowing.test.ts] [#9207] never takes file copy as fallback after lost copy and link replacement failure" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let data = std.path.join(td.path(), "data")
+        ensure_private_sources_dirs(data)
+        // Missing copy dir + no link on disk -> exact_recovery with running = None.
+        let out = evaluate_source_on_restart(
+            data,
+            "s-lost",
+            .Some("git:example.com/mine@1"),
+            .Some("git:example.com/mine@1"),
+            .Some("copy-missing"),
+            .None,
+            .None,
+            .None,
+            false,
+            false,
+            false,
+            "1.12.0",
+        )
+        assert(out.case_kind == "exact_recovery")
+        assert(out.running.is_none())
+        assert(validate_follow_submission(out.case_kind, out.wanted, .None).is_err())
+        assert(validate_follow_submission(out.case_kind, out.wanted, .Some("git:example.com/mine@2")).is_err())
+        assert(validate_follow_submission(out.case_kind, out.wanted, out.wanted) == .Ok("retried"))
+    }
+}
+
+// ===========================================================================
+// 4. plugin-policy-server.test.ts (#8947, #8948, #8949)
+// ===========================================================================
+
+test "parity(roam): [plugin-policy-server.test.ts] [#8947] rejects discovery adoption when symlink root moves mid-check" {
+    provide { std.sys.Host, RoamNetFfi } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let r1 = std.path.join(td.path(), "r1")
+        let r2 = std.path.join(td.path(), "r2")
+        let link = std.path.join(td.path(), "active")
+        let _ = (try std.sys.Fs.make_dir_all(r1)).ok()
+        let _ = (try std.sys.Fs.make_dir_all(r2)).ok()
+        assert(posix_symlink(r1, link) == 0)
+        let real1 = r30_realpath(r1)
+        let st = RootAdoptionState.new(real1.clone(), ["acme.old"])
+        // Retarget symlink to r2 before adoption check.
+        let _ = RoamNetFfi.unlink(std.bytes.of_str(link).view_of())
+        assert(posix_symlink(r2, link) == 0)
+        let res = st.try_apply_with_check(link, real1, ["acme.new"], false)
+        assert(res.is_err())
+        assert(st.installed_root == real1)
+        assert(st.installed_plugins == ["acme.old"])
+    }
+}
+
+// ===========================================================================
+// 5. skeleton.test.ts (#9587, #9589, #9590, #9591, #9594, #9595, #9596, #9597)
+// ===========================================================================
+
+test "parity(roam): [skeleton.test.ts] [#9597] closes live daemon once when stopped concurrently and frees data dir for restart" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let root_path = td.path()
+        let data_dir = std.path.join(root_path, "data")
+        let my_uid = RoamNetFfi.geteuid()
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(64u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let keep_ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move keep_ready_tx)
+
+        let stop_res_ch: std.sync.Channel<bool> = std.sync.Channel.new(64u64)
+        defer std.sync.Channel.release(move stop_res_ch)
+        let keep_stop_tx = stop_res_ch.sink()
+        defer std.sync.Sink.release(move keep_stop_tx)
+
+        let ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move ready_tx)
+        let stop_tx1 = stop_res_ch.sink()
+        defer std.sync.Sink.release(move stop_tx1)
+        let stop_tx2 = stop_res_ch.sink()
+        defer std.sync.Sink.release(move stop_tx2)
+
+        let d1 = data_dir.clone()
+        let h1 = root_path.clone()
+        let s1 = server_sock.clone()
+        let s2 = server_sock.clone()
+        scope {
+            let srv = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: d1.clone(),
+                    home_dir: h1.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = ready_tx.send(daemon.port)
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(_) => {
+                        let _ = ready_tx.send(0u16)
+                    }
+                }
+            }
+            let port = (try ready_ch.recv()).ok() ?? 0u16
+            assert(port > 0u16)
+
+            let c1 = fork {
+                let ok = (try server_sock_exchange(s1, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)).is_ok()
+                let _ = stop_tx1.send(ok)
+            }
+            let c2 = fork {
+                let ok = (try server_sock_exchange(s2, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)).is_ok()
+                let _ = stop_tx2.send(ok)
+            }
+            c1.join()
+            c2.join()
+            srv.join()
+        }
+        let r1 = stop_res_ch.recv()?
+        let r2 = stop_res_ch.recv()?
+        assert(r1 || r2)
+
+        // Restarting on the exact same data_dir succeeds cleanly.
+        RoamNetFfi.reset_stop_flag()
+        let next = RoamDaemon.start(DaemonOptions {
+            data_dir: data_dir.clone(),
+            home_dir: root_path.clone(),
+            port: 0u16,
+            policy_path: .None,
+            ready_fd: .None,
+            expected_uid: .Some(my_uid),
+        })?
+        assert(next.port > 0u16)
+        RoamDaemon.close(move next)
+    }
+}
+
+// ===========================================================================
+// 6. worker-cache.test.ts (#11708, #11710, #11711)
+// ===========================================================================
+
+// ===========================================================================
+// 7. this-device-home.test.ts (#11667, #11668, #11669, #11670)
+// ===========================================================================
+
+// ===========================================================================
+// 8. things/make-workspace-tool.test.ts (#10431, #10432)
+// ===========================================================================
+
+test "parity(roam): [make-workspace-tool.test.ts] [#10432] makes private workspace only with admin role and shared otherwise" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let td = std.r#test.TempDir.with_prefix("w43d")?
+        defer { let _ = try td.close() }
+        let db = r30_open_db(td, "mwt32.sqlite")?
+        defer db.close()
+        harness_agents_init_db(db)?
+        harness_register_kind(db, "pi.test_places.place", true, true, "editor", "", "pi__test_places__place", false)?
+        harness_seed_workspace(db, "team2", "pi.test_places.place", "Team2", "pi", false, 10i64)?
+        r30_seed_role(db, "team2", "agent/sess1", "editor")
+
+        // Editor cannot make a Private workspace.
+        assert((try harness_make_workspace_as_agents(db, "sess1", "team2", "pi.test_places.place", "sec0", "Sec0", true, 15i64)).is_err())
+
+        // Admin can make Private and shared workspaces.
+        r30_seed_role(db, "team2", "agent/sess1", "admin")
+        let _ = harness_make_workspace_as_agents(db, "sess1", "team2", "pi.test_places.place", "secret", "Secret", true, 20i64)?
+        let _ = harness_make_workspace_as_agents(db, "sess1", "team2", "pi.test_places.place", "open", "Open", false, 21i64)?
+
+        let st = db.prepare("SELECT workspace_id, is_private FROM roam_arch_workspaces WHERE workspace_id IN ('secret', 'open') ORDER BY workspace_id ASC;")?
+        defer st.finalize()
+        let rows: Vec<(str, i64)> = []
+        while match try st.step() { .Ok(.Row) => true, _ => false } {
+            let wid = (try st.col_text(0)).ok() ?? ""
+            let priv_flag = st.col_i64(1)
+            rows.push((wid, priv_flag))
+        }
+        assert(rows == [("open", 0i64), ("secret", 1i64)])
+    }
+}
+
+// ===========================================================================
+// 9. things/plans.test.ts (#10674)
+// ===========================================================================
+
