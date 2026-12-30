@@ -1,8 +1,19 @@
-/// Incremental partial JSON parser matching upstream `pi-ai` (`streaming-json.ts` / `parseStreamingJson`).
-/// Handles truncated strings, split escapes (`\"`, `\\`, `\uXXXX`, UTF-16 surrogate pairs),
-/// invalid literal escapes (`\usepackage`, `\url`, `\d`), incomplete keys/values, nested objects & arrays
-/// (iterative container stack — safe for arbitrary nesting depth), primitives/booleans/null/numbers,
-/// and malformed token recovery.
+/// Incremental, tolerant partial JSON parser matching upstream `pi-ai`
+/// (`packages/ai/src/utils/streaming-json.ts` / `parseStreamingJson` / `ToolCallArgumentsStream`).
+///
+/// Design invariants:
+/// - `StreamingJsonParser.append_changes()` reads each piece once in O(chunk.len()) time using a
+///   flat linked node arena (`nodes`, `arr_links`, `obj_links`) and `std.bytes.Bytes` buffers.
+/// - Zero recursion: both parsing and snapshot materialization use explicit stacks, safe at
+///   arbitrary nesting depth (200,000+ levels).
+/// - Budgeted snapshots (`snapshot_budgeted()` / `ToolCallArgumentsStream.append()`) earn copy
+///   credit proportional to input length, keeping open-array and open-string previews O(N) total.
+/// - Snapshots are immutable value trees (`StreamingJsonValue`): later appends never mutate them.
+/// - UTF-16 surrogate pairs (`\ud83d\ude00`) and raw UTF-8 multi-byte sequences split across
+///   chunk boundaries join cleanly while keeping intermediate snapshots valid UTF-8.
+/// - Invalid escapes (`\usepackage`, `\url`, `\d`, `\q`) and raw control characters stay visible.
+/// - `JsonChange` stream emits `Set` and `Append` deltas up to depth 32, and emits deeper
+///   containers once, whole, when they close. Unterminated scalars are omitted from changes.
 namespace marrow.mito_ai
 
 @derive(Eq, Show)
@@ -20,6 +31,18 @@ pub struct StreamingJsonResult {
     pub value: Option<StreamingJsonValue> = .None
     pub json: str = ""
     pub complete: bool = false
+}
+
+@derive(Eq, Show)
+pub enum JsonPathSeg {
+    Key { key: str }
+    Index { index: u64 }
+}
+
+@derive(Eq, Show)
+pub enum JsonChange {
+    Set { path: Vec<JsonPathSeg>, value: StreamingJsonValue }
+    Append { path: Vec<JsonPathSeg>, text: str }
 }
 
 pub fn StreamingJsonValue.get(v: StreamingJsonValue, key: str) -> Option<StreamingJsonValue> {
@@ -137,8 +160,23 @@ pub fn StreamingJsonValue.to_json(v: StreamingJsonValue) -> str {
 }
 
 // ============================================================================
-// Low-level lexical helpers
+// Constants & low-level lexical helpers
 // ============================================================================
+
+priv const SJ_NONE: u64 = 18_446_744_073_709_551_615u64
+priv const SJ_MAX_REPORTED_DEPTH: u64 = 32u64
+priv const SJ_CREDIT_PER_APPEND: u64 = 64u64
+priv const SJ_CREDIT_PER_CHAR: u64 = 4u64
+priv const SJ_MAX_PENDING_SCALAR_LEN: u64 = 64u64
+priv const SJ_OBJ_HASH_THRESHOLD: u64 = 16u64
+
+priv const SJ_PHASE_KEY: u8 = 0u8
+priv const SJ_PHASE_COLON: u8 = 1u8
+priv const SJ_PHASE_VALUE: u8 = 2u8
+priv const SJ_PHASE_COMMA: u8 = 3u8
+
+priv const SJ_TARGET_KEY: u8 = 0u8
+priv const SJ_TARGET_VALUE: u8 = 1u8
 
 priv fn sj_is_space(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
@@ -166,6 +204,10 @@ priv fn sj_hex_val(b: u8) -> Option<u32> {
     .None
 }
 
+priv fn sj_bytes_to_str(buf: std.bytes.Bytes) -> str {
+    (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+}
+
 priv fn sj_push_utf8(mut out: std.bytes.Bytes, cp: u32) -> () {
     if cp <= 0x7Fu32 {
         out.push_byte(cp.to_u8())
@@ -184,136 +226,30 @@ priv fn sj_push_utf8(mut out: std.bytes.Bytes, cp: u32) -> () {
     }
 }
 
-priv fn sj_skip_space(src: str, start: u64) -> u64 {
-    let i = start
-    let n = src.len()
-    while i < n && sj_is_space(src.byte(i)) {
-        i = i + 1u64
-    }
-    i
-}
-
-priv struct StrRead {
-    text: str
-    complete: bool
-    end: u64
-}
-
-priv fn sj_parse_hex4(src: str, pos: u64) -> Option<u32> {
-    if pos + 4u64 > src.len() { return .None }
-    let .Some(d0) = sj_hex_val(src.byte(pos)) else { return .None }
-    let .Some(d1) = sj_hex_val(src.byte(pos + 1u64)) else { return .None }
-    let .Some(d2) = sj_hex_val(src.byte(pos + 2u64)) else { return .None }
-    let .Some(d3) = sj_hex_val(src.byte(pos + 3u64)) else { return .None }
+priv fn sj_parse_hex4_bytes(buf: std.bytes.Bytes, pos: u64) -> Option<u32> {
+    let v = buf.view_of()
+    if pos + 4u64 > v.len() { return .None }
+    let .Some(d0) = sj_hex_val(v[pos]) else { return .None }
+    let .Some(d1) = sj_hex_val(v[pos + 1u64]) else { return .None }
+    let .Some(d2) = sj_hex_val(v[pos + 2u64]) else { return .None }
+    let .Some(d3) = sj_hex_val(v[pos + 3u64]) else { return .None }
     .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
 }
 
-/// Reads a JSON string starting at `start` (pointing at opening `"`), handling:
-/// - truncated strings & trailing incomplete escapes held back
-/// - UTF-16 surrogate pairs (`\ud83d\ude00` -> `😀`)
-/// - invalid escapes (`\usepackage`, `\url`, `\d`, `\q`) kept literal
-/// - raw control characters preserved verbatim
-priv fn sj_read_string(src: str, start: u64) -> StrRead {
-    let n = src.len()
-    let out = std.bytes.Bytes.new()
-    let i = start + 1u64
-    while i < n {
-        let b = src.byte(i)
-        if b == 34u8 { // '"'
-            let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-            return StrRead { text: txt, complete: true, end: i + 1u64 }
-        }
-        if b != 92u8 { // not '\\'
-            out.push_byte(b)
-            i = i + 1u64
-            continue
-        }
-        if i + 1u64 >= n {
-            // Trailing incomplete backslash: hold back
-            let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-            return StrRead { text: txt, complete: false, end: n }
-        }
-        let nxt = src.byte(i + 1u64)
-        if nxt == 34u8 { out.push_byte(34u8); i = i + 2u64; continue }
-        if nxt == 92u8 { out.push_byte(92u8); i = i + 2u64; continue }
-        if nxt == 47u8 { out.push_byte(47u8); i = i + 2u64; continue }
-        if nxt == 98u8 { out.push_byte(8u8); i = i + 2u64; continue }
-        if nxt == 102u8 { out.push_byte(12u8); i = i + 2u64; continue }
-        if nxt == 110u8 { out.push_byte(10u8); i = i + 2u64; continue }
-        if nxt == 114u8 { out.push_byte(13u8); i = i + 2u64; continue }
-        if nxt == 116u8 { out.push_byte(9u8); i = i + 2u64; continue }
-        if nxt == 117u8 { // 'u'
-            let hex_end = i + 2u64
-            while hex_end < i + 6u64 && hex_end < n && sj_hex_val(src.byte(hex_end)).is_some() {
-                hex_end = hex_end + 1u64
-            }
-            if hex_end == i + 6u64 {
-                let cp = sj_parse_hex4(src, i + 2u64) ?? 0xFFFDu32
-                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
-                    // High surrogate: inspect following bytes for low surrogate pair
-                    let after = i + 6u64
-                    if after == n {
-                        // Stream cut right after high surrogate: hold back so low half can pair
-                        let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-                        return StrRead { text: txt, complete: false, end: n }
-                    }
-                    if src.byte(after) == 92u8 {
-                        if after + 1u64 == n {
-                            let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-                            return StrRead { text: txt, complete: false, end: n }
-                        }
-                        if src.byte(after + 1u64) == 117u8 {
-                            let low_end = after + 2u64
-                            while low_end < after + 6u64 && low_end < n && sj_hex_val(src.byte(low_end)).is_some() {
-                                low_end = low_end + 1u64
-                            }
-                            if low_end == n && low_end < after + 6u64 {
-                                let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-                                return StrRead { text: txt, complete: false, end: n }
-                            }
-                            if low_end == after + 6u64 {
-                                let low = sj_parse_hex4(src, after + 2u64) ?? 0u32
-                                if low >= 0xDC00u32 && low <= 0xDFFFu32 {
-                                    let combined = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (low - 0xDC00u32)
-                                    sj_push_utf8(mut out, combined)
-                                    i = after + 6u64
-                                    continue
-                                }
-                            }
-                        }
-                    }
-                    // Unpaired surrogate inside completed text: U+FFFD keeps UTF-8 valid
-                    sj_push_utf8(mut out, 0xFFFDu32)
-                    i = i + 6u64
-                    continue
-                }
-                if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
-                    sj_push_utf8(mut out, 0xFFFDu32)
-                    i = i + 6u64
-                    continue
-                }
-                sj_push_utf8(mut out, cp)
-                i = i + 6u64
-                continue
-            }
-            if hex_end == n {
-                // Cut-off \u... at EOF: hold back
-                let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-                return StrRead { text: txt, complete: false, end: n }
-            }
-            // Invalid \u escape (e.g. \usepackage, \url, \uZZZZ): keep literal
-            for k in i..hex_end {
-                out.push_byte(src.byte(k))
-            }
-            i = hex_end
-            continue
-        }
-        // Invalid single-char escape: keep backslash literal and read next char normally
-        out.push_byte(92u8)
-        i = i + 1u64
+@overflow(wrap)
+priv fn sj_fnv1a(node_id: u64, key: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    // Mix node_id bytes
+    let nid = node_id
+    for _ in 0..8 {
+        h = (h ^ (nid & 255u64)) * 1099511628211u64
+        nid = nid >> 8u64
     }
-    let txt = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-    StrRead { text: txt, complete: false, end: n }
+    h = (h ^ 255u64) * 1099511628211u64
+    for i in 0..key.len() {
+        h = (h ^ key.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
 }
 
 /// Validates a complete JSON number token per RFC 8259:
@@ -370,360 +306,1047 @@ priv fn sj_partial_exp_mantissa(tok: str) -> Option<str> {
     .None
 }
 
-priv struct ScalarRead {
-    value: Option<StreamingJsonValue>
-    complete: bool
-    end: u64
+priv fn sj_parse_finite_number(tok: str) -> Option<StreamingJsonValue> {
+    if (try std.num.parse_f64(tok)) is .Ok(num) {
+        if num == num && num != (1.0 / 0.0) && num != (-1.0 / 0.0) {
+            return .Some(.Number { raw: tok.clone(), value: num })
+        }
+    }
+    .None
 }
 
-priv fn sj_read_scalar(src: str, start: u64) -> ScalarRead {
-    let n = src.len()
-    let end = start
-    while end < n && !sj_is_delim(src.byte(end)) {
-        end = end + 1u64
-    }
-    let tok = src[start..end].clone()
-    let at_eof = end == n
-    if tok.is_empty() {
-        return ScalarRead { value: .None, complete: false, end }
-    }
-
-    // Complete literals
-    if tok == "true" {
-        return ScalarRead { value: .Some(.Bool { value: true }), complete: true, end }
-    }
-    if tok == "false" {
-        return ScalarRead { value: .Some(.Bool { value: false }), complete: true, end }
-    }
-    if tok == "null" {
-        return ScalarRead { value: .Some(.Null), complete: true, end }
-    }
-
-    // Complete JSON number (finite)
+priv fn sj_scalar_value(tok: str) -> Option<StreamingJsonValue> {
+    if tok == "true" { return .Some(.Bool { value: true }) }
+    if tok == "false" { return .Some(.Bool { value: false }) }
+    if tok == "null" { return .Some(.Null) }
     if sj_is_valid_json_number(tok) {
-        if (try std.num.parse_f64(tok)) is .Ok(num) {
-            if num == num && num != (1.0 / 0.0) && num != (-1.0 / 0.0) {
-                return ScalarRead {
-                    value: .Some(.Number { raw: tok, value: num }),
-                    complete: !at_eof,
-                    end,
-                }
-            }
-        }
-        return ScalarRead { value: .None, complete: false, end }
+        return sj_parse_finite_number(tok)
     }
+    .None
+}
 
-    // Partial literals & cut-off exponent numbers only valid at EOF
-    if at_eof {
-        if "true".starts_with(tok) {
-            return ScalarRead { value: .Some(.Bool { value: true }), complete: false, end }
-        }
-        if "false".starts_with(tok) {
-            return ScalarRead { value: .Some(.Bool { value: false }), complete: false, end }
-        }
-        if "null".starts_with(tok) {
-            return ScalarRead { value: .Some(.Null), complete: false, end }
-        }
-        if sj_partial_exp_mantissa(tok) is .Some(mant) {
-            if (try std.num.parse_f64(mant)) is .Ok(num) {
-                if num == num && num != (1.0 / 0.0) && num != (-1.0 / 0.0) {
-                    return ScalarRead {
-                        value: .Some(.Number { raw: mant, value: num }),
-                        complete: false,
-                        end,
-                    }
-                }
-            }
-        }
+priv fn sj_pending_scalar_value(tok: str) -> Option<StreamingJsonValue> {
+    if tok.is_empty() { return .None }
+    if "true".starts_with(tok) { return .Some(.Bool { value: true }) }
+    if "false".starts_with(tok) { return .Some(.Bool { value: false }) }
+    if "null".starts_with(tok) { return .Some(.Null) }
+    if sj_is_valid_json_number(tok) {
+        return sj_parse_finite_number(tok)
     }
+    if sj_partial_exp_mantissa(tok) is .Some(mant) {
+        return sj_parse_finite_number(mant)
+    }
+    .None
+}
 
-    ScalarRead { value: .None, complete: false, end }
+priv fn sj_utf8_expected_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1u64 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4u64 }
+    1u64
 }
 
 // ============================================================================
-// Iterative container stack parser (handles arbitrary nesting depth)
+// Flat-arena incremental StreamingJsonParser
 // ============================================================================
 
-priv enum Frame {
-    Array { items: Vec<StreamingJsonValue> }
-    Object { entries: Vec<(str, StreamingJsonValue)>, pending_key: Option<str> }
+priv enum SjNode {
+    Null
+    Bool { value: bool }
+    Number { raw: str, value: f64 }
+    String { value: str }
+    OpenString
+    Array { head: u64, tail: u64, len: u64 }
+    Object { head: u64, tail: u64, len: u64, indexed: bool }
 }
 
-priv fn sj_object_set(mut entries: Vec<(str, StreamingJsonValue)>, key: str, val: StreamingJsonValue) -> () {
-    for i in 0..entries.len() {
-        if entries[i].0 == key {
-            entries[i] = (key.clone(), val.clone())
+priv struct SjObjLink {
+    key: str
+    value_id: u64
+    next: u64
+    obj_id: u64
+    key_hash: u64
+    bucket_next: u64
+}
+
+priv enum SjSlot {
+    Invalid
+    Root
+    Member { key: str }
+    Element { index: u64 }
+}
+
+priv struct SjFrame {
+    node_id: u64
+    is_array: bool
+    slot: SjSlot
+    has_path: bool
+    path_depth: u64
+    reports_inside: bool
+    size: u64
+    key: Option<str>
+    phase: u8
+}
+
+/// Stateful incremental streaming JSON parser matching upstream `StreamingJsonParser`.
+/// Uses a flat linked node arena so appending chunks costs O(chunk.len()) time and memory,
+/// handles arbitrary nesting depth without recursion, preserves split escapes and surrogate
+/// pairs, and supports credit-budgeted snapshots (`snapshot_budgeted`) as well as exact
+/// snapshots (`snapshot`).
+pub struct StreamingJsonParser {
+    priv nodes: Vec<SjNode> = []
+    priv arr_links: Vec<(u64, u64)> = []
+    priv obj_links: Vec<SjObjLink> = []
+    priv obj_buckets: Vec<u64> = []
+    priv obj_hash_count: u64 = 0u64
+
+    priv root_id: u64 = 18_446_744_073_709_551_615u64
+    priv done: bool = false
+    priv stack: Vec<SjFrame> = []
+    priv path_buf: Vec<JsonPathSeg> = []
+
+    priv open_str_active: bool = false
+    priv open_str_target: u8 = 0u8
+    priv open_str_node_id: u64 = 18_446_744_073_709_551_615u64
+    priv open_str_has_path: bool = false
+    priv open_str_path: Vec<JsonPathSeg> = []
+    priv open_str_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv escape_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pending_hi_surrogate: Option<u32> = .None
+
+    priv scalar_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scalar_slot: SjSlot = .Invalid
+
+    priv path_cost: u64 = 0u64
+    priv credit: u64 = 0u64
+    priv dirty: bool = false
+    priv snapshot_ver: u64 = 0u64
+    priv cached_snapshot: Option<StreamingJsonValue> = .None
+    priv cached_snapshot_json: str = ""
+    priv cached_json_ver: u64 = 0u64
+
+    priv open_change_active: bool = false
+    priv open_change_is_set: bool = false
+    priv open_change_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv changes: Vec<JsonChange> = []
+
+    pub pending_utf8: Vec<u8> = []
+}
+
+pub fn StreamingJsonParser.new() -> StreamingJsonParser {
+    StreamingJsonParser {
+        open_str_bytes: std.bytes.Bytes.new(),
+        escape_buf: std.bytes.Bytes.new(),
+        scalar_buf: std.bytes.Bytes.new(),
+        open_change_bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn sj_alloc_node(mut p: StreamingJsonParser, node: SjNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(node.clone())
+    id
+}
+
+priv fn sj_ensure_obj_buckets(mut p: StreamingJsonParser, needed: u64) -> () {
+    let cur = p.obj_buckets.len()
+    if cur > 0u64 && needed * 2u64 < cur {
+        return
+    }
+    let next_cap = if cur == 0u64 { 64u64 } else { cur * 2u64 }
+    while next_cap < needed * 2u64 {
+        next_cap = next_cap * 2u64
+    }
+    let buckets: Vec<u64> = []
+    for _ in 0..next_cap {
+        buckets.push(SJ_NONE)
+    }
+    let mask = next_cap - 1u64
+    for i in 0..p.obj_links.len() {
+        let lk = p.obj_links[i]
+        if p.nodes[lk.obj_id] is .Object { indexed: true, .. } {
+            let b = lk.key_hash & mask
+            p.obj_links[i].bucket_next = buckets[b]
+            buckets[b] = i
+        }
+    }
+    p.obj_buckets = buckets
+}
+
+priv fn sj_index_existing_obj(mut p: StreamingJsonParser, obj_id: u64, head: u64, len: u64) -> () {
+    sj_ensure_obj_buckets(mut p, p.obj_hash_count + len + 1u64)
+    let mask = p.obj_buckets.len() - 1u64
+    let cur = head
+    while cur != SJ_NONE {
+        let h = p.obj_links[cur].key_hash
+        let b = h & mask
+        p.obj_links[cur].bucket_next = p.obj_buckets[b]
+        p.obj_buckets[b] = cur
+        p.obj_hash_count = p.obj_hash_count + 1u64
+        cur = p.obj_links[cur].next
+    }
+}
+
+priv fn sj_obj_find_link(p: StreamingJsonParser, obj_id: u64, head: u64, indexed: bool, key: str, kh: u64) -> u64 {
+    if indexed && !p.obj_buckets.is_empty() {
+        let mask = p.obj_buckets.len() - 1u64
+        let cur = p.obj_buckets[kh & mask]
+        while cur != SJ_NONE {
+            let lk = p.obj_links[cur]
+            if lk.obj_id == obj_id && lk.key_hash == kh && lk.key == key {
+                return cur
+            }
+            cur = lk.bucket_next
+        }
+        return SJ_NONE
+    }
+    let cur = head
+    while cur != SJ_NONE {
+        if p.obj_links[cur].key == key {
+            return cur
+        }
+        cur = p.obj_links[cur].next
+    }
+    SJ_NONE
+}
+
+/// Inserts or updates `(key, val_id)` on object node `obj_id`, returning `true` if a new member was added.
+priv fn sj_obj_set(mut p: StreamingJsonParser, obj_id: u64, key: str, val_id: u64) -> bool {
+    let .Object { head, tail, len, indexed } = p.nodes[obj_id] else { return false }
+    let kh = sj_fnv1a(obj_id, key)
+    let existing = sj_obj_find_link(p, obj_id, head, indexed, key, kh)
+    if existing != SJ_NONE {
+        p.obj_links[existing].value_id = val_id
+        return false
+    }
+    let now_indexed = indexed
+    if !now_indexed && len >= SJ_OBJ_HASH_THRESHOLD {
+        p.nodes[obj_id] = .Object { head, tail, len, indexed: true }
+        sj_index_existing_obj(mut p, obj_id, head, len)
+        now_indexed = true
+    }
+    let new_link = p.obj_links.len()
+    let bnext = SJ_NONE
+    if now_indexed {
+        sj_ensure_obj_buckets(mut p, p.obj_hash_count + 1u64)
+        let mask = p.obj_buckets.len() - 1u64
+        let b = kh & mask
+        bnext = p.obj_buckets[b]
+        p.obj_buckets[b] = new_link
+        p.obj_hash_count = p.obj_hash_count + 1u64
+    }
+    p.obj_links.push(SjObjLink {
+        key: key.clone(),
+        value_id: val_id,
+        next: SJ_NONE,
+        obj_id,
+        key_hash: kh,
+        bucket_next: bnext,
+    })
+    let next_head = head
+    if tail == SJ_NONE {
+        next_head = new_link
+    } else {
+        p.obj_links[tail].next = new_link
+    }
+    p.nodes[obj_id] = .Object { head: next_head, tail: new_link, len: len + 1u64, indexed: now_indexed }
+    true
+}
+
+priv fn sj_arr_push(mut p: StreamingJsonParser, arr_id: u64, val_id: u64) -> () {
+    let .Array { head, tail, len } = p.nodes[arr_id] else { return }
+    let new_link = p.arr_links.len()
+    p.arr_links.push((val_id, SJ_NONE))
+    let next_head = head
+    if tail == SJ_NONE {
+        next_head = new_link
+    } else {
+        let prev = p.arr_links[tail]
+        p.arr_links[tail] = (prev.0, new_link)
+    }
+    p.nodes[arr_id] = .Array { head: next_head, tail: new_link, len: len + 1u64 }
+}
+
+priv fn sj_value_slot(p: StreamingJsonParser) -> SjSlot {
+    if p.stack.is_empty() {
+        return if p.root_id == SJ_NONE { .Root } else { .Invalid }
+    }
+    let top = p.stack[p.stack.len() - 1u64]
+    if top.is_array {
+        let len = match p.nodes[top.node_id] {
+            .Array { len, .. } => len
+            _ => 0u64
+        }
+        return .Element { index: len }
+    }
+    // Missing colon is tolerated: `{"a" 1}` reads as `{"a": 1}`.
+    if (top.phase == SJ_PHASE_VALUE || top.phase == SJ_PHASE_COLON) {
+        if top.key is .Some(k) {
+            return .Member { key: k.clone() }
+        }
+    }
+    .Invalid
+}
+
+priv fn sj_reported_path(p: StreamingJsonParser, slot: SjSlot) -> Option<Vec<JsonPathSeg>> {
+    match slot {
+        .Invalid => .None
+        .Root => .Some([])
+        .Member { key } => {
+            if p.stack.is_empty() { return .None }
+            let top = p.stack[p.stack.len() - 1u64]
+            if !top.reports_inside { return .None }
+            let path: Vec<JsonPathSeg> = []
+            for i in 0..top.path_depth {
+                path.push(p.path_buf[i].clone())
+            }
+            path.push(.Key { key: key.clone() })
+            .Some(path)
+        }
+        .Element { index } => {
+            if p.stack.is_empty() { return .None }
+            let top = p.stack[p.stack.len() - 1u64]
+            if !top.reports_inside { return .None }
+            let path: Vec<JsonPathSeg> = []
+            for i in 0..top.path_depth {
+                path.push(p.path_buf[i].clone())
+            }
+            path.push(.Index { index })
+            .Some(path)
+        }
+    }
+}
+
+priv fn sj_flush_open_change(mut p: StreamingJsonParser) -> () {
+    if !p.open_change_active { return }
+    let idx = p.changes.len() - 1u64
+    let extra = sj_bytes_to_str(p.open_change_bytes)
+    p.open_change_bytes.clear()
+    p.open_change_active = false
+    if !extra.is_empty() {
+        match p.changes[idx] {
+            .Set { path, value } => {
+                if value is .String { value: prev } {
+                    p.changes[idx] = .Set { path: path.clone(), value: .String { value: "$prev$extra" } }
+                }
+            }
+            .Append { path, text } => {
+                p.changes[idx] = .Append { path: path.clone(), text: "$text$extra" }
+            }
+        }
+    }
+}
+
+priv fn sj_push_change(mut p: StreamingJsonParser, ch: JsonChange) -> () {
+    sj_flush_open_change(mut p)
+    p.changes.push(ch.clone())
+}
+
+priv fn sj_place_node(mut p: StreamingJsonParser, slot: SjSlot, val_id: u64) -> () {
+    match slot {
+        .Invalid => ()
+        .Root => {
+            p.root_id = val_id
+            p.dirty = true
+        }
+        .Element { index } => {
+            let top_idx = p.stack.len() - 1u64
+            let arr_id = p.stack[top_idx].node_id
+            sj_arr_push(mut p, arr_id, val_id)
+            p.stack[top_idx].size = p.stack[top_idx].size + 1u64
+            p.path_cost = p.path_cost + 1u64
+            p.dirty = true
+            let _ = index
+        }
+        .Member { key } => {
+            let top_idx = p.stack.len() - 1u64
+            let obj_id = p.stack[top_idx].node_id
+            let inserted = sj_obj_set(mut p, obj_id, key, val_id)
+            if inserted {
+                p.stack[top_idx].size = p.stack[top_idx].size + 1u64
+                p.path_cost = p.path_cost + 1u64
+            }
+            p.dirty = true
+        }
+    }
+}
+
+priv fn sj_value_ended(mut p: StreamingJsonParser) -> () {
+    if p.stack.is_empty() {
+        if p.root_id != SJ_NONE {
+            p.done = true
+        }
+        return
+    }
+    let top_idx = p.stack.len() - 1u64
+    p.stack[top_idx].phase = SJ_PHASE_COMMA
+}
+
+priv fn sj_emit_str_bytes(mut p: StreamingJsonParser, data: [u8]) -> () {
+    if data.len() == 0u64 { return }
+    p.open_str_bytes.push_bytes(data)
+    if p.open_str_target != SJ_TARGET_VALUE { return }
+    if p.open_str_node_id != SJ_NONE {
+        p.dirty = true
+    }
+    if !p.open_str_has_path { return }
+    if !p.open_change_active {
+        p.changes.push(.Append { path: p.open_str_path.clone(), text: "" })
+        p.open_change_active = true
+        p.open_change_is_set = false
+        p.open_change_bytes.clear()
+    }
+    p.open_change_bytes.push_bytes(data)
+}
+
+priv fn sj_emit_str_byte(mut p: StreamingJsonParser, b: u8) -> () {
+    p.open_str_bytes.push_byte(b)
+    if p.open_str_target != SJ_TARGET_VALUE { return }
+    if p.open_str_node_id != SJ_NONE {
+        p.dirty = true
+    }
+    if !p.open_str_has_path { return }
+    if !p.open_change_active {
+        p.changes.push(.Append { path: p.open_str_path.clone(), text: "" })
+        p.open_change_active = true
+        p.open_change_is_set = false
+        p.open_change_bytes.clear()
+    }
+    p.open_change_bytes.push_byte(b)
+}
+
+priv fn sj_emit_codepoint(mut p: StreamingJsonParser, cp: u32) -> () {
+    let tmp = std.bytes.Bytes.with_capacity(4u64)
+    sj_push_utf8(mut tmp, cp)
+    sj_emit_str_bytes(mut p, tmp.view_of())
+}
+
+priv fn sj_flush_pending_surrogate(mut p: StreamingJsonParser) -> () {
+    if p.pending_hi_surrogate is .Some(_) {
+        p.pending_hi_surrogate = .None
+        sj_emit_codepoint(mut p, 0xFFFDu32)
+    }
+}
+
+priv fn sj_start_string(mut p: StreamingJsonParser) -> () {
+    p.open_str_bytes.clear()
+    p.escape_buf.clear()
+    p.pending_hi_surrogate = .None
+    p.open_change_active = false
+    p.open_change_bytes.clear()
+
+    if !p.stack.is_empty() {
+        let top = p.stack[p.stack.len() - 1u64]
+        if !top.is_array && (top.phase == SJ_PHASE_KEY || top.phase == SJ_PHASE_COMMA) {
+            p.open_str_active = true
+            p.open_str_target = SJ_TARGET_KEY
+            p.open_str_node_id = SJ_NONE
+            p.open_str_has_path = false
+            p.open_str_path = []
             return
         }
     }
-    entries.push((key.clone(), val.clone()))
+
+    let slot = sj_value_slot(p)
+    let rpath = sj_reported_path(p, slot)
+    let node_id = SJ_NONE
+    if !(slot is .Invalid) {
+        node_id = sj_alloc_node(mut p, .OpenString)
+        sj_place_node(mut p, slot, node_id)
+    }
+    p.open_str_active = true
+    p.open_str_target = SJ_TARGET_VALUE
+    p.open_str_node_id = node_id
+    match rpath {
+        .Some(path) => {
+            p.open_str_has_path = true
+            p.open_str_path = path.clone()
+            sj_push_change(mut p, .Set { path, value: .String { value: "" } })
+            p.open_change_active = true
+            p.open_change_is_set = true
+            p.open_change_bytes.clear()
+        }
+        .None => {
+            p.open_str_has_path = false
+            p.open_str_path = []
+        }
+    }
 }
 
-priv fn sj_attach_value(
-    mut stack: Vec<Frame>,
-    root: Option<StreamingJsonValue>,
-    val: StreamingJsonValue
-) -> (Option<StreamingJsonValue>, bool) {
-    if stack.is_empty() {
-        return (.Some(val.clone()), true)
-    }
-    let top_idx = stack.len() - 1u64
-    match stack[top_idx] {
-        .Array { items } => {
-            let next_items = items.clone()
-            next_items.push(val.clone())
-            stack[top_idx] = .Array { items: next_items }
+priv fn sj_end_string(mut p: StreamingJsonParser) -> () {
+    sj_flush_pending_surrogate(mut p)
+    sj_flush_open_change(mut p)
+    let text = sj_bytes_to_str(p.open_str_bytes)
+    p.open_str_bytes.clear()
+    p.escape_buf.clear()
+    p.open_str_active = false
+
+    if p.open_str_target == SJ_TARGET_KEY {
+        if !p.stack.is_empty() {
+            let top_idx = p.stack.len() - 1u64
+            p.stack[top_idx].key = .Some(text)
+            p.stack[top_idx].phase = SJ_PHASE_COLON
         }
-        .Object { entries, pending_key } => {
-            if pending_key is .Some(pk) {
-                let next_entries = entries.clone()
-                sj_object_set(mut next_entries, pk, val)
-                stack[top_idx] = .Object { entries: next_entries, pending_key: .None }
-            }
-        }
+        return
     }
-    (root.clone(), false)
+    if p.open_str_node_id != SJ_NONE {
+        p.nodes[p.open_str_node_id] = .String { value: text }
+        p.dirty = true
+    }
+    p.open_str_node_id = SJ_NONE
+    p.open_str_has_path = false
+    p.open_str_path = []
+    sj_value_ended(mut p)
 }
 
-/// Unwinds any open containers on `stack` into `root` for a partial snapshot.
-priv fn sj_finalize_stack(mut stack: Vec<Frame>, root: Option<StreamingJsonValue>) -> Option<StreamingJsonValue> {
-    if stack.is_empty() {
-        return root.clone()
-    }
-    let cur_val: Option<StreamingJsonValue> = .None
-    while !stack.is_empty() {
-        let .Ok(frame) = try stack.pop() else { break }
-        let frame_val: StreamingJsonValue = match frame {
-            .Array { items } => {
-                let arr = items.clone()
-                if cur_val is .Some(cv) {
-                    arr.push(cv)
-                }
-                .Array { items: arr }
-            }
-            .Object { entries, pending_key } => {
-                let map = entries.clone()
-                if cur_val is .Some(cv) {
-                    if pending_key is .Some(pk) {
-                        sj_object_set(mut map, pk, cv)
-                    }
-                }
-                .Object { entries: map }
-            }
+/// Continues an in-progress escape sequence with byte `b`.
+/// Returns `true` if `b` was consumed by the escape, or `false` if `b` must be re-read normally.
+priv fn sj_continue_escape(mut p: StreamingJsonParser, b: u8) -> bool {
+    let elen = p.escape_buf.len()
+    if elen == 1u64 {
+        // After '\\'
+        if b == 34u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 34u8); return true }
+        if b == 92u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 92u8); return true }
+        if b == 47u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 47u8); return true }
+        if b == 98u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 8u8); return true }
+        if b == 102u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 12u8); return true }
+        if b == 110u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 10u8); return true }
+        if b == 114u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 13u8); return true }
+        if b == 116u8 { sj_flush_pending_surrogate(mut p); p.escape_buf.clear(); sj_emit_str_byte(mut p, 9u8); return true }
+        if b == 117u8 { // 'u'
+            p.escape_buf.push_byte(117u8)
+            return true
         }
-        cur_val = .Some(frame_val)
+        // Invalid single-char escape: keep backslash literal and re-read `b` normally.
+        sj_flush_pending_surrogate(mut p)
+        p.escape_buf.clear()
+        sj_emit_str_byte(mut p, 92u8)
+        return false
     }
-    cur_val
+
+    // Inside `\u...` (elen in 2..=5)
+    if sj_hex_val(b).is_some() {
+        p.escape_buf.push_byte(b)
+        if p.escape_buf.len() < 6u64 {
+            return true
+        }
+        let cp = sj_parse_hex4_bytes(p.escape_buf, 2u64) ?? 0xFFFDu32
+        p.escape_buf.clear()
+        if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+            sj_flush_pending_surrogate(mut p)
+            p.pending_hi_surrogate = .Some(cp)
+            return true
+        }
+        if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+            if p.pending_hi_surrogate is .Some(hi) {
+                p.pending_hi_surrogate = .None
+                let combined = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (cp - 0xDC00u32)
+                sj_emit_codepoint(mut p, combined)
+                return true
+            }
+            sj_emit_codepoint(mut p, 0xFFFDu32)
+            return true
+        }
+        sj_flush_pending_surrogate(mut p)
+        sj_emit_codepoint(mut p, cp)
+        return true
+    }
+
+    // `\u` without four hex digits: keep literal and re-read `b` normally.
+    sj_flush_pending_surrogate(mut p)
+    let lit = p.escape_buf.view_of()
+    let lit_copy = std.bytes.Bytes.with_capacity(lit.len())
+    lit_copy.push_bytes(lit)
+    p.escape_buf.clear()
+    sj_emit_str_bytes(mut p, lit_copy.view_of())
+    false
 }
 
-/// Parses a complete or partial JSON string into a best-effort valid JSON value + completeness status.
-pub fn parse_streaming_json(raw: str) -> StreamingJsonResult {
-    let n = raw.len()
-    let i = sj_skip_space(raw, 0u64)
-    if i >= n {
-        return StreamingJsonResult { value: .None, json: "", complete: false }
-    }
-
-    // Advance past any leading invalid junk until we find a plausible JSON start token
-    let stack: Vec<Frame> = []
-    let root: Option<StreamingJsonValue> = .None
-    let root_complete = false
-    let expecting_value = true
-
-    while i < n && !root_complete {
-        i = sj_skip_space(raw, i)
-        if i >= n { break }
-        let b = raw.byte(i)
-
-        // If inside an object and expecting a key (not expecting a value)
-        let in_obj_key_pos = false
-        if !stack.is_empty() && !expecting_value {
-            let top = stack[stack.len() - 1u64]
-            if top is .Object { pending_key, .. } && pending_key.is_none() {
-                in_obj_key_pos = true
-            }
-        }
-
-        if in_obj_key_pos {
-            if b == 44u8 { // ',' separator (also skips duplicate/trailing commas)
+priv fn sj_read_string_chunk(mut p: StreamingJsonParser, text: str, start: u64) -> u64 {
+    let n = text.len()
+    let run_start = start
+    let i = start
+    while i < n {
+        let b = text.byte(i)
+        if !p.escape_buf.is_empty() {
+            if sj_continue_escape(mut p, b) {
                 i = i + 1u64
+                run_start = i
                 continue
             }
-            if b == 125u8 { // '}' closes object
-                let .Ok(frame) = try stack.pop() else { break }
-                if frame is .Object { entries, .. } {
-                    let obj = StreamingJsonValue.Object { entries }
-                    let (next_root, is_root) = sj_attach_value(mut stack, root, obj)
-                    root = next_root
-                    if is_root {
-                        root_complete = true
-                    } else {
-                        expecting_value = false
-                    }
-                }
-                i = i + 1u64
-                continue
+            // Not part of escape: fall through to process `b` normally
+            run_start = i
+        }
+        if p.pending_hi_surrogate.is_some() && b != 92u8 {
+            sj_flush_pending_surrogate(mut p)
+        }
+        if b == 34u8 { // '"'
+            if i > run_start {
+                let slice = std.bytes.Bytes.with_capacity(i - run_start)
+                for k in run_start..i { slice.push_byte(text.byte(k)) }
+                sj_emit_str_bytes(mut p, slice.view_of())
             }
-            if b == 34u8 { // '"' key string
-                let sr = sj_read_string(raw, i)
-                i = sr.end
-                if !sr.complete {
-                    // Unfinished key: omit from snapshot and stop
-                    break
-                }
-                let top_idx = stack.len() - 1u64
-                if stack[top_idx] is .Object { entries, .. } {
-                    stack[top_idx] = .Object { entries: entries.clone(), pending_key: .Some(sr.text) }
-                }
-                i = sj_skip_space(raw, i)
-                if i < n && raw.byte(i) == 58u8 { // ':' (optional for malformed recovery)
-                    i = i + 1u64
-                }
-                expecting_value = true
-                continue
+            sj_end_string(mut p)
+            return i + 1u64
+        }
+        if b == 92u8 { // '\\'
+            if i > run_start {
+                let slice = std.bytes.Bytes.with_capacity(i - run_start)
+                for k in run_start..i { slice.push_byte(text.byte(k)) }
+                sj_emit_str_bytes(mut p, slice.view_of())
             }
-            // Unexpected byte where object key expected: skip it (or close mismatch)
+            p.escape_buf.push_byte(92u8)
             i = i + 1u64
+            run_start = i
             continue
         }
+        i = i + 1u64
+    }
+    if n > run_start {
+        let slice = std.bytes.Bytes.with_capacity(n - run_start)
+        for k in run_start..n { slice.push_byte(text.byte(k)) }
+        sj_emit_str_bytes(mut p, slice.view_of())
+    }
+    n
+}
 
-        // Inside an array and not expecting first value: handle ',' or ']' or missing-comma next value
-        if !stack.is_empty() && !expecting_value {
-            let top = stack[stack.len() - 1u64]
-            if top is .Array { .. } {
-                if b == 44u8 { // ','
-                    i = i + 1u64
-                    continue
+priv fn sj_end_scalar(mut p: StreamingJsonParser) -> () {
+    let tok = sj_bytes_to_str(p.scalar_buf)
+    p.scalar_buf.clear()
+    let slot = p.scalar_slot.clone()
+    p.scalar_slot = .Invalid
+    if sj_scalar_value(tok) is .Some(val) {
+        let node = match val {
+            .Null => SjNode.Null
+            .Bool { value } => SjNode.Bool { value }
+            .Number { raw, value } => SjNode.Number { raw: raw.clone(), value }
+            _ => SjNode.Null
+        }
+        let nid = sj_alloc_node(mut p, node)
+        sj_place_node(mut p, slot, nid)
+        if sj_reported_path(p, slot) is .Some(path) {
+            sj_push_change(mut p, .Set { path, value: val })
+        }
+    }
+    sj_value_ended(mut p)
+}
+
+priv fn sj_read_scalar_chunk(mut p: StreamingJsonParser, text: str, start: u64) -> u64 {
+    let n = text.len()
+    let end = start
+    while end < n && !sj_is_delim(text.byte(end)) {
+        end = end + 1u64
+    }
+    if end > start {
+        for k in start..end {
+            p.scalar_buf.push_byte(text.byte(k))
+        }
+        if !(p.scalar_slot is .Invalid) {
+            p.dirty = true
+        }
+    }
+    if end < n {
+        sj_end_scalar(mut p)
+    }
+    end
+}
+
+priv fn sj_open_container(mut p: StreamingJsonParser, is_array: bool) -> () {
+    let slot = sj_value_slot(p)
+    let rpath = sj_reported_path(p, slot)
+    let node_id = if !(slot is .Invalid) {
+        let init = if is_array {
+            SjNode.Array { head: SJ_NONE, tail: SJ_NONE, len: 0u64 }
+        } else {
+            SjNode.Object { head: SJ_NONE, tail: SJ_NONE, len: 0u64, indexed: false }
+        }
+        let nid = sj_alloc_node(mut p, init)
+        sj_place_node(mut p, slot, nid)
+        nid
+    } else {
+        // Still allocate an unattached container node so nested tokens parse cleanly.
+        let init = if is_array {
+            SjNode.Array { head: SJ_NONE, tail: SJ_NONE, len: 0u64 }
+        } else {
+            SjNode.Object { head: SJ_NONE, tail: SJ_NONE, len: 0u64, indexed: false }
+        }
+        sj_alloc_node(mut p, init)
+    }
+
+    let has_path = false
+    let path_depth = 0u64
+    let reports_inside = false
+    if rpath is .Some(path) {
+        has_path = true
+        path_depth = path.len()
+        reports_inside = path_depth < SJ_MAX_REPORTED_DEPTH
+        if path_depth > 0u64 {
+            p.path_buf.push(path[path_depth - 1u64].clone())
+        }
+        let empty_val = if is_array {
+            StreamingJsonValue.Array { items: [] }
+        } else {
+            StreamingJsonValue.Object { entries: [] }
+        }
+        sj_push_change(mut p, .Set { path, value: empty_val })
+    }
+
+    p.stack.push(SjFrame {
+        node_id,
+        is_array,
+        slot,
+        has_path,
+        path_depth,
+        reports_inside,
+        size: 0u64,
+        key: .None,
+        phase: if is_array { SJ_PHASE_VALUE } else { SJ_PHASE_KEY },
+    })
+    p.path_cost = p.path_cost + 1u64
+    p.dirty = true
+}
+
+priv fn sj_materialize_node(p: StreamingJsonParser, root_node_id: u64, with_pending: bool) -> Option<StreamingJsonValue> {
+    if root_node_id == SJ_NONE {
+        if with_pending && p.stack.is_empty() && (p.scalar_slot is .Root) {
+            let len = p.scalar_buf.len()
+            if len > 0u64 && len <= SJ_MAX_PENDING_SCALAR_LEN {
+                return sj_pending_scalar_value(sj_bytes_to_str(p.scalar_buf))
+            }
+        }
+        return .None
+    }
+
+    let pending_container_id = SJ_NONE
+    let pending_member_key: Option<str> = .None
+    let pending_is_element = false
+    let pending_val: Option<StreamingJsonValue> = .None
+
+    if with_pending && !p.stack.is_empty() && !(p.scalar_slot is .Invalid) {
+        let slen = p.scalar_buf.len()
+        if slen > 0u64 && slen <= SJ_MAX_PENDING_SCALAR_LEN {
+            if sj_pending_scalar_value(sj_bytes_to_str(p.scalar_buf)) is .Some(pv) {
+                pending_container_id = p.stack[p.stack.len() - 1u64].node_id
+                pending_val = .Some(pv)
+                match p.scalar_slot {
+                    .Member { key } => pending_member_key = .Some(key.clone())
+                    .Element { .. } => pending_is_element = true
+                    _ => pending_container_id = SJ_NONE
                 }
-                if b == 93u8 { // ']'
-                    let .Ok(frame) = try stack.pop() else { break }
-                    if frame is .Array { items } {
-                        let arr = StreamingJsonValue.Array { items }
-                        let (next_root, is_root) = sj_attach_value(mut stack, root, arr)
-                        root = next_root
-                        if is_root {
-                            root_complete = true
+            }
+        }
+    }
+
+    let ops: Vec<MatOp> = [.Eval { node_id: root_node_id }]
+    let vals: Vec<StreamingJsonValue> = []
+    let keys: Vec<str> = []
+
+    while !ops.is_empty() {
+        let .Ok(op) = try ops.pop() else { break }
+        match op {
+            .PushVal { val } => vals.push(val)
+            .Eval { node_id } => {
+                match p.nodes[node_id] {
+                    .Null => vals.push(.Null)
+                    .Bool { value } => vals.push(.Bool { value })
+                    .Number { raw, value } => vals.push(.Number { raw: raw.clone(), value })
+                    .String { value } => vals.push(.String { value: value.clone() })
+                    .OpenString => vals.push(.String { value: sj_bytes_to_str(p.open_str_bytes) })
+                    .Array { head, len, .. } => {
+                        let extra = 0u64
+                        let has_pend = pending_is_element && node_id == pending_container_id
+                        if has_pend {
+                            extra = 1u64
+                        }
+                        // Fast path: flat scalar arrays materialize in a single forward pass with zero stack churn.
+                        let all_scalar = true
+                        let cur_chk = head
+                        while cur_chk != SJ_NONE {
+                            let lk = p.arr_links[cur_chk]
+                            match p.nodes[lk.0] {
+                                .Array { .. } => { all_scalar = false; break }
+                                .Object { .. } => { all_scalar = false; break }
+                                _ => ()
+                            }
+                            cur_chk = lk.1
+                        }
+                        if all_scalar {
+                            let items: Vec<StreamingJsonValue> = []
+                            let cur_s = head
+                            while cur_s != SJ_NONE {
+                                let lk = p.arr_links[cur_s]
+                                match p.nodes[lk.0] {
+                                    .Null => items.push(.Null)
+                                    .Bool { value } => items.push(.Bool { value })
+                                    .Number { raw, value } => items.push(.Number { raw: raw.clone(), value })
+                                    .String { value } => items.push(.String { value: value.clone() })
+                                    .OpenString => items.push(.String { value: sj_bytes_to_str(p.open_str_bytes) })
+                                    _ => items.push(.Null)
+                                }
+                                cur_s = lk.1
+                            }
+                            if has_pend {
+                                if pending_val is .Some(pv) {
+                                    items.push(pv.clone())
+                                }
+                            }
+                            vals.push(.Array { items })
                         } else {
-                            expecting_value = false
+                            ops.push(.BuildArray { count: len + extra })
+                            if has_pend {
+                                if pending_val is .Some(pv) {
+                                    ops.push(.PushVal { val: pv.clone() })
+                                }
+                            }
+                            // Push links in reverse order onto `ops` so they evaluate left-to-right.
+                            let child_ids: Vec<u64> = []
+                            let cur = head
+                            while cur != SJ_NONE {
+                                let lk = p.arr_links[cur]
+                                child_ids.push(lk.0)
+                                cur = lk.1
+                            }
+                            let i = child_ids.len()
+                            while i > 0u64 {
+                                i = i - 1u64
+                                ops.push(.Eval { node_id: child_ids[i] })
+                            }
                         }
                     }
-                    i = i + 1u64
-                    continue
-                }
-                // Missing comma between array elements: fall through to value parse!
-                expecting_value = true
-            }
-        }
+                    .Object { head, len, .. } => {
+                        let entry_keys: Vec<str> = []
+                        let entry_vals: Vec<u64> = []
+                        let replaced_pending = false
+                        let pkey = pending_member_key.clone()
+                        let has_pend = node_id == pending_container_id && pkey.is_some()
 
-        // Expecting a value (at root, after object key ':', or inside array)
-        if b == 123u8 { // '{'
-            stack.push(.Object { entries: [], pending_key: .None })
-            expecting_value = false
-            i = i + 1u64
-            continue
-        }
-        if b == 91u8 { // '['
-            stack.push(.Array { items: [] })
-            expecting_value = false
-            i = i + 1u64
-            continue
-        }
-        if b == 125u8 { // '}' when expecting value (e.g. empty/dangling key)
-            if !stack.is_empty() {
-                if stack[stack.len() - 1u64] is .Object { .. } {
-                    let .Ok(frame) = try stack.pop() else { break }
-                    if frame is .Object { entries, .. } {
-                        let obj = StreamingJsonValue.Object { entries }
-                        let (next_root, is_root) = sj_attach_value(mut stack, root, obj)
-                        root = next_root
-                        if is_root { root_complete = true } else { expecting_value = false }
+                        let cur = head
+                        while cur != SJ_NONE {
+                            let lk = p.obj_links[cur]
+                            entry_keys.push(lk.key.clone())
+                            if has_pend && pkey == .Some(lk.key.clone()) {
+                                entry_vals.push(SJ_NONE) // placeholder for pending value
+                                replaced_pending = true
+                            } else {
+                                entry_vals.push(lk.value_id)
+                            }
+                            cur = lk.next
+                        }
+                        let total = len
+                        if has_pend && !replaced_pending {
+                            if pkey is .Some(pk) {
+                                entry_keys.push(pk)
+                                entry_vals.push(SJ_NONE)
+                                total = total + 1u64
+                            }
+                        }
+                        ops.push(.BuildObject { count: total })
+                        // Push keys forward so LIFO pops match `vals` (evaluated left-to-right).
+                        for j in 0..entry_keys.len() {
+                            keys.push(entry_keys[j].clone())
+                        }
+                        let i = entry_keys.len()
+                        while i > 0u64 {
+                            i = i - 1u64
+                            if entry_vals[i] == SJ_NONE {
+                                if pending_val is .Some(pv) {
+                                    ops.push(.PushVal { val: pv.clone() })
+                                } else {
+                                    ops.push(.PushVal { val: .Null })
+                                }
+                            } else {
+                                ops.push(.Eval { node_id: entry_vals[i] })
+                            }
+                        }
                     }
-                    i = i + 1u64
-                    continue
                 }
             }
-            i = i + 1u64
-            continue
-        }
-        if b == 93u8 { // ']' when expecting value (e.g. empty array or trailing comma)
-            if !stack.is_empty() {
-                if stack[stack.len() - 1u64] is .Array { .. } {
-                    let .Ok(frame) = try stack.pop() else { break }
-                    if frame is .Array { items } {
-                        let arr = StreamingJsonValue.Array { items }
-                        let (next_root, is_root) = sj_attach_value(mut stack, root, arr)
-                        root = next_root
-                        if is_root { root_complete = true } else { expecting_value = false }
-                    }
-                    i = i + 1u64
-                    continue
+            .BuildArray { count } => {
+                let rev: Vec<StreamingJsonValue> = []
+                for _ in 0..count {
+                    let .Ok(v) = try vals.pop() else { break }
+                    rev.push(v)
                 }
-            }
-            i = i + 1u64
-            continue
-        }
-        if b == 44u8 || b == 58u8 {
-            // Stray comma/colon: skip
-            i = i + 1u64
-            continue
-        }
-        if b == 34u8 { // '"' string value
-            let sr = sj_read_string(raw, i)
-            i = sr.end
-            let sval = StreamingJsonValue.String { value: sr.text }
-            let (next_root, is_root) = sj_attach_value(mut stack, root, sval)
-            root = next_root
-            if is_root {
-                root_complete = sr.complete
-                break
-            }
-            expecting_value = false
-            if !sr.complete {
-                break
-            }
-            continue
-        }
-
-        // Scalar (number, true, false, null, or invalid token)
-        let sc = sj_read_scalar(raw, i)
-        i = sc.end
-        if sc.value is .Some(sv) {
-            // For root scalar numbers at EOF like `"42"`, treat as complete valid JSON number;
-            // partial tokens like `"t"`, `"nu"`, `"-1.25e"` remain incomplete.
-            let is_complete_scalar = sc.complete || (sv is .Number { raw: nr, .. } && nr == raw[sc.end - nr.len()..sc.end])
-            let (next_root, is_root) = sj_attach_value(mut stack, root, sv)
-            root = next_root
-            if is_root {
-                root_complete = is_complete_scalar
-                break
-            }
-            expecting_value = false
-            if !sc.complete {
-                break
-            }
-        } else {
-            // Invalid scalar token (e.g. NaN, Infinity, undefined, 01, +1): drop value and clear pending object key
-            if !stack.is_empty() {
-                let top_idx = stack.len() - 1u64
-                if stack[top_idx] is .Object { entries, .. } {
-                    stack[top_idx] = .Object { entries: entries.clone(), pending_key: .None }
-                    expecting_value = false
-                } else {
-                    expecting_value = false
+                let items: Vec<StreamingJsonValue> = []
+                let i = rev.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    items.push(rev[i].clone())
                 }
-            } else {
-                // Skip invalid leading token at root
-                if i == n { break }
+                vals.push(.Array { items })
+            }
+            .BuildObject { count } => {
+                let rev_k: Vec<str> = []
+                let rev_v: Vec<StreamingJsonValue> = []
+                for _ in 0..count {
+                    let .Ok(v) = try vals.pop() else { break }
+                    let .Ok(k) = try keys.pop() else { break }
+                    rev_k.push(k)
+                    rev_v.push(v)
+                }
+                let entries: Vec<(str, StreamingJsonValue)> = []
+                let i = rev_k.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    entries.push((rev_k[i].clone(), rev_v[i].clone()))
+                }
+                vals.push(.Object { entries })
             }
         }
     }
 
-    let final_val = sj_finalize_stack(mut stack, root)
-    match final_val {
+    if vals.is_empty() { .None } else { .Some(vals[0u64].clone()) }
+}
+
+priv enum MatOp {
+    Eval { node_id: u64 }
+    PushVal { val: StreamingJsonValue }
+    BuildArray { count: u64 }
+    BuildObject { count: u64 }
+}
+
+priv fn sj_close_container(mut p: StreamingJsonParser) -> () {
+    if p.stack.is_empty() { return }
+    let .Ok(frame) = try p.stack.pop() else { return }
+    p.path_cost = p.path_cost - (frame.size + 1u64)
+    p.dirty = true
+    if frame.has_path {
+        if frame.path_depth > 0u64 && !p.path_buf.is_empty() {
+            let _ = try p.path_buf.pop()
+        }
+        if !frame.reports_inside {
+            // Reconstruct the exact path for this closed deep container.
+            let path: Vec<JsonPathSeg> = []
+            for i in 0..p.path_buf.len() {
+                path.push(p.path_buf[i].clone())
+            }
+            match frame.slot {
+                .Member { key } => path.push(.Key { key: key.clone() })
+                .Element { index } => path.push(.Index { index })
+                _ => ()
+            }
+            if sj_materialize_node(p, frame.node_id, false) is .Some(val) {
+                sj_push_change(mut p, .Set { path, value: val })
+            }
+        }
+    }
+    sj_value_ended(mut p)
+}
+
+priv fn sj_structural(mut p: StreamingJsonParser, b: u8) -> () {
+    if sj_is_space(b) { return }
+    if b == 34u8 { // '"'
+        sj_start_string(mut p)
+        return
+    }
+    if b == 123u8 { // '{'
+        sj_open_container(mut p, false)
+        return
+    }
+    if b == 91u8 { // '['
+        sj_open_container(mut p, true)
+        return
+    }
+    if b == 125u8 || b == 93u8 { // '}' or ']'
+        sj_close_container(mut p)
+        return
+    }
+    if b == 58u8 { // ':'
+        if !p.stack.is_empty() {
+            let top_idx = p.stack.len() - 1u64
+            if !p.stack[top_idx].is_array && p.stack[top_idx].phase == SJ_PHASE_COLON {
+                p.stack[top_idx].phase = SJ_PHASE_VALUE
+            }
+        }
+        return
+    }
+    if b == 44u8 { // ','
+        if !p.stack.is_empty() {
+            let top_idx = p.stack.len() - 1u64
+            p.stack[top_idx].phase = if p.stack[top_idx].is_array { SJ_PHASE_VALUE } else { SJ_PHASE_KEY }
+        }
+        return
+    }
+    p.scalar_buf.clear()
+    p.scalar_buf.push_byte(b)
+    p.scalar_slot = sj_value_slot(p)
+    if !(p.scalar_slot is .Invalid) {
+        p.dirty = true
+    }
+}
+
+/// Incrementally reads the next chunk in O(chunk.len()) time and returns the `JsonChange`
+/// deltas produced by this chunk, in order. Does NOT materialize a snapshot or serialize JSON.
+pub fn StreamingJsonParser.append_changes(mut p: StreamingJsonParser, chunk: str) -> Vec<JsonChange> {
+    p.credit = p.credit + SJ_CREDIT_PER_APPEND + SJ_CREDIT_PER_CHAR * chunk.len()
+    p.changes = []
+    p.open_change_active = false
+    p.open_change_bytes.clear()
+
+    let i: u64 = 0u64
+    let n = chunk.len()
+    while i < n && !p.done {
+        if p.open_str_active {
+            i = sj_read_string_chunk(mut p, chunk, i)
+        } else if !p.scalar_buf.is_empty() {
+            i = sj_read_scalar_chunk(mut p, chunk, i)
+        } else {
+            let b = chunk.byte(i)
+            i = i + 1u64
+            sj_structural(mut p, b)
+        }
+    }
+    sj_flush_open_change(mut p)
+    p.changes.clone()
+}
+
+/// Attempts to refresh the credit-budgeted cached snapshot. Returns `true` if a new snapshot
+/// was materialized, or `false` if unchanged or still lagging behind the copy credit budget.
+/// Zero-copy on unchanged chunks (avoids cloning large open arrays/strings).
+pub fn StreamingJsonParser.refresh_snapshot(mut p: StreamingJsonParser) -> bool {
+    if !p.dirty {
+        return false
+    }
+    let has_pending = !(p.scalar_slot is .Invalid) && p.scalar_buf.len() > 0u64 && p.scalar_buf.len() <= SJ_MAX_PENDING_SCALAR_LEN
+    let str_cost = if p.open_str_active && p.open_str_target == SJ_TARGET_VALUE && p.open_str_node_id != SJ_NONE {
+        p.open_str_bytes.len()
+    } else {
+        0u64
+    }
+    let cost = p.path_cost + str_cost + (if has_pending { 1u64 } else { 0u64 })
+    if cost > p.credit {
+        return false
+    }
+    p.credit = p.credit - cost
+    p.dirty = false
+    p.cached_snapshot = sj_materialize_node(p, p.root_id, true)
+    p.snapshot_ver = p.snapshot_ver + 1u64
+    true
+}
+
+/// Returns a zero-copy view of the last materialized budgeted snapshot.
+pub fn StreamingJsonParser.cached_snapshot_value(p: StreamingJsonParser) -> view Option<StreamingJsonValue> from { p } {
+    p.cached_snapshot
+}
+
+/// Returns a credit-budgeted snapshot value (matching upstream `StreamingJsonParser.snapshot()`).
+/// While copying the open path (plus any open string length) exceeds accumulated copy credit,
+/// returns the previous cached snapshot so total work across a stream stays O(N).
+pub fn StreamingJsonParser.snapshot_budgeted(mut p: StreamingJsonParser) -> Option<StreamingJsonValue> {
+    let _ = StreamingJsonParser.refresh_snapshot(mut p)
+    p.cached_snapshot.clone()
+}
+
+/// Returns an exact, immutable snapshot of the value parsed so far (including pending scalars
+/// up to 64 bytes and any open string/containers).
+pub fn StreamingJsonParser.snapshot(p: StreamingJsonParser) -> StreamingJsonResult {
+    let val = sj_materialize_node(p, p.root_id, true)
+    match val {
         .Some(v) => StreamingJsonResult {
             json: StreamingJsonValue.to_json(v),
             value: .Some(v),
-            complete: root_complete,
+            complete: p.done,
         }
         .None => StreamingJsonResult {
             value: .None,
@@ -733,28 +1356,30 @@ pub fn parse_streaming_json(raw: str) -> StreamingJsonResult {
     }
 }
 
-/// Stateful incremental streaming JSON parser wrapping `parse_streaming_json` across arbitrary chunk splits,
-/// including raw byte chunks split mid-UTF-8 multi-byte character.
-pub struct StreamingJsonParser {
-    pub buffer: str = ""
-    pub pending_utf8: Vec<u8> = []
-}
-
-pub fn StreamingJsonParser.new() -> StreamingJsonParser {
-    StreamingJsonParser {}
-}
-
+/// Appends a chunk incrementally and returns a budgeted `StreamingJsonResult` snapshot.
+/// Existing small-delta callers see fresh snapshots on every chunk; huge open strings/arrays
+/// stay O(N) total by letting the preview lag until credit replenishes or the container closes.
 pub fn StreamingJsonParser.append(mut p: StreamingJsonParser, chunk: str) -> StreamingJsonResult {
-    p.buffer = "${p.buffer}$chunk"
-    parse_streaming_json(p.buffer)
-}
-
-priv fn sj_utf8_expected_len(lead: u8) -> u64 {
-    if lead < 0x80u8 { return 1u64 }
-    if (lead & 0xE0u8) == 0xC0u8 { return 2u64 }
-    if (lead & 0xF0u8) == 0xE0u8 { return 3u64 }
-    if (lead & 0xF8u8) == 0xF0u8 { return 4u64 }
-    1u64
+    let _ = StreamingJsonParser.append_changes(mut p, chunk)
+    let val = StreamingJsonParser.snapshot_budgeted(mut p)
+    match val {
+        .Some(v) => {
+            if p.cached_json_ver != p.snapshot_ver {
+                p.cached_snapshot_json = StreamingJsonValue.to_json(v)
+                p.cached_json_ver = p.snapshot_ver
+            }
+            StreamingJsonResult {
+                json: p.cached_snapshot_json.clone(),
+                value: .Some(v),
+                complete: p.done,
+            }
+        }
+        .None => StreamingJsonResult {
+            value: .None,
+            json: "",
+            complete: false,
+        }
+    }
 }
 
 /// Appends raw transport bytes that may split a multi-byte UTF-8 sequence across chunk boundaries.
@@ -769,7 +1394,6 @@ pub fn StreamingJsonParser.append_bytes(mut p: StreamingJsonParser, bytes: [u8])
     let view = combined.view_of()
     let total = view.len()
     let valid_end = total
-    // Walk back up to 3 bytes from the tail to detect a truncated lead byte sequence.
     let lookback = if total < 4u64 { total } else { 4u64 }
     let k: u64 = 1u64
     while k <= lookback {
@@ -795,11 +1419,149 @@ pub fn StreamingJsonParser.append_bytes(mut p: StreamingJsonParser, bytes: [u8])
             slice_buf.push_byte(view[idx])
         }
         let decoded = (try std.text.from_utf8_slice(slice_buf.view_of())).ok() ?? ""
-        p.buffer = "${p.buffer}$decoded"
+        let _ = StreamingJsonParser.append_changes(mut p, decoded)
     }
-    parse_streaming_json(p.buffer)
+    StreamingJsonParser.snapshot(p)
 }
 
-pub fn StreamingJsonParser.snapshot(p: StreamingJsonParser) -> StreamingJsonResult {
-    parse_streaming_json(p.buffer)
+/// Parses a complete or partial JSON string into a best-effort valid JSON value + completeness status.
+pub fn parse_streaming_json(raw: str) -> StreamingJsonResult {
+    let p = StreamingJsonParser.new()
+    let _ = StreamingJsonParser.append_changes(mut p, raw)
+    let is_complete = p.done
+    if !is_complete && p.stack.is_empty() && !p.open_str_active && p.root_id == SJ_NONE && !p.scalar_buf.is_empty() {
+        let tok = sj_bytes_to_str(p.scalar_buf)
+        if sj_scalar_value(tok).is_some() {
+            is_complete = true
+        }
+    }
+    let val = sj_materialize_node(p, p.root_id, true)
+    match val {
+        .Some(v) => StreamingJsonResult {
+            json: StreamingJsonValue.to_json(v),
+            value: .Some(v),
+            complete: is_complete,
+        }
+        .None => StreamingJsonResult {
+            value: .None,
+            json: "",
+            complete: false,
+        }
+    }
+}
+
+// ============================================================================
+// ToolCallArgumentsStream (upstream `ToolCallArgumentsStream`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ToolCallReplaceResult {
+    pub delta: Option<str> = .None
+    pub arguments_json: str = "{}"
+}
+
+/// Accumulates raw streamed tool-call argument text for one full final parse via
+/// `parse_tool_call_arguments_json`, while using `StreamingJsonParser` for O(N) incremental
+/// partial object snapshots in between.
+pub struct ToolCallArgumentsStream {
+    priv raw_bytes: std.bytes.Bytes
+    pub parser: StreamingJsonParser
+    priv last_ver: u64 = 0u64
+    priv cached_args_json: str = "{}"
+    priv cached_args_val: StreamingJsonValue = .Object { entries: [] }
+}
+
+pub fn ToolCallArgumentsStream.new() -> ToolCallArgumentsStream {
+    ToolCallArgumentsStream {
+        raw_bytes: std.bytes.Bytes.new(),
+        parser: StreamingJsonParser.new(),
+        last_ver: 0u64,
+        cached_args_json: "{}",
+        cached_args_val: .Object { entries: [] },
+    }
+}
+
+pub fn ToolCallArgumentsStream.text(s: ToolCallArgumentsStream) -> str {
+    sj_bytes_to_str(s.raw_bytes)
+}
+
+priv fn tcas_refresh_partial(mut s: ToolCallArgumentsStream) -> () {
+    if !StreamingJsonParser.refresh_snapshot(mut s.parser) {
+        return
+    }
+    if s.parser.snapshot_ver == s.last_ver {
+        return
+    }
+    s.last_ver = s.parser.snapshot_ver
+    match StreamingJsonParser.cached_snapshot_value(s.parser) {
+        .Some(v) => {
+            if v is .Object { .. } {
+                s.cached_args_json = StreamingJsonValue.to_json(v)
+                s.cached_args_val = v.clone()
+            } else {
+                s.cached_args_json = "{}"
+                s.cached_args_val = .Object { entries: [] }
+            }
+        }
+        .None => {
+            s.cached_args_json = "{}"
+            s.cached_args_val = .Object { entries: [] }
+        }
+    }
+}
+
+/// Appends a piece of argument text and returns the current partial arguments object JSON
+/// (`"{}"` when empty, whitespace-only, or when the root value is not a JSON object).
+pub fn ToolCallArgumentsStream.append(mut s: ToolCallArgumentsStream, delta: str) -> str {
+    if delta.is_empty() {
+        return s.cached_args_json.clone()
+    }
+    s.raw_bytes.push_str(delta)
+    let _ = StreamingJsonParser.append_changes(mut s.parser, delta)
+    tcas_refresh_partial(mut s)
+    s.cached_args_json.clone()
+}
+
+/// Appends a piece of argument text and returns the partial arguments as a `StreamingJsonValue` object.
+pub fn ToolCallArgumentsStream.append_value(mut s: ToolCallArgumentsStream, delta: str) -> StreamingJsonValue {
+    let _ = ToolCallArgumentsStream.append(mut s, delta)
+    s.cached_args_val.clone()
+}
+
+/// Takes the provider's complete argument text. When it continues the text received so far,
+/// returns the missing piece as `delta: .Some(...)`; otherwise resets and starts over with
+/// `delta: .None`. Always returns the partial arguments object JSON of `text`.
+pub fn ToolCallArgumentsStream.replace(mut s: ToolCallArgumentsStream, text: str) -> ToolCallReplaceResult {
+    let cur_len = s.raw_bytes.len()
+    let matches_prefix = text.len() >= cur_len
+    if matches_prefix {
+        let v = s.raw_bytes.view_of()
+        for i in 0..cur_len {
+            if text.byte(i) != v[i] {
+                matches_prefix = false
+                break
+            }
+        }
+    }
+    if matches_prefix {
+        let delta = text[cur_len..text.len()].clone()
+        let args_json = if delta.is_empty() {
+            s.cached_args_json.clone()
+        } else {
+            ToolCallArgumentsStream.append(mut s, delta)
+        }
+        return ToolCallReplaceResult { delta: .Some(delta), arguments_json: args_json }
+    }
+    s.raw_bytes = std.bytes.Bytes.new()
+    s.parser = StreamingJsonParser.new()
+    s.last_ver = 0u64
+    s.cached_args_json = "{}"
+    s.cached_args_val = .Object { entries: [] }
+    let args_json = ToolCallArgumentsStream.append(mut s, text)
+    ToolCallReplaceResult { delta: .None, arguments_json: args_json }
+}
+
+/// Finalizes the stream with one full parse via `parse_tool_call_arguments_json`.
+pub fn ToolCallArgumentsStream.finish(s: ToolCallArgumentsStream) -> std.Result<str, str> {
+    parse_tool_call_arguments_json(ToolCallArgumentsStream.text(s))
 }
