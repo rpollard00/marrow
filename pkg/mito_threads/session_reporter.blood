@@ -1,0 +1,871 @@
+/// Session reporter, conversation spend tracking (`ConversationSpending`, `SpendPublisher`),
+/// worker settings tracker (`WorkerSettingsTracker`), and `SessionStartPass` scheduler
+/// for `marrow.mito_threads`.
+namespace marrow.mito_threads
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct UsageCostBucket {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+    pub total: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageLedger {
+    pub version: u64 = 1u64
+    pub models: Vec<UsageCostBucket> = []
+    pub tools: Vec<UsageCostBucket> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpendAnswerEntry {
+    pub id: i64
+    pub conversation_id: i64
+    pub kind: str
+    pub prompt_tokens: u64 = 0u64
+    pub cost_total: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpendViewInput {
+    pub conversation_id: i64
+    pub entries: Vec<SpendAnswerEntry> = []
+    pub appended_entries: Vec<SpendAnswerEntry> = []
+    pub has_before: bool = false
+    pub before_entry_id: i64 = 0
+    pub ledger: Option<UsageLedger> = .None
+}
+
+priv fn sum_ledger(ledger: UsageLedger) -> SpendCosts {
+    let input: f64 = 0.0
+    let output: f64 = 0.0
+    let cache_read: f64 = 0.0
+    let cache_write: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..ledger.models.len() {
+        let b = ledger.models[i]
+        input += b.input
+        output += b.output
+        cache_read += b.cache_read
+        cache_write += b.cache_write
+        total += b.total
+    }
+    for i in 0..ledger.tools.len() {
+        let b = ledger.tools[i]
+        input += b.input
+        output += b.output
+        cache_read += b.cache_read
+        cache_write += b.cache_write
+        total += b.total
+    }
+    SpendCosts { input, output, cache_read, cache_write, total }
+}
+
+priv fn find_newest_answer(
+    entries: [SpendAnswerEntry],
+    conv_id: i64,
+    before: LastAnswerSpend
+) -> LastAnswerSpend {
+    let best = before
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind != ASSISTANT_ENTRY_KIND || e.conversation_id != conv_id {
+            continue
+        }
+        if e.prompt_tokens == 0u64 {
+            continue
+        }
+        match best {
+            .Answer { entry_id, .. } if e.id <= entry_id => continue
+            _ => {
+                best = .Answer { entry_id: e.id, cost: e.cost_total }
+            }
+        }
+    }
+    best
+}
+
+/// Tracks one conversation's cumulative spend (`models` + `tools`) and newest billed answer
+/// across live view updates, splice appends, and bounded page-by-page history recovery.
+pub struct ConversationSpending {
+    pub key: str
+    pub conv_id: i64
+    priv has_ledger: bool = false
+    priv ledger_version: u64 = 0u64
+    priv costs: SpendCosts = SpendCosts {}
+    priv known: bool = false
+    priv last: LastAnswerSpend = .None
+    priv row_version: u64 = 1u64
+    priv cached_name: str = ""
+}
+
+pub fn ConversationSpending.new(key: str, conv_id: i64) -> ConversationSpending {
+    ConversationSpending {
+        key: key.clone(),
+        conv_id,
+    }
+}
+
+pub fn ConversationSpending.is_known(s: ConversationSpending) -> bool {
+    s.known
+}
+
+pub fn ConversationSpending.last_answer(s: ConversationSpending) -> LastAnswerSpend {
+    s.last.clone()
+}
+
+pub fn ConversationSpending.current_costs(s: ConversationSpending) -> SpendCosts {
+    s.costs
+}
+
+/// Records spend updates from a conversation view and its appended splice entries.
+/// Returns `true` if costs or newest answer changed.
+pub fn ConversationSpending.record(mut s: ConversationSpending, view: SpendViewInput) -> bool {
+    let changed = false
+    match view.ledger {
+        .None => {
+            if s.has_ledger {
+                s.has_ledger = false
+                s.ledger_version = 0u64
+                let zero = SpendCosts {}
+                if !same_costs(s.costs, zero) {
+                    changed = true
+                }
+                s.costs = zero
+            }
+        }
+        .Some(ledger) => {
+            if !s.has_ledger || ledger.version != s.ledger_version {
+                s.has_ledger = true
+                s.ledger_version = ledger.version
+                let next_costs = sum_ledger(ledger)
+                if !same_costs(s.costs, next_costs) {
+                    changed = true
+                }
+                s.costs = next_costs
+            }
+        }
+    }
+
+    let prev_known_answer: LastAnswerSpend = match s.last {
+        .Answer { entry_id, cost } if s.known => .Answer { entry_id, cost }
+        _ => .None
+    }
+    let newest = find_newest_answer(view.entries.view_of(), s.conv_id, prev_known_answer.clone())
+    newest = find_newest_answer(view.appended_entries.view_of(), s.conv_id, newest)
+
+    if newest != prev_known_answer {
+        s.last = newest
+        s.known = true
+        changed = true
+    } else if !s.known && !view.has_before {
+        // Window starts the transcript and holds no answer -> definitely none.
+        s.last = .None
+        s.known = true
+        changed = true
+    }
+
+    if changed {
+        s.row_version += 1u64
+    }
+    changed
+}
+
+/// Walks backwards across `history_newest_first` in pages of `SPEND_RECOVER_PAGE` (max `SPEND_RECOVER_PAGES`).
+/// Returns the number of pages scanned. If an answer is found, records it; if the whole history is
+/// exhausted, records `.None`; if the page budget runs out, records `.Unknown`.
+pub fn ConversationSpending.recover_from_history(
+    mut s: ConversationSpending,
+    history_newest_first: [SpendAnswerEntry]
+) -> u64 {
+    if s.known {
+        return 0u64
+    }
+    let pages_read: u64 = 0u64
+    let found: LastAnswerSpend = .Unknown
+    let cursor: u64 = 0u64
+    let total = history_newest_first.len()
+
+    for _page in 0..SPEND_RECOVER_PAGES {
+        pages_read += 1u64
+        let end = if cursor + SPEND_RECOVER_PAGE < total { cursor + SPEND_RECOVER_PAGE } else { total }
+        let hit: LastAnswerSpend = .None
+        for i in cursor..end {
+            let e = history_newest_first[i]
+            if e.kind == ASSISTANT_ENTRY_KIND && e.conversation_id == s.conv_id && e.prompt_tokens > 0u64 {
+                hit = .Answer { entry_id: e.id, cost: e.cost_total }
+                break
+            }
+        }
+        if hit is .Answer { .. } {
+            found = hit
+            break
+        }
+        if end >= total {
+            found = .None
+            break
+        }
+        cursor = end
+    }
+
+    // A live view arriving concurrently may already have populated `known`.
+    if !s.known {
+        s.last = found
+        s.known = true
+        s.row_version += 1u64
+    }
+    pages_read
+}
+
+/// Marks recovery failure (`last = .Unknown`) so the session spend can still publish.
+pub fn ConversationSpending.mark_recover_failed(mut s: ConversationSpending) -> () {
+    if !s.known {
+        s.last = .Unknown
+        s.known = true
+        s.row_version += 1u64
+    }
+}
+
+pub fn ConversationSpending.to_row(mut s: ConversationSpending, name: str) -> ConversationSpendRow {
+    if s.cached_name != name {
+        s.cached_name = name.clone()
+        s.row_version += 1u64
+    }
+    ConversationSpendRow {
+        conversation: s.key.clone(),
+        name: name.clone(),
+        costs: s.costs,
+        last: s.last.clone(),
+        version: s.row_version,
+    }
+}
+
+/// Publishes complete `SessionSpendSnapshot` values, suppressing partial sums, unchanged
+/// snapshots, and any publication after `close()` or context abort.
+pub struct SpendPublisher {
+    pub published: Vec<SessionSpendSnapshot> = []
+    priv has_last: bool = false
+    priv last_main: str = ""
+    priv last_rows: Vec<ConversationSpendRow> = []
+    priv closed: bool = false
+    priv aborted: bool = false
+}
+
+pub fn SpendPublisher.new() -> SpendPublisher {
+    SpendPublisher {}
+}
+
+pub fn SpendPublisher.close(mut p: SpendPublisher) -> () {
+    p.closed = true
+}
+
+pub fn SpendPublisher.abort(mut p: SpendPublisher) -> () {
+    p.aborted = true
+}
+
+priv fn same_spend_rows(a: [ConversationSpendRow], b: [ConversationSpendRow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].conversation != b[i].conversation
+            || a[i].name != b[i].name
+            || a[i].version != b[i].version
+        {
+            return false
+        }
+    }
+    true
+}
+
+pub fn SpendPublisher.publish_if_changed(mut p: SpendPublisher, maybe_spend: Option<SessionSpendSnapshot>) -> bool {
+    if p.closed || p.aborted { return false }
+    let .Some(spend) = maybe_spend else { return false }
+    if p.has_last && p.last_main == spend.main && same_spend_rows(p.last_rows.view_of(), spend.conversations.view_of()) {
+        return false
+    }
+    p.has_last = true
+    p.last_main = spend.main.clone()
+    p.last_rows = spend.conversations.clone()
+    p.published.push(spend.clone())
+    true
+}
+
+// ============================================================================
+// Reporter State Machine
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ReporterConvView {
+    pub conv_id: i64
+    pub top_level: bool = true
+    pub run: RunState = .Idle
+    pub model: Option<SessionModelChoice> = .None
+    pub generation_partial_tag: str = ""
+    pub last_entry_at: i64 = 0
+    pub last_input_at: i64 = 0
+    pub last_final_answer_at: i64 = 0
+    pub spend: SpendViewInput
+}
+
+pub struct ReporterSeenConv {
+    pub key: str
+    pub conv_id: i64
+    pub name: str
+    pub observed: bool = false
+    pub attached: bool = false
+    pub attach_failed: bool = false
+    pub top_level: bool = true
+    pub model: Option<SessionModelChoice> = .None
+    pub run: RunState = .Idle
+    pub started_at: i64 = 0
+    pub last_activity_at: i64 = 0
+    pub last_message_at: i64 = 0
+    pub answered_at: i64 = 0
+    pub location_moves: u64 = 0u64
+    pub has_location: bool = false
+    pub location: Option<SessionLocation> = .None
+    pub spending: ConversationSpending
+}
+
+@derive(Eq, Show)
+pub struct ReporterApplied {
+    pub run: RunState
+    pub busy: u64
+    pub conversations: Vec<ConversationInfo>
+    pub last_message_at: i64
+    pub answered_at: i64
+    pub wake_at: Option<i64>
+    pub active: bool
+}
+
+priv fn same_model_opt(a: Option<SessionModelChoice>, b: Option<SessionModelChoice>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.provider == y.provider && x.model == y.model && x.thinking == y.thinking
+        _ => false
+    }
+}
+
+priv fn same_location_opt(a: Option<SessionLocation>, b: Option<SessionLocation>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.machine == y.machine && x.folder == y.folder
+        _ => false
+    }
+}
+
+priv fn same_conv_info(a: ConversationInfo, b: ConversationInfo) -> bool {
+    a.conversation == b.conversation
+        && a.name == b.name
+        && a.last_activity_at == b.last_activity_at
+        && same_location_opt(a.location, b.location)
+        && same_model_opt(a.model, b.model)
+        && a.run == b.run
+}
+
+priv fn find_conv_info(list: [ConversationInfo], key: str) -> Option<ConversationInfo> {
+    for i in 0..list.len() {
+        if list[i].conversation == key {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+/// Pure, synchronous-observer-safe session reporter driving `OwnAgent.report` and `SpendPublisher`.
+/// Guarantees:
+/// - Conversations are reported only once observed (never idle stand-ins).
+/// - Early `advance_view` changes override older initial attach snapshots.
+/// - Zero location reads occur inside `advance_view`.
+/// - Streamed partials produce no report and no location read.
+/// - Locations resolve only after `sync()` (settings changes), never on run start.
+/// - Failed attachments retry on the next `sync()` while healthy conversations continue reporting.
+/// - A change arriving during a failed report triggers one retry, never an infinite loop.
+pub struct SessionReporter {
+    pub main_key: str
+    pub named_subagents: Vec<(str, str)> = [] // (key, name)
+    pub wake_at: Option<i64> = .None
+    pub active: bool = false
+    pub harness_attached: bool = false
+    pub harness_closing: bool = false
+    pub seq: i64 = 0
+    pub whole: bool = true
+    pub dirty: bool = false
+    pub aborted: bool = false
+    pub gone: bool = false
+    pub moves: u64 = 0u64
+    pub reads_inside_advance: u64 = 0u64
+    pub location_reads: Vec<str> = []
+    pub sent_reports: Vec<SessionReport> = []
+    pub spend_publisher: SpendPublisher
+    priv in_advance: bool = false
+    priv applied: Option<ReporterApplied> = .None
+    priv followed: Vec<ReporterSeenConv> = []
+}
+
+pub fn SessionReporter.new(main_key: str) -> SessionReporter {
+    SessionReporter {
+        main_key: main_key.clone(),
+        spend_publisher: SpendPublisher.new(),
+    }
+}
+
+pub fn SessionReporter.attach_harness(mut r: SessionReporter, attached: bool) -> () {
+    if !attached {
+        r.harness_attached = false
+        r.followed.clear()
+        return
+    }
+    r.harness_attached = true
+    r.harness_closing = false
+    r.followed.clear()
+    r.sync()
+}
+
+pub fn SessionReporter.abort_context(mut r: SessionReporter) -> () {
+    r.aborted = true
+    r.spend_publisher.abort()
+}
+
+pub fn SessionReporter.close(mut r: SessionReporter) -> () {
+    r.gone = true
+    r.harness_attached = false
+    r.followed.clear()
+    r.spend_publisher.close()
+}
+
+priv fn find_followed_idx(list: [ReporterSeenConv], key: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_named_conv(main_key: str, subs: [(str, str)], key: str) -> bool {
+    if key == main_key { return true }
+    for i in 0..subs.len() {
+        if subs[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn conv_id_from_key(key: str) -> i64 {
+    (try std.num.parse_i64(key)).ok() ?? 1
+}
+
+/// Synchronizes followed conversations with `main_key` and `named_subagents`.
+/// Bumps `moves` so locations are re-resolved on the next `flush()`, and retries any
+/// conversation whose previous attachment failed.
+pub fn SessionReporter.sync(mut r: SessionReporter) -> () {
+    if !r.harness_attached || r.harness_closing { return }
+    // Drop ended conversations.
+    let kept: Vec<ReporterSeenConv> = []
+    for i in 0..r.followed.len() {
+        let item = r.followed[i].clone()
+        if is_named_conv(r.main_key, r.named_subagents.view_of(), item.key) {
+            kept.push(item)
+        }
+    }
+    r.followed = kept
+
+    // Ensure main conversation is followed (or retried if previous attach failed).
+    if find_followed_idx(r.followed.view_of(), r.main_key) is .Some(idx) {
+        r.followed[idx].name = MAIN_CONVERSATION_NAME
+        if r.followed[idx].attach_failed {
+            r.followed[idx].attach_failed = false
+        }
+    } else {
+        r.followed.push(ReporterSeenConv {
+            key: r.main_key.clone(),
+            conv_id: conv_id_from_key(r.main_key),
+            name: MAIN_CONVERSATION_NAME,
+            spending: ConversationSpending.new(r.main_key, conv_id_from_key(r.main_key)),
+        })
+    }
+
+    // Ensure each named subagent is followed (update name if changed; retry if failed).
+    for i in 0..r.named_subagents.len() {
+        let (sub_key, sub_name) = r.named_subagents[i]
+        if sub_key == r.main_key { continue }
+        if find_followed_idx(r.followed.view_of(), sub_key) is .Some(idx) {
+            if r.followed[idx].name != sub_name {
+                r.followed[idx].name = sub_name.clone()
+            }
+            if r.followed[idx].attach_failed {
+                r.followed[idx].attach_failed = false
+            }
+        } else {
+            r.followed.push(ReporterSeenConv {
+                key: sub_key.clone(),
+                conv_id: conv_id_from_key(sub_key),
+                name: sub_name.clone(),
+                spending: ConversationSpending.new(sub_key, conv_id_from_key(sub_key)),
+            })
+        }
+    }
+
+    r.moves += 1u64
+    r.dirty = true
+}
+
+/// Records a failed attachment for `key` so healthy conversations still report and
+/// `key` will be retried on the next `sync()`.
+pub fn SessionReporter.record_attach_failure(mut r: SessionReporter, key: str) -> () {
+    if find_followed_idx(r.followed.view_of(), key) is .Some(idx) {
+        r.followed[idx].attach_failed = true
+        r.followed[idx].attached = false
+        r.followed[idx].observed = false
+        r.dirty = true
+    }
+}
+
+/// Records a synchronous observer `advance` event. Never calls location resolvers or sends reports.
+pub fn SessionReporter.advance_view(mut r: SessionReporter, key: str, view: ReporterConvView) -> () {
+    r.in_advance = true
+    if find_followed_idx(r.followed.view_of(), key) is .Some(idx) {
+        r.record_into(idx, view)
+    }
+    r.in_advance = false
+}
+
+/// Completes an initial attachment for `key`. If `advance_view` already fired before attachment
+/// returned, the earlier newer view wins and `initial_view` is ignored.
+pub fn SessionReporter.complete_attach(
+    mut r: SessionReporter,
+    key: str,
+    initial_view: ReporterConvView,
+    history_newest_first: [SpendAnswerEntry] = []
+) -> u64 {
+    let .Some(idx) = find_followed_idx(r.followed.view_of(), key) else { return 0u64 }
+    r.followed[idx].attached = true
+    r.followed[idx].attach_failed = false
+    if !r.followed[idx].observed {
+        r.record_into(idx, initial_view)
+    }
+    if !r.followed[idx].spending.is_known() {
+        return r.followed[idx].spending.recover_from_history(history_newest_first)
+    }
+    0u64
+}
+
+priv fn SessionReporter.record_into(mut r: SessionReporter, idx: u64, view: ReporterConvView) -> () {
+    let seen = r.followed[idx].clone()
+    let spend_changed = seen.spending.record(view.spend)
+
+    let next_activity = if view.last_entry_at > seen.last_activity_at { view.last_entry_at } else { seen.last_activity_at }
+    let next_msg = if view.last_input_at > seen.last_message_at { view.last_input_at } else { seen.last_message_at }
+    if view.last_final_answer_at > next_msg {
+        next_msg = view.last_final_answer_at
+    }
+    let next_answered = if view.last_final_answer_at > seen.answered_at { view.last_final_answer_at } else { seen.answered_at }
+
+    let unchanged = seen.observed
+        && seen.run == view.run
+        && same_model_opt(seen.model, view.model)
+        && seen.top_level == view.top_level
+        && seen.last_activity_at == next_activity
+        && seen.last_message_at == next_msg
+        && seen.answered_at == next_answered
+
+    if !unchanged {
+        seen.observed = true
+        seen.top_level = view.top_level
+        seen.model = view.model.clone()
+        seen.run = view.run.clone()
+        seen.last_activity_at = next_activity
+        seen.last_message_at = next_msg
+        seen.answered_at = next_answered
+        r.dirty = true
+    }
+    r.followed[idx] = seen
+    if spend_changed {
+        let _ = r.try_publish_spend()
+    }
+}
+
+pub fn SessionReporter.set_active(mut r: SessionReporter, active: bool) -> () {
+    if r.active != active {
+        r.active = active
+        r.dirty = true
+    }
+}
+
+pub fn SessionReporter.set_wake_at(mut r: SessionReporter, wake_at: Option<i64>) -> () {
+    if r.wake_at != wake_at {
+        r.wake_at = wake_at
+        r.dirty = true
+    }
+}
+
+/// Computes the complete spend snapshot only if every named conversation is followed, observed,
+/// and has known newest answer (never returns a partial sum).
+pub fn SessionReporter.build_spend_snapshot(mut r: SessionReporter) -> Option<SessionSpendSnapshot> {
+    if !r.harness_attached || r.harness_closing { return .None }
+    let rows: Vec<ConversationSpendRow> = []
+    let .Some(main_idx) = find_followed_idx(r.followed.view_of(), r.main_key) else { return .None }
+    if !r.followed[main_idx].observed || !r.followed[main_idx].spending.is_known() {
+        return .None
+    }
+    rows.push(r.followed[main_idx].spending.to_row(r.followed[main_idx].name))
+    for i in 0..r.named_subagents.len() {
+        let (sub_key, _sub_name) = r.named_subagents[i]
+        if sub_key == r.main_key { continue }
+        let .Some(sidx) = find_followed_idx(r.followed.view_of(), sub_key) else { return .None }
+        if !r.followed[sidx].observed || !r.followed[sidx].spending.is_known() {
+            return .None
+        }
+        rows.push(r.followed[sidx].spending.to_row(r.followed[sidx].name))
+    }
+    .Some(SessionSpendSnapshot {
+        main: r.main_key.clone(),
+        conversations: rows,
+    })
+}
+
+pub fn SessionReporter.try_publish_spend(mut r: SessionReporter) -> bool {
+    if r.aborted || r.gone { return false }
+    let snap = r.build_spend_snapshot()
+    r.spend_publisher.publish_if_changed(snap)
+}
+
+/// Resolves stale locations outside `advance_view`, builds the next whole or delta report,
+/// and submits it to `send_fn`-equivalent (`apply_answer` result).
+/// Returns the built report if one was emitted.
+pub fn SessionReporter.build_next_report(
+    mut r: SessionReporter,
+    resolve_location: fn(str) -> Option<SessionLocation>
+) -> Option<SessionReport> {
+    if r.gone || r.aborted || !r.harness_attached || r.harness_closing || !r.dirty {
+        return .None
+    }
+    r.dirty = false
+
+    // Resolve stale locations strictly after `moves` incremented.
+    for i in 0..r.followed.len() {
+        if r.followed[i].observed && (!r.followed[i].has_location || r.followed[i].location_moves != r.moves) {
+            if r.in_advance {
+                r.reads_inside_advance += 1u64
+            }
+            r.location_reads.push(r.followed[i].key.clone())
+            r.followed[i].location = resolve_location(r.followed[i].key)
+            r.followed[i].location_moves = r.moves
+            r.followed[i].has_location = true
+        }
+    }
+
+    // Wait until every active (non-failed-attach) followed conversation is observed.
+    let conv_infos: Vec<ConversationInfo> = []
+    let busy: u64 = 0u64
+    let last_msg: i64 = 0
+    let answered: i64 = 0
+    let has_main = false
+    let main_run: RunState = .Idle
+
+    for i in 0..r.followed.len() {
+        let s = r.followed[i]
+        if s.attach_failed {
+            continue
+        }
+        if !s.observed {
+            return .None
+        }
+        if s.run is .Busy { .. } {
+            busy += 1u64
+        }
+        if s.top_level {
+            if s.last_message_at > last_msg { last_msg = s.last_message_at }
+            if s.answered_at > answered { answered = s.answered_at }
+        }
+        let info = ConversationInfo {
+            conversation: s.key.clone(),
+            name: s.name.clone(),
+            model: s.model.clone(),
+            location: s.location.clone(),
+            run: s.run.clone(),
+            last_activity_at: s.last_activity_at,
+        }
+        if s.key == r.main_key {
+            has_main = true
+            main_run = s.run.clone()
+        }
+        conv_infos.push(info)
+    }
+
+    if !has_main {
+        return .None
+    }
+
+    let now = ReporterApplied {
+        run: main_run,
+        busy,
+        conversations: conv_infos,
+        last_message_at: last_msg,
+        answered_at: answered,
+        wake_at: r.wake_at,
+        active: r.active,
+    }
+
+    let report: Option<SessionReport> = match r.applied {
+        .None => {
+            r.seq += 1
+            .Some(SessionReport {
+                kind: "whole",
+                seq: r.seq,
+                has_run: true,
+                run: now.run.clone(),
+                has_busy: true,
+                busy: now.busy,
+                has_conversations: true,
+                conversations: now.conversations.clone(),
+                ended: [],
+                has_last_message_at: true,
+                last_message_at: now.last_message_at,
+                has_answered_at: true,
+                answered_at: now.answered_at,
+                has_wake_at: true,
+                wake_at: now.wake_at,
+                has_active: true,
+                active: now.active,
+            })
+        }
+        .Some(prev) => {
+            if r.whole {
+                r.seq += 1
+                .Some(SessionReport {
+                    kind: "whole",
+                    seq: r.seq,
+                    has_run: true,
+                    run: now.run.clone(),
+                    has_busy: true,
+                    busy: now.busy,
+                    has_conversations: true,
+                    conversations: now.conversations.clone(),
+                    ended: [],
+                    has_last_message_at: true,
+                    last_message_at: now.last_message_at,
+                    has_answered_at: true,
+                    answered_at: now.answered_at,
+                    has_wake_at: true,
+                    wake_at: now.wake_at,
+                    has_active: true,
+                    active: now.active,
+                })
+            } else {
+                let changed_convs: Vec<ConversationInfo> = []
+                for i in 0..now.conversations.len() {
+                    let ci = now.conversations[i].clone()
+                    let old_opt = find_conv_info(prev.conversations.view_of(), ci.conversation)
+                    let is_same = match old_opt {
+                        .Some(old) => same_conv_info(old, ci)
+                        .None => false
+                    }
+                    if !is_same {
+                        changed_convs.push(ci)
+                    }
+                }
+                let ended: Vec<str> = []
+                for i in 0..prev.conversations.len() {
+                    let pk = prev.conversations[i].conversation.clone()
+                    if find_conv_info(now.conversations.view_of(), pk).is_none() {
+                        ended.push(pk)
+                    }
+                }
+                let has_run = prev.run != now.run
+                let has_busy = prev.busy != now.busy
+                let has_convs = !changed_convs.is_empty()
+                let has_msg = prev.last_message_at != now.last_message_at
+                let has_ans = prev.answered_at != now.answered_at
+                let has_wake = prev.wake_at != now.wake_at
+                let has_act = prev.active != now.active
+                if !has_run && !has_busy && !has_convs && ended.is_empty() && !has_msg && !has_ans && !has_wake && !has_act {
+                    .None
+                } else {
+                    r.seq += 1
+                    .Some(SessionReport {
+                        kind: "changes",
+                        seq: r.seq,
+                        has_run,
+                        run: now.run.clone(),
+                        has_busy,
+                        busy: now.busy,
+                        has_conversations: has_convs,
+                        conversations: changed_convs,
+                        ended,
+                        has_last_message_at: has_msg,
+                        last_message_at: now.last_message_at,
+                        has_answered_at: has_ans,
+                        answered_at: now.answered_at,
+                        has_wake_at: has_wake,
+                        wake_at: now.wake_at,
+                        has_active: has_act,
+                        active: now.active,
+                    })
+                }
+            }
+        }
+    }
+
+    if report is .Some(rep) {
+        r.sent_reports.push(rep.clone())
+        // Tentatively cache pending state via `record_report_answer` once server answers.
+        r.applied = .Some(now)
+        r.whole = false
+        return .Some(rep)
+    }
+    .None
+}
+
+/// Applies the server's `ReportAnswer` (or transport failure via `failed: true`).
+/// On transport failure, forces the next report to be `whole` so dropped changes are never lost.
+pub fn SessionReporter.record_report_outcome(
+    mut r: SessionReporter,
+    failed: bool,
+    answer: ReportAnswer
+) -> () {
+    if failed {
+        r.whole = true
+        return
+    }
+    match answer {
+        .Applied => {
+            r.whole = false
+        }
+        .SendWhole => {
+            r.whole = true
+            r.dirty = true
+        }
+        .Behind { seq } => {
+            r.seq = seq
+            r.whole = true
+            r.dirty = true
+        }
+        .Stale => {
+            r.dirty = false
+        }
+        .Gone => {
+            r.close()
+        }
+    }
+}
+
+/// Re-marks a reporter after an explicit change during an in-flight failure so it retries once
+/// and stops on lasting failure (no infinite retry loop).
+pub fn SessionReporter.flush_with_outcome(
+    mut r: SessionReporter,
+    resolve_location: fn(str) -> Option<SessionLocation>,
+    send_report: fn(SessionReport) -> Result<ReportAnswer, str>
+) -> u64 {
+    let attempts: u64 = 0u64
+    while r.dirty && !r.gone && !r.aborted {
+        let .Some(rep) = r.build_next_report(resolve_location) else { break }
+        attempts += 1u64
+        match send_report(rep) {
+            .Ok(ans) => r.record_report_outcome(false, ans)
+            .Err(_) => r.record_report_outcome(true, .Stale)
+        }
+    }
+    attempts
+}
