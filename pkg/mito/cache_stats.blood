@@ -1,0 +1,220 @@
+/// Session prompt-cache miss detection and cumulative waste accounting.
+/// Wired into `pkg/mito/tui_driver.blood` (`rebuild_transcript_from_store` / live notices)
+/// and `pkg/mito/rpc.blood` (`encode_session_stats_response`).
+///
+/// Mirrors upstream `packages/coding-agent/src/core/cache-stats.ts`.
+namespace marrow.mito
+
+pub const CACHE_TTL_MS: i64 = 300000
+pub const CACHE_NOISE_FLOOR_TOKENS: u64 = 1024u64
+
+@derive(Eq, Show)
+pub struct CacheMiss {
+    pub missed_tokens: u64
+    pub missed_cost: f64
+    pub idle_ms: i64
+    pub model_changed: bool
+}
+
+@derive(Eq, Show)
+pub struct CacheWasteTotals {
+    pub missed_tokens: u64 = 0u64
+    pub missed_cost: f64 = 0.0
+    pub miss_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct CacheMissEntry {
+    pub entry_id: str
+    pub miss: CacheMiss
+}
+
+struct PrevCacheRequest {
+    prompt_tokens: u64
+    model_key: str
+    timestamp_ms: i64
+    reported_cache: bool
+}
+
+priv fn cache_served_model_key(msg: marrow.mito_ai.AssistantMessage) -> str {
+    let model_id = msg.response_model ?? msg.model
+    "${msg.provider}/$model_id"
+}
+
+priv fn cache_parse_iso_ms(ts: str) -> i64 {
+    let num_opt: Option<i64> = try std.num.parse_i64(ts)
+    if num_opt is .Some(v) {
+        return v
+    }
+    if (try std.time.parse_rfc3339(ts)) is .Ok(t) {
+        return t.ns / 1_000_000
+    }
+    0
+}
+
+priv fn cache_lookup_read_price_per_m(
+    provider: str,
+    model_id: str,
+    prices: Vec<(str, str, f64)>,
+) -> f64 {
+    for p in prices {
+        if p.0 == provider && p.1 == model_id {
+            return p.2
+        }
+    }
+    0.0
+}
+
+priv fn cache_detect_miss_inner(
+    prev_opt: Option<PrevCacheRequest>,
+    msg: marrow.mito_ai.AssistantMessage,
+    prices: Vec<(str, str, f64)>,
+) -> Option<CacheMiss> {
+    let .Some(prev) = prev_opt else { return .None }
+    let u = msg.usage
+    let prompt_tokens = u.input + u.cache_read + u.cache_write
+    if prompt_tokens == 0u64 { return .None }
+    if u.cache_read + u.cache_write == 0u64 && !prev.reported_cache {
+        return .None
+    }
+    let overlap = if prev.prompt_tokens < prompt_tokens { prev.prompt_tokens } else { prompt_tokens }
+    if overlap <= u.cache_read { return .None }
+    let missed = overlap - u.cache_read
+    if missed <= CACHE_NOISE_FLOOR_TOKENS { return .None }
+
+    let paid_tokens = u.input + u.cache_write
+    let paid_per_tok = if paid_tokens > 0u64 {
+        (u.cost.input + u.cost.cache_write) / paid_tokens.to_f64()
+    } else {
+        0.0
+    }
+    let read_per_tok = if u.cache_read > 0u64 {
+        u.cost.cache_read / u.cache_read.to_f64()
+    } else {
+        cache_lookup_read_price_per_m(msg.provider, msg.model, prices) / 1000000.0
+    }
+    let diff = paid_per_tok - read_per_tok
+    let delta_cost = if diff > 0.0 { missed.to_f64() * diff } else { 0.0 }
+    let raw_idle = msg.timestamp_ms - prev.timestamp_ms
+    let idle = if raw_idle > 0 { raw_idle } else { 0 }
+    .Some(CacheMiss {
+        missed_tokens: missed,
+        missed_cost: delta_cost,
+        idle_ms: idle,
+        model_changed: cache_served_model_key(msg) != prev.model_key,
+    })
+}
+
+priv fn cache_as_prev_request(
+    msg: marrow.mito_ai.AssistantMessage,
+    prev_reported: bool,
+) -> Option<PrevCacheRequest> {
+    let u = msg.usage
+    let prompt_tokens = u.input + u.cache_read + u.cache_write
+    if prompt_tokens == 0u64 { return .None }
+    .Some(PrevCacheRequest {
+        prompt_tokens: prompt_tokens,
+        model_key: cache_served_model_key(msg),
+        timestamp_ms: msg.timestamp_ms,
+        reported_cache: prev_reported || (u.cache_read + u.cache_write > 0u64),
+    })
+}
+
+priv fn scan_cache_entries(
+    entries: Vec<marrow.mito_core.SessionEntry>,
+    prices: Vec<(str, str, f64)>,
+) -> (Option<PrevCacheRequest>, CacheWasteTotals, Vec<CacheMissEntry>) {
+    let prev: Option<PrevCacheRequest> = .None
+    let totals = CacheWasteTotals {}
+    let misses: Vec<CacheMissEntry> = []
+
+    for e in entries {
+        match e.payload {
+            .Compaction { .. } | .BranchSummary { .. } => {
+                prev = .None
+            }
+            .Usage { kind, provider, model, usage, .. } => {
+                if kind == "cache_warm" {
+                    let pt = usage.input + usage.cache_read + usage.cache_write
+                    if pt > 0u64 {
+                        prev = .Some(PrevCacheRequest {
+                            prompt_tokens: pt,
+                            model_key: "$provider/$model",
+                            timestamp_ms: cache_parse_iso_ms(e.timestamp),
+                            reported_cache: true,
+                        })
+                    }
+                }
+            }
+            .Message { message: .Assistant { msg } } => {
+                if cache_detect_miss_inner(prev, msg, prices) is .Some(miss) {
+                    totals.missed_tokens += miss.missed_tokens
+                    totals.missed_cost += miss.missed_cost
+                    totals.miss_count += 1u64
+                    misses.push(CacheMissEntry { entry_id: e.id.clone(), miss: miss })
+                }
+                let prev_rep = match prev {
+                    .Some(p) => p.reported_cache
+                    .None => false
+                }
+                if cache_as_prev_request(msg, prev_rep) is .Some(np) {
+                    prev = .Some(np)
+                }
+            }
+            _ => ()
+        }
+    }
+    (prev, totals, misses)
+}
+
+/// Builds a `(provider, model_id, cache_read_price_per_m)` table from `ModelRegistry`.
+pub fn model_cache_read_prices(reg: marrow.mito_ai.ModelRegistry) -> Vec<(str, str, f64)> {
+    let out: Vec<(str, str, f64)> = []
+    for p in reg.providers {
+        for m in p.models {
+            out.push((m.provider.clone(), m.id.clone(), m.cost.cache_read))
+        }
+    }
+    out
+}
+
+/// Computes cumulative cache waste across a session branch.
+pub fn compute_cache_waste(
+    entries: Vec<marrow.mito_core.SessionEntry>,
+    prices: Vec<(str, str, f64)>,
+) -> CacheWasteTotals {
+    let (_, totals, _) = scan_cache_entries(entries, prices)
+    totals
+}
+
+/// Collects all counted cache misses keyed by their session entry ID.
+pub fn collect_cache_misses(
+    entries: Vec<marrow.mito_core.SessionEntry>,
+    prices: Vec<(str, str, f64)>,
+) -> Vec<CacheMissEntry> {
+    let (_, _, misses) = scan_cache_entries(entries, prices)
+    misses
+}
+
+/// Detects a cache miss on a just-completed assistant message relative to prior entries.
+pub fn detect_cache_miss(
+    entries: Vec<marrow.mito_core.SessionEntry>,
+    msg: marrow.mito_ai.AssistantMessage,
+    prices: Vec<(str, str, f64)>,
+) -> Option<CacheMiss> {
+    let (prev, _, _) = scan_cache_entries(entries, prices)
+    cache_detect_miss_inner(prev, msg, prices)
+}
+
+/// Formats a concise user-facing transcript notice for a cache miss.
+pub fn format_cache_miss_notice(miss: CacheMiss) -> str {
+    let k = miss.missed_tokens / 1000u64
+    let reason = if miss.model_changed {
+        "model changed"
+    } else if miss.idle_ms > CACHE_TTL_MS {
+        "idle > 5m"
+    } else {
+        "prefix miss"
+    }
+    "Cache miss: ${k}k tokens re-billed ($reason)"
+}
