@@ -877,6 +877,9 @@ pub struct SessionDocEngine {
     pub cache_misses: u64
     pub document_reads: u64
     pub failed_error: Option<str>
+    pub adopting: bool
+    pub had_listener_at_adopt: bool
+    priv listeners_len_at_adopt: u64
     priv cache: Map<marrow.cyto_core.DocumentId, CachedVersionedDoc>
     priv held: Map<marrow.cyto_core.DocumentId, HeldDeferredEntry>
     priv tx_pins: Map<marrow.cyto_core.DocumentId, u64>
@@ -903,6 +906,9 @@ pub fn SessionDocEngine.new() -> SessionDocEngine {
         cache_misses: 0u64
         document_reads: 0u64
         failed_error: .None
+        adopting: false
+        had_listener_at_adopt: false
+        listeners_len_at_adopt: 0u64
         cache: Map.new()
         held: Map.new()
         tx_pins: Map.new()
@@ -1580,8 +1586,10 @@ pub fn SessionDocEngine.commit_observer_events(eng: SessionDocEngine, obs_id: u6
 }
 
 priv fn notify_commit_observers(mut eng: SessionDocEngine, seq: u64, writes: Vec<DocWriteRecord>) -> () {
+    let any_active = false
     for i in 0..eng.commit_observers.len() {
         if eng.commit_observers[i].active {
+            any_active = true
             eng.commit_observers[i].events.push(CommitObserverEvent {
                 seq
                 writes: writes.clone()
@@ -1589,6 +1597,55 @@ priv fn notify_commit_observers(mut eng: SessionDocEngine, seq: u64, writes: Vec
             })
         }
     }
+    eng.had_listener_at_adopt = any_active
+    eng.listeners_len_at_adopt = eng.commit_observers.len()
+}
+
+/// Dispatches queued commit-observer events using the adoption-time listener gate (`#23318`):
+/// a host listener registered *during* a publication receives that publication ONLY when at
+/// least one host listener was already registered when Storage adopted the commit.
+pub fn SessionDocEngine.dispatch_commit_observers_during_pub(
+    mut eng: SessionDocEngine,
+    handler: (u64, CommitObserverEvent) -> Result<(), str>
+) -> u64 {
+    if !eng.had_listener_at_adopt {
+        return 0u64
+    }
+    let delivered: u64 = 0u64
+    let i: u64 = 0u64
+    let pub_seq: u64 = if eng.host_publications.is_empty() { 0u64 } else { eng.host_publications[eng.host_publications.len() - 1u64].0 }
+    let pub_writes: Vec<DocWriteRecord> = if eng.host_publications.is_empty() { [] } else { eng.host_publications[eng.host_publications.len() - 1u64].1.clone() }
+    let initial_len = eng.listeners_len_at_adopt
+    while i < eng.commit_observers.len() {
+        if eng.commit_observers[i].active {
+            let oid = eng.commit_observers[i].id
+            let batch = eng.commit_observers[i].events.clone()
+            eng.commit_observers[i].events = []
+            if i >= initial_len && batch.is_empty() {
+                batch.push(CommitObserverEvent {
+                    seq: pub_seq
+                    writes: pub_writes.clone()
+                    ended: .None
+                })
+            }
+            for j in 0..batch.len() {
+                if !eng.commit_observers[i].active { break }
+                let ev = batch[j].clone()
+                delivered += 1u64
+                match handler(oid, ev) {
+                    .Ok(()) => ()
+                    .Err(msg) => {
+                        eng.commit_observers[i].active = false
+                        eng.commit_observers[i].events = []
+                        eng.commit_observers[i].closed_end = .Some(.ListenerError { message: msg.clone() })
+                        eng.reports.push("listener_error:$msg")
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    delivered
 }
 
 /// Dispatches queued commit-observer events in registration order. If `handler` returns
@@ -1962,9 +2019,14 @@ pub fn SessionDocEngine.flush_held_documents(
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
 
+    eng.adopting = true
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
-        .Ok(r) => r
+        .Ok(r) => {
+            eng.adopting = false
+            r
+        }
         .Err(e) => {
+            eng.adopting = false
             // If Storage rejected after actually adopting the held changes (e.g.,
             // CrashAfterCommitBeforeReply), publish the stored writes to observers
             // and host listeners FIRST, then fail the Session (`#23589`).
@@ -2846,9 +2908,14 @@ pub fn SessionDocEngine.commit_doc_mutations_with_ctx(
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
 
+    eng.adopting = true
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
-        .Ok(r) => r
+        .Ok(r) => {
+            eng.adopting = false
+            r
+        }
         .Err(e) => {
+            eng.adopting = false
             eng.fail_engine(mut sess, "$e")
             fail e
         }
@@ -2977,6 +3044,37 @@ pub fn SessionDocEngine.commit_doc_mutations(
         mut sess, mutations, extra_entries, persistence, now_ms,
         WatchCommitContext.empty(), migrate_fn, checkpoint_when
     )?
+}
+
+/// Applies one atomic document transaction and executes `during_pub` + adoption-gated
+/// commit-observer dispatch strictly inside the publication phase (`eng.adopting == false`,
+/// using `eng.had_listener_at_adopt` captured at adoption) (`#23318`, `#23314`).
+pub fn SessionDocEngine.commit_doc_mutations_with_pub_callback(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    mutations: Vec<DocTxMutation>,
+    extra_entries: Vec<(marrow.cyto_core.ConversationId, str, str)>,
+    persistence: PersistenceMode,
+    now_ms: i64,
+    migrate_fn: (DocDefinition, str, u32) -> Result<str, str>,
+    checkpoint_when: (DocDefinition, str, Vec<DocOp>, u64) -> Result<bool, str>,
+    during_pub: (mut SessionDocEngine, u64) -> (),
+    observer_handler: (u64, CommitObserverEvent) -> Result<(), str>
+) -> Result<(DocCommitOutcome, u64), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let outcome_res = eng.commit_doc_mutations_with_ctx(
+        mut sess, mutations, extra_entries, persistence, now_ms,
+        WatchCommitContext.empty(), migrate_fn, checkpoint_when
+    )?
+    let outcome = outcome_res?
+    let delivered: u64 = 0u64
+    if outcome.stored_to_db {
+        during_pub(mut eng, outcome.commit_seq)
+        delivered = eng.dispatch_commit_observers_during_pub(observer_handler)
+    }
+    .Ok((outcome, delivered))
 }
 
 /// Applies one atomic document transaction against real SQLite (`DurableStore`), then
@@ -3274,9 +3372,14 @@ pub fn SessionDocEngine.fork_with_policies(
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
 
+    eng.adopting = true
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
-        .Ok(r) => r
+        .Ok(r) => {
+            eng.adopting = false
+            r
+        }
         .Err(e) => {
+            eng.adopting = false
             eng.fail_engine(mut sess, "$e")
             fail e
         }

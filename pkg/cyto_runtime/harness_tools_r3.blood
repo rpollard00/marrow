@@ -707,8 +707,8 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
         unoffered
         is_error
         text: final_text.clone()
-        details_json
-        diagnostics
+        details_json: details_json.clone()
+        diagnostics: diagnostics.clone()
         duration_ms
         terminate
         add_tools: add_tools.clone()
@@ -3635,4 +3635,273 @@ pub fn prepare_tool_environment(
         })
         .None => .Ok(PreparedToolEnv { cwd: cwd.clone(), reports: [] })
     }
+}
+
+// ===========================================================================
+// Rebuilt-Slot afterTool Hooks (`r31`)
+// ===========================================================================
+
+priv fn persist_rebuilt_tool_slot_result(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    call_id: str,
+    tool_name: str,
+    task_id: marrow.cyto_core.TaskId,
+    is_error: bool,
+    final_text: str,
+    details_json: Option<str>,
+    diagnostics: Vec<ToolDiagnostic>,
+    outcome: marrow.cyto_core.TaskOutcome,
+    now_ms: i64
+) -> ToolResultRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let task_opt = snap.tasks.lookup(task_id)
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let rec = ToolResultRecord {
+        call_id: call_id.clone()
+        tool_name: tool_name.clone()
+        unoffered: false
+        is_error
+        text: final_text.clone()
+        details_json: details_json.clone()
+        diagnostics: diagnostics.clone()
+        duration_ms: 0i64
+        terminate: .None
+        add_tools: []
+        task_id
+        entry_id: eid
+    }
+    let rec_json = std.json.encode(rec)
+    let entry_draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "tool_result"
+        payload_json: rec_json.clone()
+    }
+    let res_doc = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: TOOL_CALL_RESULT_DOC_KIND
+        family: true
+        key: call_id.clone()
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: rec_json.clone()
+    }
+    let final_task = match task_opt {
+        .Some(t) => marrow.cyto_core.TaskRecord {
+            id: t.id
+            conversation_id: t.conversation_id
+            parent_task_id: t.parent_task_id
+            kind: t.kind.clone()
+            state: .Terminal { outcome: outcome.clone() }
+            abort_requested: t.abort_requested
+            background: t.background
+            attempt: t.attempt
+            max_attempts: t.max_attempts
+            created_at_ms: t.created_at_ms
+            updated_at_ms: now_ms
+        }
+        .None => marrow.cyto_core.TaskRecord {
+            id: task_id
+            conversation_id: conv_id
+            parent_task_id: .None
+            kind: .ToolCall { call_id: call_id.clone(), tool_name: tool_name.clone(), replay: .Unsafe, cancel_grace_ms: 0u64, phase: .AfterTool }
+            state: .Terminal { outcome: outcome.clone() }
+            abort_requested: false
+            background: false
+            attempt: 1u32
+            max_attempts: 1u32
+            created_at_ms: now_ms
+            updated_at_ms: now_ms
+        }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(entry_draft.clone())
+        wtx.put_task(final_task.clone())
+        wtx.put_document(res_doc.clone(), false, rec_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    rec
+}
+
+/// Rebuilds an interrupted unsafe tool call's result from its stored slot progress, invokes
+/// `after_tool_fn`, and commits atomically (`harness-tool-hooks.test.ts` `[23357]`):
+/// - If `after_tool_fn` replaces the output (`explicit_output is .Some(_)`), the slot's
+///   `"truncated"` diagnostic is dropped while `"interrupted"` is retained.
+/// - If `after_tool_fn` keeps the slot output, both `["interrupted", "truncated"]` are retained.
+pub fn DurableHarness.settle_interrupted_tool_call_with_after_hook(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    task_id: marrow.cyto_core.TaskId,
+    call_id: str,
+    tool_name: str,
+    limits: ToolOutputLimits,
+    slot_details_json: Option<str>,
+    after_tool_fn: (str, ToolExecutionOutput) -> ToolExecutionOutput,
+    now_ms: i64
+) -> ToolResultRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let prog_opt = harness.get_tool_progress_state(conv_id, call_id)?
+    let raw_slot_output = match prog_opt {
+        .Some(st) => st.output
+        .None => ""
+    }
+    let trunc = truncate_tool_output(raw_slot_output, limits)
+    let base_diags: Vec<ToolDiagnostic> = [
+        ToolDiagnostic { severity: "error", code: "interrupted", message: "Tool work was interrupted and may have partially run" }
+    ]
+    let base_out = ToolExecutionOutput {
+        is_error: true
+        retained_output: trunc.text.clone()
+        explicit_output: .None
+        last_details_json: slot_details_json.clone()
+        explicit_details_json: .None
+        use_explicit_details: false
+        diagnostics: base_diags
+        terminate: .None
+        add_tools: []
+        ended_at_ms: now_ms
+    }
+    let hooked = after_tool_fn(call_id.clone(), base_out)
+    let replaced = hooked.explicit_output.is_some()
+    let chosen = hooked.explicit_output ?? hooked.retained_output
+    let final_diags: Vec<ToolDiagnostic> = []
+    for i in 0..hooked.diagnostics.len() {
+        final_diags.push(hooked.diagnostics[i].clone())
+    }
+    // Only keep the slot's truncation diagnostic when the hook did NOT replace the output.
+    if trunc.truncated && !replaced {
+        final_diags.push(ToolDiagnostic {
+            severity: "warn"
+            code: "truncated"
+            message: "Output truncated: ${trunc.dropped_lines} lines, ${trunc.dropped_bytes} bytes dropped"
+        })
+    }
+    let details = if hooked.use_explicit_details { hooked.explicit_details_json } else { hooked.last_details_json }
+    persist_rebuilt_tool_slot_result(
+        mut harness,
+        conv_id,
+        call_id,
+        tool_name,
+        task_id,
+        hooked.is_error,
+        chosen,
+        details,
+        final_diags,
+        .Interrupted { reason: "interrupted", synthetic_result_json: .None },
+        now_ms
+    )?
+}
+
+/// Settles an aborted tool call whose progress was held in memory, exposing the held output
+/// and details to `after_tool_fn` and committing them durably so reopen reads them
+/// (`harness-tool-hooks.test.ts` `[23361]`).
+pub fn DurableHarness.settle_aborted_tool_call_with_held_progress(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    task_id: marrow.cyto_core.TaskId,
+    call_id: str,
+    tool_name: str,
+    held_output: str,
+    held_details_json: Option<str>,
+    after_tool_fn: (str, ToolExecutionOutput) -> ToolExecutionOutput,
+    now_ms: i64
+) -> ToolResultRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let base_out = ToolExecutionOutput {
+        is_error: true
+        retained_output: held_output.clone()
+        explicit_output: .None
+        last_details_json: held_details_json.clone()
+        explicit_details_json: .None
+        use_explicit_details: false
+        diagnostics: [ToolDiagnostic { severity: "error", code: "aborted", message: "Tool call aborted" }]
+        terminate: .None
+        add_tools: []
+        ended_at_ms: now_ms
+    }
+    let hooked = after_tool_fn(call_id.clone(), base_out)
+    let chosen = hooked.explicit_output ?? hooked.retained_output
+    let details = if hooked.use_explicit_details { hooked.explicit_details_json } else { hooked.last_details_json }
+    persist_rebuilt_tool_slot_result(
+        mut harness,
+        conv_id,
+        call_id,
+        tool_name,
+        task_id,
+        hooked.is_error,
+        chosen,
+        details,
+        hooked.diagnostics,
+        .Aborted { forced: false, reason: "aborted" },
+        now_ms
+    )?
+}
+
+/// Settles a tool call at or past `restart_limit` (`harness-tool-hooks.test.ts` `[23363]`):
+/// - At `attempt == restart_limit`: invokes `after_tool_fn` on the `restart_limit` result.
+/// - Past the limit (`attempt > restart_limit`): skips `after_tool_fn` and commits the
+///   terminal failed `restart_limit` outcome directly.
+pub fn DurableHarness.settle_restart_limit_tool_call_with_after_hook(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    task_id: marrow.cyto_core.TaskId,
+    call_id: str,
+    tool_name: str,
+    restart_limit: u32,
+    attempt: u32,
+    after_tool_fn: (str, ToolExecutionOutput) -> ToolExecutionOutput,
+    now_ms: i64
+) -> (ToolResultRecord, bool)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let base_out = ToolExecutionOutput {
+        is_error: true
+        retained_output: "<harness>\n[error] Tool exceeded restart limit\n</harness>"
+        explicit_output: .None
+        last_details_json: .None
+        explicit_details_json: .None
+        use_explicit_details: false
+        diagnostics: [ToolDiagnostic { severity: "error", code: "restart_limit", message: "Exceeded restart limit of $restart_limit" }]
+        terminate: .None
+        add_tools: []
+        ended_at_ms: now_ms
+    }
+    let skip_hooks = attempt > restart_limit
+    let final_out = if skip_hooks {
+        base_out
+    } else {
+        after_tool_fn(call_id.clone(), base_out)
+    }
+    let chosen = final_out.explicit_output ?? final_out.retained_output
+    let details = if final_out.use_explicit_details { final_out.explicit_details_json } else { final_out.last_details_json }
+    let rec = persist_rebuilt_tool_slot_result(
+        mut harness,
+        conv_id,
+        call_id,
+        tool_name,
+        task_id,
+        true,
+        chosen,
+        details,
+        final_out.diagnostics,
+        .Failed { error: "restart_limit" },
+        now_ms
+    )?
+    (rec, !skip_hooks)
 }

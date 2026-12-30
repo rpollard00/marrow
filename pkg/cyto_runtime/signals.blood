@@ -228,6 +228,10 @@ pub fn DurableHarness.deliver_task_signals_in_commit(
             statuses.push(.Invalid)
             continue
         }
+        if def.name == SUBMISSION_SETTLED_SIGNAL_NAME && !validate_submission_settled_payload(value_json) {
+            statuses.push(.Invalid)
+            continue
+        }
         let dk = signal_doc_key(def.name, key)
         if contains_str(seen_in_batch, dk) || find_signal_doc(snap, task_id, def.name, key) is .Some(_) {
             statuses.push(.Duplicate)
@@ -293,6 +297,9 @@ pub fn DurableHarness.deliver_task_signal(
         return .NotFound
     }
     if key.is_empty() || !schema_valid || !is_strict_json_object_value(value_json) {
+        return .Invalid
+    }
+    if def.name == SUBMISSION_SETTLED_SIGNAL_NAME && !validate_submission_settled_payload(value_json) {
         return .Invalid
     }
     if task.state.is_terminal() || task.abort_requested {
@@ -1031,4 +1038,418 @@ pub fn DurableHarness.settle_submission_checked(
     }
     let _ = harness.session.coord.commit_one(plan, now_ms)?
     .Ok(updated)
+}
+
+// ===========================================================================
+// SubmissionSettled Signal Notifications (`harness-park-children.test.ts`)
+// ===========================================================================
+
+pub const SUBMISSION_SETTLED_SIGNAL_NAME: str = "pi.submission-settled"
+
+@derive(Eq, Show)
+pub struct SubmissionNotifySpec {
+    pub task_id: marrow.cyto_core.TaskId
+    pub key: str
+}
+
+pub fn submission_settled_signal_def() -> SignalDefinition {
+    SignalDefinition {
+        name: SUBMISSION_SETTLED_SIGNAL_NAME
+        version: 1u32
+        schema_kind: "object"
+        has_migrate: false
+    }
+}
+
+/// Validates a strict JSON `SubmissionSettled` record payload (`#22948`):
+/// requires integer `id` and `conversationId`, valid `type` (`"input"`/`"write"`),
+/// settled `status` (`"done"`/`"unanswered"`), and matching required fields
+/// (`entry` + `answer` integers for `"done"` input; optional integer `entry` for `"unanswered"`).
+pub fn validate_submission_settled_payload(value_json: str) -> bool {
+    let .Ok(val) = (try std.json.decode<std.json.Value>(value_json)) else { return false }
+    let .Object { keys, values } = val else { return false }
+    let has_id = false
+    let has_cid = false
+    let typ: Option<str> = .None
+    let status: Option<str> = .None
+    let entry_ok = true
+    let has_entry = false
+    let has_answer = false
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = values[i].clone()
+        if k == "id" {
+            if v is .Number(_) { has_id = true } else { return false }
+        } else if k == "conversationId" {
+            if v is .Number(_) { has_cid = true } else { return false }
+        } else if k == "type" {
+            if v is .Str(s) {
+                if s != "input" && s != "write" { return false }
+                typ = .Some(s)
+            } else {
+                return false
+            }
+        } else if k == "status" {
+            if v is .Str(s) {
+                if s != "done" && s != "unanswered" { return false }
+                status = .Some(s)
+            } else {
+                return false
+            }
+        } else if k == "entry" {
+            if v is .Number(_) { has_entry = true } else { entry_ok = false }
+        } else if k == "answer" {
+            if v is .Number(_) { has_answer = true } else { return false }
+        } else if k == "reason" {
+            if !(v is .Str(_)) { return false }
+        }
+    }
+    if !has_id || !has_cid || !entry_ok { return false }
+    let .Some(t) = typ else { return false }
+    let .Some(st) = status else { return false }
+    if t == "input" && st == "done" {
+        return has_entry && has_answer
+    }
+    true
+}
+
+priv fn format_submission_settled_json(
+    sub_id: marrow.cyto_core.SubmissionId,
+    conv_id: marrow.cyto_core.ConversationId,
+    sub_type: str,
+    status: str,
+    entry_id: Option<marrow.cyto_core.RecordId>,
+    answer_id: Option<marrow.cyto_core.RecordId>,
+    reason: Option<str>
+) -> str {
+    let out = "{\"id\":${sub_id.raw},\"conversationId\":${conv_id.raw},\"type\":${std.json.encode(sub_type)},\"status\":${std.json.encode(status)}"
+    if entry_id is .Some(e) {
+        out.push(",\"entry\":${e.raw}")
+    }
+    if answer_id is .Some(a) {
+        out.push(",\"answer\":${a.raw}")
+    }
+    if reason is .Some(r) {
+        out.push(",\"reason\":${std.json.encode(r)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn build_submission_signal_docs(
+    snap: marrow.cyto_core.SnapshotView,
+    target_task_id: marrow.cyto_core.TaskId,
+    deliveries: Vec<(str, str)>,
+    now_ms: i64
+) -> (Vec<marrow.cyto_core.DocumentRecord>, Option<marrow.cyto_core.TaskRecord>)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let docs: Vec<marrow.cyto_core.DocumentRecord> = []
+    let wake_task: Option<marrow.cyto_core.TaskRecord> = .None
+    let .Some(task) = snap.tasks.lookup(target_task_id) else {
+        // Task to notify is gone: settle without failing (`#22949`).
+        return ([], .None)
+    }
+    if task.state.is_terminal() || task.abort_requested {
+        return ([], .None)
+    }
+    let sleep_opt = find_sleep_doc(snap, target_task_id)
+    let sleeping_keys: Vec<SignalKeyRef> = match sleep_opt {
+        .Some((_, sd)) => if task.state.is_sleeping() { sd.keys.clone() } else { [] }
+        .None => []
+    }
+    let sig_def = submission_settled_signal_def()
+    let matched_key: Option<str> = .None
+    for i in 0..deliveries.len() {
+        let (key, val_json) = deliveries[i].clone()
+        if key.is_empty() || !validate_submission_settled_payload(val_json) { continue }
+        if find_signal_doc(snap, target_task_id, sig_def.name, key) is .Some(_) { continue }
+        let entry = SignalEntryDoc {
+            signal_name: sig_def.name.clone()
+            key: key.clone()
+            version: sig_def.version
+            value_json: val_json
+            status: "value"
+            delivered_at_ms: now_ms
+            expired_at_ms: .None
+        }
+        let is_match = !sleeping_keys.is_empty() && key_matches_sleep(sleeping_keys, sig_def.name, key)
+        if is_match && matched_key is .None {
+            matched_key = .Some(key.clone())
+            entry.status = "consumed"
+        }
+        let ej = std.json.encode(entry)
+        docs.push(marrow.cyto_core.DocumentRecord {
+            id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            kind: TASK_SIGNALS_DOC_KIND
+            family: true
+            key: signal_doc_key(sig_def.name, key)
+            scope: .Task { task_id: target_task_id }
+            version: sig_def.version
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: ej
+        })
+    }
+    if matched_key is .Some(mk) {
+        if sleep_opt is .Some((sleep_rec, sleep_doc)) {
+            let next_sleep = sleep_doc.clone()
+            next_sleep.wake = .Some(SignalWakeInfo {
+                reason: "signal"
+                signal: .Some(SUBMISSION_SETTLED_SIGNAL_NAME)
+                key: .Some(mk)
+            })
+            next_sleep.keys = []
+            next_sleep.until_ms = .None
+            docs.push(marrow.cyto_core.DocumentRecord {
+                id: sleep_rec.id
+                kind: TASK_SIGNAL_SLEEP_DOC_KIND
+                family: true
+                key: "sleep"
+                scope: .Task { task_id: target_task_id }
+                version: sleep_rec.version + 1u32
+                created_at: snap.seq.next()
+                retired_at: .None
+                value_json: std.json.encode(next_sleep)
+            })
+            wake_task = .Some(marrow.cyto_core.TaskRecord {
+                id: task.id
+                conversation_id: task.conversation_id
+                parent_task_id: task.parent_task_id
+                kind: task.kind.clone()
+                state: .Pending
+                abort_requested: task.abort_requested
+                background: task.background
+                attempt: task.attempt
+                max_attempts: task.max_attempts
+                created_at_ms: task.created_at_ms
+                updated_at_ms: now_ms
+            })
+        }
+    }
+    (docs, wake_task)
+}
+
+/// Settles a placed input submission AND delivers `SubmissionSettled` to `notify.task_id`
+/// inside ONE atomic SQLite commit (`#22945`, `#22949`).
+pub fn DurableHarness.settle_submission_with_notify(
+    mut harness: DurableHarness,
+    sub_id: marrow.cyto_core.SubmissionId,
+    new_status: marrow.cyto_core.SubmissionStatus,
+    answer_entry_id: Option<marrow.cyto_core.RecordId>,
+    reason: Option<str>,
+    notify: SubmissionNotifySpec,
+    now_ms: i64
+) -> Result<(marrow.cyto_core.SubmissionRecord, bool), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(existing) = snap.submissions.lookup(sub_id) else {
+        return .Err("Submission ${sub_id.raw} does not exist")
+    }
+    if existing.status == .Done || existing.status == .Unanswered {
+        return .Ok((existing, false))
+    }
+    let payload = decode_inbox_payload(existing)
+    if existing.status != .Placed || payload.kind is .Write {
+        return .Err("Submission ${sub_id.raw} is not a placed input")
+    }
+    let entry_id_opt = payload.placed_entry_id
+    if new_status == .Done {
+        payload.placed_entry_id = answer_entry_id
+    } else if reason is .Some(r) {
+        payload.unanswered_reason = .Some(r.clone())
+    }
+    let updated = marrow.cyto_core.SubmissionRecord {
+        id: existing.id
+        conversation_id: existing.conversation_id
+        request_id: existing.request_id.clone()
+        run_epoch: existing.run_epoch
+        status: new_status
+        payload_json: std.json.encode(payload)
+    }
+    let status_str = if new_status == .Done { "done" } else { "unanswered" }
+    let sig_json = format_submission_settled_json(
+        existing.id,
+        existing.conversation_id,
+        "input",
+        status_str,
+        entry_id_opt,
+        answer_entry_id,
+        reason
+    )
+    let (sig_docs, wake_task_opt) = build_submission_signal_docs(snap.clone(), notify.task_id, [(notify.key.clone(), sig_json)], now_ms)?
+    let delivered = !sig_docs.is_empty()
+    let upd_p = updated.clone()
+    let sig_p = sig_docs.clone()
+    let wt_p = wake_task_opt.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_submission(upd_p.clone())
+        for i in 0..sig_p.len() {
+            let d = sig_p[i].clone()
+            wtx.put_document(d.clone(), false, d.value_json.clone())
+        }
+        if wt_p is .Some(wt) {
+            wtx.put_task(wt.clone())
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Ok((updated, delivered))
+}
+
+/// Creates a settled write submission, appends its entry, and delivers `SubmissionSettled`
+/// to `notify.task_id` in ONE atomic SQLite commit — even before the target task ever ran (`#22946`).
+pub fn DurableHarness.submit_write_settled_with_notify(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    entry_kind: str,
+    entry_payload_json: str,
+    notify: SubmissionNotifySpec,
+    now_ms: i64
+) -> Result<(marrow.cyto_core.SubmissionRecord, marrow.cyto_core.RecordId, bool), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let sid = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
+    let head = latest_head_entry_id(snap, conv_id)
+    let entry_draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head
+        is_head: true
+        kind: entry_kind.clone()
+        payload_json: entry_payload_json.clone()
+    }
+    let payload = InboxPayload {
+        kind: .Write
+        text: ""
+        target_entry_id: .None
+        placed_entry_id: .Some(eid)
+        unanswered_reason: .None
+        entry_kind: .Some(entry_kind.clone())
+        entry_payload_json: .Some(entry_payload_json.clone())
+        on_abort_keep: false
+    }
+    let sub_rec = marrow.cyto_core.SubmissionRecord {
+        id: sid
+        conversation_id: conv_id
+        request_id: .None
+        run_epoch: marrow.cyto_core.RunEpoch.new(0u64)
+        status: .Done
+        payload_json: std.json.encode(payload)
+    }
+    let sig_json = format_submission_settled_json(sid, conv_id, "write", "done", .Some(eid), .None, .None)
+    let (sig_docs, wake_task_opt) = build_submission_signal_docs(snap.clone(), notify.task_id, [(notify.key.clone(), sig_json)], now_ms)?
+    let delivered = !sig_docs.is_empty()
+    let ed_p = entry_draft.clone()
+    let sr_p = sub_rec.clone()
+    let sig_p = sig_docs.clone()
+    let wt_p = wake_task_opt.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(ed_p.clone())
+        wtx.put_submission(sr_p.clone())
+        for i in 0..sig_p.len() {
+            let d = sig_p[i].clone()
+            wtx.put_document(d.clone(), false, d.value_json.clone())
+        }
+        if wt_p is .Some(wt) {
+            wtx.put_task(wt.clone())
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Ok((sub_rec, eid, delivered))
+}
+
+/// Settles multiple queued write submissions together and composes all `SubmissionSettled`
+/// deliveries targeting `target_task_id` into ONE atomic SQLite commit (`#22947`).
+pub fn DurableHarness.place_queued_writes_with_notify(
+    mut harness: DurableHarness,
+    target_task_id: marrow.cyto_core.TaskId,
+    items: Vec<(marrow.cyto_core.SubmissionId, str)>,
+    now_ms: i64
+) -> Result<(u64, u64), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let updated_subs: Vec<marrow.cyto_core.SubmissionRecord> = []
+    let new_entries: Vec<marrow.cyto_core.EntryDraft> = []
+    let deliveries: Vec<(str, str)> = []
+    let last_head_by_conv: Map<marrow.cyto_core.ConversationId, marrow.cyto_core.RecordId> = Map.new()
+
+    for i in 0..items.len() {
+        let (sid, key) = items[i].clone()
+        let .Some(existing) = snap.submissions.lookup(sid) else {
+            return .Err("Submission ${sid.raw} does not exist")
+        }
+        let payload = decode_inbox_payload(existing)
+        if !(payload.kind is .Write) {
+            return .Err("Submission ${sid.raw} is not a write submission")
+        }
+        let ekind = payload.entry_kind.clone() ?? "pi.write"
+        let epayload = payload.entry_payload_json.clone() ?? "{}"
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        let head: Option<marrow.cyto_core.RecordId> = match last_head_by_conv.lookup(existing.conversation_id) {
+            .Some(prev_id) => .Some(prev_id)
+            .None => latest_head_entry_id(snap, existing.conversation_id)
+        }
+        last_head_by_conv.insert(existing.conversation_id, eid)
+        new_entries.push(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: existing.conversation_id
+            parent_id: head
+            is_head: true
+            kind: ekind
+            payload_json: epayload
+        })
+        payload.placed_entry_id = .Some(eid)
+        updated_subs.push(marrow.cyto_core.SubmissionRecord {
+            id: existing.id
+            conversation_id: existing.conversation_id
+            request_id: existing.request_id.clone()
+            run_epoch: existing.run_epoch
+            status: .Done
+            payload_json: std.json.encode(payload)
+        })
+        let sig_json = format_submission_settled_json(existing.id, existing.conversation_id, "write", "done", .Some(eid), .None, .None)
+        deliveries.push((key, sig_json))
+    }
+
+    let (sig_docs, wake_task_opt) = build_submission_signal_docs(snap.clone(), target_task_id, deliveries, now_ms)?
+    let sub_count = updated_subs.len()
+    let sig_count = sig_docs.len()
+    let ne_p = new_entries.clone()
+    let us_p = updated_subs.clone()
+    let sd_p = sig_docs.clone()
+    let wt_p = wake_task_opt.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..ne_p.len() { wtx.append_entry(ne_p[i].clone()) }
+        for i in 0..us_p.len() { wtx.put_submission(us_p[i].clone()) }
+        for i in 0..sd_p.len() {
+            let d = sd_p[i].clone()
+            wtx.put_document(d.clone(), false, d.value_json.clone())
+        }
+        if wt_p is .Some(wt) { wtx.put_task(wt.clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    .Ok((sub_count, sig_count))
 }
