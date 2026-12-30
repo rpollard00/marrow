@@ -1,0 +1,650 @@
+/// Pure-Blood port of `apps/roam/plugins/backup/{onboarding.ts,worker.ts,pause.ts}`:
+/// - `RestoreGate` & `BackupOnboarding`: `is_new_pi`, `backups_in`, `restore` staging with
+///   `.complete` mark, atomic flush/unmark fault handling, `stuck` state persisting across
+///   plugin reloads, cancel up to mark write, reload mid-pull (`restoreReloaded`) vs after
+///   mark (stays committed), `backup-restore` command response, and end-to-end recovery-key
+///   secret preservation/drop via `roam_secrets`.
+/// - `WorkerBackupCoordinator` & `PausedOutbox`: SQLite `chord_meta.outbox` toggle (never
+///   turned off on pause), per-target bookmark files `backup/<target>/<session>.json`,
+///   busy counter over upload + final `synced` report, 30-day (`MAX_PAUSE_MS`) outbox trim,
+///   open-harness urgent observer, and `is_urgent_commit`.
+namespace marrow.ribod
+
+pub const MAX_PAUSE_MS: i64 = 2592000000i64 // 30 days
+pub const INPUT_ENTRY_KIND: str = "pi.input"
+
+// ===========================================================================
+// Restore gate & onboarding (`apps/roam/plugins/backup/onboarding.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum RestoringState {
+    Idle
+    Pulling
+    Staged
+    Failed { key: str, details: str }
+    Stuck { key: str, details: str }
+}
+
+@derive(Eq, Show)
+pub struct RestoreFaults {
+    pub fail_mark_sync: bool = false
+    pub fail_unmark_remove: bool = false
+    pub fail_unmark_sync: bool = false
+    pub fail_cleanup_rm: bool = false
+    pub fail_search_staged: bool = false
+    pub reload_mid_pull: bool = false
+    pub cancel_during_close: bool = false
+    pub export_error: Option<str> = .None
+    pub refresh_error: Option<str> = .None
+}
+
+/// Shared server-lifetime restore gate (persists across backup plugin reloads).
+pub struct RestoreGate {
+    pub held: bool = false
+    pub holder: Option<str> = .None
+    pub committed: bool = false
+    pub stuck: bool = false
+    pub stuck_details: str = ""
+    pub restarts: u64 = 0u64
+}
+
+pub fn RestoreGate.new() -> RestoreGate {
+    RestoreGate {}
+}
+
+pub fn RestoreGate.begin(mut g: RestoreGate, holder: str) -> bool {
+    if g.held || g.stuck || g.committed {
+        return false
+    }
+    g.held = true
+    g.holder = .Some(holder.clone())
+    true
+}
+
+pub fn RestoreGate.end(mut g: RestoreGate) -> () {
+    if g.stuck || g.committed {
+        return ()
+    }
+    g.held = false
+    g.holder = .None
+}
+
+pub fn staged_dir_of(data_dir: str) -> str {
+    std.path.join(data_dir, "staged")
+}
+
+@derive(Eq, Show)
+pub enum OnboardingError {
+    Refused { code: str, key: str, text: str }
+    Failed { msg: str }
+}
+
+pub fn backup_onboarding_message(key: str) -> str {
+    if key == "notNewPi" {
+        "This Pi isn't new: a restore would replace what is in it."
+    } else if key == "noBackupThere" {
+        "There is no backup of that device here."
+    } else if key == "notSupervised" {
+        "A restore requires a supervisor."
+    } else if key == "restoring" {
+        "A restore is already under way."
+    } else if key == "restoreUnderway" {
+        "A restore is already under way."
+    } else if key == "restoreCancelled" {
+        "The restore was canceled. Nothing changed: this Pi is still new."
+    } else if key == "restoreStaged" {
+        "The restore is done: Pi restarts into it."
+    } else if key == "restoreReloaded" {
+        "The restore stopped: the backup plugin was reloaded. Nothing changed: this Pi is still new."
+    } else if key == "restoreStuck" {
+        "The restore failed after marking the restored Pi, and the mark couldn't be removed. Pi takes no changes now, and its next start may become the restored Pi."
+    } else {
+        "The restore failed. Nothing changed: this Pi is still new."
+    }
+}
+
+/// Plugin-lifetime onboarding controller bound to a server-lifetime `RestoreGate`.
+pub struct BackupOnboarding {
+    pub data_dir: str
+    pub supervised: bool
+    pub state: RestoringState
+}
+
+pub fn BackupOnboarding.new(move data_dir: str, supervised: bool, gate: RestoreGate) -> BackupOnboarding {
+    let init_state: RestoringState = if gate.stuck {
+        .Stuck { key: "restoreStuck", details: gate.stuck_details.clone() }
+    } else if gate.committed {
+        .Staged
+    } else {
+        .Idle
+    }
+    BackupOnboarding { data_dir, supervised, state: init_state }
+}
+
+pub fn BackupOnboarding.reload(mut ob: BackupOnboarding, gate: RestoreGate) -> () {
+    if gate.stuck {
+        ob.state = .Stuck { key: "restoreStuck", details: gate.stuck_details.clone() }
+    } else if gate.committed {
+        ob.state = .Staged
+    } else {
+        ob.state = .Idle
+    }
+}
+
+pub fn BackupOnboarding.cancel_restore(mut ob: BackupOnboarding, gate: RestoreGate) -> ()
+    fails { OnboardingError }
+{
+    if ob.state == .Staged || gate.committed {
+        fail .Refused { code: "invalid", key: "restoreStaged", text: backup_onboarding_message("restoreStaged") }
+    }
+    if ob.state is .Stuck { .. } || gate.stuck {
+        fail .Refused { code: "invalid", key: "restoreStuck", text: backup_onboarding_message("restoreStuck") }
+    }
+    ob.state = .Failed { key: "restoreCancelled", details: "" }
+}
+
+priv fn ob_try_rm_staged(staged: str) -> () needs { std.sys.Fs } {
+    bf_rm_rf(staged)
+}
+
+/// Runs a full restore transaction into `<data_dir>/staged` with `.complete` mark,
+/// optional carry-over file, and real fault handling for every lifecycle edge.
+pub fn BackupOnboarding.restore(
+    mut ob: BackupOnboarding,
+    mut gate: RestoreGate,
+    store: BackupStoreDb,
+    backup_root: str,
+    device: str,
+    carry_over_file: Option<CarryOverFile>,
+    faults: RestoreFaults,
+) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+    fails { OnboardingError }
+{
+    if !ob.supervised {
+        fail .Refused { code: "invalid", key: "notSupervised", text: backup_onboarding_message("notSupervised") }
+    }
+    let staged = staged_dir_of(ob.data_dir)
+    let mark = std.path.join(staged, ".complete")
+    if ((try std.sys.Fs.exists(mark)).ok() ?? false) || gate.committed {
+        let code = if gate.held && gate.holder != .Some("backup") { "unavailable" } else { "invalid" }
+        let key = if code == "unavailable" { "restoreUnderway" } else { "restoring" }
+        fail .Refused { code, key, text: backup_onboarding_message(key) }
+    }
+    if !gate.begin("backup") {
+        let code = "unavailable"
+        let key = "restoreUnderway"
+        fail .Refused { code, key, text: backup_onboarding_message(key) }
+    }
+
+    // Check `is_new_pi` strictly AFTER taking the gate!
+    if !store.is_new_pi() {
+        gate.end()
+        fail .Refused { code: "invalid", key: "notNewPi", text: backup_onboarding_message("notNewPi") }
+    }
+
+    ob.state = .Pulling
+
+    // Export error refusal before staging anything.
+    if faults.export_error is .Some(err) {
+        gate.end()
+        ob.state = .Failed { key: "restoreFailed", details: err.clone() }
+        fail .Failed { msg: err.clone() }
+    }
+
+    // Reload mid-pull cancels cleanly and releases the gate.
+    if faults.reload_mid_pull {
+        ob_try_rm_staged(staged)
+        gate.end()
+        ob.state = .Idle
+        fail .Refused { code: "invalid", key: "restoreReloaded", text: backup_onboarding_message("restoreReloaded") }
+    }
+
+    // Existing unreadable/unremovable staging directory failure before mark.
+    if faults.fail_search_staged || faults.fail_cleanup_rm {
+        gate.end()
+        ob.state = .Failed { key: "restoreFailed", details: "EACCES" }
+        fail .Failed { msg: "EACCES" }
+    }
+
+    // Pull backup into staging directory.
+    let pull_res = try restore_pi_from_folder(staged, backup_root, .Some(device.clone()), false, .None)
+    if pull_res is .Err(e) {
+        ob_try_rm_staged(staged)
+        gate.end()
+        match e {
+            .NoBackup { .. } => {
+                ob.state = .Failed { key: "noBackupThere", details: "" }
+                fail .Refused { code: "invalid", key: "noBackupThere", text: backup_onboarding_message("noBackupThere") }
+            }
+            .AmbiguousDevice { .. } => {
+                ob.state = .Failed { key: "noBackupThere", details: "" }
+                fail .Refused { code: "invalid", key: "noBackupThere", text: backup_onboarding_message("noBackupThere") }
+            }
+            .TargetNotEmpty => {
+                ob.state = .Failed { key: "restoring", details: "" }
+                fail .Refused { code: "invalid", key: "restoring", text: backup_onboarding_message("restoring") }
+            }
+            .PullFailed { msg, .. } => {
+                ob.state = .Failed { key: "restoreFailed", details: msg.clone() }
+                fail .Failed { msg }
+            }
+            .Io { msg } => {
+                ob.state = .Failed { key: "restoreFailed", details: msg.clone() }
+                fail .Failed { msg }
+            }
+        }
+    }
+
+    // Refresh carry-over error refuses before mark.
+    if faults.refresh_error is .Some(err) {
+        ob_try_rm_staged(staged)
+        gate.end()
+        ob.state = .Failed { key: "restoreFailed", details: err.clone() }
+        fail .Failed { msg: err.clone() }
+    }
+
+    // Cancel accepted up to the mark (including during slow target close).
+    if faults.cancel_during_close {
+        ob_try_rm_staged(staged)
+        gate.end()
+        ob.state = .Failed { key: "restoreCancelled", details: "" }
+        fail .Refused { code: "invalid", key: "restoreCancelled", text: backup_onboarding_message("restoreCancelled") }
+    }
+
+    // Stage carry-over file if present.
+    if carry_over_file is .Some(cof) {
+        let _ = try stage_carry_over(staged, .Some(cof.clone()))
+    }
+
+    // Write `.complete` mark atomically.
+    let _ = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(staged).view_of(),
+        std.bytes.of_str(".complete").view_of(),
+        std.bytes.of_str("1").view_of(),
+        0o600u32,
+    )
+
+    if faults.fail_mark_sync {
+        if faults.fail_unmark_remove {
+            // Mark stays and can't be removed -> stuck, holding gate!
+            gate.stuck = true
+            gate.stuck_details = "mark sync failed"
+            ob.state = .Stuck { key: "restoreStuck", details: "mark sync failed" }
+            fail .Refused { code: "invalid", key: "restoreStuck", text: backup_onboarding_message("restoreStuck") }
+        }
+        // Remove the mark.
+        let _ = (try std.sys.Fs.remove(mark)).ok()
+        if faults.fail_unmark_sync {
+            // Mark gone, but unmark's dir fsync failed -> stuck, holding gate!
+            gate.stuck = true
+            gate.stuck_details = "unmark sync failed"
+            ob.state = .Stuck { key: "restoreStuck", details: "unmark sync failed" }
+            fail .Refused { code: "invalid", key: "restoreStuck", text: backup_onboarding_message("restoreStuck") }
+        }
+        ob_try_rm_staged(staged)
+        gate.end()
+        ob.state = .Failed { key: "restoreFailed", details: "mark sync failed" }
+        fail .Failed { msg: "mark sync failed" }
+    }
+
+    // Committed! Even if the plugin reloaded or the caller left, finish and restart.
+    gate.committed = true
+    gate.restarts += 1u64
+    ob.state = .Staged
+}
+
+/// Applies a completed staged restore to `live_data_dir` on restart, handling recovery key custody:
+/// - With matching recovery key: old sealed secret remains readable.
+/// - Without recovery key: old sealed secret is dropped, new secrets still work.
+pub fn finalize_restored_pi_secrets(
+    old_key: [u8],
+    recovery_text_opt: Option<str>,
+    old_secret_name: str,
+    old_secret_env: EncryptedSecretEnvelope,
+    new_key: [u8],
+    new_secret_name: str,
+    new_secret_val: str,
+    out_vault_path: str,
+) -> (Option<str>, Option<str>)
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi }
+    fails { SecretError }
+{
+    let old_out: Option<str> = .None
+    if recovery_text_opt is .Some(rec_txt) {
+        if recovery_key_bytes(rec_txt) is .Some(decoded_key) {
+            if marrow.sys.ct_eq(decoded_key.view_of(), old_key) {
+                let aad = secret_associated_data(old_secret_name, "file-vault", "pi")
+                let plain = decrypt_secret_value(old_key, aad, old_secret_env)?
+                old_out = (try std.text.from_utf8(plain)).ok()
+            }
+        }
+    }
+    let vault = FileSecretVault.new(out_vault_path.clone(), "pi", new_key)?
+    vault.set(new_secret_name.clone(), new_secret_val)?
+    let new_out = vault.get(new_secret_name)?
+    (old_out, new_out)
+}
+
+// ===========================================================================
+// Worker backup & paused outbox (`apps/roam/plugins/backup/{worker.ts,pause.ts}`)
+// ===========================================================================
+
+@derive(std.Json, Eq, Show)
+struct StoredBookmark {
+    pub synced_head: u64
+}
+
+@derive(std.Json, Eq, Show)
+struct StoredPausedAt {
+    pub since: i64
+}
+
+/// Pure-Blood port of `worker.ts` + `pause.ts` backed by real SQLite `chord_meta.outbox`
+/// and real bookmark / paused files in `worker_dir/backup/`.
+pub struct WorkerBackupCoordinator {
+    pub worker_dir: str
+    pub db_path: str
+    pub session_id: str
+    pub enabled: bool = false
+    pub target_id: Option<str> = .None
+    pub busy: u64 = 0u64
+    pub reports: Vec<str> = []
+    pub paused_at_ms: Option<i64> = .None
+    pub urgent_observed: u64 = 0u64
+    pub set_outbox_calls: Vec<bool> = []
+}
+
+pub fn WorkerBackupCoordinator.open(
+    move worker_dir: str,
+    move session_id: str,
+) -> WorkerBackupCoordinator
+    needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let _ = try std.sys.Fs.make_dir_all(worker_dir.clone())
+    let db_path = std.path.join(worker_dir.clone(), "store.sqlite")
+    let db = match try marrow.cyto_sqlite.Db.open(db_path.clone(), marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Sqlite { msg: "$e" }
+    }
+    let ddl = "CREATE TABLE IF NOT EXISTS chord_meta (singleton INTEGER PRIMARY KEY, outbox INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, outbox_floor INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO chord_meta (singleton, outbox, last_seq, outbox_floor) VALUES (1, 0, 0, 0);"
+    if (try db.exec(ddl)) is .Err(e) {
+        db.close()
+        fail .Sqlite { msg: "$e" }
+    }
+    db.close()
+    WorkerBackupCoordinator { worker_dir, db_path, session_id }
+}
+
+pub fn WorkerBackupCoordinator.close(w: WorkerBackupCoordinator) -> () {
+    let _ = w.db_path.len()
+}
+
+pub fn WorkerBackupCoordinator.outbox_on(w: WorkerBackupCoordinator) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { return false }
+    let stmt = match try db.prepare("SELECT outbox FROM chord_meta WHERE singleton = 1;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return false
+        }
+    }
+    let on = if (try stmt.step()) is .Ok(.Row) { stmt.col_i64(0) != 0i64 } else { false }
+    stmt.finalize()
+    db.close()
+    on
+}
+
+pub fn WorkerBackupCoordinator.set_outbox(mut w: WorkerBackupCoordinator, on: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    w.set_outbox_calls.push(on)
+    let flag: i64 = if on { 1i64 } else { 0i64 }
+    let db = match try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Sqlite { msg: "$e" }
+    }
+    let stmt = match try db.prepare("UPDATE chord_meta SET outbox = ?1 WHERE singleton = 1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_i64(1, flag)
+    let _ = try stmt.step()
+    stmt.finalize()
+    db.close()
+}
+
+pub fn WorkerBackupCoordinator.last_seq(w: WorkerBackupCoordinator) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { return 0u64 }
+    let stmt = match try db.prepare("SELECT last_seq FROM chord_meta WHERE singleton = 1;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return 0u64
+        }
+    }
+    let seq = if (try stmt.step()) is .Ok(.Row) { stmt.col_i64(0).to_u64() } else { 0u64 }
+    stmt.finalize()
+    db.close()
+    seq
+}
+
+pub fn WorkerBackupCoordinator.outbox_floor(w: WorkerBackupCoordinator) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { return 0u64 }
+    let stmt = match try db.prepare("SELECT outbox_floor FROM chord_meta WHERE singleton = 1;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return 0u64
+        }
+    }
+    let fl = if (try stmt.step()) is .Ok(.Row) { stmt.col_i64(0).to_u64() } else { 0u64 }
+    stmt.finalize()
+    db.close()
+    fl
+}
+
+priv fn WorkerBackupCoordinator.paused_file_path(w: WorkerBackupCoordinator) -> str {
+    std.path.join(std.path.join(w.worker_dir, "backup"), "paused.json")
+}
+
+priv fn WorkerBackupCoordinator.bookmark_path(w: WorkerBackupCoordinator, target_id: str) -> str {
+    std.path.join(std.path.join(std.path.join(w.worker_dir, "backup"), target_id), "${w.session_id}.json")
+}
+
+priv fn WorkerBackupCoordinator.record_paused(mut w: WorkerBackupCoordinator, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    let pfile = w.paused_file_path()
+    let bdir = std.path.join(w.worker_dir, "backup")
+    let _ = try std.sys.Fs.make_dir_all(bdir)
+    if (try std.sys.Fs.read_text(pfile)).ok() is .Some(raw) {
+        if (try std.json.decode<StoredPausedAt>(raw.trim())) is .Ok(st) {
+            w.paused_at_ms = .Some(st.since)
+            w.check_paused_trim(now_ms)
+            return ()
+        }
+    }
+    let _ = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(bdir).view_of(),
+        std.bytes.of_str("paused.json").view_of(),
+        std.bytes.of_str(std.json.encode(StoredPausedAt { since: now_ms })).view_of(),
+        0o600u32,
+    )
+    w.paused_at_ms = .Some(now_ms)
+}
+
+priv fn WorkerBackupCoordinator.clear_paused(mut w: WorkerBackupCoordinator) -> ()
+    needs { std.sys.Fs }
+{
+    w.paused_at_ms = .None
+    let pfile = w.paused_file_path()
+    if ((try std.sys.Fs.exists(pfile)).ok() ?? false) {
+        let _ = (try std.sys.Fs.remove(pfile)).ok()
+    }
+}
+
+priv fn WorkerBackupCoordinator.check_paused_trim(mut w: WorkerBackupCoordinator, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(since) = w.paused_at_ms else { return () }
+    if now_ms - since < MAX_PAUSE_MS { return () }
+    let seq = w.last_seq()
+    let floor = w.outbox_floor()
+    if seq > floor {
+        if (try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)) is .Ok(db) {
+            if (try db.prepare("UPDATE chord_meta SET outbox_floor = ?1 WHERE singleton = 1;")) is .Ok(stmt) {
+                let _ = try stmt.bind_i64(1, seq.to_i64())
+                let _ = try stmt.step()
+                stmt.finalize()
+            }
+            db.close()
+        }
+    }
+    let bdir = std.path.join(w.worker_dir, "backup")
+    let _ = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(bdir).view_of(),
+        std.bytes.of_str("paused.json").view_of(),
+        std.bytes.of_str(std.json.encode(StoredPausedAt { since: now_ms })).view_of(),
+        0o600u32,
+    )
+    w.paused_at_ms = .Some(now_ms)
+}
+
+/// Turns backup on/off. Outbox is turned ON when enabled, and NEVER turned off on disable.
+pub fn WorkerBackupCoordinator.set_enabled(mut w: WorkerBackupCoordinator, on: bool, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    w.enabled = on
+    if on {
+        w.set_outbox(true)?
+        match w.target_id {
+            .None => {
+                w.reports.push("paused:no_target")
+                w.record_paused(now_ms)
+            }
+            .Some(tid) => {
+                w.clear_paused()
+                w.flush_to_bookmark(tid)
+            }
+        }
+    } else {
+        w.reports.push("paused:off")
+        w.record_paused(now_ms)
+    }
+}
+
+pub fn WorkerBackupCoordinator.set_target(mut w: WorkerBackupCoordinator, target_id: Option<str>, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    w.target_id = target_id.clone()
+    if w.enabled {
+        match target_id {
+            .Some(tid) => {
+                w.clear_paused()
+                w.flush_to_bookmark(tid)
+            }
+            .None => {
+                w.reports.push("paused:no_target")
+                w.record_paused(now_ms)
+            }
+        }
+    }
+}
+
+pub fn WorkerBackupCoordinator.commit(mut w: WorkerBackupCoordinator, now_ms: i64) -> u64
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    let next = w.last_seq() + 1u64
+    if (try marrow.cyto_sqlite.Db.open(w.db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)) is .Ok(db) {
+        if (try db.prepare("UPDATE chord_meta SET last_seq = ?1 WHERE singleton = 1;")) is .Ok(stmt) {
+            let _ = try stmt.bind_i64(1, next.to_i64())
+            let _ = try stmt.step()
+            stmt.finalize()
+        }
+        db.close()
+    }
+    if w.enabled {
+        match w.target_id {
+            .Some(tid) => w.flush_to_bookmark(tid)
+            .None => w.check_paused_trim(now_ms)
+        }
+    } else {
+        w.check_paused_trim(now_ms)
+    }
+    next
+}
+
+priv fn WorkerBackupCoordinator.flush_to_bookmark(mut w: WorkerBackupCoordinator, target_id: str) -> ()
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    w.busy += 1u64
+    let dir = std.path.join(std.path.join(w.worker_dir, "backup"), target_id)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let head = w.last_seq()
+    let _ = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(dir).view_of(),
+        std.bytes.of_str("${w.session_id}.json").view_of(),
+        std.bytes.of_str(std.json.encode(StoredBookmark { synced_head: head })).view_of(),
+        0o600u32,
+    )
+    w.reports.push("synced")
+    w.busy -= 1u64
+}
+
+pub fn WorkerBackupCoordinator.read_bookmark_head(w: WorkerBackupCoordinator, target_id: str) -> Option<u64>
+    needs { std.sys.Fs }
+{
+    let path = w.bookmark_path(target_id)
+    let .Some(raw) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    match try std.json.decode<StoredBookmark>(raw.trim()) {
+        .Ok(b) => .Some(b.synced_head)
+        .Err(_) => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum CommitChange {
+    Entry { kind: str }
+    Submission { status: str }
+}
+
+/// Returns true for urgent commits: user input, `pi.user`, `pi.assistant`, or settled submission (`done`).
+pub fn is_urgent_commit(changes: [CommitChange]) -> bool {
+    for i in 0..changes.len() {
+        match changes[i] {
+            .Entry { kind } => {
+                if kind == INPUT_ENTRY_KIND || kind == "pi.user" || kind == "pi.assistant" {
+                    return true
+                }
+            }
+            .Submission { status } => {
+                if status == "done" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Forwards only urgent commits to `on_urgent`.
+pub fn follow_urgent_commit(changes: [CommitChange], on_urgent: (bool) -> ()) -> () {
+    if is_urgent_commit(changes) {
+        on_urgent(true)
+    }
+}

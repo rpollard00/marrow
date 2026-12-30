@@ -1,0 +1,1068 @@
+/// Pure-Blood SQLite-backed port of `apps/roam/plugins/backup/store.ts` and `catch-up.ts`:
+/// real `marrow.cyto_sqlite` tables (`backup_meta`, `backup_sessions`, `backup_states`,
+/// `backup_caught_up`) with monotonic `last_seq` commit tracking, target pick sequencing,
+/// state counts & longest-in-state-first pagination, idempotent forgets, paginated live-session
+/// walk (page size 50), exponential retry backoff (30m..24h), 7-day give-up (`catch_up_failed`),
+/// stale-target report isolation, and `hold_worker` settlement/timeout/cancel logic.
+namespace marrow.ribod
+
+pub const BACKUP_PAGE_SIZE: u64 = 50u64
+pub const CATCH_UP_MIN_RETRY_MS: i64 = 1800000i64     // 30 minutes
+pub const CATCH_UP_MAX_RETRY_MS: i64 = 86400000i64    // 24 hours
+pub const CATCH_UP_GIVE_UP_MS: i64 = 604800000i64     // 7 days
+
+@derive(Eq, Show)
+pub struct BackupCounts {
+    pub synced: u64 = 0u64
+    pub retrying: u64 = 0u64
+    pub paused: u64 = 0u64
+    pub stopped: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum BackupStateKind {
+    Uploading
+    Synced
+    Retrying
+    Paused
+    Stopped
+}
+
+@derive(Eq, Show)
+pub struct BackupReportedState {
+    pub kind: BackupStateKind
+    pub reason: Option<str> = .None
+    pub message: Option<str> = .None
+    pub details: Option<str> = .None
+    pub reported_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct StoredBackupState {
+    pub session: str
+    pub kind: str
+    pub reason: Option<str> = .None
+    pub message: Option<str> = .None
+    pub details: Option<str> = .None
+    pub changed_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct BackupTargetRecord {
+    pub target_id: str
+    pub type_name: str
+    pub settings_json: str
+}
+
+@derive(Eq, Show)
+pub struct BackupStatePage {
+    pub rows: Vec<StoredBackupState>
+    pub more_after: bool
+}
+
+@derive(Eq, Show)
+pub struct CatchUpPending {
+    pub due: Vec<str>
+    pub waiting: u64
+    pub given_up: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum BackupStoreError {
+    Invalid { key: str, msg: str }
+    Sqlite { msg: str }
+    Cancelled { msg: str }
+}
+
+pub fn backup_stopped_message(reason: str) -> str {
+    if reason == "diverged" {
+        "Another Pi continued this session first: the backup's history isn't this session's."
+    } else if reason == "behind" {
+        "This session lost changes its backup already holds."
+    } else if reason == "refused" {
+        "The backup target refused an upload."
+    } else if reason == "catch_up_failed" {
+        "This session couldn't be backed up for 7 days. Opening it tries again."
+    } else {
+        "The backup stopped."
+    }
+}
+
+priv fn bs_kind_str(kind: BackupStateKind) -> str {
+    match kind {
+        .Uploading => "uploading"
+        .Synced => "synced"
+        .Retrying => "retrying"
+        .Paused => "paused"
+        .Stopped => "stopped"
+    }
+}
+
+priv fn bs_is_valid_stored_kind(kind: str) -> bool {
+    kind == "synced" || kind == "retrying" || kind == "paused" || kind == "stopped"
+}
+
+/// Real SQLite-backed backup store and catch-up coordinator.
+/// Holds the database path and opens/closes `marrow.cyto_sqlite.Db` cleanly per operation
+/// so state persists durably across live reloads without holding linear handles in structs.
+pub struct BackupStoreDb {
+    pub db_path: str
+    pub pick_counter: u64
+}
+
+priv fn bs_open_db(path: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Sqlite { msg: "open failed: $e" }
+    }
+}
+
+pub fn BackupStoreDb.open(move db_path: str) -> BackupStoreDb
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(db_path.clone())?
+    let ddl = "CREATE TABLE IF NOT EXISTS backup_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS backup_sessions (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'session');
+        CREATE TABLE IF NOT EXISTS backup_states (target_id TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', changed_at INTEGER NOT NULL, PRIMARY KEY (target_id, session_id));
+        CREATE TABLE IF NOT EXISTS backup_caught_up (target_id TEXT NOT NULL, session_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, first_failed_at INTEGER, retry_at INTEGER, PRIMARY KEY (target_id, session_id));"
+    if (try db.exec(ddl)) is .Err(e) {
+        db.close()
+        fail .Sqlite { msg: "schema init failed: $e" }
+    }
+    db.close()
+    let store = BackupStoreDb { db_path, pick_counter: 0u64 }
+    let saved_pick = store.get_meta_u64("pick_seq") ?? 0u64
+    store.pick_counter = saved_pick
+    store
+}
+
+pub fn BackupStoreDb.close(s: BackupStoreDb) -> () {
+    let _ = s.db_path.len()
+}
+
+priv fn BackupStoreDb.get_meta(s: BackupStoreDb, key: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return .None }
+    let stmt = match try db.prepare("SELECT value FROM backup_meta WHERE key = ?1;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return .None
+        }
+    }
+    let _ = try stmt.bind_text(1, key)
+    let out: Option<str> = match try stmt.step() {
+        .Ok(.Row) => (try stmt.col_text(0)).ok()
+        _ => .None
+    }
+    stmt.finalize()
+    db.close()
+    out
+}
+
+priv fn BackupStoreDb.set_meta(s: BackupStoreDb, key: str, value: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("INSERT INTO backup_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_text(1, key)
+    let _ = try stmt.bind_text(2, value)
+    let res = try stmt.step()
+    stmt.finalize()
+    db.close()
+    if res is .Err(e) {
+        fail .Sqlite { msg: "$e" }
+    }
+}
+
+priv fn BackupStoreDb.delete_meta(s: BackupStoreDb, key: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("DELETE FROM backup_meta WHERE key = ?1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_text(1, key)
+    let _ = try stmt.step()
+    stmt.finalize()
+    db.close()
+}
+
+priv fn BackupStoreDb.get_meta_u64(s: BackupStoreDb, key: str) -> Option<u64>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(txt) = s.get_meta(key) else { return .None }
+    (try std.num.parse_u64(txt)).ok()
+}
+
+pub fn BackupStoreDb.last_seq(s: BackupStoreDb) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    s.get_meta_u64("last_seq") ?? 0u64
+}
+
+priv fn BackupStoreDb.bump_seq(s: BackupStoreDb) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let next = s.last_seq() + 1u64
+    s.set_meta("last_seq", "$next")?
+}
+
+pub fn BackupStoreDb.next_pick(mut s: BackupStoreDb) -> u64 {
+    s.pick_counter += 1u64
+    s.pick_counter
+}
+
+pub fn BackupStoreDb.add_workspace(s: BackupStoreDb, id: str, kind: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("INSERT OR REPLACE INTO backup_sessions (id, archived, kind) VALUES (?1, 0, ?2);") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_text(1, id)
+    let _ = try stmt.bind_text(2, kind)
+    let res = try stmt.step()
+    stmt.finalize()
+    db.close()
+    if res is .Err(e) {
+        fail .Sqlite { msg: "$e" }
+    }
+}
+
+pub fn BackupStoreDb.add_session(s: BackupStoreDb, id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    s.add_workspace(id, "session")?
+}
+
+pub fn BackupStoreDb.set_archived(s: BackupStoreDb, id: str, archived: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("UPDATE backup_sessions SET archived = ?1 WHERE id = ?2;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let flag: i64 = if archived { 1i64 } else { 0i64 }
+    let _ = try stmt.bind_i64(1, flag)
+    let _ = try stmt.bind_text(2, id)
+    let _ = try stmt.step()
+    stmt.finalize()
+    db.close()
+}
+
+pub fn BackupStoreDb.remove_session(s: BackupStoreDb, id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("DELETE FROM backup_sessions WHERE id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_text(1, id.clone())
+    let _ = try stmt.step()
+    stmt.finalize()
+    db.close()
+    s.forget_session(id)?
+}
+
+pub fn BackupStoreDb.session_exists(s: BackupStoreDb, id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return false }
+    let stmt = match try db.prepare("SELECT 1 FROM backup_sessions WHERE id = ?1 AND kind = 'session';") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return false
+        }
+    }
+    let _ = try stmt.bind_text(1, id)
+    let exists = (try stmt.step()) is .Ok(.Row)
+    stmt.finalize()
+    db.close()
+    exists
+}
+
+/// True only when no session (live or archived) exists; other workspace kinds keep the Pi new.
+pub fn BackupStoreDb.is_new_pi(s: BackupStoreDb) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return true }
+    let stmt = match try db.prepare("SELECT COUNT(*) FROM backup_sessions WHERE kind = 'session';") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return true
+        }
+    }
+    let count: i64 = if (try stmt.step()) is .Ok(.Row) { stmt.col_i64(0) } else { 0i64 }
+    stmt.finalize()
+    db.close()
+    count == 0i64
+}
+
+pub fn BackupStoreDb.get_target(s: BackupStoreDb) -> Option<BackupTargetRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(id) = s.get_meta("target_id") else { return .None }
+    let t = s.get_meta("target_type") ?? ""
+    let settings = s.get_meta("target_settings") ?? "{}"
+    .Some(BackupTargetRecord { target_id: id, type_name: t, settings_json: settings })
+}
+
+pub fn BackupStoreDb.clear_target(mut s: BackupStoreDb, pick: u64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let saved = s.get_meta_u64("pick_seq") ?? 0u64
+    if pick <= saved {
+        fail .Invalid { key: "targetSuperseded", msg: "A newer choice of where backups go was saved." }
+    }
+    s.delete_meta("target_id")?
+    s.delete_meta("target_type")?
+    s.delete_meta("target_settings")?
+    s.set_meta("pick_seq", "$pick")?
+    if pick > s.pick_counter { s.pick_counter = pick }
+    s.bump_seq()?
+}
+
+/// Saves a target choice if `pick > saved pick_seq` and not cancelled before commit.
+/// Reuses `target_id` when `(type_name, settings_json)` matches the current target (same place).
+pub fn BackupStoreDb.commit_target(
+    mut s: BackupStoreDb,
+    pick: u64,
+    type_name: str,
+    settings_json: str,
+    same_place: bool,
+    cancelled_before_commit: bool,
+) -> BackupTargetRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    if cancelled_before_commit {
+        fail .Cancelled { msg: "target pick cancelled before commit" }
+    }
+    let saved = s.get_meta_u64("pick_seq") ?? 0u64
+    if pick <= saved {
+        fail .Invalid { key: "targetSuperseded", msg: "A newer choice of where backups go was saved." }
+    }
+    let current = s.get_target()
+    let target_id = if same_place {
+        match current {
+            .Some(cur) => {
+                if cur.type_name == type_name {
+                    cur.target_id
+                } else {
+                    let next_gen = (s.get_meta_u64("target_gen") ?? 0u64) + 1u64
+                    s.set_meta("target_gen", "$next_gen")?
+                    "t-$next_gen"
+                }
+            }
+            .None => {
+                let next_gen = (s.get_meta_u64("target_gen") ?? 0u64) + 1u64
+                s.set_meta("target_gen", "$next_gen")?
+                "t-$next_gen"
+            }
+        }
+    } else {
+        let next_gen = (s.get_meta_u64("target_gen") ?? 0u64) + 1u64
+        s.set_meta("target_gen", "$next_gen")?
+        "t-$next_gen"
+    }
+    s.set_meta("target_id", target_id.clone())?
+    s.set_meta("target_type", type_name.clone())?
+    s.set_meta("target_settings", settings_json.clone())?
+    s.set_meta("pick_seq", "$pick")?
+    if pick > s.pick_counter { s.pick_counter = pick }
+    s.bump_seq()?
+    BackupTargetRecord { target_id, type_name: type_name.clone(), settings_json: settings_json.clone() }
+}
+
+pub fn BackupStoreDb.state_of(s: BackupStoreDb, target_id: str, session_id: str) -> Option<StoredBackupState>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return .None }
+    let stmt = match try db.prepare("SELECT session_id, kind, reason, message, details, changed_at FROM backup_states WHERE target_id = ?1 AND session_id = ?2;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return .None
+        }
+    }
+    let _ = try stmt.bind_text(1, target_id)
+    let _ = try stmt.bind_text(2, session_id)
+    let out: Option<StoredBackupState> = match try stmt.step() {
+        .Ok(.Row) => {
+            let sid = (try stmt.col_text(0)).ok() ?? ""
+            let kind = (try stmt.col_text(1)).ok() ?? ""
+            let reason = (try stmt.col_text(2)).ok() ?? ""
+            let message = (try stmt.col_text(3)).ok() ?? ""
+            let details = (try stmt.col_text(4)).ok() ?? ""
+            let changed_at = stmt.col_i64(5)
+            .Some(StoredBackupState {
+                session: sid,
+                kind,
+                reason: if reason.is_empty() { .None } else { .Some(reason) },
+                message: if message.is_empty() { .None } else { .Some(message) },
+                details: if details.is_empty() { .None } else { .Some(details) },
+                changed_at_ms: changed_at,
+            })
+        }
+        _ => .None
+    }
+    stmt.finalize()
+    db.close()
+    out
+}
+
+/// Records a session's reported state for `target_opt` (or current target when `.None`).
+pub fn BackupStoreDb.report_state(
+    s: BackupStoreDb,
+    session_id: str,
+    reported: BackupReportedState,
+    target_opt: Option<str>,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    if !s.session_exists(session_id.clone()) {
+        fail .Invalid { key: "noSession", msg: "This session doesn't exist any more." }
+    }
+    let .Some(cur_target) = s.get_target() else {
+        return ()
+    }
+    let target_id = match target_opt {
+        .Some(t) => t.clone()
+        .None => cur_target.target_id.clone()
+    }
+    if target_id != cur_target.target_id {
+        return ()
+    }
+    if reported.kind == .Uploading {
+        return ()
+    }
+    let kind_s = bs_kind_str(reported.kind)
+    let reason_s = reported.reason ?? ""
+    let msg_s = reported.message ?? ""
+    let details_s = reported.details ?? ""
+
+    let existing = s.state_of(target_id.clone(), session_id.clone())
+    let need_state_write = true
+    let next_changed_at = reported.reported_at_ms
+    if existing is .Some(prev) {
+        if prev.kind == kind_s {
+            next_changed_at = prev.changed_at_ms
+            if (prev.reason ?? "") == reason_s
+                && (prev.message ?? "") == msg_s
+                && (prev.details ?? "") == details_s
+            {
+                need_state_write = false
+            }
+        }
+    }
+    let committed = false
+    if need_state_write {
+        let db = bs_open_db(s.db_path)?
+        let stmt = match try db.prepare("INSERT INTO backup_states (target_id, session_id, kind, reason, message, details, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(target_id, session_id) DO UPDATE SET kind = excluded.kind, reason = excluded.reason, message = excluded.message, details = excluded.details, changed_at = excluded.changed_at;") {
+            .Ok(st) => st
+            .Err(e) => {
+                db.close()
+                fail .Sqlite { msg: "$e" }
+            }
+        }
+        let _ = try stmt.bind_text(1, target_id.clone())
+        let _ = try stmt.bind_text(2, session_id.clone())
+        let _ = try stmt.bind_text(3, kind_s)
+        let _ = try stmt.bind_text(4, reason_s)
+        let _ = try stmt.bind_text(5, msg_s)
+        let _ = try stmt.bind_text(6, details_s)
+        let _ = try stmt.bind_i64(7, next_changed_at)
+        let res = try stmt.step()
+        stmt.finalize()
+        db.close()
+        if res is .Err(e) {
+            fail .Sqlite { msg: "$e" }
+        }
+        committed = true
+    }
+
+    if reported.kind == .Synced {
+        let prev_cu = s.catch_up_status(target_id.clone(), session_id.clone())
+        if prev_cu != .Some("synced") {
+            let db = bs_open_db(s.db_path)?
+            let cu_stmt = match try db.prepare("INSERT INTO backup_caught_up (target_id, session_id, status, attempts, first_failed_at, retry_at) VALUES (?1, ?2, 'synced', 0, NULL, NULL) ON CONFLICT(target_id, session_id) DO UPDATE SET status = 'synced', attempts = 0, first_failed_at = NULL, retry_at = NULL;") {
+                .Ok(st) => st
+                .Err(e) => {
+                    db.close()
+                    fail .Sqlite { msg: "$e" }
+                }
+            }
+            let _ = try cu_stmt.bind_text(1, target_id)
+            let _ = try cu_stmt.bind_text(2, session_id)
+            let _ = try cu_stmt.step()
+            cu_stmt.finalize()
+            db.close()
+            committed = true
+        }
+    }
+    if committed {
+        s.bump_seq()?
+    }
+}
+
+pub fn BackupStoreDb.counts(s: BackupStoreDb) -> BackupCounts
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(cur) = s.get_target() else {
+        return BackupCounts {}
+    }
+    let out = BackupCounts {}
+    let Ok(db) = try bs_open_db(s.db_path) else { return out }
+    let stmt = match try db.prepare("SELECT kind, COUNT(*) FROM backup_states WHERE target_id = ?1 GROUP BY kind;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return out
+        }
+    }
+    let _ = try stmt.bind_text(1, cur.target_id)
+    while true {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let k = (try stmt.col_text(0)).ok() ?? ""
+                let n = stmt.col_i64(1).to_u64()
+                if k == "synced" { out.synced = n }
+                else if k == "retrying" { out.retrying = n }
+                else if k == "paused" { out.paused = n }
+                else if k == "stopped" { out.stopped = n }
+            }
+            _ => break
+        }
+    }
+    stmt.finalize()
+    db.close()
+    out
+}
+
+pub fn BackupStoreDb.list_in_state(
+    s: BackupStoreDb,
+    target_id: str,
+    state_kind: str,
+    offset: u64,
+    limit: u64,
+) -> BackupStatePage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    if !bs_is_valid_stored_kind(state_kind) {
+        fail .Invalid { key: "badStateKind", msg: "invalid state kind: $state_kind" }
+    }
+    let fetch_n = limit + 1u64
+    let db = bs_open_db(s.db_path)?
+    let stmt = match try db.prepare("SELECT session_id, kind, reason, message, details, changed_at FROM backup_states WHERE target_id = ?1 AND kind = ?2 ORDER BY changed_at ASC, session_id ASC LIMIT ?3 OFFSET ?4;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try stmt.bind_text(1, target_id)
+    let _ = try stmt.bind_text(2, state_kind)
+    let _ = try stmt.bind_i64(3, fetch_n.to_i64())
+    let _ = try stmt.bind_i64(4, offset.to_i64())
+    let rows: Vec<StoredBackupState> = []
+    while true {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let sid = (try stmt.col_text(0)).ok() ?? ""
+                let kind = (try stmt.col_text(1)).ok() ?? ""
+                let reason = (try stmt.col_text(2)).ok() ?? ""
+                let message = (try stmt.col_text(3)).ok() ?? ""
+                let details = (try stmt.col_text(4)).ok() ?? ""
+                let changed_at = stmt.col_i64(5)
+                rows.push(StoredBackupState {
+                    session: sid,
+                    kind,
+                    reason: if reason.is_empty() { .None } else { .Some(reason) },
+                    message: if message.is_empty() { .None } else { .Some(message) },
+                    details: if details.is_empty() { .None } else { .Some(details) },
+                    changed_at_ms: changed_at,
+                })
+            }
+            _ => break
+        }
+    }
+    stmt.finalize()
+    db.close()
+    let more_after = rows.len() > limit
+    if more_after {
+        let trimmed: Vec<StoredBackupState> = []
+        for i in 0..limit {
+            trimmed.push(rows[i].clone())
+        }
+        BackupStatePage { rows: trimmed, more_after: true }
+    } else {
+        BackupStatePage { rows, more_after: false }
+    }
+}
+
+priv fn BackupStoreDb.catch_up_status(s: BackupStoreDb, target_id: str, session_id: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return .None }
+    let stmt = match try db.prepare("SELECT status FROM backup_caught_up WHERE target_id = ?1 AND session_id = ?2;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return .None
+        }
+    }
+    let _ = try stmt.bind_text(1, target_id)
+    let _ = try stmt.bind_text(2, session_id)
+    let out: Option<str> = match try stmt.step() {
+        .Ok(.Row) => (try stmt.col_text(0)).ok()
+        _ => .None
+    }
+    stmt.finalize()
+    db.close()
+    out
+}
+
+pub fn BackupStoreDb.has_catch_up_row(s: BackupStoreDb, session_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let Ok(db) = try bs_open_db(s.db_path) else { return false }
+    let stmt = match try db.prepare("SELECT 1 FROM backup_caught_up WHERE session_id = ?1 LIMIT 1;") {
+        .Ok(st) => st
+        .Err(_) => {
+            db.close()
+            return false
+        }
+    }
+    let _ = try stmt.bind_text(1, session_id)
+    let found = (try stmt.step()) is .Ok(.Row)
+    stmt.finalize()
+    db.close()
+    found
+}
+
+/// Forgets a session's state and catch-up rows; a second forget writes nothing (seq unchanged).
+pub fn BackupStoreDb.forget_session(s: BackupStoreDb, session_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let db = bs_open_db(s.db_path)?
+    let had_state = false
+    let cs = match try db.prepare("SELECT 1 FROM backup_states WHERE session_id = ?1 LIMIT 1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try cs.bind_text(1, session_id.clone())
+    if (try cs.step()) is .Ok(.Row) { had_state = true }
+    cs.finalize()
+    db.close()
+
+    let had_cu = s.has_catch_up_row(session_id.clone())
+    if !had_state && !had_cu {
+        return ()
+    }
+    let db2 = bs_open_db(s.db_path)?
+    let d1 = match try db2.prepare("DELETE FROM backup_states WHERE session_id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db2.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try d1.bind_text(1, session_id.clone())
+    let _ = try d1.step()
+    d1.finalize()
+
+    let d2 = match try db2.prepare("DELETE FROM backup_caught_up WHERE session_id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db2.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try d2.bind_text(1, session_id)
+    let _ = try d2.step()
+    d2.finalize()
+    db2.close()
+    s.bump_seq()?
+}
+
+/// Forgets only a session's catch-up row (idempotent; second call does not bump `last_seq`).
+pub fn BackupStoreDb.forget_catch_up(s: BackupStoreDb, session_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    if !s.has_catch_up_row(session_id.clone()) {
+        return ()
+    }
+    let db = bs_open_db(s.db_path)?
+    let d = match try db.prepare("DELETE FROM backup_caught_up WHERE session_id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try d.bind_text(1, session_id)
+    let _ = try d.step()
+    d.finalize()
+    db.close()
+    s.bump_seq()?
+}
+
+/// Walks live sessions in ascending id order, `BACKUP_PAGE_SIZE` (50) rows per page.
+pub fn BackupStoreDb.walk_live_sessions(
+    s: BackupStoreDb,
+    on_page: ([str]) -> bool,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let after: Option<str> = .None
+    while true {
+        let rows: Vec<str> = []
+        let Ok(db) = try bs_open_db(s.db_path) else { return () }
+        let stmt_res = match after {
+            .None => try db.prepare("SELECT id FROM backup_sessions WHERE kind = 'session' AND archived = 0 ORDER BY id ASC LIMIT ?1;")
+            .Some(_) => try db.prepare("SELECT id FROM backup_sessions WHERE kind = 'session' AND archived = 0 AND id > ?2 ORDER BY id ASC LIMIT ?1;")
+        }
+        let .Ok(stmt) = stmt_res else {
+            db.close()
+            return ()
+        }
+        let _ = try stmt.bind_i64(1, BACKUP_PAGE_SIZE.to_i64())
+        if after is .Some(cursor) {
+            let _ = try stmt.bind_text(2, cursor)
+        }
+        while true {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    let id = (try stmt.col_text(0)).ok() ?? ""
+                    rows.push(id)
+                }
+                _ => break
+            }
+        }
+        stmt.finalize()
+        db.close()
+        if rows.is_empty() {
+            return ()
+        }
+        after = .Some(rows[rows.len() - 1u64].clone())
+        if !on_page(rows.view_of()) {
+            return ()
+        }
+    }
+}
+
+/// Exponential backoff: 30m, 60m, 120m, ..., capped at 24h.
+pub fn catch_up_backoff_ms(attempts: u64) -> i64 {
+    if attempts <= 1u64 {
+        return CATCH_UP_MIN_RETRY_MS
+    }
+    let delay = CATCH_UP_MIN_RETRY_MS
+    let i: u64 = 1u64
+    while i < attempts {
+        if delay >= CATCH_UP_MAX_RETRY_MS {
+            return CATCH_UP_MAX_RETRY_MS
+        }
+        delay = delay * 2i64
+        if delay >= CATCH_UP_MAX_RETRY_MS {
+            return CATCH_UP_MAX_RETRY_MS
+        }
+        i += 1u64
+    }
+    delay
+}
+
+/// Records a catch-up failure for `session_id` at `now_ms`.
+pub fn BackupStoreDb.catch_up_failed(
+    s: BackupStoreDb,
+    session_id: str,
+    error: str,
+    now_ms: i64,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    if !s.session_exists(session_id.clone()) {
+        return ()
+    }
+    let .Some(cur) = s.get_target() else {
+        return ()
+    }
+    let target_id = cur.target_id
+    let attempts: u64 = 0u64
+    let first_failed_at = now_ms
+    let db = bs_open_db(s.db_path)?
+    let q = match try db.prepare("SELECT attempts, first_failed_at FROM backup_caught_up WHERE target_id = ?1 AND session_id = ?2;") {
+        .Ok(st) => st
+        .Err(e) => {
+            db.close()
+            fail .Sqlite { msg: "$e" }
+        }
+    }
+    let _ = try q.bind_text(1, target_id.clone())
+    let _ = try q.bind_text(2, session_id.clone())
+    if (try q.step()) is .Ok(.Row) {
+        attempts = q.col_i64(0).to_u64()
+        let pf = q.col_i64(1)
+        if pf > 0i64 {
+            first_failed_at = pf
+        }
+    }
+    q.finalize()
+
+    let next_attempts = attempts + 1u64
+    let elapsed = now_ms - first_failed_at
+    if elapsed >= CATCH_UP_GIVE_UP_MS {
+        let u = match try db.prepare("INSERT INTO backup_caught_up (target_id, session_id, status, attempts, first_failed_at, retry_at) VALUES (?1, ?2, 'given_up', ?3, ?4, NULL) ON CONFLICT(target_id, session_id) DO UPDATE SET status = 'given_up', attempts = excluded.attempts, first_failed_at = excluded.first_failed_at, retry_at = NULL;") {
+            .Ok(st) => st
+            .Err(e) => {
+                db.close()
+                fail .Sqlite { msg: "$e" }
+            }
+        }
+        let _ = try u.bind_text(1, target_id)
+        let _ = try u.bind_text(2, session_id.clone())
+        let _ = try u.bind_i64(3, next_attempts.to_i64())
+        let _ = try u.bind_i64(4, first_failed_at)
+        let _ = try u.step()
+        u.finalize()
+        db.close()
+        s.report_state(
+            session_id,
+            BackupReportedState {
+                kind: .Stopped,
+                reason: .Some("catch_up_failed"),
+                message: .Some(backup_stopped_message("catch_up_failed")),
+                details: .Some(error.clone()),
+                reported_at_ms: now_ms,
+            },
+            .None,
+        )?
+    } else {
+        let retry_at = now_ms + catch_up_backoff_ms(next_attempts)
+        let u = match try db.prepare("INSERT INTO backup_caught_up (target_id, session_id, status, attempts, first_failed_at, retry_at) VALUES (?1, ?2, 'waiting', ?3, ?4, ?5) ON CONFLICT(target_id, session_id) DO UPDATE SET status = 'waiting', attempts = excluded.attempts, first_failed_at = excluded.first_failed_at, retry_at = excluded.retry_at;") {
+            .Ok(st) => st
+            .Err(e) => {
+                db.close()
+                fail .Sqlite { msg: "$e" }
+            }
+        }
+        let _ = try u.bind_text(1, target_id)
+        let _ = try u.bind_text(2, session_id)
+        let _ = try u.bind_i64(3, next_attempts.to_i64())
+        let _ = try u.bind_i64(4, first_failed_at)
+        let _ = try u.bind_i64(5, retry_at)
+        let _ = try u.step()
+        u.finalize()
+        db.close()
+        s.bump_seq()?
+    }
+}
+
+/// Classifies `sessions` into due, waiting, and given-up for the current target at `now_ms`.
+pub fn BackupStoreDb.pending_for(s: BackupStoreDb, sessions: [str], now_ms: i64) -> CatchUpPending
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let due: Vec<str> = []
+    let given_up: Vec<str> = []
+    let waiting: u64 = 0u64
+    let .Some(cur) = s.get_target() else {
+        return CatchUpPending { due, waiting: 0u64, given_up }
+    }
+    let target_id = cur.target_id
+    let Ok(db) = try bs_open_db(s.db_path) else {
+        for i in 0..sessions.len() { due.push(sessions[i].clone()) }
+        return CatchUpPending { due, waiting: 0u64, given_up }
+    }
+    for i in 0..sessions.len() {
+        let sid = sessions[i].clone()
+        let stmt = match try db.prepare("SELECT status, retry_at FROM backup_caught_up WHERE target_id = ?1 AND session_id = ?2;") {
+            .Ok(st) => st
+            .Err(_) => {
+                due.push(sid)
+                continue
+            }
+        }
+        let _ = try stmt.bind_text(1, target_id)
+        let _ = try stmt.bind_text(2, sid.clone())
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let status = (try stmt.col_text(0)).ok() ?? ""
+                let retry_at = stmt.col_i64(1)
+                if status == "synced" {
+                } else if status == "given_up" {
+                    given_up.push(sid)
+                } else if status == "waiting" {
+                    if now_ms >= retry_at {
+                        due.push(sid)
+                    } else {
+                        waiting += 1u64
+                    }
+                } else {
+                    due.push(sid)
+                }
+            }
+            _ => due.push(sid)
+        }
+        stmt.finalize()
+    }
+    db.close()
+    CatchUpPending { due, waiting, given_up }
+}
+
+/// Evaluates a session report against an active `settle` wait for `expected_target_id`.
+pub fn catch_up_settle_match(
+    expected_target_id: str,
+    report_target_id: str,
+    reported_kind: BackupStateKind,
+) -> Option<str> {
+    if report_target_id != expected_target_id {
+        return .None
+    }
+    match reported_kind {
+        .Uploading => .None
+        .Synced => .Some("synced")
+        .Retrying => .Some("retrying")
+        .Paused => .Some("paused")
+        .Stopped => .Some("stopped")
+    }
+}
+
+@derive(Eq, Show)
+pub enum HoldWorkerResult {
+    Synced
+    Stopped { error: str }
+    Failed { error: str }
+}
+
+/// Holds a session's worker until it reports a settled state, fails to start, exceeds `bound_ms`, or cancels.
+pub fn hold_worker_sync(
+    start_error: Option<str>,
+    settled_state: Option<str>,
+    stopped_error: Option<str>,
+    elapsed_ms: u64,
+    bound_ms: u64,
+    cancelled_reason: Option<str>,
+) -> HoldWorkerResult
+    fails { BackupStoreError }
+{
+    if cancelled_reason is .Some(why) {
+        fail .Cancelled { msg: why.clone() }
+    }
+    if start_error is .Some(err) {
+        return .Failed { error: "Error: $err" }
+    }
+    if elapsed_ms >= bound_ms && settled_state.is_none() {
+        let secs = bound_ms.to_f64() / 1000.0
+        return .Failed { error: "no settled state in $secs s" }
+    }
+    match settled_state {
+        .Some(st) => {
+            if st == "synced" {
+                .Synced
+            } else if st == "stopped" {
+                let se = match stopped_error {
+                    .Some(x) => x.clone()
+                    .None => "its backup stopped"
+                }
+                .Stopped { error: se }
+            } else {
+                .Failed { error: st.clone() }
+            }
+        }
+        .None => {
+            let secs = bound_ms.to_f64() / 1000.0
+            .Failed { error: "no settled state in $secs s" }
+        }
+    }
+}
+
+/// Runs one catch-up pass over all live sessions when backup is enabled and a target is chosen.
+pub fn BackupStoreDb.run_catch_up_pass(
+    s: BackupStoreDb,
+    enabled: bool,
+    now_ms: i64,
+    hold_outcomes: Map<str, HoldWorkerResult>,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupStoreError }
+{
+    let held: Vec<str> = []
+    if !enabled || s.get_target().is_none() {
+        return held
+    }
+    let all_live: Vec<str> = []
+    s.walk_live_sessions { page =>
+        for i in 0..page.len() {
+            all_live.push(page[i].clone())
+        }
+        true
+    }
+    let p = s.pending_for(all_live.view_of(), now_ms)
+    for i in 0..p.due.len() {
+        let sid = p.due[i].clone()
+        held.push(sid.clone())
+        if hold_outcomes.lookup(sid.clone()) is .Some(res) {
+            match res {
+                .Synced => {
+                    s.report_state(
+                        sid,
+                        BackupReportedState { kind: .Synced, reported_at_ms: now_ms },
+                        .None,
+                    )?
+                }
+                .Stopped { error } => {
+                    s.catch_up_failed(sid, error, now_ms)?
+                }
+                .Failed { error } => {
+                    s.catch_up_failed(sid, error, now_ms)?
+                }
+            }
+        }
+    }
+    held
+}

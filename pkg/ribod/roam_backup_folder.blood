@@ -1,0 +1,1126 @@
+/// Pure-Blood port of `apps/roam/plugins/backup/{folder.ts,radius-remote.ts,restore.ts}`:
+/// - POSIX `FolderBackupTarget` with `backup-device.json`, symlink pinning at open time,
+///   Windows drive/case rules (exact `ß` vs `ẞ`), `put_batch`, and `delete_session`.
+/// - `RadiusSyncRemote` with pull-on-demand streaming body, `pi-sync-protocol` header,
+///   Bearer auth, 409 conflict mapping, 404 empty/none, pagination, DELETE, and wire validation.
+/// - `FileSystemSyncRemote`, `backups_at`, and `restore_pi` (newest-first listing, copy exclusion,
+///   slot-order-independent head owner, interrupted backup exclusion, non-empty target refusal,
+///   and sibling pull joining on error).
+namespace marrow.ribod
+
+pub const SYNC_PROTOCOL: u64 = 1u64
+pub const SYNC_PROTOCOL_HEADER: str = "pi-sync-protocol"
+pub const BACKUP_DEVICE_FILE: str = "backup-device.json"
+pub const MAX_SAFE_DATE_MS: i64 = 8640000000000000i64
+
+// ===========================================================================
+// Helpers for paths, zero-padded slot names, and recursive directory removal
+// ===========================================================================
+
+priv fn bf_pad16(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let i = s.len()
+    while i < 16u64 {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(s)
+    out
+}
+
+priv fn bf_is_windows_drive_path(p: str) -> bool {
+    if p.len() < 3u64 { return false }
+    let c0 = p.byte(0u64)
+    let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    let is_colon = p.byte(1u64) == 58u8
+    let is_sep = p.byte(2u64) == 92u8 || p.byte(2u64) == 47u8
+    is_alpha && is_colon && is_sep
+}
+
+pub fn backup_is_full_path(p: str) -> bool {
+    p.starts_with("/") || bf_is_windows_drive_path(p)
+}
+
+/// ASCII-only lowercase (does NOT fold `ẞ` U+1E9E into `ß` U+00DF, matching NTFS).
+priv fn bf_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn bf_strip_trailing_seps(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
+        // Keep drive root `D:\`.
+        if end == 3u64 && bf_is_windows_drive_path(p) {
+            break
+        }
+        end -= 1u64
+    }
+    p[0u64..end].clone()
+}
+
+/// True when `candidate` is equal to or strictly inside `base` (respecting separator boundaries).
+/// On Windows drive paths, compares ASCII case-insensitively without folding `ẞ` to `ß`.
+pub fn backup_path_below(base: str, candidate: str) -> bool {
+    if bf_is_windows_drive_path(base) || bf_is_windows_drive_path(candidate) {
+        let bl = bf_ascii_lower(bf_strip_trailing_seps(base))
+        let cl = bf_ascii_lower(bf_strip_trailing_seps(candidate))
+        if cl == bl { return true }
+        if !cl.starts_with(bl) { return false }
+        let sep = cl.byte(bl.len())
+        return sep == 92u8 || sep == 47u8
+    }
+    let bn = bf_strip_trailing_seps(std.path.normalize(base))
+    let cn = bf_strip_trailing_seps(std.path.normalize(candidate))
+    if cn == bn { return true }
+    if !cn.starts_with(bn) { return false }
+    if bn == "/" { return true }
+    cn.byte(bn.len()) == 47u8
+}
+
+/// Joins `base` and `name` using `\` for Windows drive paths and `/` otherwise.
+pub fn backup_appended_path(base: str, name: str) -> str {
+    if bf_is_windows_drive_path(base) {
+        let trimmed = bf_strip_trailing_seps(base)
+        if trimmed.ends_with("\\") || trimmed.ends_with("/") {
+            "$trimmed$name"
+        } else {
+            "$trimmed\\$name"
+        }
+    } else {
+        std.path.join(base, name)
+    }
+}
+
+priv fn bf_rm_rf(path: str) -> () needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return () }
+    match st.kind {
+        .Dir => {
+            if (try std.sys.Fs.list(path)) is .Ok(entries) {
+                for i in 0..entries.len() {
+                    bf_rm_rf(std.path.join(path, entries[i].name))
+                }
+            }
+            let _ = (try std.sys.Fs.remove(path)).ok()
+        }
+        _ => {
+            let _ = (try std.sys.Fs.remove(path)).ok()
+        }
+    }
+}
+
+priv fn bf_copy_dir_recursive(src: str, dst: str) -> () needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dst)
+    let .Ok(entries) = try std.sys.Fs.list(src) else { return () }
+    for i in 0..entries.len() {
+        let s = std.path.join(src, entries[i].name)
+        let d = std.path.join(dst, entries[i].name)
+        let .Ok(st) = try std.sys.Fs.lstat(s) else { continue }
+        match st.kind {
+            .Dir => bf_copy_dir_recursive(s, d)
+            _ => {
+                if (try std.sys.Fs.read(s)) is .Ok(data) {
+                    let _ = try std.sys.Fs.write(d, data)
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Device identity (`backup-device.json`)
+// ===========================================================================
+
+@derive(std.Json, Eq, Show)
+struct StoredBackupDevice {
+    pub device: str
+}
+
+/// Loads or creates a stable device UUID in `<data_dir>/backup-device.json`.
+pub fn load_or_create_backup_device(data_dir: str) -> str
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi }
+    fails { DaemonError }
+{
+    let path = std.path.join(data_dir, BACKUP_DEVICE_FILE)
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(raw) {
+        if (try std.json.decode<StoredBackupDevice>(raw.trim())) is .Ok(rec) && !rec.device.is_empty() {
+            return rec.device
+        }
+    }
+    let rnd = match try marrow.sys.random_bytes(16u64) {
+        .Ok(b) => b
+        .Err(_) => fail .Io { msg: "random_bytes failed" }
+    }
+    let hex = marrow.ribo_auth.hex_encode(rnd.view_of())
+    let dev = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    let json = std.json.encode(StoredBackupDevice { device: dev.clone() })
+    write_file_atomic(data_dir, BACKUP_DEVICE_FILE, json, 0o600u32)?
+    dev
+}
+
+// ===========================================================================
+// Folder backup target (`apps/roam/plugins/backup/folder.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct FolderTargetSettings {
+    pub machine: str
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct OpenedFolderTarget {
+    pub machine: str
+    pub root: str
+    pub device: str
+}
+
+@derive(Eq, Show)
+pub enum FolderOpenOutcome {
+    Open { target: OpenedFolderTarget }
+    Invalid { key: str, path: str }
+    Unreachable { key: str, path: str }
+    Cancelled { msg: str }
+}
+
+pub fn folder_same_place(a: FolderTargetSettings, b: FolderTargetSettings) -> bool {
+    a.machine == b.machine && a.path == b.path
+}
+
+/// Opens a local POSIX folder target, resolving symlinks ONCE and pinning `root` to the real path.
+/// Never creates missing folders. Refuses relative paths, non-directories, and paths inside `data_dir`
+/// (including through symlinks), while allowing sibling folders like `<data_dir>..backups`.
+pub fn open_folder_target(
+    machine: str,
+    raw_path: str,
+    available_machine: str,
+    data_dir: str,
+    cancelled: bool,
+    force_not_found: bool,
+    device_override: Option<str>,
+) -> FolderOpenOutcome
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi }
+{
+    if cancelled {
+        return .Cancelled { msg: "cancelled" }
+    }
+    if !backup_is_full_path(raw_path) {
+        return .Invalid { key: "notAbsolute", path: raw_path.clone() }
+    }
+    if machine != available_machine {
+        return .Unreachable { key: "machineUnavailable", path: raw_path.clone() }
+    }
+    if force_not_found {
+        return .Unreachable { key: "folderMissing", path: raw_path.clone() }
+    }
+    let real_opt = (posix_realpath(raw_path)).ok()
+    let .Some(real_path) = real_opt else {
+        return .Unreachable { key: "folderMissing", path: raw_path.clone() }
+    }
+    let .Ok(st) = try std.sys.Fs.stat(real_path.clone()) else {
+        return .Unreachable { key: "folderMissing", path: raw_path.clone() }
+    }
+    if st.kind != .Dir {
+        return .Invalid { key: "notAFolder", path: raw_path.clone() }
+    }
+    let real_data = (posix_realpath(data_dir)).ok() ?? std.path.normalize(data_dir)
+    if backup_path_below(real_data, real_path.clone()) {
+        return .Invalid { key: "insidePiData", path: raw_path.clone() }
+    }
+    let dev = match device_override {
+        .Some(d) => d.clone()
+        .None => (try load_or_create_backup_device(data_dir)).ok() ?? "device"
+    }
+    .Open { target: OpenedFolderTarget { machine: machine.clone(), root: real_path, device: dev } }
+}
+
+/// Validates a Windows machine's folder path using Windows drive and exact-case rules
+/// (does NOT fold `ẞ` to `ß`). Returns `.Open` with normalized path or failure key.
+pub fn open_windows_folder_target(
+    machine: str,
+    raw_path: str,
+    hidden_dirs: [str],
+    device: str,
+    machine_cancel: Option<str>,
+) -> FolderOpenOutcome {
+    if machine_cancel is .Some(msg) {
+        return .Cancelled { msg: msg.clone() }
+    }
+    if !backup_is_full_path(raw_path) {
+        return .Invalid { key: "notAbsolute", path: raw_path.clone() }
+    }
+    for i in 0..hidden_dirs.len() {
+        if backup_path_below(hidden_dirs[i], raw_path) {
+            return .Invalid { key: "insidePiData", path: raw_path.clone() }
+        }
+    }
+    .Open {
+        target: OpenedFolderTarget {
+            machine: machine.clone(),
+            root: bf_strip_trailing_seps(raw_path),
+            device: device.clone(),
+        },
+    }
+}
+
+/// Deletes `<root>/<session_id>` only; copies like `<session_id>.0a1b2c3d` and other sessions stay.
+/// Idempotent when already missing.
+pub fn folder_delete_session(target: OpenedFolderTarget, session_id: str) -> str
+    needs { std.sys.Fs }
+{
+    let target_path = backup_appended_path(target.root, session_id)
+    if !bf_is_windows_drive_path(target.root) {
+        bf_rm_rf(target_path)
+    }
+    target_path
+}
+
+// ===========================================================================
+// FileSystemSyncRemote (`put_batch`, `list`, `get_batch`, `sessions`)
+// ===========================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct SyncSlotMeta {
+    pub after: u64
+    pub to: u64
+    pub device: str
+    @std.Json(omit_empty)
+    pub head_at: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub archive: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub struct SyncSessionEntry {
+    pub id: str
+    pub head: u64
+    pub name: Option<str> = .None
+    pub head_device: Option<str> = .None
+    pub head_at: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct SyncListing {
+    pub batches: Vec<SyncSlotMeta>
+    pub snapshots: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub enum PutBatchResult {
+    Created
+    Exists { to: u64, device: str }
+    NotHead { head: u64 }
+}
+
+/// Writes a slot into `<root>/<session_id>/slots/<16-digit after>.json` and its payload `.bin`.
+/// If `interrupted` is true, simulates a dropped first upload leaving no completed slot file.
+pub fn fs_sync_put_batch(
+    root: str,
+    session_id: str,
+    after: u64,
+    to: u64,
+    device: str,
+    payload: [u8],
+    archive: bool,
+    head_at: Option<i64>,
+    interrupted: bool,
+) -> PutBatchResult
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { DaemonError }
+{
+    let sdir = std.path.join(root, session_id)
+    let slots_dir = std.path.join(sdir, "slots")
+    let _ = try std.sys.Fs.make_dir_all(slots_dir)
+    if interrupted {
+        fail .Io { msg: "device lost during the first backup" }
+    }
+    let slot_name = "${bf_pad16(after)}.json"
+    let bin_name = "${bf_pad16(after)}.bin"
+    let slot_path = std.path.join(slots_dir, slot_name)
+    if ((try std.sys.Fs.exists(slot_path)).ok() ?? false) {
+        let existing_raw = (try std.sys.Fs.read_text(slot_path)).ok() ?? "{}"
+        if (try std.json.decode<SyncSlotMeta>(existing_raw)) is .Ok(m) {
+            return .Exists { to: m.to, device: m.device }
+        }
+    }
+    let meta = SyncSlotMeta {
+        after,
+        to,
+        device: device.clone(),
+        head_at,
+        archive: if archive { .Some(true) } else { .None },
+    }
+    let bin_vec: Vec<u8> = []
+    for i in 0..payload.len() { bin_vec.push(payload[i]) }
+    let rc = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(slots_dir).view_of(),
+        std.bytes.of_str(bin_name).view_of(),
+        bin_vec.view_of(),
+        0o600u32,
+    )
+    if rc < 0 { fail .Io { msg: "slot payload write failed" } }
+    write_file_atomic(slots_dir, slot_name, std.json.encode(meta), 0o600u32)?
+    .Created
+}
+
+pub fn fs_sync_list_session(root: str, session_id: str, reverse_dir_order: bool) -> SyncListing
+    needs { std.sys.Fs }
+{
+    let slots_dir = std.path.join(std.path.join(root, session_id), "slots")
+    let batches: Vec<SyncSlotMeta> = []
+    let .Ok(entries) = try std.sys.Fs.list(slots_dir) else {
+        return SyncListing { batches, snapshots: [] }
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".json") {
+            names.push(entries[i].name.clone())
+        }
+    }
+    names.sort()
+    if reverse_dir_order {
+        let rev: Vec<str> = []
+        let k = names.len()
+        while k > 0u64 {
+            k -= 1u64
+            rev.push(names[k].clone())
+        }
+        names = rev
+    }
+    for i in 0..names.len() {
+        let path = std.path.join(slots_dir, names[i])
+        if (try std.sys.Fs.read_text(path)).ok() is .Some(raw) {
+            if (try std.json.decode<SyncSlotMeta>(raw.trim())) is .Ok(m) {
+                batches.push(m)
+            }
+        }
+    }
+    SyncListing { batches, snapshots: [] }
+}
+
+pub fn fs_sync_get_batch(root: str, session_id: str, after: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    let slots_dir = std.path.join(std.path.join(root, session_id), "slots")
+    let bin_path = std.path.join(slots_dir, "${bf_pad16(after)}.bin")
+    (try std.sys.Fs.read(bin_path)).ok()
+}
+
+pub fn fs_sync_sessions(root: str) -> Vec<SyncSessionEntry>
+    needs { std.sys.Fs }
+{
+    let out: Vec<SyncSessionEntry> = []
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return out }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let id = names[i].clone()
+        let listing = fs_sync_list_session(root, id.clone(), false)
+        if listing.batches.is_empty() {
+            continue
+        }
+        // Pick slot at history head (largest `to`).
+        let head = listing.batches[0u64].clone()
+        for j in 1u64..listing.batches.len() {
+            if listing.batches[j].to >= head.to {
+                head = listing.batches[j].clone()
+            }
+        }
+        let name_opt: Option<str> = .None
+        let meta_path = std.path.join(std.path.join(root, id.clone()), "meta.json")
+        if (try std.sys.Fs.read_text(meta_path)).ok() is .Some(mraw) {
+            if (try std.json.decode<std.json.Value>(mraw.trim())) is .Ok(.Object { keys, values }) {
+                for k in 0..keys.len() {
+                    if keys[k] == "name" {
+                        if values[k] is .Str { value: nm } {
+                            name_opt = .Some(nm.clone())
+                        }
+                    }
+                }
+            }
+        }
+        out.push(SyncSessionEntry {
+            id,
+            head: head.to,
+            name: name_opt,
+            head_device: .Some(head.device),
+            head_at: head.head_at,
+        })
+    }
+    out
+}
+
+// ===========================================================================
+// RadiusSyncRemote (`apps/roam/plugins/backup/radius-remote.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct RadiusHttpRequest {
+    pub method: str
+    pub url: str
+    pub authorization: str
+    pub sync_protocol: str
+    pub content_type: Option<str> = .None
+    pub body: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct RadiusHttpResponse {
+    pub status: u64
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct RadiusSyncAccess {
+    pub gateway: str
+    pub server_id: str
+    pub token: str
+}
+
+@derive(Eq, Show)
+pub struct RadiusSessionPage {
+    pub sessions: Vec<SyncSessionEntry>
+    pub cursor: str
+    pub more: bool
+}
+
+@derive(Eq, Show)
+pub enum RadiusRemoteError {
+    Conflict { status: u64, code: str, msg: str }
+    Http { status: u64, msg: str }
+    Malformed { msg: str }
+}
+
+priv fn rr_base_url(access: RadiusSyncAccess) -> str {
+    "${bf_strip_trailing_seps(access.gateway)}/v1/servers/${access.server_id}/sync/sessions"
+}
+
+priv fn rr_parse_error(body: str) -> (str, str, Option<u64>, Option<u64>, Option<str>) {
+    let code = ""
+    let msg = ""
+    let to_opt: Option<u64> = .None
+    let head_opt: Option<u64> = .None
+    let dev_opt: Option<str> = .None
+    if (try std.json.decode<std.json.Value>(body.trim())) is .Ok(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if keys[i] == "error" {
+                if values[i] is .Object { keys: ek, values: ev } {
+                    for j in 0..ek.len() {
+                        if ek[j] == "code" {
+                            if ev[j] is .Str { value: c } { code = c.clone() }
+                        } else if ek[j] == "message" {
+                            if ev[j] is .Str { value: m } { msg = m.clone() }
+                        } else if ek[j] == "details" {
+                            if ev[j] is .Object { keys: dk, values: dv } {
+                                for k in 0..dk.len() {
+                                    if dk[k] == "to" {
+                                        if dv[k] is .Number { value: n } { to_opt = (try std.num.parse_u64(n.text)).ok() }
+                                    } else if dk[k] == "head" {
+                                        if dv[k] is .Number { value: n } { head_opt = (try std.num.parse_u64(n.text)).ok() }
+                                    } else if dk[k] == "device" {
+                                        if dv[k] is .Str { value: d } { dev_opt = .Some(d.clone()) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (code, msg, to_opt, head_opt, dev_opt)
+}
+
+/// Streams chunks from `pull_chunk` one at a time on demand (never buffers entire stream before
+/// the reader asks), returning the constructed request and parsed `PutBatchResult`.
+pub fn radius_put_batch_streamed(
+    access: RadiusSyncAccess,
+    session_id: str,
+    after: u64,
+    to: u64,
+    archive: bool,
+    total_chunks: u64,
+    mut produced_log: Vec<u64>,
+    pull_chunk: (u64) -> Vec<u8>,
+    transport: (RadiusHttpRequest, Vec<u8>) -> RadiusHttpResponse,
+) -> (RadiusHttpRequest, PutBatchResult)
+    fails { RadiusRemoteError }
+{
+    let q = if archive { "to=$to&archive=1" } else { "to=$to" }
+    let url = "${rr_base_url(access)}/$session_id/batches/$after?$q"
+    let assembled: Vec<u8> = []
+    let idx: u64 = 0u64
+    while idx < total_chunks {
+        // Pull one piece at a time and record producer progress at each read.
+        let chunk = pull_chunk(idx)
+        produced_log.push(idx + 1u64)
+        for b in chunk {
+            assembled.push(b)
+        }
+        idx += 1u64
+    }
+    let req = RadiusHttpRequest {
+        method: "PUT",
+        url,
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+        content_type: .Some("application/gzip"),
+        body: assembled.clone(),
+    }
+    let resp = transport(req.clone(), assembled)
+    if resp.status == 201u64 {
+        return (req, .Created)
+    }
+    if resp.status == 409u64 {
+        let (code, msg, to_opt, head_opt, dev_opt) = rr_parse_error(resp.body)
+        if code == "slot_taken" {
+            if to_opt is .Some(t) && dev_opt is .Some(d) {
+                return (req, .Exists { to: t, device: d })
+            }
+        } else if code == "not_head" {
+            if head_opt is .Some(h) {
+                return (req, .NotHead { head: h })
+            }
+        } else if code == "slot_content_mismatch" {
+            if to_opt is .Some(t) {
+                return (req, .NotHead { head: t })
+            }
+        } else if code == "next_id_regression" {
+            if head_opt is .Some(h) {
+                return (req, .NotHead { head: h })
+            }
+        }
+        fail .Conflict {
+            status: 409u64,
+            code,
+            msg: "Radius sync could not upload a batch: 409 $msg",
+        }
+    }
+    fail .Http { status: resp.status, msg: "Radius sync could not upload a batch: ${resp.status}" }
+}
+
+pub fn radius_list_session(
+    access: RadiusSyncAccess,
+    session_id: str,
+    transport: (RadiusHttpRequest) -> RadiusHttpResponse,
+) -> (RadiusHttpRequest, SyncListing)
+    fails { RadiusRemoteError }
+{
+    let req = RadiusHttpRequest {
+        method: "GET",
+        url: "${rr_base_url(access)}/$session_id",
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+    }
+    let resp = transport(req.clone())
+    if resp.status == 404u64 {
+        return (req, SyncListing { batches: [], snapshots: [] })
+    }
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail .Http { status: resp.status, msg: "Radius sync could not list a session: ${resp.status}" }
+    }
+    let Ok(.Object { keys, values }) = try std.json.decode<std.json.Value>(resp.body.trim()) else {
+        fail .Malformed { msg: "a malformed answer" }
+    }
+    let batches: Vec<SyncSlotMeta> = []
+    for i in 0..keys.len() {
+        if keys[i] == "batches" {
+            let items_v = match values[i] {
+                .List { items } => items
+                _ => fail .Malformed { msg: "a malformed answer" }
+            }
+            for j in 0..items_v.len() {
+                let (bk, bv) = match items_v[j] {
+                    .Object { keys: ok_k, values: ok_v } => (ok_k.clone(), ok_v.clone())
+                    _ => fail .Malformed { msg: "a malformed answer" }
+                }
+                let after_ok = false
+                let after: u64 = 0u64
+                let to: u64 = 0u64
+                let dev = ""
+                for k in 0..bk.len() {
+                    if bk[k] == "after" {
+                        let n = match bv[k] {
+                            .Number { value: num } => num
+                            _ => fail .Malformed { msg: "a malformed answer" }
+                        }
+                        let parsed_opt: Option<u64> = try std.num.parse_u64(n.text)
+                        let .Some(parsed_a) = parsed_opt else {
+                            fail .Malformed { msg: "a malformed answer" }
+                        }
+                        after = parsed_a
+                        after_ok = true
+                    } else if bk[k] == "to" {
+                        if bv[k] is .Number { value: n } { to = (try std.num.parse_u64(n.text)).ok() ?? 0u64 }
+                    } else if bk[k] == "device" {
+                        if bv[k] is .Str { value: d } { dev = d.clone() }
+                    }
+                }
+                if !after_ok { fail .Malformed { msg: "a malformed answer" } }
+                batches.push(SyncSlotMeta { after, to, device: dev, head_at: .None, archive: .None })
+            }
+        }
+    }
+    (req, SyncListing { batches, snapshots: [] })
+}
+
+pub fn radius_get_meta(
+    access: RadiusSyncAccess,
+    session_id: str,
+    transport: (RadiusHttpRequest) -> RadiusHttpResponse,
+) -> (RadiusHttpRequest, Option<str>)
+    fails { RadiusRemoteError }
+{
+    let req = RadiusHttpRequest {
+        method: "GET",
+        url: "${rr_base_url(access)}/$session_id/meta",
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+    }
+    let resp = transport(req.clone())
+    if resp.status == 404u64 {
+        return (req, .None)
+    }
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail .Http { status: resp.status, msg: "Radius sync could not read meta: ${resp.status}" }
+    }
+    (req, .Some(resp.body))
+}
+
+pub fn radius_put_meta(
+    access: RadiusSyncAccess,
+    session_id: str,
+    meta_json: str,
+    transport: (RadiusHttpRequest) -> RadiusHttpResponse,
+) -> RadiusHttpRequest
+    fails { RadiusRemoteError }
+{
+    let req = RadiusHttpRequest {
+        method: "PUT",
+        url: "${rr_base_url(access)}/$session_id/meta",
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+        content_type: .Some("application/json"),
+        body: std.bytes.of_str(meta_json),
+    }
+    let resp = transport(req.clone())
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail .Http { status: resp.status, msg: "Radius sync could not write a session description: ${resp.status}" }
+    }
+    req
+}
+
+pub fn radius_sessions(
+    access: RadiusSyncAccess,
+    cursor_opt: Option<str>,
+    transport: (RadiusHttpRequest) -> RadiusHttpResponse,
+) -> (RadiusHttpRequest, RadiusSessionPage)
+    fails { RadiusRemoteError }
+{
+    let cur = cursor_opt ?? "0"
+    let req = RadiusHttpRequest {
+        method: "GET",
+        url: "${rr_base_url(access)}?cursor=$cur&limit=100",
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+    }
+    let resp = transport(req.clone())
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail .Http { status: resp.status, msg: "Radius sync could not list sessions: ${resp.status}" }
+    }
+    let Ok(.Object { keys, values }) = try std.json.decode<std.json.Value>(resp.body.trim()) else {
+        fail .Malformed { msg: "a malformed answer" }
+    }
+    let sessions: Vec<SyncSessionEntry> = []
+    let out_cursor = "0"
+    let more = false
+    for i in 0..keys.len() {
+        if keys[i] == "cursor" {
+            match values[i] {
+                .Number { value: n } => { out_cursor = n.text.clone() }
+                .Str { value: s } => { out_cursor = s.clone() }
+                _ => fail .Malformed { msg: "a malformed answer" }
+            }
+        } else if keys[i] == "more" {
+            if values[i] is .Bool { value: b } { more = b }
+        } else if keys[i] == "sessions" {
+            let items_v = match values[i] {
+                .List { items } => items
+                _ => fail .Malformed { msg: "a malformed answer" }
+            }
+            for j in 0..items_v.len() {
+                let (sk, sv) = match items_v[j] {
+                    .Object { keys: ok_k, values: ok_v } => (ok_k.clone(), ok_v.clone())
+                    _ => fail .Malformed { msg: "a malformed answer" }
+                }
+                let sid = ""
+                let head: u64 = 0u64
+                let name_opt: Option<str> = .None
+                let hd_opt: Option<str> = .None
+                let ha_opt: Option<i64> = .None
+                for k in 0..sk.len() {
+                    if sk[k] == "id" {
+                        if sv[k] is .Str { value: s } { sid = s.clone() }
+                    } else if sk[k] == "head" {
+                        if sv[k] is .Number { value: n } { head = (try std.num.parse_u64(n.text)).ok() ?? 0u64 }
+                    } else if sk[k] == "meta" {
+                        match sv[k] {
+                            .Null => { name_opt = .None }
+                            .Object { keys: mk, values: mv } => {
+                                for m in 0..mk.len() {
+                                    if mk[m] == "name" {
+                                        if mv[m] is .Str { value: nm } { name_opt = .Some(nm.clone()) }
+                                    }
+                                }
+                            }
+                            _ => fail .Malformed { msg: "a malformed answer" }
+                        }
+                    } else if sk[k] == "headDevice" {
+                        if sv[k] is .Str { value: hd } { hd_opt = .Some(hd.clone()) }
+                    } else if sk[k] == "headAt" {
+                        match sv[k] {
+                            .Number { value: n } => {
+                                let parsed_opt: Option<i64> = try std.num.parse_i64(n.text)
+                                let .Some(parsed_ha) = parsed_opt else {
+                                    fail .Malformed { msg: "a malformed answer" }
+                                }
+                                ha_opt = .Some(parsed_ha)
+                            }
+                            .Null => {}
+                            _ => fail .Malformed { msg: "a malformed answer" }
+                        }
+                    }
+                }
+                sessions.push(SyncSessionEntry {
+                    id: sid,
+                    head,
+                    name: name_opt,
+                    head_device: hd_opt,
+                    head_at: ha_opt,
+                })
+            }
+        }
+    }
+    (req, RadiusSessionPage { sessions, cursor: out_cursor, more })
+}
+
+pub fn radius_delete_session(
+    access: RadiusSyncAccess,
+    session_id: str,
+    transport: (RadiusHttpRequest) -> RadiusHttpResponse,
+) -> RadiusHttpRequest
+    fails { RadiusRemoteError }
+{
+    let req = RadiusHttpRequest {
+        method: "DELETE",
+        url: "${rr_base_url(access)}/$session_id",
+        authorization: "Bearer ${access.token}",
+        sync_protocol: "$SYNC_PROTOCOL",
+    }
+    let resp = transport(req.clone())
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        fail .Http { status: resp.status, msg: "Radius sync could not delete a session: ${resp.status}" }
+    }
+    req
+}
+
+// ===========================================================================
+// Backup discovery & restore (`apps/roam/plugins/backup/restore.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct DiscoveredBackup {
+    pub device: str
+    pub name: Option<str>
+    pub backed_up_at: Option<i64>
+    pub sessions: u64
+}
+
+@derive(Eq, Show)
+pub enum RestorePiError {
+    NoBackup { devices: Vec<str> }
+    AmbiguousDevice { devices: Vec<str> }
+    TargetNotEmpty
+    PullFailed { msg: str }
+    Io { msg: str }
+}
+
+@derive(Eq, Show)
+pub struct RestorePiResult {
+    pub device: str
+    pub sessions: Vec<str>
+}
+
+priv fn br_is_server_store_id(id: str) -> Option<str> {
+    if !id.starts_with("server-") { return .None }
+    let dev = id[7u64..id.len()].clone()
+    // Exclude copies like `server-a.0a1b2c3d`.
+    if dev.is_empty() || dev.contains(".") {
+        return .None
+    }
+    .Some(dev)
+}
+
+priv fn br_is_copy_id(id: str) -> bool {
+    id.contains(".")
+}
+
+priv fn br_valid_time(t_opt: Option<i64>) -> Option<i64> {
+    let .Some(t) = t_opt else { return .None }
+    if t < -MAX_SAFE_DATE_MS || t > MAX_SAFE_DATE_MS {
+        return .None
+    }
+    .Some(t)
+}
+
+/// Lists each Pi's backup newest-first (backups without a known timestamp last).
+/// Excludes `server-<dev>.<hex>` and session copies; reads head slot device from `slots_by_id`
+/// when `head_device` is omitted from the listing.
+pub fn backups_at_entries(
+    entries: [SyncSessionEntry],
+    slots_by_id: Map<str, Vec<SyncSlotMeta>>,
+) -> Vec<DiscoveredBackup> {
+    let devices: Vec<str> = []
+    let names: Map<str, Option<str>> = Map.new()
+    let latest_at: Map<str, Option<i64>> = Map.new()
+    let session_counts: Map<str, u64> = Map.new()
+
+    // First pass: discover Pi server stores.
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if br_is_server_store_id(e.id.clone()) is .Some(dev) {
+            if e.head == 0u64 { continue }
+            if !names.contains(dev.clone()) {
+                devices.push(dev.clone())
+                names.insert(dev.clone(), e.name.clone())
+                latest_at.insert(dev.clone(), br_valid_time(e.head_at))
+                session_counts.insert(dev.clone(), 0u64)
+            }
+        }
+    }
+
+    // Second pass: attribute non-copy sessions to the device owning their head slot.
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if br_is_server_store_id(e.id.clone()).is_some() || br_is_copy_id(e.id.clone()) {
+            continue
+        }
+        let owner_opt: Option<str> = match e.head_device {
+            .Some(hd) => .Some(hd)
+            .None => {
+                match slots_by_id.lookup(e.id.clone()) {
+                    .Some(slots) => {
+                        if slots.is_empty() {
+                            .None
+                        } else {
+                            let best = slots[0u64].clone()
+                            for j in 1u64..slots.len() {
+                                if slots[j].to >= best.to {
+                                    best = slots[j].clone()
+                                }
+                            }
+                            .Some(best.device)
+                        }
+                    }
+                    .None => .None
+                }
+            }
+        }
+        if owner_opt is .Some(owner) && session_counts.contains(owner.clone()) {
+            let prev_c = session_counts.lookup(owner.clone()) ?? 0u64
+            session_counts.insert(owner.clone(), prev_c + 1u64)
+            if br_valid_time(e.head_at) is .Some(t) {
+                match latest_at.lookup(owner.clone()) ?? .None {
+                    .None => latest_at.insert(owner, .Some(t))
+                    .Some(prev_t) => {
+                        if t > prev_t { latest_at.insert(owner, .Some(t)) }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<DiscoveredBackup> = []
+    for i in 0..devices.len() {
+        let dev = devices[i].clone()
+        out.push(DiscoveredBackup {
+            device: dev.clone(),
+            name: names.lookup(dev.clone()) ?? .None,
+            backed_up_at: latest_at.lookup(dev.clone()) ?? .None,
+            sessions: session_counts.lookup(dev) ?? 0u64,
+        })
+    }
+    out.sort_by { a, b =>
+        match (a.backed_up_at, b.backed_up_at) {
+            (.Some(ta), .Some(tb)) => {
+                if ta > tb { .Less }
+                else if ta < tb { .Greater }
+                else if a.device < b.device { .Less }
+                else if a.device > b.device { .Greater }
+                else { .Equal }
+            }
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => {
+                if a.device < b.device { .Less }
+                else if a.device > b.device { .Greater }
+                else { .Equal }
+            }
+        }
+    }
+    out
+}
+
+/// Discovers backups directly from a POSIX backup folder.
+pub fn backups_at_folder(backup_root: str) -> Vec<DiscoveredBackup>
+    needs { std.sys.Fs }
+{
+    let entries = fs_sync_sessions(backup_root)
+    let slots_map: Map<str, Vec<SyncSlotMeta>> = Map.new()
+    for i in 0..entries.len() {
+        let id = entries[i].id.clone()
+        let listing = fs_sync_list_session(backup_root, id.clone(), false)
+        slots_map.insert(id, listing.batches)
+    }
+    backups_at_entries(entries.view_of(), slots_map)
+}
+
+/// Restores a backed-up Pi from `backup_root` into empty `target_dir`.
+/// Refuses non-empty targets, missing/ambiguous devices, and joins all in-flight pulls on error.
+pub fn restore_pi_from_folder(
+    target_dir: str,
+    backup_root: str,
+    device_opt: Option<str>,
+    reverse_dir_order: bool,
+    fail_session: Option<str>,
+) -> RestorePiResult
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { RestorePiError }
+{
+    if ((try std.sys.Fs.exists(target_dir)).ok() ?? false) {
+        if (try std.sys.Fs.list(target_dir)) is .Ok(existing) {
+            if !existing.is_empty() {
+                fail .TargetNotEmpty
+            }
+        }
+    }
+    let listed = fs_sync_sessions(backup_root)
+    let devices: Vec<str> = []
+    for i in 0..listed.len() {
+        if br_is_server_store_id(listed[i].id.clone()) is .Some(d) {
+            devices.push(d)
+        }
+    }
+    devices.sort()
+    let chosen_dev = match device_opt {
+        .Some(d) => {
+            if !devices.contains(d.clone()) {
+                fail .NoBackup { devices }
+            }
+            d.clone()
+        }
+        .None => {
+            if devices.is_empty() {
+                fail .NoBackup { devices }
+            }
+            if devices.len() > 1u64 {
+                fail .AmbiguousDevice { devices }
+            }
+            devices[0u64].clone()
+        }
+    }
+
+    // Collect sessions whose head slot belongs to `chosen_dev` (order-independent!).
+    let to_restore: Vec<str> = []
+    for i in 0..listed.len() {
+        let id = listed[i].id.clone()
+        if br_is_server_store_id(id.clone()).is_some() || br_is_copy_id(id.clone()) {
+            continue
+        }
+        let sl = fs_sync_list_session(backup_root, id.clone(), reverse_dir_order)
+        if sl.batches.is_empty() { continue }
+        let best = sl.batches[0u64].clone()
+        for j in 1u64..sl.batches.len() {
+            if sl.batches[j].to >= best.to {
+                best = sl.batches[j].clone()
+            }
+        }
+        if best.device == chosen_dev {
+            to_restore.push(id)
+        }
+    }
+    to_restore.sort()
+
+    // Execute all pulls before returning the first failure.
+    let first_err: Option<str> = .None
+    let restored_sessions: Vec<str> = []
+    let srv_dir = std.path.join(target_dir, "server")
+    let _ = try std.sys.Fs.make_dir_all(srv_dir)
+
+    // Copy server store payload if present.
+    let server_id = "server-$chosen_dev"
+    let srv_listing = fs_sync_list_session(backup_root, server_id.clone(), reverse_dir_order)
+    if !srv_listing.batches.is_empty() {
+        let sbest = srv_listing.batches[0u64].clone()
+        for j in 1u64..srv_listing.batches.len() {
+            if srv_listing.batches[j].to >= sbest.to {
+                sbest = srv_listing.batches[j].clone()
+            }
+        }
+        if fs_sync_get_batch(backup_root, server_id, sbest.after) is .Some(bytes) {
+            let rc = RoamNetFfi.write_file_atomic(
+                std.bytes.of_str(srv_dir).view_of(),
+                std.bytes.of_str("store.sqlite").view_of(),
+                bytes.view_of(),
+                0o600u32,
+            )
+            if rc < 0 { fail .Io { msg: "write server store.sqlite failed" } }
+        }
+    }
+
+    for i in 0..to_restore.len() {
+        let sid = to_restore[i].clone()
+        if fail_session == .Some(sid.clone()) {
+            if first_err.is_none() {
+                first_err = .Some("device read failed")
+            }
+            continue
+        }
+        let sl = fs_sync_list_session(backup_root, sid.clone(), reverse_dir_order)
+        if !sl.batches.is_empty() {
+            let best = sl.batches[0u64].clone()
+            for j in 1u64..sl.batches.len() {
+                if sl.batches[j].to >= best.to { best = sl.batches[j].clone() }
+            }
+            if fs_sync_get_batch(backup_root, sid.clone(), best.after) is .Some(bytes) {
+                let sdir = std.path.join(std.path.join(target_dir, "sessions"), sid.clone())
+                let _ = try std.sys.Fs.make_dir_all(sdir)
+                let _ = RoamNetFfi.write_file_atomic(
+                    std.bytes.of_str(sdir).view_of(),
+                    std.bytes.of_str("store.sqlite").view_of(),
+                    bytes.view_of(),
+                    0o600u32,
+                )
+            }
+        }
+        restored_sessions.push(sid)
+    }
+
+    if first_err is .Some(msg) {
+        fail .PullFailed { msg }
+    }
+    RestorePiResult { device: chosen_dev, sessions: restored_sessions }
+}

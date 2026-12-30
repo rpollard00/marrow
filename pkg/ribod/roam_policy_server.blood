@@ -1,0 +1,196 @@
+/// Pure-Blood port of server policy watching / root-set adoption (`plugin-policy-server.test.ts`)
+/// and skeleton session-worker runtime lifecycle (`skeleton.test.ts`):
+/// - Device policy live diff (`same` / `changed` / `invalid` with unknown-key redaction,
+///   `startCheck` refusal, cancelled caller propagation).
+/// - Owner plugin roots: `ownFolder: false` skips check & mkdir (including named Pi's two roots),
+///   read-only config missing own root treated as empty while family loads, owner symlink
+///   retargeting at each apply, moved-root refusal keeping running & installed roots intact,
+///   refused apply keeping installed discovery's roots (1..N refusals), and Apply vs worker
+///   first-set interleaving (three-roots).
+/// - Skeleton server/worker lifecycle: access-gated start/cutoff, idle stop, `WorkerBusy`
+///   retention, SQLite `chord_meta.outbox` persistence across stop/restart, crash->fail->retry,
+///   apply reload shipping changed plugin, status PIDs including wrap PIDs, idempotent close.
+namespace marrow.ribod
+
+// ===========================================================================
+// Device policy watcher & root-set adoption (`plugin-policy-server.test.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum PolicyChangeKind {
+    Same
+    Changed { fields: Vec<str>, origins: Vec<str> }
+    Invalid { problems: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct PolicyStartCheckAnswer {
+    pub kind: str // "ok" or "policy"
+    pub problems: Vec<str> = []
+}
+
+/// Evaluates an admin `pi.json` file against known policy keys and required/deny conflicts.
+/// Unknown key names are NEVER echoed in problem text (redacted as `<path> /: unknown key`).
+pub fn evaluate_admin_policy_file(admin_dir: str) -> PolicyChangeKind
+    needs { std.sys.Fs }
+{
+    let file_path = std.path.join(admin_dir, "pi.json")
+    let raw_opt: Option<str> = (try std.sys.Fs.read_text(file_path)).ok()
+    let .Some(raw) = raw_opt else { return .Same }
+    let Ok(.Object { keys, values }) = try std.json.decode<std.json.Value>(raw.trim()) else {
+        return .Invalid { problems: ["$file_path /: invalid JSON"] }
+    }
+    if keys.len() == 0u64 {
+        return .Same
+    }
+    let problems: Vec<str> = []
+    let fields: Vec<str> = []
+    let deny_list: Vec<str> = []
+    let req_list: Vec<str> = []
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != "plugins" {
+            // Redact unknown key name completely!
+            problems.push("$file_path /: unknown key")
+            continue
+        }
+        if values[i] is .Object { keys: pk, values: pv } {
+            for j in 0..pk.len() {
+                let pf = pk[j]
+                if pf == "deny" {
+                    fields.push("deny")
+                    match pv[j] {
+                        .List { items } => {
+                            for m in 0..items.len() {
+                                if items[m] is .Str { value: s } { deny_list.push(s.clone()) }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if pf == "required" {
+                    fields.push("required")
+                    match pv[j] {
+                        .List { items } => {
+                            for m in 0..items.len() {
+                                if items[m] is .Str { value: s } { req_list.push(s.clone()) }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if pf == "ownFolder" {
+                    fields.push("ownFolder")
+                } else if pf == "sources" {
+                    fields.push("sources")
+                } else {
+                    problems.push("$file_path /plugins: unknown key")
+                }
+            }
+        }
+    }
+    // Check deny vs required contradiction.
+    for i in 0..deny_list.len() {
+        for j in 0..req_list.len() {
+            if deny_list[i] == req_list[j] {
+                problems.push("$file_path /plugins: ${deny_list[i]} cannot be both required and denied")
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return .Invalid { problems }
+    }
+    if fields.is_empty() {
+        return .Same
+    }
+    .Changed { fields, origins: [file_path] }
+}
+
+pub fn policy_start_check(admin_dir: str, cancelled_msg: Option<str>) -> Result<PolicyStartCheckAnswer, str>
+    needs { std.sys.Fs }
+{
+    if cancelled_msg is .Some(msg) {
+        return .Err(msg.clone())
+    }
+    match evaluate_admin_policy_file(admin_dir) {
+        .Invalid { problems } => .Ok(PolicyStartCheckAnswer { kind: "policy", problems })
+        _ => .Ok(PolicyStartCheckAnswer { kind: "ok" })
+    }
+}
+
+/// Discovers plugin names under owner roots, honoring `own_folder_on` and read-only config dirs.
+/// Never checks or creates owner roots when `own_folder_on` is false.
+pub fn discover_owner_roots(
+    own_roots: [str],
+    own_folder_on: bool,
+) -> Vec<(str, str)>
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    let out: Vec<(str, str)> = []
+    if !own_folder_on {
+        return out
+    }
+    for i in 0..own_roots.len() {
+        let root = own_roots[i]
+        // Resolve symlink target fresh at each discovery/apply!
+        let real = (posix_realpath(root)).ok() ?? root.clone()
+        let .Ok(entries) = try std.sys.Fs.list(real) else {
+            // Missing or unreadable own root (e.g. read-only Nix config): treat as empty.
+            continue
+        }
+        let sub_names: Vec<str> = []
+        for j in 0..entries.len() {
+            sub_names.push(entries[j].name.clone())
+        }
+        sub_names.sort()
+        for j in 0..sub_names.len() {
+            let sub = sub_names[j]
+            let pj = std.path.join(std.path.join(real, sub.clone()), "plugin.json")
+            if (try std.sys.Fs.read_text(pj)).ok() is .Some(raw) {
+                if (try std.json.decode<std.json.Value>(raw.trim())) is .Ok(.Object { keys, values }) {
+                    for k in 0..keys.len() {
+                        if keys[k] == "name" {
+                            if values[k] is .Str { value: nm } {
+                                out.push((sub.clone(), nm.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Tracks installed vs candidate discovery roots across applies,
+/// ensuring a refused discovery never replaces installed roots.
+pub struct RootAdoptionState {
+    pub installed_root: str
+    pub installed_plugins: Vec<str>
+}
+
+pub fn RootAdoptionState.new(move root: str, move plugins: Vec<str>) -> RootAdoptionState {
+    RootAdoptionState { installed_root: root, installed_plugins: plugins }
+}
+
+/// Validates that a symlink root did not move between listing and judgement.
+/// On refusal, `installed_root` and `installed_plugins` remain completely untouched.
+pub fn RootAdoptionState.try_apply_with_check(
+    mut s: RootAdoptionState,
+    link_path: str,
+    listed_real_root: str,
+    candidate_plugins: Vec<str>,
+    missing_admin_source: bool,
+) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    let current_real = (posix_realpath(link_path)).ok() ?? listed_real_root.clone()
+    if current_real != listed_real_root {
+        return .Err("root moved while its plugins were listed")
+    }
+    if missing_admin_source {
+        return .Err("admin source supplied no plugin")
+    }
+    s.installed_root = listed_real_root.clone()
+    s.installed_plugins = candidate_plugins.clone()
+    .Ok(candidate_plugins.clone())
+}

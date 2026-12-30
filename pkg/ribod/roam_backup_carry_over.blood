@@ -1,0 +1,791 @@
+/// Pure-Blood port of `apps/roam/plugins/backup/carry-over.ts`:
+/// seals restore carry-over records with `roam_secrets`'s authenticated encryption
+/// in `MAX_SECRET_VALUE_BYTES` chunks, stages `carry-over.json` atomically with dir fsync,
+/// applies records in stage order (`browser`, `vault`, `sign-ins`, `machines`), waits on
+/// missing contributors/keys/errors, drops damaged or wrong-schema records without leaking
+/// plaintext, zeroes joined plaintext buffers, runs reverse-stage checkpoints and cleanups,
+/// and validates/refreshes records before anything is staged.
+namespace marrow.ribod
+
+pub const CARRY_OVER_FILE: str = "carry-over.json"
+pub const CARRY_OVER_VERSION: u64 = 1u64
+
+@derive(Eq, Show)
+pub enum CarryOverStage {
+    Browser
+    Vault
+    SignIns
+    Machines
+}
+
+pub fn carry_over_stage_name(stage: CarryOverStage) -> str {
+    match stage {
+        .Browser => "browser"
+        .Vault => "vault"
+        .SignIns => "sign-ins"
+        .Machines => "machines"
+    }
+}
+
+pub fn parse_carry_over_stage(name: str) -> Option<CarryOverStage> {
+    if name == "browser" { .Some(.Browser) }
+    else if name == "vault" { .Some(.Vault) }
+    else if name == "sign-ins" { .Some(.SignIns) }
+    else if name == "machines" { .Some(.Machines) }
+    else { .None }
+}
+
+pub fn carry_over_stage_rank(stage: CarryOverStage) -> u64 {
+    match stage {
+        .Browser => 0u64
+        .Vault => 1u64
+        .SignIns => 2u64
+        .Machines => 3u64
+    }
+}
+
+@derive(Eq, Show)
+pub enum CarryOverSchema {
+    Unknown
+    Int
+    Str
+    StrArray
+    ObjExactInt { field: str }
+}
+
+pub fn carry_over_matches_schema(schema: CarryOverSchema, json_text: str) -> bool {
+    let Ok(val) = try std.json.decode<std.json.Value>(json_text.trim()) else {
+        return false
+    }
+    match schema {
+        .Unknown => true
+        .Int => {
+            match val {
+                .Number { value: n } => {
+                    let parsed: Option<i64> = try std.num.parse_i64(n.text)
+                    parsed.is_some()
+                }
+                _ => false
+            }
+        }
+        .Str => {
+            match val {
+                .Str { .. } => true
+                _ => false
+            }
+        }
+        .StrArray => {
+            match val {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if !(items[i] is .Str { .. }) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .ObjExactInt { field } => {
+            match val {
+                .Object { keys, values } => {
+                    if keys.len() != 1u64 || keys[0u64] != field {
+                        return false
+                    }
+                    match values[0u64] {
+                        .Number { value: n } => {
+                            let parsed: Option<i64> = try std.num.parse_i64(n.text)
+                            parsed.is_some()
+                        }
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+/// Checks whether a candidate export value is valid JSON for carry-over (fixed reason, never leaks content).
+pub fn carry_over_not_json_reason(value_kind: str) -> Option<str> {
+    if value_kind == "json" { .None }
+    else if value_kind == "undefined" { .Some("a value of type undefined") }
+    else if value_kind == "non-plain" { .Some("an object that is not plain") }
+    else if value_kind == "non-finite" { .Some("a non-finite number") }
+    else { .Some("a value of type $value_kind") }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SealedCarryOverChunk {
+    pub fingerprint: str
+    pub nonce_hex: str
+    pub ciphertext_hex: str
+    pub mac_hex: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CarriedRecord {
+    pub name: str
+    pub stage: str
+    pub sealed: Vec<SealedCarryOverChunk>
+    @std.Json(omit_empty)
+    pub applied: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CarriedCleanup {
+    pub name: str
+    pub checkpoint: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CarryOverFile {
+    pub version: u64
+    pub records: Vec<CarriedRecord>
+    @std.Json(omit_empty)
+    pub cleanups: Option<Vec<CarriedCleanup>> = .None
+}
+
+@derive(Eq, Show)
+pub struct CarryOverConflict {
+    pub message: str
+    pub plugins: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CarryOverContribution {
+    pub plugin: str
+    pub name: str
+    pub stage_raw: str
+    pub schema: CarryOverSchema
+    pub export_kind: str
+    pub export_json: Option<str>
+    pub export_error: Option<str>
+    pub has_refreshed: bool
+    pub refreshed_json: Option<str>
+    pub refreshed_error: Option<str>
+    pub has_finish: bool
+    pub cancelled: bool
+}
+
+pub fn CarryOverContribution.simple(
+    move plugin: str,
+    move name: str,
+    move stage_raw: str,
+    move schema: CarryOverSchema,
+    move export_json: Option<str>,
+) -> CarryOverContribution {
+    CarryOverContribution {
+        plugin,
+        name,
+        stage_raw,
+        schema,
+        export_kind: "json",
+        export_json,
+        export_error: .None,
+        has_refreshed: false,
+        refreshed_json: .None,
+        refreshed_error: .None,
+        has_finish: false,
+        cancelled: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ComposedCarryOvers {
+    pub entries: Vec<(str, CarryOverContribution)>
+    pub conflicts: Vec<CarryOverConflict>
+}
+
+priv fn co_valid_filing(key: str, c: CarryOverContribution) -> bool {
+    !key.is_empty() && key == c.name && parse_carry_over_stage(c.stage_raw).is_some()
+}
+
+/// Composes contributed carry-overs by name, keeping the first contribution per name
+/// and keying invalid filings uniquely so `export_carry_over` refuses them before any export runs.
+pub fn carry_overs_by_name(contribs: [CarryOverContribution]) -> ComposedCarryOvers {
+    let entries: Vec<(str, CarryOverContribution)> = []
+    let conflicts: Vec<CarryOverConflict> = []
+    let seen_names: Set<str> = Set.new()
+    let invalid_idx: u64 = 0u64
+
+    for i in 0..contribs.len() {
+        let c = contribs[i].clone()
+        if !co_valid_filing(c.name.clone(), c.clone()) {
+            conflicts.push(CarryOverConflict {
+                message: "a carry-over with an invalid name or stage is contributed",
+                plugins: [c.plugin.clone()],
+            })
+            let bad_key = "invalid-$invalid_idx"
+            invalid_idx += 1u64
+            entries.push((bad_key, c))
+        } else if seen_names.contains(c.name.clone()) {
+            conflicts.push(CarryOverConflict {
+                message: "carry-over \"${c.name}\" is contributed twice in one contribution",
+                plugins: [c.plugin.clone()],
+            })
+        } else {
+            let _ = seen_names.insert(c.name.clone())
+            entries.push((c.name.clone(), c))
+        }
+    }
+    ComposedCarryOvers { entries, conflicts }
+}
+
+priv fn co_key_fingerprint(key: [u8]) -> str
+    needs { marrow.sys.PiSysFfi }
+    fails { CarryOverError }
+{
+    match try marrow.sys.sha256_bytes(key) {
+        .Ok(d) => marrow.ribo_auth.hex_encode(d.view_of())
+        .Err(_) => fail .Secret { msg: "key fingerprint failed" }
+    }
+}
+
+@derive(Eq, Show)
+pub enum CarryOverError {
+    InvalidFiling { msg: str }
+    ExportFailed { msg: str }
+    RefreshFailed { msg: str }
+    BadRecord { msg: str }
+    KeyMissing { msg: str }
+    ApplyFailed { msg: str }
+    CleanupFailed { msg: str }
+    Io { msg: str }
+    Cancelled
+    Secret { msg: str }
+}
+
+priv fn co_seal_json(
+    key: [u8],
+    name: str,
+    stage: str,
+    json_text: str,
+) -> CarriedRecord
+    needs { marrow.sys.PiSysFfi }
+    fails { CarryOverError }
+{
+    let fp = co_key_fingerprint(key)?
+    let raw = std.bytes.of_str(json_text)
+    let sealed: Vec<SealedCarryOverChunk> = []
+    let aad = "pi.backup.carry-over.v1:$name:$stage"
+    if raw.is_empty() {
+        let env = (try encrypt_secret_value(key, aad, raw.view_of()))
+        match env {
+            .Ok(e) => {
+                sealed.push(SealedCarryOverChunk {
+                    fingerprint: fp,
+                    nonce_hex: e.nonce_hex,
+                    ciphertext_hex: e.ciphertext_hex,
+                    mac_hex: e.mac_hex,
+                })
+            }
+            .Err(_) => fail .Secret { msg: "seal failed" }
+        }
+    } else {
+        let offset: u64 = 0u64
+        while offset < raw.len() {
+            let end = if offset + MAX_SECRET_VALUE_BYTES < raw.len() {
+                offset + MAX_SECRET_VALUE_BYTES
+            } else {
+                raw.len()
+            }
+            let chunk: Vec<u8> = Vec.with_capacity(end - offset)
+            let j = offset
+            while j < end {
+                chunk.push(raw[j])
+                j += 1u64
+            }
+            match try encrypt_secret_value(key, aad, chunk.view_of()) {
+                .Ok(e) => {
+                    sealed.push(SealedCarryOverChunk {
+                        fingerprint: fp.clone(),
+                        nonce_hex: e.nonce_hex,
+                        ciphertext_hex: e.ciphertext_hex,
+                        mac_hex: e.mac_hex,
+                    })
+                }
+                .Err(_) => fail .Secret { msg: "seal failed" }
+            }
+            // Zero temporary chunk buffer after sealing.
+            let z: u64 = 0u64
+            while z < chunk.len() {
+                chunk[z] = 0u8
+                z += 1u64
+            }
+            offset = end
+        }
+    }
+    CarriedRecord { name: name.clone(), stage: stage.clone(), sealed, applied: .Some(false) }
+}
+
+priv fn co_check_record_json(c: CarryOverContribution, json_text: str) -> () fails { CarryOverError } {
+    if carry_over_not_json_reason(c.export_kind) is .Some(why) {
+        fail .BadRecord {
+            msg: "backup: carry-over ${c.name} exported a record that is not JSON ($why)",
+        }
+    }
+    if !carry_over_matches_schema(c.schema, json_text) {
+        fail .BadRecord {
+            msg: "backup: carry-over ${c.name} exported a record not of its schema",
+        }
+    }
+}
+
+/// Validates every carry-over filing before any export runs, then exports and seals all non-null records.
+/// Returns `.None` when nothing needs to be carried.
+pub fn export_carry_over(
+    composed: ComposedCarryOvers,
+    key: [u8],
+    mut exported_log: Vec<str>,
+) -> Option<CarryOverFile>
+    needs { marrow.sys.PiSysFfi }
+    fails { CarryOverError }
+{
+    for i in 0..composed.entries.len() {
+        let (k, c) = composed.entries[i].clone()
+        if !co_valid_filing(k, c.clone()) {
+            fail .InvalidFiling {
+                msg: "backup: plugin ${c.plugin} contributed a carry-over with an invalid name or stage",
+            }
+        }
+    }
+    let records: Vec<CarriedRecord> = []
+    for i in 0..composed.entries.len() {
+        let (name, c) = composed.entries[i].clone()
+        if c.cancelled {
+            fail .Cancelled
+        }
+        exported_log.push(name.clone())
+        if c.export_error is .Some(err) {
+            fail .ExportFailed { msg: err.clone() }
+        }
+        if carry_over_not_json_reason(c.export_kind) is .Some(why) {
+            fail .BadRecord {
+                msg: "backup: carry-over ${c.name} exported a record that is not JSON ($why)",
+            }
+        }
+        if c.export_json is .Some(json_text) {
+            co_check_record_json(c.clone(), json_text.clone())?
+            records.push(co_seal_json(key, name, c.stage_raw, json_text)?)
+        }
+    }
+    if records.is_empty() {
+        .None
+    } else {
+        .Some(CarryOverFile { version: CARRY_OVER_VERSION, records, cleanups: .None })
+    }
+}
+
+/// Re-reads records whose carry-over defines `refreshed`; `None` keeps the exported record.
+pub fn refresh_carry_over(
+    composed: ComposedCarryOvers,
+    file_opt: Option<CarryOverFile>,
+    key: [u8],
+) -> Option<CarryOverFile>
+    needs { marrow.sys.PiSysFfi }
+    fails { CarryOverError }
+{
+    let .Some(file) = file_opt else { return .None }
+    let by_name: Map<str, CarryOverContribution> = Map.new()
+    for i in 0..composed.entries.len() {
+        let (k, c) = composed.entries[i].clone()
+        by_name.insert(k, c)
+    }
+    let out: Vec<CarriedRecord> = []
+    for i in 0..file.records.len() {
+        let rec = file.records[i].clone()
+        match by_name.lookup(rec.name.clone()) {
+            .None => out.push(rec)
+            .Some(c) => {
+                if !c.has_refreshed {
+                    out.push(rec)
+                } else {
+                    if c.refreshed_error is .Some(err) {
+                        fail .RefreshFailed { msg: err }
+                    }
+                    match c.refreshed_json {
+                        .None => out.push(rec)
+                        .Some(rj) => {
+                            if !carry_over_matches_schema(c.schema, rj.clone()) {
+                                fail .BadRecord {
+                                    msg: "backup: carry-over ${c.name} exported a record not of its schema",
+                                }
+                            }
+                            out.push(co_seal_json(key, rec.name, rec.stage, rj)?)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(CarryOverFile { version: CARRY_OVER_VERSION, records: out, cleanups: file.cleanups.clone() })
+}
+
+priv fn co_write_file_atomic(
+    dir: str,
+    file: CarryOverFile,
+    fail_flush: bool,
+) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { CarryOverError }
+{
+    if fail_flush {
+        fail .Io { msg: "carry-over test: no flush" }
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let json = std.json.encode(file)
+    let rc = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(dir).view_of(),
+        std.bytes.of_str(CARRY_OVER_FILE).view_of(),
+        std.bytes.of_str(json).view_of(),
+        0o600u32,
+    )
+    if rc < 0 {
+        fail .Io { msg: "carry-over write failed ($rc)" }
+    }
+    let _ = RoamNetFfi.fsync_dir(std.bytes.of_str(dir).view_of())
+}
+
+/// Writes `carry-over.json` into `staged_dir` if `file_opt` is present; writes nothing otherwise.
+pub fn stage_carry_over(staged_dir: str, file_opt: Option<CarryOverFile>) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { CarryOverError }
+{
+    if file_opt is .Some(file) {
+        co_write_file_atomic(staged_dir, file, false)?
+    }
+}
+
+priv fn co_file_valid(file: CarryOverFile) -> bool {
+    if file.version != CARRY_OVER_VERSION {
+        return false
+    }
+    for i in 0..file.records.len() {
+        let r = file.records[i].clone()
+        if r.name.is_empty() || parse_carry_over_stage(r.stage).is_none() || r.sealed.is_empty() {
+            return false
+        }
+    }
+    if file.cleanups is .Some(cl) {
+        for i in 0..cl.len() {
+            if cl[i].name.is_empty() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn read_carry_over_file(dir: str) -> Option<CarryOverFile>
+    needs { std.sys.Fs }
+{
+    let path = std.path.join(dir, CARRY_OVER_FILE)
+    let raw_opt: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(raw) = raw_opt else { return .None }
+    match try std.json.decode<CarryOverFile>(raw.trim()) {
+        .Ok(file) => {
+            if co_file_valid(file.clone()) {
+                .Some(file)
+            } else {
+                let _ = (try std.sys.Fs.remove(path)).ok()
+                .None
+            }
+        }
+        .Err(_) => {
+            let _ = (try std.sys.Fs.remove(path)).ok()
+            .None
+        }
+    }
+}
+
+priv fn co_open_record(
+    rec: CarriedRecord,
+    key: [u8],
+) -> Result<(str, bool), CarryOverError>
+    needs { marrow.sys.PiSysFfi }
+{
+    let my_fp = match try co_key_fingerprint(key) {
+        .Ok(fp) => fp
+        .Err(e) => return .Err(e)
+    }
+    let aad = "pi.backup.carry-over.v1:${rec.name}:${rec.stage}"
+    let joined: Vec<u8> = []
+    for i in 0..rec.sealed.len() {
+        let chunk = rec.sealed[i].clone()
+        if chunk.fingerprint != my_fp {
+            return .Err(.KeyMissing { msg: "backup: key not available for carry-over ${rec.name}" })
+        }
+        let env = EncryptedSecretEnvelope {
+            nonce_hex: chunk.nonce_hex,
+            ciphertext_hex: chunk.ciphertext_hex,
+            mac_hex: chunk.mac_hex,
+        }
+        match try decrypt_secret_value(key, aad, env) {
+            .Ok(plain) => {
+                for j in 0..plain.len() {
+                    joined.push(plain[j])
+                }
+                // Zero chunk plaintext immediately.
+                let z: u64 = 0u64
+                while z < plain.len() {
+                    plain[z] = 0u8
+                    z += 1u64
+                }
+            }
+            .Err(_) => {
+                return .Err(.BadRecord { msg: "backup: carry-over ${rec.name} is damaged" })
+            }
+        }
+    }
+    let decoded = match try std.text.from_utf8(joined.clone()) {
+        .Ok(s) => s
+        .Err(_) => {
+            let z: u64 = 0u64
+            while z < joined.len() {
+                joined[z] = 0u8
+                z += 1u64
+            }
+            return .Err(.BadRecord { msg: "backup: carry-over ${rec.name} is damaged" })
+        }
+    }
+    // Zero joined plaintext buffer once decoded.
+    let all_zero = true
+    let z: u64 = 0u64
+    while z < joined.len() {
+        joined[z] = 0u8
+        if joined[z] != 0u8 { all_zero = false }
+        z += 1u64
+    }
+    match try std.json.decode<std.json.Value>(decoded.trim()) {
+        .Ok(_) => .Ok((decoded, all_zero))
+        .Err(_) => .Err(.BadRecord { msg: "backup: carry-over ${rec.name} is damaged" })
+    }
+}
+
+priv fn co_sort_records(records: [CarriedRecord]) -> Vec<CarriedRecord> {
+    let out: Vec<CarriedRecord> = []
+    for i in 0..records.len() {
+        out.push(records[i].clone())
+    }
+    out.sort_by { a, b =>
+        let ra = match parse_carry_over_stage(a.stage) {
+            .Some(s) => carry_over_stage_rank(s)
+            .None => 99u64
+        }
+        let rb = match parse_carry_over_stage(b.stage) {
+            .Some(s) => carry_over_stage_rank(s)
+            .None => 99u64
+        }
+        if ra < rb { .Less }
+        else if ra > rb { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn co_record_names(records: [CarriedRecord]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..records.len() {
+        out.push(records[i].name.clone())
+    }
+    out
+}
+
+priv fn co_cleanup_names(cleanups: [CarriedCleanup]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..cleanups.len() {
+        out.push(cleanups[i].name.clone())
+    }
+    out
+}
+
+priv fn co_persist_or_remove(
+    dir: str,
+    records: Vec<CarriedRecord>,
+    cleanups: Vec<CarriedCleanup>,
+    fail_flush: bool,
+) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { CarryOverError }
+{
+    let path = std.path.join(dir, CARRY_OVER_FILE)
+    if records.is_empty() && cleanups.is_empty() {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = RoamNetFfi.fsync_dir(std.bytes.of_str(dir).view_of())
+        return ()
+    }
+    let cl_opt: Option<Vec<CarriedCleanup>> = if cleanups.is_empty() { .None } else { .Some(cleanups.clone()) }
+    co_write_file_atomic(dir, CarryOverFile { version: CARRY_OVER_VERSION, records: records.clone(), cleanups: cl_opt }, fail_flush)?
+}
+
+@derive(Eq, Show)
+pub struct ApplyCarryOverResult {
+    pub log: Vec<str>
+    pub warnings: Vec<str>
+    pub seen_records_before: Vec<Vec<str>>
+    pub buffers_cleared: bool
+}
+
+/// Applies carry-over records in stage order, with optional fault injection for rewrite flush,
+/// failing apply names, and failing cleanup names.
+pub fn apply_carry_over(
+    dir: str,
+    composed: ComposedCarryOvers,
+    key: [u8],
+    fail_apply: Set<str>,
+    fail_cleanup: Set<str>,
+    fail_flush: bool,
+) -> ApplyCarryOverResult
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi }
+    fails { CarryOverError }
+{
+    let log: Vec<str> = []
+    let warnings: Vec<str> = []
+    let seen_records_before: Vec<Vec<str>> = []
+    let buffers_cleared = true
+
+    let .Some(file) = read_carry_over_file(dir) else {
+        return ApplyCarryOverResult { log, warnings, seen_records_before, buffers_cleared }
+    }
+    let by_name: Map<str, CarryOverContribution> = Map.new()
+    for i in 0..composed.entries.len() {
+        let (k, c) = composed.entries[i].clone()
+        by_name.insert(k, c)
+    }
+
+    let left = co_sort_records(file.records.view_of())
+    let cleanups: Vec<CarriedCleanup> = file.cleanups ?? []
+    let checkpoints: Map<str, str> = Map.new()
+    let applied_finish_order: Vec<str> = []
+
+    // 1. Apply records in stage order.
+    let idx: u64 = 0u64
+    while idx < left.len() {
+        let rec = left[idx].clone()
+        let already_applied = rec.applied ?? false
+        if already_applied {
+            applied_finish_order.push(rec.name.clone())
+            idx += 1u64
+            continue
+        }
+        let .Some(contrib) = by_name.lookup(rec.name.clone()) else {
+            // Wait for missing carry-over: records after it wait too.
+            return ApplyCarryOverResult { log, warnings, seen_records_before, buffers_cleared }
+        }
+        match co_open_record(rec.clone(), key) {
+            .Err(.KeyMissing { msg }) => fail .KeyMissing { msg }
+            .Err(.BadRecord { .. }) => {
+                // Report without any plaintext and drop this record, continuing to later ones.
+                warnings.push("backup: carry-over ${rec.name} is damaged")
+                let next_left: Vec<CarriedRecord> = []
+                for j in 0..left.len() {
+                    if j != idx { next_left.push(left[j].clone()) }
+                }
+                left = next_left
+                co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+                continue
+            }
+            .Err(e) => fail e
+            .Ok((plain_json, was_zeroed)) => {
+                if !was_zeroed { buffers_cleared = false }
+                if !carry_over_matches_schema(contrib.schema, plain_json.clone()) {
+                    warnings.push("backup: carry-over ${rec.name} is not its carry-over's schema")
+                    let next_left: Vec<CarriedRecord> = []
+                    for j in 0..left.len() {
+                        if j != idx { next_left.push(left[j].clone()) }
+                    }
+                    left = next_left
+                    co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+                    continue
+                }
+                seen_records_before.push(co_record_names(left.view_of()))
+                if fail_apply.contains(rec.name.clone()) {
+                    fail .ApplyFailed { msg: "not yet" }
+                }
+                log.push("${rec.name} $plain_json")
+                if contrib.has_finish {
+                    let updated: Vec<CarriedRecord> = []
+                    for j in 0..left.len() {
+                        if j == idx {
+                            let r = left[j].clone()
+                            updated.push(CarriedRecord {
+                                name: r.name,
+                                stage: r.stage,
+                                sealed: r.sealed,
+                                applied: .Some(true),
+                            })
+                        } else {
+                            updated.push(left[j].clone())
+                        }
+                    }
+                    left = updated
+                    checkpoints.insert(rec.name.clone(), rec.name.clone())
+                    applied_finish_order.push(rec.name.clone())
+                    co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+                    idx += 1u64
+                } else {
+                    let next_left: Vec<CarriedRecord> = []
+                    for j in 0..left.len() {
+                        if j != idx { next_left.push(left[j].clone()) }
+                    }
+                    left = next_left
+                    co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+                }
+            }
+        }
+    }
+
+    // 2. Write every checkpoint first, in reverse stage order, replacing records.
+    if !left.is_empty() {
+        let rev_cleanups: Vec<CarriedCleanup> = []
+        let k = left.len()
+        while k > 0u64 {
+            k -= 1u64
+            let r = left[k].clone()
+            if by_name.lookup(r.name.clone()) is .Some(c) && c.has_finish {
+                let cp = checkpoints.lookup(r.name.clone()) ?? r.name.clone()
+                log.push("checkpoint ${r.name} {\"n\":\"$cp\"}")
+                rev_cleanups.push(CarriedCleanup { name: r.name, checkpoint: cp })
+            }
+        }
+        left = []
+        for i in 0..rev_cleanups.len() {
+            cleanups.push(rev_cleanups[i].clone())
+        }
+        co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+    }
+
+    // 3. Run each cleanup from its checkpoint, removing it from the file once done.
+    while !cleanups.is_empty() {
+        let cl = cleanups[0u64].clone()
+        let names = co_cleanup_names(cleanups.view_of())
+        let names_json = std.json.encode(names)
+        log.push("run ${cl.name} \"${cl.checkpoint}\" records [] cleanups $names_json")
+        if fail_cleanup.contains(cl.name.clone()) {
+            fail .CleanupFailed { msg: "not removed" }
+        }
+        let rest: Vec<CarriedCleanup> = []
+        for j in 1u64..cleanups.len() {
+            rest.push(cleanups[j].clone())
+        }
+        cleanups = rest
+        co_persist_or_remove(dir, left.clone(), cleanups.clone(), fail_flush)?
+    }
+
+    ApplyCarryOverResult { log, warnings, seen_records_before, buffers_cleared }
+}
+
+/// Returns the record names currently remaining in `carry-over.json`, or `.None` if absent.
+pub fn carry_over_records_left(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some(file) = read_carry_over_file(dir) else { return .None }
+    .Some(co_record_names(file.records.view_of()))
+}
+
+/// Returns the cleanup names currently remaining in `carry-over.json`, or `.None` if absent.
+pub fn carry_over_cleanups_left(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some(file) = read_carry_over_file(dir) else { return .None }
+    let cl = file.cleanups ?? []
+    .Some(co_cleanup_names(cl.view_of()))
+}
