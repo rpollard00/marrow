@@ -1994,8 +1994,11 @@ pub fn DurableHarness.resume_parked_tool(
     }
 
     // Check deadline expiration or denial or abort first.
+    // A timer wake during execute() (`!gate_phase` with explicit `approved: .Some(true)`)
+    // resumes the tool with wake reason `"time"`, whereas an approval-gate deadline or
+    // explicit `.Deadline` with `approved: .None` expires the park.
     let deadline_hit = match reason {
-        .Deadline => true
+        .Deadline => park_rec.gate_phase || approved is .None
         _ => match park_rec.deadline_ms {
             .Some(dl) => now_ms >= dl && park_rec.gate_phase && approved is .None
             .None => false
@@ -3035,4 +3038,866 @@ pub fn assemble_compacted_context(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wave 31H: Gate Registry Wakes, Park Cancel/Recovery/Task-Wait, & Turn Limits
+// ---------------------------------------------------------------------------
+
+priv const GATE_REG_VER_DOC_KIND: str = "durable.gate_reg_ver"
+priv const TURN_LIMIT_DOC_KIND: str = "durable.turn_limit"
+priv const TOOL_TASK_WAIT_DOC_KIND: str = "durable.tool_task_wait"
+
+@derive(Eq, Show, std.Json)
+priv struct GateRegVersionDoc {
+    registry_version: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TaskWaitSpec {
+    pub waiter_task_id: marrow.cyto_core.TaskId
+    pub on_task_ids: Vec<marrow.cyto_core.TaskId>
+    pub policy: str
+    pub ended_task_ids: Vec<marrow.cyto_core.TaskId>
+}
+
+@derive(Eq, Show)
+pub struct ParkCancelReport {
+    pub cancelled: bool
+    pub abort_outcome: ToolResumeOutcome
+    pub reported_errors: Vec<str>
+    pub cancel_checkpoint: Option<str>
+    pub cancel_env_cwd: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum ParkedWakeResult {
+    Resumed { checkpoint_json: str, resume_payload_json: str, woken_reason: str }
+    ToolUnavailable { error: str, reported_error: str, preserved_checkpoint: str }
+    Interrupted { reported_error: Option<str>, cancel_checkpoint: Option<str> }
+    RerunSafe { checkpoint_json: str, keep_details_and_diagnostics: bool, cleared_output: bool }
+    AlreadyClosed { reason: str }
+}
+
+/// Evaluates approval gates with a registry snapshot version check (`harness-tool-gates.test.ts` #23348).
+/// If `current_registry_version != snapshot_registry_version`, any park committed under the stale
+/// snapshot is immediately woken back to `.Running` / `.PendingIntent` so the current gates decide.
+pub fn DurableHarness.evaluate_tool_gates_versioned(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    decisions: Vec<ToolGateDecision>,
+    snapshot_registry_version: u64,
+    current_registry_version: u64,
+    now_ms: i64
+) -> (ToolGateOutcome, bool)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let outcome = harness.evaluate_tool_gates(task_id, decisions, now_ms)?
+    if outcome is .Parked { park: _ } {
+        let snap = session_snapshot()?
+        let doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        let vjson = std.json.encode(GateRegVersionDoc { registry_version: snapshot_registry_version })
+        let vdoc = marrow.cyto_core.DocumentRecord {
+            id: doc_id
+            kind: GATE_REG_VER_DOC_KIND
+            family: false
+            key: ""
+            scope: .Task { task_id }
+            version: 1u32
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: vjson.clone()
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(vdoc.clone(), false, vjson.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+
+        if current_registry_version != snapshot_registry_version {
+            let woken = harness.wake_gate_parked_tools(current_registry_version, now_ms)?
+            let was_woken = false
+            for i in 0..woken.len() {
+                if woken[i] == task_id { was_woken = true }
+            }
+            return (outcome, was_woken)
+        }
+    }
+    (outcome, false)
+}
+
+/// Wakes every active tool task parked in its `beforeTool` gate phase (`gate_phase == true`)
+/// while leaving calls parked in `execute()` (`gate_phase == false`) untouched
+/// (`harness-tool-gates.test.ts` #23347).
+pub fn DurableHarness.wake_gate_parked_tools(
+    mut harness: DurableHarness,
+    new_registry_version: u64,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.TaskId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let to_wake: Vec<(marrow.cyto_core.TaskRecord, ToolParkRecord)> = []
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == TOOL_PARK_DOC_KIND {
+            if (try std.json.decode<ToolParkRecord>(doc.value_json)) is .Ok(rec) {
+                if rec.gate_phase && !rec.closed {
+                    if snap.tasks.lookup(rec.task_id) is .Some(task) {
+                        if !task.state.is_terminal() {
+                            to_wake.push((task.clone(), rec))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if to_wake.is_empty() {
+        return []
+    }
+    let woken_ids: Vec<marrow.cyto_core.TaskId> = []
+    let updated_tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    let updated_docs: Vec<(marrow.cyto_core.DocumentRecord, str)> = []
+    for i in 0..to_wake.len() {
+        let (task, rec) = to_wake[i].clone()
+        woken_ids.push(task.id)
+        let (call_id, tool_name, replay, cancel_grace_ms) = match task.kind.clone() {
+            .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: _ } => (call_id, tool_name, replay, cancel_grace_ms)
+            _ => continue
+        }
+        updated_tasks.push(marrow.cyto_core.TaskRecord {
+            id: task.id
+            conversation_id: task.conversation_id
+            parent_task_id: task.parent_task_id
+            kind: .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .PendingIntent }
+            state: .Running
+            abort_requested: task.abort_requested
+            background: task.background
+            attempt: task.attempt
+            max_attempts: task.max_attempts
+            created_at_ms: task.created_at_ms
+            updated_at_ms: now_ms
+        })
+        let vdoc_opt: Option<marrow.cyto_core.DocumentRecord> = .None
+        snap.documents.for_each { _, d =>
+            if d.retired_at is .None && d.kind == GATE_REG_VER_DOC_KIND {
+                if d.scope is .Task { task_id: tid } && tid == rec.task_id {
+                    vdoc_opt = .Some(d.clone())
+                }
+            }
+        }
+        if vdoc_opt is .Some(vd) {
+            let vjson = std.json.encode(GateRegVersionDoc { registry_version: new_registry_version })
+            updated_docs.push((
+                marrow.cyto_core.DocumentRecord {
+                    id: vd.id
+                    kind: vd.kind
+                    family: vd.family
+                    key: vd.key
+                    scope: vd.scope
+                    version: vd.version + 1u32
+                    created_at: vd.created_at
+                    retired_at: .None
+                    value_json: vjson.clone()
+                },
+                vjson
+            ))
+        }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..updated_tasks.len() {
+            wtx.put_task(updated_tasks[i].clone())
+        }
+        for i in 0..updated_docs.len() {
+            let (d, j) = updated_docs[i].clone()
+            wtx.put_document(d, false, j)
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+    woken_ids
+}
+
+/// Durably parks a tool call waiting on child tasks it owns (`policy`: `"any"` or `"allSettled"`)
+/// (`harness-tool-parks.test.ts` #23374). Rejects unowned task IDs as `invalid_park`.
+pub fn DurableHarness.park_tool_on_owned_tasks(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    on_task_ids: Vec<marrow.cyto_core.TaskId>,
+    policy: str,
+    checkpoint_json: str,
+    now_ms: i64
+) -> Result<ToolParkRecord, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if on_task_ids.is_empty() {
+        return .Err("invalid_park: wait requires at least one owned task")
+    }
+    let snap = session_snapshot()?
+    for i in 0..on_task_ids.len() {
+        let .Some(child) = snap.tasks.lookup(on_task_ids[i]) else {
+            return .Err("invalid_park: task ${on_task_ids[i].raw} does not exist")
+        }
+        if child.parent_task_id != .Some(task_id) {
+            return .Err("invalid_park: task ${on_task_ids[i].raw} is not owned by tool task ${task_id.raw}")
+        }
+    }
+    let key = "tasks:$policy:${on_task_ids[0].raw}"
+    let park = match park_tool_internal(mut harness, task_id, false, .Some(key), .None, checkpoint_json, now_ms)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let snap2 = session_snapshot()?
+    let wait_doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    let spec = TaskWaitSpec { waiter_task_id: task_id, on_task_ids: on_task_ids.clone(), policy: policy.clone(), ended_task_ids: [] }
+    let wjson = std.json.encode(spec)
+    let wdoc = marrow.cyto_core.DocumentRecord {
+        id: wait_doc_id
+        kind: TOOL_TASK_WAIT_DOC_KIND
+        family: false
+        key: ""
+        scope: .Task { task_id }
+        version: 1u32
+        created_at: snap2.seq.next()
+        retired_at: .None
+        value_json: wjson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap2) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(wdoc.clone(), false, wjson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(park)
+}
+
+/// Checks if any waited-on child task reached terminal state and wakes the waiting tool task
+/// with the ended task IDs (`harness-tool-parks.test.ts` #23374).
+pub fn DurableHarness.poll_task_wait_wake(
+    mut harness: DurableHarness,
+    waiter_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> Option<Vec<marrow.cyto_core.TaskId>>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let found: Option<(marrow.cyto_core.DocumentRecord, TaskWaitSpec)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == TOOL_TASK_WAIT_DOC_KIND {
+            if doc.scope is .Task { task_id: tid } && tid == waiter_task_id {
+                if (try std.json.decode<TaskWaitSpec>(doc.value_json)) is .Ok(sp) {
+                    found = .Some((doc.clone(), sp))
+                }
+            }
+        }
+    }
+    let .Some((wdoc, spec)) = found else { return .None }
+    let ended: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..spec.on_task_ids.len() {
+        let cid = spec.on_task_ids[i]
+        if snap.tasks.lookup(cid) is .Some(child) {
+            if child.state.is_terminal() {
+                ended.push(cid)
+            }
+        }
+    }
+    let ready = if spec.policy == "any" {
+        !ended.is_empty()
+    } else {
+        ended.len() == spec.on_task_ids.len()
+    }
+    if !ready { return .None }
+    let payload = std.json.encode(ended)
+    let _ = harness.resume_parked_tool(waiter_task_id, .ChildEnded { task_id: ended[0] }, .Some(true), payload, now_ms)?
+    let snap2 = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap2) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.retire_document(wdoc.id)
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Some(ended)
+}
+
+/// Cancels a parked tool call with full `cancel(checkpoint, env_cwd)` hook semantics
+/// (`harness-tool-parks.test.ts` #23377-#23381):
+/// - Runs `cancel_fn` even under `max_attempts == 1` (`restartLimit 1`).
+/// - Isolates and reports throws from `cancel_fn` while still settling the task `.Aborted`.
+/// - When `tool_registered == false`, skips `cancel_fn` and reports
+///   `"Tool <name> is not available: its parked call <call_id> was not cancelled"`.
+pub fn DurableHarness.cancel_parked_tool(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    tool_registered: bool,
+    env_cwd: Option<str>,
+    cancel_fn: (str, Option<str>) -> Result<(), str>,
+    now_ms: i64
+) -> ParkCancelReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let .Some((_park_doc, park_rec)) = find_tool_park_doc(snap, task_id) else {
+        fail .InvalidState { msg: "no durable park state found for tool task ${task_id.raw}" }
+    }
+    let reported: Vec<str> = []
+    let cancelled = false
+    let cancel_ckpt: Option<str> = .None
+    if !tool_registered {
+        reported.push("Tool ${park_rec.tool_name} is not available: its parked call ${park_rec.call_id} was not cancelled")
+    } else {
+        cancel_ckpt = .Some(park_rec.checkpoint_json.clone())
+        cancelled = true
+        if cancel_fn(park_rec.checkpoint_json.clone(), env_cwd.clone()) is .Err(msg) {
+            reported.push(msg)
+        }
+    }
+    let outcome = harness.resume_parked_tool(task_id, .Aborted, .None, "", now_ms)?
+    ParkCancelReport {
+        cancelled
+        abort_outcome: outcome
+        reported_errors: reported
+        cancel_checkpoint: cancel_ckpt
+        cancel_env_cwd: env_cwd.clone()
+    }
+}
+
+/// Wakes a parked tool call with missing-tool and crash-recovery handling
+/// (`harness-tool-parks.test.ts` #23382-#23384):
+/// - If `tool_registered == false`: closes the park, fails the task `tool_unavailable`,
+///   and reports `"Tool <name> is not available: its parked call <call_id> cannot run again"`.
+/// - If `crashed_after_wake && replay == .Unsafe`: invokes `cancel_fn` and settles interrupted.
+/// - If `crashed_after_wake && replay == .Safe`: reruns keeping slot details/diagnostics while
+///   clearing output from the cut-off run.
+pub fn DurableHarness.wake_parked_tool_checked(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    tool_registered: bool,
+    crashed_after_wake: bool,
+    current_replay: marrow.cyto_core.ReplayPolicy,
+    reason: ToolWakeReason,
+    resume_payload_json: str,
+    cancel_fn: (str) -> Result<(), str>,
+    now_ms: i64
+) -> ParkedWakeResult
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
+    }
+    let .Some((park_doc, park_rec)) = find_tool_park_doc(snap, task_id) else {
+        fail .InvalidState { msg: "no durable park state found for tool task ${task_id.raw}" }
+    }
+    if park_rec.closed {
+        return .AlreadyClosed { reason: park_rec.closed_reason ?? "park already closed" }
+    }
+    if !tool_registered {
+        let err = "Tool ${park_rec.tool_name} is not available"
+        let rep = "Tool ${park_rec.tool_name} is not available: its parked call ${park_rec.call_id} cannot run again"
+        park_rec.closed = true
+        park_rec.closed_reason = .Some("tool_unavailable")
+        let pjson = std.json.encode(park_rec)
+        let upd_doc = marrow.cyto_core.DocumentRecord {
+            id: park_doc.id
+            kind: park_doc.kind
+            family: park_doc.family
+            key: park_doc.key
+            scope: park_doc.scope
+            version: park_doc.version + 1u32
+            created_at: park_doc.created_at
+            retired_at: .None
+            value_json: pjson.clone()
+        }
+        let upd_task = marrow.cyto_core.TaskRecord {
+            id: task.id
+            conversation_id: task.conversation_id
+            parent_task_id: task.parent_task_id
+            kind: task.kind
+            state: .Terminal { outcome: .Failed { error: "tool_unavailable: $err" } }
+            abort_requested: task.abort_requested
+            background: task.background
+            attempt: task.attempt
+            max_attempts: task.max_attempts
+            created_at_ms: task.created_at_ms
+            updated_at_ms: now_ms
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(upd_task.clone())
+            wtx.put_document(upd_doc.clone(), false, pjson.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+            harness.wakes.apply_delta(res.delta)
+        }
+        return .ToolUnavailable { error: err, reported_error: rep, preserved_checkpoint: park_rec.checkpoint_json }
+    }
+    if crashed_after_wake {
+        let stored_replay = match task.kind.clone() {
+            .ToolCall { call_id: _, tool_name: _, replay, cancel_grace_ms: _, phase: _ } => replay
+            _ => marrow.cyto_core.ReplayPolicy.Unsafe
+        }
+        if stored_replay == .Safe && current_replay == .Safe {
+            return .RerunSafe {
+                checkpoint_json: park_rec.checkpoint_json.clone()
+                keep_details_and_diagnostics: true
+                cleared_output: true
+            }
+        }
+        let rep_opt: Option<str> = match cancel_fn(park_rec.checkpoint_json.clone()) {
+            .Ok(()) => .None
+            .Err(m) => .Some(m)
+        }
+        park_rec.closed = true
+        park_rec.closed_reason = .Some("interrupted")
+        let pjson = std.json.encode(park_rec)
+        let upd_doc = marrow.cyto_core.DocumentRecord {
+            id: park_doc.id
+            kind: park_doc.kind
+            family: park_doc.family
+            key: park_doc.key
+            scope: park_doc.scope
+            version: park_doc.version + 1u32
+            created_at: park_doc.created_at
+            retired_at: .None
+            value_json: pjson.clone()
+        }
+        let msg = "Tool ${park_rec.tool_name} was interrupted and may have partially run"
+        let upd_task = marrow.cyto_core.TaskRecord {
+            id: task.id
+            conversation_id: task.conversation_id
+            parent_task_id: task.parent_task_id
+            kind: task.kind
+            state: .Terminal { outcome: .Interrupted { reason: msg.clone(), synthetic_result_json: .Some(msg) } }
+            abort_requested: task.abort_requested
+            background: task.background
+            attempt: task.attempt
+            max_attempts: task.max_attempts
+            created_at_ms: task.created_at_ms
+            updated_at_ms: now_ms
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_task(upd_task.clone())
+            wtx.put_document(upd_doc.clone(), false, pjson.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+            harness.wakes.apply_delta(res.delta)
+        }
+        return .Interrupted { reported_error: rep_opt, cancel_checkpoint: .Some(park_rec.checkpoint_json) }
+    }
+    let reason_label = match reason.clone() {
+        .Signal { key } => "signal:$key"
+        .Deadline => "time"
+        .ChildEnded { task_id: cid } => "tasks:${cid.raw}"
+        .Aborted => "aborted"
+    }
+    match harness.resume_parked_tool(task_id, reason, .Some(true), resume_payload_json.clone(), now_ms)? {
+        .Resumed { checkpoint_json, resume_payload_json: rp, gate_phase: _ } => {
+            .Resumed { checkpoint_json, resume_payload_json: rp, woken_reason: reason_label }
+        }
+        .AlreadyClosed { reason: r } => .AlreadyClosed { reason: r }
+        _ => .AlreadyClosed { reason: "closed" }
+    }
+}
+
+/// Validates and executes a park commit checking for an abort mark on the calling tool task
+/// (`harness-tool-parks.test.ts` #23381). If the task is already abort-marked when the park
+/// commits, invokes `cancel_fn` inside the run itself and settles the task `.Aborted`.
+pub fn DurableHarness.park_tool_call_abort_aware(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    signal_key: Option<str>,
+    deadline_ms: Option<i64>,
+    checkpoint_json: str,
+    cancel_fn: (str) -> (),
+    now_ms: i64
+) -> (Result<ToolParkRecord, str>, bool)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    if snap.tasks.lookup(task_id) is .Some(task) {
+        if task.abort_requested {
+            cancel_fn(checkpoint_json.clone())
+            let aborted_task = marrow.cyto_core.TaskRecord {
+                id: task.id
+                conversation_id: task.conversation_id
+                parent_task_id: task.parent_task_id
+                kind: task.kind
+                state: .Terminal { outcome: .Aborted { forced: false, reason: "abort-marked at park commit" } }
+                abort_requested: true
+                background: task.background
+                attempt: task.attempt
+                max_attempts: task.max_attempts
+                created_at_ms: task.created_at_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(aborted_task.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+                harness.wakes.apply_delta(res.delta)
+            }
+            return (.Err("aborted"), true)
+        }
+    }
+    let res = harness.park_tool_call(task_id, signal_key, deadline_ms, checkpoint_json, now_ms)?
+    (res, false)
+}
+
+// ---------------------------------------------------------------------------
+// Per-conversation Turn Limits (`harness-turn-limit.test.ts` #23440-#23450)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct TurnLimitState {
+    pub max_turns: Option<u32>
+    pub turns: u32
+    pub last_failure_reason: Option<str>
+    pub last_failure_detail: Option<str>
+    pub failed_inputs: Vec<marrow.cyto_core.SubmissionId>
+}
+
+pub fn TurnLimitState.default() -> TurnLimitState {
+    TurnLimitState {
+        max_turns: .None
+        turns: 0u32
+        last_failure_reason: .None
+        last_failure_detail: .None
+        failed_inputs: []
+    }
+}
+
+/// Validates a configured `maxTurns` value: must be `None` (clear) or a finite integer >= 1.
+pub fn validate_max_turns(raw: Option<f64>) -> Result<Option<u32>, str> {
+    let .Some(v) = raw else { return .Ok(.None) }
+    if v != v { return .Err("RangeError: maxTurns must be an integer >= 1") }
+    if v < 1.0 || v > 4_294_967_295.0 { return .Err("RangeError: maxTurns must be an integer >= 1") }
+    let truncated = v.to_u64()
+    if truncated.to_f64() != v {
+        return .Err("RangeError: maxTurns must be an integer >= 1")
+    }
+    .Ok(.Some(truncated.to_u32()))
+}
+
+priv fn find_turn_limit_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, TurnLimitState)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, TurnLimitState)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == TURN_LIMIT_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } && cid == conv_id {
+                if (try std.json.decode<TurnLimitState>(doc.value_json)) is .Ok(st) {
+                    found = .Some((doc.clone(), st))
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Configures `max_turns` durably on `conv_id`, validating that any value is an integer >= 1.
+pub fn DurableHarness.configure_max_turns(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    raw_max_turns: Option<f64>,
+    now_ms: i64
+) -> Result<TurnLimitState, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let validated = match validate_max_turns(raw_max_turns) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_seq, state) = match find_turn_limit_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), TurnLimitState.default())
+    }
+    state.max_turns = validated
+    let json = std.json.encode(state)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: TURN_LIMIT_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at: created_seq
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(state)
+}
+
+/// Reads the persisted `TurnLimitState` for `conv_id` (survives SQLite close & reopen).
+pub fn DurableHarness.get_turn_limit(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> TurnLimitState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    match find_turn_limit_doc(snap, conv_id) {
+        .Some((_, s)) => s
+        .None => TurnLimitState.default()
+    }
+}
+
+/// Inherits `max_turns` from `source_conv_id` into `target_conv_id` (for forks or task-owned
+/// children), unless `override_max` supplies the target conversation's own limit.
+pub fn DurableHarness.inherit_turn_limit(
+    mut harness: DurableHarness,
+    source_conv_id: marrow.cyto_core.ConversationId,
+    target_conv_id: marrow.cyto_core.ConversationId,
+    override_max: Option<u32>,
+    now_ms: i64
+) -> TurnLimitState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let src = harness.get_turn_limit(source_conv_id)?
+    let chosen: Option<f64> = match override_max {
+        .Some(v) => .Some(v.to_f64())
+        .None => match src.max_turns {
+            .Some(v) => .Some(v.to_f64())
+            .None => .None
+        }
+    }
+    match harness.configure_max_turns(target_conv_id, chosen, now_ms)? {
+        .Ok(st) => st
+        .Err(_) => TurnLimitState.default()
+    }
+}
+
+@derive(Eq, Show)
+pub struct TurnRoundAdvanceResult {
+    pub turns: u32
+    pub hit_limit: bool
+    pub settled_done: bool
+    pub reason: Option<str>
+    pub detail: Option<str>
+    pub reset_entry_id: Option<marrow.cyto_core.RecordId>
+    pub settled_inputs: Vec<marrow.cyto_core.SubmissionId>
+    pub inbox_result: Option<FailedRunInboxResult>
+}
+
+/// Advances the durable turn count at the end of a tool round (`harness-turn-limit.test.ts`).
+/// - If `is_tool_round == false` (plain answer), does NOT increment `turns` and settles done.
+/// - If `on_yield_continue == true`, resets `turns` back to 0 and continues without failing.
+/// - If `round_terminated == true`, settles done even when `turns >= max_turns`.
+/// - If `turns >= max_turns`, optionally appends a `reset` entry for `handoff_text`, marks all
+///   active/steer submissions unanswered with `turn_limit` + `"1 turn"`/`"N turns"`, and runs
+///   `after_failed_run` policy on queued follow-up items!
+pub fn DurableHarness.advance_turn_round(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    is_tool_round: bool,
+    round_terminated: bool,
+    handoff_text: Option<str>,
+    on_yield_continue: bool,
+    active_inputs: Vec<marrow.cyto_core.SubmissionId>,
+    failed_run_policy: FailedRunInboxPolicy,
+    now_ms: i64
+) -> TurnRoundAdvanceResult
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_seq, state) = match find_turn_limit_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), TurnLimitState.default())
+    }
+    if is_tool_round {
+        state.turns += 1u32
+    }
+    if on_yield_continue {
+        state.turns = 0u32
+        state.last_failure_reason = .None
+        state.last_failure_detail = .None
+        state.failed_inputs = []
+        let json = std.json.encode(state)
+        let doc = marrow.cyto_core.DocumentRecord {
+            id: doc_id, kind: TURN_LIMIT_DOC_KIND, family: false, key: ""
+            scope: .Conversation { conversation_id: conv_id }, version: ver
+            created_at: created_seq, retired_at: .None, value_json: json.clone()
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(doc.clone(), false, json.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+        return TurnRoundAdvanceResult {
+            turns: 0u32, hit_limit: false, settled_done: false
+            reason: .None, detail: .None, reset_entry_id: .None
+            settled_inputs: [], inbox_result: .None
+        }
+    }
+    let hit = if is_tool_round {
+        match state.max_turns {
+            .Some(limit) => state.turns >= limit
+            .None => false
+        }
+    } else {
+        false
+    }
+    if round_terminated || !is_tool_round || !hit {
+        let settled_done = round_terminated || !is_tool_round
+        if settled_done {
+            state.turns = 0u32
+            state.last_failure_reason = .None
+            state.last_failure_detail = .None
+            state.failed_inputs = []
+        }
+        let json = std.json.encode(state)
+        let doc = marrow.cyto_core.DocumentRecord {
+            id: doc_id, kind: TURN_LIMIT_DOC_KIND, family: false, key: ""
+            scope: .Conversation { conversation_id: conv_id }, version: ver
+            created_at: created_seq, retired_at: .None, value_json: json.clone()
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(doc.clone(), false, json.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+        return TurnRoundAdvanceResult {
+            turns: state.turns, hit_limit: false, settled_done
+            reason: .None, detail: .None, reset_entry_id: .None
+            settled_inputs: [], inbox_result: .None
+        }
+    }
+
+    // Reached turn limit!
+    let detail = if state.turns == 1u32 { "1 turn" } else { "${state.turns} turns" }
+    state.last_failure_reason = .Some("turn_limit")
+    state.last_failure_detail = .Some(detail.clone())
+    state.failed_inputs = active_inputs.clone()
+    let json = std.json.encode(state)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id, kind: TURN_LIMIT_DOC_KIND, family: false, key: ""
+        scope: .Conversation { conversation_id: conv_id }, version: ver
+        created_at: created_seq, retired_at: .None, value_json: json.clone()
+    }
+    let reset_entry_opt: Option<marrow.cyto_core.EntryDraft> = .None
+    let reset_eid_opt: Option<marrow.cyto_core.RecordId> = .None
+    if handoff_text is .Some(ht) {
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        let head = latest_head_entry_id(snap, conv_id)
+        reset_eid_opt = .Some(eid)
+        reset_entry_opt = .Some(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: conv_id
+            parent_id: head
+            is_head: true
+            kind: "pi.reset"
+            payload_json: std.json.encode(ht)
+        })
+    }
+    let updated_subs: Vec<marrow.cyto_core.SubmissionRecord> = []
+    for i in 0..active_inputs.len() {
+        let sid = active_inputs[i]
+        if snap.submissions.lookup(sid) is .Some(sub) {
+            let next_payload = match (try std.json.decode<InboxPayload>(sub.payload_json)) {
+                .Ok(p) => {
+                    p.unanswered_reason = .Some("turn_limit")
+                    std.json.encode(p)
+                }
+                .Err(_) => sub.payload_json
+            }
+            updated_subs.push(marrow.cyto_core.SubmissionRecord {
+                id: sub.id
+                conversation_id: sub.conversation_id
+                request_id: sub.request_id
+                run_epoch: sub.run_epoch
+                status: .Unanswered
+                payload_json: next_payload
+            })
+        }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc.clone(), false, json.clone())
+        if reset_entry_opt is .Some(re) {
+            wtx.append_entry(re.clone())
+        }
+        for i in 0..updated_subs.len() {
+            wtx.put_submission(updated_subs[i].clone())
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let inbox_res = harness.handle_failed_run_inbox(conv_id, failed_run_policy, now_ms)?
+    TurnRoundAdvanceResult {
+        turns: state.turns
+        hit_limit: true
+        settled_done: false
+        reason: .Some("turn_limit")
+        detail: .Some(detail)
+        reset_entry_id: reset_eid_opt
+        settled_inputs: active_inputs.clone()
+        inbox_result: .Some(inbox_res)
+    }
+}
+
+/// Resets the stored turn counter to 0 for a `continue` submission after hitting `turn_limit`
+/// (`harness-turn-limit.test.ts` #23448).
+pub fn DurableHarness.continue_after_turn_limit(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> TurnLimitState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_seq, state) = match find_turn_limit_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), TurnLimitState.default())
+    }
+    state.turns = 0u32
+    state.last_failure_reason = .None
+    state.last_failure_detail = .None
+    state.failed_inputs = []
+    let json = std.json.encode(state)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: doc_id, kind: TURN_LIMIT_DOC_KIND, family: false, key: ""
+        scope: .Conversation { conversation_id: conv_id }, version: ver
+        created_at: created_seq, retired_at: .None, value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    state
 }
