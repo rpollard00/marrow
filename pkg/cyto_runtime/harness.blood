@@ -1896,6 +1896,16 @@ pub fn DurableHarness.begin_tool_call(
     fails { RuntimeError }
 {
     ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    if parent_task_id is .Some(parent) {
+        let existing = false
+        snap.tasks.for_each { _, child =>
+            if child.parent_task_id == .Some(parent) && child.conversation_id == conv_id && !child.state.is_terminal() {
+                if child.kind is .ToolCall { call_id: active_call, .. } && active_call == call_id { existing = true }
+            }
+        }
+        if existing { fail .InvalidState { msg: "tool call $call_id already has live work" } }
+    }
     let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
     let task = marrow.cyto_core.TaskRecord {
         id: tid
@@ -1916,7 +1926,6 @@ pub fn DurableHarness.begin_tool_call(
         created_at_ms: now_ms
         updated_at_ms: now_ms
     }
-    let snap = session_snapshot()?
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(task.clone())
@@ -1994,6 +2003,10 @@ priv fn park_tool_internal(
     let (call_id, tool_name, replay, cancel_grace_ms) = match task.kind.clone() {
         .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: _ } => (call_id, tool_name, replay, cancel_grace_ms)
         _ => fail .InvalidState { msg: "task ${task_id.raw} is not a ToolCall" }
+    }
+
+    if task.state.is_terminal() || task.abort_requested {
+        return .Err("tool task ${task_id.raw} cannot park in its current state")
     }
 
     // Validate wait condition: must wait on a non-empty signal_key OR a deadline_ms.
@@ -2158,14 +2171,25 @@ pub fn DurableHarness.evaluate_tool_gates(
     fails { RuntimeError }
 {
     ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
+    }
+    let .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .PendingIntent } = task.kind else {
+        fail .InvalidState { msg: "tool task ${task_id.raw} is past its intent gate" }
+    }
+    if task.abort_requested || !(task.state == .Pending || task.state == .Running) {
+        fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit intent in its current state" }
+    }
+    if task.parent_task_id is .Some(parent_id) && snap.tasks.lookup(parent_id) is .Some(parent) {
+        if parent.abort_requested || parent.state.is_terminal() {
+            fail .InvalidState { msg: "tool task ${task_id.raw} has an ended or canceled parent" }
+        }
+    }
     for i in 0..decisions.len() {
         match decisions[i].clone() {
             .Allow => continue
             .Deny { reason } => {
-                let snap = session_snapshot()?
-                let .Some(task) = snap.tasks.lookup(task_id) else {
-                    fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
-                }
                 let denied = marrow.cyto_core.TaskRecord {
                     id: task.id
                     conversation_id: task.conversation_id
@@ -2199,31 +2223,26 @@ pub fn DurableHarness.evaluate_tool_gates(
     }
 
     // All gates allowed -> advance tool call to IntentCommitted / Executing.
-    let snap = session_snapshot()?
-    if snap.tasks.lookup(task_id) is .Some(task) {
-        if task.kind is .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: _ } {
-            let committed = marrow.cyto_core.TaskRecord {
-                id: task.id
-                conversation_id: task.conversation_id
-                parent_task_id: task.parent_task_id
-                kind: .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .IntentCommitted }
-                state: .Running
-                abort_requested: task.abort_requested
-                background: task.background
-                attempt: task.attempt
-                max_attempts: task.max_attempts
-                created_at_ms: task.created_at_ms
-                updated_at_ms: now_ms
-            }
-            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
-                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-                wtx.put_task(committed.clone())
-                marrow.cyto_core.WriteTx.finish(move wtx)
-            }
-            if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
-                harness.wakes.apply_delta(res.delta)
-            }
-        }
+    let committed = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: .ToolCall { call_id: call_id.clone(), tool_name: tool_name.clone(), replay, cancel_grace_ms, phase: .IntentCommitted }
+        state: .Running
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(committed.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
     }
     .Allowed
 }
@@ -2274,6 +2293,14 @@ pub fn DurableHarness.resume_parked_tool(
     let (call_id, tool_name, replay, cancel_grace_ms) = match task.kind.clone() {
         .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: _ } => (call_id, tool_name, replay, cancel_grace_ms)
         _ => fail .InvalidState { msg: "task ${task_id.raw} is not a ToolCall" }
+    }
+
+    if task.state.is_terminal() {
+        return .AlreadyClosed { reason: "task ended" }
+    }
+    let reason = if task.abort_requested { ToolWakeReason.Aborted } else { reason }
+    if park_rec.resume_payload_json.is_some() && !(reason is .Aborted) {
+        return .AlreadyClosed { reason: "park already resumed" }
     }
 
     // Check deadline expiration or denial or abort first.
@@ -2438,7 +2465,7 @@ pub fn DurableHarness.resume_parked_tool(
             tool_name: tool_name.clone()
             replay
             cancel_grace_ms
-            phase: .Executing
+            phase: if was_gate { .PendingIntent } else { .Executing }
         }
         state: .Running
         abort_requested: task.abort_requested
@@ -2496,6 +2523,9 @@ pub fn DurableHarness.finish_tool_call(
         _ => fail .InvalidState { msg: "task ${task_id.raw} is not a ToolCall" }
     }
 
+    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested {
+        fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit a result in its current state" }
+    }
     let decision = after_tool_hook(raw_output_json.clone(), is_error)
     let final_output = raw_output_json.clone()
     let terminate_round = false
@@ -2553,6 +2583,9 @@ pub fn DurableHarness.finish_tool_call(
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        publish_events(mut harness.session, [.EntryAppended {
+            conversation_id: task.conversation_id, entry_id: eid, kind: "tool_result", seq: res.new_seq
+        }])
     }
     if harness.telemetry.enabled {
         if harness.telemetry.task_active_span_idx.lookup(task_id.raw) is .Some(si) {

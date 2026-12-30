@@ -68,16 +68,50 @@ pub fn plan_crash_recovery_with_policy(
         }
     }
 
-    // A generation with no remaining attempts cannot consume its submission
-    // or any pending child after restart. Settle them in the recovery commit.
-    let exhausted: Set<marrow.cyto_core.TaskId> = Set.new()
-    let unanswered: Vec<(marrow.cyto_core.ConversationRecord, marrow.cyto_core.SubmissionRecord)> = []
+    // Cancellation survives a crash. Include owned foreground work so a
+    // canceled generation cannot leave a parked descendant blocking admission.
+    let graph = TaskGraphView.from_snapshot(snap)
+    let abort_order: Vec<marrow.cyto_core.TaskId> = []
+    let visited_tasks = Map.new<marrow.cyto_core.TaskId, bool>()
+    let visited_convs = Map.new<marrow.cyto_core.ConversationId, bool>()
+    let skipped_background: Vec<marrow.cyto_core.TaskId> = []
     for task in tasks_snapshot {
-        if task.kind is .Generation { .. } && (task.state is .Running || task.state is .Cancelling) && task.attempt >= task.max_attempts {
-            let _ = exhausted.insert(task.id)
-            if snap.conversations.lookup(task.conversation_id) is .Some(c) && c.active_submission is .Some(sid) {
-                if snap.submissions.lookup(sid) is .Some(sub) { unanswered.push((c.clone(), sub.clone())) }
+        if task.abort_requested || task.state is .Cancelling {
+            collect_bottom_up_abort(graph, task.id, true, mut visited_tasks, mut visited_convs, mut abort_order, mut skipped_background)
+        }
+    }
+    let aborted = Set.new<marrow.cyto_core.TaskId>()
+    let ended_tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    let parks_to_close: Vec<marrow.cyto_core.DocumentRecord> = []
+    for id in abort_order {
+        let .Some(task) = snap.tasks.lookup(id) else { continue }
+        let _ = aborted.insert(id)
+        let (ended, closed_park) = task_abortion(snap, task, true, "canceled before restart", now_ms)
+        ended_tasks.push(ended)
+        if closed_park is .Some(doc) { parks_to_close.push(doc.clone()) }
+    }
+
+    let exhausted = Set.new<marrow.cyto_core.TaskId>()
+    let unanswered: Vec<(marrow.cyto_core.ConversationRecord, Option<marrow.cyto_core.SubmissionRecord>, str)> = []
+    let parked = Set.new<marrow.cyto_core.TaskId>()
+    snap.documents.for_each { _, doc =>
+        if doc.kind == TOOL_PARK_DOC_KIND && doc.retired_at.is_none() {
+            if (try std.json.decode<ToolParkRecord>(doc.value_json)) is .Ok(park) {
+                if !park.closed && park.resume_payload_json.is_none() { let _ = parked.insert(park.task_id) }
             }
+        }
+    }
+    for task in tasks_snapshot {
+        if !(task.kind is .Generation { .. }) { continue }
+        let canceled = aborted.contains(task.id)
+        if !canceled {
+            if task.state != .Running || task.attempt < task.max_attempts { continue }
+            let _ = exhausted.insert(task.id)
+        }
+        if snap.conversations.lookup(task.conversation_id) is .Some(conv) && conv.active_submission is .Some(sid) {
+            let payload = if canceled { "{\"ok\":false,\"aborted\":true}" }
+                else { "{\"ok\":false,\"error\":\"generation retry budget exhausted after crash\"}" }
+            unanswered.push((conv, snap.submissions.lookup(sid), payload))
         }
     }
 
@@ -105,16 +139,23 @@ pub fn plan_crash_recovery_with_policy(
             report.live_docs_discarded += 1u64
         }
 
+        for parked_doc in parks_to_close {
+            wtx.put_document(parked_doc.clone(), false, parked_doc.value_json.clone())
+        }
+        for ended in ended_tasks { wtx.put_task(ended.clone()) }
+
         for pair in unanswered {
             let conv = pair.0.clone()
             conv.active_submission = .None
-            let sub = pair.1.clone()
-            sub.status = .Unanswered
             wtx.put_conversation(conv.clone())
-            wtx.put_submission(sub)
+            if pair.1 is .Some(previous) {
+                let sub = previous.clone()
+                sub.status = .Unanswered
+                wtx.put_submission(sub)
+            }
             wtx.enqueue_outbox(marrow.cyto_core.OutboxEvent {
                 id: marrow.cyto_core.OutboxId.new(next_id), kind: .RunEnded, conversation_id: conv.id,
-                payload_json: "{\"ok\":false,\"error\":\"generation retry budget exhausted after crash\"}",
+                payload_json: pair.2.clone(),
                 created_at_ms: now_ms, delivered_at_ms: .None
             })
             next_id += 1u64
@@ -123,6 +164,7 @@ pub fn plan_crash_recovery_with_policy(
         // 2. Reconcile all non-terminal tasks.
         for i in 0..tasks_snapshot.len() {
             let t = tasks_snapshot[i].clone()
+            if aborted.contains(t.id) { continue }
             match t.kind.clone() {
                 .Generation { model_id, turn_index, phase: _ } => {
                     if t.state is .Running || t.state is .Cancelling {
@@ -164,6 +206,7 @@ pub fn plan_crash_recovery_with_policy(
                     let cur_policy_opt = current_replay(tool_name.clone())
                     let both_safe = replay == .Safe && cur_policy_opt == .Some(.Safe)
                     let parent_ended = t.parent_task_id is .Some(parent) && exhausted.contains(parent)
+                    if !parent_ended && parked.contains(t.id) && (t.state.is_sleeping() || t.state == .Pending) { continue }
                     if (!both_safe && post_intent) || parent_ended {
                         // NEVER re-execute post-intent Unsafe (or now-unsafe/deselected) tools!
                         // Emit Interrupted + synthetic tool result entry.
@@ -373,6 +416,7 @@ pub fn recover_on_startup_live(
     needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi }
     fails { RuntimeError }
 {
+    renew_writer_lease(mut coord, now_ms)?
     let snap = match try marrow.cyto_store.DurableStore.snapshot() {
         .Ok(s) => s
         .Err(e) => fail map_store_err(e)
@@ -420,6 +464,7 @@ pub fn drain_outbox(
     }
     if pending.is_empty() { return 0u64 }
 
+    renew_writer_lease(mut coord, now_ms)?
     let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
     for i in 0..pending.len() {
         let ev = pending[i].clone()

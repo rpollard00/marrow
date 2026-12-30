@@ -9,6 +9,7 @@ pub fn DurableHarness.recover_stale_running_tasks(
 {
     h.resume_checked()?
     let report = recover_on_startup_live(mut h.session.coord, now_ms)?
+    let _ = h.reconcile_structured_recovery(now_ms)?
     h.wakes = WakeDaemon.from_snapshot(session_snapshot()?, key)
     report
 }
@@ -141,7 +142,29 @@ pub fn DurableHarness.finish_generation(
     let snap = session_snapshot()?
     let .Some(task) = snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
     let .Generation { model_id, .. } = task.kind else { fail .InvalidState { msg: "expected generation" } }
-    if task.state != .Running { fail .InvalidState { msg: "generation is not running" } }
+    if task.state != .Running && task.state != .Cancelling {
+        fail .InvalidState { msg: "generation is not running" }
+    }
+    let outcome = if (task.abort_requested || task.state == .Cancelling) && !(outcome is .Aborted { .. }) {
+        marrow.cyto_core.TaskOutcome.Aborted { forced: false, reason: "generation canceled" }
+    } else { outcome.clone() }
+    let aborted_order: Vec<marrow.cyto_core.TaskId> = []
+    let aborted_tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    let closed_parks: Vec<marrow.cyto_core.DocumentRecord> = []
+    if !(outcome is .Completed { .. }) {
+        let visited_tasks = Map.new<marrow.cyto_core.TaskId, bool>()
+        let visited_convs = Map.new<marrow.cyto_core.ConversationId, bool>()
+        let skipped_background: Vec<marrow.cyto_core.TaskId> = []
+        collect_bottom_up_abort(TaskGraphView.from_snapshot(snap), id, true,
+            mut visited_tasks, mut visited_convs, mut aborted_order, mut skipped_background)
+        for child in aborted_order {
+            if child == id { continue }
+            let .Some(active) = snap.tasks.lookup(child) else { continue }
+            let (ended, closed_park) = task_abortion(snap, active, true, "generation ended", now_ms)
+            aborted_tasks.push(ended)
+            if closed_park is .Some(doc) { closed_parks.push(doc.clone()) }
+        }
+    }
     let cid = task.conversation_id
     let .Some(conv) = snap.conversations.lookup(cid) else { fail .InvalidState { msg: "missing conversation" } }
     let sub: Option<marrow.cyto_core.SubmissionRecord> = match conv.active_submission { .Some(sid) => snap.submissions.lookup(sid), .None => .None }
@@ -171,6 +194,8 @@ pub fn DurableHarness.finish_generation(
     }
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for ended in aborted_tasks { wtx.put_task(ended.clone()) }
+        for park in closed_parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         wtx.put_task(task.clone())
         wtx.put_conversation(conv.clone())
         if sub is .Some(active) {
@@ -195,6 +220,13 @@ pub fn DurableHarness.finish_generation(
     let receipts = h.session.drain_group_commit_batch(mut line, now_ms)
     let .Stored { seq } = receipts[0].1 else { fail .InvalidState { msg: "generation commit: ${receipts[0].1}" } }
     let events: Vec<SessionEvent> = [.ConversationUpdated { conversation_id: cid, seq }]
+    for child in aborted_order {
+        forget_task_wake(mut h.wakes, child)
+    }
+    for park in closed_parks {
+        h.session.evict_document_cache(park.id)
+        events.push(document_change(park, seq))
+    }
     if assistant is .Some(pair) {
         h.session.evict_document_cache(pair.1.id)
         events.push(.EntryAppended { conversation_id: cid, entry_id: pair.0.id, kind: pair.0.kind.clone(), seq })
@@ -221,12 +253,34 @@ pub fn SessionDocEngine.checkpoint_generation(
         kind: "pi.live", version: 1u32, scope_kind: .Conversation, family: false,
         history: .Latest, fork: .Initial, initial_json: "{}", has_migrate: false
     }
+    // A stream belongs to the live document it first observed, even when a
+    // later run creates a document at the same conversation address.
+    let live = find_active_doc_in_snap(session_snapshot()?, def.kind, scope, "")
     let id = match watch {
-        .Some(active) => active
+        .Some(active) => {
+            let pinned = false
+            for observer in engine.observers {
+                if observer.id != active || !observer.active { continue }
+                if live is .Some(doc) { pinned = observer.bound_document == .Some(doc.id) }
+                break
+            }
+            if !pinned {
+                let _ = engine.stop_watch(active)
+                fail .InvalidState { msg: "live generation changed" }
+            }
+            active
+        }
         .None => {
+            let .Some(doc) = live else { fail .InvalidState { msg: "missing live generation" } }
             let acquired = engine.watch_doc(mut session, def, scope, "", now_ms, { raw, _ => .Ok(raw.clone()) })?
             let .Ok(.Some(active)) = acquired else { fail .InvalidState { msg: "missing live generation" } }
             if engine.start_watch(active) is .Err(msg) { fail .InvalidState { msg } }
+            for i in 0..engine.observers.len() {
+                if engine.observers[i].id == active {
+                    engine.observers[i].bound_document = .Some(doc.id)
+                    break
+                }
+            }
             watch = .Some(active)
             active
         }
