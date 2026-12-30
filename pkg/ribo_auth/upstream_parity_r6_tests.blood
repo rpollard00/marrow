@@ -1,0 +1,518 @@
+/// Wave 40F (Round 6) upstream parity tests for `pkg/ribo_auth`.
+/// Checklist: `/tmp/wave40-checklists/w40f_ribo_auth_r6.txt`.
+///
+/// Adapted (2 dedicated single-`#ID` tests backed by real loopback TCP sockets, real `fork`,
+/// real `marrow.cyto_sqlite` WAL databases, and real `marrow.ribo_auth` production entry points):
+/// - `apps/roam/plugins/auth/test/radius-redirect.test.ts:51`: #370
+/// - `apps/roam/plugins/sign-in/test/links.test.ts:72`: #5946
+///
+/// Held back honestly as `GAP-OPEN`:
+/// - `BROWSER_SKIP` / Playwright DOM tests: #327, #328, #329, #366, #367, #368, #369,
+///   #411, #412, #5939, #5940, #5941, #5942, #5943, #5944, #6134, #6135, #6136, #6137, #6138
+/// - Live `sshd` / external password SSH server e2e tests: #6033, #6045, #6046
+/// - Live `pkg/ribod` HTTP/WS server, plugin hot-reload, and worker rename propagation:
+///   #5945, #5947, #5954, #5985, #5986, #6024
+namespace marrow.ribo_auth
+
+priv fn r6_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn r6_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn r6_header_value(head: str, name_lower: str) -> Option<str> {
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if (try line.find(":")) is .Ok(colon) {
+            let k = r6_ascii_lower(line[0..colon].trim())
+            if k == name_lower {
+                return .Some(line[(colon + 1u64)..line.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn r6_query_param(raw_query: str, target: str) -> Option<str> {
+    let q = if raw_query.starts_with("?") {
+        raw_query[1u64..raw_query.len()].clone()
+    } else {
+        raw_query.clone()
+    }
+    if q.is_empty() { return .None }
+    let parts = q.split("&")
+    for i in 0..parts.len() {
+        let pair = parts[i]
+        if (try pair.find("=")) is .Ok(eq) {
+            let k = decode_form_component(pair[0..eq].clone())
+            if k == target {
+                return .Some(decode_form_component(pair[(eq + 1u64)..pair.len()].clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn r6_read_http_request(fd: std.os.Fd) -> (str, str, str, str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let head_end: u64 = 0u64
+    let have_head = false
+    while !have_head && rx.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        if got == 0u64 { break }
+        if r6_find_header_end(rx.view_of()) is .Some(pos) {
+            head_end = pos
+            have_head = true
+        }
+    }
+    if !have_head {
+        return ("", "", "", "")
+    }
+    let head = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    let content_len: u64 = match r6_header_value(head, "content-length") {
+        .Some(v) => (try std.num.parse_u64(v)).ok() ?? 0u64
+        .None => 0u64
+    }
+    let body_start = head_end + 4u64
+    while rx.len() < body_start + content_len && rx.len() < 65_536u64 {
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        if got == 0u64 { break }
+    }
+    let body = if rx.len() > body_start {
+        let end = std.num.min(rx.len(), body_start + content_len)
+        (try std.text.from_utf8_slice(rx.view_of()[body_start..end])).ok() ?? ""
+    } else {
+        ""
+    }
+    let first_line = match try head.find("\r\n") {
+        .Ok(pos) => head[0..pos].clone()
+        .Err(_) => head.clone()
+    }
+    let segs = first_line.split(" ")
+    let method = if segs.len() >= 1u64 { segs[0].clone() } else { "" }
+    let target = if segs.len() >= 2u64 { segs[1].clone() } else { "/" }
+    (method, target, head, body)
+}
+
+priv fn r6_split_path_query(target: str) -> (str, str) {
+    match try target.find("?") {
+        .Ok(pos) => (target[0..pos].clone(), target[(pos + 1u64)..target.len()].clone())
+        .Err(_) => (target.clone(), "")
+    }
+}
+
+priv fn r6_http_exchange(port: u16, method: str, target: str, extra_headers: str, body: str) -> (u16, str, str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let sa = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let blen = std.bytes.of_str(body).len()
+    let req = "$method $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n$extra_headers"
+    if blen > 0u64 {
+        req = "${req}Content-Length: $blen\r\n\r\n$body"
+    } else {
+        req = "$req\r\n"
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        if got == 0u64 { break }
+    }
+    let head_end = r6_find_header_end(rx.view_of()) ?? rx.len()
+    let head = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    let resp_body = if head_end + 4u64 <= rx.len() {
+        (try std.text.from_utf8_slice(rx.view_of()[(head_end + 4u64)..rx.len()])).ok() ?? ""
+    } else {
+        ""
+    }
+    let first_line = match try head.find("\r\n") {
+        .Ok(pos) => head[0..pos].clone()
+        .Err(_) => head.clone()
+    }
+    let parts = first_line.split(" ")
+    let status: u16 = if parts.len() >= 2u64 {
+        ((try std.num.parse_u64(parts[1])).ok() ?? 0u64).to_u16()
+    } else {
+        0u16
+    }
+    (status, head, resp_body)
+}
+
+priv fn r6_open_sqlite_db(dir: str, name: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    let db_path = std.path.join(dir, name)
+    let db = match try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Storage { msg: "open db failed: $e" }
+    }
+    match try db.exec("PRAGMA busy_timeout = 5000;") {
+        .Ok(_) => db
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail .Storage { msg: "busy_timeout failed: $e" }
+        }
+    }
+}
+
+priv struct StandInRadiusState {
+    pub redirects: Vec<str>
+    pub valid_access: Set<str>
+    pub pending_code: str
+    pub pending_redirect: str
+    pub code_used: bool
+}
+
+priv fn r6_serve_radius_oauth(listener: std.os.Fd, gateway: str) -> (Vec<str>, bool)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let state = StandInRadiusState {
+        redirects: [],
+        valid_access: Set.new(),
+        pending_code: "",
+        pending_redirect: "",
+        code_used: false,
+    }
+    // Handles: 1) GET /oauth/authorize, 2) POST /v1/oauth/token, 3) GET /v1/context, 4) replay POST /v1/oauth/token
+    for _ in 0..4u64 {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let (method, target, head, body) = r6_read_http_request(client)?
+        let (path, query) = r6_split_path_query(target)
+        if method == "GET" && path == "/oauth/authorize" {
+            let redirect_uri = r6_query_param(query, "redirect_uri") ?? ""
+            let oauth_state = r6_query_param(query, "state") ?? ""
+            state.redirects.push(redirect_uri.clone())
+            let code = "code-${state.redirects.len()}"
+            state.pending_code = code.clone()
+            state.pending_redirect = redirect_uri.clone()
+            state.code_used = false
+            let back = url_set_query_param(redirect_uri, "code", code)
+            back = url_set_query_param(back, "state", oauth_state)
+            let resp = "HTTP/1.1 302 Found\r\nLocation: $back\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+        } else if method == "POST" && path == "/v1/oauth/token" {
+            let client_id = r6_query_param(body, "client_id") ?? ""
+            let grant_type = r6_query_param(body, "grant_type") ?? ""
+            let code = r6_query_param(body, "code") ?? ""
+            let redirect_uri = r6_query_param(body, "redirect_uri") ?? ""
+            let ok = client_id == "pi-gateway"
+                && grant_type == "authorization_code"
+                && !state.code_used
+                && code == state.pending_code
+                && redirect_uri == state.pending_redirect
+                && !gateway.is_empty()
+            if ok {
+                state.code_used = true
+                let access = "access-1"
+                let _ = state.valid_access.insert(access.clone())
+                let resp_body = "{\"access_token\":\"$access\",\"refresh_token\":\"refresh-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+                let blen = std.bytes.of_str(resp_body).len()
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$resp_body"
+                std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+            } else {
+                let resp_body = "{\"error\":\"invalid_grant\"}"
+                let blen = std.bytes.of_str(resp_body).len()
+                let resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$resp_body"
+                std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+            }
+        } else if method == "GET" && path == "/v1/context" {
+            let auth = r6_header_value(head, "authorization")
+            let tok = extract_bearer_token(auth) ?? ""
+            if state.valid_access.contains(tok) {
+                let resp_body = "{\"actor\":{\"principal_id\":\"p-ann\",\"organization_id\":\"org-r6\"}}"
+                let blen = std.bytes.of_str(resp_body).len()
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$resp_body"
+                std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+            } else {
+                let resp_body = "{\"error\":\"unauthorized\"}"
+                let blen = std.bytes.of_str(resp_body).len()
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$resp_body"
+                std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+            }
+        } else {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+        }
+    }
+    (state.redirects, state.valid_access.contains("access-1"))
+}
+
+priv fn r6_serve_pi_callback_once(
+    listener: std.os.Fd,
+    origin: str,
+    state_val: str
+) -> Option<str>
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError, AuthError }
+{
+    let returns = OAuthReturns.new()
+    let caught = redirect_catcher_expect(
+        mut returns,
+        origin,
+        .Loopback { path: .Some(OAUTH_CALLBACK_PATH) },
+        .Some(state_val.clone()),
+    )?
+    let .Some(c) = caught else {
+        fail .InvalidToken { msg: "redirect catcher refused loopback origin" }
+    }
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let (method, target, _head, _body) = r6_read_http_request(client)?
+    let (path, query) = r6_split_path_query(target)
+    let cb = callback_route_response(method, mut returns, origin, path, query)?
+    let blen = std.bytes.of_str(cb.body).len()
+    let reason = if cb.status == 200u16 { "OK" } else { "Bad Request" }
+    let resp = "HTTP/1.1 ${cb.status} $reason\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: ${cb.cache_control}\r\nReferrer-Policy: ${cb.referrer_policy}\r\nContent-Security-Policy: ${cb.csp}\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n${cb.body}"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    resolve_caught_redirect(returns, c, false)?
+}
+
+test "parity(roam): [radius-redirect.test.ts] [#370] returns the browser to Pi's callback on the page's origin and finishes with Radius's tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let radius_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move radius_listener)
+        let radius_port = std.sys.Net.local_port(radius_listener)?
+        let gateway = "http://127.0.0.1:$radius_port"
+
+        let pi_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move pi_listener)
+        let pi_port = std.sys.Net.local_port(pi_listener)?
+        let origin = "http://127.0.0.1:$pi_port"
+        let expected_redirect = "$origin$OAUTH_CALLBACK_PATH"
+        let oauth_state = "attempt-370"
+
+        let authorize_url = url_set_query_param("$gateway/oauth/authorize", "redirect_uri", expected_redirect)
+        authorize_url = url_set_query_param(authorize_url, "state", oauth_state)
+        let .Some(parsed_auth) = parse_url(authorize_url) else {
+            assert false
+            return
+        }
+        assert r6_query_param(parsed_auth.query, "redirect_uri") == .Some(expected_redirect.clone())
+
+        let (radius_res, pi_res, client_res) = scope {
+            let t_radius = fork {
+                let r: Option<(Vec<str>, bool)> = try r6_serve_radius_oauth(radius_listener, gateway)
+                r
+            }
+            let t_pi = fork {
+                let r: Option<Option<str>> = try r6_serve_pi_callback_once(pi_listener, origin, oauth_state)
+                r
+            }
+            let t_client = fork {
+                let r: Option<(str, str, str, u16, u16, u16)> = try {
+                    // Step 1: browser hits Radius /oauth/authorize and receives 302 to Pi's callback on origin.
+                    let (st1, head1, _body1) = r6_http_exchange(
+                        radius_port,
+                        "GET",
+                        "/oauth/authorize?${parsed_auth.query}",
+                        "",
+                        "",
+                    )?
+                    assert st1 == 302u16
+                    let loc = r6_header_value(head1, "location") ?? ""
+                    let parsed_back = parse_url(loc)
+                    assert parsed_back.is_some()
+                    let back = parsed_back ?? ParsedUrl {
+                        scheme: "",
+                        hostname: "",
+                        port: "",
+                        host: "",
+                        origin: "",
+                        pathname: "",
+                        query: "",
+                        fragment: "",
+                    }
+                    assert "${back.origin}${back.pathname}" == expected_redirect
+                    let ret_code = r6_query_param(back.query, "code") ?? ""
+                    assert !ret_code.is_empty()
+
+                    // Step 2: browser hits Pi's callback catcher route on origin.
+                    let (st2, head2, body2) = r6_http_exchange(
+                        pi_port,
+                        "GET",
+                        "${back.pathname}?${back.query}",
+                        "",
+                        "",
+                    )?
+                    assert st2 == 200u16
+                    assert body2.contains("Pi received the reply. You can close this tab")
+                    assert (r6_header_value(head2, "cache-control") ?? "") == "no-store"
+                    assert (r6_header_value(head2, "referrer-policy") ?? "") == "no-referrer"
+                    assert (r6_header_value(head2, "content-security-policy") ?? "").contains("sha256-")
+
+                    // Step 3: exchange returned code at Radius /v1/oauth/token.
+                    let form = "grant_type=authorization_code&client_id=pi-gateway&code=${encode_uri_component(ret_code)}&redirect_uri=${encode_uri_component(expected_redirect)}"
+                    let (st3, _head3, body3) = r6_http_exchange(
+                        radius_port,
+                        "POST",
+                        "/v1/oauth/token",
+                        "Content-Type: application/x-www-form-urlencoded\r\n",
+                        form,
+                    )?
+                    assert st3 == 200u16
+                    assert body3.contains("\"access_token\":\"access-1\"")
+                    assert body3.contains("\"refresh_token\":\"refresh-1\"")
+
+                    // Step 4: verify issued access token at Radius /v1/context.
+                    let (st4, _head4, body4) = r6_http_exchange(
+                        radius_port,
+                        "GET",
+                        "/v1/context",
+                        "Authorization: Bearer access-1\r\n",
+                        "",
+                    )?
+                    assert st4 == 200u16
+                    assert body4.contains("org-r6")
+
+                    // Step 5: code cannot be replayed.
+                    let (st5, _head5, body5) = r6_http_exchange(
+                        radius_port,
+                        "POST",
+                        "/v1/oauth/token",
+                        "Content-Type: application/x-www-form-urlencoded\r\n",
+                        form,
+                    )?
+                    assert st5 == 400u16
+                    assert body5.contains("invalid_grant")
+                    (ret_code, body2, body3, st3, st4, st5)
+                }
+                r
+            }
+            let jr_radius = std.tasks.Task.join(move t_radius)
+            let jr_pi = std.tasks.Task.join(move t_pi)
+            let jr_client = std.tasks.Task.join(move t_client)
+            (jr_radius?, jr_pi?, jr_client?)
+        }
+
+        let .Some((recorded_redirects, access_valid)) = radius_res else {
+            assert false
+            return
+        }
+        let .Some(caught_url) = pi_res else {
+            assert false
+            return
+        }
+        let .Some((ret_code, _cb_body, _tok_body, st3, st4, st5)) = client_res else {
+            assert false
+            return
+        }
+        assert st3 == 200u16 && st4 == 200u16 && st5 == 400u16
+        assert access_valid
+        assert recorded_redirects.len() == 1u64
+        assert recorded_redirects[0] == expected_redirect
+        assert caught_url is .Some(resolved)
+            && resolved.contains("code=$ret_code")
+            && resolved.contains("state=$oauth_state")
+    }
+}
+
+priv fn r6_serve_ws_subprotocol_upgrade(
+    listener: std.os.Fd,
+    db_path: str,
+    expected_origin: str,
+    now_ms: i64
+) -> (Option<str>, str)
+    needs { std.sys.Net, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError, AuthError }
+{
+    let db = r6_open_sqlite_db(std.path.parent(db_path) ?? "", "ws.sqlite")?
+    defer marrow.cyto_sqlite.Db.close(move db)
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let (_method, _target, head, _body) = r6_read_http_request(client)?
+    let headers = WsUpgradeHeaders {
+        host: r6_header_value(head, "host") ?? "",
+        origin: r6_header_value(head, "origin"),
+        sec_fetch_site: r6_header_value(head, "sec-fetch-site"),
+        sec_fetch_dest: r6_header_value(head, "sec-fetch-dest"),
+        authorization: r6_header_value(head, "authorization"),
+        sec_websocket_protocol: r6_header_value(head, "sec-websocket-protocol"),
+        cookie: r6_header_value(head, "cookie"),
+    }
+    let authed = authenticate_chord_ws(db, .LocalLoopback, expected_origin, headers, now_ms)?
+    let proto_hdr = match authed.selected_subprotocol {
+        .Some(p) => "Sec-WebSocket-Protocol: $p\r\n"
+        .None => ""
+    }
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${proto_hdr}\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    (authed.selected_subprotocol, authed.principal.person)
+}
+
+test "parity(roam): [links.test.ts] [#5946] open under any link subprotocol, answered the one offered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("r6ws")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "ws.sqlite")
+        let db = r6_open_sqlite_db(tmp.path(), "ws.sqlite")?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        init_sign_ins_table(db)?
+        let now_ms: i64 = 1_700_000_000_000
+        let issued = issue_sign_in(db, "test", "ada", "laptop", .Browser, "ada", "Ada", now_ms)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let origin = "http://127.0.0.1:$port"
+
+        let offered_cases: Vec<str> = ["pi-roam", "another"]
+        for offered in offered_cases {
+            let (srv_res, cli_res) = scope {
+                let t_srv = fork {
+                    let r: Option<(Option<str>, str)> = try r6_serve_ws_subprotocol_upgrade(listener, db_path, origin, now_ms)
+                    r
+                }
+                let t_cli = fork {
+                    let hdrs = "Origin: $origin\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: $offered, $TOKEN_PROTOCOL_PREFIX${issued.wire_token}\r\n"
+                    let r: Option<(u16, str, str)> = try r6_http_exchange(port, "GET", "/chord", hdrs, "")
+                    r
+                }
+                let jr_srv = std.tasks.Task.join(move t_srv)
+                let jr_cli = std.tasks.Task.join(move t_cli)
+                (jr_srv?, jr_cli?)
+            }
+            let .Some((selected, person)) = srv_res else {
+                assert false
+                return
+            }
+            let .Some((status, resp_head, _resp_body)) = cli_res else {
+                assert false
+                return
+            }
+            assert status == 101u16
+            assert person == "ada"
+            assert selected == .Some(offered.clone())
+            assert r6_header_value(resp_head, "sec-websocket-protocol") == .Some(offered.clone())
+            assert !resp_head.contains(TOKEN_PROTOCOL_PREFIX)
+            assert !resp_head.contains(issued.wire_token)
+        }
+    }
+}
