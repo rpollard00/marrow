@@ -49,6 +49,7 @@ TAUTOLOGY_PATTERNS = [
 RANGE_ID_RE = re.compile(r"#\d{3,6}\s*(?:-|\.\.|–)\s*#?\d{3,6}")
 ID_TOKEN_RE = re.compile(r"(?:#(\d{3,6})|\[(\d{3,6})\])")
 PUB_SYM_RE = re.compile(r"^\s*pub\s+(?:linear\s+)?(?:struct|enum|fn)\s+([A-Za-z_][A-Za-z0-9_.]*)")
+ANY_FN_RE = re.compile(r"^\s*(?:pub\s+|priv\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.]*)")
 TEMPDIR_PREFIX_RE = re.compile(r'TempDir\.with_prefix\(\s*"([^"]+)"\s*\)')
 DISCARD_LOCAL_RE = re.compile(r"^\s*let\s+_\s*=\s*([a-z][A-Za-z0-9_]*)\s*$")
 ASSERT_CALL_RE = re.compile(r"\b(?:assert|expect_|_assert|_err_contains)\b")
@@ -298,7 +299,51 @@ def count_non_test_refs(sym: str, defining_file: str, def_line: int) -> int:
     return hits
 
 
-def audit_diff(diff_range: str, db_path: Path, strict: bool, staged: bool = False, quiet_if_clean: bool = False) -> int:
+_ALL_BLOOD_CACHE: list[tuple[str, str, list[str]]] | None = None
+
+
+def load_all_blood_files() -> list[tuple[str, str, list[str]]]:
+    global _ALL_BLOOD_CACHE
+    if _ALL_BLOOD_CACHE is not None:
+        return _ALL_BLOOD_CACHE
+    files: list[tuple[str, str, list[str]]] = []
+    pkg_dir = REPO_ROOT / "pkg"
+    for p in pkg_dir.rglob("*.blood"):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        try:
+            txt = p.read_text(errors="replace")
+        except OSError:
+            continue
+        files.append((rel, txt, txt.splitlines()))
+    _ALL_BLOOD_CACHE = files
+    return files
+
+
+def count_all_refs(sym: str, defining_file: str, def_line: int) -> int:
+    short_sym = sym.split(".")[-1]
+    pat = re.compile(rf"\b{re.escape(short_sym)}\b")
+    hits = 0
+    for rel, txt, lines in load_all_blood_files():
+        if short_sym not in txt:
+            continue
+        for idx, ln in enumerate(lines, 1):
+            if rel == defining_file and idx == def_line:
+                continue
+            code = strip_line_comment(ln)
+            if pat.search(code):
+                hits += 1
+                break
+    return hits
+
+
+def audit_diff(
+    diff_range: str,
+    db_path: Path,
+    strict: bool,
+    staged: bool = False,
+    quiet_if_clean: bool = False,
+    require_wired: bool = False,
+) -> int:
     added, end_rev = parse_added_lines(diff_range, staged=staged)
     hard_flags: list[str] = []
     warn_flags: list[str] = []
@@ -341,14 +386,23 @@ def audit_diff(diff_range: str, db_path: Path, strict: bool, staged: bool = Fals
                 m_pub = PUB_SYM_RE.match(code)
                 if m_pub and rel_path.endswith(".blood"):
                     sym = m_pub.group(1)
-                    if "." not in sym and (not quiet_if_clean or pkg in APP_BIN_PACKAGES):
+                    if ("." not in sym or require_wired) and (not quiet_if_clean or pkg in APP_BIN_PACKAGES or require_wired):
                         refs = count_non_test_refs(sym, rel_path, lno)
                         if refs == 0:
                             msg = f"[UNWIRED-SYM] {rel_path}:{lno}: `pub {sym}` has 0 non-test callers"
-                            if pkg in APP_BIN_PACKAGES:
+                            if pkg in APP_BIN_PACKAGES or require_wired:
                                 hard_flags.append(msg)
                             else:
                                 warn_flags.append(msg)
+                m_fn = ANY_FN_RE.match(code)
+                if m_fn and rel_path.endswith(".blood"):
+                    fn_sym = m_fn.group(1)
+                    short_fn = fn_sym.split(".")[-1]
+                    if short_fn not in {"main", "new", "default", "clone", "drop"}:
+                        if count_all_refs(fn_sym, rel_path, lno) == 0:
+                            hard_flags.append(
+                                f"[DEAD-DEF] {rel_path}:{lno}: `{fn_sym}` has 0 callers anywhere (dead mutator / unused helper)"
+                            )
             else:
                 for label, pat in TAUTOLOGY_PATTERNS:
                     if pat.search(code):
@@ -434,15 +488,20 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", help="Exit 1 on hard red flags")
     ap.add_argument("--staged", action="store_true", help="Audit staged index changes (for git pre-commit)")
     ap.add_argument("--quiet-if-clean", action="store_true", help="Print nothing unless hard red flags exist")
+    ap.add_argument("--require-wired", action="store_true", help="Promote [UNWIRED-SYM] to a hard red flag")
     args = ap.parse_args()
 
     if args.preflight_checklist:
         return preflight_checklist(args.preflight_checklist, args.db)
     if args.staged:
-        return audit_diff("HEAD", args.db, args.strict, staged=True, quiet_if_clean=args.quiet_if_clean)
+        return audit_diff(
+            "HEAD", args.db, args.strict, staged=True, quiet_if_clean=args.quiet_if_clean, require_wired=args.require_wired
+        )
     if not args.diff_range:
         ap.error("provide either <diff_range>, --staged, or --preflight-checklist <path>")
-    return audit_diff(args.diff_range, args.db, args.strict, staged=False, quiet_if_clean=args.quiet_if_clean)
+    return audit_diff(
+        args.diff_range, args.db, args.strict, staged=False, quiet_if_clean=args.quiet_if_clean, require_wired=args.require_wired
+    )
 
 
 if __name__ == "__main__":
