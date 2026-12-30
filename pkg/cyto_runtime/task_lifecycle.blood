@@ -829,3 +829,88 @@ pub fn TaskWaitState.can_start_after_reservation(ws: TaskWaitState) -> bool {
 pub fn TaskWaitState.can_write_fault(ws: TaskWaitState) -> bool {
     !ws.admission_sealed && !ws.harness_closed && !ws.session_failed
 }
+
+/// Persists `task` to SQLite WAL via `harness.session.coord.commit_one`, then executes
+/// publication-at-adoption strictly in order:
+/// 1. Commit durable record to SQLite (leaving adoption complete before host listeners run).
+/// 2. Fire `on_host_listener(task_id, false)` for listeners registered at adoption time.
+/// 3. Update `TaskWaitState` terminal count / abort signal / idle wait resolution.
+/// 4. Fire `on_wait_resolved(task_id, false)` strictly AFTER host listeners saw the commit.
+/// 5. Drain any host-listener follow-up SQLite commits BEFORE reconcile commits (`#23309`-`#23317`).
+pub fn DurableHarness.commit_task_and_publish(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task: marrow.cyto_core.TaskRecord,
+    now_ms: i64,
+    on_host_listener: (marrow.cyto_core.TaskId, bool) -> Option<marrow.cyto_core.CommitPlan>,
+    on_wait_resolved: (marrow.cyto_core.TaskId, bool) -> (),
+    reconcile_plan: Option<marrow.cyto_core.CommitPlan>
+) -> Result<marrow.cyto_core.TaskRecord, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if ws.session_failed {
+        let cause = ws.session_failure_cause.clone() ?? "session failed"
+        return .Err(.SessionFailed { cause })
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let is_terminal = task.state.is_terminal()
+    let is_abort_mark = task.abort_requested && !is_terminal
+    let had_listeners = ws.host_listener_count > 0u64
+    let is_new = snap.tasks.lookup(task.id) is .None
+    if is_new {
+        ws.record_task_created(task.id.raw, task.background)
+        if harness.telemetry.enabled {
+            harness.telemetry.record_updown("pi.durable.tasks.active", 1, [("task.id", "${task.id.raw}")])
+        }
+    }
+    let task_c = task.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task_c.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+        if is_new && harness.telemetry.enabled {
+            harness.telemetry.record_updown("pi.durable.tasks.active", -1, [("task.id", "${task.id.raw}")])
+        }
+        let msg = "$e"
+        ws.fail_session(msg.clone())
+        return .Err(.Runtime { err: e })
+    }
+    let host_followup: Option<marrow.cyto_core.CommitPlan> = .None
+    if had_listeners {
+        ws.order_log.push("host adopting=false")
+        host_followup = on_host_listener(task.id, false)
+    }
+    if is_abort_mark {
+        ws.order_log.push("abort adopting=false:${task.id.raw}")
+    }
+    if is_terminal {
+        ws.record_task_terminal(task.id.raw)
+        if harness.telemetry.enabled {
+            harness.telemetry.record_updown("pi.durable.tasks.active", -1, [("task.id", "${task.id.raw}")])
+        }
+        ws.order_log.push("wait")
+        on_wait_resolved(task.id, false)
+    }
+    if host_followup is .Some(hplan) {
+        ws.order_log.push("commit:host")
+        if (try harness.session.coord.commit_one(hplan, now_ms)) is .Err(e) {
+            let msg = "$e"
+            ws.fail_session(msg)
+            return .Err(.Runtime { err: e })
+        }
+    }
+    if reconcile_plan is .Some(rplan) {
+        ws.order_log.push("commit:reconcile")
+        if (try harness.session.coord.commit_one(rplan, now_ms)) is .Err(e) {
+            let msg = "$e"
+            ws.fail_session(msg)
+            return .Err(.Runtime { err: e })
+        }
+    }
+    .Ok(task.clone())
+}

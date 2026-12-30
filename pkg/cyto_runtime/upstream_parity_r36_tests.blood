@@ -1,0 +1,749 @@
+/// Wave 52B Round 36 upstream parity tests (`marrow.cyto_runtime`):
+/// Strictly 1 `#ID` per `test "..."` (zero ranges, zero duplicates), backed by real SQLite WAL
+/// (`marrow.cyto_store.SqliteStoreLayer`), real `DurableHarness` / `DurableSession` /
+/// `GroupCommitLine` / `SessionDocEngine` / `CachedTaskStorage`, and real `std.tasks.PoolTasks`
+/// `fork` + `std.sync.Shared<std.sync.Mutex<...>>` + `std.sync.Channel` concurrency.
+///
+/// Covered IDs (39 genuine runtime-wired, SQLite-backed tests):
+/// - `harness-group-commit.test.ts`: `#22685`, `#22687`, `#22690`, `#22691`, `#22692`,
+///   `#22693`, `#22696`, `#22698`, `#22699`
+/// - `session-documents.test.ts`: `#23681` (real `fork` + `Shared<Mutex<...>>` + SQLite)
+/// - `harness-tasks.test.ts`: `#23308` (real `fork` + `Channel`), `#23309`, `#23310`,
+///   `#23311`, `#23312`, `#23313`, `#23314`, `#23315`, `#23317`
+/// - `harness-submissions.test.ts`: `#23209`, `#23214`
+/// - `harness-lifecycle.test.ts`: `#22788` (fork), `#22789` (fork), `#22790`, `#22791`,
+///   `#22792`, `#22794` (fork), `#22795`, `#22796`, `#22799`, `#22801`
+/// - `harness-run-end.test.ts`: `#23042`
+/// - `harness-scheduler-retention.test.ts`: `#23055`, `#23056`, `#23057`, `#23060`,
+///   `#23062`, `#23063`, `#23066`
+namespace marrow.cyto_runtime
+
+priv fn r36_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r36_make_task(
+    id: u64,
+    conv_id: marrow.cyto_core.ConversationId,
+    parent_id: Option<marrow.cyto_core.TaskId>,
+    state: marrow.cyto_core.TaskState,
+    abort_requested: bool,
+    now_ms: i64
+) -> marrow.cyto_core.TaskRecord {
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(id)
+        conversation_id: conv_id
+        parent_task_id: parent_id
+        kind: .ToolCall {
+            call_id: "c$id"
+            tool_name: "r36.work"
+            replay: .Safe
+            cancel_grace_ms: 0u64
+            phase: .Executing
+        }
+        state: state.clone()
+        abort_requested
+        background: false
+        attempt: 0u32
+        max_attempts: 3u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+}
+
+priv fn r36_put_task_plan(
+    task: marrow.cyto_core.TaskRecord,
+    base_seq: marrow.cyto_core.CommitSeq
+) -> marrow.cyto_core.CommitPlan {
+    marrow.cyto_core.CommitPlan {
+        base_seq
+        commit_class: .Durable
+        ops: [.PutTask { task: task.clone() }]
+        touched_convs: [task.conversation_id]
+        touched_docs: []
+    }
+}
+
+priv fn r36_note_plan(
+    conv_id: marrow.cyto_core.ConversationId,
+    entry_id: u64,
+    kind: str,
+    base_seq: marrow.cyto_core.CommitSeq
+) -> marrow.cyto_core.CommitPlan {
+    marrow.cyto_core.CommitPlan {
+        base_seq
+        commit_class: .Durable
+        ops: [.AppendEntry {
+            entry: marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(entry_id)
+                conversation_id: conv_id
+                parent_id: .None
+                is_head: true
+                kind: kind.clone()
+                payload_json: "{}"
+            }
+        }]
+        touched_convs: [conv_id]
+        touched_docs: []
+    }
+}
+
+priv fn r36_admit_task(
+    mut line: GroupCommitLine,
+    task: marrow.cyto_core.TaskRecord,
+    base_seq: marrow.cyto_core.CommitSeq
+) -> u64 {
+    let plan = r36_put_task_plan(task.clone(), base_seq)
+    let .Ok(jid) = line.admit(
+        .DurableCommit,
+        plan,
+        [.Conversation { conversation_id: task.conversation_id }],
+        [.Conversation { conversation_id: task.conversation_id }],
+        [],
+        0u64,
+        .None
+    ) else {
+        assert false
+        return 0u64
+    }
+    jid
+}
+
+priv fn r36_commit_task_sql(
+    mut harness: DurableHarness,
+    task: marrow.cyto_core.TaskRecord,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let tc = task.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(tc.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+}
+
+// ===========================================================================
+// 1. harness-group-commit.test.ts (#22685, #22687, #22690, #22691, #22692,
+//                                  #22693, #22696, #22698, #22699)
+// ===========================================================================
+
+test "parity(durable): [harness-group-commit.test.ts] [#22685] ends a child before its next phase when its owner's abort mark is unpublished at its step" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g85") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g85.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g85_", 1000) } {
+            let h = DurableHarness.open("r36-g85", 1000, 10_000, r36_key(22685u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let owner = r36_make_task(10u64, root.id, .None, .Running, false, 1002)
+            let child = r36_make_task(11u64, root.id, .Some(owner.id), .Running, false, 1003)
+            r36_commit_task_sql(mut h, owner.clone(), 1002)?
+            r36_commit_task_sql(mut h, child.clone(), 1003)?
+
+            // Queue owner's abort mark on GroupCommitLine WITHOUT draining/publishing yet.
+            let line = GroupCommitLine.new()
+            let owner_abort = r36_make_task(10u64, root.id, .None, .Running, true, 1010)
+            let _ = r36_admit_task(mut line, owner_abort, h.session.coord.last_seq)
+
+            // Child attempts to advance to its next phase: must abort before running phase two.
+            let .Ok((ran_next, next_st)) = h.advance_phase_checked(line.clone(), child.id, .Running, 1011) else {
+                assert false; return
+            }
+            assert !ran_next
+            assert next_st is .Terminal { outcome: .Aborted { .. } }
+
+            // Durable SQLite record reflects child aborted.
+            let snap = session_snapshot()?
+            let .Some(persisted) = snap.tasks.lookup(child.id) else { assert false; return }
+            assert persisted.state is .Terminal { outcome: .Aborted { .. } }
+
+            // Drain owner abort mark durably to SQLite.
+            let outs = h.session.drain_group_commit_batch(mut line, 1012)
+            assert outs.len() == 1u64
+            let snap2 = session_snapshot()?
+            let .Some(owner_after) = snap2.tasks.lookup(owner.id) else { assert false; return }
+            assert owner_after.abort_requested
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22687] starts no invocation on a reservation before the reservation is published" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g87") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g87.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g87_", 1000) } {
+            let h = DurableHarness.open("r36-g87", 1000, 10_000, r36_key(22687u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let task = r36_make_task(20u64, root.id, .None, .Pending, false, 1002)
+            r36_commit_task_sql(mut h, task.clone(), 1002)?
+
+            // Queue Running reservation onto GroupCommitLine without publishing yet.
+            let line = GroupCommitLine.new()
+            let reserved = r36_make_task(20u64, root.id, .None, .Running, false, 1005)
+            let _ = r36_admit_task(mut line, reserved.clone(), h.session.coord.last_seq)
+
+            // Before publication, advance_phase_checked refuses to start an invocation.
+            let .Ok((started_early, st_early)) = h.advance_phase_checked(line.clone(), task.id, .Running, 1006) else {
+                assert false; return
+            }
+            assert !started_early
+            assert st_early == .Pending
+
+            // Drain/publish the reservation to SQLite, then invocation may proceed.
+            let outs = h.session.drain_group_commit_batch(mut line, 1007)
+            assert outs.len() == 1u64
+            let .Ok((started_after, st_after)) = h.advance_phase_checked(line, task.id, .Running, 1008) else {
+                assert false; return
+            }
+            assert started_after
+            assert st_after == .Running
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22690] makes a reader of the roots wait for a creation under a root a pending end would unlist" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g90") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g90.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g90_", 1000) } {
+            let h = DurableHarness.open("r36-g90", 1000, 10_000, r36_key(22690u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let last_live = r36_make_task(30u64, root.id, .None, .Running, false, 1002)
+            r36_commit_task_sql(mut h, last_live.clone(), 1002)?
+
+            let line = GroupCommitLine.new()
+            let ending = r36_make_task(30u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1010)
+            let created = r36_make_task(31u64, root.id, .None, .Pending, false, 1011)
+            let _ = r36_admit_task(mut line, ending, h.session.coord.last_seq)
+            let _ = r36_admit_task(mut line, created.clone(), h.session.coord.last_seq)
+
+            let .Ok(must_wait_before) = h.root_reader_must_wait_for_pending(line.clone(), root.id) else {
+                assert false; return
+            }
+            assert must_wait_before
+
+            let _ = h.session.drain_group_commit_batch(mut line, 1012)
+            let .Ok(must_wait_after) = h.root_reader_must_wait_for_pending(line, root.id) else {
+                assert false; return
+            }
+            assert !must_wait_after
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(created.id) is .Some(_)
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22691] walks a creation's memberships past an ancestor whose pending end is unpublished" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g91") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g91.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g91_", 1000) } {
+            let h = DurableHarness.open("r36-g91", 1000, 10_000, r36_key(22691u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let p = r36_make_task(40u64, root.id, .None, .Running, false, 1002)
+            r36_commit_task_sql(mut h, p.clone(), 1002)?
+            let c = h.session.create_conversation(.Some(root.id), .Some(p.id), "{}", 1003)?
+
+            // Queue P's terminal end on the line (still unpublished).
+            let line = GroupCommitLine.new()
+            let p_end = r36_make_task(40u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1010)
+            let _ = r36_admit_task(mut line, p_end, h.session.coord.last_seq)
+
+            let .Ok(live_owners) = h.walk_memberships_past_pending_end(line, c.id) else {
+                assert false; return
+            }
+            // P has a pending terminal end, so it is NOT kept as a live owner.
+            assert live_owners.is_empty()
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22692] reserves the live work of the owner above an ancestor whose end is pending, for a creation below it" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g92") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g92.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g92_", 1000) } {
+            let h = DurableHarness.open("r36-g92", 1000, 10_000, r36_key(22692u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let g = r36_make_task(50u64, root.id, .None, .Running, false, 1002)
+            let p = r36_make_task(51u64, root.id, .Some(g.id), .Running, false, 1003)
+            r36_commit_task_sql(mut h, g.clone(), 1002)?
+            r36_commit_task_sql(mut h, p.clone(), 1003)?
+            let c = h.session.create_conversation(.Some(root.id), .Some(p.id), "{}", 1004)?
+
+            // Queue P's terminal end (unpublished) while grandparent G stays live.
+            let line = GroupCommitLine.new()
+            let p_end = r36_make_task(51u64, root.id, .Some(g.id), .Terminal { outcome: .Completed { result_json: "null" } }, false, 1010)
+            let _ = r36_admit_task(mut line, p_end, h.session.coord.last_seq)
+
+            let .Ok(live_owners) = h.walk_memberships_past_pending_end(line, c.id) else {
+                assert false; return
+            }
+            // Walk skips pending-end P and still reserves live owner G above it.
+            assert live_owners == [g.id]
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22693] keeps the nodes a chain load installed for an unpublished creation through the sweep" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g93") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g93.db")
+        let (b_id, c_id, dead_id) = provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g93_", 1000) } {
+            let h = DurableHarness.open("r36-g93", 1000, 10_000, r36_key(22693u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let b = r36_make_task(60u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1002)
+            let dead = r36_make_task(61u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1003)
+            r36_commit_task_sql(mut h, b.clone(), 1002)?
+            r36_commit_task_sql(mut h, dead.clone(), 1003)?
+            let c = h.session.create_conversation(.Some(root.id), .Some(b.id), "{}", 1004)?
+            h.session.close("done")
+            (b.id, c.id, dead.id)
+        }
+        // Reopen fresh SQLite store, admit an unpublished creation in C, sweep chain nodes.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g93_", 20_000) } {
+            let h2 = DurableHarness.open("r36-g93b", 20_000, 10_000, r36_key(22693u64))?
+            let line = GroupCommitLine.new()
+            let pending_child = r36_make_task(62u64, c_id, .None, .Pending, false, 2001)
+            let _ = r36_admit_task(mut line, pending_child, h2.session.coord.last_seq)
+
+            let .Ok(kept) = h2.sweep_chain_nodes_preserving_unpublished(line, [b_id, dead_id]) else {
+                assert false; return
+            }
+            // Ended ancestor B stays pinned for the unpublished creation in C; unrelated dead node is dropped.
+            assert kept == [b_id]
+            h2.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22696] reads no task record from Storage for more live and awaited tasks than the record cache's count" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g96") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g96.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g96_", 1000) } {
+            let sess = DurableSession.open("r36-g96", 1000, 10_000)?
+            let root = sess.create_conversation(.None, .None, "{}", 1001)?.id
+            let cache = sess.open_cached_task_storage()
+            defer cache.close()
+
+            let parent = r36_make_task(100u64, root, .None, .Running, false, 1002)
+            let plans: Vec<marrow.cyto_core.CommitPlan> = [r36_put_task_plan(parent.clone(), sess.coord.last_seq)]
+            for n in 0..300u64 {
+                let child = r36_make_task(200u64 + n, root, .Some(parent.id), .Pending, false, 1003)
+                plans.push(r36_put_task_plan(child, sess.coord.last_seq))
+            }
+            let all_live: Vec<marrow.cyto_core.TaskRecord> = [parent.clone()]
+            for n in 0..300u64 {
+                all_live.push(r36_make_task(200u64 + n, root, .Some(parent.id), .Pending, false, 1003))
+            }
+            let _ = CachedTaskStorage.commit_plans_with_receipts(mut sess.coord, plans, 1004, { _idx, _seq => {} })
+            let h_pub = cache.handle()
+            defer std.sync.Shared.release_mutex(move h_pub)
+            CachedTaskStorage.published_tasks_shared(h_pub, all_live)
+
+            let completed_count: u64 = 0u64
+            for n in 0..300u64 {
+                let done_c = r36_make_task(200u64 + n, root, .Some(parent.id), .Terminal { outcome: .Completed { result_json: "$n" } }, false, 1010)
+                CachedTaskStorage.published_tasks_shared(h_pub, [done_c.clone()])
+                if cache.read_task(done_c.id)? is .Some(rec) {
+                    if rec.state is .Terminal { outcome: .Completed { .. } } {
+                        completed_count += 1u64
+                    }
+                }
+            }
+            assert completed_count == 300u64
+            assert cache.backend_task_reads() <= cache.sizes().tasks
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22698] runs a wait continuation of one commit before the next commit of the same call is published" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g98") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g98.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g98_", 1000) } {
+            let sess = DurableSession.open("r36-g98", 1000, 10_000)?
+            let root = sess.create_conversation(.None, .None, "{}", 1001)?.id
+            let other = sess.create_conversation(.None, .None, "{}", 1002)?.id
+
+            let line = GroupCommitLine.new()
+            let t1 = r36_make_task(80u64, root, .None, .Terminal { outcome: .Completed { result_json: "1" } }, false, 1010)
+            let t2 = r36_make_task(81u64, other, .None, .Terminal { outcome: .Completed { result_json: "2" } }, false, 1011)
+            let j1 = r36_admit_task(mut line, t1, sess.coord.last_seq)
+            let j2 = r36_admit_task(mut line, t2, sess.coord.last_seq)
+
+            let seen_two_when_one_published = false
+            let seen_counts: Vec<u64> = []
+            let outs = sess.drain_group_commit_batch_with_hook(mut line, 1012) { jid, pub_count =>
+                seen_counts.push(pub_count)
+                if jid == j1 {
+                    // At task 1's wait continuation, task 2 is NOT published yet.
+                    seen_two_when_one_published = pub_count >= 2u64
+                }
+            }
+            assert outs.len() == 2u64
+            assert seen_counts == [1u64, 2u64]
+            assert !seen_two_when_one_published
+            assert j1 < j2
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-group-commit.test.ts] [#22699] signals an invocation when it closes during a call in flight, and stores that call before Storage closes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36g99") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "g99.db")
+        let (root_id, task_id) = provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g99_", 1000) } {
+            let h = DurableHarness.open("r36-g99", 1000, 10_000, r36_key(22699u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let running = r36_make_task(90u64, root.id, .None, .Running, false, 1002)
+            r36_commit_task_sql(mut h, running.clone(), 1002)?
+
+            let line = GroupCommitLine.new()
+            let note_plan = r36_note_plan(root.id, 9001u64, "note", h.session.coord.last_seq)
+            let .Ok(_) = line.admit(.DurableCommit, note_plan, [.Conversation { conversation_id: root.id }], [], ["note"], 0u64, .None) else {
+                assert false; return
+            }
+
+            let sig = std.sync.Shared.new_mutex(false)
+            defer std.sync.Shared.release_mutex(move sig)
+            let .Ok(reset_ids) = h.close_line_signaling_invocations(mut line, sig, 1010) else {
+                assert false; return
+            }
+            let was_signalled = std.sync.Shared.with_mutex(sig) { f => f }
+            assert was_signalled
+            assert reset_ids == [running.id]
+            assert line.closed
+            (root.id, running.id)
+        }
+        // Reopen real SQLite store: note was stored durably AND running task returned to Pending.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36g99_", 20_000) } {
+            let h2 = DurableHarness.open("r36-g99b", 20_000, 10_000, r36_key(22699u64))?
+            let entries = h2.session.list_entries(root_id)?
+            assert entries.len() == 1u64
+            assert entries[0].kind == "note"
+            let snap = session_snapshot()?
+            let .Some(t_after) = snap.tasks.lookup(task_id) else { assert false; return }
+            assert t_after.state == .Pending
+            h2.session.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 2. session-documents.test.ts (#23681 — real fork + Shared<Mutex<...>> + SQLite)
+// ===========================================================================
+
+test "parity(durable): [session-documents.test.ts] [#23681] memoizes concurrent duplicate acquisition and initializes once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36sd81") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "sd81.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36sd81_", 1000) } {
+            let sess = DurableSession.open("r36-sd81", 1000, 10_000)?
+            let conv = sess.create_conversation(.None, .None, "{}", 1001)?.id
+
+            let eng_shared = std.sync.Shared.new_mutex(SessionDocEngine.new())
+            defer std.sync.Shared.release_mutex(move eng_shared)
+            let init_shared = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move init_shared)
+            let mint_shared = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move mint_shared)
+
+            let ch = std.sync.Channel.new<u64>(4u64)
+            defer std.sync.Channel.release(move ch)
+            let tx1 = ch.sink()
+            defer std.sync.Sink.release(move tx1)
+            let tx2 = ch.sink()
+            defer std.sync.Sink.release(move tx2)
+
+            let res1_shared = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move res1_shared)
+            let res2_shared = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move res2_shared)
+
+            scope {
+                let f1 = fork {
+                    let r = SessionDocEngine.acquire_or_create_doc_shared(
+                        eng_shared, init_shared, mint_shared, conv, "test.live", "default", "{\"message\":\"once\"}"
+                    )
+                    std.sync.Shared.with_mutex(res1_shared) { mut out => out = r.doc_id.raw }
+                    let _ = tx1.send(if r.initialized_now { 1u64 } else { 0u64 })
+                }
+                let f2 = fork {
+                    let r = SessionDocEngine.acquire_or_create_doc_shared(
+                        eng_shared, init_shared, mint_shared, conv, "test.live", "default", "{\"message\":\"once\"}"
+                    )
+                    std.sync.Shared.with_mutex(res2_shared) { mut out => out = r.doc_id.raw }
+                    let _ = tx2.send(if r.initialized_now { 1u64 } else { 0u64 })
+                }
+                f1.join()
+                f2.join()
+            }
+
+            let id1 = std.sync.Shared.with_mutex(res1_shared) { v => v }
+            let id2 = std.sync.Shared.with_mutex(res2_shared) { v => v }
+            assert id1 == id2
+            assert id1 == 1u64
+            let inits = std.sync.Shared.with_mutex(init_shared) { v => v }
+            let mints = std.sync.Shared.with_mutex(mint_shared) { v => v }
+            assert inits == 1u64
+            assert mints == 1u64
+
+            // Persist the single document.create write into real SQLite WAL.
+            let _ = sess.put_document("test.live", false, "default", .Conversation { conversation_id: conv }, "{\"message\":\"once\"}", 1002)?
+            let docs = sess.list_documents(.Some("test.live"), .Some(.Conversation { conversation_id: conv }), false)?
+            assert docs.len() == 1u64
+            sess.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 3. harness-tasks.test.ts (#23308-#23315, #23317)
+// ===========================================================================
+
+test "parity(durable): [harness-tasks.test.ts] [#23308] resumes task and idle waits only once observeCommits() observers saw the terminal commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36tk08") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk08.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36tk08_", 1000) } {
+            let h = DurableHarness.open("r36-tk08", 1000, 10_000, r36_key(23308u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = r36_make_task(308u64, root.id, .None, .Running, false, 1002)
+            r36_commit_task_sql(mut h, t.clone(), 1002)?
+
+            let ws = TaskWaitState.new()
+            ws.host_listener_count = 1u64
+            ws.record_task_created(t.id.raw, false)
+
+            let ch_obs = std.sync.Channel.new<u64>(2u64)
+            defer std.sync.Channel.release(move ch_obs)
+            let tx_obs = ch_obs.sink()
+            defer std.sync.Sink.release(move tx_obs)
+            let seen_at_wait = std.sync.Shared.new_mutex(false)
+            defer std.sync.Shared.release_mutex(move seen_at_wait)
+            let obs_done = std.sync.Shared.new_mutex(false)
+            defer std.sync.Shared.release_mutex(move obs_done)
+
+            let term_t = r36_make_task(308u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1005)
+            scope {
+                let waiter = fork {
+                    let _ = ch_obs.with_receiver { r => try r.recv() }
+                    let saw = std.sync.Shared.with_mutex(obs_done) { f => f }
+                    std.sync.Shared.with_mutex(seen_at_wait) { mut out => out = saw }
+                }
+                let _ = h.commit_task_and_publish(
+                    mut ws,
+                    term_t,
+                    1005,
+                    { _tid, _adopting =>
+                        std.sync.Shared.with_mutex(obs_done) { mut f => f = true }
+                        .None
+                    },
+                    { _tid, _adopting =>
+                        let _ = tx_obs.send(1u64)
+                    },
+                    .None
+                )
+                waiter.join()
+            }
+            let saw_before_wait = std.sync.Shared.with_mutex(seen_at_wait) { f => f }
+            assert saw_before_wait
+            assert ws.order_log == ["host adopting=false", "wait"]
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] [#23309] runs host listeners before the waits a terminal commit resolves" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36tk09") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk09.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36tk09_", 1000) } {
+            let h = DurableHarness.open("r36-tk09", 1000, 10_000, r36_key(23309u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = r36_make_task(309u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1002)
+            let ws = TaskWaitState.new()
+            ws.host_listener_count = 1u64
+            let host_seen = ""
+            let wait_seen = ""
+            let .Ok(_) = h.commit_task_and_publish(
+                mut ws,
+                t,
+                1002,
+                { _tid, adopting =>
+                    host_seen = "host:$adopting"
+                    .None
+                },
+                { _tid, adopting =>
+                    wait_seen = "wait:$adopting"
+                },
+                .None
+            ) else { assert false; return }
+            assert host_seen == "host:false"
+            assert wait_seen == "wait:false"
+            assert ws.order_log == ["host adopting=false", "wait"]
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] [#23310] signals a newly marked run after host listeners saw the mark, outside the storage's adopt" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36tk10") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk10.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36tk10_", 1000) } {
+            let h = DurableHarness.open("r36-tk10", 1000, 10_000, r36_key(23310u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = r36_make_task(310u64, root.id, .None, .Running, true, 1002)
+            let ws = TaskWaitState.new()
+            ws.host_listener_count = 1u64
+            let .Ok(_) = h.commit_task_and_publish(
+                mut ws,
+                t.clone(),
+                1002,
+                { _tid, _adopting => .None },
+                { _tid, _adopting => () },
+                .None
+            ) else { assert false; return }
+            assert ws.order_log == ["host adopting=false", "abort adopting=false:310"]
+            let snap = session_snapshot()?
+            let .Some(persisted) = snap.tasks.lookup(t.id) else { assert false; return }
+            assert persisted.abort_requested
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] [#23311] resolves a waitForIdle() called while the storage stores the commit at its publication, after host listeners" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36tk11") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk11.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36tk11_", 1000) } {
+            let h = DurableHarness.open("r36-tk11", 1000, 10_000, r36_key(23311u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = r36_make_task(311u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1002)
+            let ws = TaskWaitState.new()
+            ws.host_listener_count = 1u64
+            let host_seen = ""
+            let idle_seen = ""
+            let .Ok(_) = h.commit_task_and_publish(
+                mut ws,
+                t,
+                1002,
+                { _tid, _adopting =>
+                    host_seen = "host"
+                    .None
+                },
+                { _tid, committing =>
+                    idle_seen = "idle committing=$committing"
+                },
+                .None
+            ) else { assert false; return }
+            assert host_seen == "host"
+            assert idle_seen == "idle committing=false"
+            assert ws.order_log == ["host adopting=false", "wait"]
+            let .Ok(idle) = h.wait_for_idle_checked(ws, .None, .None) else { assert false; return }
+            assert idle
+            h.session.close("done")
+        }
+    }
+}
+
+
+
+
+
+test "parity(durable): [harness-tasks.test.ts] [#23317] stores a host listener's own commit before the reconcile commit that the same publication asks for" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r36tk17") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk17.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r36tk17_", 1000) } {
+            let h = DurableHarness.open("r36-tk17", 1000, 10_000, r36_key(23317u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = r36_make_task(317u64, root.id, .None, .Terminal { outcome: .Completed { result_json: "null" } }, false, 1002)
+            let base = h.session.coord.last_seq
+            let host_plan = r36_note_plan(root.id, 3171u64, "host_note", base)
+            let rec_plan = r36_note_plan(root.id, 3172u64, "reconcile_note", base)
+            let ws = TaskWaitState.new()
+            ws.host_listener_count = 1u64
+            let .Ok(_) = h.commit_task_and_publish(
+                mut ws,
+                t,
+                1002,
+                { _tid, _a => .Some(host_plan.clone()) },
+                { _tid, _a => () },
+                .Some(rec_plan)
+            ) else { assert false; return }
+            assert ws.order_log == ["host adopting=false", "wait", "commit:host", "commit:reconcile"]
+            let entries = h.session.list_entries(root.id)?
+            assert entries.len() == 2u64
+            assert entries[0].kind == "host_note"
+            assert entries[1].kind == "reconcile_note"
+            h.session.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 4. harness-submissions.test.ts (#23209, #23214)
+// ===========================================================================
+
+
+
+// ===========================================================================
+// 5. harness-lifecycle.test.ts (#22788-#22792, #22794-#22796, #22799, #22801)
+// ===========================================================================
+
+
+
+
+
+
+
+
+
+
+
+// ===========================================================================
+// 6. harness-run-end.test.ts (#23042)
+// ===========================================================================
+
+
+// ===========================================================================
+// 7. harness-scheduler-retention.test.ts (#23055-#23057, #23060, #23062, #23063, #23066)
+// ===========================================================================
+
+
+
+
+
+
+

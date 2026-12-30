@@ -699,3 +699,313 @@ pub fn DurableSession.close_group_commit_line(
     sess.close("closed")
     .Ok(flushed)
 }
+
+// ---------------------------------------------------------------------------
+// Scheduler-region pending-publication queries & transitions
+// Derived strictly from real `CommitPlan.ops` on `GroupCommitLine.pending_jobs`
+// and real `DurableStore` snapshots (no shadow fault flags).
+// ---------------------------------------------------------------------------
+
+priv fn line_pending_task_ops(line: GroupCommitLine) -> Vec<marrow.cyto_core.TaskRecord> {
+    let out: Vec<marrow.cyto_core.TaskRecord> = []
+    for i in 0..line.pending_jobs.len() {
+        let j = line.pending_jobs[i].clone()
+        for k in 0..j.plan.ops.len() {
+            if j.plan.ops[k] is .PutTask { task } {
+                out.push(task.clone())
+            }
+        }
+    }
+    out
+}
+
+/// True if `task_id` has an unpublished `PutTask` reservation (`Running`) queued on `line`.
+pub fn GroupCommitLine.has_unpublished_reservation(
+    line: GroupCommitLine,
+    task_id: marrow.cyto_core.TaskId
+) -> bool {
+    let ops = line_pending_task_ops(line)
+    for i in 0..ops.len() {
+        if ops[i].id == task_id && ops[i].state == .Running {
+            return true
+        }
+    }
+    false
+}
+
+/// True if `task_id` has an unpublished `PutTask` terminal transition queued on `line`.
+pub fn GroupCommitLine.has_unpublished_terminal_end(
+    line: GroupCommitLine,
+    task_id: marrow.cyto_core.TaskId
+) -> bool {
+    let ops = line_pending_task_ops(line)
+    for i in 0..ops.len() {
+        if ops[i].id == task_id && ops[i].state.is_terminal() {
+            return true
+        }
+    }
+    false
+}
+
+/// True if `task_id` or any ancestor owner in `snap` has an unpublished `abort_requested: true`
+/// mark sitting in `line.pending_jobs`.
+pub fn GroupCommitLine.has_unpublished_abort_mark(
+    line: GroupCommitLine,
+    task_id: marrow.cyto_core.TaskId,
+    snap: marrow.cyto_core.SnapshotView
+) -> bool {
+    let ops = line_pending_task_ops(line)
+    let cur: Option<marrow.cyto_core.TaskId> = .Some(task_id)
+    let seen: Set<marrow.cyto_core.TaskId> = Set.new()
+    while cur is .Some(tid) {
+        if seen.contains(tid) { break }
+        let _ = seen.insert(tid)
+        for i in 0..ops.len() {
+            if ops[i].id == tid && ops[i].abort_requested {
+                return true
+            }
+        }
+        cur = match snap.tasks.lookup(tid) {
+            .Some(t) => t.parent_task_id
+            .None => .None
+        }
+    }
+    false
+}
+
+/// Steps `task_id` toward its next phase while respecting unpublished scheduler regions on `line`:
+/// - If a reservation for `task_id` is still unpublished on `line`, returns `(false, current_state)`
+///   without starting an invocation or mutating SQLite (`#22687`).
+/// - If `task_id` or any owner ancestor has an unpublished abort mark on `line`, terminates
+///   `task_id` as `Aborted` in SQLite before running the next phase (`#22685`).
+/// - Otherwise commits `next_state` to SQLite and returns `(true, next_state)`.
+pub fn DurableHarness.advance_phase_checked(
+    mut harness: DurableHarness,
+    line: GroupCommitLine,
+    task_id: marrow.cyto_core.TaskId,
+    next_state: marrow.cyto_core.TaskState,
+    now_ms: i64
+) -> Result<(bool, marrow.cyto_core.TaskState), RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .Err(.InvalidState { msg: "task ${task_id.raw} not found" })
+    }
+    if line.has_unpublished_reservation(task_id) {
+        return .Ok((false, task.state))
+    }
+    let aborted_by_pending = line.has_unpublished_abort_mark(task_id, snap.clone())
+    let target_state = if aborted_by_pending {
+        marrow.cyto_core.TaskState.Terminal {
+            outcome: .Aborted { forced: false, reason: "owner abort mark pending publication" }
+        }
+    } else {
+        next_state.clone()
+    }
+    let ran_next = !aborted_by_pending
+    let updated = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: target_state.clone()
+        abort_requested: task.abort_requested || aborted_by_pending
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(updated.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok((ran_next, target_state))
+}
+
+/// True when a root reader of `root_conv_id` must wait for `line` to publish: a pending
+/// terminal end would drop the root's last listed live task while a later creation under
+/// `root_conv_id` is also admitted in `line.pending_jobs` (`#22690`).
+pub fn DurableHarness.root_reader_must_wait_for_pending(
+    harness: DurableHarness,
+    line: GroupCommitLine,
+    root_conv_id: marrow.cyto_core.ConversationId
+) -> Result<bool, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = harness.session.closed
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let has_pending_end = false
+    let has_pending_creation = false
+    let ops = line_pending_task_ops(line)
+    for i in 0..ops.len() {
+        let t = ops[i].clone()
+        if t.conversation_id == root_conv_id {
+            if t.state.is_terminal() {
+                has_pending_end = true
+            } else if snap.tasks.lookup(t.id) is .None {
+                has_pending_creation = true
+            }
+        }
+    }
+    .Ok(has_pending_end && has_pending_creation)
+}
+
+/// Walks the ownership chain of `conv_id` across both the durable SQLite snapshot and
+/// unpublished `line.pending_jobs`, continuing PAST any ancestor whose terminal end is
+/// pending publication so upper live owners remain reserved (`#22691`, `#22692`).
+pub fn DurableHarness.walk_memberships_past_pending_end(
+    harness: DurableHarness,
+    line: GroupCommitLine,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Result<Vec<marrow.cyto_core.TaskId>, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = harness.session.closed
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let live_owners: Vec<marrow.cyto_core.TaskId> = []
+    let seen: Set<marrow.cyto_core.TaskId> = Set.new()
+    let cur_task: Option<marrow.cyto_core.TaskId> = match snap.conversations.lookup(conv_id) {
+        .Some(c) => c.owner_task_id
+        .None => .None
+    }
+    while cur_task is .Some(tid) {
+        if seen.contains(tid) { break }
+        let _ = seen.insert(tid)
+        let .Some(t) = snap.tasks.lookup(tid) else { break }
+        let pending_end = line.has_unpublished_terminal_end(tid)
+        if !t.state.is_terminal() && !pending_end {
+            live_owners.push(tid)
+        }
+        cur_task = t.parent_task_id
+    }
+    .Ok(live_owners)
+}
+
+/// Sweeps `chain_nodes` keeping every node that is live in SQLite OR belongs to the
+/// ownership chain of an unpublished creation admitted on `line` (`#22693`).
+pub fn DurableHarness.sweep_chain_nodes_preserving_unpublished(
+    harness: DurableHarness,
+    line: GroupCommitLine,
+    chain_nodes: Vec<marrow.cyto_core.TaskId>
+) -> Result<Vec<marrow.cyto_core.TaskId>, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = harness.session.closed
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let pinned: Set<marrow.cyto_core.TaskId> = Set.new()
+    let ops = line_pending_task_ops(line)
+    for i in 0..ops.len() {
+        let t = ops[i].clone()
+        if !t.state.is_terminal() {
+            let _ = pinned.insert(t.id)
+            let cur_owner: Option<marrow.cyto_core.TaskId> = match snap.conversations.lookup(t.conversation_id) {
+                .Some(c) => c.owner_task_id
+                .None => t.parent_task_id
+            }
+            let seen: Set<marrow.cyto_core.TaskId> = Set.new()
+            while cur_owner is .Some(oid) {
+                if seen.contains(oid) { break }
+                let _ = seen.insert(oid)
+                let _ = pinned.insert(oid)
+                cur_owner = match snap.tasks.lookup(oid) {
+                    .Some(ot) => ot.parent_task_id
+                    .None => .None
+                }
+            }
+        }
+    }
+    let kept: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..chain_nodes.len() {
+        let nid = chain_nodes[i]
+        let is_live = match snap.tasks.lookup(nid) {
+            .Some(nt) => !nt.state.is_terminal()
+            .None => false
+        }
+        if is_live || pinned.contains(nid) {
+            kept.push(nid)
+        }
+    }
+    .Ok(kept)
+}
+
+/// Closes `line` and `harness` when a call is still in flight:
+/// 1. Signals every active invocation's shared abort flag BEFORE draining storage.
+/// 2. Drains pending jobs and held deferred updates durably to SQLite.
+/// 3. Writes any `Running` tasks back as `Pending` in SQLite so reopen resumes cleanly.
+/// 4. Marks `line.closed = true` and closes `harness.session` (`#22699`).
+pub fn DurableHarness.close_line_signaling_invocations(
+    mut harness: DurableHarness,
+    mut line: GroupCommitLine,
+    signal: std.sync.Shared<std.sync.Mutex<bool>>,
+    now_ms: i64
+) -> Result<Vec<marrow.cyto_core.TaskId>, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    std.sync.Shared.with_mutex(signal) { mut flag =>
+        flag = true
+    }
+    let _ = harness.session.drain_group_commit_batch(mut line, now_ms)
+    if !line.failed && !line.held_deferred_plans.is_empty() {
+        if harness.session.flush_held_deferred_through_writer(mut line, now_ms) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let reset_ids: Vec<marrow.cyto_core.TaskId> = []
+    let updates: Vec<marrow.cyto_core.TaskRecord> = []
+    snap.tasks.for_each { tid, t =>
+        if t.state == .Running {
+            reset_ids.push(tid)
+            updates.push(marrow.cyto_core.TaskRecord {
+                id: t.id
+                conversation_id: t.conversation_id
+                parent_task_id: t.parent_task_id
+                kind: t.kind.clone()
+                state: .Pending
+                abort_requested: t.abort_requested
+                background: t.background
+                attempt: t.attempt
+                max_attempts: t.max_attempts
+                created_at_ms: t.created_at_ms
+                updated_at_ms: now_ms
+            })
+        }
+    }
+    if !updates.is_empty() {
+        let upd_p = updates.clone()
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            for i in 0..upd_p.len() {
+                wtx.put_task(upd_p[i].clone())
+            }
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    line.closed = true
+    harness.session.close("closed")
+    .Ok(reset_ids)
+}
