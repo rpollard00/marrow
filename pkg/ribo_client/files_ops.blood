@@ -741,6 +741,38 @@ pub fn handle_complete_refusal(err: FilesError) -> Result<Vec<FileSourceItem>, F
     }
 }
 
+/// Runs a `file` mention source query for `scope` (`apps/roam/plugins/files/file-source.ts`).
+/// In `FileScope.Other`, path-shaped queries return `[]` without asking the machine.
+pub fn file_source_search_with(
+    machine: str,
+    scope: FileScope,
+    home: str,
+    query: str,
+    search_fn: fn(str, str) -> Result<FilesFound, FilesError>
+) -> Result<Vec<FileSourceItem>, FilesError> {
+    match scope {
+        .Other { folder, hint } => {
+            if is_path_query(query) {
+                return .Ok([])
+            }
+            let under = folder.clone() ?? home.clone()
+            let found = match search_fn(under, query) {
+                .Ok(f) => f
+                .Err(e) => return .Err(e)
+            }
+            .Ok(build_file_source_search_items(machine, .Other { folder: folder.clone(), hint: hint.clone() }, home, found))
+        }
+        .Base { working } => {
+            let under = working.clone() ?? home.clone()
+            let found = match search_fn(under, query) {
+                .Ok(f) => f
+                .Err(e) => return .Err(e)
+            }
+            .Ok(build_file_source_search_items(machine, .Base { working: working.clone() }, home, found))
+        }
+    }
+}
+
 // ── File path reading (`file-path.ts`) ──────────────────────────────────────
 
 @derive(Eq, Show)
@@ -1785,6 +1817,32 @@ pub fn handle_download_route(
     }
 }
 
+/// Removes a temp upload file and appends an error report if removal fails.
+priv fn cleanup_temp_upload(temp: str, mut reported_errors: Vec<str>) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(temp)) is .Err(rm_err) {
+        reported_errors.push("files: temp file $temp was not removed: ${rm_err.path}")
+    }
+}
+
+/// Atomically lands upload bytes via a temp file in the target folder, reporting failed temp removal.
+pub fn land_upload_atomic_reported(
+    folder: str,
+    target_path: str,
+    body: [u8],
+    temp_id: str,
+    mut reported_errors: Vec<str>
+) -> Result<(), FilesError> needs { std.sys.Fs } {
+    let temp = joined(folder, ".pi-roam-upload-$temp_id")
+    if (try std.sys.Fs.write(temp, body.to_vec())) is .Err(e) {
+        return .Err(io_err_to_files(e))
+    }
+    if (try std.sys.Fs.rename(temp, target_path)) is .Err(e) {
+        cleanup_temp_upload(temp, mut reported_errors)
+        return .Err(io_err_to_files(e))
+    }
+    .Ok(())
+}
+
 /// Atomically lands upload bytes via a temp file in the target folder.
 pub fn land_upload_atomic(
     folder: str,
@@ -1792,15 +1850,262 @@ pub fn land_upload_atomic(
     body: [u8],
     temp_id: str
 ) -> Result<(), FilesError> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    land_upload_atomic_reported(folder, target_path, body, temp_id, mut errs)
+}
+
+/// Streams an upload body of `expected_len` bytes from `fd` into a temp file in `folder`,
+/// checking `use_granted` between chunks. Removes the temp file on EOF before `expected_len`,
+/// revoked Use, or rename failure, reporting any failed temp removal into `reported_errors`.
+pub fn land_upload_stream(
+    folder: str,
+    target_path: str,
+    fd: std.os.Fd,
+    expected_len: u64,
+    temp_id: str,
+    use_granted: std.sync.Shared<std.sync.Mutex<bool>>,
+    mut reported_errors: Vec<str>
+) -> Result<(), FilesError> needs { std.sys.Fs, std.sys.Net, SshEnvPosix } {
+    if expected_len > FILES_UPLOAD_MAX {
+        return .Err(files_err("invalid", "tooLarge", "upload exceeds maximum size"))
+    }
     let temp = joined(folder, ".pi-roam-upload-$temp_id")
-    if (try std.sys.Fs.write(temp, body.to_vec())) is .Err(e) {
+    let acc: Vec<u8> = []
+    if (try std.sys.Fs.write(temp, [])) is .Err(e) {
         return .Err(io_err_to_files(e))
     }
+    while acc.len() < expected_len {
+        let allowed = use_granted.with_mutex { g => g }
+        if !allowed {
+            cleanup_temp_upload(temp, mut reported_errors)
+            return .Err(files_err("forbidden", "notHere", "upload ended when Use was withdrawn"))
+        }
+        let want = expected_len - acc.len()
+        let step = if want < 4096u64 { want } else { 4096u64 }
+        let chunk = std.bytes.Bytes.with_capacity(step)
+        match try std.sys.Net.recv_upto(fd, mut chunk, step) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    cleanup_temp_upload(temp, mut reported_errors)
+                    return .Err(files_err("invalid", "truncated", "upload body cut short"))
+                }
+                for b in chunk.view_of() {
+                    acc.push(b)
+                }
+                if (try std.sys.Fs.write(temp, acc.clone())) is .Err(e) {
+                    cleanup_temp_upload(temp, mut reported_errors)
+                    return .Err(io_err_to_files(e))
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    SshEnvPosix.bp_se_sleep_ms(5)
+                    continue
+                }
+                cleanup_temp_upload(temp, mut reported_errors)
+                return .Err(io_err_to_files(e))
+            }
+        }
+    }
+    let allowed_end = use_granted.with_mutex { g => g }
+    if !allowed_end {
+        cleanup_temp_upload(temp, mut reported_errors)
+        return .Err(files_err("forbidden", "notHere", "upload ended when Use was withdrawn"))
+    }
     if (try std.sys.Fs.rename(temp, target_path)) is .Err(e) {
-        let _ = try std.sys.Fs.remove(temp)
+        cleanup_temp_upload(temp, mut reported_errors)
         return .Err(io_err_to_files(e))
     }
     .Ok(())
+}
+
+// ── Upload HTTP client seam (`send.ts`) ─────────────────────────────────────
+
+priv fn parse_loopback_http_url(url: str) -> Option<(std.sys.Ipv4Addr, u16, str, str)> {
+    if !url.starts_with("http://") {
+        return .None
+    }
+    let rest = url[7..url.len()].clone()
+    let slash_idx = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 47u8 {
+            slash_idx = i
+            break
+        }
+    }
+    let host_port = rest[0..slash_idx].clone()
+    let path = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "/" }
+    if host_port.is_empty() {
+        return .None
+    }
+    let colon_opt: Option<u64> = .None
+    for i in 0..host_port.len() {
+        if host_port.byte(i) == 58u8 {
+            colon_opt = .Some(i)
+            break
+        }
+    }
+    let (host, port): (str, u16) = match colon_opt {
+        .Some(ci) => {
+            let h = host_port[0..ci].clone()
+            let p_str = host_port[(ci + 1u64)..host_port.len()].clone()
+            let p_u64 = (try std.num.parse_u64(p_str)).ok() ?? return .None
+            if p_u64 == 0u64 || p_u64 > 65535u64 {
+                return .None
+            }
+            (h, p_u64.to_u16())
+        }
+        .None => (host_port.clone(), 80u16)
+    }
+    let ip: std.sys.Ipv4Addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        let parts = host.split(".")
+        if parts.len() != 4u64 {
+            return .None
+        }
+        let octs: Vec<u8> = []
+        for part in parts {
+            let v = (try std.num.parse_u64(part)).ok() ?? return .None
+            if v > 255u64 {
+                return .None
+            }
+            octs.push(v.to_u8())
+        }
+        let packed = (octs[0].to_u32() << 24u32) | (octs[1].to_u32() << 16u32) | (octs[2].to_u32() << 8u32) | octs[3].to_u32()
+        std.sys.Ipv4Addr { addr: packed }
+    }
+    .Some((ip, port, host_port, path))
+}
+
+priv fn parse_http_status_code(raw: str) -> Option<u16> {
+    if !raw.starts_with("HTTP/1.") {
+        return .None
+    }
+    let sp_opt: Option<u64> = .None
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 13u8 || b == 10u8 {
+            return .None
+        }
+        if b == 32u8 {
+            sp_opt = .Some(i)
+            break
+        }
+    }
+    let sp = sp_opt ?? return .None
+    if sp + 4u64 > raw.len() {
+        return .None
+    }
+    let code_str = raw[(sp + 1u64)..(sp + 4u64)].clone()
+    let code = (try std.num.parse_u64(code_str)).ok() ?? return .None
+    if code < 100u64 || code > 599u64 {
+        return .None
+    }
+    .Some(code.to_u16())
+}
+
+priv fn check_abort_opt(opt: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>) -> Option<str> {
+    match opt {
+        .Some(ab) => ab.with_mutex { r => r.clone() }
+        .None => .None
+    }
+}
+
+priv fn release_abort_opt(move opt: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>) {
+    match opt {
+        .Some(ab) => std.sync.Shared.release_mutex(move ab)
+        .None => ()
+    }
+}
+
+priv fn put_file_with_abort_inner(
+    url: str,
+    body: [u8],
+    abort_reason: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+    mut reported_errors: Vec<str>
+) -> Result<u16, str> needs { std.sys.Net, SshEnvPosix } {
+    if check_abort_opt(abort_reason) is .Some(reason) {
+        return .Err(reason)
+    }
+    let (ip, port, host_port, path) = match parse_loopback_http_url(url) {
+        .Some(p) => p
+        .None => {
+            reported_errors.push("files: an upload could not be sent: $url")
+            return .Ok(0u16)
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => f
+        .Err(_) => return .Ok(0u16)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let hdr = "PUT $path HTTP/1.1\r\nHost: $host_port\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let wire = std.bytes.of_str(hdr)
+    for b in body {
+        wire.push(b)
+    }
+    let sent: u64 = 0u64
+    while sent < wire.len() {
+        if check_abort_opt(abort_reason) is .Some(reason) {
+            return .Err(reason)
+        }
+        let rem_len = wire.len() - sent
+        let step = if rem_len < 4096u64 { rem_len } else { 4096u64 }
+        let chunk = wire.slice(sent, sent + step)
+        match try std.sys.Net.send(fd, chunk.view_of()) {
+            .Ok(_) => sent += step
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    SshEnvPosix.bp_se_sleep_ms(5)
+                    continue
+                }
+                return .Ok(0u16)
+            }
+        }
+    }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    while resp_buf.len() < 4096u64 {
+        if check_abort_opt(abort_reason) is .Some(reason) {
+            return .Err(reason)
+        }
+        match try std.sys.Net.recv_upto(fd, mut resp_buf, 4096u64 - resp_buf.len()) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                let so_far = (try resp_buf.to_str()).ok() ?? ""
+                if so_far.contains("\r\n") {
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    SshEnvPosix.bp_se_sleep_ms(5)
+                    continue
+                }
+                return .Ok(0u16)
+            }
+        }
+    }
+    let raw = (try resp_buf.to_str()).ok() ?? ""
+    .Ok(parse_http_status_code(raw) ?? 0u16)
+}
+
+/// Sends an HTTP/1.1 `PUT` over TCP (`apps/roam/plugins/files/send.ts`).
+/// Resolves HTTP status code, or `0` on network/connect/send failure (invalid URL is reported).
+/// Returns `.Err(reason)` only when `abort_reason` is set before or during the request.
+pub fn put_file_with_abort(
+    url: str,
+    body: [u8],
+    move abort_reason: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+    mut reported_errors: Vec<str>
+) -> Result<u16, str> needs { std.sys.Net, SshEnvPosix } {
+    let res = put_file_with_abort_inner(url, body, abort_reason, mut reported_errors)
+    release_abort_opt(move abort_reason)
+    res
 }
 
 pub fn handle_upload_route(
@@ -1828,6 +2133,9 @@ pub fn handle_upload_route(
     if content_length > FILES_UPLOAD_MAX {
         return 413u16
     }
+    if body.len() != content_length {
+        return 400u16
+    }
     if signed_token is .Some(tok) {
         let verified = urls.verify_and_consume(tok, "upload", workspace, machine, path)
         if verified.is_none() {
@@ -1850,8 +2158,7 @@ pub fn handle_upload_route(
             return 403u16
         }
     }
-    let _ = reported_errors
-    match land_upload_atomic(real_parent, target, body, temp_id) {
+    match land_upload_atomic_reported(real_parent, target, body, temp_id, mut reported_errors) {
         .Ok(_) => 200u16
         .Err(e) => {
             if e.code == "forbidden" { 403u16 } else { 404u16 }

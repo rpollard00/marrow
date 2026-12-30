@@ -1071,3 +1071,886 @@ pub fn LiveRunGate.await_tool_call_ready(
     }
 }
 
+// ============================================================================
+// 8. Live Supervised Stdio & HTTP MCP Servers (`file-servers.ts`, `server.ts`, `policy.ts`)
+// ============================================================================
+
+/// Configuration snapshot driving a supervised stdio or HTTP MCP server loop.
+@derive(Eq, Show)
+pub struct LiveRunConfig {
+    pub generation: u64
+    pub server_id: str
+    pub server_name: str
+    pub transport: Option<McpTransportSpec>
+    pub cwd: str
+    pub env_entries: Option<Vec<str>>
+    pub bearer_token: str
+    pub policy: DevicePolicy
+    pub retry_pause_ns: u64
+    pub close_grace_ns: u64
+    pub connect_timeout_ns: u64
+}
+
+/// Observable runtime counters recorded by a supervised server loop.
+@derive(Eq, Show)
+pub struct LiveRunStats {
+    pub connects: u64
+    pub start_pids: Vec<u32>
+    pub fetch_cwds: Vec<str>
+    pub last_stderr: str
+    pub stopped_done: bool
+}
+
+/// Queued tool call handed from a caller fiber to the active supervised server fiber.
+pub struct LiveCallSlot {
+    pub id: u64
+    pub tool: str
+    pub args_json: str
+    pub timeout_ns: u64
+    pub done: bool
+    pub result: Option<Result<McpCallResult, str>>
+}
+
+/// Shared handle for a supervised stdio or HTTP MCP server run (`supervise_stdio_server` /
+/// `supervise_http_server`). Supports live transport moves, policy tightening/relaxation,
+/// bearer token updates, queued tool calls, and clean stop/escalation without manual loops.
+pub linear struct LiveServerHandle {
+    pub gate: LiveRunGate
+    pub stop: std.tasks.CancelSource
+    pub call_wake: std.sync.Shared<std.sync.WaitFlag>
+    pub done_wake: std.sync.Shared<std.sync.WaitFlag>
+    pub calls: std.sync.Shared<std.sync.Mutex<Vec<LiveCallSlot>>>
+    pub next_call_id: std.sync.Shared<std.sync.Atomic<u64>>
+    pub stats: std.sync.Shared<std.sync.Mutex<LiveRunStats>>
+    pub config: std.sync.Shared<std.sync.Mutex<LiveRunConfig>>
+}
+
+/// Creates a fresh `LiveServerHandle` initialized with `cfg`.
+pub fn LiveServerHandle.new(move cfg: LiveRunConfig) -> LiveServerHandle {
+    LiveServerHandle {
+        gate: LiveRunGate.new(),
+        stop: std.tasks.CancelSource.new(),
+        call_wake: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        done_wake: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        calls: std.sync.Shared.new_mutex([]),
+        next_call_id: std.sync.Shared.new_atomic(1u64),
+        stats: std.sync.Shared.new_mutex(LiveRunStats {
+            connects: 0u64,
+            start_pids: [],
+            fetch_cwds: [],
+            last_stderr: "",
+            stopped_done: false,
+        }),
+        config: std.sync.Shared.new_mutex(cfg),
+    }
+}
+
+/// Shares a `LiveServerHandle` across fibers.
+pub fn LiveServerHandle.share(h: LiveServerHandle) -> LiveServerHandle {
+    LiveServerHandle {
+        gate: h.gate.share(),
+        stop: h.stop.share(),
+        call_wake: std.sync.Shared.share(h.call_wake),
+        done_wake: std.sync.Shared.share(h.done_wake),
+        calls: std.sync.Shared.share(h.calls),
+        next_call_id: std.sync.Shared.share(h.next_call_id),
+        stats: std.sync.Shared.share(h.stats),
+        config: std.sync.Shared.share(h.config),
+    }
+}
+
+/// Releases all shared resources held by `h`.
+pub fn LiveServerHandle.release(move h: LiveServerHandle) -> () {
+    let LiveServerHandle { gate, stop, call_wake, done_wake, calls, next_call_id, stats, config } = move h
+    LiveRunGate.release(move gate)
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Shared.release(move call_wake)
+    std.sync.Shared.release(move done_wake)
+    std.sync.Shared.release_mutex(move calls)
+    std.sync.Shared.release_atomic(move next_call_id)
+    std.sync.Shared.release_mutex(move stats)
+    std.sync.Shared.release_mutex(move config)
+}
+
+/// Returns a snapshot of the current target config.
+pub fn LiveServerHandle.snapshot_config(h: LiveServerHandle) -> LiveRunConfig {
+    std.sync.Shared.with_mutex(h.config, { mut c => c.clone() })
+}
+
+/// Returns a snapshot of the supervisor's runtime stats.
+pub fn LiveServerHandle.snapshot_stats(h: LiveServerHandle) -> LiveRunStats {
+    std.sync.Shared.with_mutex(h.stats, { mut s => s.clone() })
+}
+
+/// Returns a snapshot of the supervisor's published status, tools, and PID.
+pub fn LiveServerHandle.snapshot_status(h: LiveServerHandle) -> LiveRunStateSnapshot {
+    h.gate.snapshot()
+}
+
+/// Updates the active transport (and optionally `cwd` / `env_entries`), bumping `generation`
+/// so any in-flight connect or running child stops before the replacement starts.
+pub fn LiveServerHandle.set_transport(
+    h: LiveServerHandle,
+    transport: Option<McpTransportSpec>,
+    cwd: Option<str> = .None,
+    env_entries: Option<Option<Vec<str>>> = .None
+) -> u64 {
+    let new_gen = std.sync.Shared.with_mutex(h.config, { mut c =>
+        let changed = match (c.transport.clone(), transport.clone()) {
+            (.Some(a), .Some(b)) => !same_transport(a, b)
+            (.None, .None) => false
+            _ => true
+        }
+        let cwd_changed = match cwd.clone() {
+            .Some(nc) => nc != c.cwd
+            .None => false
+        }
+        if !changed && !cwd_changed && env_entries is .None {
+            return c.generation
+        }
+        c.transport = transport.clone()
+        if cwd is .Some(nc) {
+            c.cwd = nc.clone()
+        }
+        if env_entries is .Some(ne) {
+            c.env_entries = ne.clone()
+        }
+        c.generation = c.generation + 1u64
+        c.generation
+    })
+    if transport is .Some(_) {
+        h.gate.publish(.Connecting { problem: .None }, .Some([]), .Some(0u32))
+    }
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    new_gen
+}
+
+/// Updates the active `DevicePolicy` and bumps `generation` so running/in-flight attempts re-evaluate immediately.
+pub fn LiveServerHandle.set_policy(h: LiveServerHandle, policy: DevicePolicy) -> u64 {
+    let new_gen = std.sync.Shared.with_mutex(h.config, { mut c =>
+        c.policy = policy.clone()
+        c.generation = c.generation + 1u64
+        c.generation
+    })
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    new_gen
+}
+
+/// Updates the HTTP bearer token and bumps `generation` so a server waiting on sign-in reconnects immediately.
+pub fn LiveServerHandle.set_bearer_token(h: LiveServerHandle, token: str) -> u64 {
+    let new_gen = std.sync.Shared.with_mutex(h.config, { mut c =>
+        c.bearer_token = token.clone()
+        c.generation = c.generation + 1u64
+        c.generation
+    })
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    new_gen
+}
+
+/// Signals the supervisor loop to shut down cleanly and wake any sleeping waits.
+pub fn LiveServerHandle.request_stop(h: LiveServerHandle) -> () {
+    h.stop.cancel()
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    std.sync.Shared.with(h.gate.wake, { wf => wf.notify_all() })
+}
+
+/// Waits up to `timeout_ns` for the supervisor loop to finish cleaning up its active process.
+pub fn LiveServerHandle.wait_for_stopped(h: LiveServerHandle, timeout_ns: u64) -> bool
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        if h.snapshot_stats().stopped_done {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.done_wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Waits up to `timeout_ns` for `gate.status` to match `want` (`"connecting"`, `"connected"`, `"signIn"`, `"failed"`).
+pub fn LiveServerHandle.wait_for_status(
+    h: LiveServerHandle,
+    want: str,
+    timeout_ns: u64
+) -> LiveRunStateSnapshot
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let snap = h.gate.snapshot()
+        if status_word(snap.status.clone()) == want {
+            return snap
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return snap
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.gate.wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Waits up to `timeout_ns` for the server to reach `"connected"` with a PID different from `old_pid`.
+pub fn LiveServerHandle.wait_for_connected_pid_ne(
+    h: LiveServerHandle,
+    old_pid: u32,
+    timeout_ns: u64
+) -> LiveRunStateSnapshot
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let snap = h.gate.snapshot()
+        if snap.status == .Connected && snap.pid > 0u32 && snap.pid != old_pid {
+            return snap
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return snap
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.gate.wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Waits up to `timeout_ns` for `stats.connects >= min_connects`.
+pub fn LiveServerHandle.wait_for_connects(
+    h: LiveServerHandle,
+    min_connects: u64,
+    timeout_ns: u64
+) -> u64
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let n = h.snapshot_stats().connects
+        if n >= min_connects {
+            return n
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return n
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.call_wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Waits up to `timeout_ns` for at least one tool to be published.
+pub fn LiveServerHandle.wait_for_tools(h: LiveServerHandle, timeout_ns: u64) -> Vec<McpTool>
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let snap = h.gate.snapshot()
+        if !snap.tools.is_empty() {
+            return snap.tools
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return snap.tools
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.gate.wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Submits a tool call to a connected supervised server. Refuses immediately when the server is
+/// connecting (`"notConnected"`), failed (carrying details), stopped, or asking for sign-in.
+pub fn LiveServerHandle.call_tool(
+    h: LiveServerHandle,
+    tool: str,
+    args_json: str,
+    timeout_ns: u64
+) -> Result<McpCallResult, str>
+    needs { std.sys.Clock }
+{
+    let cfg = h.snapshot_config()
+    let snap = h.gate.snapshot()
+    if snap.stopped || h.stop.is_cancelled() {
+        return .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected")
+    }
+    match snap.status {
+        .Connected => ()
+        .Connecting { .. } => return .Err("notConnected")
+        .SignIn { .. } => return .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected: sign-in needed")
+        .Failed { problem } => {
+            if problem.details.is_empty() {
+                return .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected")
+            } else {
+                return .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected: ${problem.details}")
+            }
+        }
+    }
+    let cid = std.sync.Shared.with(h.next_call_id, { a => a.fetch_add(1u64, .AcqRel) })
+    std.sync.Shared.with_mutex(h.calls, { mut q =>
+        q.push(LiveCallSlot {
+            id: cid,
+            tool: tool.clone(),
+            args_json: args_json.clone(),
+            timeout_ns,
+            done: false,
+            result: .None,
+        })
+    })
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let got: Option<Result<McpCallResult, str>> = std.sync.Shared.with_mutex(h.calls, { mut q =>
+            let idx_opt: Option<u64> = for i in 0..q.len() {
+                if q[i].id == cid && q[i].done { break .Some(i) }
+            } else { .None }
+            match idx_opt {
+                .Some(idx) => {
+                    let res = q[idx].result.clone()
+                    let keep: Vec<LiveCallSlot> = []
+                    for i in 0..q.len() {
+                        if i != idx { keep.push(q[i].clone()) }
+                    }
+                    q = keep
+                    res
+                }
+                .None => .None
+            }
+        })
+        if got is .Some(r) {
+            return r
+        }
+        if h.stop.is_cancelled() || std.sys.Clock.now() >= deadline {
+            return .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected")
+        }
+        let _ = std.sync.Shared.with(h.call_wake, { wf => wf.wait_timeout(15_000_000u64) })
+    }
+}
+
+priv fn fail_pending_calls(h: LiveServerHandle, err_msg: str) -> () {
+    let any = std.sync.Shared.with_mutex(h.calls, { mut q =>
+        let changed = false
+        for i in 0..q.len() {
+            if !q[i].done {
+                q[i].done = true
+                q[i].result = .Some(.Err(err_msg.clone()))
+                changed = true
+            }
+        }
+        changed
+    })
+    if any {
+        std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+    }
+}
+
+priv fn take_next_pending_call(h: LiveServerHandle) -> Option<(u64, str, str, u64)> {
+    std.sync.Shared.with_mutex(h.calls, { mut q =>
+        for i in 0..q.len() {
+            if !q[i].done {
+                return .Some((q[i].id, q[i].tool.clone(), q[i].args_json.clone(), q[i].timeout_ns))
+            }
+        }
+        .None
+    })
+}
+
+priv fn complete_pending_call(h: LiveServerHandle, cid: u64, res: Result<McpCallResult, str>) -> () {
+    std.sync.Shared.with_mutex(h.calls, { mut q =>
+        for i in 0..q.len() {
+            if q[i].id == cid {
+                q[i].done = true
+                q[i].result = .Some(res.clone())
+                break
+            }
+        }
+    })
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+}
+
+priv fn wait_on_wake_or_gen_change(
+    h: LiveServerHandle,
+    duration_ns: u64,
+    captured_gen: u64
+) -> ()
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + duration_ns
+    loop {
+        if h.stop.is_cancelled() || h.snapshot_config().generation != captured_gen {
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return
+        }
+        let rem = deadline - now
+        let step = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(h.call_wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+priv fn record_stdio_start(h: LiveServerHandle, pid: u32, stderr: str) -> () {
+    std.sync.Shared.with_mutex(h.stats, { mut s =>
+        s.connects = s.connects + 1u64
+        if pid > 0u32 {
+            s.start_pids.push(pid)
+        }
+        if !stderr.is_empty() {
+            s.last_stderr = stderr.clone()
+        }
+    })
+    std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+}
+
+priv fn mark_supervisor_done(h: LiveServerHandle) -> () {
+    fail_pending_calls(h, "mcp: the MCP server \"${h.snapshot_config().server_name}\" is not connected")
+    std.sync.Shared.with_mutex(h.gate.state, { mut st =>
+        st.stopped = true
+        st.pid = 0u32
+    })
+    std.sync.Shared.with_mutex(h.stats, { mut s =>
+        s.stopped_done = true
+    })
+    std.sync.Shared.with(h.gate.wake, { wf => wf.notify_all() })
+    std.sync.Shared.with(h.done_wake, { wf => wf.notify_all() })
+}
+
+/// Real production stdio MCP supervisor loop:
+/// - Spawns `StdioMcpClient.connect_with_cwd` and lists tools.
+/// - Serves queued `call_tool` requests.
+/// - Detects unexpected exits (e.g. `quit`), drains stderr, transitions to `Failed(closed, stderr)`
+///   while KEEPING the previously listed tools visible, waits `retry_pause_ns`, and reconnects.
+/// - Escalates `SIGTERM` -> grace -> `SIGKILL` cleanly if stopped or replaced while stuck in startup
+///   or shutdown, guaranteeing the old child is gone before the next starts.
+pub fn supervise_stdio_server(h: LiveServerHandle) -> ()
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    loop {
+        if h.stop.is_cancelled() {
+            mark_supervisor_done(h)
+            return
+        }
+        let cfg = h.snapshot_config()
+        let captured_gen = cfg.generation
+        let .Some(.Stdio { command, args, folder }) = cfg.transport.clone() else {
+            wait_on_wake_or_gen_change(h, 50_000_000u64, captured_gen)
+            continue
+        }
+        if cfg.policy.run_block(.Command { command: command.clone(), args: args.clone(), folder: folder.clone() }) is .Some(_) {
+            h.gate.publish(
+                .Failed { problem: McpProblem { message: mcp_msg("policyNotAllowed"), details: "notAllowed" } },
+                .Some([]),
+                .Some(0u32)
+            )
+            wait_on_wake_or_gen_change(h, 1_000_000_000u64, captured_gen)
+            continue
+        }
+        let done_connect = std.tasks.CancelSource.new()
+        let done_tok = done_connect.token()
+        let grace = cfg.close_grace_ns
+        let w_stop = h.stop.share()
+        let w_pid = h.gate.pid_slot.share()
+        let w_wake = h.call_wake.share()
+        let w_cfg = h.config.share()
+        let connect_res = scope {
+            let watcher = fork {
+                let escalated_term = false
+                let term_at: u64 = 0u64
+                loop {
+                    if done_tok.is_cancelled() {
+                        break
+                    }
+                    let should_abort = w_stop.is_cancelled()
+                        || std.sync.Shared.with_mutex(w_cfg, { mut c => c.generation }) != captured_gen
+                    if should_abort {
+                        let pgid = std.sync.Shared.with(w_pid, { a => a.load(.Acquire) })
+                        if pgid > 0u32 {
+                            if !escalated_term {
+                                let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+                                escalated_term = true
+                                term_at = std.sys.Clock.now()
+                            } else if std.sys.Clock.now() >= term_at + grace {
+                                let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+                                break
+                            }
+                        }
+                    }
+                    let _ = std.sync.Shared.with(w_wake, { wf => wf.wait_timeout(15_000_000u64) })
+                }
+            }
+            let r = StdioMcpClient.connect_with_cwd(
+                cfg.server_name.clone(),
+                command,
+                args,
+                cfg.env_entries.clone(),
+                folder ?? cfg.cwd.clone(),
+                [],
+                cfg.connect_timeout_ns,
+                .Some(h.gate.pid_slot)
+            )
+            done_connect.cancel()
+            let _ = std.tasks.Task.join(move watcher)
+            r
+        }
+        std.tasks.CancelSource.close(move w_stop)
+        std.sync.Shared.release_atomic(move w_pid)
+        std.sync.Shared.release(move w_wake)
+        std.sync.Shared.release_mutex(move w_cfg)
+        std.tasks.CancelSource.close(move done_connect)
+        match connect_res {
+            .Err(ce) => {
+                record_stdio_start(h, 0u32, ce.stderr.clone())
+                if h.stop.is_cancelled() {
+                    mark_supervisor_done(h)
+                    return
+                }
+                if h.snapshot_config().generation != captured_gen {
+                    continue
+                }
+                h.gate.publish(
+                    .Failed { problem: McpProblem { message: mcp_msg("exited"), details: strip_url_userinfo(ce.stderr.trim()) } },
+                    .None,
+                    .Some(0u32)
+                )
+                wait_on_wake_or_gen_change(h, cfg.retry_pause_ns, captured_gen)
+            }
+            .Ok(client) => {
+                let cpid = client.pid()
+                record_stdio_start(h, cpid, "")
+                match try client.list_tools(cfg.connect_timeout_ns) {
+                    .Err(_) => {
+                        let stderr = client.drain_stderr_now(100_000_000u64)
+                        StdioMcpClient.close_with_timeout(move client, cfg.close_grace_ns)
+                        std.sync.Shared.with(h.gate.pid_slot, { a => a.store(0u32, .Release) })
+                        if h.stop.is_cancelled() {
+                            mark_supervisor_done(h)
+                            return
+                        }
+                        if h.snapshot_config().generation == captured_gen {
+                            h.gate.publish(.Failed { problem: closed_problem(stderr) }, .None, .Some(0u32))
+                            wait_on_wake_or_gen_change(h, cfg.retry_pause_ns, captured_gen)
+                        }
+                    }
+                    .Ok(tools) => {
+                        h.gate.publish(.Connected, .Some(tools), .Some(cpid))
+                        let exited_unexpected = false
+                        let exit_stderr = ""
+                        loop {
+                            if h.stop.is_cancelled() || h.snapshot_config().generation != captured_gen {
+                                fail_pending_calls(h, "mcp: the MCP server \"${cfg.server_name}\" is not connected")
+                                break
+                            }
+                            if take_next_pending_call(h) is .Some((cid, tool, args_json, tmo)) {
+                                match try client.call_tool(tool, args_json, tmo) {
+                                    .Ok(res) => {
+                                        complete_pending_call(h, cid, .Ok(res))
+                                        // Child may exit immediately after replying (e.g. `quit`).
+                                        if client.has_exited() {
+                                            exited_unexpected = true
+                                            exit_stderr = client.drain_stderr_now(100_000_000u64)
+                                            break
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        exit_stderr = client.drain_stderr_now(100_000_000u64)
+                                        complete_pending_call(
+                                            h,
+                                            cid,
+                                            .Err("mcp: the MCP server \"${cfg.server_name}\" is not connected: ${exit_stderr.trim()}")
+                                        )
+                                        exited_unexpected = true
+                                        break
+                                    }
+                                }
+                                continue
+                            }
+                            if client.has_exited() {
+                                exited_unexpected = true
+                                exit_stderr = client.drain_stderr_now(100_000_000u64)
+                                break
+                            }
+                            let _ = std.sync.Shared.with(h.call_wake, { wf => wf.wait_timeout(20_000_000u64) })
+                        }
+                        StdioMcpClient.close_with_timeout(move client, cfg.close_grace_ns)
+                        std.sync.Shared.with(h.gate.pid_slot, { a => a.store(0u32, .Release) })
+                        if h.stop.is_cancelled() {
+                            mark_supervisor_done(h)
+                            return
+                        }
+                        if exited_unexpected && h.snapshot_config().generation == captured_gen {
+                            // Keep existing tools listed while showing `failed`/`closed` and retrying.
+                            h.gate.publish(.Failed { problem: closed_problem(exit_stderr) }, .None, .Some(0u32))
+                            wait_on_wake_or_gen_change(h, cfg.retry_pause_ns, captured_gen)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn http_target_still_valid(
+    h: LiveServerHandle,
+    captured_gen: u64,
+    url: str,
+    store_opt: Option<view std.sync.Shared<std.sync.Mutex<McpServerStore>>>
+) -> bool {
+    if h.stop.is_cancelled() {
+        return false
+    }
+    let cfg = h.snapshot_config()
+    if cfg.generation != captured_gen {
+        return false
+    }
+    if cfg.policy.run_block(.Url { url: url.clone() }) is .Some(_) {
+        return false
+    }
+    match store_opt {
+        .Some(st_sh) => std.sync.Shared.with_mutex(st_sh, { mut st =>
+            st.can_run_attempt(cfg.server_id.clone(), url.clone()).is_ok()
+        })
+        .None => true
+    }
+}
+
+/// Real production HTTP MCP supervisor loop wired to `HttpMcpClient`, `DevicePolicy`, and
+/// optional `McpServerStore`:
+/// - Aborts in-flight `initialize` and `tools/list` requests immediately when policy holds the
+///   server back or when the transport URL moves.
+/// - Drops stale tool listings from superseded generations.
+/// - Transitions to `SignIn` on HTTP 401 and automatically reconnects once a bearer token is set.
+/// - Records `cwd` on every outbound HTTP request for machine-env fetch attribution.
+pub fn supervise_http_server(
+    h: LiveServerHandle,
+    store_opt: Option<view std.sync.Shared<std.sync.Mutex<McpServerStore>>> = .None
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+{
+    loop {
+        if h.stop.is_cancelled() {
+            mark_supervisor_done(h)
+            return
+        }
+        let cfg = h.snapshot_config()
+        let captured_gen = cfg.generation
+        let .Some(.Http { url }) = cfg.transport.clone() else {
+            wait_on_wake_or_gen_change(h, 50_000_000u64, captured_gen)
+            continue
+        }
+        if !http_target_still_valid(h, captured_gen, url.clone(), store_opt) {
+            if h.stop.is_cancelled() {
+                mark_supervisor_done(h)
+                return
+            }
+            if h.snapshot_config().generation == captured_gen {
+                h.gate.publish(
+                    .Failed { problem: McpProblem { message: mcp_msg("policyNotAllowed"), details: "notAllowed" } },
+                    .Some([]),
+                    .Some(0u32)
+                )
+                wait_on_wake_or_gen_change(h, 1_000_000_000u64, captured_gen)
+            }
+            continue
+        }
+        let attempt_src = std.tasks.CancelSource.new()
+        let attempt_tok = attempt_src.token()
+        let bridge_src = attempt_src.share()
+        let done_attempt = std.tasks.CancelSource.new()
+        let done_tok = done_attempt.token()
+        let watch_url = url.clone()
+        let client = HttpMcpClient { server_name: cfg.server_name.clone(), endpoint_url: url.clone() }
+        if !cfg.bearer_token.is_empty() {
+            client.bearer_token = .Some(cfg.bearer_token.clone())
+        }
+        std.sync.Shared.with_mutex(h.stats, { mut s =>
+            s.connects = s.connects + 1u64
+            s.fetch_cwds.push(cfg.cwd.clone())
+        })
+        std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+        let w_stop = h.stop.share()
+        let w_cfg = h.config.share()
+        let w_wake = h.call_wake.share()
+        let (init_res, tools_res) = scope {
+            let watcher = fork {
+                loop {
+                    if done_tok.is_cancelled() {
+                        break
+                    }
+                    let cfg_now = std.sync.Shared.with_mutex(w_cfg, { mut c => c.clone() })
+                    let blocked = cfg_now.policy.run_block(.Url { url: watch_url.clone() }).is_some()
+                    let stale = w_stop.is_cancelled() || cfg_now.generation != captured_gen || blocked
+                    if stale {
+                        bridge_src.cancel()
+                        break
+                    }
+                    let _ = std.sync.Shared.with(w_wake, { wf => wf.wait_timeout(15_000_000u64) })
+                }
+            }
+            let ir = try client.initialize_with_cancel("pi", "1", attempt_tok)
+            let tr: Option<Result<Vec<McpTool>, McpError>> = match ir {
+                .Ok(_) => {
+                    if attempt_tok.is_cancelled() {
+                        .None
+                    } else {
+                        std.sync.Shared.with_mutex(h.stats, { mut s =>
+                            s.fetch_cwds.push(cfg.cwd.clone())
+                        })
+                        .Some(try client.list_tools_with_cancel(attempt_tok))
+                    }
+                }
+                .Err(_) => .None
+            }
+            done_attempt.cancel()
+            std.sync.Shared.with(h.call_wake, { wf => wf.notify_all() })
+            let _ = std.tasks.Task.join(move watcher)
+            (ir, tr)
+        }
+        std.tasks.CancelSource.close(move w_stop)
+        std.sync.Shared.release_mutex(move w_cfg)
+        std.sync.Shared.release(move w_wake)
+        std.tasks.CancelSource.close(move done_attempt)
+        let aborted = attempt_tok.is_cancelled()
+        std.tasks.CancelSource.close(move bridge_src)
+        std.tasks.CancelSource.close(move attempt_src)
+
+        if h.stop.is_cancelled() {
+            mark_supervisor_done(h)
+            return
+        }
+        if aborted || !http_target_still_valid(h, captured_gen, url.clone(), store_opt) {
+            if h.snapshot_config().generation == captured_gen {
+                let blocked_now = h.snapshot_config().policy.run_block(.Url { url: url.clone() }).is_some()
+                if blocked_now {
+                    h.gate.publish(
+                        .Failed { problem: McpProblem { message: mcp_msg("policyNotAllowed"), details: "notAllowed" } },
+                        .Some([]),
+                        .Some(0u32)
+                    )
+                }
+                wait_on_wake_or_gen_change(h, 1_000_000_000u64, captured_gen)
+            }
+            continue
+        }
+        match (init_res, tools_res) {
+            (.Err(_), _) => {
+                let st: McpStatus = match client.last_http_status {
+                    .Some(401u16) => .SignIn {
+                        problem: McpProblem { message: mcp_msg("signInNeeded"), details: "HTTP 401" },
+                    }
+                    .Some(code) => .Failed {
+                        problem: McpProblem { message: mcp_msg("httpStatus"), details: "HTTP $code" },
+                    }
+                    .None => .Failed {
+                        problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+                    }
+                }
+                h.gate.publish(st.clone(), .None, .Some(0u32))
+                let pause = if asks_sign_in(st) { 60_000_000_000u64 } else { cfg.retry_pause_ns }
+                wait_on_wake_or_gen_change(h, pause, captured_gen)
+            }
+            (.Ok(_), .Some(.Err(_))) => {
+                let st: McpStatus = match client.last_http_status {
+                    .Some(401u16) => .SignIn {
+                        problem: McpProblem { message: mcp_msg("signInNeeded"), details: "HTTP 401" },
+                    }
+                    _ => .Failed {
+                        problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+                    }
+                }
+                h.gate.publish(st.clone(), .None, .Some(0u32))
+                let pause = if asks_sign_in(st) { 60_000_000_000u64 } else { cfg.retry_pause_ns }
+                wait_on_wake_or_gen_change(h, pause, captured_gen)
+            }
+            (.Ok(_), .Some(.Ok(tools))) => {
+                h.gate.publish(.Connected, .Some(tools), .Some(0u32))
+                loop {
+                    if !http_target_still_valid(h, captured_gen, url, store_opt) {
+                        fail_pending_calls(h, "mcp: the MCP server \"${cfg.server_name}\" is not connected")
+                        break
+                    }
+                    if take_next_pending_call(h) is .Some((cid, tool, args_json, _tmo)) {
+                        std.sync.Shared.with_mutex(h.stats, { mut s =>
+                            s.fetch_cwds.push(cfg.cwd.clone())
+                        })
+                        match try client.call_tool(tool, args_json) {
+                            .Ok(res) => complete_pending_call(h, cid, .Ok(res))
+                            .Err(_) => {
+                                let st: McpStatus = match client.last_http_status {
+                                    .Some(401u16) => .SignIn {
+                                        problem: McpProblem { message: mcp_msg("signInNeeded"), details: "HTTP 401" },
+                                    }
+                                    _ => .Failed {
+                                        problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+                                    }
+                                }
+                                complete_pending_call(h, cid, .Err("unreachable"))
+                                h.gate.publish(st.clone(), .None, .Some(0u32))
+                                let pause = if asks_sign_in(st) { 60_000_000_000u64 } else { cfg.retry_pause_ns }
+                                wait_on_wake_or_gen_change(h, pause, captured_gen)
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    let _ = std.sync.Shared.with(h.call_wake, { wf => wf.wait_timeout(20_000_000u64) })
+                }
+            }
+            (.Ok(_), .None) => {
+                wait_on_wake_or_gen_change(h, cfg.retry_pause_ns, captured_gen)
+            }
+        }
+    }
+}
+
+/// Synchronizes a `LiveServerHandle` against `RoamFileServerManager.runs_at(location_folder)` for
+/// `server_name`. Starts/updates the handle with resolved `cwd`, merged `env`, and any kept
+/// sign-in token when active; withdraws it (stopping the child process) when absent.
+pub fn sync_file_server_handle(
+    mgr: RoamFileServerManager,
+    location_folder: str,
+    server_name: str,
+    h: LiveServerHandle,
+    inherited_env: [(str, str)]
+) -> bool {
+    let entries = mgr.runs_at(location_folder)
+    let found: Option<FileServerEntry> = for e in entries {
+        if e.server.name == server_name { break .Some(e.clone()) }
+    } else { .None }
+    let .Some(entry) = found else {
+        let _ = h.set_transport(.None)
+        return false
+    }
+    if !mgr.held || !mgr.machine_available {
+        let _ = h.set_transport(.None)
+        return false
+    }
+    match entry.server.transport {
+        .Stdio { command, args, env, cwd: srv_cwd } => {
+            let cwd = resolve_file_server_cwd(location_folder, srv_cwd)
+            let merged = build_file_server_env(inherited_env, env.view_of())
+            let _ = h.set_transport(.Some(.Stdio { command, args, folder: .Some(cwd.clone()) }), .Some(cwd), .Some(.Some(merged)))
+            true
+        }
+        .Http { url } => {
+            let cwd = resolve_file_server_cwd(location_folder, .None)
+            if entry.key is .Some(key) {
+                for pair in mgr.sign_in_tokens {
+                    if pair.0 == key {
+                        let _ = h.set_bearer_token(pair.1.clone())
+                        break
+                    }
+                }
+            }
+            let _ = h.set_transport(.Some(.Http { url }), .Some(cwd))
+            true
+        }
+    }
+}
+

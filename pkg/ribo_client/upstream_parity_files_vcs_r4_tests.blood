@@ -1,0 +1,447 @@
+/// Wave 26B upstream parity tests for `pkg/ribo_client` — Files routes, signed URLs,
+/// streaming uploads, attachment authorization, file-source path queries, and loopback HTTP `put_file`.
+/// All stateful tests use real `TempDir` FS operations, real POSIX permissions, real loopback TCP sockets,
+/// and real `fork` + `std.sync.Shared<Mutex<...>>` concurrency.
+namespace marrow.ribo_client
+
+// ── attachments.test.ts (#2115) ─────────────────────────────────────────────
+
+test "parity(roam-files-vcs): [attachments.test.ts] #2115 attachment lands with Read slot and refuses None" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let uploads_root = resolve_pi_data_dir(tmp.path())
+        let (_, target_a) = (attach_target(uploads_root, "pi", "a.txt", "seed-a")).ok() ?? { assert(false); return }
+        let slots = AttachSlots.new()
+        let urls = SignedUrlStore.new()
+        let errs: Vec<str> = []
+        let secret_a = slots.issue("m1", target_a, "ann")
+        let star_a = std.text.join(path_segments(target_a), "/")
+        // Read alone without a slot secret is refused.
+        assert(handle_upload_route("pi", "m1", .Some(star_a.clone()), "ann", .Read { folders: [] }, 5u64, std.bytes.of_str("hello").view_of(), .None, .None, "t0", mut slots, mut urls, mut errs) == 403u16)
+        assert(!((try std.sys.Fs.exists(target_a)).ok() ?? true))
+        // Read alone with the issued slot secret lands the attachment whole.
+        assert(handle_upload_route("pi", "m1", .Some(star_a), "ann", .Read { folders: [] }, 5u64, std.bytes.of_str("hello").view_of(), .Some(secret_a), .None, "t1", mut slots, mut urls, mut errs) == 200u16)
+        assert(std.sys.Fs.read_text(target_a)? == "hello")
+        // None is refused even with a valid issued slot secret, landing nothing.
+        let (_, target_b) = (attach_target(uploads_root, "pi", "b.txt", "seed-b")).ok() ?? { assert(false); return }
+        let secret_b = slots.issue("m1", target_b, "ann")
+        let star_b = std.text.join(path_segments(target_b), "/")
+        assert(handle_upload_route("pi", "m1", .Some(star_b), "ann", .None, 3u64, std.bytes.of_str("bye").view_of(), .Some(secret_b), .None, "t2", mut slots, mut urls, mut errs) == 403u16)
+        assert(!((try std.sys.Fs.exists(target_b)).ok() ?? true))
+    }
+}
+
+// ── file-source.test.ts (#2206) ─────────────────────────────────────────────
+
+priv fn r4_unexpected_search(_folder: str, _query: str) -> Result<FilesFound, FilesError> {
+    .Err(FilesError { code: "invalid", key: "unexpected", message: "machine must not be asked for path-shaped query in Other scope" })
+}
+
+priv fn r4_other_search(folder: str, query: str) -> Result<FilesFound, FilesError> {
+    if folder == "/srv/data" && query == "app" {
+        return .Ok(FilesFound {
+            files: [FoundFile { path: "src/app.ts", kind: .File, score: 10i64 }],
+            partial: false,
+        })
+    }
+    .Err(FilesError { code: "invalid", key: "unexpected", message: "unexpected search call" })
+}
+
+test "parity(roam-files-vcs): [file-source.test.ts] #2206 other place returns none for path-shaped queries without asking machine" {
+    let scope = FileScope.Other { folder: .Some("/srv/data"), hint: .None }
+    let path_queries: Vec<str> = ["../", "~/", "/", "src/a"]
+    for q in path_queries {
+        let res = file_source_search_with("m1", scope, "/home/anna", q, r4_unexpected_search)
+        assert(res == .Ok([]))
+    }
+    let plain = file_source_search_with("m1", scope, "/home/anna", "app", r4_other_search)
+    assert(plain is .Ok(items) && items.len() == 1u64 && items[0].label == "/srv/data/src/app.ts")
+}
+
+// ── send.test.ts (#2329, #2331) ─────────────────────────────────────────────
+
+priv fn r4_serve_one_http(listener: std.os.Fd, status_line: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+    while req_buf.len() < 4096u64 {
+        let got = std.sys.Net.recv_upto(client, mut req_buf, 4096u64 - req_buf.len())?
+        if got == 0u64 {
+            break
+        }
+        let so_far = (try req_buf.to_str()).ok() ?? ""
+        if so_far.contains("\r\n\r\n") {
+            break
+        }
+    }
+    let raw = (try req_buf.to_str()).ok() ?? ""
+    let resp = "$status_line\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    raw
+}
+
+priv fn r4_put_against_status(status_line: str) -> (Result<u16, str>, str, u16) needs { std.sys.Net, std.tasks.Tasks, SshEnvPosix } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let url = "http://127.0.0.1:$port/x/pi.files/upload/pi/m1/a.txt"
+    let errs: Vec<str> = []
+    let (got, raw) = scope {
+        let srv = fork { r4_serve_one_http(listener, status_line)? }
+        let res = put_file_with_abort(url, std.bytes.of_str("bytes").view_of(), .None, mut errs)
+        let req = std.tasks.Task.join(move srv)?
+        (res, req)
+    }
+    (got, raw, port)
+}
+
+test "parity(roam-files-vcs): [send.test.ts] #2329 put_file resolves 200, 403, and 0 on network failure over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SshEnvPosix } {
+        let (r200, req_seen, closed_port) = r4_put_against_status("HTTP/1.1 200 OK")?
+        assert(r200 == .Ok(200u16))
+        assert(req_seen.starts_with("PUT /x/pi.files/upload/pi/m1/a.txt HTTP/1.1"))
+
+        let (r403, _, _) = r4_put_against_status("HTTP/1.1 403 Forbidden")?
+        assert(r403 == .Ok(403u16))
+
+        // Listener was closed when r4_put_against_status returned -> real ECONNREFUSED -> status 0.
+        let errs: Vec<str> = []
+        let r_net = put_file_with_abort("http://127.0.0.1:$closed_port/x/pi.files/upload/pi/m1/a.txt", std.bytes.of_str("bytes").view_of(), .None, mut errs)
+        assert(r_net == .Ok(0u16))
+    }
+}
+
+priv fn r4_hold_until_released(
+    listener: std.os.Fd,
+    release: std.sync.Shared<std.sync.Mutex<bool>>
+) needs { std.sys.Net, SshEnvPosix } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = (try std.sys.Net.recv_upto(client, mut buf, 1024u64)).ok()
+    while true {
+        let done = release.with_mutex { d => d }
+        if done {
+            break
+        }
+        SshEnvPosix.bp_se_sleep_ms(10)
+    }
+}
+
+test "parity(roam-files-vcs): [send.test.ts] #2331 put_file rejects with abort reason before or while sending" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SshEnvPosix } {
+        let errs: Vec<str> = []
+        let pre_abort = std.sync.Shared.new_mutex(Option.Some("gone before"))
+        defer std.sync.Shared.release_mutex(move pre_abort)
+        let r_pre = put_file_with_abort("http://127.0.0.1:1/up", std.bytes.of_str("bytes").view_of(), .Some(pre_abort.share()), mut errs)
+        assert(r_pre == .Err("gone before"))
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/up"
+
+        let abort_sig = std.sync.Shared.new_mutex(Option.None<str>)
+        defer std.sync.Shared.release_mutex(move abort_sig)
+        let release = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move release)
+
+        let res = scope {
+            let rel_srv = release.share()
+            defer std.sync.Shared.release_mutex(move rel_srv)
+            let srv = fork { r4_hold_until_released(listener, rel_srv)? }
+
+            let ab_ctl = abort_sig.share()
+            defer std.sync.Shared.release_mutex(move ab_ctl)
+            let aborter = fork {
+                SshEnvPosix.bp_se_sleep_ms(40)
+                ab_ctl.with_mutex { mut r =>
+                    r = .Some("gone while sending")
+                }
+            }
+
+            let got = put_file_with_abort(url, std.bytes.of_str("bytes").view_of(), .Some(abort_sig.share()), mut errs)
+            std.tasks.Task.join(move aborter)
+            release.with_mutex { mut d => d = true }
+            let _ = std.tasks.Task.join(move srv)?
+            got
+        }
+        assert(res == .Err("gone while sending"))
+    }
+}
+
+// ── server.test.ts (#2362–#2365) ────────────────────────────────────────────
+
+test "parity(roam-files-vcs): [server.test.ts] #2362 download signed URL is single-use" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let p = joined(resolve_pi_data_dir(tmp.path()), "a.txt")
+        std.sys.write_text(p, "hello")?
+        let star = std.text.join(path_segments(p), "/")
+        let urls = SignedUrlStore.new()
+        let tok = urls.issue("download", "pi", "m1", p, "s1", true)
+        let first = handle_download_route("pi", "m1", .Some(star.clone()), .Use, .Some(tok.clone()), .None, false, .None, mut urls)
+        assert(first.status == 200u16 && (try std.text.from_utf8(first.body)).ok() == .Some("hello"))
+        let second = handle_download_route("pi", "m1", .Some(star), .Use, .Some(tok), .None, false, .None, mut urls)
+        assert(second.status == 401u16)
+    }
+}
+
+test "parity(roam-files-vcs): [server.test.ts] #2363 hour-long signed download URL serves repeated range requests" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let p = joined(resolve_pi_data_dir(tmp.path()), "a.txt")
+        std.sys.write_text(p, "0123456789")?
+        let star = std.text.join(path_segments(p), "/")
+        let urls = SignedUrlStore.new()
+        let tok = urls.issue("download", "pi", "m1", p, "s1", false)
+        let first = handle_download_route("pi", "m1", .Some(star.clone()), .Use, .Some(tok.clone()), .Some("bytes=0-3"), false, .None, mut urls)
+        assert(first.status == 206u16 && (try std.text.from_utf8(first.body)).ok() == .Some("0123"))
+        let seek = handle_download_route("pi", "m1", .Some(star), .Use, .Some(tok), .Some("bytes=6-"), false, .None, mut urls)
+        assert(seek.status == 206u16 && (try std.text.from_utf8(seek.body)).ok() == .Some("6789"))
+    }
+}
+
+test "parity(roam-files-vcs): [server.test.ts] #2364 signed download URL belongs to calling sign-in not initial holder" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let p = joined(resolve_pi_data_dir(tmp.path()), "a.txt")
+        std.sys.write_text(p, "hello")?
+        let star = std.text.join(path_segments(p), "/")
+        let urls = SignedUrlStore.new()
+        // Issued for calling sign-in "s2" while "s1" holds the object.
+        let tok = urls.issue("download", "pi", "m1", p, "s2", false)
+        urls.revoke_sign_in("s1")
+        let still_ok = handle_download_route("pi", "m1", .Some(star.clone()), .Use, .Some(tok.clone()), .None, false, .None, mut urls)
+        assert(still_ok.status == 200u16 && (try std.text.from_utf8(still_ok.body)).ok() == .Some("hello"))
+        urls.revoke_sign_in("s2")
+        let revoked = handle_download_route("pi", "m1", .Some(star), .Use, .Some(tok), .None, false, .None, mut urls)
+        assert(revoked.status == 401u16)
+    }
+}
+
+test "parity(roam-files-vcs): [server.test.ts] #2365 signed download URL is bound to its target file only" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let d = resolve_pi_data_dir(tmp.path())
+        let pa = joined(d, "a.txt")
+        let pb = joined(d, "b.txt")
+        std.sys.write_text(pa, "hello")?
+        std.sys.write_text(pb, "other")?
+        let star_a = std.text.join(path_segments(pa), "/")
+        let star_b = std.text.join(path_segments(pb), "/")
+        let urls = SignedUrlStore.new()
+        let tok = urls.issue("download", "pi", "m1", pa, "s1", true)
+        let wrong = handle_download_route("pi", "m1", .Some(star_b), .Use, .Some(tok.clone()), .None, false, .None, mut urls)
+        assert(wrong.status == 401u16)
+        let right = handle_download_route("pi", "m1", .Some(star_a), .Use, .Some(tok), .None, false, .None, mut urls)
+        assert(right.status == 200u16 && (try std.text.from_utf8(right.body)).ok() == .Some("hello"))
+    }
+}
+
+// ── upload.test.ts (#2398, #2399, #2400, #2407) ─────────────────────────────
+
+test "parity(roam-files-vcs): [upload.test.ts] #2398 signed upload URL is bound to its target name only" {
+    provide { std.sys.Host, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let d = resolve_pi_data_dir(tmp.path())
+        let pa = joined(d, "a.txt")
+        let pb = joined(d, "b.txt")
+        let star_b = std.text.join(path_segments(pb), "/")
+        let slots = AttachSlots.new()
+        let urls = SignedUrlStore.new()
+        let errs: Vec<str> = []
+        let tok = urls.issue("upload", "pi", "m1", pa, "s1", true)
+        assert(handle_upload_route("pi", "m1", .Some(star_b), "ann", .Use, 1u64, std.bytes.of_str("x").view_of(), .None, .Some(tok), "t1", mut slots, mut urls, mut errs) == 401u16)
+        assert(std.sys.Fs.list(d)?.is_empty())
+    }
+}
+
+priv fn r4_wait_for_temp(folder: str, temp_name: str, max_iters: u64) -> bool needs { std.sys.Fs, SshEnvPosix } {
+    let p = joined(folder, temp_name)
+    for _ in 0..max_iters {
+        if (try std.sys.Fs.exists(p)).ok() ?? false {
+            return true
+        }
+        SshEnvPosix.bp_se_sleep_ms(10)
+    }
+    false
+}
+
+priv fn r4_accept_upload_stream(
+    listener: std.os.Fd,
+    folder: str,
+    target: str,
+    expected_len: u64,
+    temp_id: str,
+    move use_ok: std.sync.Shared<std.sync.Mutex<bool>>
+) -> (Result<(), FilesError>, Vec<str>) needs { std.sys.Fs, std.sys.Net, SshEnvPosix } fails { std.sys.IoError } {
+    defer std.sync.Shared.release_mutex(move use_ok)
+    let cfd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move cfd)
+    let rep: Vec<str> = []
+    let r = land_upload_stream(folder, target, cfd, expected_len, temp_id, use_ok, mut rep)
+    (r, rep)
+}
+
+test "parity(roam-files-vcs): [upload.test.ts] #2399 truncated upload stream lands nothing and removes temp file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let d = resolve_pi_data_dir(tmp.path())
+        let target = joined(d, "cut.bin")
+
+        // Buffered route rejects mismatched Content-Length without writing anything.
+        let star = std.text.join(path_segments(target), "/")
+        let slots = AttachSlots.new()
+        let urls = SignedUrlStore.new()
+        let route_errs: Vec<str> = []
+        assert(handle_upload_route("pi", "m1", .Some(star), "ann", .Use, 100000u64, std.bytes.of_str("short").view_of(), .None, .None, "t0", mut slots, mut urls, mut route_errs) == 400u16)
+        assert(std.sys.Fs.list(d)?.is_empty())
+
+        // Streaming upload over a real loopback TCP socket cut short before expected_len cleans up temp file.
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let use_ok = std.sync.Shared.new_mutex(true)
+        defer std.sync.Shared.release_mutex(move use_ok)
+
+        let (res, _) = scope {
+            let srv = fork {
+                r4_accept_upload_stream(listener, d.clone(), target.clone(), 100000u64, "cut1", use_ok.share())?
+            }
+            let caddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            match try std.sys.Net.connect(caddr, .None) {
+                .Ok(cli) => {
+                    let partial: Vec<u8> = Vec.filled(1000u64, 65u8)
+                    let _ = (try std.sys.Net.send(cli, partial.view_of())).ok()
+                    std.sys.Net.close_quiet(move cli)
+                }
+                .Err(_) => ()
+            }
+            std.tasks.Task.join(move srv)?
+        }
+        assert(res is .Err(e) && e.key == "truncated")
+        assert(std.sys.Fs.list(d)?.is_empty())
+    }
+}
+
+test "parity(roam-files-vcs): [upload.test.ts] #2400 streaming upload ends when Use is withdrawn landing nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let d = resolve_pi_data_dir(tmp.path())
+        let target = joined(d, "late.bin")
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let use_ok = std.sync.Shared.new_mutex(true)
+        defer std.sync.Shared.release_mutex(move use_ok)
+
+        let (seen_temp, res) = scope {
+            let srv = fork {
+                r4_accept_upload_stream(listener, d.clone(), target.clone(), 8000u64, "late1", use_ok.share())?
+            }
+            let caddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            let temp_appeared = match try std.sys.Net.connect(caddr, .None) {
+                .Ok(cli) => {
+                    let chunk1: Vec<u8> = Vec.filled(1000u64, 66u8)
+                    let _ = (try std.sys.Net.send(cli, chunk1.view_of())).ok()
+                    let seen = r4_wait_for_temp(d, ".pi-roam-upload-late1", 100u64)
+                    use_ok.with_mutex { mut g => g = false }
+                    let chunk2: Vec<u8> = Vec.filled(1000u64, 67u8)
+                    let _ = (try std.sys.Net.send(cli, chunk2.view_of())).ok()
+                    std.sys.Net.close_quiet(move cli)
+                    seen
+                }
+                .Err(_) => false
+            }
+            let (srv_res, _) = std.tasks.Task.join(move srv)?
+            (temp_appeared, srv_res)
+        }
+        assert(seen_temp)
+        assert(res is .Err(e) && e.code == "forbidden")
+        assert(std.sys.Fs.list(d)?.is_empty())
+    }
+}
+
+test "parity(roam-files-vcs): [upload.test.ts] #2407 failed temp file removal is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PosixNet, SshEnvPosix } {
+        let tmp = std.r#test.TempDir.with_prefix("rc4-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let d = resolve_pi_data_dir(tmp.path())
+        defer {
+            let _ = SshEnvPosix.bp_se_chmod(std.bytes.of_str(d).view_of(), 0o755u32)
+        }
+        let target = joined(d, "locked.bin")
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let use_ok = std.sync.Shared.new_mutex(true)
+        defer std.sync.Shared.release_mutex(move use_ok)
+
+        let (seen_temp, res, errs) = scope {
+            let srv = fork {
+                r4_accept_upload_stream(listener, d.clone(), target.clone(), 8000u64, "lock1", use_ok.share())?
+            }
+            let caddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            let temp_appeared = match try std.sys.Net.connect(caddr, .None) {
+                .Ok(cli) => {
+                    let chunk1: Vec<u8> = Vec.filled(500u64, 68u8)
+                    let _ = (try std.sys.Net.send(cli, chunk1.view_of())).ok()
+                    let seen = r4_wait_for_temp(d, ".pi-roam-upload-lock1", 100u64)
+                    // Real POSIX EACCES: lock directory after temp file creation so rename & unlink both fail.
+                    let _ = SshEnvPosix.bp_se_chmod(std.bytes.of_str(d).view_of(), 0o555u32)
+                    std.sys.Net.close_quiet(move cli)
+                    seen
+                }
+                .Err(_) => false
+            }
+            let (srv_res, srv_errs) = std.tasks.Task.join(move srv)?
+            (temp_appeared, srv_res, srv_errs)
+        }
+        assert(seen_temp)
+        assert(res.is_err())
+        let reported = false
+        for msg in errs {
+            if msg.contains("was not removed") {
+                reported = true
+            }
+        }
+        assert(reported)
+    }
+}

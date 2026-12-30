@@ -1,0 +1,1344 @@
+/// Roam provider services r3 (Wave 25L): real supporting services for
+/// account catalog fetch cancellation/fencing, check scheduling, warming run
+/// state, built-in kind contract surfaces, model offers, Google AI Ultra DPoP
+/// credential rotation, bound request stale-retry, key command runner,
+/// `models.json` schema checks, configuration route comparison, kept provider
+/// setup, setup indexes, models-in-use definition/refresh hooks, and lazy
+/// provider loading.
+namespace marrow.mito_ai
+
+// ============================================================================
+// 1. Account catalog fetch outcomes & cancellable OpenRouter fetch
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum RoamOwnCatalogFetchOutcome {
+    Saved { models: Vec<RoamCatalogModel>, saved: RoamSavedAccountCatalog }
+    Failed { reason: str }
+    Superseded
+    Stopped
+}
+
+/// Classifies a completed own-catalog fetch against the login's current key
+/// source: an old key's answer (success or failure) is superseded, never a
+/// failure of the new key's list.
+pub fn roam_own_catalog_finish(
+    token_used: str,
+    current_token: str,
+    result: std.Result<(Vec<RoamCatalogModel>, RoamSavedAccountCatalog), str>
+) -> RoamOwnCatalogFetchOutcome {
+    if token_used != current_token {
+        return .Superseded
+    }
+    match result {
+        .Ok((models, saved)) => .Saved { models: models.clone(), saved: saved.clone() }
+        .Err(reason) => .Failed { reason: reason.clone() }
+    }
+}
+
+/// Fetches OpenRouter's per-key model list with cancellation: the account's end
+/// stops the request at once and reports `Stopped`, saving nothing.
+pub fn roam_fetch_openrouter_account_catalog_cancellable(
+    base_url: str,
+    api_key: str,
+    provider_models: Vec<RoamCatalogModel>,
+    catalog_at: i64,
+    now_ms: i64,
+    cancel: std.tasks.CancelSource
+) -> RoamOwnCatalogFetchOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    if cancel.is_cancelled() {
+        return .Stopped
+    }
+    let trimmed = if base_url.ends_with("/") { base_url[0u64..base_url.len() - 1u64].clone() } else { base_url.clone() }
+    let url = "$trimmed/models/user"
+    let hreq = http.ClientRequest.get(url)
+    match try hreq.with_header("Accept", "application/json") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { hreq = http.ClientRequest.get(url) }
+    }
+    match try hreq.with_header("Authorization", "Bearer $api_key") {
+        .Ok(r) => { hreq = r }
+        .Err(_) => { return .Failed { reason: "invalid Authorization header" } }
+    }
+    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let tok = cancel.token()
+    let stream = match try http.HttpStream.open_with_cancel(hreq, cfg, tok) {
+        .Ok(st) => st
+        .Err(_) => {
+            if cancel.is_cancelled() { return .Stopped }
+            return .Failed { reason: "OpenRouter not reached" }
+        }
+    }
+    defer http.HttpStream.close(move stream)
+    if cancel.is_cancelled() { return .Stopped }
+    let status = stream.status()
+    match try stream.read_all_text_with_cancel(tok) {
+        .Ok(body) => {
+            if cancel.is_cancelled() { return .Stopped }
+            if status < 200u16 || status >= 300u16 {
+                return .Failed { reason: roam_redacted_answer("OpenRouter answered $status: $body", api_key) }
+            }
+            let models = match roam_personalize_openrouter_catalog(provider_models, body) {
+                .Ok(ms) => ms
+                .Err(e) => return .Failed { reason: e }
+            }
+            let entry = RoamCatalogEntry { models: models.clone(), checked_at: .Some(now_ms) }
+            let saved = RoamSavedAccountCatalog {
+                token: "",
+                models_json: roam_encode_catalog_entry(entry),
+                checked_at: now_ms,
+                catalog_at,
+            }
+            .Saved { models, saved }
+        }
+        .Err(_) => {
+            if cancel.is_cancelled() { return .Stopped }
+            .Failed { reason: "OpenRouter answer unreadable" }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Background check schedule (`check-schedule.ts`)
+// ============================================================================
+
+pub const ROAM_SCHEDULE_NEVER_MS: i64 = 9_007_199_254_740_991i64
+
+@derive(Eq, Show, Copy)
+pub struct RoamScheduleState {
+    pub due_at_ms: i64 = ROAM_SCHEDULE_NEVER_MS
+    pub paused: bool = false
+    pub generation: u64 = 0u64
+}
+
+pub struct RoamCheckSchedule {
+    pub state: std.sync.Shared<std.sync.Mutex<RoamScheduleState>>
+}
+
+pub fn RoamCheckSchedule.new() -> RoamCheckSchedule {
+    RoamCheckSchedule { state: std.sync.Shared.new_mutex(RoamScheduleState {}) }
+}
+
+pub fn RoamCheckSchedule.share(s: RoamCheckSchedule) -> RoamCheckSchedule {
+    RoamCheckSchedule { state: std.sync.Shared.share(s.state) }
+}
+
+pub fn RoamCheckSchedule.close(move s: RoamCheckSchedule) -> () {
+    std.sync.Shared.release_mutex(move s.state)
+}
+
+priv fn r3_now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+pub fn RoamCheckSchedule.due_at(s: RoamCheckSchedule, at_ms: i64) -> () {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.due_at_ms = at_ms
+        st.generation = st.generation + 1u64
+    }
+}
+
+pub fn RoamCheckSchedule.due_in(s: RoamCheckSchedule, ms: i64) -> () needs { std.sys.Clock } {
+    s.due_at(r3_now_ms() + ms)
+}
+
+pub fn RoamCheckSchedule.pause(s: RoamCheckSchedule) -> () {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        if !st.paused {
+            st.paused = true
+            st.generation = st.generation + 1u64
+        }
+    }
+}
+
+pub fn RoamCheckSchedule.resume(s: RoamCheckSchedule) -> () {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        if st.paused {
+            st.paused = false
+            st.generation = st.generation + 1u64
+        }
+    }
+}
+
+/// Runs `check` whenever due and not paused until `cancel` ends; a check moves
+/// the due time, and one left in the past runs again at once.
+pub fn RoamCheckSchedule.run(
+    s: RoamCheckSchedule,
+    cancel: std.tasks.CancelSource,
+    check: () -> ()
+) -> std.Result<(), str> needs { std.sys.Clock } {
+    while !cancel.is_cancelled() {
+        let now = r3_now_ms()
+        let (paused, due) = std.sync.Shared.with_mutex(s.state) { st =>
+            (st.paused, st.due_at_ms)
+        }
+        if cancel.is_cancelled() {
+            return .Err("cancelled")
+        }
+        if paused {
+            std.time.sleep(std.time.millis(5))
+            continue
+        }
+        if due <= now {
+            check()
+            if cancel.is_cancelled() {
+                return .Err("cancelled")
+            }
+            continue
+        }
+        if due >= ROAM_SCHEDULE_NEVER_MS {
+            std.time.sleep(std.time.millis(5))
+        } else {
+            let left = due - now
+            let slice = if left > 5i64 { 5i64 } else { left }
+            std.time.sleep(std.time.millis(slice))
+        }
+    }
+    .Err("cancelled")
+}
+
+// ============================================================================
+// 4. Built-in kinds contract surfaces (`contract.ts`, `kinds.ts`)
+// ============================================================================
+
+pub const ROAM_MODEL_PROVIDER_INTERFACE: str = "pi.providers.model-provider"
+pub const ROAM_MODEL_PROVIDER_VERSION: u64 = 2u64
+pub const ROAM_DEVICE_CODE_PROVIDERS: [str; 4] = ["github-copilot", "kimi-coding", "meta", "xai"]
+
+pub fn roam_builtin_provider_types() -> Vec<str> {
+    let out: Vec<str> = []
+    for p in builtin_models_catalog().providers {
+        if !p.name.is_empty() {
+            let dup = false
+            for x in out { if x == p.name { dup = true; break } }
+            if !dup {
+                out.push(p.name.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn roam_builtin_kind_name(provider_type: str) -> str {
+    "pi.providers.$provider_type"
+}
+
+pub fn roam_builtin_kind_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for p in roam_builtin_provider_types() {
+        out.push(roam_builtin_kind_name(p))
+    }
+    out
+}
+
+pub fn roam_device_code_provider_types() -> Vec<str> {
+    let out: Vec<str> = []
+    for p in ROAM_DEVICE_CODE_PROVIDERS {
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn roam_model_provider_face_state() -> Vec<str> {
+    ["info", "models", "modelsRefreshedAt", "promptCache"]
+}
+
+pub fn roam_model_provider_face_methods() -> Vec<str> {
+    ["authorize", "signInAgain", "refreshModels", "setPromptCache"]
+}
+
+pub fn roam_builtin_kind_state_members() -> Vec<str> {
+    ["info", "models", "modelsRefreshedAt", "promptCache", "source", "problem", "config"]
+}
+
+pub fn roam_builtin_kind_method_members() -> Vec<str> {
+    [
+        "authorize", "signInAgain", "refreshModels", "setPromptCache",
+        "model", "setConnection", "setHeader", "setModel", "setOverride",
+        "replaceConfig", "signInAt",
+    ]
+}
+
+pub fn roam_builtin_kind_info_rungs() -> Vec<str> {
+    ["viewer", "viewer", "admin", "admin", "admin", "admin"]
+}
+
+pub fn roam_builtin_kind_make_rule() -> (str, str) {
+    ("editor", "editor")
+}
+
+pub fn roam_builtin_kind_made_by_people() -> bool {
+    true
+}
+
+pub fn roam_compatible_kind_state_members() -> Vec<str> {
+    roam_builtin_kind_state_members()
+}
+
+pub fn roam_compatible_kind_method_members() -> Vec<str> {
+    roam_builtin_kind_method_members()
+}
+
+// ============================================================================
+// 5. First offered model & model offer (`first-offered.ts`, `model-offer.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamModelChoice {
+    pub provider: str
+    pub model: str
+    pub thinking: str
+}
+
+pub fn roam_first_offered(rows: Option<Vec<RoamProviderRows>>) -> Option<RoamModelChoice> {
+    let .Some(list) = rows else { return .None }
+    let i = list.len()
+    while i > 0u64 {
+        let row = list[i - 1u64]
+        if !row.models.is_empty() {
+            let info = row.models[0u64]
+            return .Some(RoamModelChoice {
+                provider: row.provider.clone(),
+                model: info.model.clone(),
+                thinking: "medium",
+            })
+        }
+        i = i - 1u64
+    }
+    .None
+}
+
+pub fn roam_offered_model(
+    rows: Option<Vec<RoamProviderRows>>,
+    provider: str,
+    model: str
+) -> Option<(str, RoamModelInfo)> {
+    let .Some(list) = rows else { return .None }
+    for row in list {
+        if row.provider == provider {
+            for info in row.models {
+                if info.model == model {
+                    return .Some((row.name.clone(), info.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn roam_model_offer(rows: Vec<RoamProviderRows>, choice: Option<(str, str)>) -> str {
+    match choice {
+        .None => {
+            for row in rows {
+                if !row.models.is_empty() {
+                    return "offered"
+                }
+            }
+            "none"
+        }
+        .Some((provider, model)) => {
+            if roam_offered_model(.Some(rows.clone()), provider, model) is .Some(_) {
+                "offered"
+            } else {
+                "gone"
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Google AI Ultra stored credential rotation (`google-ai-ultra.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamGoogleUltraCredential {
+    pub dpop_key: str
+    pub nonce: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RoamGoogleUltraRotation {
+    pub credential: RoamGoogleUltraCredential
+    pub access: str
+    pub calls: u64
+    pub proofs: Vec<DpopProofRecord>
+}
+
+/// Rotates a stored Google AI Ultra credential: the DPoP key survives every
+/// rotation, and a refresh's new nonce is kept for the next one.
+pub fn roam_google_ultra_rotate(
+    credential: RoamGoogleUltraCredential,
+    local_now_sec: i64,
+    do_refresh: fn(DpopProofRecord) -> (u16, str, Option<str>, Option<i64>)
+) -> std.Result<RoamGoogleUltraRotation, str> {
+    match google_ai_ultra_refresh_with_dpop(credential.nonce.clone(), local_now_sec, do_refresh) {
+        .Ok(res) => .Ok(RoamGoogleUltraRotation {
+            credential: RoamGoogleUltraCredential {
+                dpop_key: credential.dpop_key.clone(),
+                nonce: res.dpop_nonce.clone(),
+            },
+            access: res.access.clone(),
+            calls: res.calls,
+            proofs: res.proofs.clone(),
+        })
+        .Err(e) => .Err(e)
+    }
+}
+
+// ============================================================================
+// 7. Bound held-provider dispatch with stale revision retry
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamBoundDispatch {
+    pub sent: RoamSentRequest
+    pub authorized_revisions: Vec<str>
+}
+
+pub fn RoamHeldProvider.dispatch_bound(
+    mut hp: RoamHeldProvider,
+    model_id: str,
+    authorize: fn(RoamHeldModelDef) -> std.Result<RoamAuthGrant, RoamStoreError>,
+    newer_def: Option<RoamHeldModelDef>,
+    request_headers: Vec<(str, str)>,
+    caller_retention: Option<RoamCacheRetention>,
+    caller_reasoning: Option<ThinkingLevel>
+) -> std.Result<RoamBoundDispatch, RoamStoreError> {
+    let def: Option<RoamHeldModelDef> = .None
+    for m in hp.models {
+        if m.id == model_id {
+            def = .Some(m.clone())
+            break
+        }
+    }
+    let .Some(first_def) = def else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: ${hp.thing} offers no model $model_id" })
+    }
+    let revs: Vec<str> = [first_def.revision.clone()]
+    let grant = match authorize(first_def.clone()) {
+        .Ok(g) => g
+        .Err(err) => {
+            if err.code != ROAM_ERR_STALE {
+                return .Err(err)
+            }
+            let .Some(newer) = newer_def else { return .Err(err) }
+            for i in 0..hp.models.len() {
+                if hp.models[i].id == model_id {
+                    hp.models[i] = newer.clone()
+                }
+            }
+            revs.push(newer.revision.clone())
+            match authorize(newer.clone()) {
+                .Ok(g) => g
+                .Err(err2) => return .Err(err2)
+            }
+        }
+    }
+    match hp.dispatch_chat(model_id, grant, request_headers, caller_retention, caller_reasoning, .None, .None) {
+        .Ok(sent) => .Ok(RoamBoundDispatch { sent, authorized_revisions: revs })
+        .Err(e) => .Err(e)
+    }
+}
+
+// ============================================================================
+// 8. Key command runner (`key-commands.ts`)
+// ============================================================================
+
+pub const ROAM_KEY_COMMAND_TIMEOUT_MS: u64 = 10_000u64
+pub const ROAM_KEY_COMMAND_MAX_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub enum RoamCommandResult {
+    Value { value: str }
+    Failed { kind: str, code: i32 }
+    Stopped
+}
+
+priv fn r3_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) <= 32u8 { start = start + 1u64 }
+    while end > start && s.byte(end - 1u64) <= 32u8 { end = end - 1u64 }
+    s[start..end].clone()
+}
+
+/// Runs key command `command` through `/bin/sh -c` in the server user's home
+/// folder, trimmed and bounded; a cancelled request kills the running command.
+/// Failure results never carry the command text or its output.
+pub fn roam_run_key_command(
+    command: str,
+    cancel: std.tasks.CancelSource
+) -> RoamCommandResult
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    if cancel.is_cancelled() {
+        return .Stopped
+    }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    cmd.cwd = home
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    opts.stdin = .Null
+    opts.stdout = .Capture
+    opts.stderr = .Null
+    let .Ok(child0) = try std.sys.spawn_io(cmd, opts) else {
+        return .Failed { kind: "start", code: 0i32 }
+    }
+    let child = child0
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + ROAM_KEY_COMMAND_TIMEOUT_MS * 1_000_000u64
+    let eof = false
+    while !eof {
+        if cancel.is_cancelled() {
+            child.abort()
+            return .Stopped
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            child.abort()
+            return .Failed { kind: "long", code: 0i32 }
+        }
+        chunk.clear()
+        match try child.read_stdout_within(mut chunk, 10_000_000u64) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    eof = true
+                } else {
+                    if out.len() + n > ROAM_KEY_COMMAND_MAX_BYTES {
+                        child.abort()
+                        return .Failed { kind: "much", code: 0i32 }
+                    }
+                    out.push_bytes(chunk.view_of()[0..n])
+                }
+            }
+            .Err(_) => {
+                if cancel.is_cancelled() {
+                    child.abort()
+                    return .Stopped
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    child.abort()
+                    return .Failed { kind: "long", code: 0i32 }
+                }
+            }
+        }
+    }
+    let exit = match try child.wait() {
+        .Ok(ex) => ex
+        .Err(_) => return .Failed { kind: "start", code: 0i32 }
+    }
+    match exit {
+        .Code { code } => {
+            if code != 0u8 {
+                return .Failed { kind: "exit", code: code.to_i32() }
+            }
+            let text = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+            let value = r3_trim(text)
+            if value.is_empty() {
+                .Failed { kind: "empty", code: 0i32 }
+            } else {
+                .Value { value }
+            }
+        }
+        .Signal { number } => .Failed { kind: "exit", code: 128i32 + number.to_i32() }
+        .Unknown => .Failed { kind: "exit", code: -1i32 }
+    }
+}
+
+// ============================================================================
+// 9. `models.json` shape checks (`models-file-schema.ts`)
+// ============================================================================
+
+priv fn r3_json_positive(v: std.json.Value) -> bool {
+    match jv_number_f64(v) {
+        .Some(f) => f > 0.0
+        .None => false
+    }
+}
+
+priv fn r3_json_nonempty_str(v: std.json.Value) -> bool {
+    match jv_str(v) {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn r3_check_headers_map(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("headers: object") }
+    for val in jv_obj_vals(v) {
+        if jv_str(val) is .None { return .Some("headers: string values") }
+    }
+    .None
+}
+
+priv fn r3_check_thinking_level_map(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("thinkingLevelMap: object") }
+    for val in jv_obj_vals(v) {
+        match val {
+            .Null => ()
+            .Str { .. } => ()
+            _ => return .Some("thinkingLevelMap: string or null")
+        }
+    }
+    .None
+}
+
+priv fn r3_check_input_list(v: std.json.Value) -> Option<str> {
+    if !(v is .List { .. }) { return .Some("input: array") }
+    for item in jv_list_items(v) {
+        match jv_str(item) {
+            .Some(s) if s == "text" || s == "image" => ()
+            _ => return .Some("input: text or image")
+        }
+    }
+    .None
+}
+
+priv fn r3_check_cost_map(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("cost: object") }
+    for val in jv_obj_vals(v) {
+        if jv_number_f64(val) is .None { return .Some("cost: numbers") }
+    }
+    .None
+}
+
+priv fn r3_check_prompt_cache_map(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("promptCache: object") }
+    for key in jv_obj_keys(v) {
+        if key == "short" || key == "long" {
+            if jv_obj_field(v, key) is .Some(val) {
+                if !r3_json_positive(val) { return .Some("promptCache: positive") }
+            }
+        }
+    }
+    .None
+}
+
+priv fn r3_check_sampling_map(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("samplingParams: object") }
+    .None
+}
+
+priv fn r3_check_sampling_by_level(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("samplingParamsByThinkingLevel: object") }
+    for val in jv_obj_vals(v) {
+        if !(val is .Object { .. }) { return .Some("samplingParamsByThinkingLevel: object values") }
+    }
+    .None
+}
+
+priv fn r3_check_file_compat(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("compat: object") }
+    .None
+}
+
+priv fn r3_check_file_model_obj(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("model: object") }
+    match jv_obj_field(v, "id") {
+        .Some(idv) if r3_json_nonempty_str(idv) => ()
+        _ => return .Some("model.id: non-empty string")
+    }
+    if jv_obj_field(v, "name") is .Some(nv) && !r3_json_nonempty_str(nv) { return .Some("model.name: non-empty string") }
+    if jv_obj_field(v, "api") is .Some(av) && !r3_json_nonempty_str(av) { return .Some("model.api: non-empty string") }
+    if jv_obj_field(v, "baseUrl") is .Some(bv) && !r3_json_nonempty_str(bv) { return .Some("model.baseUrl: non-empty string") }
+    if jv_obj_field(v, "reasoning") is .Some(rv) {
+        if !(rv is .Bool { .. }) { return .Some("model.reasoning: bool") }
+    }
+    if jv_obj_field(v, "thinkingLevelMap") is .Some(tlv) {
+        if r3_check_thinking_level_map(tlv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "input") is .Some(iv) {
+        if r3_check_input_list(iv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "cost") is .Some(cv) {
+        if r3_check_cost_map(cv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "promptCache") is .Some(pcv) {
+        if r3_check_prompt_cache_map(pcv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "contextWindow") is .Some(cwv) {
+        if !r3_json_positive(cwv) { return .Some("model.contextWindow: positive number") }
+    }
+    if jv_obj_field(v, "maxTokens") is .Some(mtv) {
+        if !r3_json_positive(mtv) { return .Some("model.maxTokens: positive number") }
+    }
+    if jv_obj_field(v, "samplingParams") is .Some(spv) {
+        if r3_check_sampling_map(spv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "samplingParamsByThinkingLevel") is .Some(splv) {
+        if r3_check_sampling_by_level(splv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "headers") is .Some(hv) {
+        if r3_check_headers_map(hv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "compat") is .Some(cpv) {
+        if r3_check_file_compat(cpv) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+priv fn r3_check_file_override_obj(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .Some("override: object") }
+    if jv_obj_field(v, "name") is .Some(nv) && !r3_json_nonempty_str(nv) { return .Some("override.name: non-empty string") }
+    if jv_obj_field(v, "reasoning") is .Some(rv) {
+        if !(rv is .Bool { .. }) { return .Some("override.reasoning: bool") }
+    }
+    if jv_obj_field(v, "thinkingLevelMap") is .Some(tlv) {
+        if r3_check_thinking_level_map(tlv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "input") is .Some(iv) {
+        if r3_check_input_list(iv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "cost") is .Some(cv) {
+        if r3_check_cost_map(cv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "promptCache") is .Some(pcv) {
+        if r3_check_prompt_cache_map(pcv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "contextWindow") is .Some(cwv) {
+        if !r3_json_positive(cwv) { return .Some("override.contextWindow: positive number") }
+    }
+    if jv_obj_field(v, "maxTokens") is .Some(mtv) {
+        if !r3_json_positive(mtv) { return .Some("override.maxTokens: positive number") }
+    }
+    if jv_obj_field(v, "samplingParams") is .Some(spv) {
+        if r3_check_sampling_map(spv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "samplingParamsByThinkingLevel") is .Some(splv) {
+        if r3_check_sampling_by_level(splv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "headers") is .Some(hv) {
+        if r3_check_headers_map(hv) is .Some(e) { return .Some(e) }
+    }
+    if jv_obj_field(v, "compat") is .Some(cpv) {
+        if r3_check_file_compat(cpv) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+/// `models.json` root: closed object with required `providers` map; each entry
+/// is raw (its owner checks it).
+pub fn roam_models_file_root_problem(raw: str) -> Option<str> {
+    let .Some(v) = jv_decode(raw) else { return .Some("invalid JSON") }
+    if !(v is .Object { .. }) { return .Some("root: object") }
+    for key in jv_obj_keys(v) {
+        if key != "providers" { return .Some("root: unknown field $key") }
+    }
+    match jv_obj_field(v, "providers") {
+        .Some(pv) if pv is .Object { .. } => .None
+        _ => .Some("root.providers: object required")
+    }
+}
+
+pub fn roam_models_file_provider_problem(raw: str) -> Option<str> {
+    let .Some(v) = jv_decode(raw) else { return .Some("invalid JSON") }
+    if !(v is .Object { .. }) { return .Some("provider: object") }
+    for key in jv_obj_keys(v) {
+        let val = jv_obj_field(v, key) ?? std.json.Value.Null
+        if key == "name" || key == "baseUrl" || key == "apiKey" || key == "api" {
+            if !r3_json_nonempty_str(val) { return .Some("provider.$key: non-empty string") }
+        } else if key == "oauth" {
+            match jv_str(val) {
+                .Some(s) if s == "radius" => ()
+                _ => return .Some("provider.oauth: radius")
+            }
+        } else if key == "headers" {
+            if r3_check_headers_map(val) is .Some(e) { return .Some(e) }
+        } else if key == "compat" {
+            if r3_check_file_compat(val) is .Some(e) { return .Some(e) }
+        } else if key == "authHeader" {
+            if !(val is .Bool { .. }) { return .Some("provider.authHeader: bool") }
+        } else if key == "models" {
+            if !(val is .List { .. }) { return .Some("provider.models: array") }
+            for item in jv_list_items(val) {
+                if r3_check_file_model_obj(item) is .Some(e) { return .Some(e) }
+            }
+        } else if key == "modelOverrides" {
+            if !(val is .Object { .. }) { return .Some("provider.modelOverrides: object") }
+            for ov in jv_obj_vals(val) {
+                if r3_check_file_override_obj(ov) is .Some(e) { return .Some(e) }
+            }
+        }
+        // Unknown fields pass (open object).
+    }
+    .None
+}
+
+pub fn roam_models_file_model_problem(raw: str) -> Option<str> {
+    let .Some(v) = jv_decode(raw) else { return .Some("invalid JSON") }
+    r3_check_file_model_obj(v)
+}
+
+pub fn roam_models_file_override_problem(raw: str) -> Option<str> {
+    let .Some(v) = jv_decode(raw) else { return .Some("invalid JSON") }
+    r3_check_file_override_obj(v)
+}
+
+// ============================================================================
+// 10. Configuration route comparison (`provider-config.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamRouteModel {
+    pub model: str
+    pub base_url: Option<str> = .None
+    pub api: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RoamConfigRoute {
+    pub base_url: Option<str> = .None
+    pub api: Option<str> = .None
+    pub models: Vec<RoamRouteModel> = []
+}
+
+priv fn r3_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn roam_config_route_of_entry(entry_json: str) -> RoamConfigRoute {
+    let .Some(v) = jv_decode(entry_json) else { return RoamConfigRoute {} }
+    let base_url: Option<str> = match jv_obj_field(v, "baseUrl") { .Some(bv) => jv_str(bv), .None => .None }
+    let api: Option<str> = match jv_obj_field(v, "api") { .Some(av) => jv_str(av), .None => .None }
+    let models: Vec<RoamRouteModel> = []
+    if jv_obj_field(v, "models") is .Some(mv) {
+        if mv is .List { .. } {
+            for item in jv_list_items(mv) {
+                let id = match jv_obj_field(item, "id") { .Some(iv) => jv_str(iv) ?? "", .None => "" }
+                let mb: Option<str> = match jv_obj_field(item, "baseUrl") { .Some(bv) => jv_str(bv), .None => .None }
+                let ma: Option<str> = match jv_obj_field(item, "api") { .Some(av) => jv_str(av), .None => .None }
+                let same_base = r3_opt_str_eq(mb, base_url)
+                let same_api = r3_opt_str_eq(ma, api)
+                if !same_base || !same_api {
+                    models.push(RoamRouteModel {
+                        model: id,
+                        base_url: if same_base { .None } else { mb },
+                        api: if same_api { .None } else { ma },
+                    })
+                }
+            }
+        }
+    }
+    RoamConfigRoute { base_url: base_url.clone(), api: api.clone(), models: models.clone() }
+}
+
+pub fn roam_config_route_with_models(
+    base_url: Option<str>,
+    api: Option<str>,
+    models: Vec<RoamRouteModel>
+) -> RoamConfigRoute {
+    RoamConfigRoute { base_url: base_url.clone(), api: api.clone(), models: models.clone() }
+}
+
+priv fn r3_route_own_models(route: RoamConfigRoute) -> Vec<RoamRouteModel> {
+    let out: Vec<RoamRouteModel> = []
+    for m in route.models {
+        let same_base = r3_opt_str_eq(m.base_url, route.base_url)
+        let same_api = r3_opt_str_eq(m.api, route.api)
+        let nb: Option<str> = if same_base { .None } else { m.base_url.clone() }
+        let na: Option<str> = if same_api { .None } else { m.api.clone() }
+        if nb is .Some(_) || na is .Some(_) {
+            out.push(RoamRouteModel { model: m.model.clone(), base_url: nb, api: na })
+        }
+    }
+    out
+}
+
+/// Compares two routes field by field, ignoring a model's address/API where it
+/// equals its route's own on either side, and models in any order.
+pub fn roam_same_config_route(a: RoamConfigRoute, b: RoamConfigRoute) -> bool {
+    if a.base_url != b.base_url || a.api != b.api { return false }
+    let one = r3_route_own_models(a)
+    let other = r3_route_own_models(b)
+    if one.len() != other.len() { return false }
+    for om in one {
+        let found = false
+        for tm in other {
+            if tm.model == om.model && tm.base_url == om.base_url && tm.api == om.api {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// ============================================================================
+// 11. Kept provider setup (`provider-setup.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum RoamLayerRead {
+    Read { providers_json: str }
+    Unreadable
+}
+
+@derive(Eq, Show)
+pub struct RoamModelsFileState {
+    pub generation: u64 = 0u64
+    pub pi: RoamLayerRead = .Read { providers_json: "{}" }
+    pub admin: RoamLayerRead = .Read { providers_json: "{}" }
+}
+
+@derive(Eq, Show)
+pub struct RoamKeptDeclaration {
+    pub provider: str
+    pub key: str
+    pub layer: RoamConfigLayer
+}
+
+@derive(Eq, Show)
+pub struct RoamEffectiveSetup {
+    pub kind: str // "none" | "pending" | "file"
+    pub entry_json: str = ""
+    pub layer: RoamConfigLayer = .Pi
+    pub generation: u64 = 0u64
+    pub revision: str = ""
+    pub route: RoamConfigRoute = RoamConfigRoute {}
+}
+
+pub fn roam_effective_setup_none() -> RoamEffectiveSetup {
+    RoamEffectiveSetup { kind: "none" }
+}
+
+pub fn roam_effective_setup_pending() -> RoamEffectiveSetup {
+    RoamEffectiveSetup { kind: "pending" }
+}
+
+priv fn r3_json_canonical(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => value.text.clone()
+        .Str { value } => jv_encode(.Str { value: value.clone() })
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(r3_json_canonical(jv_clone(items[i])))
+            }
+            "[${join_strs(parts, ",")}]"
+        }
+        .Object { keys, values } => {
+            let idx: Vec<u64> = []
+            for i in 0..keys.len() { idx.push(i) }
+            // insertion sort indices by key
+            for i in 1..idx.len() {
+                let j = i
+                while j > 0u64 && keys[idx[j]] < keys[idx[j - 1u64]] {
+                    let tmp = idx[j]
+                    idx[j] = idx[j - 1u64]
+                    idx[j - 1u64] = tmp
+                    j = j - 1u64
+                }
+            }
+            let parts: Vec<str> = []
+            for k in idx {
+                parts.push("${jv_encode(.Str { value: keys[k].clone() })}:${r3_json_canonical(jv_clone(values[k]))}")
+            }
+            "{${join_strs(parts, ",")}}"
+        }
+    }
+}
+
+priv fn r3_json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    r3_json_canonical(jv_clone(a)) == r3_json_canonical(jv_clone(b))
+}
+
+priv fn r3_layer_read(state: RoamModelsFileState, layer: RoamConfigLayer) -> RoamLayerRead {
+    match layer {
+        .Pi => state.pi.clone()
+        .Admin => state.admin.clone()
+    }
+}
+
+/// Reads a kept provider's effective setup from models.json's state: the entry
+/// at its declaration's layer while settled, else pending. The revision is kept
+/// for the same entry at the same layer, a new one when either changed.
+pub fn roam_kept_setup(
+    provider: str,
+    state: RoamModelsFileState,
+    settled: Vec<str>,
+    declarations: Vec<RoamKeptDeclaration>,
+    last: Option<RoamEffectiveSetup>
+) -> RoamEffectiveSetup {
+    let is_settled = false
+    for s in settled { if s == provider { is_settled = true; break } }
+    if !is_settled {
+        return roam_effective_setup_pending()
+    }
+    let decl: Option<RoamKeptDeclaration> = .None
+    for d in declarations {
+        if d.provider == provider { decl = .Some(d.clone()); break }
+    }
+    let .Some(d) = decl else { return roam_effective_setup_pending() }
+    let layer_read = r3_layer_read(state, d.layer)
+    let .Read { providers_json } = layer_read else { return roam_effective_setup_pending() }
+    let .Some(root) = jv_decode(providers_json) else { return roam_effective_setup_pending() }
+    let .Some(entry) = jv_obj_field(root, d.key) else { return roam_effective_setup_pending() }
+    if !(entry is .Object { .. }) { return roam_effective_setup_pending() }
+    let entry_json = r3_json_canonical(jv_clone(entry))
+    let revision = "file:${r3_layer_name(d.layer)}:$entry_json"
+    if last is .Some(prev) {
+        if prev.kind == "file" && prev.layer == d.layer && r3_json_equal(jv_decode(prev.entry_json) ?? .Null, jv_clone(entry)) {
+            revision = prev.revision.clone()
+        }
+    }
+    RoamEffectiveSetup {
+        kind: "file",
+        entry_json,
+        layer: d.layer,
+        generation: state.generation,
+        revision,
+        route: roam_config_route_of_entry(r3_json_canonical(jv_clone(entry))),
+    }
+}
+
+priv fn r3_layer_name(layer: RoamConfigLayer) -> str {
+    match layer {
+        .Pi => "pi"
+        .Admin => "admin"
+    }
+}
+
+// ============================================================================
+// 12. Setup index (`setup-index.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamSetupModel {
+    pub id: str
+    pub headers: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub struct RoamSetupSpec {
+    pub provider: str
+    pub identity: u64 = 0u64
+    pub revision: str = ""
+    pub route: RoamConfigRoute = RoamConfigRoute {}
+    pub models: Vec<RoamSetupModel> = []
+    pub overrides: Vec<(str, Vec<(str, str)>)> = []
+}
+
+@derive(Eq, Show)
+pub struct RoamSetupIndex {
+    pub provider: str
+    pub setup_identity: u64 = 0u64
+    pub revision: str = ""
+    pub route: RoamConfigRoute = RoamConfigRoute {}
+    pub model_headers: Vec<(str, Vec<(str, str)>)> = []
+    pub signed_here: Vec<(str, bool)> = []
+}
+
+pub fn roam_setup_spec_new(
+    provider: str,
+    identity: u64,
+    revision: str,
+    route: RoamConfigRoute,
+    models: Vec<RoamSetupModel>,
+    overrides: Vec<(str, Vec<(str, str)>)>
+) -> RoamSetupSpec {
+    RoamSetupSpec {
+        provider: provider.clone(),
+        identity,
+        revision: revision.clone(),
+        route: route.clone(),
+        models: models.clone(),
+        overrides: overrides.clone(),
+    }
+}
+
+pub fn roam_setup_spec_none(provider: str, identity: u64) -> RoamSetupSpec {
+    RoamSetupSpec {
+        provider: provider.clone(),
+        identity,
+        revision: "",
+        route: RoamConfigRoute {},
+        models: [],
+        overrides: [],
+    }
+}
+
+pub fn roam_setup_spec_copy_as_new(spec: RoamSetupSpec, new_identity: u64) -> RoamSetupSpec {
+    RoamSetupSpec {
+        provider: spec.provider.clone(),
+        identity: new_identity,
+        revision: spec.revision.clone(),
+        route: spec.route.clone(),
+        models: spec.models.clone(),
+        overrides: spec.overrides.clone(),
+    }
+}
+
+pub fn roam_setup_index(provider: str, spec: RoamSetupSpec) -> RoamSetupIndex {
+    let headers: Vec<(str, Vec<(str, str)>)> = []
+    for m in spec.models {
+        if !m.headers.is_empty() {
+            let merged = merge_headers([], m.headers.clone())
+            // replace existing entry by model id if present
+            let replaced = false
+            for i in 0..headers.len() {
+                if headers[i].0 == m.id {
+                    headers[i] = (m.id.clone(), merged.clone())
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                headers.push((m.id.clone(), merged))
+            }
+        }
+    }
+    for pair in spec.overrides {
+        let mid = pair.0.clone()
+        let over_headers = pair.1.clone()
+        let base: Vec<(str, str)> = []
+        for h in headers {
+            if h.0 == mid {
+                base = h.1.clone()
+                break
+            }
+        }
+        let merged = merge_headers(base, over_headers)
+        if !merged.is_empty() {
+            let replaced = false
+            for i in 0..headers.len() {
+                if headers[i].0 == mid {
+                    headers[i] = (mid.clone(), merged.clone())
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                headers.push((mid.clone(), merged))
+            }
+        }
+    }
+    RoamSetupIndex {
+        provider: provider.clone(),
+        setup_identity: spec.identity,
+        revision: spec.revision.clone(),
+        route: spec.route.clone(),
+        model_headers: headers,
+        signed_here: [],
+    }
+}
+
+pub fn roam_setup_model_headers(index: RoamSetupIndex, model_id: str) -> Option<Vec<(str, str)>> {
+    for h in index.model_headers {
+        if h.0 == model_id {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Whether token's stored credential was signed in for `signed_for`: compared
+/// once per token and kept.
+pub fn roam_signed_for_here(
+    mut index: RoamSetupIndex,
+    token: str,
+    signed_for: Option<RoamConfigRoute>
+) -> bool {
+    for cached in index.signed_here {
+        if cached.0 == token {
+            return cached.1
+        }
+    }
+    let route = match signed_for { .Some(r) => r, .None => RoamConfigRoute {} }
+    let ok = roam_same_config_route(index.route.clone(), route)
+    index.signed_here.push((token.clone(), ok))
+    ok
+}
+
+// ============================================================================
+// 13. Models-in-use refresh/definition hooks (`models-in-use.ts`)
+// ============================================================================
+
+/// Fetches a model in use again when its definition changed in a way its row
+/// summary does not show (e.g. prompt cache tier), keeping the current
+/// definition live until the new fetch completes.
+pub fn roam_miu_reconcile_definition_change(
+    mut miu: RoamModelsInUse,
+    provider: str,
+    model_id: str,
+    changed: RoamHeldModelDef
+) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..miu.entries.len() {
+        if miu.entries[i].provider == provider && miu.entries[i].model_id == model_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return .None }
+    let cur = miu.entries[i].clone()
+    let same = false
+    if cur.definition is .Some(existing) {
+        same = existing.name == changed.name
+            && existing.max_tokens == changed.max_tokens
+            && existing.reasoning == changed.reasoning
+            && existing.prompt_cache_short == changed.prompt_cache_short
+            && existing.headers == changed.headers
+            && existing.revision == changed.revision
+    }
+    if same { return .None }
+    let gen = miu.next_gen
+    miu.next_gen = gen + 1u64
+    miu.fetch_calls = miu.fetch_calls + 1u64
+    miu.entries[i].fetch_gen = gen
+    miu.entries[i].refused = false
+    .Some(gen)
+}
+
+/// Notes that a provider's models refreshed while none followed its in-use
+/// models: the next hold reconciles it again even when its rows are unchanged.
+pub fn roam_miu_note_refresh(mut miu: RoamModelsInUse, provider: str) -> () {
+    for p in miu.pending_providers {
+        if p == provider { return }
+    }
+    miu.pending_providers.push(provider.clone())
+}
+
+pub fn roam_miu_reconcile_after_refresh(
+    mut miu: RoamModelsInUse,
+    provider_present: bool,
+    provider: str,
+    model_id: str,
+    offered_info: Option<RoamModelInfo>,
+    defined_rev: str
+) -> Option<u64> {
+    let pending = false
+    for p in miu.pending_providers {
+        if p == provider { pending = true; break }
+    }
+    if provider_present && pending && offered_info is .Some(_) {
+        let next_pending: Vec<str> = []
+        for p in miu.pending_providers {
+            if p != provider { next_pending.push(p.clone()) }
+        }
+        miu.pending_providers = next_pending
+        let .Some(info) = offered_info else { return .None }
+        let sig = roam_model_row_signature(info, defined_rev)
+        let idx: Option<u64> = .None
+        for i in 0..miu.entries.len() {
+            if miu.entries[i].provider == provider && miu.entries[i].model_id == model_id {
+                idx = .Some(i)
+                break
+            }
+        }
+        let gen = miu.next_gen
+        miu.next_gen = gen + 1u64
+        miu.fetch_calls = miu.fetch_calls + 1u64
+        match idx {
+            .Some(i) => {
+                miu.entries[i].row_sig = sig
+                miu.entries[i].fetch_gen = gen
+                miu.entries[i].refused = false
+            }
+            .None => {
+                miu.entries.push(RoamInUseEntry {
+                    provider: provider.clone(),
+                    model_id: model_id.clone(),
+                    row_sig: sig,
+                    fetch_gen: gen,
+                })
+            }
+        }
+        return .Some(gen)
+    }
+    miu.reconcile(provider_present, provider, model_id, offered_info, defined_rev)
+}
+
+// ============================================================================
+// 14. Lazy provider loader (`server.ts`: one load for callers, retried on failure)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RoamLazyProviderState {
+    pub loaded: Option<str> = .None
+    pub attempts: u64 = 0u64
+    pub in_flight: bool = false
+    pub seq: u64 = 0u64
+    pub failed_seq: u64 = 0u64
+    pub last_error: str = ""
+}
+
+pub fn RoamLazyProviderState.new() -> RoamLazyProviderState {
+    RoamLazyProviderState {}
+}
+
+/// Loads the provider once for the callers of its first use; concurrent callers
+/// share the in-flight result, and a failed load is forgotten so the next
+/// caller tries again.
+pub fn roam_lazy_provider_get(
+    state: std.sync.Shared<std.sync.Mutex<RoamLazyProviderState>>,
+    load: () -> std.Result<str, str>
+) -> std.Result<str, str> needs { std.sys.Clock } {
+    let wait_seq = 0u64
+    loop {
+        // Decide under the lock: cached, start a load, or wait on the current one.
+        let decision = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.loaded is .Some(v) {
+                (0u8, v.clone(), 0u64)
+            } else if !st.in_flight {
+                st.in_flight = true
+                st.attempts = st.attempts + 1u64
+                st.seq = st.seq + 1u64
+                (1u8, "", st.seq)
+            } else {
+                (2u8, "", st.seq)
+            }
+        }
+        if decision.0 == 0u8 {
+            return .Ok(decision.1.clone())
+        }
+        if decision.0 == 1u8 {
+            let my_seq = decision.2
+            let res = load()
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.in_flight = false
+                match res.clone() {
+                    .Ok(v) => st.loaded = .Some(v)
+                    .Err(e) => {
+                        st.failed_seq = my_seq
+                        st.last_error = e
+                    }
+                }
+            }
+            return res
+        }
+        // Someone else is loading this attempt: wait for it, then share its outcome.
+        if wait_seq == 0u64 {
+            wait_seq = decision.2
+        }
+        std.time.sleep(std.time.millis(2))
+        let outcome = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.loaded is .Some(v) {
+                (0u8, v.clone(), "")
+            } else if !st.in_flight && st.failed_seq == wait_seq {
+                (1u8, "", st.last_error.clone())
+            } else {
+                (2u8, "", "")
+            }
+        }
+        if outcome.0 == 0u8 {
+            return .Ok(outcome.1.clone())
+        }
+        if outcome.0 == 1u8 {
+            return .Err(outcome.2.clone())
+        }
+    }
+    .Err("unreachable")
+}
