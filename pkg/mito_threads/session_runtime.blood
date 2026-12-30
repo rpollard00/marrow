@@ -9,12 +9,18 @@
 ///   - `DesiredStateWatcher`: projected desired-column watcher isolated from worker and subagent
 ///     reports (`own_agent_report`).
 ///   - `ConversationObservationHub`: refcounted single observation per conversation across
-///     concurrent readers.
+///     concurrent readers (integrated with `SessionWorkerRouter`).
+///   - `SessionSettingsWatcher`: live agent-thing settings follower with `ended` latch on
+///     archive/restore, separate `defaults_version` vs `conversations_version` tracking, and
+///     synchronous `move_location_synced` read-your-writes barrier.
 ///   - `SessionHolding`: worker-side thing bindings (shared kind/current interface hold,
-///     distinct older interface hold, whole initial publish, slot stability, tools-only skip).
+///     distinct older interface hold, whole initial publish, slot stability, tools-only skip,
+///     and `session_access` admission gate).
 ///   - Two-phase stop (`StopCancelToken`, `PendingStopHandle`, `begin_stop_conversation`,
-///     `finish_stop_conversation`, `finish_pending_stops`) and strict safe-integer
-///     `deliver_request_wake`.
+///     `finish_stop_conversation`, `finish_pending_stops`), parts-readiness-gated stop
+///     (`stop_conversation_when_ready`, `control_stop_when_ready`), and strict safe-integer
+///     request delivery (`deliver_request_wake`, `place_request_delivery`,
+///     `place_request_delivery_when_ready`).
 namespace marrow.mito_threads
 
 pub const FIRST_HERE: u64 = 4u64
@@ -368,6 +374,306 @@ pub fn SessionStore.count_conv_entries(s: SessionStore, session_id: str, conv_ke
     s_bt(st, 2, conv_key)?
     let .Row = s_step(st)? else { return 0 }
     st.col_i64(0)
+}
+
+/// Persists the worker's scheduling pause state in `rs_meta`.
+pub fn SessionStore.set_scheduling_paused(s: SessionStore, paused: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st = s_prep(s, "INSERT INTO rs_meta(key, val_int) VALUES ('scheduling_paused', ?1) ON CONFLICT(key) DO UPDATE SET val_int = excluded.val_int;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bi(st, 1, if paused { 1 } else { 0 })?
+    let _ = s_step(st)?
+}
+
+/// Reads whether the worker's scheduling loop is currently paused.
+pub fn SessionStore.is_scheduling_paused(s: SessionStore) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st = s_prep(s, "SELECT val_int FROM rs_meta WHERE key = 'scheduling_paused';")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    let .Row = s_step(st)? else { return false }
+    st.col_i64(0) != 0
+}
+
+/// Returns true when the session workspace or the specific conversation row is archived/removed.
+pub fn SessionStore.is_conversation_archived(
+    s: SessionStore,
+    session_id: str,
+    conv_key: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if s.is_workspace_archived_effective(session_id)? {
+        return true
+    }
+    let .Some(ag) = s.get_agent_by_session(session_id)? else { return true }
+    let st = s_prep(s, "SELECT archived FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND conversation_key = ?2;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, ag.agent_thing_id)?
+    s_bt(st, 2, conv_key)?
+    let .Row = s_step(st)? else { return false }
+    st.col_i64(0) != 0
+}
+
+/// Request delivery payload (`request-delivery.test.ts` #5584, #5586).
+@derive(Eq, Show)
+pub enum RequestDeliveryKind {
+    Raised { request_id: str, conv_key: str, tool_call: str }
+    Settled { request_id: str, conv_key: str, tool_call: str, status: str, answer_json: str }
+}
+
+/// Receipt returned by `place_request_delivery`.
+@derive(Eq, Show)
+pub enum RequestDeliveryReceipt {
+    Delivered { entry_id: i64 }
+    Gone
+}
+
+priv fn submission_request_key(delivery: RequestDeliveryKind) -> str {
+    match delivery {
+        .Raised { request_id, .. } => "raised:$request_id"
+        .Settled { request_id, .. } => "settled:$request_id"
+    }
+}
+
+priv fn delivery_conv_key(delivery: RequestDeliveryKind) -> str {
+    match delivery {
+        .Raised { conv_key, .. } => conv_key.clone()
+        .Settled { conv_key, .. } => conv_key.clone()
+    }
+}
+
+/// Fails the active run on `(session_id, conv_key)` with `afterFailedRun: "withdraw"` semantics:
+/// marks `live_run_active = 0`, `run_failure_reason = 'model_error'`, and transitions any
+/// `queued` submission rows for that conversation to `withdrawn` with `entry_id = NULL`.
+pub fn SessionStore.fail_conv_run_withdraw(
+    mut s: SessionStore,
+    session_id: str,
+    conv_key: str,
+    error_detail: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    s_begin(s)?
+    let st_c = s_prep(s, "UPDATE rs_conversations SET live_run_active = 0, run_failure_reason = 'model_error', run_failure_detail = ?1 WHERE session_id = ?2 AND conversation_key = ?3;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_c)
+    s_bt(st_c, 1, error_detail)?
+    s_bt(st_c, 2, session_id)?
+    s_bt(st_c, 3, conv_key)?
+    let _ = s_step(st_c)?
+
+    let st_sel = s_prep(s, "SELECT id FROM rs_submissions WHERE session_id = ?1 AND conversation_key = ?2 AND status = 'queued';")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_sel)
+    s_bt(st_sel, 1, session_id)?
+    s_bt(st_sel, 2, conv_key)?
+    let withdrawn: u64 = 0u64
+    loop {
+        match s_step(st_sel)? {
+            .Row => { withdrawn += 1u64 }
+            .Done => break
+        }
+    }
+
+    let st_u = s_prep(s, "UPDATE rs_submissions SET status = 'withdrawn', entry_id = NULL WHERE session_id = ?1 AND conversation_key = ?2 AND status = 'queued';")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_u)
+    s_bt(st_u, 1, session_id)?
+    s_bt(st_u, 2, conv_key)?
+    let _ = s_step(st_u)?
+    s_commit(mut s)?
+    withdrawn
+}
+
+/// Records a queued request-delivery submission row in `rs_submissions` while a run is active.
+pub fn SessionStore.queue_request_submission(
+    mut s: SessionStore,
+    session_id: str,
+    delivery: RequestDeliveryKind
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let conv_key = delivery_conv_key(delivery.clone())
+    let req_key = submission_request_key(delivery)
+    s_begin(s)?
+    let st = s_prep(s, "INSERT INTO rs_submissions(session_id, conversation_key, request_id, status, entry_id) VALUES (?1, ?2, ?3, 'queued', NULL) ON CONFLICT(session_id, conversation_key, request_id) DO NOTHING;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, session_id)?
+    s_bt(st, 2, conv_key)?
+    s_bt(st, 3, req_key)?
+    let _ = s_step(st)?
+    s_commit(mut s)?
+    req_key
+}
+
+/// Reads the `status` and optional `entry_id` of a `rs_submissions` row.
+pub fn SessionStore.get_submission_status(
+    s: SessionStore,
+    session_id: str,
+    conv_key: str,
+    request_key: str
+) -> Option<(str, Option<i64>)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st = s_prep(s, "SELECT status, entry_id IS NOT NULL, COALESCE(entry_id, 0) FROM rs_submissions WHERE session_id = ?1 AND conversation_key = ?2 AND request_id = ?3;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, session_id)?
+    s_bt(st, 2, conv_key)?
+    s_bt(st, 3, request_key)?
+    let .Row = s_step(st)? else { return .None }
+    let status = col_text_req(st, 0)?
+    let eid: Option<i64> = if st.col_i64(1) != 0 { .Some(st.col_i64(2)) } else { .None }
+    .Some((status, eid))
+}
+
+/// Places a request card (`raised:<id>`) or passive withdrawn reply (`settled:<id>`) inside
+/// real SQLite `rs_entries` and `rs_submissions`.
+/// - Idempotent: if a `delivered` submission already exists, returns the exact same receipt
+///   even if the conversation is now archived.
+/// - Refuses new deliveries to archived conversations with `.Gone` without altering scheduling.
+/// - Legacy `.Raised` cards write `model_json = '[]'` and key `raised:<id>` (never `card:<id>`).
+/// - `.Settled` replies after a withdrawn run store `pi.requests.reply` passively without
+///   setting `live_run_active = 1` or enqueueing an inbox wake.
+pub fn SessionStore.place_request_delivery(
+    mut s: SessionStore,
+    session_id: str,
+    delivery: RequestDeliveryKind
+) -> RequestDeliveryReceipt
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let conv_key = delivery_conv_key(delivery.clone())
+    let req_key = submission_request_key(delivery.clone())
+
+    // Idempotent check runs before archive refusal so redeliveries preserve their receipt.
+    if s.get_submission_status(session_id, conv_key, req_key)? is .Some((st_label, .Some(existing_eid))) {
+        if st_label == "delivered" {
+            return .Delivered { entry_id: existing_eid }
+        }
+    }
+
+    if s.is_conversation_archived(session_id, conv_key)? {
+        return .Gone
+    }
+
+    let (kind, data_json, model_json, text_content) = match delivery {
+        .Raised { request_id, tool_call, .. } => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("request", request_id)
+                w.field_str("toolCall", tool_call)
+            }
+            ("pi.requests.card", w.finish(), "[]", "")
+        }
+        .Settled { request_id, tool_call, status, answer_json, .. } => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("request", request_id)
+                w.field_str("status", status)
+                try {
+                    w.field_raw("answer", answer_json)?
+                } catch {
+                    std.json.Bad { .. } => fail .InvalidInput { detail: "invalid answer JSON" }
+                }
+                w.field_str("toolCall", tool_call)
+            }
+            let data = w.finish()
+            let mw = std.json.Writer.new()
+            mw.array { mut mw =>
+                mw.object { mut mw =>
+                    mw.field_str("role", "user")
+                    mw.field_str("content", "Request reply (JSON): $data")
+                }
+            }
+            ("pi.requests.reply", data, mw.finish(), answer_json.clone())
+        }
+    }
+
+    s_begin(s)?
+    let st_ins = s_prep(s, "INSERT INTO rs_entries(session_id, conversation_key, kind, data_json, model_json, role, text_content, stop_reason, has_author, author_json, timestamp_ms) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, '', 0, '', 0);")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_ins)
+    s_bt(st_ins, 1, session_id)?
+    s_bt(st_ins, 2, conv_key)?
+    s_bt(st_ins, 3, kind)?
+    s_bt(st_ins, 4, data_json)?
+    s_bt(st_ins, 5, model_json)?
+    s_bt(st_ins, 6, text_content)?
+    let _ = s_step(st_ins)?
+    let eid = s.db.last_insert_rowid()
+
+    let st_sub = s_prep(s, "INSERT INTO rs_submissions(session_id, conversation_key, request_id, status, entry_id) VALUES (?1, ?2, ?3, 'delivered', ?4) ON CONFLICT(session_id, conversation_key, request_id) DO UPDATE SET status = 'delivered', entry_id = excluded.entry_id;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_sub)
+    s_bt(st_sub, 1, session_id)?
+    s_bt(st_sub, 2, conv_key)?
+    s_bt(st_sub, 3, req_key)?
+    s_bi(st_sub, 4, eid)?
+    let _ = s_step(st_sub)?
+    s_commit(mut s)?
+    .Delivered { entry_id: eid }
+}
+
+/// Waits on `ready_ch` before checking archive state and placing `delivery` (`#5584`).
+/// Never modifies `scheduling_paused`.
+pub fn SessionStore.place_request_delivery_when_ready(
+    mut s: SessionStore,
+    session_id: str,
+    delivery: RequestDeliveryKind,
+    ready_ch: std.sync.Channel<bool>
+) -> RequestDeliveryReceipt
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let ready = (try ready_ch.recv()).ok() ?? false
+    if !ready {
+        return .Gone
+    }
+    s.place_request_delivery(session_id, delivery)?
+}
+
+/// Waits on `parts_ready` before calling `stop_conversation`; if `tok` was cancelled as the wait
+/// ended, performs zero DB commits and leaves `stops_count` and `run_failure_reason` untouched.
+pub fn SessionStore.stop_conversation_when_ready(
+    mut s: SessionStore,
+    session_id: str,
+    conv_key: str,
+    parts_ready: std.sync.Channel<bool>,
+    tok: StopCancelToken
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let ready = (try parts_ready.recv()).ok() ?? false
+    if !ready || tok.is_set() {
+        return false
+    }
+    s.set_scheduling_paused(false)?
+    s.stop_conversation(session_id, conv_key)?
+    true
+}
+
+/// Waits on `parts_ready` before calling `control_stop`; respects `tok` cancellation after wait.
+pub fn SessionStore.control_stop_when_ready(
+    mut s: SessionStore,
+    session_id: str,
+    caller: SessionPrincipal,
+    conversation: Option<str>,
+    parts_ready: std.sync.Channel<bool>,
+    tok: StopCancelToken
+) -> ControlStopResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let ready = (try parts_ready.recv()).ok() ?? false
+    if !ready || tok.is_set() {
+        fail .InvalidInput { detail: "stop cancelled before starting" }
+    }
+    s.set_scheduling_paused(false)?
+    s.control_stop(session_id, caller, conversation)?
 }
 
 // ============================================================================
@@ -763,18 +1069,22 @@ priv struct RouterState {
 }
 
 /// Routes caller requests to session workers gated strictly by `SessionStore.session_access`.
-/// Starts a worker lazily only after access succeeds; archiving cuts off all active readers.
+/// Starts a worker lazily only after access succeeds; archiving/removal cuts off all active readers
+/// and closes shared conversation observations owned by `obs_hub`.
 pub struct SessionWorkerRouter {
     priv state: std.sync.Shared<std.sync.Mutex<RouterState>>
+    pub obs_hub: ConversationObservationHub
 }
 
 pub fn SessionWorkerRouter.new() -> SessionWorkerRouter {
     SessionWorkerRouter {
         state: std.sync.Shared.new_mutex<RouterState>(RouterState {}),
+        obs_hub: ConversationObservationHub.new(),
     }
 }
 
 pub fn SessionWorkerRouter.close(move r: SessionWorkerRouter) -> () {
+    ConversationObservationHub.close(move r.obs_hub)
     std.sync.Shared.release_mutex(move r.state)
 }
 
@@ -839,11 +1149,43 @@ pub fn SessionWorkerRouter.archive_and_cut_off(
     fails { ThreadError }
 {
     store.set_workspace_archived(session_id, true)?
+    let _ = router.obs_hub.drop_session(session_id)
     router.state.with_mutex { mut st =>
         let cut: u64 = 0u64
         for i in 0..st.readers.len() {
             if st.readers[i].session_id == session_id && st.readers[i].state is .Live {
                 st.readers[i].state = .Failed { reason: "archived" }
+                cut += 1u64
+            }
+        }
+        cut
+    }
+}
+
+/// Marks the session workspace removed in SQLite, stops and removes its worker entry,
+/// drops shared conversation observations, and cuts off active readers (`worker.test.ts` #5783).
+pub fn SessionWorkerRouter.remove_and_close_worker(
+    router: SessionWorkerRouter,
+    store: SessionStore,
+    session_id: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    store.remove_workspace(session_id)?
+    let _ = router.obs_hub.drop_session(session_id)
+    router.state.with_mutex { mut st =>
+        let kept_workers: Vec<ActiveWorkerEntry> = []
+        for i in 0..st.workers.len() {
+            if st.workers[i].session_id != session_id {
+                kept_workers.push(st.workers[i].clone())
+            }
+        }
+        st.workers = kept_workers
+        let cut: u64 = 0u64
+        for i in 0..st.readers.len() {
+            if st.readers[i].session_id == session_id && st.readers[i].state is .Live {
+                st.readers[i].state = .Failed { reason: "removed" }
                 cut += 1u64
             }
         }
@@ -958,6 +1300,54 @@ pub fn AgentThingsFeed.refresh_from_store(
     feed.apply_rows(rows.view_of())
 }
 
+priv fn thread_err_detail(e: ThreadError) -> str {
+    match e {
+        .AccessDenied { detail } => detail.clone()
+        .InvalidInput { detail } => detail.clone()
+        .Sql { detail } => detail.clone()
+        .NotFound { entity, id } => "not found: $entity/$id"
+        _ => "agent things failed"
+    }
+}
+
+/// Refreshes the feed while propagating real `SessionStore.session_access` / `agent_things_for`
+/// failures as `AgentThingsEvent.Failed` without clearing `current` row instance ids, so the
+/// next successful refresh heals with the same instance ids (`agent-things.test.ts` #5383).
+pub fn AgentThingsFeed.refresh_from_store_checked(
+    mut feed: AgentThingsFeed,
+    store: SessionStore,
+    principal: SessionPrincipal,
+    session_id: str
+) -> AgentThingsEvent
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let access_res = try store.session_access(principal, session_id, principal)
+    match access_res {
+        .Err(e) => {
+            let ev = AgentThingsEvent.Failed { detail: thread_err_detail(e) }
+            feed.events.push("failed")
+            feed.last_event = .Some(ev.clone())
+            return ev
+        }
+        .Ok(.None) => {
+            let ev = AgentThingsEvent.Failed { detail: "access denied: session objects not live" }
+            feed.events.push("failed")
+            feed.last_event = .Some(ev.clone())
+            return ev
+        }
+        .Ok(.Some(_)) => ()
+    }
+    match try store.agent_things_for(principal, session_id) {
+        .Ok(rows) => feed.apply_rows(rows.view_of())
+        .Err(e) => {
+            let ev = AgentThingsEvent.Failed { detail: thread_err_detail(e) }
+            feed.events.push("failed")
+            feed.last_event = .Some(ev.clone())
+            ev
+        }
+    }
+}
+
 
 // ============================================================================
 // DesiredStateWatcher (`agent-thing.test.ts` #5378, #5379)
@@ -1003,6 +1393,342 @@ pub fn DesiredStateWatcher.poll(
 // ConversationObservationHub (`agent-conversation.test.ts` #5339)
 // ============================================================================
 
+@derive(Eq, Show)
+pub struct ConversationObservation {
+    pub handle_id: u64
+    pub session_id: str
+    pub conv_key: str
+    pub entry_count: i64
+}
+
+priv struct SharedObsRecord {
+    pub session_id: str
+    pub conv_key: str
+    pub readers: u64
+    pub entry_count: i64
+}
+
+priv struct ObsOpenCounter {
+    pub session_id: str
+    pub conv_key: str
+    pub opens: u64
+}
+
+priv struct ObsHubState {
+    pub next_handle_id: u64 = 1u64
+    pub active: Vec<SharedObsRecord> = []
+    pub handles: Vec<(u64, str, str)> = []
+    pub open_counts: Vec<ObsOpenCounter> = []
+}
+
+/// Refcounted single observation hub per `(session_id, conv_key)` across concurrent readers.
+/// Admits readers via `SessionStore.session_access`, reads the initial entry count once from
+/// SQLite when the first reader arrives, and shares that observation until the last reader drops.
+pub struct ConversationObservationHub {
+    priv state: std.sync.Shared<std.sync.Mutex<ObsHubState>>
+}
+
+pub fn ConversationObservationHub.new() -> ConversationObservationHub {
+    ConversationObservationHub {
+        state: std.sync.Shared.new_mutex<ObsHubState>(ObsHubState {}),
+    }
+}
+
+pub fn ConversationObservationHub.close(move hub: ConversationObservationHub) -> () {
+    std.sync.Shared.release_mutex(move hub.state)
+}
+
+pub fn ConversationObservationHub.acquire_from_db(
+    hub: ConversationObservationHub,
+    db_path: str,
+    session_id: str,
+    conv_key: str,
+    principal: SessionPrincipal
+) -> ConversationObservation
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let s = SessionStore.open_readonly(db_path)?
+    defer SessionStore.close(move s)
+    if s.session_access(.Server, session_id, principal)?.is_none() {
+        fail .AccessDenied { detail: "observation: principal has no access to session $session_id" }
+    }
+    let count = s.count_conv_entries(session_id, conv_key)?
+    hub.state.with_mutex { mut st =>
+        let hid = st.next_handle_id
+        st.next_handle_id += 1u64
+        let found_idx: Option<u64> = .None
+        for i in 0..st.active.len() {
+            if st.active[i].session_id == session_id && st.active[i].conv_key == conv_key {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let shared_count = match found_idx {
+            .Some(idx) => {
+                st.active[idx].readers += 1u64
+                st.active[idx].entry_count
+            }
+            .None => {
+                st.active.push(SharedObsRecord {
+                    session_id: session_id.clone(),
+                    conv_key: conv_key.clone(),
+                    readers: 1u64,
+                    entry_count: count,
+                })
+                let bumped = for j in 0..st.open_counts.len() {
+                    if st.open_counts[j].session_id == session_id && st.open_counts[j].conv_key == conv_key {
+                        st.open_counts[j].opens += 1u64
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !bumped {
+                    st.open_counts.push(ObsOpenCounter {
+                        session_id: session_id.clone(),
+                        conv_key: conv_key.clone(),
+                        opens: 1u64,
+                    })
+                }
+                count
+            }
+        }
+        st.handles.push((hid, session_id.clone(), conv_key.clone()))
+        ConversationObservation {
+            handle_id: hid,
+            session_id: session_id.clone(),
+            conv_key: conv_key.clone(),
+            entry_count: shared_count,
+        }
+    }
+}
+
+pub fn ConversationObservationHub.release_observation(hub: ConversationObservationHub, handle_id: u64) -> bool {
+    hub.state.with_mutex { mut st =>
+        let target: Option<(str, str)> = .None
+        let kept_h: Vec<(u64, str, str)> = []
+        for i in 0..st.handles.len() {
+            let (hid, sid, ck) = st.handles[i]
+            if hid == handle_id {
+                target = .Some((sid.clone(), ck.clone()))
+            } else {
+                kept_h.push((hid, sid.clone(), ck.clone()))
+            }
+        }
+        let .Some((tsid, tck)) = target else { return false }
+        st.handles = kept_h
+        let kept_a: Vec<SharedObsRecord> = []
+        for i in 0..st.active.len() {
+            let rec = st.active[i]
+            if rec.session_id == tsid && rec.conv_key == tck {
+                if rec.readers > 1u64 {
+                    kept_a.push(SharedObsRecord {
+                        session_id: rec.session_id.clone(),
+                        conv_key: rec.conv_key.clone(),
+                        readers: rec.readers - 1u64,
+                        entry_count: rec.entry_count,
+                    })
+                }
+            } else {
+                kept_a.push(rec.clone())
+            }
+        }
+        st.active = kept_a
+        true
+    }
+}
+
+pub fn ConversationObservationHub.drop_session(hub: ConversationObservationHub, session_id: str) -> u64 {
+    hub.state.with_mutex { mut st =>
+        let dropped: u64 = 0u64
+        let kept_h: Vec<(u64, str, str)> = []
+        for i in 0..st.handles.len() {
+            let (hid, sid, ck) = st.handles[i]
+            if sid == session_id {
+                dropped += 1u64
+            } else {
+                kept_h.push((hid, sid.clone(), ck.clone()))
+            }
+        }
+        st.handles = kept_h
+        let kept_a: Vec<SharedObsRecord> = []
+        for i in 0..st.active.len() {
+            if st.active[i].session_id != session_id {
+                kept_a.push(st.active[i].clone())
+            }
+        }
+        st.active = kept_a
+        dropped
+    }
+}
+
+pub fn ConversationObservationHub.open_count_for(hub: ConversationObservationHub, session_id: str, conv_key: str) -> u64 {
+    hub.state.with_mutex { st =>
+        for i in 0..st.open_counts.len() {
+            if st.open_counts[i].session_id == session_id && st.open_counts[i].conv_key == conv_key {
+                return st.open_counts[i].opens
+            }
+        }
+        0u64
+    }
+}
+
+pub fn ConversationObservationHub.active_readers_for(hub: ConversationObservationHub, session_id: str, conv_key: str) -> u64 {
+    hub.state.with_mutex { st =>
+        for i in 0..st.active.len() {
+            if st.active[i].session_id == session_id && st.active[i].conv_key == conv_key {
+                return st.active[i].readers
+            }
+        }
+        0u64
+    }
+}
+
+// ============================================================================
+// SessionSettingsWatcher (`worker.test.ts` #5767, #5768, #5769, #5784)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SessionSettingsState {
+    pub ended: bool
+    pub model: Option<SessionModelChoice>
+    pub location: Option<SessionLocation>
+    pub main_key: str
+    pub conversations: Vec<AgentConvListRow>
+    pub defaults_version: u64
+    pub conversations_version: u64
+}
+
+priv fn same_conv_choice_map(a: [AgentConvListRow], b: [AgentConvListRow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].conversation_key != b[i].conversation_key
+            || a[i].own_model != b[i].own_model
+            || a[i].own_location != b[i].own_location
+            || a[i].archived != b[i].archived
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Live watcher over a session's agent-thing settings (`rs_agents`, `rs_agent_conversations`,
+/// and workspace archive state). Preserves last followed choices across archive/restore, keeps
+/// `conversations_version` stable when only default model/location changes, and provides a
+/// synchronous `move_location_synced` barrier so a worker's next call sees the new folder.
+pub struct SessionSettingsWatcher {
+    priv session_id: str
+    priv has_first: bool = false
+    pub state: SessionSettingsState = SessionSettingsState {
+        ended: false,
+        model: .None,
+        location: .None,
+        main_key: "1",
+        conversations: [],
+        defaults_version: 0u64,
+        conversations_version: 0u64,
+    }
+}
+
+pub fn SessionSettingsWatcher.new(session_id: str) -> SessionSettingsWatcher {
+    SessionSettingsWatcher { session_id: session_id.clone() }
+}
+
+pub fn SessionSettingsWatcher.poll(
+    mut w: SessionSettingsWatcher,
+    mut store: SessionStore
+) -> SessionSettingsState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let archived = store.is_workspace_archived_effective(w.session_id)?
+    if archived {
+        w.has_first = true
+        w.state.ended = true
+        return w.state.clone()
+    }
+    let .Some(ag) = store.get_agent_by_session(w.session_id)? else {
+        w.has_first = true
+        w.state.ended = true
+        return w.state.clone()
+    }
+    let .Some(desired) = store.read_desired_state(w.session_id)? else {
+        w.has_first = true
+        w.state.ended = true
+        return w.state.clone()
+    }
+    let choices = store.list_agent_choices(ag.agent_thing_id)?
+    let defaults_changed = !w.has_first
+        || w.state.model != desired.model
+        || w.state.location != desired.location
+        || w.state.main_key != desired.main_key
+    let convs_changed = !w.has_first
+        || !same_conv_choice_map(w.state.conversations.view_of(), choices.view_of())
+
+    w.has_first = true
+    w.state.ended = false
+    if defaults_changed {
+        w.state.model = desired.model
+        w.state.location = desired.location
+        w.state.main_key = desired.main_key
+        w.state.defaults_version += 1u64
+    }
+    if convs_changed {
+        w.state.conversations = choices
+        w.state.conversations_version += 1u64
+    }
+    w.state.clone()
+}
+
+/// Waits on `members_gate` before completing the initial follow against `db_path`, so an
+/// archive committed while the members follow is in flight publishes `ended = true` first (`#5784`).
+pub fn SessionSettingsWatcher.follow_first_from_db(
+    mut w: SessionSettingsWatcher,
+    db_path: str,
+    members_gate: std.sync.Channel<bool>
+) -> SessionSettingsState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let _ = (try members_gate.recv()).ok()
+    let s = SessionStore.open_readonly(db_path)?
+    defer SessionStore.close(move s)
+    w.poll(mut s)?
+}
+
+/// Moves `conv_key` via `SessionStore.move_agent_location` and synchronously refreshes the
+/// watcher before returning so the caller's next operation observes the new folder (`#5769`).
+pub fn SessionSettingsWatcher.move_location_synced(
+    mut w: SessionSettingsWatcher,
+    mut store: SessionStore,
+    conv_key: str,
+    location: Option<SessionLocation>,
+    caller: SessionPrincipal
+) -> Option<SessionLocation>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ThreadError }
+{
+    let placed = store.move_agent_location(w.session_id, .Some(conv_key.clone()), location, caller)?
+    let _ = w.poll(mut store)?
+    placed
+}
+
+pub fn SessionSettingsWatcher.location_for(w: SessionSettingsWatcher, conv_key: str) -> Option<SessionLocation> {
+    for i in 0..w.state.conversations.len() {
+        if w.state.conversations[i].conversation_key == conv_key {
+            if w.state.conversations[i].own_location is .Some(loc) {
+                return .Some(loc.clone())
+            }
+        }
+    }
+    if conv_key == w.state.main_key {
+        return w.state.location.clone()
+    }
+    .None
+}
+
 
 // ============================================================================
 // SessionHolding (`holding.test.ts` #5473, #5474, #5475, #5477, #5478)
@@ -1037,6 +1763,7 @@ pub struct HoldingRefEntry {
     pub interface_version: u32
     pub state_label: str
     pub settled: bool
+    pub depth: i32
 }
 
 @derive(Eq, Show)
@@ -1182,6 +1909,10 @@ pub fn SessionHolding.sync_from_store(
     let .Some(ag) = store.get_agent_by_session(h.session_id)? else {
         return .None
     }
+    let worker = SessionPrincipal.Worker { session: h.session_id.clone() }
+    if store.session_access(worker, h.session_id, worker)?.is_none() {
+        return .None
+    }
     if h.here_ref_id == 0u64 {
         h.here_ref_id = h.next_ref_id
         h.next_ref_id += 1u64
@@ -1191,7 +1922,6 @@ pub fn SessionHolding.sync_from_store(
         h.agent_ref_id = h.next_ref_id
         h.next_ref_id += 1u64
     }
-    let worker = SessionPrincipal.Worker { session: h.session_id.clone() }
     let given = store.agent_things_for(worker, h.session_id)?
 
     let next_slots: Vec<HoldingSlotEntry> = []
@@ -1217,6 +1947,7 @@ pub fn SessionHolding.sync_from_store(
                     interface_version: b.interface_version,
                     state_label: b.state_label,
                     settled: b.settled,
+                    depth: g.depth,
                 })
             }
         }

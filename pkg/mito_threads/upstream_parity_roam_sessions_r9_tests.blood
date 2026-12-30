@@ -1,0 +1,815 @@
+/// Wave 41H (Round 9) upstream parity test suite for `pkg/mito_threads` (Roam Sessions + Subagents r9).
+/// Exercises only real production code in `pkg/mito_threads/session_runtime.blood`,
+/// `pkg/mito_threads/session_store.blood`, and `pkg/mito_threads/session_domain.blood`
+/// backed by real SQLite WAL `STRICT` databases and real `fork` + `std.sync.Channel` +
+/// `std.sync.Shared<std.sync.Mutex<...>>` concurrency under `std.r#test.TempDir`.
+///
+/// Adapted (14 cases — 1 `#ID` per dedicated `test "..."`, tagged `parity(roam): [file] [#ID] ...`):
+///   - `agent-conversation.test.ts` (1): #5339
+///   - `agent-things.test.ts` (1): #5383
+///   - `request-delivery.test.ts` (2): #5584, #5586
+///   - `session-control.test.ts` (3): #5632, #5633, #5634
+///   - `worker.test.ts` [sessions] (7): #5767, #5768, #5769, #5783, #5784, #5794, #5802
+///
+/// Valid NA-* (0 cases).
+///
+/// Held back GAP-OPEN (45 cases):
+///   - Live Chord plugin reload / link loss / idle-stop / unhandledRejection / `closeTimeout` /
+///     `sharedServer` / `walk` plugin / Question+elevation+subagent-tool server bridge (26):
+///     #5340, #5373, #5561, #5587, #5588, #5589, #5695, #5763, #5770, #5771, #5772, #5773,
+///     #5774, #5775, #5776, #5777, #5778, #5779, #5780, #5781, #5782, #5795, #5796, #5798,
+///     #5800, #5801
+///   - Live multi-agent Durable + codemode + faux-LLM subagent runner (19):
+///     #6200, #6203, #6204, #6206, #6209, #6212, #6214, #6215, #6216, #6217, #6223, #6224,
+///     #6233, #6237, #6238, #6239, #6241, #6248, #6250
+namespace marrow.mito_threads
+
+// ============================================================================
+// Local helpers
+// ============================================================================
+
+priv fn open_r9_store(tmp_path: str, file_name: str) -> SessionStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let db_path = std.path.join(tmp_path, file_name)
+    let s = SessionStore.open(db_path)?
+    errdefer SessionStore.close(move s)
+    s.bootstrap_pi("ws_pi", "defs_pi")?
+    s.register_machine("m_local", "This device", "ws_pi", std.path.join(tmp_path, "scratch"), true, true)?
+    s.set_role("ws_pi", .Person { person_id: "p_owner" }, .Editor)?
+    s
+}
+
+priv fn make_r9_session(
+    mut s: SessionStore,
+    parent_id: str,
+    name: str,
+    by: SessionPrincipal
+) -> MadeSession
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ThreadError }
+{
+    s.make_session(MakeSessionInput {
+        parent_id: parent_id.clone(),
+        name: name.clone(),
+        by: by.clone(),
+    })?
+}
+
+priv fn r9_obs_acquire_worker(
+    hub: ConversationObservationHub,
+    db_path: str,
+    session_id: str,
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+    acquired: std.sync.Shared<std.sync.Mutex<Vec<ConversationObservation>>>,
+    done_ch: std.sync.Channel<bool>,
+    errs: std.sync.Shared<std.sync.Mutex<u64>>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    loop {
+        let next_job: Option<(str, str)> = jobs.with_mutex { mut q =>
+            if q.is_empty() {
+                .None
+            } else {
+                (try q.pop()).ok()
+            }
+        }
+        let .Some((pid, nm)) = next_job else { break }
+        let p = SessionPrincipal.Person { person_id: pid, name: nm }
+        match try hub.acquire_from_db(db_path, session_id, "1", p) {
+            .Ok(obs) => {
+                acquired.with_mutex { mut v => v.push(obs) }
+                let _ = done_ch.send(true)
+            }
+            .Err(_) => {
+                errs.with_mutex { mut e => e += 1u64 }
+                let _ = done_ch.send(false)
+            }
+        }
+    }
+}
+
+priv fn r9_obs_release_worker(
+    hub: ConversationObservationHub,
+    handles: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    done_ch: std.sync.Channel<bool>
+) -> () {
+    loop {
+        let next_hid: Option<u64> = handles.with_mutex { mut q =>
+            if q.is_empty() {
+                .None
+            } else {
+                (try q.pop()).ok()
+            }
+        }
+        let .Some(hid) = next_hid else { break }
+        let _ = done_ch.send(hub.release_observation(hid))
+    }
+}
+
+priv fn r9_place_when_ready_task(
+    db_path: str,
+    session_id: str,
+    delivery: RequestDeliveryKind,
+    entered_ch: std.sync.Channel<bool>,
+    ready_ch: std.sync.Channel<bool>,
+    out_ch: std.sync.Channel<RequestDeliveryReceipt>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let _ = entered_ch.send(true)
+    let r: RequestDeliveryReceipt = (try {
+        let sr = SessionStore.open(db_path)?
+        defer SessionStore.close(move sr)
+        sr.place_request_delivery_when_ready(session_id, delivery, ready_ch)?
+    }).ok() ?? .Gone
+    let _ = out_ch.send(r)
+}
+
+priv fn r9_control_stop_when_ready_task(
+    db_path: str,
+    session_id: str,
+    caller: SessionPrincipal,
+    entered_ch: std.sync.Channel<bool>,
+    parts_ch: std.sync.Channel<bool>,
+    tok: StopCancelToken,
+    out_ch: std.sync.Channel<bool>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let _ = entered_ch.send(true)
+    let stopped = (try {
+        let sw = SessionStore.open(db_path)?
+        defer SessionStore.close(move sw)
+        let r = sw.control_stop_when_ready(session_id, caller, .None, parts_ch, tok)?
+        r.stopped
+    }).ok() ?? false
+    let _ = out_ch.send(stopped)
+}
+
+priv fn r9_stop_conv_when_ready_task(
+    db_path: str,
+    session_id: str,
+    conv_key: str,
+    entered_ch: std.sync.Channel<bool>,
+    parts_ch: std.sync.Channel<bool>,
+    tok: StopCancelToken,
+    out_ch: std.sync.Channel<bool>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let _ = entered_ch.send(true)
+    let ok = (try {
+        let sw = SessionStore.open(db_path)?
+        defer SessionStore.close(move sw)
+        sw.stop_conversation_when_ready(session_id, conv_key, parts_ch, tok)?
+    }).ok() ?? false
+    let _ = out_ch.send(ok)
+}
+
+priv fn r9_probe_kind_defs() -> Vec<HoldingKindDef> {
+    [
+        HoldingKindDef {
+            kind: "test.local",
+            contract: "test.probe.contract",
+            interface_name: "test.probe",
+            current_version: 1u32,
+            min_supported_version: 1u32,
+            state_label: "ok",
+            older_state_label: "ready",
+        },
+    ]
+}
+
+priv fn r9_probe_parts() -> Vec<HoldingPartSpec> {
+    [
+        HoldingPartSpec {
+            slot: "iface:test.probe:test.parts",
+            kind: "",
+            interface_name: "test.probe",
+            interface_version: 1u32,
+            tools_only: false,
+        },
+    ]
+}
+
+// ============================================================================
+// 1. agent-conversation.test.ts (#5339)
+// ============================================================================
+
+test "parity(roam): [agent-conversation.test.ts] [#5339] ten readers share one conversation observation" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_339_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "ac5339.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let sid = ""
+        {
+            let s = open_r9_store(tmp.path(), db_name)?
+            defer SessionStore.close(move s)
+            let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+            let made = make_r9_session(mut s, "ws_pi", "Shared", owner)?
+            sid = made.session_id
+            s.ensure_conversation(sid, "1")?
+            let p0 = SessionPrincipal.Person { person_id: "p0", name: "P0" }
+            s.set_role(sid, .Person { person_id: "p0" }, .Participant)?
+            let _ = s.conv_submit(sid, "1", p0, "hi", .Steer, .Agent, "r1", 1000)?
+            let _ = s.append_raw_entry(sid, "1", "pi.assistant", "assistant", "hello", "stop", .None, 1001)?
+            for i in 1..10u64 {
+                s.set_role(sid, .Person { person_id: "p$i" }, .Participant)?
+            }
+        }
+
+        let router = SessionWorkerRouter.new()
+        defer SessionWorkerRouter.close(move router)
+        let pending: Vec<(str, str)> = []
+        for i in 0..10u64 {
+            pending.push(("p$i", "P$i"))
+        }
+        let jobs = std.sync.Shared.new_mutex<Vec<(str, str)>>(pending)
+        defer std.sync.Shared.release_mutex(move jobs)
+        let acquired = std.sync.Shared.new_mutex<Vec<ConversationObservation>>([])
+        defer std.sync.Shared.release_mutex(move acquired)
+        let errs = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move errs)
+        let done_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_tx = done_ch.sink()
+        defer std.sync.Sink.release(move keep_tx)
+
+        let ok_count: u64 = 0u64
+        scope {
+            let t0 = fork { r9_obs_acquire_worker(router.obs_hub, db_path.clone(), sid.clone(), jobs, acquired, done_ch, errs) }
+            let t1 = fork { r9_obs_acquire_worker(router.obs_hub, db_path.clone(), sid.clone(), jobs, acquired, done_ch, errs) }
+            let t2 = fork { r9_obs_acquire_worker(router.obs_hub, db_path.clone(), sid.clone(), jobs, acquired, done_ch, errs) }
+            let t3 = fork { r9_obs_acquire_worker(router.obs_hub, db_path.clone(), sid.clone(), jobs, acquired, done_ch, errs) }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+            for _ in 0..10u64 {
+                if (try done_ch.recv()).ok() == .Some(true) {
+                    ok_count += 1u64
+                }
+            }
+        }
+        let _ = std.sync.Channel.into_vec(move done_ch)
+        assert ok_count == 10u64
+        assert errs.with_mutex { e => e } == 0u64
+        // All ten hold at once: exactly one shared observation was opened.
+        assert router.obs_hub.open_count_for(sid, "1") == 1u64
+        assert router.obs_hub.active_readers_for(sid, "1") == 10u64
+
+        let hids: Vec<u64> = acquired.with_mutex { list =>
+            let out: Vec<u64> = []
+            for i in 0..list.len() {
+                assert list[i].entry_count == 2
+                out.push(list[i].handle_id)
+            }
+            out
+        }
+        assert hids.len() == 10u64
+
+        // Unauthorized outsider is refused without bumping observation opens.
+        let bad = try router.obs_hub.acquire_from_db(db_path.clone(), sid, "1", .Person { person_id: "p_stranger", name: "Stranger" })
+        assert bad is .Err(.AccessDenied { .. })
+        assert router.obs_hub.open_count_for(sid, "1") == 1u64
+
+        // Release all ten concurrently; next reader opens a fresh observation (#2).
+        let rel_q = std.sync.Shared.new_mutex<Vec<u64>>(hids)
+        defer std.sync.Shared.release_mutex(move rel_q)
+        let rel_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_rel = rel_ch.sink()
+        defer std.sync.Sink.release(move keep_rel)
+        let rel_ok: u64 = 0u64
+        scope {
+            let r0 = fork { r9_obs_release_worker(router.obs_hub, rel_q, rel_ch) }
+            let r1 = fork { r9_obs_release_worker(router.obs_hub, rel_q, rel_ch) }
+            let r2 = fork { r9_obs_release_worker(router.obs_hub, rel_q, rel_ch) }
+            let r3 = fork { r9_obs_release_worker(router.obs_hub, rel_q, rel_ch) }
+            let _ = std.tasks.Task.join(move r0)
+            let _ = std.tasks.Task.join(move r1)
+            let _ = std.tasks.Task.join(move r2)
+            let _ = std.tasks.Task.join(move r3)
+            for _ in 0..10u64 {
+                if (try rel_ch.recv()).ok() == .Some(true) {
+                    rel_ok += 1u64
+                }
+            }
+        }
+        let _ = std.sync.Channel.into_vec(move rel_ch)
+        assert rel_ok == 10u64
+        assert router.obs_hub.active_readers_for(sid, "1") == 0u64
+        let next = router.obs_hub.acquire_from_db(db_path, sid, "1", .Person { person_id: "p0", name: "P0" })?
+        assert router.obs_hub.open_count_for(sid, "1") == 2u64
+        assert router.obs_hub.release_observation(next.handle_id)
+    }
+}
+
+// ============================================================================
+// 2. agent-things.test.ts (#5383)
+// ============================================================================
+
+test "parity(roam): [agent-things.test.ts] [#5383] passes answers failure on and heals with the same rows" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_383_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "at5383.sqlite")?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+        let worker = SessionPrincipal.Worker { session: made.session_id.clone() }
+
+        let feed = AgentThingsFeed.new()
+        let ev1 = feed.refresh_from_store_checked(s, worker.clone(), made.session_id)
+        let .Value { rows: before } = ev1 else { assert false; return }
+        let saw_agent = false
+        for i in 0..before.len() {
+            if before[i].thing_id == made.agent_thing_id { saw_agent = true }
+        }
+        assert saw_agent
+        feed.events = []
+
+        // Real SQLite revocation causes `session_access` to return None -> Failed event.
+        s.unset_role(made.session_id, .Agent { session: made.session_id.clone() })?
+        let ev2 = feed.refresh_from_store_checked(s, worker.clone(), made.session_id)
+        assert ev2 is .Failed { .. }
+
+        // Restoring the role heals the feed with the exact same rows and instance ids.
+        s.set_role(made.session_id, .Agent { session: made.session_id.clone() }, .Editor)?
+        let ev3 = feed.refresh_from_store_checked(s, worker, made.session_id)
+        let .Value { rows: healed } = ev3 else { assert false; return }
+        assert feed.events == ["failed", "value"]
+        assert healed == before
+    }
+}
+
+// ============================================================================
+// 3. request-delivery.test.ts (#5584, #5586)
+// ============================================================================
+
+test "parity(roam): [request-delivery.test.ts] [#5584] legacy card waits for readiness and refuses archived conversation without resuming" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_584_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "rd5584.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r9_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Legacy", owner)?
+        s.set_scheduling_paused(true)?
+        s.ensure_conversation(made.session_id, "2")?
+        s.add_agent_subagent(made.agent_thing_id, "2", "dest", .Server)?
+        let unrelated_tid = s.start_compaction_task(made.session_id, "1", "manual", false, "pending")?
+        let raised = RequestDeliveryKind.Raised {
+            request_id: "req_1",
+            conv_key: "2",
+            tool_call: "tc_1",
+        }
+
+        // Delivery blocks on readiness gate; while waiting, scheduling stays paused and task pending.
+        let ready_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_ready = ready_ch.sink()
+        defer std.sync.Sink.release(move keep_ready)
+        let entered_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_entered = entered_ch.sink()
+        defer std.sync.Sink.release(move keep_entered)
+        let out_ch = std.sync.Channel.new<RequestDeliveryReceipt>(64u64)
+        let keep_out = out_ch.sink()
+        defer std.sync.Sink.release(move keep_out)
+        let receipt = RequestDeliveryReceipt.Gone
+        let paused_while_waiting = false
+        let task_status_while_waiting: Option<str> = .None
+        scope {
+            let t = fork { r9_place_when_ready_task(db_path.clone(), made.session_id.clone(), raised.clone(), entered_ch, ready_ch, out_ch) }
+            let _ = (try entered_ch.recv()).ok()
+            paused_while_waiting = (try s.is_scheduling_paused()).ok() ?? false
+            task_status_while_waiting = (try s.get_compaction_status(unrelated_tid)).ok() ?? .None
+            // Archive conversation before readiness resolves.
+            let _ = (try s.archive_agent_conversation(made.agent_thing_id, "1", "2", true)).ok()
+            let _ = ready_ch.send(true)
+            receipt = (try out_ch.recv()).ok() ?? .Gone
+            let _ = std.tasks.Task.join(move t)
+        }
+        let _ = std.sync.Channel.into_vec(move out_ch)
+        let _ = std.sync.Channel.into_vec(move entered_ch)
+        let _ = std.sync.Channel.into_vec(move ready_ch)
+        assert paused_while_waiting
+        assert task_status_while_waiting == .Some("running")
+        assert receipt == .Gone
+        assert s.is_scheduling_paused()?
+        assert s.count_conv_entries(made.session_id, "2")? == 0
+
+        // Unarchive and deliver: legacy card writes `raised:req_1` (not `card:req_1`) with empty model.
+        s.archive_agent_conversation(made.agent_thing_id, "1", "2", false)?
+        let delivered = s.place_request_delivery(made.session_id, raised)?
+        let .Delivered { entry_id } = delivered else { assert false; return }
+        assert s.count_conv_entries(made.session_id, "2")? == 1
+        assert s.get_submission_status(made.session_id, "2", "raised:req_1")? == .Some(("delivered", .Some(entry_id)))
+        assert s.get_submission_status(made.session_id, "2", "card:req_1")?.is_none()
+    }
+}
+
+test "parity(roam): [request-delivery.test.ts] [#5586] stores withdrawn replies passively without waking model" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_586_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "rd5586.sqlite")?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Withdraw", owner)?
+        s.ensure_conversation(made.session_id, "1")?
+        s.set_conv_running(made.session_id, "1", true)?
+
+        let settled = RequestDeliveryKind.Settled {
+            request_id: "req_2",
+            conv_key: "1",
+            tool_call: "tc_2",
+            status: "resolved",
+            answer_json: "{\"text\":\"Tuesday\"}",
+        }
+        let req_key = s.queue_request_submission(made.session_id, settled.clone())?
+        assert s.get_submission_status(made.session_id, "1", req_key)? == .Some(("queued", .None))
+
+        // Active run fails with afterFailedRun=withdraw semantics.
+        let withdrawn = s.fail_conv_run_withdraw(made.session_id, "1", "401 invalid api key")?
+        assert withdrawn == 1u64
+        assert s.get_conv_failure_reason(made.session_id, "1")? == .Some("model_error")
+        assert s.get_submission_status(made.session_id, "1", req_key)? == .Some(("withdrawn", .None))
+
+        // Passive reply persists once without queueing an inbox wake or starting a run.
+        let receipt = s.place_request_delivery(made.session_id, settled.clone())?
+        let .Delivered { entry_id } = receipt else { assert false; return }
+        assert s.count_conv_entries(made.session_id, "1")? == 1
+        assert s.list_inbox_queued(made.session_id, "1")?.is_empty()
+        assert s.get_submission_status(made.session_id, "1", req_key)? == .Some(("delivered", .Some(entry_id)))
+
+        // Redelivery even while archived returns the exact same receipt idempotently.
+        s.set_workspace_archived(made.session_id, true)?
+        assert s.place_request_delivery(made.session_id, settled)? == receipt
+        assert s.count_conv_entries(made.session_id, "1")? == 1
+    }
+}
+
+// ============================================================================
+// 4. session-control.test.ts (#5632, #5633, #5634)
+// ============================================================================
+
+test "parity(roam): [session-control.test.ts] [#5632] control stop waits for parts readiness before unpausing scheduler" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_632_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "sc5632.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r9_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Cold", owner)?
+        s.ensure_conversation(made.session_id, "1")?
+        s.set_conv_running(made.session_id, "1", true)?
+        s.set_scheduling_paused(true)?
+
+        let parts_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_parts = parts_ch.sink()
+        defer std.sync.Sink.release(move keep_parts)
+        let entered_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_entered = entered_ch.sink()
+        defer std.sync.Sink.release(move keep_entered)
+        let out_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_out = out_ch.sink()
+        defer std.sync.Sink.release(move keep_out)
+        let tok = StopCancelToken.new()
+        defer StopCancelToken.release(move tok)
+        let stopped = false
+        let paused_while_waiting = false
+        let stops_while_waiting: i64 = -1
+        scope {
+            let t = fork { r9_control_stop_when_ready_task(db_path.clone(), made.session_id.clone(), .Server, entered_ch, parts_ch, tok, out_ch) }
+            let _ = (try entered_ch.recv()).ok()
+            // Before parts are ready, scheduling remains paused and no stop occurred.
+            paused_while_waiting = (try s.is_scheduling_paused()).ok() ?? false
+            stops_while_waiting = (try s.get_conv_stops_count(made.session_id, "1")).ok() ?? -1
+            let _ = parts_ch.send(true)
+            stopped = (try out_ch.recv()).ok() ?? false
+            let _ = std.tasks.Task.join(move t)
+        }
+        let _ = std.sync.Channel.into_vec(move out_ch)
+        let _ = std.sync.Channel.into_vec(move entered_ch)
+        let _ = std.sync.Channel.into_vec(move parts_ch)
+        assert paused_while_waiting
+        assert stops_while_waiting == 0
+        assert stopped
+        assert !s.is_scheduling_paused()?
+        assert s.get_conv_stops_count(made.session_id, "1")? == 1
+        assert s.get_conv_failure_reason(made.session_id, "1")? == .Some("aborted")
+    }
+}
+
+test "parity(roam): [session-control.test.ts] [#5633] person stopConversation waits for parts readiness" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_633_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "sc5633.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r9_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "ColdPerson", owner)?
+        s.ensure_conversation(made.session_id, "1")?
+        s.set_conv_running(made.session_id, "1", true)?
+        s.set_scheduling_paused(true)?
+
+        let parts_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_parts = parts_ch.sink()
+        defer std.sync.Sink.release(move keep_parts)
+        let entered_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_entered = entered_ch.sink()
+        defer std.sync.Sink.release(move keep_entered)
+        let out_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_out = out_ch.sink()
+        defer std.sync.Sink.release(move keep_out)
+        let tok = StopCancelToken.new()
+        defer StopCancelToken.release(move tok)
+        let ok = false
+        let paused_while_waiting = false
+        let stops_while_waiting: i64 = -1
+        scope {
+            let t = fork { r9_stop_conv_when_ready_task(db_path.clone(), made.session_id.clone(), "1", entered_ch, parts_ch, tok, out_ch) }
+            let _ = (try entered_ch.recv()).ok()
+            paused_while_waiting = (try s.is_scheduling_paused()).ok() ?? false
+            stops_while_waiting = (try s.get_conv_stops_count(made.session_id, "1")).ok() ?? -1
+            let _ = parts_ch.send(true)
+            ok = (try out_ch.recv()).ok() ?? false
+            let _ = std.tasks.Task.join(move t)
+        }
+        let _ = std.sync.Channel.into_vec(move out_ch)
+        let _ = std.sync.Channel.into_vec(move entered_ch)
+        let _ = std.sync.Channel.into_vec(move parts_ch)
+        assert paused_while_waiting
+        assert stops_while_waiting == 0
+        assert ok
+        assert !s.is_scheduling_paused()?
+        assert s.get_conv_stops_count(made.session_id, "1")? == 1
+        assert s.get_conv_failure_reason(made.session_id, "1")? == .Some("aborted")
+    }
+}
+
+test "parity(roam): [session-control.test.ts] [#5634] stop cancelled as parts wait ends commits nothing" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_634_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "sc5634.sqlite")?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "CancelStop", owner)?
+        s.ensure_conversation(made.session_id, "1")?
+        s.set_conv_running(made.session_id, "1", true)?
+        s.set_scheduling_paused(true)?
+        let commits_before = s.db_commits_count
+
+        let parts_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_parts = parts_ch.sink()
+        defer std.sync.Sink.release(move keep_parts)
+        let tok = StopCancelToken.new()
+        defer StopCancelToken.release(move tok)
+        scope {
+            let t = fork {
+                tok.cancel()
+                let _ = parts_ch.send(true)
+            }
+            let _ = std.tasks.Task.join(move t)
+        }
+        let started_res = try s.stop_conversation_when_ready(made.session_id, "1", parts_ch, tok)
+        let _ = std.sync.Channel.into_vec(move parts_ch)
+        let started = started_res?
+        assert !started
+        assert s.db_commits_count == commits_before
+        assert s.is_scheduling_paused()?
+        assert s.get_conv_stops_count(made.session_id, "1")? == 0
+        assert s.get_conv_failure_reason(made.session_id, "1")?.is_none()
+    }
+}
+
+// ============================================================================
+// 5. worker.test.ts (#5767, #5768, #5769, #5783, #5784, #5794, #5802)
+// ============================================================================
+
+test "parity(roam): [worker.test.ts] [#5767] settings follow agent live, end on archive keeping model, and restore" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_767_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5767.sqlite")?
+        defer SessionStore.close(move s)
+        s.register_provider_model("p1", "m1")?
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+
+        let w = SessionSettingsWatcher.new(made.session_id)
+        let first = w.poll(mut s)?
+        assert !first.ended
+        assert first.model.is_none()
+
+        s.set_agent_model(made.session_id, .None, .Some(SessionModelChoice { provider: "p1", model: "m1", thinking: "low" }), .Server)?
+        let with_m = w.poll(mut s)?
+        assert !with_m.ended
+        let .Some(mc) = with_m.model else { assert false; return }
+        assert mc.model == "m1"
+
+        s.set_workspace_archived(made.session_id, true)?
+        let ended = w.poll(mut s)?
+        assert ended.ended
+        let .Some(kept) = ended.model else { assert false; return }
+        assert kept.model == "m1"
+
+        s.set_workspace_archived(made.session_id, false)?
+        let restored = w.poll(mut s)?
+        assert !restored.ended
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5768] conversation choices tracked separately from default model changes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_768_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5768.sqlite")?
+        defer SessionStore.close(move s)
+        s.register_provider_model("p1", "m1")?
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+
+        let w = SessionSettingsWatcher.new(made.session_id)
+        let _ = w.poll(mut s)?
+        let dir_w = std.path.join(tmp.path(), "w")
+        let _ = s.move_agent_location(made.session_id, .Some("1"), .Some(SessionLocation { machine: "m_local", folder: dir_w.clone() }), .Server)?
+        let moved = w.poll(mut s)?
+        let cv_after_move = moved.conversations_version
+        assert moved.conversations.len() == 1u64
+        let .Some(loc) = w.location_for("1") else { assert false; return }
+        assert loc.folder == dir_w
+
+        // Changing defaults alone keeps conversations_version unchanged.
+        s.set_agent_model(made.session_id, .None, .Some(SessionModelChoice { provider: "p1", model: "m1", thinking: "low" }), .Server)?
+        let defaults_only = w.poll(mut s)?
+        assert defaults_only.defaults_version > moved.defaults_version
+        assert defaults_only.conversations_version == cv_after_move
+
+        // Dropping the conversation's location empties the choice map.
+        let _ = s.move_agent_location(made.session_id, .Some("1"), .None, .Server)?
+        let dropped = w.poll(mut s)?
+        assert dropped.conversations.is_empty()
+        assert dropped.conversations_version == cv_after_move + 1u64
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5769] synced move updates watcher before returning" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_769_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5769.sqlite")?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+        let w = SessionSettingsWatcher.new(made.session_id)
+        let _ = w.poll(mut s)?
+
+        let folders: Vec<str> = ["one", "two", "three"]
+        for i in 0..folders.len() {
+            let target = std.path.join(tmp.path(), folders[i])
+            let placed = w.move_location_synced(mut s, "1", .Some(SessionLocation { machine: "m_local", folder: target.clone() }), .Server)?
+            let .Some(pl) = placed else { assert false; return }
+            let .Some(cur) = w.location_for("1") else { assert false; return }
+            assert pl.folder == target
+            assert cur.folder == target
+        }
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5783] removing session closes worker and cuts off active readers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_783_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5783.sqlite")?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner.clone())?
+
+        let router = SessionWorkerRouter.new()
+        defer SessionWorkerRouter.close(move router)
+        let h = router.route_open(s, owner.clone(), made.session_id)?
+        assert router.has_worker(made.session_id)
+        assert router.reader_state(h.handle_id) == .Some(.Live)
+
+        let cut = router.remove_and_close_worker(s, made.session_id)?
+        assert cut == 1u64
+        assert !router.has_worker(made.session_id)
+        assert router.worker_incarnation(made.session_id).is_none()
+        assert router.reader_state(h.handle_id) == .Some(.Failed { reason: "removed" })
+        let reopen = try router.route_open(s, owner, made.session_id)
+        assert reopen is .Err(.AccessDenied { .. })
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5784] publishes ended when archived before first members follow answers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_784_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "wk5784.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r9_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+
+        let gate_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_gate = gate_ch.sink()
+        defer std.sync.Sink.release(move keep_gate)
+        let out_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_out = out_ch.sink()
+        defer std.sync.Sink.release(move keep_out)
+        let first_ended = false
+        scope {
+            let t = fork {
+                let wf = SessionSettingsWatcher.new(made.session_id.clone())
+                match try wf.follow_first_from_db(db_path.clone(), gate_ch) {
+                    .Ok(st) => { let _ = out_ch.send(st.ended) }
+                    .Err(_) => { let _ = out_ch.send(false) }
+                }
+            }
+            // Archive before the members' first follow answers.
+            let _ = (try s.set_workspace_archived(made.session_id, true)).ok()
+            let _ = gate_ch.send(true)
+            first_ended = (try out_ch.recv()).ok() ?? false
+            let _ = std.tasks.Task.join(move t)
+        }
+        let _ = std.sync.Channel.into_vec(move out_ch)
+        let _ = std.sync.Channel.into_vec(move gate_ch)
+        assert first_ended
+
+        // Once restored, the watcher follows live choices again.
+        s.set_workspace_archived(made.session_id, false)?
+        let w = SessionSettingsWatcher.new(made.session_id)
+        let dir_w = std.path.join(tmp.path(), "w")
+        let _ = s.move_agent_location(made.session_id, .Some("1"), .Some(SessionLocation { machine: "m_local", folder: dir_w.clone() }), .Server)?
+        let restored = w.poll(mut s)?
+        assert !restored.ended
+        let .Some(loc) = w.location_for("1") else { assert false; return }
+        assert loc.folder == dir_w
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5794] interface-wide holding slot gives parent device and hides it immediately" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_794_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5794.sqlite")?
+        defer SessionStore.close(move s)
+        s.register_thing("dev_1", "test.local", "ws_pi", "Device")?
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner)?
+
+        let h = SessionHolding.new(made.session_id)
+        let snap = h.sync_from_store(s, r9_probe_kind_defs().view_of(), r9_probe_parts().view_of())?
+        assert snap.is_some()
+        let .Some(slot) = h.slot_of("iface:test.probe:test.parts") else { assert false; return }
+        assert slot.refs.len() == 1u64
+        assert slot.refs[0].thing_id == "dev_1"
+        assert slot.refs[0].kind == "test.local"
+        assert slot.refs[0].interface_name == "test.probe"
+        assert slot.refs[0].depth == 1
+
+        // Hiding the device removes it from the slot at once.
+        s.set_thing_switch(made.session_id, "dev_1", false)?
+        let _ = h.sync_from_store(s, r9_probe_kind_defs().view_of(), r9_probe_parts().view_of())?
+        assert h.slot_of("iface:test.probe:test.parts").is_none()
+    }
+}
+
+test "parity(roam): [worker.test.ts] [#5802] publishes nothing when session objects never go live while submit succeeds" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r9_802_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r9_store(tmp.path(), "wk5802.sqlite")?
+        defer SessionStore.close(move s)
+        s.register_thing("dev_1", "test.local", "ws_pi", "Device")?
+        let owner = SessionPrincipal.Person { person_id: "p_owner", name: "Owner" }
+        let made = make_r9_session(mut s, "ws_pi", "Robot", owner.clone())?
+        s.ensure_conversation(made.session_id, "1")?
+
+        // Remove the session's own agent role so its objects never go live.
+        s.unset_role(made.session_id, .Agent { session: made.session_id.clone() })?
+        let h = SessionHolding.new(made.session_id)
+        let snap = h.sync_from_store(s, r9_probe_kind_defs().view_of(), r9_probe_parts().view_of())?
+        assert snap.is_none()
+        assert h.published.is_empty()
+        assert h.last_snapshot.is_none()
+        assert h.hold_count("test.probe.contract") == 0u64
+
+        // Authorized person submit still goes on.
+        let sub = s.conv_submit(made.session_id, "1", owner, "hi", .Steer, .Agent, "r-never", 1000)?
+        assert !sub.queued
+        assert sub.entry_id.is_some()
+        assert s.count_conv_entries(made.session_id, "1")? == 1
+    }
+}
