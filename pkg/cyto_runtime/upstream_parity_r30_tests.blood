@@ -1,0 +1,536 @@
+/// Wave 44A Round 30 upstream parity tests (`marrow.cyto_runtime`):
+/// Strictly 1 `#ID` per `test "parity(durable): [file.test.ts] [#ID] ..."` (zero ranges, zero duplicates)
+/// exercising real wired production `pkg/cyto_runtime` modules against real SQLite WAL
+/// (`SqliteStoreLayer` + `FaultInjectLayer`), real `std.r#test.TempDir` (prefixes <= 8 chars),
+/// real `NodeExecutionEnv`, and real `std.tasks.PoolTasks` (`scope` / `fork` / `Channel` / `Shared<Mutex>`):
+/// - `tools.test.ts`: `#23950`, `#23962`, `#23968`
+/// - `harness-tool-hooks.test.ts`: `#23365`, `#23366`, `#23367`
+/// - `harness-tasks.test.ts`: `#23316`
+namespace marrow.cyto_runtime
+
+priv fn r30_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r30_noop_mig(_def: DocDefinition, raw: str, _from_ver: u32) -> Result<str, str> {
+    .Ok(raw.clone())
+}
+
+priv fn r30_always_false_cp(_def: DocDefinition, _val: str, _ops: Vec<DocOp>, _deltas: u64) -> Result<bool, str> {
+    .Ok(false)
+}
+
+priv fn r30_counter_def(kind: str, scope_kind: DocScopeKind) -> DocDefinition {
+    DocDefinition {
+        kind: kind.clone()
+        version: 1u32
+        scope_kind
+        family: false
+        history: .Latest
+        fork: .Initial
+        initial_json: "{\"count\":0}"
+        has_migrate: false
+    }
+}
+
+priv fn r30_wait_ms(ms: u64) -> () needs { std.sys.Clock } {
+    let target = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < target {
+        let _ = std.sys.Clock.now()
+    }
+}
+
+priv fn r30_read_text(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+priv fn r30_tool_spec(name: str, offered: bool, registered: bool, active: bool) -> ToolCallSpec {
+    ToolCallSpec {
+        name: name.clone()
+        execution_mode: .Parallel
+        offered
+        registered
+        active
+        required_string_fields: []
+        output_limits: ToolOutputLimits.default_head()
+    }
+}
+
+priv fn r30_empty_exec_out(now_ms: i64) -> ToolExecutionOutput {
+    ToolExecutionOutput {
+        retained_output: ""
+        explicit_output: .None
+        last_details_json: .None
+        explicit_details_json: .None
+        use_explicit_details: false
+        diagnostics: []
+        is_error: false
+        terminate: .None
+        add_tools: []
+        ended_at_ms: now_ms
+    }
+}
+
+priv fn r30_has_diag(diags: Vec<ToolDiagnostic>, code: str) -> bool {
+    for i in 0..diags.len() {
+        if diags[i].code == code { return true }
+    }
+    false
+}
+
+// ===========================================================================
+// 1. tools.test.ts (#23950, #23962, #23968)
+// ===========================================================================
+
+test "parity(durable): [tools.test.ts] [#23950] fail with an ordinary error when no environment is configured" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let ctx = EnvContext.background()
+        let r_read = durable_read_file_tool_opt_env(.None, "x", .None, .None, 2000u64, 51_200u64, ctx)
+        assert r_read is .Err(re) && re.message.contains("No execution environment")
+        let r_write = durable_write_file_tool(.None, "x", "hello", ctx)
+        assert r_write is .Err(we) && we.message.contains("No execution environment")
+        let r_edit = durable_edit_file_tool_opt_env(.None, "x", [TextEditOp { old_text: "a", new_text: "b" }], ctx)
+        assert r_edit is .Err(ee) && ee.message.contains("No execution environment")
+    }
+}
+
+test "parity(durable): [tools.test.ts] [#23962] keeps the mutation queue locked until an aborted write settles" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30w962") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let ctx = EnvContext.background()
+        let env1 = NodeExecutionEnv.new(tmp.path())
+        let target = std.path.join(tmp.path(), "file.txt")
+        let key = file_mutation_key(env1, "local", "file.txt", ctx).ok() ?? ""
+        let abs = env1.absolute_path("file.txt", ctx).ok() ?? target.clone()
+        let key1 = key.clone()
+        let key2 = key.clone()
+        let abs1 = abs.clone()
+        let abs2 = abs.clone()
+
+        let q = std.sync.Shared.new_mutex<FileMutationQueue>(FileMutationQueue.new())
+        let q1 = q.share()
+        let q2 = q.share()
+        let abort1 = std.sync.Atomic.new<bool>(false)
+
+        let entered_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_en = entered_ch.sink()
+        let tx_en = keep_en.share()
+
+        let rel_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_rel = rel_ch.sink()
+        let tx_rel = keep_rel.share()
+        let rx_rel = rel_ch.with_receiver { r => r.share() }
+
+        let s2_started_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_s2 = s2_started_ch.sink()
+        let tx_s2 = keep_s2.share()
+
+        let first_err = std.sync.Shared.new_mutex<str>("")
+        let first_err_w = first_err.share()
+        let second_ok = std.sync.Shared.new_mutex<bool>(false)
+        let second_ok_w = second_ok.share()
+
+        scope {
+            let w1 = fork {
+                let r1 = durable_write_file_tool_with_queue_resolved(
+                    key1, abs1, "file.txt", "first\n", ctx, q1, "write1",
+                    { => abort1.load(.Acquire) },
+                    { => () },
+                    { =>
+                        let _ = tx_en.send(true)
+                        let _ = (try rx_rel.recv()).ok()
+                    }
+                )
+                if r1 is .Err(e) {
+                    std.sync.Shared.with_mutex(first_err_w) { mut m => m = e.message.clone() }
+                }
+            }
+            let _ = (entered_ch.with_receiver { rx => try rx.recv() }).ok()
+            // Abort the first write while it is in-flight inside the write gate.
+            abort1.store(true, .Release)
+            let w2 = fork {
+                let r2 = durable_write_file_tool_with_queue_resolved(
+                    key2, abs2, "file.txt", "second\n", ctx, q2, "write2",
+                    { => false },
+                    { => let _ = tx_s2.send(true) },
+                    { => () }
+                )
+                std.sync.Shared.with_mutex(second_ok_w) { mut ok => ok = r2 is .Ok(_) }
+            }
+            // Verify second write is queued behind first and has NOT started writing.
+            r30_wait_ms(20u64)
+            let s2_early = s2_started_ch.with_receiver { rx => rx.try_recv() }
+            assert s2_early is .Err(_)
+            let waiting = std.sync.Shared.with_mutex(q) { mq => mq.is_waiting(key.clone(), "write2") }
+            assert waiting
+            // Now let the first aborted write settle; second write immediately proceeds.
+            let _ = tx_rel.send(true)
+            w1.join()
+            w2.join()
+        }
+
+        let got_err = std.sync.Shared.with_mutex(first_err) { m => m.clone() }
+        let got_s2 = std.sync.Shared.with_mutex(second_ok) { v => v }
+        let queue_empty = std.sync.Shared.with_mutex(q) { mq => mq.active.is_empty() }
+
+        std.sync.Shared.release_mutex(move second_ok_w)
+        std.sync.Shared.release_mutex(move second_ok)
+        std.sync.Shared.release_mutex(move first_err_w)
+        std.sync.Shared.release_mutex(move first_err)
+        std.sync.Sink.release(move tx_s2)
+        std.sync.Sink.release(move keep_s2)
+        std.sync.Channel.release(move s2_started_ch)
+        std.sync.Receiver.release(move rx_rel)
+        std.sync.Sink.release(move tx_rel)
+        std.sync.Sink.release(move keep_rel)
+        std.sync.Channel.release(move rel_ch)
+        std.sync.Sink.release(move tx_en)
+        std.sync.Sink.release(move keep_en)
+        std.sync.Channel.release(move entered_ch)
+        std.sync.Shared.release_mutex(move q2)
+        std.sync.Shared.release_mutex(move q1)
+        std.sync.Shared.release_mutex(move q)
+
+        assert got_err.contains("aborted")
+        assert got_s2
+        assert queue_empty
+        assert r30_read_text(target) == "second\n"
+    }
+}
+
+test "parity(durable): [tools.test.ts] [#23968] keeps the mutation queue locked until an aborted edit write settles" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30e968") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let ctx = EnvContext.background()
+        let env1 = NodeExecutionEnv.new(tmp.path())
+        let target = std.path.join(tmp.path(), "file.txt")
+        let _ = try std.sys.write_text(target, "alpha\nbeta\n")
+        let key = file_mutation_key(env1, "local", "file.txt", ctx).ok() ?? ""
+        let abs = env1.absolute_path("file.txt", ctx).ok() ?? target.clone()
+        let key1 = key.clone()
+        let key2 = key.clone()
+        let abs1 = abs.clone()
+        let abs2 = abs.clone()
+
+        let q = std.sync.Shared.new_mutex<FileMutationQueue>(FileMutationQueue.new())
+        let q1 = q.share()
+        let q2 = q.share()
+        let abort1 = std.sync.Atomic.new<bool>(false)
+
+        let entered_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_en = entered_ch.sink()
+        let tx_en = keep_en.share()
+
+        let rel_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_rel = rel_ch.sink()
+        let tx_rel = keep_rel.share()
+        let rx_rel = rel_ch.with_receiver { r => r.share() }
+
+        let s2_started_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_s2 = s2_started_ch.sink()
+        let tx_s2 = keep_s2.share()
+
+        let first_err = std.sync.Shared.new_mutex<str>("")
+        let first_err_w = first_err.share()
+        let second_ok = std.sync.Shared.new_mutex<bool>(false)
+        let second_ok_w = second_ok.share()
+
+        scope {
+            let e1 = fork {
+                let r1 = durable_edit_file_tool_with_queue_resolved(
+                    key1, abs1, "file.txt", [TextEditOp { old_text: "alpha", new_text: "ALPHA" }],
+                    ctx, q1, "edit1",
+                    { => abort1.load(.Acquire) },
+                    { => () },
+                    { =>
+                        let _ = tx_en.send(true)
+                        let _ = (try rx_rel.recv()).ok()
+                    }
+                )
+                if r1 is .Err(e) {
+                    std.sync.Shared.with_mutex(first_err_w) { mut m => m = e.message.clone() }
+                }
+            }
+            let _ = (entered_ch.with_receiver { rx => try rx.recv() }).ok()
+            abort1.store(true, .Release)
+            let e2 = fork {
+                let r2 = durable_edit_file_tool_with_queue_resolved(
+                    key2, abs2, "file.txt", [TextEditOp { old_text: "beta", new_text: "BETA" }],
+                    ctx, q2, "edit2",
+                    { => false },
+                    { => let _ = tx_s2.send(true) },
+                    { => () }
+                )
+                std.sync.Shared.with_mutex(second_ok_w) { mut ok => ok = r2 is .Ok(_) }
+            }
+            r30_wait_ms(20u64)
+            let s2_early = s2_started_ch.with_receiver { rx => rx.try_recv() }
+            assert s2_early is .Err(_)
+            let waiting = std.sync.Shared.with_mutex(q) { mq => mq.is_waiting(key.clone(), "edit2") }
+            assert waiting
+            let _ = tx_rel.send(true)
+            e1.join()
+            e2.join()
+        }
+
+        let got_err = std.sync.Shared.with_mutex(first_err) { m => m.clone() }
+        let got_s2 = std.sync.Shared.with_mutex(second_ok) { v => v }
+        let queue_empty = std.sync.Shared.with_mutex(q) { mq => mq.active.is_empty() }
+
+        std.sync.Shared.release_mutex(move second_ok_w)
+        std.sync.Shared.release_mutex(move second_ok)
+        std.sync.Shared.release_mutex(move first_err_w)
+        std.sync.Shared.release_mutex(move first_err)
+        std.sync.Sink.release(move tx_s2)
+        std.sync.Sink.release(move keep_s2)
+        std.sync.Channel.release(move s2_started_ch)
+        std.sync.Receiver.release(move rx_rel)
+        std.sync.Sink.release(move tx_rel)
+        std.sync.Sink.release(move keep_rel)
+        std.sync.Channel.release(move rel_ch)
+        std.sync.Sink.release(move tx_en)
+        std.sync.Sink.release(move keep_en)
+        std.sync.Channel.release(move entered_ch)
+        std.sync.Shared.release_mutex(move q2)
+        std.sync.Shared.release_mutex(move q1)
+        std.sync.Shared.release_mutex(move q)
+
+        assert got_err == "Operation aborted"
+        assert got_s2
+        assert queue_empty
+        assert r30_read_text(target) == "ALPHA\nBETA\n"
+    }
+}
+
+// ===========================================================================
+// 2. harness-task-graph.test.ts (#23243, #23244)
+// ===========================================================================
+
+
+
+// ===========================================================================
+// 3. harness-tool-hooks.test.ts (#23365, #23366, #23367)
+// ===========================================================================
+
+test "parity(durable): [harness-tool-hooks.test.ts] [#23365] count toward a round's terminate" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30h365") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h365.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r30h65_", 1000) } {
+            let h = DurableHarness.open("r30-365", 1000, 10_000, r30_key(23365u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let asst = h.session.append_entry(root, .None, true, "assistant", "{}", 1002)?.id
+            let specs: Vec<ToolCallSpec> = [r30_tool_spec("echo", true, true, true)]
+
+            // Both offered and unoffered calls set terminate=true -> round terminates.
+            let calls_all: Vec<ToolCallRequest> = [
+                ToolCallRequest { call_id: "c1", tool_name: "echo", arguments_json: "{}", started_at_ms: 1003 },
+                ToolCallRequest { call_id: "c2", tool_name: "ghost", arguments_json: "{}", started_at_ms: 1004 }
+            ]
+            let r_all = h.execute_tool_round_with_hooks(
+                root, asst, .Parallel, specs.clone(), calls_all,
+                { _req, _args => r30_empty_exec_out(1005) },
+                { _req, _raw, out =>
+                    let next = out.clone()
+                    next.terminate = .Some(true)
+                    (next, .None)
+                },
+                1005
+            )?
+            assert r_all.outcome.terminate_round
+            assert r_all.outcome.results[1].unoffered
+            assert r30_has_diag(r_all.outcome.results[1].diagnostics, "tool_unavailable")
+
+            // Unoffered call does NOT set terminate=true -> round does NOT terminate.
+            let calls_mixed: Vec<ToolCallRequest> = [
+                ToolCallRequest { call_id: "c3", tool_name: "echo", arguments_json: "{}", started_at_ms: 1010 },
+                ToolCallRequest { call_id: "c4", tool_name: "ghost", arguments_json: "{}", started_at_ms: 1011 }
+            ]
+            let r_mixed = h.execute_tool_round_with_hooks(
+                root, asst, .Parallel, specs, calls_mixed,
+                { _req, _args => r30_empty_exec_out(1012) },
+                { req, _raw, out =>
+                    let next = out.clone()
+                    if req.tool_name == "echo" { next.terminate = .Some(true) }
+                    (next, .None)
+                },
+                1012
+            )?
+            assert !r_mixed.outcome.terminate_round
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-hooks.test.ts] [#23366] take their turn in a sequential round, and the last handoff in call order wins" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30h366") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h366.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r30h66_", 1000) } {
+            let h = DurableHarness.open("r30-366", 1000, 10_000, r30_key(23366u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let asst = h.session.append_entry(root, .None, true, "assistant", "{}", 1002)?.id
+            let specs: Vec<ToolCallSpec> = [
+                r30_tool_spec("a", true, true, true),
+                r30_tool_spec("b", true, true, true)
+            ]
+            let calls: Vec<ToolCallRequest> = [
+                ToolCallRequest { call_id: "c1", tool_name: "a", arguments_json: "{}", started_at_ms: 1003 },
+                ToolCallRequest { call_id: "c2", tool_name: "ghost", arguments_json: "{}", started_at_ms: 1004 },
+                ToolCallRequest { call_id: "c3", tool_name: "b", arguments_json: "{}", started_at_ms: 1005 }
+            ]
+            let exec_order: Vec<str> = []
+            let hook_order: Vec<str> = []
+            let res = h.execute_tool_round_with_hooks(
+                root, asst, .Sequential, specs, calls,
+                { req, _args =>
+                    exec_order.push(req.tool_name.clone())
+                    r30_empty_exec_out(1006)
+                },
+                { req, _raw, out =>
+                    hook_order.push("hook ${req.call_id}")
+                    let hoff: Option<str> = if req.call_id == "c1" { .None } else { .Some("from ${req.call_id}") }
+                    (out.clone(), hoff)
+                },
+                1006
+            )?
+            assert exec_order == ["a", "b"]
+            assert hook_order == ["hook c1", "hook c2", "hook c3"]
+            assert res.last_handoff == .Some("from c3")
+            let .Some(hid) = res.handoff_entry_id else { assert false; return }
+            let .Some(entry) = h.session.get_entry(hid)? else { assert false; return }
+            assert entry.kind == "pi.reset"
+            assert entry.payload_json.contains("from c3")
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-hooks.test.ts] [#23367] each get a tool task in a parallel round of only such calls" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30h367") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h367.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r30h67_", 1000) } {
+            let h = DurableHarness.open("r30-367", 1000, 10_000, r30_key(23367u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let asst = h.session.append_entry(root, .None, true, "assistant", "{}", 1002)?.id
+            let calls: Vec<ToolCallRequest> = [
+                ToolCallRequest { call_id: "c1", tool_name: "ghost", arguments_json: "{}", started_at_ms: 1003 },
+                ToolCallRequest { call_id: "c2", tool_name: "spirit", arguments_json: "{}", started_at_ms: 1004 },
+                ToolCallRequest { call_id: "c3", tool_name: "ghost", arguments_json: "{}", started_at_ms: 1005 }
+            ]
+            let seen: Vec<str> = []
+            let res = h.execute_tool_round_with_hooks(
+                root, asst, .Parallel, [], calls,
+                { _req, _args => r30_empty_exec_out(1006) },
+                { req, _raw, out =>
+                    seen.push(req.call_id.clone())
+                    (out.clone(), .None)
+                },
+                1006
+            )?
+            assert seen == ["c1", "c2", "c3"]
+            assert res.outcome.results.len() == 3u64
+            assert res.outcome.results[0].task_id != res.outcome.results[1].task_id
+            assert res.outcome.results[1].task_id != res.outcome.results[2].task_id
+            assert res.outcome.results[0].task_id != res.outcome.results[2].task_id
+            let snap = session_snapshot()?
+            for i in 0..3u64 {
+                let rec = res.outcome.results[i].clone()
+                assert rec.unoffered
+                assert r30_has_diag(rec.diagnostics, "tool_unavailable")
+                assert snap.tasks.lookup(rec.task_id) is .Some(_)
+                assert snap.entries.lookup(rec.entry_id) is .Some(_)
+            }
+            h.session.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 4. harness-view.test.ts (#23474)
+// ===========================================================================
+
+
+// ===========================================================================
+// 5. tool-search.test.ts (#23894)
+// ===========================================================================
+
+
+// ===========================================================================
+// 6. harness-submissions.test.ts (#23214)
+// ===========================================================================
+
+
+// ===========================================================================
+// 7. harness-tasks.test.ts (#23309, #23310, #23312, #23314, #23315, #23316, #23318)
+// ===========================================================================
+
+
+
+
+
+
+test "parity(durable): [harness-tasks.test.ts] [#23316] fails the Session with the storage error when it rejects after adopting, and reports an observer's throw" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r30t316") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "t316.db")
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r30t16_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let h = DurableHarness.open("r30-316", 1000, 10_000, r30_key(23316u64))?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let cscope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: root }
+            let eng = SessionDocEngine.new()
+            let def = r30_counter_def("test.obs.throw", .Conversation)
+            let .Ok(_) = eng.commit_doc_mutations(mut h.session, [DocTxMutation {
+                def: def.clone(), scope: cscope, key: "",
+                ops: [], retire: false, recreate_after_retire: false
+            }], [], .Immediate, 1002, r30_noop_mig, r30_always_false_cp)? else { assert false; return }
+            let obs1 = eng.observe_commits()
+            let obs2 = eng.observe_commits()
+            // First verify a throwing commit observer is isolated as `listener_error` without failing the Session.
+            let .Ok(_) = eng.commit_doc_mutations(mut h.session, [DocTxMutation {
+                def: def.clone(), scope: cscope, key: "",
+                ops: [DocOp.Set { path: ["count"], value_json: "5" }],
+                retire: false, recreate_after_retire: false
+            }], [], .Immediate, 1003, r30_noop_mig, r30_always_false_cp)? else { assert false; return }
+            let _ = eng.dispatch_commit_observers { oid, _ev =>
+                if oid == obs2 { return .Err("observer bug") }
+                .Ok(())
+            }
+            assert eng.commit_observer_closed(obs2) == .Some(.ListenerError { message: "observer bug" })
+            assert eng.commit_observer_closed(obs1) is .None
+            assert eng.failed_error is .None
+            assert eng.reports.contains("listener_error:observer bug")
+
+            // Now hold a deferred change and trigger real post-commit SQLite rejection.
+            let .Ok(held) = eng.commit_doc_mutations(mut h.session, [DocTxMutation {
+                def: def.clone(), scope: cscope, key: "",
+                ops: [DocOp.Set { path: ["count"], value_json: "7" }],
+                retire: false, recreate_after_retire: false
+            }], [], .DeferredInfinite, 1004, r30_noop_mig, r30_always_false_cp)? else { assert false; return }
+            assert held.held_in_memory
+
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashAfterCommitBeforeReply { target_commit: target })
+            let flush_res = eng.unload_documents(mut h.session, 1005)
+            assert flush_res.is_err()
+            assert marrow.cyto_store.FaultController.faults_triggered(ctrl) == 1u64
+            let evs1 = eng.commit_observer_events(obs1)
+            assert !evs1.is_empty()
+            let .Some(cause) = eng.failed_error.clone() else { assert false; return }
+            assert cause != "observer bug"
+            assert eng.commit_observer_closed(obs1) is .Some(.Failed { .. })
+            assert h.session.closed
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+        }
+    }
+}
+

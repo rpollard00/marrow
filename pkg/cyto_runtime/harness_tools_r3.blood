@@ -833,8 +833,103 @@ pub fn DurableHarness.execute_durable_tool_call(
     )?
 }
 
+/// Outcome of `execute_tool_round_with_hooks`, preserving the base `ToolRoundOutcome`
+/// plus the winning last-in-call-order handoff (if any `afterTool` hook requested one).
+@derive(Eq, Show)
+pub struct ToolRoundHookOutcome {
+    pub outcome: ToolRoundOutcome
+    pub last_handoff: Option<str>
+    pub handoff_entry_id: Option<marrow.cyto_core.RecordId>
+}
+
+/// Runs a multi-call tool round with per-call `afterTool` hooks (receiving `(req, raw_args, out)`
+/// and optionally returning a `handoff` string), persisting paired `tool_result` entries in
+/// deterministic order, aggregating `addTools`, computing `terminate` unanimity across ALL
+/// calls (including unoffered ones), and persisting the winning last-in-call-order handoff entry.
+pub fn DurableHarness.execute_tool_round_with_hooks(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    assistant_entry_id: marrow.cyto_core.RecordId,
+    configured_mode: ToolExecutionMode,
+    specs: Vec<ToolCallSpec>,
+    calls: Vec<ToolCallRequest>,
+    exec_fn: (ToolCallRequest, str) -> ToolExecutionOutput,
+    after_tool_fn: (ToolCallRequest, str, ToolExecutionOutput) -> (ToolExecutionOutput, Option<str>),
+    now_ms: i64
+) -> ToolRoundHookOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let plan = plan_tool_round(configured_mode, specs, calls)
+    let results: Vec<ToolResultRecord> = []
+    let entry_ids: Vec<marrow.cyto_core.RecordId> = []
+    let all_added: Vec<str> = []
+    let last_handoff: Option<str> = .None
+
+    for i in 0..calls.len() {
+        let req = calls[i].clone()
+        let req_exec = req.clone()
+        let req_hook = req.clone()
+        let call_handoff: Option<str> = .None
+        let rec = harness.execute_durable_tool_call_with_raw_hook(
+            conv_id,
+            .None,
+            specs,
+            req,
+            { a => .Ok(a.clone()) },
+            [],
+            { args => exec_fn(req_exec, args) },
+            { raw_args, out =>
+                let (next_out, hoff) = after_tool_fn(req_hook, raw_args, out)
+                if hoff is .Some(h) {
+                    call_handoff = .Some(h)
+                }
+                next_out
+            },
+            now_ms + i.to_i64()
+        )?
+        if call_handoff is .Some(h) {
+            last_handoff = .Some(h)
+        }
+        entry_ids.push(rec.entry_id)
+        for j in 0..rec.add_tools.len() {
+            all_added.push(rec.add_tools[j].clone())
+        }
+        results.push(rec)
+    }
+
+    let handoff_entry_id: Option<marrow.cyto_core.RecordId> = .None
+    if last_handoff is .Some(handoff_text) {
+        let payload = "{\"handoff\":${std.json.encode(handoff_text)}}"
+        let entry = harness.session.append_entry(
+            conv_id,
+            .None,
+            true,
+            "pi.reset",
+            payload,
+            now_ms + calls.len().to_i64()
+        )?
+        handoff_entry_id = .Some(entry.id)
+    }
+
+    let term = should_terminate_round(results)
+    ToolRoundHookOutcome {
+        outcome: ToolRoundOutcome {
+            effective_mode: plan.effective_mode
+            results
+            added_tools: merge_added_tools([], all_added)
+            terminate_round: term
+            observed_assistant_id: .Some(assistant_entry_id)
+            observed_result_entry_ids: entry_ids
+        }
+        last_handoff
+        handoff_entry_id
+    }
+}
+
 /// Runs a multi-call tool round, persisting paired `tool_result` entries in deterministic order,
 /// aggregating `addTools`, computing `terminate` unanimity, and notifying `afterTools`.
+/// Delegates directly to `execute_tool_round_with_hooks`.
 pub fn DurableHarness.execute_tool_round(
     mut harness: DurableHarness,
     conv_id: marrow.cyto_core.ConversationId,
@@ -848,41 +943,17 @@ pub fn DurableHarness.execute_tool_round(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    let plan = plan_tool_round(configured_mode, specs, calls)
-    let results: Vec<ToolResultRecord> = []
-    let entry_ids: Vec<marrow.cyto_core.RecordId> = []
-    let all_added: Vec<str> = []
-
-    for i in 0..calls.len() {
-        let req = calls[i].clone()
-        let req_copy = req.clone()
-        let rec = harness.execute_durable_tool_call(
-            conv_id,
-            .None,
-            specs,
-            req,
-            { a => .Ok(a.clone()) },
-            [],
-            { args => exec_fn(req_copy, args) },
-            { o => o.clone() },
-            now_ms + i.to_i64()
-        )?
-        entry_ids.push(rec.entry_id)
-        for j in 0..rec.add_tools.len() {
-            all_added.push(rec.add_tools[j].clone())
-        }
-        results.push(rec)
-    }
-
-    let term = should_terminate_round(results)
-    ToolRoundOutcome {
-        effective_mode: plan.effective_mode
-        results
-        added_tools: merge_added_tools([], all_added)
-        terminate_round: term
-        observed_assistant_id: .Some(assistant_entry_id)
-        observed_result_entry_ids: entry_ids
-    }
+    let hooked = harness.execute_tool_round_with_hooks(
+        conv_id,
+        assistant_entry_id,
+        configured_mode,
+        specs,
+        calls,
+        exec_fn,
+        { _req, _raw_args, out => (out.clone(), .None) },
+        now_ms
+    )?
+    hooked.outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -1963,45 +2034,338 @@ pub fn env_ctx_image_mime(bytes: [u8]) -> Option<str> {
     detect_supported_image_mime_type(bytes)
 }
 
+/// Real `read` tool entry point accepting an optional environment (`tools.test.ts` `#23950`).
+/// Fails with `"No execution environment"` when `env_opt` is `.None`.
+pub fn durable_read_file_tool_opt_env(
+    env_opt: Option<NodeExecutionEnv>,
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    max_lines: u64,
+    max_bytes: u64,
+    ctx: EnvContext
+) -> Result<ToolReadFileResult, FileError>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let .Some(env) = env_opt else {
+        return .Err(FileError {
+            code: .Invalid
+            path: path.clone()
+            message: "No execution environment"
+        })
+    }
+    durable_read_file_tool(env, path, offset, limit, max_lines, max_bytes, ctx)
+}
+
+priv fn wait_mutation_pause_ms(ms: u64) -> () needs { std.sys.Clock } {
+    let target = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < target {
+        let _ = std.sys.Clock.now()
+    }
+}
+
+priv fn acquire_file_mutation_slot(
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    key: str,
+    label: str
+) -> () needs { std.sys.Clock } {
+    let granted = std.sync.Shared.with_mutex(queue) { mut q =>
+        q.acquire(key.clone(), label.clone())
+    }
+    while !granted {
+        wait_mutation_pause_ms(1u64)
+        granted = std.sync.Shared.with_mutex(queue) { mut q =>
+            q.is_active(key.clone(), label.clone())
+        }
+    }
+}
+
+priv fn release_file_mutation_slot(
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    key: str,
+    label: str
+) -> () {
+    let _ = std.sync.Shared.with_mutex(queue) { mut q =>
+        q.release(key.clone(), label.clone())
+    }
+}
+
+priv fn write_file_fs_only(abs: str, content: str, ctx: EnvContext) -> Result<(), FileError>
+    needs { std.sys.Fs }
+{
+    if ctx.aborted {
+        return .Err(FileError { code: .Aborted, path: abs.clone(), message: "Operation aborted" })
+    }
+    if (try std.path.parent(abs.clone())) is .Ok(parent) {
+        if !parent.is_empty() {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
+                return .Err(FileError { code: .Unknown, path: abs.clone(), message: "$e" })
+            }
+        }
+    }
+    let fd = match try std.sys.Fs.open(abs.clone(), .Truncate) {
+        .Ok(f) => f
+        .Err(e) => return .Err(FileError { code: .Unknown, path: abs.clone(), message: "$e" })
+    }
+    let raw: [u8] = content
+    let wr = try std.sys.Fs.write_all(fd, raw)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    if wr is .Err(e) {
+        return .Err(FileError { code: .Unknown, path: abs.clone(), message: "$e" })
+    }
+    .Ok(())
+}
+
+priv fn read_text_fs_only(abs: str) -> Result<str, FileError>
+    needs { std.sys.Fs }
+{
+    let opt: Option<str> = try std.sys.Fs.read_text(abs.clone())
+    match opt {
+        .Some(t) => .Ok(t)
+        .None => .Err(FileError { code: .Unknown, path: abs.clone(), message: "Failed to read file: $abs" })
+    }
+}
+
+/// Thread-shareable core of the queued `write` tool (`needs { std.sys.Fs, std.sys.Clock }`):
+/// holds `queue` for `key` across the full write (including `on_gate`) and releases it only
+/// after the write settles on disk — even when `is_aborted()` turns true mid-write.
+pub fn durable_write_file_tool_with_queue_resolved(
+    key: str,
+    abs: str,
+    display_path: str,
+    content: str,
+    ctx: EnvContext,
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    label: str,
+    is_aborted: () -> bool,
+    on_write_started: () -> (),
+    on_gate: () -> ()
+) -> Result<str, FileError>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    acquire_file_mutation_slot(queue, key.clone(), label.clone())
+    defer { release_file_mutation_slot(queue, key.clone(), label.clone()) }
+
+    on_write_started()
+    on_gate()
+    let write_res = write_file_fs_only(abs.clone(), content.clone(), ctx)
+    if write_res is .Err(e) {
+        return .Err(e)
+    }
+    if is_aborted() {
+        return .Err(FileError {
+            code: .Aborted
+            path: abs.clone()
+            message: "Operation aborted"
+        })
+    }
+    .Ok("Successfully wrote to ${display_path}")
+}
+
+/// Real `write` tool execution guarded by a shared `FileMutationQueue` keyed by
+/// `fs_id` + canonical path (`tools.test.ts` `#23962`). Holds the queue slot across
+/// the full write (including `on_gate`) and releases it only after the write has
+/// settled on disk — even when `is_aborted()` turns true mid-write.
+pub fn durable_write_file_tool_with_queue_gated(
+    env: NodeExecutionEnv,
+    fs_id: str,
+    path: str,
+    content: str,
+    ctx: EnvContext,
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    label: str,
+    is_aborted: () -> bool,
+    on_write_started: () -> (),
+    on_gate: () -> ()
+) -> Result<str, FileError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let key = match file_mutation_key(env, fs_id, path, ctx) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let abs = match env.absolute_path(path, ctx) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    durable_write_file_tool_with_queue_resolved(
+        key, abs, path, content, ctx, queue, label, is_aborted, on_write_started, on_gate
+    )
+}
+
+/// Real `write` tool execution with optional environment (`tools.test.ts` `#23950`).
+pub fn durable_write_file_tool(
+    env_opt: Option<NodeExecutionEnv>,
+    path: str,
+    content: str,
+    ctx: EnvContext
+) -> Result<str, FileError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let .Some(env) = env_opt else {
+        return .Err(FileError {
+            code: .Invalid
+            path: path.clone()
+            message: "No execution environment"
+        })
+    }
+    let q = std.sync.Shared.new_mutex<FileMutationQueue>(FileMutationQueue.new())
+    let res = durable_write_file_tool_with_queue_gated(
+        env,
+        "local",
+        path,
+        content,
+        ctx,
+        q,
+        "write",
+        { => false },
+        { => () },
+        { => () }
+    )
+    std.sync.Shared.release_mutex(move q)
+    res
+}
+
+/// Thread-shareable core of the queued `edit` tool (`needs { std.sys.Fs, std.sys.Clock }`):
+/// holds `queue` for `key` from read through edit-write settle — even when `is_aborted()`
+/// turns true mid-write.
+pub fn durable_edit_file_tool_with_queue_resolved(
+    key: str,
+    abs: str,
+    spelling: str,
+    edits: Vec<TextEditOp>,
+    ctx: EnvContext,
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    label: str,
+    is_aborted: () -> bool,
+    on_write_started: () -> (),
+    on_gate: () -> ()
+) -> Result<EditToolOutput, FileError>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    acquire_file_mutation_slot(queue, key.clone(), label.clone())
+    defer { release_file_mutation_slot(queue, key.clone(), label.clone()) }
+
+    let st = match try std.sys.Fs.lstat(abs.clone()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(FileError { code: .Unknown, path: abs.clone(), message: "$e" })
+    }
+    if !(st.kind == .File || st.kind == .Symlink) {
+        return .Err(FileError {
+            code: .IsDirectory
+            path: abs.clone()
+            message: "Could not edit file: ${spelling}. Path is not a file."
+        })
+    }
+    let original = match read_text_fs_only(abs.clone()) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let output = match durable_apply_edits(spelling.clone(), original.clone(), edits.clone()) {
+        .Ok(o) => o
+        .Err(msg) => return .Err(FileError { code: .Invalid, path: abs.clone(), message: msg })
+    }
+    on_write_started()
+    on_gate()
+    match write_file_fs_only(abs.clone(), output.updated_content.clone(), ctx) {
+        .Ok(()) => {
+            if is_aborted() {
+                return .Err(FileError {
+                    code: .Aborted
+                    path: abs.clone()
+                    message: "Operation aborted"
+                })
+            }
+            .Ok(output)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Real `edit` tool execution guarded by a shared `FileMutationQueue` keyed by
+/// `fs_id` + canonical path (`tools.test.ts` `#23968`). Holds the queue slot from
+/// read through edit-write settle — even when `is_aborted()` turns true mid-write.
+pub fn durable_edit_file_tool_with_queue_gated(
+    env: NodeExecutionEnv,
+    fs_id: str,
+    path: str,
+    edits: Vec<TextEditOp>,
+    ctx: EnvContext,
+    queue: std.sync.Shared<std.sync.Mutex<FileMutationQueue>>,
+    label: str,
+    is_aborted: () -> bool,
+    on_write_started: () -> (),
+    on_gate: () -> ()
+) -> Result<EditToolOutput, FileError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let key = match file_mutation_key(env, fs_id, path, ctx) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let resolved = match resolve_read_tool_path(env, path, ctx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    durable_edit_file_tool_with_queue_resolved(
+        key,
+        resolved.absolute_path.clone(),
+        resolved.spelling.clone(),
+        edits,
+        ctx,
+        queue,
+        label,
+        is_aborted,
+        on_write_started,
+        on_gate
+    )
+}
+
+/// Real `edit` tool execution with optional environment (`tools.test.ts` `#23950`).
+pub fn durable_edit_file_tool_opt_env(
+    env_opt: Option<NodeExecutionEnv>,
+    path: str,
+    edits: Vec<TextEditOp>,
+    ctx: EnvContext
+) -> Result<EditToolOutput, FileError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let .Some(env) = env_opt else {
+        return .Err(FileError {
+            code: .Invalid
+            path: path.clone()
+            message: "No execution environment"
+        })
+    }
+    durable_edit_file_tool(env, path, edits, ctx)
+}
+
 /// Real `edit` tool execution: resolves existing spelling, checks file kind, reads,
 /// applies edits, writes, and names the found spelling in summary and patch.
+/// Delegates directly through `durable_edit_file_tool_with_queue_gated`.
 pub fn durable_edit_file_tool(
     env: NodeExecutionEnv,
     path: str,
     edits: Vec<TextEditOp>,
     ctx: EnvContext
 ) -> Result<EditToolOutput, FileError>
-    needs { std.sys.Env, std.sys.Fs }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
-    let resolved = match resolve_read_tool_path(env, path, ctx) {
-        .Ok(r) => r
-        .Err(e) => return .Err(e)
-    }
-    let abs = resolved.absolute_path.clone()
-    let spelling = resolved.spelling.clone()
-    let info = match env.file_info(abs.clone(), ctx) {
-        .Ok(i) => i
-        .Err(e) => return .Err(e)
-    }
-    if !(info.kind == .File || info.kind == .Symlink) {
-        return .Err(FileError {
-            code: .IsDirectory
-            path: abs
-            message: "Could not edit file: ${spelling}. Path is not a file."
-        })
-    }
-    let original = match env.read_text_file(abs.clone(), ctx) {
-        .Ok(t) => t
-        .Err(e) => return .Err(e)
-    }
-    let output = match durable_apply_edits(spelling.clone(), original.clone(), edits.clone()) {
-        .Ok(o) => o
-        .Err(msg) => return .Err(FileError { code: .Invalid, path: abs, message: msg })
-    }
-    match env.write_file(abs.clone(), output.updated_content.clone(), ctx) {
-        .Ok(()) => .Ok(output)
-        .Err(e) => .Err(e)
-    }
+    let q = std.sync.Shared.new_mutex<FileMutationQueue>(FileMutationQueue.new())
+    let res = durable_edit_file_tool_with_queue_gated(
+        env,
+        "local",
+        path,
+        edits,
+        ctx,
+        q,
+        "edit",
+        { => false },
+        { => () },
+        { => () }
+    )
+    std.sync.Shared.release_mutex(move q)
+    res
 }
 
 // ---------------------------------------------------------------------------
