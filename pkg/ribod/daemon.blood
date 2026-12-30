@@ -32,6 +32,9 @@ priv enum HttpClientMode {
 }
 
 priv struct HttpClientSlot {
+    terminal: str = ""
+    terminal_sign_in: Option<str> = .None
+    ping_at: i64 = 0
     fd: i32
     mode: HttpClientMode
     recv_buf: Vec<u8>
@@ -84,6 +87,8 @@ pub linear struct RoamDaemon {
     priv http_clients: Vec<HttpClientSlot>
     priv chord_clients: Vec<ChordIpcSlot>
     priv radius_streams: Vec<RadiusStreamSlot>
+    priv ptys: Vec<WebPty> = []
+    priv web_dirty: bool = false
     priv active_chats: Vec<ActiveChatJob>
     priv active_threads: Vec<ActiveThreadJob>
     priv chat_job_ch: std.sync.Channel<ChatWorkerArgs>
@@ -393,6 +398,22 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         }
     }
 
+    if (try web_bootstrap(db_path, options.data_dir)) is .Err(e) {
+        marrow.ribo_chord.ChordStore.close(move chord_store)
+        fail .Threads { err: e }
+    }
+    if (try web_chat_init(chord_store.db)).is_err() || (try terminals_store_init(chord_store.db)).is_err() {
+        marrow.ribo_chord.ChordStore.close(move chord_store)
+        fail .Io { msg: "Could not initialize Coding stores" }
+    }
+    // No PTY survives its daemon. Recover rows left running by an unclean exit.
+    if (try terminals_store_all(chord_store.db)) is .Ok(rows) {
+        for t in rows {
+            if t.run == .Running {
+                let _ = try terminals_store_set_ended(chord_store.db, t.session, t.terminal, .None, RoamNetFfi.wall_ms())
+            }
+        }
+    }
     let env_id = if options.environment_id.trim().is_empty() {
         "local"
     } else {
@@ -507,6 +528,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     }
 
     let eff_agent_cfg = options.agent_config.clone()
+    web_provider_load(mut eff_agent_cfg, data_dir, RoamNetFfi.wall_ms())
     if eff_agent_cfg.mcp_servers.is_empty() && !options.mcp_servers.is_empty() {
         eff_agent_cfg.mcp_servers = options.mcp_servers.clone()
     }
@@ -629,6 +651,9 @@ priv struct PendingWidgetForward {
 }
 
 priv struct PendingClientEffects {
+    terminals: Vec<WebTerminalCall> = []
+    input: Vec<(str, Vec<u8>)> = []
+    web_changed: bool = false
     broadcasts: Vec<(Option<u64>, ContractBroadcast)>
     chats: Vec<(u64, bool, PendingChatLaunch)>
     abort_calls: Vec<(u64, u64)>
@@ -656,6 +681,8 @@ priv fn record_dispatch_effects(
     is_ws: bool,
     dispatch: ChordDispatchOutput
 ) -> () {
+    if dispatch.terminal is .Some(t) { fx.terminals.push(t.clone()) }
+    if dispatch.web_changed { fx.web_changed = true }
     for bi in 0..dispatch.broadcasts.len() {
         fx.broadcasts.push((.Some(link_id), dispatch.broadcasts[bi].clone()))
     }
@@ -761,6 +788,12 @@ priv fn handle_ws_buffer(
                 }
 
                 let msg_bytes = std.mem.replace(mut client.ws_frag_buf, [])
+                if !client.terminal.is_empty() {
+                    if complete_op == WS_OP_BINARY {
+                        fx.input.push((client.terminal.clone(), move msg_bytes))
+                    }
+                    continue()
+                }
                 if complete_op == WS_OP_BINARY {
                     if (try marrow.ribo_chord.decode_wire_envelope(msg_bytes.view_of())) is .Ok(env) {
                         let sess_opt = std.mem.replace(mut client.session, .None)
@@ -808,6 +841,7 @@ priv fn handle_ws_buffer(
 }
 
 priv fn handle_http_client_event(
+    mut ptys: Vec<WebPty>,
     mut client: HttpClientSlot,
     d_port: u16,
     d_plugins: u64,
@@ -887,6 +921,10 @@ priv fn handle_http_client_event(
             false
         }
         .Ready { req, consumed } => {
+            if req.path.starts_with("/_pi-roam/terminal/") {
+                client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
+                return web_attach(mut client, mut ptys, req, d_port, now_ms, chord_store.db)
+            }
             let req_path = req.path.clone()
             let outcome = dispatch_http_request(
                 req,
@@ -1262,11 +1300,20 @@ priv fn forward_widget_attach_to_observers(
 
 priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms: i64) -> ()
     needs {
-        RoamNetFfi,
+        RoamNetFfi, std.sys.Fs, marrow.sys.PiSysFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys
     }
 {
+    for t in fx.terminals {
+        let reply = web_terminal_call(mut d, t, now_ms)
+        send_envelope_to_link(mut d, t.link, wrap_envelope(t.origin, move reply))
+    }
+    for chunk in fx.input {
+        for t in d.ptys {
+            if t.id == chunk.0 { let _ = t.pty.write_bytes(chunk.1.view_of()) }
+        }
+    }
     for bi in 0..fx.broadcasts.len() {
         let pair = fx.broadcasts[bi].clone()
         broadcast_contract_update(mut d, pair.1.contract_type, pair.1.ops_json, pair.0)
@@ -1298,8 +1345,12 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
             now_ms,
             d.wake_write_fd
         ) {
-            .Ok(job) => d.active_chats.push_linear(move job)
+            .Ok(job) => {
+                if launch.req.web_session { send_envelope_to_link(mut d, lid, wrap_envelope(launch.origin, web_result(launch.call_id, "null"))) }
+                d.active_chats.push_linear(move job)
+            }
             .Err(e) => {
+                if launch.req.web_session { web_finish(mut d, launch.req.place_id, .Some("$e")) }
                 send_envelope_to_link(
                     mut d,
                     lid,
@@ -1315,7 +1366,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
         for ji in 0..d.active_chats.len() {
             if d.active_chats[ji].link_id == lid && d.active_chats[ji].call_id == target_call_id {
                 d.active_chats[ji].request_abort()
-                if !d.active_chats[ji].aborted_notified {
+                if !d.active_chats[ji].aborted_notified && !d.active_chats[ji].req.web_session {
                     d.active_chats[ji].aborted_notified = true
                     let orig = d.active_chats[ji].origin
                     send_envelope_to_link(
@@ -1332,7 +1383,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
         for ji in 0..d.active_chats.len() {
             if d.active_chats[ji].req.conversation_id == .Some(target_conv) {
                 d.active_chats[ji].request_abort()
-                if !d.active_chats[ji].aborted_notified {
+                if !d.active_chats[ji].aborted_notified && !d.active_chats[ji].req.web_session {
                     d.active_chats[ji].aborted_notified = true
                     let lid = d.active_chats[ji].link_id
                     let cid = d.active_chats[ji].call_id
@@ -1475,6 +1526,13 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                     match ev {
                         .Delta { event } => {
                             if !job.aborted_notified {
+                                if job.req.web_session {
+                                    let text = std.json.encode(event.accumulated_text)
+                                    let docs = "{\"pi.live\":{\"run\":{\"taskId\":${job.call_id},\"inputs\":[],\"turns\":0},\"generation\":{\"attempt\":1,\"message\":{\"role\":\"assistant\",\"timestamp\":$now_ms,\"content\":[{\"type\":\"text\",\"text\":$text}]}}}}"
+                                    let _ = try web_turn(d.chord_store.db, job.req.place_id, "{\"kind\":\"busy\"}", docs)
+                                    d.web_dirty = true
+                                    continue()
+                                }
                                 let live_json = encode_live_delta_json(event)
                                 if job.server_sock_fd < 0 && job.link_id > 0u64 {
                                     let live_st = marrow.ribo_chord.StateEntry {
@@ -1528,7 +1586,10 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                     thing_delta_wire_json: thing_delta_json.clone(),
                                     live_deltas: result.live_deltas.clone(),
                                 }
-                                if job.server_sock_fd >= 0 {
+                                if job.req.web_session {
+                                    web_finish(mut d, job.req.place_id, .None)
+                                    broadcast_contract_update(mut d, "things", thing_delta_json, .None)
+                                } else if job.server_sock_fd >= 0 {
                                     let ans_line = format_server_sock_chat_answer(final_res)
                                     let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
                                     RoamNetFfi.close(job.server_sock_fd)
@@ -1579,6 +1640,7 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         }
                         .Aborted { reason } => {
                             finished = true
+                            if job.req.web_session { web_finish(mut d, job.req.place_id, .Some(reason.clone())); break }
                             if !job.aborted_notified {
                                 job.aborted_notified = true
                                 if job.server_sock_fd >= 0 {
@@ -1598,6 +1660,7 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         }
                         .Failed { error } => {
                             finished = true
+                            if job.req.web_session { web_finish(mut d, job.req.place_id, .Some(error.clone())); break }
                             if !job.aborted_notified {
                                 if job.server_sock_fd >= 0 {
                                     let err_line = format_server_sock_chat_error(error)
@@ -2158,6 +2221,11 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     pump_pending_durable_generations(mut d, now_tick)
     pump_remote_thread_mirrors(mut d, now_tick)
 
+    pump_web_terminals(mut d, now_tick)
+    if d.web_dirty || pre_fx.web_changed {
+        refresh_web_clients(mut d)
+        d.web_dirty = false
+    }
     let http_count = d.http_clients.len()
     let chord_count = d.chord_clients.len()
     let total_fds = 4u64 + http_count + chord_count
@@ -2330,6 +2398,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                 d.http_clients.push(move slot)
             } else if (ev & POLL_EVENT_READ) != 0u32 {
                 let alive = handle_http_client_event(
+                    mut d.ptys,
                     mut slot,
                     d.port,
                     plugins_len,
@@ -2354,9 +2423,15 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                 if alive {
                     d.http_clients.push(move slot)
                 } else {
+                    if slot.session is .Some(sess) {
+                        for h in sess.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                    }
                     RoamNetFfi.close(slot.fd)
                 }
             } else {
+                if slot.session is .Some(sess) {
+                    for h in sess.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                }
                 RoamNetFfi.close(slot.fd)
             }
         }
@@ -2392,10 +2467,12 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                 if alive {
                     d.chord_clients.push_linear(move slot)
                 } else {
+                    for h in slot.session.holds { d.admission.evaluator.arena.remove(h.sub_id) }
                     let ChordIpcSlot { conn, session: _ } = move slot
                     marrow.ribo_ipc.ChordUnixConn.close(move conn)
                 }
             } else {
+                for h in slot.session.holds { d.admission.evaluator.arena.remove(h.sub_id) }
                 let ChordIpcSlot { conn, session: _ } = move slot
                 marrow.ribo_ipc.ChordUnixConn.close(move conn)
             }
@@ -2404,6 +2481,10 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 
     // 6. Apply all collected broadcasts, async chat launches, aborts, and widget surface forwards
     apply_client_effects(mut d, fx, now_ms)
+    if fx.web_changed || !fx.broadcasts.is_empty() || d.web_dirty {
+        refresh_web_clients(mut d)
+        d.web_dirty = false
+    }
     pump_queued_thread_mailbox(mut d, now_ms)
 
     !d.stop_requested && RoamNetFfi.stop_requested() == 0
@@ -2534,6 +2615,8 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         http_clients,
         chord_clients,
         radius_streams: _,
+        ptys,
+        web_dirty: _,
         active_chats,
         active_threads,
         chat_job_ch,
@@ -2548,6 +2631,10 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         sip_key: _,
     } = move d
 
+    for t in ptys {
+        t.pty.close()
+        let _ = try terminals_store_set_ended(chord_store.db, t.session, t.id, .None, RoamNetFfi.wall_ms())
+    }
     // Remove `port.json` first so observers immediately see shutdown.
     let _ = RoamNetFfi.unlink(std.bytes.of_str(port_json_path).view_of())
 

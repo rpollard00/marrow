@@ -1,0 +1,165 @@
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub struct WebTerminalCall {
+    pub link: u64
+    pub call: u64
+    pub method: u64
+    pub body: str
+    pub session: str
+    pub principal: str
+    pub sign_in: Option<str>
+    pub origin: Option<u64>
+}
+
+priv struct WebPty {
+    id: str
+    session: str
+    pty: LivePty
+    screen: MinimalVt
+    ticket: str = ""
+    expires: i64 = 0
+    sign_in: Option<str> = .None
+    closed: bool = false
+}
+
+priv fn terminal_text(fd: i32, text: str) -> bool needs { RoamNetFfi } {
+    let frame = encode_ws_server_frame(WS_OP_TEXT, std.bytes.of_str(text).view_of())
+    write_socket_all(fd, frame.view_of(), 200).is_ok()
+}
+
+priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> marrow.ribo_chord.WireFrame
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys }
+{
+    let call = t.call
+    let id = json_opt_str_field(t.body, "terminal") ?? ""
+    let size = roam_raw(t.body, "size") ?? t.body.clone()
+    let cols = json_opt_u64_field(size, "cols") ?? 0u64
+    let rows = json_opt_u64_field(size, "rows") ?? 0u64
+    if (t.method == 2u64 || t.method == 4u64) && (cols < 1u64 || rows < 1u64 || cols > 512u64 || rows > 512u64) {
+        return web_failure(call, "Invalid terminal dimensions")
+    }
+    if t.method == 2u64 {
+        let at = roam_raw(t.body, "at") ?? "{}"
+        if json_opt_str_field(at, "machine") != .Some("local") || web_agent_id(d.chord_store.db, t.session).is_none() {
+            return web_failure(call, "Session or machine unavailable")
+        }
+        let cwd = json_opt_str_field(at, "folder") ?? resolve_chat_cwd(d.chord_store, t.session)
+        let .Ok(folder) = try web_folder(cwd) else { return web_failure(call, "Folder unavailable") }
+        let .Ok(key) = try mint_uuid_v4() else { return web_failure(call, "Cannot allocate terminal") }
+        let .Ok(pty) = pty_spawn_shell("/bin/bash", folder, cols.to_u16(), rows.to_u16()) else { return web_failure(call, "Shell unavailable") }
+        let location = TerminalLocation { machine: "local", folder }
+        let name = json_opt_str_field(t.body, "name") ?? ""
+        if (try terminals_store_insert(d.chord_store.db, t.session, key, name, location, t.principal, now)).is_err() {
+            pty.close()
+            return web_failure(call, "Cannot save terminal")
+        }
+        let palette = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
+        d.ptys.push(WebPty { id: key.clone(), session: t.session.clone(), pty, screen: MinimalVt.new(cols, rows, palette) })
+        d.web_dirty = true
+        return web_result(call, "{\"terminal\":\"$key\"}")
+    }
+    for i in 0..d.ptys.len() {
+        if d.ptys[i].id != id || d.ptys[i].session != t.session || d.ptys[i].closed { continue }
+        if t.method == 0u64 {
+            let .Some(sid) = t.sign_in else { return web_failure(call, "Sign-in required") }
+            let .Ok(ticket) = try mint_uuid_v4() else { return web_failure(call, "Cannot issue terminal address") }
+            d.ptys[i].ticket = ticket.clone()
+            d.ptys[i].sign_in = .Some(sid.clone())
+            d.ptys[i].expires = now + 60000
+            return web_result(call, "{\"url\":\"/_pi-roam/terminal/$ticket\"}")
+        }
+        if t.method == 1u64 {
+            if !(ht_json_bool(t.body, "force") ?? false) && d.ptys[i].pty.foreground_name() is .Some(program) && program != "bash" {
+                return web_result(call, "{\"kind\":\"busy\",\"program\":${std.json.encode(program)}}")
+            }
+            if (try terminals_store_remove(d.chord_store.db, t.session, id)).is_err() { return web_failure(call, "Cannot close terminal") }
+            d.ptys[i].closed = true
+            d.web_dirty = true
+            return web_result(call, "{\"kind\":\"closed\"}")
+        }
+        if t.method == 3u64 {
+            let name = json_opt_str_field(t.body, "name") ?? ""
+            if (try terminals_store_rename(d.chord_store.db, t.session, id, name)).is_err() { return web_failure(call, "Cannot rename terminal") }
+            d.web_dirty = true
+            return web_result(call, "null")
+        }
+        if t.method == 4u64 {
+            if d.ptys[i].pty.resize(cols.to_u16(), rows.to_u16()) < 0 { return web_failure(call, "Cannot resize terminal") }
+            d.ptys[i].screen.resize(cols, rows)
+            for client in d.http_clients {
+                if client.terminal == id { let _ = terminal_text(client.fd, "{\"type\":\"size\",\"cols\":$cols,\"rows\":$rows}") }
+            }
+            return web_result(call, "null")
+        }
+        if t.method == 5u64 {
+            let foreground = json_opt_u64_field(t.body, "foreground") ?? return web_failure(call, "Missing foreground")
+            let background = json_opt_u64_field(t.body, "background") ?? return web_failure(call, "Missing background")
+            if foreground > 16777215u64 || background > 16777215u64 { return web_failure(call, "Invalid terminal colors") }
+            d.ptys[i].screen.set_colors(terminal_palette(PageColors { foreground: foreground.to_u32(), background: background.to_u32() }))
+            return web_result(call, "null")
+        }
+    }
+    web_failure(call, "Terminal unavailable")
+}
+
+priv fn web_attach(mut client: HttpClientSlot, mut ptys: Vec<WebPty>, req: HttpRequest, port: u16, now: i64, db: marrow.cyto_sqlite.Db) -> bool
+    needs { RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    if req.method != "GET" || req.headers.get_cloned_str("origin") != .Some("http://127.0.0.1:$port") { return false }
+    if ascii_lower_str(req.headers.get_cloned_str("upgrade") ?? "") != "websocket" { return false }
+    let key = req.headers.get_cloned_str("sec-websocket-key") ?? return false
+    for i in 0..ptys.len() {
+        if ptys[i].ticket.is_empty() || ptys[i].expires < now || req.path != "/_pi-roam/terminal/${ptys[i].ticket}" { continue }
+        let sid = ptys[i].sign_in.clone() ?? return false
+        if !sign_in_exists_in_db(db, sid) { return false }
+        ptys[i].ticket = ""
+        let .Ok(accept) = try compute_ws_accept_key(key) else { return false }
+        let response = build_ws_upgrade_response(accept, .None)
+        if write_socket_all(client.fd, response.view_of(), 1000).is_err() { return false }
+        client.terminal = ptys[i].id.clone()
+        client.terminal_sign_in = .Some(sid)
+        client.mode = .WebSocket
+        let size = "{\"type\":\"snapshot\",\"cols\":${ptys[i].screen.cols},\"rows\":${ptys[i].screen.rows}}"
+        if !terminal_text(client.fd, size) { return false }
+        let frame = encode_ws_server_frame(WS_OP_BINARY, ptys[i].screen.snapshot().view_of())
+        if write_socket_all(client.fd, frame.view_of(), 500).is_err() { return false }
+        return terminal_text(client.fd, "{\"type\":\"driving\",\"drive\":1}")
+    }
+    false
+}
+
+priv fn pump_web_terminals(mut d: RoamDaemon, now: i64) -> () needs { RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
+    if d.ptys.is_empty() { return }
+    let pending = std.mem.replace(mut d.ptys, [])
+    pending.drain_with { move t =>
+        let bytes = t.pty.read_bytes(32768u64, 0)
+        let ended = t.closed || !t.pty.is_alive()
+        if !bytes.is_empty() { let _ = t.screen.write(bytes.view_of(), false) }
+        for j in 0..d.http_clients.len() {
+            if d.http_clients[j].terminal != t.id { continue }
+            let fd = d.http_clients[j].fd
+            let valid = d.http_clients[j].terminal_sign_in is .Some(sid) && sign_in_exists_in_db(d.chord_store.db, sid)
+            if valid && !bytes.is_empty() {
+                let frame = encode_ws_server_frame(WS_OP_BINARY, bytes.view_of())
+                let _ = write_socket_all(fd, frame.view_of(), 200)
+            }
+            if ended || !valid {
+                let _ = terminal_text(fd, "{\"type\":\"ended\",\"exitCode\":null}")
+                let close = encode_ws_server_frame(WS_OP_CLOSE, [15u8, 160u8])
+                let _ = write_socket_all(fd, close.view_of(), 200)
+                d.http_clients[j].terminal = "closed"
+            } else if now >= d.http_clients[j].ping_at {
+                let _ = terminal_text(fd, "{\"type\":\"ping\"}")
+                d.http_clients[j].ping_at = now + 10000
+            }
+        }
+        if ended {
+            if t.closed { t.pty.close() } else {
+                RoamNetFfi.close(t.pty.master_fd)
+                let _ = try terminals_store_set_ended(d.chord_store.db, t.session, t.id, .None, now)
+            }
+            d.web_dirty = true
+        } else { d.ptys.push(move t) }
+    }
+}
