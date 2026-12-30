@@ -236,7 +236,7 @@ pub fn truncate_tool_output(text: str, limits: ToolOutputLimits) -> TruncatedTex
             }
             let out_lines = keep.len()
             let joined = std.text.join(keep, "\n")
-            let suffix = if text.ends_with("\n") && out_lines < total_lines { "\n" } else { "" }
+            let suffix = if out_lines < total_lines { "\n" } else { "" }
             let final_text = "$joined$suffix"
             let dropped_l = if total_lines >= out_lines { total_lines - out_lines } else { 0u64 }
             let dropped_b = if total_bytes >= final_text.len() { total_bytes - final_text.len() } else { 0u64 }
@@ -1903,16 +1903,59 @@ pub fn bound_tool_result_parts(
 
 /// Sanitizes running output (drops C0 controls except newline/tab and CR) while explicit
 /// result content is returned unchanged.
+/// Strips ANSI CSI escape sequences, carriage returns, and control characters (preserving
+/// `\n` and `\t`), decoding invalid UTF-8 lossily via `StreamingUtf8Decoder`.
 pub fn sanitize_running_output(text: str) -> str {
     let raw = std.bytes.of_str(text)
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() {
+    sanitize_running_output_bytes(raw.view_of())
+}
+
+/// Byte-level variant of `sanitize_running_output` returning sanitized raw bytes without
+/// expanding invalid UTF-8 bytes into 3-byte `U+FFFD` sequences.
+priv fn strip_ansi_and_control_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0u64
+    let n = raw.len
+    while i < n {
         let b = raw[i]
-        if b == 13u8 { continue }
-        if b < 32u8 && b != 10u8 && b != 9u8 { continue }
+        // Strip ANSI CSI sequences: ESC '[' param_bytes intermediate_bytes final_byte (0x40..=0x7E).
+        if b == 27u8 && i + 1u64 < n && raw[i + 1u64] == 91u8 {
+            let j = i + 2u64
+            while j < n && raw[j] >= 0x30u8 && raw[j] <= 0x3Fu8 {
+                j += 1u64
+            }
+            while j < n && raw[j] >= 0x20u8 && raw[j] <= 0x2Fu8 {
+                j += 1u64
+            }
+            if j < n && raw[j] >= 0x40u8 && raw[j] <= 0x7Eu8 {
+                i = j + 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 13u8 {
+            i += 1u64
+            continue
+        }
+        if b < 32u8 && b != 10u8 && b != 9u8 {
+            i += 1u64
+            continue
+        }
         out.push_byte(b)
+        i += 1u64
     }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    out
+}
+
+/// Byte-level variant of `sanitize_running_output` so non-UTF-8 shell spill files are
+/// sanitized safely without turning the entire output into an empty string.
+pub fn sanitize_running_output_bytes(raw: [u8]) -> str {
+    let out = strip_ansi_and_control_bytes(raw)
+    let dec = StreamingUtf8Decoder.new()
+    let head = dec.push(out.view_of())
+    let tail = dec.flush()
+    "${head}${tail}"
 }
 
 /// Removes names added by `addTools` from a stored `{ remove }` filter list.
@@ -2323,7 +2366,7 @@ pub fn bash_exec_options(
 /// Runs the real `bash` tool through `NodeExecutionEnv.exec`, streaming every byte,
 /// spilling complete output past limits, retaining the configured window, and ordering
 /// full_output, exit_code, and truncated diagnostics.
-pub fn run_bash_tool(
+priv fn run_bash_tool_base(
     mut env: NodeExecutionEnv,
     spec: BashExecutionSpec,
     timeout_opt: Option<f64>,
@@ -2423,6 +2466,300 @@ pub fn run_bash_tool(
                 raw_output: streamed
             }
         }
+    }
+}
+
+pub const PROGRAM_OUTPUT_MAX_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct ProgramShellOutput {
+    pub output: str
+    pub truncated: bool
+    pub spill_opened: bool
+    pub read_aborted: bool
+}
+
+@derive(Eq, Show)
+pub struct CallerBashToolResult {
+    pub result: BashToolResult
+    pub spill_opened: bool
+    pub read_aborted: bool
+}
+
+priv fn is_utf8_continuation_byte(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Keeps both ends of `raw` when longer than `max_bytes`, cutting strictly on UTF-8
+/// character boundaries when valid multi-byte characters straddle the cut point, and
+/// decoding invalid UTF-8 lossily via `StreamingUtf8Decoder`.
+pub fn truncate_program_output_bytes(raw: [u8], max_bytes: u64) -> TruncatedTextResult {
+    let total_bytes = raw.len
+    let lines_total: u64 = 1u64
+    for i in 0..total_bytes {
+        if raw[i] == 10u8 { lines_total += 1u64 }
+    }
+    if total_bytes <= max_bytes {
+        let dec = StreamingUtf8Decoder.new()
+        let txt = "${dec.push(raw)}${dec.flush()}"
+        return TruncatedTextResult {
+            text: txt
+            truncated: false
+            truncated_by_lines: false
+            dropped_lines: 0u64
+            dropped_bytes: 0u64
+            total_lines: lines_total
+            output_lines: lines_total
+            output_bytes: total_bytes
+            first_line_exceeds_limit: false
+        }
+    }
+
+    let head_budget = max_bytes / 2u64
+    let tail_budget = max_bytes - head_budget
+
+    // Walk back from head_budget if it lands inside a valid multi-byte UTF-8 sequence.
+    let head_end = head_budget
+    if head_end > 0u64 && head_end < total_bytes && is_utf8_continuation_byte(raw[head_end]) {
+        let lead = head_end
+        while lead > 0u64 && is_utf8_continuation_byte(raw[lead]) && (head_end - lead) < 4u64 {
+            lead -= 1u64
+        }
+        if !is_utf8_continuation_byte(raw[lead]) {
+            head_end = lead
+        }
+    }
+
+    // Walk forward from tail_start if it lands inside a valid multi-byte UTF-8 sequence.
+    let tail_start = total_bytes - tail_budget
+    if tail_start > 0u64 && tail_start < total_bytes && is_utf8_continuation_byte(raw[tail_start]) {
+        // Only advance if preceded by a UTF-8 lead byte within 3 bytes (not raw 0x80 run).
+        let back = tail_start
+        let has_lead = false
+        for _ in 0..3u64 {
+            if back == 0u64 { break }
+            back -= 1u64
+            let b = raw[back]
+            if (b & 0xC0u8) == 0xC0u8 {
+                has_lead = true
+                break
+            }
+            if !is_utf8_continuation_byte(b) {
+                break
+            }
+        }
+        if has_lead {
+            while tail_start < total_bytes && is_utf8_continuation_byte(raw[tail_start]) {
+                tail_start += 1u64
+            }
+        }
+    }
+    if tail_start < head_end {
+        tail_start = head_end
+    }
+
+    let head_buf = std.bytes.Bytes.with_capacity(head_end)
+    for i in 0..head_end {
+        head_buf.push_byte(raw[i])
+    }
+    let tail_len = total_bytes - tail_start
+    let tail_buf = std.bytes.Bytes.with_capacity(tail_len)
+    for i in tail_start..total_bytes {
+        tail_buf.push_byte(raw[i])
+    }
+
+    let dec_h = StreamingUtf8Decoder.new()
+    let head_str = "${dec_h.push(head_buf.view_of())}${dec_h.flush()}"
+    let dec_t = StreamingUtf8Decoder.new()
+    let tail_str = "${dec_t.push(tail_buf.view_of())}${dec_t.flush()}"
+
+    let omitted = tail_start - head_end
+    let kept_bytes = head_end + tail_len
+    let text = "${head_str}\n\n[... ${omitted} bytes omitted ...]\n\n${tail_str}"
+    TruncatedTextResult {
+        text
+        truncated: true
+        truncated_by_lines: false
+        dropped_lines: 0u64
+        dropped_bytes: omitted
+        total_lines: lines_total
+        output_lines: 1u64
+        output_bytes: kept_bytes
+        first_line_exceeds_limit: false
+    }
+}
+
+/// Reads full shell output for a program (nested) caller from the real spill file on disk:
+/// - Skips reading when a wrapper transformed the streamed output (`transformed == true`).
+/// - Honors abort (`ctx.is_aborted()`), returning `read_aborted: true`.
+/// - Verifies the spill file was not cut or shrunk mid-read (`stat_now` vs `before_size`).
+/// - Sanitizes ANSI CSI / `\r` / control bytes and preserves non-UTF-8 output lossily.
+/// - Caps at `max(PROGRAM_OUTPUT_MAX_BYTES, model_max_bytes)`, keeping both ends cut cleanly.
+/// - Falls back to `retained_output` whenever the spill file cannot be opened or read cleanly.
+pub fn read_program_shell_output_from_spill(
+    env: NodeExecutionEnv,
+    spill_path: str,
+    retained_output: str,
+    retained_truncated: bool,
+    model_max_bytes: u64,
+    transformed: bool,
+    ctx: EnvContext
+) -> ProgramShellOutput
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if transformed {
+        return ProgramShellOutput {
+            output: retained_output.clone()
+            truncated: retained_truncated
+            spill_opened: false
+            read_aborted: false
+        }
+    }
+    if ctx.is_aborted() {
+        return ProgramShellOutput {
+            output: retained_output.clone()
+            truncated: retained_truncated
+            spill_opened: true
+            read_aborted: true
+        }
+    }
+    let reader = match env.open_binary_reader(spill_path, ctx) {
+        .Ok(r) => r
+        .Err(fe) => {
+            return ProgramShellOutput {
+                output: retained_output.clone()
+                truncated: retained_truncated
+                spill_opened: true
+                read_aborted: fe.code == .Aborted
+            }
+        }
+    }
+    let (before_size, _before_mtime) = match reader.stat_now() {
+        .Ok(s) => s
+        .Err(fe) => {
+            reader.close(ctx)
+            reader.dispose()
+            return ProgramShellOutput {
+                output: retained_output.clone()
+                truncated: retained_truncated
+                spill_opened: true
+                read_aborted: fe.code == .Aborted
+            }
+        }
+    }
+    let bytes = match reader.read(0u64, before_size, ctx) {
+        .Ok(b) => b
+        .Err(fe) => {
+            reader.close(ctx)
+            reader.dispose()
+            return ProgramShellOutput {
+                output: retained_output.clone()
+                truncated: retained_truncated
+                spill_opened: true
+                read_aborted: fe.code == .Aborted
+            }
+        }
+    }
+    let after_ok = match reader.stat_now() {
+        .Ok((after_size, _)) => after_size == before_size && bytes.len() == before_size
+        .Err(_) => false
+    }
+    reader.close(ctx)
+    reader.dispose()
+    if !after_ok {
+        return ProgramShellOutput {
+            output: retained_output.clone()
+            truncated: retained_truncated
+            spill_opened: true
+            read_aborted: false
+        }
+    }
+    let max_bytes = if model_max_bytes > PROGRAM_OUTPUT_MAX_BYTES { model_max_bytes } else { PROGRAM_OUTPUT_MAX_BYTES }
+    let san_bytes = strip_ansi_and_control_bytes(bytes.view_of())
+    let trunc = truncate_program_output_bytes(san_bytes.view_of(), max_bytes)
+    ProgramShellOutput {
+        output: trunc.text
+        truncated: trunc.truncated
+        spill_opened: true
+        read_aborted: false
+    }
+}
+
+/// Runs the real `bash` tool through `NodeExecutionEnv.exec`, delegating through
+/// `run_bash_tool_for_caller` with `for_program: false` (model calls never open the spill file).
+pub fn run_bash_tool(
+    mut env: NodeExecutionEnv,
+    spec: BashExecutionSpec,
+    timeout_opt: Option<f64>,
+    limits: ToolOutputLimits,
+    ctx: EnvContext
+) -> BashToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    run_bash_tool_for_caller(mut env, spec, timeout_opt, limits, false, false, ctx).result
+}
+
+/// Runs `bash` through `NodeExecutionEnv.exec`. When `for_program == true` and output spilled
+/// to disk, reads the real spill file up to `max(1 MiB, limits.max_bytes)`. When
+/// `for_program == false` (model calls), never opens the spill file.
+pub fn run_bash_tool_for_caller(
+    mut env: NodeExecutionEnv,
+    spec: BashExecutionSpec,
+    timeout_opt: Option<f64>,
+    limits: ToolOutputLimits,
+    for_program: bool,
+    output_transformed: bool,
+    ctx: EnvContext
+) -> CallerBashToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let base = run_bash_tool_base(mut env, spec, timeout_opt, limits, ctx)
+    if !for_program {
+        return CallerBashToolResult { result: base, spill_opened: false, read_aborted: false }
+    }
+    let .Some(sp) = base.spill_path.clone() else {
+        return CallerBashToolResult { result: base, spill_opened: false, read_aborted: false }
+    }
+    let prog = read_program_shell_output_from_spill(
+        env,
+        sp.clone(),
+        base.retained_output.clone(),
+        base.truncated,
+        limits.max_bytes,
+        output_transformed,
+        ctx
+    )
+    let fp_json = std.json.encode(sp)
+    let exit_code_val = base.exit_code ?? 0
+    let is_err = base.is_error || prog.read_aborted
+    let diags = base.diagnostics.clone()
+    if prog.read_aborted {
+        diags.push(ToolDiagnostic {
+            severity: "error"
+            code: "aborted"
+            message: "Reading full output was aborted"
+        })
+    }
+    let structured_json = "{\"output\":${std.json.encode(prog.output)},\"truncated\":${prog.truncated},\"fullOutputPath\":${fp_json},\"exitCode\":${exit_code_val}}"
+    let updated = BashToolResult {
+        command: base.command
+        cwd: base.cwd
+        streamed_output: base.streamed_output
+        retained_output: base.retained_output
+        explicit_output: base.explicit_output
+        structured_output_json: structured_json
+        is_error: is_err
+        exit_code: base.exit_code
+        truncated: prog.truncated
+        spill_path: base.spill_path
+        diagnostics: diags
+        error_message: if prog.read_aborted { .Some("Command aborted") } else { base.error_message }
+        raw_output: base.raw_output
+    }
+    CallerBashToolResult {
+        result: updated
+        spill_opened: prog.spill_opened
+        read_aborted: prog.read_aborted
     }
 }
 
