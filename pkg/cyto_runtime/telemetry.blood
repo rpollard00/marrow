@@ -1,0 +1,714 @@
+/// Content-free telemetry span, event, link, and metric subsystem wired into
+/// `DurableHarness` (`marrow.cyto_runtime`).
+///
+/// Mirrors upstream `@earendil-works/pi-telemetry` and
+/// `packages/durable/test/harness-telemetry.test.ts` (`#23320`-`#23342`):
+/// - Fixed-field content-free spans: `pi.durable.submit`, `pi.durable.phase`, `pi.ai.request`.
+/// - Span hierarchy (parent IDs + parent contexts) and causal links (caller / shared run / steer).
+/// - Checkpoint events emitted only when the running phase changes.
+/// - Entry and submission settlement events emitted only after successful storage commits.
+/// - Internal compaction admissions emitted as phase events without a submit span.
+/// - Fixed error categories (`task_faulted`, `task_failed`, `task_orphaned`) with bounded
+///   diagnostics (500 chars max). Interrupted runs and explicit abort handlers stay `ok`.
+/// - Runtime reports mirrored as fixed-field `pi.durable.report` events and type-only counters.
+/// - Codemode journal replay events (`pi.durable.replay`).
+/// - Metrics: `pi.durable.phase.duration`, `pi.durable.tasks.active`, `pi.durable.reports`
+///   with zero `id` keys in metric attributes.
+/// - Adapter error containment: throwing telemetry callbacks are caught, reported as
+///   `host_error` (`callback: "telemetry"`), and never fail the surrounding SQLite commit.
+namespace marrow.cyto_runtime
+
+pub const TELEMETRY_DIAGNOSTIC_MAX_LEN: u64 = 500u64
+
+/// Trace/span correlation identity (W3C-style hex IDs without payload data).
+@derive(Eq, Hash, Show)
+pub struct TelemetryContextId {
+    pub trace_id: str
+    pub span_id: str
+}
+
+/// Span settlement status. Interrupted runs and explicit aborts stay `Ok`.
+@derive(Eq, Show)
+pub enum TelemetrySpanStatus {
+    Ok
+    Error { name: str, message: str }
+}
+
+/// Content-free event attached to a span.
+@derive(Eq, Show)
+pub struct TelemetryEvent {
+    pub name: str
+    pub attributes: Vec<(str, str)>
+}
+
+/// Causal link from a root span (or phase span) to another span's context.
+@derive(Eq, Show)
+pub struct TelemetryLink {
+    pub target: TelemetryContextId
+    pub attributes: Vec<(str, str)>
+}
+
+/// One recorded telemetry span.
+@derive(Eq, Show)
+pub struct TelemetrySpan {
+    pub id: str
+    pub name: str
+    pub parent_id: Option<str>
+    pub parent_context: Option<TelemetryContextId>
+    pub context: TelemetryContextId
+    pub attributes: Vec<(str, str)>
+    pub events: Vec<TelemetryEvent>
+    pub links: Vec<TelemetryLink>
+    pub status: TelemetrySpanStatus
+    pub settled: bool
+    pub started_at_ms: i64
+    pub ended_at_ms: Option<i64>
+}
+
+/// Metric instrument kind.
+@derive(Copy, Eq, Show)
+pub enum TelemetryMetricKind {
+    Histogram
+    UpDownCounter
+    Counter
+}
+
+/// One recorded metric sample. Metric attributes must never contain `*id*` keys.
+@derive(Eq, Show)
+pub struct TelemetryMetric {
+    pub name: str
+    pub kind: TelemetryMetricKind
+    pub value: i64
+    pub attributes: Vec<(str, str)>
+}
+
+/// External telemetry adapter hooks that may fail at runtime (`#23341`).
+/// When any callback returns `.Err`, the error is contained so commits stand.
+pub struct TelemetryAdapterHooks {
+    pub on_event: Option<fn(str) -> Result<(), str>>
+    pub on_updown: Option<fn(str, i64) -> Result<(), str>>
+    pub on_counter: Option<fn(str, i64) -> Result<(), str>>
+}
+
+pub fn TelemetryAdapterHooks.none() -> TelemetryAdapterHooks {
+    TelemetryAdapterHooks {
+        on_event: .None
+        on_updown: .None
+        on_counter: .None
+    }
+}
+
+/// Content-free telemetry tracker owned by `DurableHarness`.
+pub struct TelemetryTracker {
+    pub enabled: bool
+    priv next_trace_seq: u64
+    priv next_span_seq: u64
+    pub spans: Vec<TelemetrySpan>
+    pub metrics: Vec<TelemetryMetric>
+    pub reports: Vec<HarnessReport>
+    pub report_infos: Vec<HarnessReport>
+    pub submission_traces: Map<u64, TelemetryContextId>
+    pub submission_span_idx: Map<u64, u64>
+    pub task_traces: Map<u64, Option<TelemetryContextId>>
+    pub task_links: Map<u64, Vec<TelemetryContextId>>
+    pub task_resumed: Map<u64, bool>
+    pub task_last_phase: Map<u64, str>
+    pub task_active_span_idx: Map<u64, u64>
+    pub task_extensions: Map<u64, str>
+    pub active_phase_span_idx: Option<u64>
+    pub active_submission_span_idx: Option<u64>
+}
+
+pub fn TelemetryTracker.disabled() -> TelemetryTracker {
+    TelemetryTracker {
+        enabled: false
+        next_trace_seq: 1u64
+        next_span_seq: 1u64
+        spans: []
+        metrics: []
+        reports: []
+        report_infos: []
+        submission_traces: Map.new()
+        submission_span_idx: Map.new()
+        task_traces: Map.new()
+        task_links: Map.new()
+        task_resumed: Map.new()
+        task_last_phase: Map.new()
+        task_active_span_idx: Map.new()
+        task_extensions: Map.new()
+        active_phase_span_idx: .None
+        active_submission_span_idx: .None
+    }
+}
+
+pub fn TelemetryTracker.enabled() -> TelemetryTracker {
+    let t = TelemetryTracker.disabled()
+    t.enabled = true
+    t
+}
+
+/// Bounds a diagnostic string to `TELEMETRY_DIAGNOSTIC_MAX_LEN` bytes on a UTF-8 boundary.
+pub fn bound_telemetry_diagnostic(msg: str) -> str {
+    if msg.len() <= TELEMETRY_DIAGNOSTIC_MAX_LEN {
+        return msg.clone()
+    }
+    let cut = msg.floor_char_boundary(TELEMETRY_DIAGNOSTIC_MAX_LEN)
+    msg[0..cut].clone()
+}
+
+priv fn tel_u64_str(v: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+priv fn tel_alloc_span_id(mut t: TelemetryTracker) -> str {
+    let seq = t.next_span_seq
+    t.next_span_seq += 1u64
+    "sp-${tel_u64_str(seq)}"
+}
+
+priv fn tel_alloc_trace_id(mut t: TelemetryTracker) -> str {
+    let seq = t.next_trace_seq
+    t.next_trace_seq += 1u64
+    "tr-${tel_u64_str(seq)}"
+}
+
+/// Checks that a metric attribute key does not contain `"id"` (upstream privacy/cardinality rule).
+priv fn metric_key_allowed(key: str) -> bool {
+    !key.contains("id")
+}
+
+/// Filters metric attributes to drop any key containing `"id"`.
+priv fn filter_metric_attrs(attrs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..attrs.len() {
+        if metric_key_allowed(attrs[i].0) {
+            out.push(attrs[i].clone())
+        }
+    }
+    out
+}
+
+/// Maps `HarnessReportKind` to its fixed telemetry `type` string.
+pub fn report_kind_label(kind: HarnessReportKind) -> str {
+    match kind {
+        .TaskError => "task_error"
+        .TaskFaulted => "task_faulted"
+        .ExtensionError => "extension_error"
+        .ListenerError => "listener_error"
+        .HostError => "host_error"
+        .StorageFailed => "storage_failed"
+    }
+}
+
+priv fn tel_set_attr(mut attrs: Vec<(str, str)>, key: str, value: str) -> () {
+    // Hard content-free guard: never allow forbidden payload keys or `gen_ai` namespace.
+    if key.starts_with("gen_ai") || key == "secret" || key == "content" || key == "arguments" {
+        return
+    }
+    for i in 0..attrs.len() {
+        if attrs[i].0 == key {
+            attrs[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    attrs.push((key.clone(), value.clone()))
+}
+
+/// Reads an attribute value from a span by key.
+pub fn TelemetrySpan.attr(span: TelemetrySpan, key: str) -> Option<str> {
+    for i in 0..span.attributes.len() {
+        if span.attributes[i].0 == key {
+            return .Some(span.attributes[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a span contains an exact event name and matching key/value pairs.
+pub fn TelemetrySpan.has_event(span: TelemetrySpan, name: str, required_attrs: Vec<(str, str)>) -> bool {
+    for i in 0..span.events.len() {
+        let ev = span.events[i].clone()
+        if ev.name != name { continue }
+        let all_match = true
+        for j in 0..required_attrs.len() {
+            let rk = required_attrs[j].0.clone()
+            let rv = required_attrs[j].1.clone()
+            let found = false
+            for k in 0..ev.attributes.len() {
+                if ev.attributes[k].0 == rk && ev.attributes[k].1 == rv {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                all_match = false
+                break
+            }
+        }
+        if all_match { return true }
+    }
+    false
+}
+
+/// Checks whether any recorded span attributes or event payloads leak any forbidden token.
+pub fn TelemetryTracker.contains_forbidden_text(t: TelemetryTracker, forbidden: Vec<str>) -> bool {
+    for i in 0..t.spans.len() {
+        let sp = t.spans[i].clone()
+        for j in 0..sp.attributes.len() {
+            for f in 0..forbidden.len() {
+                if sp.attributes[j].0.contains(forbidden[f]) || sp.attributes[j].1.contains(forbidden[f]) {
+                    return true
+                }
+            }
+        }
+        for j in 0..sp.events.len() {
+            let ev = sp.events[j].clone()
+            for k in 0..ev.attributes.len() {
+                for f in 0..forbidden.len() {
+                    if ev.attributes[k].0.contains(forbidden[f]) || ev.attributes[k].1.contains(forbidden[f]) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether any recorded metric samples leak forbidden text.
+pub fn TelemetryTracker.metrics_contain_text(t: TelemetryTracker, needle: str) -> bool {
+    for i in 0..t.metrics.len() {
+        if t.metrics[i].name.contains(needle) { return true }
+        for j in 0..t.metrics[i].attributes.len() {
+            if t.metrics[i].attributes[j].0.contains(needle) || t.metrics[i].attributes[j].1.contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Starts a span (root when `parent_idx` is `.None` and `parent_context` is `.None`,
+/// otherwise parented to `parent_idx` / `parent_context`) and returns its index in `t.spans`.
+pub fn TelemetryTracker.start_span(
+    mut t: TelemetryTracker,
+    name: str,
+    parent_idx: Option<u64>,
+    explicit_parent_ctx: Option<TelemetryContextId>,
+    links: Vec<TelemetryLink>,
+    attrs: Vec<(str, str)>,
+    now_ms: i64
+) -> u64 {
+    let span_id = tel_alloc_span_id(mut t)
+    let (parent_id, parent_context, trace_id): (Option<str>, Option<TelemetryContextId>, str) = match parent_idx {
+        .Some(pi) if pi < t.spans.len() => {
+            let pctx = t.spans[pi].context.clone()
+            (Option.Some(t.spans[pi].id.clone()), Option.Some(pctx.clone()), pctx.trace_id)
+        }
+        _ => match explicit_parent_ctx {
+            .Some(pctx) => (Option.None, Option.Some(pctx.clone()), pctx.trace_id.clone())
+            .None => (Option.None, Option.None, tel_alloc_trace_id(mut t))
+        }
+    }
+    let clean_attrs: Vec<(str, str)> = []
+    for i in 0..attrs.len() {
+        tel_set_attr(mut clean_attrs, attrs[i].0, attrs[i].1)
+    }
+    let idx = t.spans.len()
+    t.spans.push(TelemetrySpan {
+        id: span_id.clone()
+        name: name.clone()
+        parent_id
+        parent_context
+        context: TelemetryContextId { trace_id, span_id }
+        attributes: clean_attrs
+        events: []
+        links: links.clone()
+        status: .Ok
+        settled: false
+        started_at_ms: now_ms
+        ended_at_ms: .None
+    })
+    idx
+}
+
+pub fn TelemetryTracker.set_span_attr(mut t: TelemetryTracker, span_idx: u64, key: str, value: str) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    tel_set_attr(mut t.spans[span_idx].attributes, key, value)
+}
+
+priv fn report_adapter_error(mut t: TelemetryTracker, err_msg: str) -> () {
+    let rep = HarnessReport.host_error(err_msg, "telemetry", .None, .None)
+    t.report_infos.push(rep)
+}
+
+/// Appends an event to a span.
+pub fn TelemetryTracker.add_span_event(
+    mut t: TelemetryTracker,
+    span_idx: u64,
+    name: str,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    let clean_attrs: Vec<(str, str)> = []
+    for i in 0..attrs.len() {
+        tel_set_attr(mut clean_attrs, attrs[i].0, attrs[i].1)
+    }
+    t.spans[span_idx].events.push(TelemetryEvent { name: name.clone(), attributes: clean_attrs })
+}
+
+/// Appends an event using external adapter hooks, isolating throwing `on_event` callbacks.
+pub fn TelemetryTracker.add_span_event_with_hooks(
+    mut t: TelemetryTracker,
+    hooks: TelemetryAdapterHooks,
+    span_idx: u64,
+    name: str,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    if hooks.on_event is .Some(cb) {
+        if cb(name.clone()) is .Err(err_msg) {
+            let em = err_msg.clone()
+            report_adapter_error(mut t, em)
+            return
+        }
+    }
+    t.add_span_event(span_idx, name, attrs)
+}
+
+/// Records an up-down counter sample (e.g. `pi.durable.tasks.active`).
+pub fn TelemetryTracker.record_updown(
+    mut t: TelemetryTracker,
+    name: str,
+    value: i64,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled { return }
+    t.metrics.push(TelemetryMetric {
+        name: name.clone()
+        kind: .UpDownCounter
+        value
+        attributes: filter_metric_attrs(attrs)
+    })
+}
+
+/// Records an up-down counter sample using external adapter hooks, containing adapter throws.
+pub fn TelemetryTracker.record_updown_with_hooks(
+    mut t: TelemetryTracker,
+    hooks: TelemetryAdapterHooks,
+    name: str,
+    value: i64,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled { return }
+    if hooks.on_updown is .Some(cb) {
+        if cb(name.clone(), value) is .Err(err_msg) {
+            let em = err_msg.clone()
+            report_adapter_error(mut t, em)
+            return
+        }
+    }
+    t.record_updown(name, value, attrs)
+}
+
+/// Records a histogram sample (e.g. `pi.durable.phase.duration`).
+pub fn TelemetryTracker.record_histogram(
+    mut t: TelemetryTracker,
+    name: str,
+    value: i64,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled { return }
+    t.metrics.push(TelemetryMetric {
+        name: name.clone()
+        kind: .Histogram
+        value
+        attributes: filter_metric_attrs(attrs)
+    })
+}
+
+/// Records a counter sample (e.g. `pi.durable.reports`).
+pub fn TelemetryTracker.record_counter(
+    mut t: TelemetryTracker,
+    name: str,
+    value: i64,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled { return }
+    t.metrics.push(TelemetryMetric {
+        name: name.clone()
+        kind: .Counter
+        value
+        attributes: filter_metric_attrs(attrs)
+    })
+}
+
+/// Records a counter sample using external adapter hooks, dropping throwing counter callbacks
+/// without escalating or failing the caller (`#23342`).
+pub fn TelemetryTracker.record_counter_with_hooks(
+    mut t: TelemetryTracker,
+    hooks: TelemetryAdapterHooks,
+    name: str,
+    value: i64,
+    attrs: Vec<(str, str)>
+) -> () {
+    if !t.enabled { return }
+    if hooks.on_counter is .Some(cb) {
+        if cb(name.clone(), value) is .Err(_) {
+            return
+        }
+    }
+    t.record_counter(name, value, attrs)
+}
+
+pub fn TelemetryTracker.end_span_ok(mut t: TelemetryTracker, span_idx: u64, now_ms: i64) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    t.spans[span_idx].status = .Ok
+    t.spans[span_idx].settled = true
+    t.spans[span_idx].ended_at_ms = .Some(now_ms)
+}
+
+pub fn TelemetryTracker.end_span_error(
+    mut t: TelemetryTracker,
+    span_idx: u64,
+    err_name: str,
+    err_message: str,
+    now_ms: i64
+) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    t.spans[span_idx].status = .Error {
+        name: err_name.clone()
+        message: bound_telemetry_diagnostic(err_message)
+    }
+    t.spans[span_idx].settled = true
+    t.spans[span_idx].ended_at_ms = .Some(now_ms)
+}
+
+/// Records a runtime report using external adapter hooks (`#23341`, `#23342`).
+pub fn TelemetryTracker.emit_report_with_hooks(
+    mut t: TelemetryTracker,
+    hooks: TelemetryAdapterHooks,
+    report: HarnessReport,
+    span_idx: Option<u64>
+) -> () {
+    t.reports.push(report.clone())
+    t.report_infos.push(report.clone())
+    if !t.enabled { return }
+    let rtype = report_kind_label(report.kind)
+    if span_idx is .Some(si) {
+        let ev_attrs: Vec<(str, str)> = [("type", rtype.clone())]
+        if report.reason is .Some(r) {
+            ev_attrs.push(("reason", r.clone()))
+        }
+        if report.extension is .Some(ext) {
+            ev_attrs.push(("extension", ext.clone()))
+        }
+        if report.task_id is .Some(tid) {
+            ev_attrs.push(("task.id", tel_u64_str(tid)))
+        }
+        t.add_span_event_with_hooks(hooks, si, "pi.durable.report", ev_attrs)
+    }
+    t.record_counter_with_hooks(hooks, "pi.durable.reports", 1, [("type", rtype)])
+}
+
+/// Records a runtime report: forwards to `t.reports` and `t.report_infos`, attaches a
+/// fixed-field `pi.durable.report` event to `span_idx` (when `.Some`), and increments
+/// the type-only `pi.durable.reports` counter. Never creates a root span when none is active.
+pub fn TelemetryTracker.emit_report(
+    mut t: TelemetryTracker,
+    report: HarnessReport,
+    span_idx: Option<u64>
+) -> () {
+    t.emit_report_with_hooks(TelemetryAdapterHooks.none(), report, span_idx)
+}
+
+/// Starts a `pi.durable.phase` span for `task_id`, incrementing `pi.durable.tasks.active`.
+pub fn TelemetryTracker.begin_phase_span(
+    mut t: TelemetryTracker,
+    task_id: u64,
+    task_name: str,
+    kind: str,
+    phase: str,
+    tool_name: Option<str>,
+    tool_call_id: Option<str>,
+    now_ms: i64
+) -> u64 {
+    let parent_ctx: Option<TelemetryContextId> = match t.task_traces.lookup(task_id) {
+        .Some(opt) => opt
+        .None => .None
+    }
+    let resumed = t.task_resumed.lookup(task_id) ?? false
+    if resumed {
+        t.task_resumed.insert(task_id, false)
+    }
+    let links_raw = t.task_links.lookup(task_id) ?? []
+    let links: Vec<TelemetryLink> = []
+    for i in 0..links_raw.len() {
+        links.push(TelemetryLink { target: links_raw[i].clone(), attributes: [] })
+    }
+    let attrs: Vec<(str, str)> = [
+        ("task.id", tel_u64_str(task_id))
+        ("task.name", task_name.clone())
+        ("kind", kind.clone())
+        ("phase", phase.clone())
+        ("resumed", if resumed { "true" } else { "false" })
+    ]
+    if tool_name is .Some(tn) { attrs.push(("tool.name", tn.clone())) }
+    if tool_call_id is .Some(tc) { attrs.push(("tool.call_id", tc.clone())) }
+    let idx = t.start_span("pi.durable.phase", .None, parent_ctx, links, attrs, now_ms)
+    t.task_last_phase.insert(task_id, phase.clone())
+    t.task_active_span_idx.insert(task_id, idx)
+    t.active_phase_span_idx = .Some(idx)
+    t.record_updown("pi.durable.tasks.active", 1, [("task.name", task_name.clone())])
+    idx
+}
+
+/// Emits `pi.durable.checkpoint` ONLY when `next_phase` differs from the task's current running phase (`#23323`).
+pub fn TelemetryTracker.record_checkpoint_if_changed(
+    mut t: TelemetryTracker,
+    task_id: u64,
+    span_idx: u64,
+    next_phase: str
+) -> bool {
+    if !t.enabled { return false }
+    let prev = t.task_last_phase.lookup(task_id) ?? ""
+    if prev == next_phase {
+        return false
+    }
+    t.task_last_phase.insert(task_id, next_phase.clone())
+    t.add_span_event(span_idx, "pi.durable.checkpoint", [("phase", next_phase.clone())])
+    true
+}
+
+/// Ends a `pi.durable.phase` span, emitting `pi.durable.phase.duration` and decrementing `pi.durable.tasks.active`.
+pub fn TelemetryTracker.end_phase_span(
+    mut t: TelemetryTracker,
+    task_id: u64,
+    task_name: str,
+    span_idx: u64,
+    outcome: str,
+    error_info: Option<(str, str)>,
+    now_ms: i64
+) -> () {
+    if !t.enabled || span_idx >= t.spans.len() { return }
+    t.set_span_attr(span_idx, "outcome", outcome)
+    let started = t.spans[span_idx].started_at_ms
+    let dur = if now_ms >= started { now_ms - started } else { 0 }
+    match error_info {
+        .Some((ename, emsg)) => t.end_span_error(span_idx, ename, emsg, now_ms)
+        .None => t.end_span_ok(span_idx, now_ms)
+    }
+    t.record_histogram("pi.durable.phase.duration", dur, [("task.name", task_name.clone())])
+    t.record_updown("pi.durable.tasks.active", -1, [("task.name", task_name.clone())])
+    if t.active_phase_span_idx == .Some(span_idx) {
+        t.active_phase_span_idx = .None
+    }
+}
+
+/// Emits post-commit `pi.durable.entry` event on `span_idx` (call ONLY after storage commit succeeded!).
+pub fn TelemetryTracker.emit_entry_event(
+    mut t: TelemetryTracker,
+    span_idx: u64,
+    entry_id: u64,
+    entry_kind: str
+) -> () {
+    if !t.enabled { return }
+    t.add_span_event(span_idx, "pi.durable.entry", [
+        ("entry.id", tel_u64_str(entry_id))
+        ("entry.kind", entry_kind.clone())
+    ])
+}
+
+/// Emits post-commit `pi.durable.submission` event on `span_idx` (call ONLY after storage commit succeeded!).
+pub fn TelemetryTracker.emit_submission_event(
+    mut t: TelemetryTracker,
+    span_idx: u64,
+    submission_id: u64,
+    status: str,
+    answer_entry_id: Option<u64>
+) -> () {
+    if !t.enabled { return }
+    let attrs: Vec<(str, str)> = [
+        ("submission.id", tel_u64_str(submission_id))
+        ("status", status.clone())
+    ]
+    if answer_entry_id is .Some(aid) {
+        attrs.push(("answer.entry_id", tel_u64_str(aid)))
+    }
+    t.add_span_event(span_idx, "pi.durable.submission", attrs)
+}
+
+/// Helper: total sum of all `pi.durable.tasks.active` metric samples.
+pub fn TelemetryTracker.active_tasks_sum(t: TelemetryTracker) -> i64 {
+    let sum: i64 = 0
+    for i in 0..t.metrics.len() {
+        if t.metrics[i].name == "pi.durable.tasks.active" {
+            sum += t.metrics[i].value
+        }
+    }
+    sum
+}
+
+/// Helper: finds all spans matching `name`.
+pub fn TelemetryTracker.spans_named(t: TelemetryTracker, name: str) -> Vec<TelemetrySpan> {
+    let out: Vec<TelemetrySpan> = []
+    for i in 0..t.spans.len() {
+        if t.spans[i].name == name {
+            out.push(t.spans[i].clone())
+        }
+    }
+    out
+}
+
+/// Helper: finds all metrics matching `name`.
+pub fn TelemetryTracker.metrics_named(t: TelemetryTracker, name: str) -> Vec<TelemetryMetric> {
+    let out: Vec<TelemetryMetric> = []
+    for i in 0..t.metrics.len() {
+        if t.metrics[i].name == name {
+            out.push(t.metrics[i].clone())
+        }
+    }
+    out
+}
+
+/// Helper: returns true if all recorded spans are settled.
+pub fn TelemetryTracker.all_spans_settled(t: TelemetryTracker) -> bool {
+    for i in 0..t.spans.len() {
+        if !t.spans[i].settled { return false }
+    }
+    true
+}
+
+/// Enables telemetry collection on `harness`.
+pub fn DurableHarness.enable_telemetry(mut harness: DurableHarness) -> () {
+    harness.telemetry.enabled = true
+}
+
+/// Runs a caller-owned commit with telemetry events emitted ONLY after the storage commit succeeds,
+/// isolating throwing external telemetry adapter hooks (`#23341`).
+pub fn DurableHarness.commit_entry_with_hooks(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    kind: str,
+    payload_json: str,
+    caller_span_idx: Option<u64>,
+    hooks: TelemetryAdapterHooks,
+    now_ms: i64
+) -> Result<marrow.cyto_core.EntryRecord, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let entry = harness.session.append_entry(conv_id, .None, true, kind, payload_json, now_ms)?
+    if caller_span_idx is .Some(si) {
+        harness.telemetry.add_span_event_with_hooks(
+            hooks,
+            si,
+            "pi.durable.entry",
+            [("entry.id", tel_u64_str(entry.id.raw)), ("entry.kind", kind.clone())]
+        )
+    }
+    .Ok(entry)
+}
