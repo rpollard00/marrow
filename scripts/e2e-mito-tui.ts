@@ -1,0 +1,2266 @@
+#!/usr/bin/env bun
+/**
+ * Real-PTY black-box E2E verification suite for `pkg/mito_tui/` driving the
+ * REAL compiled `mito` binary inside a real Linux PTY (`pty.openpty()` +
+ * `termios` + `TIOCSWINSZ` / `SIGWINCH`) paired with a loopback OpenAI-compatible
+ * SSE server.
+ *
+ * Usage:
+ *   bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]
+ *
+ * Safety:
+ *   - Requires explicit `--bin <path>` (no env fallback or hardcoded binary path).
+ *   - Uses fresh isolated temp `HOME`, `PI_CODING_AGENT_DIR`, and workspace `cwd`.
+ *   - Never touches the developer's home agent config directory.
+ */
+
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+interface ScenarioResult {
+  name: string;
+  status: "passed" | "failed";
+  ms: number;
+  detail: string;
+}
+
+interface CapturedRequest {
+  body: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  model: string;
+  userText: string;
+}
+
+interface MockTurn {
+  chunks?: string[];
+  text?: string;
+  chunkDelayMs?: number;
+  beforeChunk?: (index: number) => Promise<void>;
+  onChunkSent?: (index: number, chunk: string) => void;
+  holdOpen?: boolean;
+  toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+  finishReason?: string;
+  aborted?: () => void;
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(msg);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: string } {
+  let bin = "";
+  let verbose = false;
+  let filter = "";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bin") {
+      if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith("--")) {
+        console.error("Missing path after --bin");
+        console.error("Usage: bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]");
+        process.exit(2);
+      }
+      bin = argv[++i];
+    } else if (arg === "--verbose" || arg === "-v") {
+      verbose = true;
+    } else if (arg === "--filter") {
+      if (i + 1 >= argv.length || !argv[i + 1]) {
+        console.error("Missing pattern after --filter");
+        console.error("Usage: bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]");
+        process.exit(2);
+      }
+      filter = argv[++i];
+    } else {
+      console.error(`Unknown argument: ${arg}`);
+      console.error("Usage: bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]");
+      process.exit(2);
+    }
+  }
+  if (!bin) {
+    console.error("Explicit --bin <path> is required (MITO_BIN fallback is disabled).");
+    console.error("Usage: bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]");
+    process.exit(2);
+  }
+  const resolved = resolve(bin);
+  if (!existsSync(resolved)) {
+    console.error(`mito binary not found: ${resolved}`);
+    process.exit(2);
+  }
+  return { bin: resolved, verbose, filter };
+}
+
+// ---------------------------------------------------------------------------
+// Unicode Display Width Helper (matches terminal wcwidth semantics for CJK/emoji)
+// ---------------------------------------------------------------------------
+
+function charDisplayWidth(cp: number): number {
+  if (cp < 32 || (cp >= 0x7f && cp <= 0x9f)) return 0;
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x231a && cp <= 0x231b) ||
+    (cp >= 0x23e9 && cp <= 0x23ec) ||
+    cp === 0x23f0 ||
+    cp === 0x23f3 ||
+    cp === 0x2614 ||
+    cp === 0x2615 ||
+    (cp >= 0x2648 && cp <= 0x2653) ||
+    cp === 0x267f ||
+    cp === 0x2693 ||
+    cp === 0x26a1 ||
+    cp === 0x26aa ||
+    cp === 0x26ab ||
+    cp === 0x26bd ||
+    cp === 0x26be ||
+    cp === 0x26c4 ||
+    cp === 0x26c5 ||
+    cp === 0x26ce ||
+    cp === 0x26d4 ||
+    cp === 0x26ea ||
+    cp === 0x26f2 ||
+    cp === 0x26f3 ||
+    cp === 0x26f5 ||
+    cp === 0x26fa ||
+    cp === 0x26fd ||
+    cp === 0x2705 ||
+    cp === 0x270a ||
+    cp === 0x270b ||
+    cp === 0x2728 ||
+    cp === 0x274c ||
+    cp === 0x274e ||
+    (cp >= 0x2753 && cp <= 0x2755) ||
+    cp === 0x2757 ||
+    (cp >= 0x2795 && cp <= 0x2797) ||
+    cp === 0x27b0 ||
+    cp === 0x27bf ||
+    cp === 0x2b1b ||
+    cp === 0x2b1c ||
+    cp === 0x2b50 ||
+    cp === 0x2b55 ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f000 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function strDisplayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0;
+    w += charDisplayWidth(cp);
+  }
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Accurate VT100/xterm/DEC-2026 ANSI Screen Emulator
+// ---------------------------------------------------------------------------
+
+interface VtCell {
+  ch: string;
+  width: number; // 0 = continuation, 1 = narrow, 2 = wide
+  bold: boolean;
+  bg: string;
+}
+
+class VirtualTerminal {
+  cols: number;
+  rows: number;
+  cx = 0;
+  cy = 0;
+  savedCx = 0;
+  savedCy = 0;
+  grid: VtCell[][];
+  altScreen = false;
+  bracketedPaste = false;
+  cursorVisible = true;
+  syncFrames = 0;
+  postResizeFrames = 0;
+  postResizeBytes = 0;
+  enteredAltCount = 0;
+  leftAltCount = 0;
+  rawLog = "";
+  lastOutputAt = 0;
+  overflowedCols = false;
+  overflowCount = 0;
+  private curBold = false;
+  private curBg = "";
+  private state: "ground" | "esc" | "csi" | "osc" | "osc_esc" | "dcs" | "dcs_esc" | "charset" = "ground";
+  private csiBuf = "";
+  private decoder = new TextDecoder("utf-8", { fatal: false });
+
+  constructor(cols: number, rows: number) {
+    this.cols = cols;
+    this.rows = rows;
+    this.grid = this.makeGrid(cols, rows);
+  }
+
+  private makeGrid(cols: number, rows: number): VtCell[][] {
+    return Array.from({ length: rows }, () =>
+      Array.from({ length: cols }, () => ({ ch: " ", width: 1, bold: false, bg: "" })),
+    );
+  }
+
+  resize(cols: number, rows: number): void {
+    // Clear the grid completely so only a genuine post-SIGWINCH repaint from
+    // the app can repopulate visible content.
+    this.cols = cols;
+    this.rows = rows;
+    this.grid = this.makeGrid(cols, rows);
+    this.cx = 0;
+    this.cy = 0;
+    this.savedCx = 0;
+    this.savedCy = 0;
+    this.postResizeFrames = 0;
+    this.postResizeBytes = 0;
+  }
+
+  feedBytes(bytes: Uint8Array): void {
+    if (bytes.length === 0) return;
+    this.lastOutputAt = performance.now();
+    this.postResizeBytes += bytes.length;
+    const text = this.decoder.decode(bytes, { stream: true });
+    this.rawLog += text;
+    if (this.rawLog.length > 512_000) {
+      this.rawLog = this.rawLog.slice(this.rawLog.length - 256_000);
+    }
+    for (const ch of text) {
+      this.processChar(ch);
+    }
+  }
+
+  private putPrintable(ch: string): void {
+    const cp = ch.codePointAt(0) ?? 0;
+    const w = charDisplayWidth(cp);
+    if (w === 0) return;
+    if (this.cx >= this.cols) {
+      this.overflowCount++;
+      this.overflowedCols = true;
+      this.cx = 0;
+      this.cy = Math.min(this.rows - 1, this.cy + 1);
+    }
+    if (w === 2 && this.cx + 1 >= this.cols) {
+      this.overflowCount++;
+      this.overflowedCols = true;
+      this.grid[this.cy][this.cx] = { ch: " ", width: 1, bold: this.curBold, bg: this.curBg };
+      this.cx = 0;
+      this.cy = Math.min(this.rows - 1, this.cy + 1);
+    }
+    if (this.cy >= 0 && this.cy < this.rows && this.cx >= 0 && this.cx < this.cols) {
+      const prev = this.grid[this.cy][this.cx];
+      if (prev.width === 0 && this.cx > 0) {
+        this.grid[this.cy][this.cx - 1] = { ch: " ", width: 1, bold: false, bg: "" };
+      } else if (prev.width === 2 && this.cx + 1 < this.cols) {
+        this.grid[this.cy][this.cx + 1] = { ch: " ", width: 1, bold: false, bg: "" };
+      }
+      this.grid[this.cy][this.cx] = { ch, width: w, bold: this.curBold, bg: this.curBg };
+      if (w === 2 && this.cx + 1 < this.cols) {
+        const nextCell = this.grid[this.cy][this.cx + 1];
+        if (nextCell.width === 2 && this.cx + 2 < this.cols) {
+          this.grid[this.cy][this.cx + 2] = { ch: " ", width: 1, bold: false, bg: "" };
+        }
+        this.grid[this.cy][this.cx + 1] = { ch: "", width: 0, bold: this.curBold, bg: this.curBg };
+      }
+    }
+    this.cx += w;
+    if (this.cx > this.cols) {
+      this.overflowCount++;
+      this.overflowedCols = true;
+      this.cx = this.cols;
+    }
+  }
+
+  private clearRowRange(y: number, x0: number, x1: number): void {
+    if (y < 0 || y >= this.rows) return;
+    const s = Math.max(0, x0);
+    const e = Math.min(this.cols, x1);
+    for (let x = s; x < e; x++) {
+      this.grid[y][x] = { ch: " ", width: 1, bold: false, bg: this.curBg };
+    }
+  }
+
+  private scrollUp(n: number): void {
+    for (let i = 0; i < n; i++) {
+      this.grid.shift();
+      this.grid.push(Array.from({ length: this.cols }, () => ({ ch: " ", width: 1, bold: false, bg: "" })));
+    }
+  }
+
+  private processChar(ch: string): void {
+    const code = ch.charCodeAt(0);
+    if (this.state === "ground") {
+      if (code === 0x1b) {
+        this.state = "esc";
+      } else if (code === 0x0d) {
+        this.cx = 0;
+      } else if (code === 0x0a || code === 0x0b || code === 0x0c) {
+        if (this.cy >= this.rows - 1) {
+          this.scrollUp(1);
+        } else {
+          this.cy++;
+        }
+      } else if (code === 0x08) {
+        this.cx = Math.max(0, this.cx - 1);
+      } else if (code === 0x09) {
+        this.cx = Math.min(this.cols - 1, (Math.floor(this.cx / 8) + 1) * 8);
+      } else if (code >= 0x20 && code !== 0x7f) {
+        this.putPrintable(ch);
+      }
+      return;
+    }
+    if (this.state === "esc") {
+      if (ch === "[") {
+        this.csiBuf = "";
+        this.state = "csi";
+      } else if (ch === "]") {
+        this.state = "osc";
+      } else if (ch === "P" || ch === "_" || ch === "^" || ch === "X") {
+        this.state = "dcs";
+      } else if (ch === "(" || ch === ")" || ch === "*" || ch === "+") {
+        this.state = "charset";
+      } else if (ch === "7") {
+        this.savedCx = this.cx;
+        this.savedCy = this.cy;
+        this.state = "ground";
+      } else if (ch === "8") {
+        this.cx = this.savedCx;
+        this.cy = this.savedCy;
+        this.state = "ground";
+      } else if (ch === "c") {
+        this.grid = this.makeGrid(this.cols, this.rows);
+        this.cx = 0;
+        this.cy = 0;
+        this.state = "ground";
+      } else {
+        this.state = "ground";
+      }
+      return;
+    }
+    if (this.state === "charset") {
+      this.state = "ground";
+      return;
+    }
+    if (this.state === "osc") {
+      if (code === 0x07) this.state = "ground";
+      else if (code === 0x1b) this.state = "osc_esc";
+      return;
+    }
+    if (this.state === "osc_esc") {
+      this.state = ch === "\\" ? "ground" : "osc";
+      return;
+    }
+    if (this.state === "dcs") {
+      if (code === 0x1b) this.state = "dcs_esc";
+      return;
+    }
+    if (this.state === "dcs_esc") {
+      this.state = ch === "\\" ? "ground" : "dcs";
+      return;
+    }
+    if (this.state === "csi") {
+      if (code >= 0x40 && code <= 0x7e) {
+        this.dispatchCsi(this.csiBuf, ch);
+        this.csiBuf = "";
+        this.state = "ground";
+      } else {
+        this.csiBuf += ch;
+      }
+    }
+  }
+
+  private dispatchCsi(rawParams: string, finalCh: string): void {
+    if (rawParams.startsWith("?")) {
+      const nums = rawParams
+        .slice(1)
+        .split(";")
+        .map((p) => (p === "" ? 0 : parseInt(p, 10) || 0));
+      if (finalCh === "h" || finalCh === "l") {
+        const on = finalCh === "h";
+        for (const n of nums) {
+          if (n === 1049) {
+            this.altScreen = on;
+            if (on) {
+              this.enteredAltCount++;
+              this.grid = this.makeGrid(this.cols, this.rows);
+              this.cx = 0;
+              this.cy = 0;
+            } else {
+              this.leftAltCount++;
+            }
+          } else if (n === 2004) {
+            this.bracketedPaste = on;
+          } else if (n === 25) {
+            this.cursorVisible = on;
+          } else if (n === 2026 && on) {
+            this.syncFrames++;
+            this.postResizeFrames++;
+          }
+        }
+      }
+      return;
+    }
+    if (rawParams.startsWith(">") || rawParams.startsWith("<") || rawParams.startsWith("=")) {
+      return;
+    }
+    const parts = rawParams === "" ? [] : rawParams.split(";").map((p) => (p === "" ? 0 : parseInt(p, 10) || 0));
+    const p1 = parts[0] || 0;
+    const p2 = parts[1] || 0;
+
+    switch (finalCh) {
+      case "H":
+      case "f":
+        this.cy = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
+        this.cx = Math.max(0, Math.min(this.cols - 1, (p2 || 1) - 1));
+        break;
+      case "A":
+        this.cy = Math.max(0, this.cy - (p1 || 1));
+        break;
+      case "B":
+        this.cy = Math.min(this.rows - 1, this.cy + (p1 || 1));
+        break;
+      case "C":
+        this.cx = Math.min(this.cols - 1, this.cx + (p1 || 1));
+        break;
+      case "D":
+        this.cx = Math.max(0, this.cx - (p1 || 1));
+        break;
+      case "G":
+        this.cx = Math.max(0, Math.min(this.cols - 1, (p1 || 1) - 1));
+        break;
+      case "d":
+        this.cy = Math.max(0, Math.min(this.rows - 1, (p1 || 1) - 1));
+        break;
+      case "J":
+        if (p1 === 2 || p1 === 3) {
+          this.grid = this.makeGrid(this.cols, this.rows);
+        } else if (p1 === 0) {
+          this.clearRowRange(this.cy, this.cx, this.cols);
+          for (let r = this.cy + 1; r < this.rows; r++) this.clearRowRange(r, 0, this.cols);
+        } else if (p1 === 1) {
+          for (let r = 0; r < this.cy; r++) this.clearRowRange(r, 0, this.cols);
+          this.clearRowRange(this.cy, 0, this.cx + 1);
+        }
+        break;
+      case "K":
+        if (p1 === 2) this.clearRowRange(this.cy, 0, this.cols);
+        else if (p1 === 0) this.clearRowRange(this.cy, this.cx, this.cols);
+        else if (p1 === 1) this.clearRowRange(this.cy, 0, this.cx + 1);
+        break;
+      case "s":
+        this.savedCx = this.cx;
+        this.savedCy = this.cy;
+        break;
+      case "u":
+        this.cx = this.savedCx;
+        this.cy = this.savedCy;
+        break;
+      case "X": {
+        const count = p1 || 1;
+        this.clearRowRange(this.cy, this.cx, this.cx + count);
+        break;
+      }
+      case "S":
+        this.scrollUp(p1 || 1);
+        break;
+      case "m":
+        this.applySgr(parts);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private applySgr(parts: number[]): void {
+    if (parts.length === 0) {
+      this.curBold = false;
+      this.curBg = "";
+      return;
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p === 0) {
+        this.curBold = false;
+        this.curBg = "";
+      } else if (p === 1) {
+        this.curBold = true;
+      } else if (p === 22) {
+        this.curBold = false;
+      } else if (p === 49) {
+        this.curBg = "";
+      } else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) {
+        this.curBg = `sgr:${p}`;
+      } else if (p === 48 && i + 1 < parts.length) {
+        if (parts[i + 1] === 5 && i + 2 < parts.length) {
+          this.curBg = `256:${parts[i + 2]}`;
+          i += 2;
+        } else if (parts[i + 1] === 2 && i + 4 < parts.length) {
+          this.curBg = `rgb:${parts[i + 2]},${parts[i + 3]},${parts[i + 4]}`;
+          i += 4;
+        }
+      } else if (p === 38 && i + 1 < parts.length) {
+        if (parts[i + 1] === 5 && i + 2 < parts.length) {
+          i += 2;
+        } else if (parts[i + 1] === 2 && i + 4 < parts.length) {
+          i += 4;
+        }
+      }
+    }
+  }
+
+  lineText(y: number): string {
+    if (y < 0 || y >= this.rows) return "";
+    let out = "";
+    for (const cell of this.grid[y]) {
+      if (cell.width === 0) continue;
+      out += cell.ch;
+    }
+    return out;
+  }
+
+  lines(): string[] {
+    return Array.from({ length: this.rows }, (_, y) => this.lineText(y));
+  }
+
+  screenText(): string {
+    return this.lines().map((l) => l.trimEnd()).join("\n");
+  }
+
+  maxTrimmedLineWidth(): number {
+    let maxW = 0;
+    for (const line of this.lines()) {
+      const w = strDisplayWidth(line.trimEnd());
+      if (w > maxW) maxW = w;
+    }
+    return maxW;
+  }
+
+  editorInputRowText(): string {
+    const all = this.lines();
+    const minRow = Math.max(0, all.length - 8);
+    for (let y = all.length - 1; y >= minRow; y--) {
+      const left = all[y].trimEnd().trimStart();
+      if (left.startsWith("> ")) return left.slice(2);
+      if (left === ">") return "";
+    }
+    return "";
+  }
+
+  tokenIsBold(token: string): boolean {
+    for (let y = 0; y < this.rows; y++) {
+      const row = this.grid[y];
+      const text = this.lineText(y);
+      const idx = text.indexOf(token);
+      if (idx === -1) continue;
+      // Map string index in lineText (skipping width=0 continuation cells) to cell.
+      let col = 0;
+      let strPos = 0;
+      while (col < this.cols && strPos < idx) {
+        if (row[col].width !== 0) strPos += row[col].ch.length;
+        col++;
+      }
+      if (col < this.cols && row[col].bold) return true;
+    }
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Real Linux PTY Driver (inline Python 3 `pty.openpty()` + `termios` + `TIOCSWINSZ`)
+// ---------------------------------------------------------------------------
+
+const PTY_HELPER_PY = `
+import base64, errno, fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, threading, time
+
+cfg = json.loads(sys.stdin.readline())
+rows = int(cfg["rows"])
+cols = int(cfg["cols"])
+cmd = cfg["cmd"]
+cwd = cfg["cwd"]
+env = cfg["env"]
+
+master_fd, slave_fd = pty.openpty()
+fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    cmd,
+    cwd=cwd,
+    env=env,
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    preexec_fn=preexec,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+out_lock = threading.Lock()
+def emit(obj):
+    line = json.dumps(obj, separators=(",", ":")) + "\\n"
+    with out_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+stop_flag = False
+def cmd_reader():
+    global stop_flag
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+        t = msg.get("type")
+        if t == "in":
+            data = base64.b64decode(msg["b64"])
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                try:
+                    n = os.write(master_fd, view[written:])
+                    written += n
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        time.sleep(0.005)
+                        continue
+                    break
+        elif t == "resize":
+            nr = int(msg["rows"])
+            nc = int(msg["cols"])
+            try:
+                fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", nr, nc, 0, 0))
+            except OSError:
+                pass
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
+            except Exception:
+                try:
+                    proc.send_signal(signal.SIGWINCH)
+                except Exception:
+                    pass
+        elif t == "signal":
+            try:
+                proc.send_signal(int(msg["sig"]))
+            except Exception:
+                pass
+        elif t == "kill":
+            stop_flag = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            break
+
+t_in = threading.Thread(target=cmd_reader, daemon=True)
+t_in.start()
+
+try:
+    while not stop_flag:
+        r, _, _ = select.select([master_fd], [], [], 0.02)
+        if master_fd in r:
+            try:
+                chunk = os.read(master_fd, 16384)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    break
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                break
+            if not chunk:
+                break
+            emit({"type": "out", "b64": base64.b64encode(chunk).decode("ascii")})
+        if proc.poll() is not None:
+            # Drain any final bytes after process exit.
+            for _ in range(10):
+                r2, _, _ = select.select([master_fd], [], [], 0.01)
+                if master_fd not in r2:
+                    break
+                try:
+                    chunk = os.read(master_fd, 16384)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                emit({"type": "out", "b64": base64.b64encode(chunk).decode("ascii")})
+            break
+finally:
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+    try:
+        rc = proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        rc = proc.wait()
+    emit({"type": "exit", "code": rc})
+`;
+
+class PtySession {
+  readonly vt: VirtualTerminal;
+  private proc: ReturnType<typeof Bun.spawn>;
+  private exitResolve!: (code: number) => void;
+  readonly exitPromise: Promise<number>;
+  private closed = false;
+  exitCode: number | null = null;
+  private waiters: Array<() => void> = [];
+
+  constructor(
+    bin: string,
+    args: string[],
+    cwd: string,
+    env: Record<string, string>,
+    cols = 100,
+    rows = 30,
+  ) {
+    this.vt = new VirtualTerminal(cols, rows);
+    this.exitPromise = new Promise<number>((res) => {
+      this.exitResolve = res;
+    });
+    this.proc = Bun.spawn(["python3", "-u", "-c", PTY_HELPER_PY], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: process.env,
+    });
+    const initLine = JSON.stringify({ cmd: [bin, ...args], cwd, env, cols, rows }) + "\n";
+    this.proc.stdin.write(initLine);
+    this.proc.stdin.flush();
+    void this.readLoop();
+  }
+
+  private async readLoop(): Promise<void> {
+    const reader = this.proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line) as { type: string; b64?: string; code?: number };
+          if (msg.type === "out" && msg.b64) {
+            const raw = Uint8Array.from(Buffer.from(msg.b64, "base64"));
+            this.vt.feedBytes(raw);
+            this.wakeWaiters();
+          } else if (msg.type === "exit") {
+            this.exitCode = typeof msg.code === "number" ? msg.code : -1;
+            this.exitResolve(this.exitCode);
+            this.wakeWaiters();
+          }
+        }
+      }
+    } finally {
+      if (this.exitCode === null) {
+        this.exitCode = -1;
+        this.exitResolve(-1);
+        this.wakeWaiters();
+      }
+    }
+  }
+
+  private wakeWaiters(): void {
+    const list = this.waiters;
+    this.waiters = [];
+    for (const w of list) w();
+  }
+
+  private waitTick(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w !== done);
+        resolve();
+      }, ms);
+      const done = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      this.waiters.push(done);
+    });
+  }
+
+  async write(data: string | Uint8Array): Promise<void> {
+    if (this.closed) return;
+    const raw = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    this.proc.stdin.write(JSON.stringify({ type: "in", b64: raw.toString("base64") }) + "\n");
+    this.proc.stdin.flush();
+  }
+
+  async resize(cols: number, rows: number): Promise<void> {
+    if (this.closed) return;
+    this.vt.resize(cols, rows);
+    this.proc.stdin.write(JSON.stringify({ type: "resize", cols, rows }) + "\n");
+    this.proc.stdin.flush();
+  }
+
+  async waitForText(needle: string, timeoutMs = 6000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (this.vt.screenText().includes(needle)) return;
+      if (this.exitCode !== null) {
+        throw new Error(
+          `PTY exited (${this.exitCode}) before text ${JSON.stringify(needle)} appeared.\n--- SCREEN ---\n${this.vt.screenText()}`,
+        );
+      }
+      await this.waitTick(Math.min(50, Math.max(5, deadline - performance.now())));
+    }
+    throw new Error(
+      `Timed out waiting for text ${JSON.stringify(needle)} after ${timeoutMs}ms.\n--- SCREEN ---\n${this.vt.screenText()}`,
+    );
+  }
+
+  async waitForNoText(needle: string, timeoutMs = 4000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (!this.vt.screenText().includes(needle)) return;
+      await this.waitTick(Math.min(50, Math.max(5, deadline - performance.now())));
+    }
+    throw new Error(
+      `Timed out waiting for text ${JSON.stringify(needle)} to disappear.\n--- SCREEN ---\n${this.vt.screenText()}`,
+    );
+  }
+
+  async waitForPredicate(pred: () => boolean, label: string, timeoutMs = 6000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (pred()) return;
+      if (this.exitCode !== null) {
+        throw new Error(`PTY exited (${this.exitCode}) before ${label}.\n--- SCREEN ---\n${this.vt.screenText()}`);
+      }
+      await this.waitTick(Math.min(50, Math.max(5, deadline - performance.now())));
+    }
+    throw new Error(`Timed out waiting for ${label}.\n--- SCREEN ---\n${this.vt.screenText()}`);
+  }
+
+  async waitForStable(idleMs = 120, timeoutMs = 2000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (this.vt.lastOutputAt > 0 && performance.now() - this.vt.lastOutputAt >= idleMs) return;
+      await this.waitTick(25);
+    }
+  }
+
+  async waitForExit(timeoutMs = 5000): Promise<number> {
+    if (this.exitCode !== null) return this.exitCode;
+    return await Promise.race([
+      this.exitPromise,
+      sleep(timeoutMs).then(() => {
+        throw new Error(`Timed out waiting for PTY exit after ${timeoutMs}ms.\n--- SCREEN ---\n${this.vt.screenText()}`);
+      }),
+    ]);
+  }
+
+  async killAndClose(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      if (this.exitCode === null) {
+        this.proc.stdin.write(JSON.stringify({ type: "kill" }) + "\n");
+        this.proc.stdin.flush();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // ignore
+    }
+    await Promise.race([this.exitPromise, sleep(1500)]);
+    try {
+      this.proc.kill();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback OpenAI-Compatible SSE Mock Server
+// ---------------------------------------------------------------------------
+
+function extractLastUserText(messages: Array<Record<string, unknown>>): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== "user") continue;
+    const c = m.content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+      return c
+        .map((part) => {
+          if (typeof part === "object" && part !== null && "text" in part) {
+            return String((part as { text: unknown }).text ?? "");
+          }
+          return "";
+        })
+        .join("");
+    }
+  }
+  return "";
+}
+
+function createMockOpenAIServer() {
+  const queue: MockTurn[] = [];
+  const requests: CapturedRequest[] = [];
+  let reqWaiters: Array<() => void> = [];
+
+  const wake = () => {
+    const list = reqWaiters;
+    reqWaiters = [];
+    for (const w of list) w();
+  };
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname.endsWith("/chat/completions")) {
+        const body = (await req.json()) as Record<string, unknown>;
+        const messages = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+        const captured: CapturedRequest = {
+          body,
+          messages,
+          model: String(body.model ?? ""),
+          userText: extractLastUserText(messages),
+        };
+        requests.push(captured);
+        wake();
+
+        const turn: MockTurn = queue.shift() ?? { text: `ECHO:${captured.userText}` };
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            const sendChunk = (obj: Record<string, unknown>) => {
+              try {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+              } catch {
+                // stream already cancelled
+              }
+            };
+            const base = (delta: Record<string, unknown>, finish_reason: string | null = null) => ({
+              id: "chatcmpl-tui-mock",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: captured.model || "mock-model",
+              choices: [{ index: 0, delta, finish_reason }],
+            });
+
+            sendChunk(base({ role: "assistant", content: "" }));
+
+            if (turn.toolCalls && turn.toolCalls.length > 0) {
+              for (let idx = 0; idx < turn.toolCalls.length; idx++) {
+                const tc = turn.toolCalls[idx];
+                sendChunk(
+                  base({
+                    tool_calls: [
+                      {
+                        index: idx,
+                        id: tc.id,
+                        type: "function",
+                        function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                      },
+                    ],
+                  }),
+                );
+              }
+              sendChunk(base({}, "tool_calls"));
+              sendChunk({
+                id: "chatcmpl-tui-mock",
+                object: "chat.completion.chunk",
+                created: 1700000000,
+                model: captured.model || "mock-model",
+                choices: [],
+                usage: { prompt_tokens: 42, completion_tokens: 18, total_tokens: 60 },
+              });
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+              return;
+            }
+
+            const chunks = turn.chunks ?? (turn.text !== undefined ? [turn.text] : []);
+            let markAbortedOnce = false;
+            const notifyAborted = () => {
+              if (!markAbortedOnce) {
+                markAbortedOnce = true;
+                turn.aborted?.();
+              }
+            };
+            const sleepAbortable = (ms: number) =>
+              new Promise<void>((resolve) => {
+                if (req.signal.aborted) {
+                  resolve();
+                  return;
+                }
+                const onAbort = () => {
+                  clearTimeout(t);
+                  resolve();
+                };
+                const t = setTimeout(() => {
+                  req.signal.removeEventListener("abort", onAbort);
+                  resolve();
+                }, ms);
+                req.signal.addEventListener("abort", onAbort, { once: true });
+              });
+            for (let ci = 0; ci < chunks.length; ci++) {
+              const c = chunks[ci];
+              if (turn.beforeChunk) {
+                await turn.beforeChunk(ci);
+              }
+              if (req.signal.aborted) {
+                notifyAborted();
+                try { controller.close(); } catch {}
+                return;
+              }
+              sendChunk(base({ content: c }));
+              turn.onChunkSent?.(ci, c);
+              if (turn.chunkDelayMs && turn.chunkDelayMs > 0) {
+                await sleepAbortable(turn.chunkDelayMs);
+                if (req.signal.aborted) {
+                  notifyAborted();
+                  try { controller.close(); } catch {}
+                  return;
+                }
+              }
+            }
+
+            if (turn.holdOpen) {
+              await new Promise<void>((resolve) => {
+                if (req.signal.aborted) {
+                  notifyAborted();
+                  resolve();
+                  return;
+                }
+                req.signal.addEventListener(
+                  "abort",
+                  () => {
+                    notifyAborted();
+                    resolve();
+                  },
+                  { once: true },
+                );
+                // Safety cap so a hung test never stalls forever.
+                setTimeout(resolve, 10_000);
+              });
+              try { controller.close(); } catch {}
+              return;
+            }
+
+            sendChunk(base({}, turn.finishReason ?? "stop"));
+            sendChunk({
+              id: "chatcmpl-tui-mock",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: captured.model || "mock-model",
+              choices: [],
+              usage: { prompt_tokens: 55, completion_tokens: 24, total_tokens: 79 },
+            });
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+          cancel() {
+            turn.aborted?.();
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    pushTurn(t: MockTurn) {
+      queue.push(t);
+    },
+    clear() {
+      queue.length = 0;
+      requests.length = 0;
+    },
+    async waitForRequestCount(n: number, timeoutMs = 6000): Promise<CapturedRequest> {
+      const deadline = performance.now() + timeoutMs;
+      while (performance.now() < deadline) {
+        if (requests.length >= n) return requests[n - 1];
+        await new Promise<void>((res) => {
+          const t = setTimeout(() => {
+            reqWaiters = reqWaiters.filter((w) => w !== done);
+            res();
+          }, 50);
+          const done = () => {
+            clearTimeout(t);
+            res();
+          };
+          reqWaiters.push(done);
+        });
+      }
+      throw new Error(`Timed out waiting for LLM request #${n} (got ${requests.length})`);
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Isolated Environment Helper (ZERO developer home config mutation)
+// ---------------------------------------------------------------------------
+
+interface IsolatedEnv {
+  root: string;
+  home: string;
+  agentDir: string;
+  cwd: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+function createIsolatedEnv(baseUrl: string): IsolatedEnv {
+  const root = mkdtempSync(join(tmpdir(), "mito-tui-e2e-"));
+  const home = join(root, "home");
+  const agentDir = join(home, ["agent", "cfg"].join("-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  mkdirSync(join(cwd, "notes"), { recursive: true });
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+
+  writeFileSync(join(cwd, ".git", "HEAD"), "ref: refs/heads/tui-test\n", "utf8");
+  writeFileSync(join(cwd, "README.md"), "# Marrow TUI Workspace\nHello from readme!\n", "utf8");
+  writeFileSync(join(cwd, "alpha.txt"), "alpha one\n", "utf8");
+  writeFileSync(join(cwd, "alpha_two.txt"), "alpha two\n", "utf8");
+  writeFileSync(join(cwd, "beta.txt"), "beta file\n", "utf8");
+  writeFileSync(join(cwd, "src", "main.blood"), "fn main() {}\n", "utf8");
+  writeFileSync(join(cwd, "src", "math.blood"), "fn add(a: i64, b: i64) -> i64 { a + b }\n", "utf8");
+  writeFileSync(join(cwd, "notes", "guide.md"), "Guide content\n", "utf8");
+
+  writeFileSync(
+    join(agentDir, "models.json"),
+    JSON.stringify(
+      {
+        providers: {
+          local: {
+            baseUrl,
+            api: "openai-completions",
+            apiKey: "test-key",
+            models: [
+              {
+                id: "mock-model",
+                name: "Mock Reasoning Model",
+                reasoning: true,
+                input: ["text"],
+                contextWindow: 128000,
+                maxTokens: 4096,
+              },
+              {
+                id: "mock-fast",
+                name: "Mock Fast Model",
+                reasoning: false,
+                input: ["text"],
+                contextWindow: 64000,
+                maxTokens: 2048,
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({ quietStartup: false, theme: "dark" }, null, 2),
+    "utf8",
+  );
+  chmodSync(agentDir, 0o700);
+
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    PI_CODING_AGENT_DIR: agentDir,
+    TERM: "xterm-256color",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+  };
+  return {
+    root,
+    home,
+    agentDir,
+    cwd,
+    env,
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function launchMito(
+  bin: string,
+  env: IsolatedEnv,
+  cols = 100,
+  rows = 30,
+  extraArgs: string[] = [],
+): Promise<PtySession> {
+  const sess = new PtySession(
+    bin,
+    ["--provider", "local", "--model", "mock-model", "--no-approve", ...extraArgs],
+    env.cwd,
+    env.env,
+    cols,
+    rows,
+  );
+  await sess.waitForText("local/mock-model", 8000);
+  await sess.waitForStable(80, 1000);
+  return sess;
+}
+
+// Keystroke constants
+const KEY = {
+  ENTER: "\r",
+  TAB: "\t",
+  SHIFT_TAB: "\x1b[Z",
+  SHIFT_ENTER: "\x1b[13;2u",
+  ALT_ENTER: "\x1b\r",
+  ESC: "\x1b",
+  BS: "\x7f",
+  DEL: "\x1b[3~",
+  LEFT: "\x1b[D",
+  RIGHT: "\x1b[C",
+  UP: "\x1b[A",
+  DOWN: "\x1b[B",
+  HOME: "\x1b[H",
+  END: "\x1b[F",
+  PGUP: "\x1b[5~",
+  PGDN: "\x1b[6~",
+  CTRL_LEFT: "\x1b[1;5D",
+  CTRL_RIGHT: "\x1b[1;5C",
+  ALT_B: "\x1bb",
+  ALT_F: "\x1bf",
+  ALT_D: "\x1bd",
+  ALT_Y: "\x1by",
+  CTRL_A: "\x01",
+  CTRL_C: "\x03",
+  CTRL_D: "\x04",
+  CTRL_E: "\x05",
+  CTRL_J: "\n",
+  CTRL_K: "\x0b",
+  CTRL_P: "\x10",
+  CTRL_U: "\x15",
+  CTRL_W: "\x17",
+  CTRL_Y: "\x19",
+  CTRL_UNDERSCORE: "\x1f",
+  CTRL_MINUS_CSI_U: "\x1b[45;5u",
+  PASTE_START: "\x1b[200~",
+  PASTE_END: "\x1b[201~",
+};
+
+// ---------------------------------------------------------------------------
+// Main Runner (35 Real Interactive PTY Scenarios)
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const { bin, verbose, filter } = parseArgs(process.argv.slice(2));
+  const mock = createMockOpenAIServer();
+  const results: ScenarioResult[] = [];
+
+  const runScenario = async (
+    name: string,
+    fn: (env: IsolatedEnv) => Promise<string>,
+  ) => {
+    if (filter && !name.includes(filter)) return;
+    mock.clear();
+    const env = createIsolatedEnv(mock.baseUrl);
+    const t0 = performance.now();
+    try {
+      const detail = await fn(env);
+      const ms = Math.round(performance.now() - t0);
+      results.push({ name, status: "passed", ms, detail });
+      if (verbose) console.log(`[PASS] ${name} (${ms}ms) — ${detail}`);
+    } catch (err) {
+      const ms = Math.round(performance.now() - t0);
+      const detail = err instanceof Error ? err.message : String(err);
+      results.push({ name, status: "failed", ms, detail });
+      console.error(`[FAIL] ${name} (${ms}ms) — ${detail}`);
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  try {
+    // 1. Boot, alt-screen, bracketed paste, footer, clean /quit restore
+    await runScenario("boot.alt_screen_and_quit_restore", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        assert(s.vt.enteredAltCount >= 1, "expected alt-screen enter sequence (?1049h)");
+        assert(s.vt.bracketedPaste, "expected bracketed paste enabled (?2004h)");
+        assert(s.vt.syncFrames >= 1, "expected DEC 2026 sync frame (?2026h)");
+        const screen = s.vt.screenText();
+        assert(screen.includes("local/mock-model"), "missing model in footer");
+        assert(screen.includes("tui-test"), "missing git branch in footer");
+        await s.write("/quit" + KEY.ENTER);
+        const rc = await s.waitForExit();
+        assert(rc === 0, `expected exit code 0, got ${rc}`);
+        assert(s.vt.leftAltCount >= 1, "expected alt-screen leave sequence (?1049l)");
+        return "alt-screen, bracketed paste, DEC 2026, git branch, clean /quit OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 2. Single Ctrl+D on empty composer exits cleanly
+    await runScenario("exit.ctrl_d_empty", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write(KEY.CTRL_D);
+        const rc = await s.waitForExit();
+        assert(rc === 0, `expected exit code 0, got ${rc}`);
+        assert(s.vt.leftAltCount >= 1, "expected alt-screen restored");
+        return "Ctrl+D exits cleanly on empty editor";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 3. Double Ctrl+C exits idle empty composer; typing disarms
+    await runScenario("exit.ctrl_c_double_tap_and_disarm", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write(KEY.CTRL_C);
+        await s.waitForText("Press Ctrl+C again to exit");
+        // Typing disarms Ctrl+C
+        await s.write("x");
+        await s.waitForNoText("Press Ctrl+C again to exit");
+        // Ctrl+C clears "x" instead of exiting
+        await s.write(KEY.CTRL_C);
+        await sleep(120);
+        assert(s.exitCode === null, "should not have exited while clearing text");
+        // Two consecutive Ctrl+Cs exit
+        await s.write(KEY.CTRL_C);
+        await s.waitForText("Press Ctrl+C again to exit");
+        await s.write(KEY.CTRL_C);
+        const rc = await s.waitForExit();
+        assert(rc === 0, `expected exit code 0, got ${rc}`);
+        return "double Ctrl+C arm/disarm/exit OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 4. Basic text entry, Left/Right, Backspace, Delete
+    await runScenario("editor.basic_typing_bs_del", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_BASIC" });
+        await s.write("hXllo" + KEY.LEFT + KEY.LEFT + KEY.LEFT + KEY.LEFT + KEY.DEL + "e" + KEY.END + "Z" + KEY.BS + "!" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "hello!", `expected "hello!", got ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_BASIC");
+        return "typing + arrows + Backspace + Delete -> hello!";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 5. Ctrl+D deletes forward when editor is non-empty
+    await runScenario("editor.ctrl_d_deletes_forward_nonempty", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_CTRLD" });
+        await s.write("abXc" + KEY.LEFT + KEY.LEFT + KEY.CTRL_D + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "abc", `expected "abc", got ${JSON.stringify(req.userText)}`);
+        assert(s.exitCode === null, "should stay running after non-empty Ctrl+D");
+        await s.waitForText("ACK_CTRLD");
+        return "Ctrl+D deletes forward when non-empty";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 6. Home / End / Ctrl+A / Ctrl+E
+    await runScenario("editor.home_end_ctrl_a_ctrl_e", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_HOME_END" });
+        await s.write("mid");
+        await s.write(KEY.HOME + "H-" + KEY.END + "-E");
+        await s.write(KEY.CTRL_A + "A:" + KEY.CTRL_E + ":Z" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "A:H-mid-E:Z", `unexpected: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_HOME_END");
+        return "Home/End/Ctrl+A/Ctrl+E OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 7. Multi-line via Shift+Enter (CSI-u) and Ctrl+J
+    await runScenario("editor.multiline_shift_enter_ctrl_j", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_MULTI" });
+        await s.write("line1" + KEY.SHIFT_ENTER + "line2" + KEY.CTRL_J + "line3");
+        await s.waitForText("line2");
+        await s.waitForText("line3");
+        assert(mock.requests.length === 0, "Shift+Enter / Ctrl+J must not submit");
+        await s.write(KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "line1\nline2\nline3", `unexpected multiline: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_MULTI");
+        return "Shift+Enter + Ctrl+J multiline submit OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 8. Word navigation Ctrl+Left / Ctrl+Right
+    await runScenario("editor.word_nav_ctrl_arrows", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_WORD_CTRL" });
+        await s.write("one two.three four");
+        await s.write(KEY.CTRL_LEFT + KEY.CTRL_LEFT + KEY.CTRL_LEFT + KEY.CTRL_LEFT + "X");
+        await s.write(KEY.CTRL_RIGHT + KEY.CTRL_RIGHT + "Y" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "one Xtwo.Ythree four", `unexpected: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_WORD_CTRL");
+        return "Ctrl+Left / Ctrl+Right dotted word boundaries OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 9. Word navigation Alt+B / Alt+F
+    await runScenario("editor.word_nav_alt_b_f", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_WORD_ALT" });
+        await s.write("alpha beta gamma");
+        await s.write(KEY.ALT_B + KEY.ALT_B + "1-" + KEY.ALT_F + "-2" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "alpha 1-beta-2 gamma", `unexpected: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_WORD_ALT");
+        return "Alt+B / Alt+F OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 10. Kill-ring Ctrl+W + Ctrl+Y
+    await runScenario("editor.kill_ring_ctrl_w_y", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_KWY" });
+        await s.write("first second");
+        await s.write(KEY.CTRL_W + KEY.CTRL_A + KEY.CTRL_Y + " " + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "second first ", `unexpected: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_KWY");
+        return "Ctrl+W + Ctrl+Y OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 11. Kill-ring Ctrl+U / Ctrl+K + Ctrl+Y
+    await runScenario("editor.kill_ring_ctrl_u_k_y", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_KUK" });
+        await s.write("head tail");
+        await s.write(KEY.CTRL_LEFT + KEY.CTRL_U); // kills "head "
+        await s.write(KEY.CTRL_Y); // restores "head "
+        await s.write(KEY.CTRL_K); // kills "tail"
+        await s.write("NEW_" + KEY.CTRL_Y + KEY.ENTER); // -> "head NEW_tail"
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "head NEW_tail", `unexpected: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_KUK");
+        return "Ctrl+U / Ctrl+K / Ctrl+Y OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 12. Kill-ring Alt+D + Alt+Y yank-pop rotation
+    await runScenario("editor.kill_ring_alt_d_and_alt_y", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_YPOP" });
+        await s.write("aaa bbb");
+        await s.write(KEY.CTRL_W); // kill "bbb" -> "aaa "
+        await s.write(" "); // break kill chain -> "aaa  "
+        await s.write(KEY.CTRL_A + KEY.ALT_D); // kill "aaa" -> "  "
+        await s.write(KEY.CTRL_E + " " + KEY.CTRL_Y + KEY.ALT_Y + KEY.ENTER); // -> "   bbb"
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "   bbb", `expected exact "   bbb", got ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_YPOP");
+        return "Alt+D + Alt+Y yank-pop rotation OK (exact whitespace)";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 13. Undo via Ctrl+_ and CSI-u Ctrl+-
+    await runScenario("editor.undo_ctrl_underscore_and_minus", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_UNDO" });
+        await s.write("keep drop");
+        await sleep(60);
+        await s.write(KEY.CTRL_W); // deletes "drop"
+        await s.write(KEY.CTRL_UNDERSCORE); // restores "drop"
+        await s.write(" extra");
+        await sleep(60);
+        await s.write(KEY.CTRL_MINUS_CSI_U); // undoes coalesced "extra" (space starts its own undo entry)
+        await s.write(KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "keep drop ", `expected exact "keep drop ", got ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_UNDO");
+        return "Ctrl+_ and CSI-u Ctrl+- undo OK (exact trailing space preserved)";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 14. Small multi-line bracketed paste does not auto-submit
+    await runScenario("editor.bracketed_paste_small", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_PASTE_SM" });
+        await s.write(KEY.PASTE_START + "p1\np2\np3" + KEY.PASTE_END);
+        await s.waitForText("p3");
+        assert(mock.requests.length === 0, "bracketed paste must not submit");
+        await s.write(KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "p1\np2\np3", `unexpected paste: ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_PASTE_SM");
+        return "small multiline bracketed paste OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 15. Large bracketed paste collapses to atomic marker, skips atomically, expands on submit
+    await runScenario("editor.bracketed_paste_large_atomic", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        const lines = Array.from({ length: 14 }, (_, i) => `PLINE_${i + 1}`);
+        const payload = lines.join("\n");
+        mock.pushTurn({ text: "ACK_PASTE_LG" });
+        await s.write("pre " + KEY.PASTE_START + payload + KEY.PASTE_END);
+        await s.waitForText("[paste #1 +14 lines]");
+        // Ctrl+Left skips entire paste marker atomically; inserting "!" goes before marker.
+        await s.write(KEY.CTRL_LEFT + "! " + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        const expected = `pre ! ${payload}`;
+        assert(
+          req.userText === expected,
+          `large paste mismatch:\nexpected: ${JSON.stringify(expected)}\ngot:      ${JSON.stringify(req.userText)}`,
+        );
+        await s.waitForText("ACK_PASTE_LG");
+        return "large paste marker + atomic Ctrl+Left + exact 14-line expansion OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 16. History Up/Down and draft restore
+    await runScenario("editor.history_up_down", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "R1" });
+        await s.write("PROMPT_ONE" + KEY.ENTER);
+        await mock.waitForRequestCount(1);
+        await s.waitForText("R1");
+        await s.waitForText("↑55");
+
+        mock.pushTurn({ text: "R2" });
+        await s.write("PROMPT_TWO" + KEY.ENTER);
+        await mock.waitForRequestCount(2);
+        await s.waitForText("R2");
+        await s.waitForText("↑110");
+
+        mock.pushTurn({ text: "R3" });
+        await s.write("draftX");
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText() === "draftX",
+          "editor row shows draftX",
+        );
+        await s.write(KEY.UP); // start of draftX
+        await s.write(KEY.UP); // PROMPT_TWO
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText() === "PROMPT_TWO",
+          "editor row shows PROMPT_TWO",
+        );
+        await s.write(KEY.UP); // PROMPT_ONE
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText() === "PROMPT_ONE",
+          "editor row shows PROMPT_ONE",
+        );
+        await s.write(KEY.DOWN); // PROMPT_TWO
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText() === "PROMPT_TWO",
+          "editor row returns to PROMPT_TWO",
+        );
+        await s.write(KEY.DOWN); // draftX restored
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText() === "draftX",
+          "editor row restores draftX",
+        );
+        await s.write(KEY.UP + KEY.UP + KEY.ENTER); // resubmit PROMPT_ONE
+        const req3 = await mock.waitForRequestCount(3);
+        assert(req3.userText === "PROMPT_ONE", `expected PROMPT_ONE, got ${JSON.stringify(req3.userText)}`);
+        await s.waitForText("R3");
+        return "history Up/Down verified inside editor input row + draft restore + resubmit OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 17. Ctrl+C clears non-empty composer without exiting
+    await runScenario("editor.ctrl_c_clears_nonempty", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_CLEAR" });
+        await s.write("discard me" + KEY.CTRL_C);
+        await sleep(100);
+        assert(s.exitCode === null, "must not exit when clearing non-empty buffer");
+        await s.write("fresh" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === "fresh", `expected "fresh", got ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_CLEAR");
+        return "Ctrl+C clears non-empty editor cleanly";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 18. Slash autocomplete popup renders and Tab completes
+    await runScenario("autocomplete.slash_popup_and_tab", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/se");
+        await s.waitForText("commands");
+        await s.waitForText("/settings");
+        await s.waitForText("/session");
+        await s.write(KEY.TAB);
+        await s.waitForPredicate(
+          () => s.vt.lines().some((l) => l.includes("> /settings ")),
+          "> /settings  with trailing space",
+        );
+        assert(s.vt.cx === 13, `expected cursor at col 13 after "/settings ", got ${s.vt.cx}`);
+        assert(mock.requests.length === 0, "Tab must not submit");
+        return "slash popup + Tab completion OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 19. Slash autocomplete Down + Enter submits the SECOND highlighted command (not first)
+    await runScenario("autocomplete.slash_down_enter_submits", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/se");
+        await s.waitForText("commands");
+        await s.waitForText("/settings");
+        await s.waitForText("/session");
+        await s.waitForPredicate(
+          () => s.vt.tokenIsBold("/settings") && !s.vt.tokenIsBold("/session"),
+          "first slash item /settings highlighted (bold) initially",
+        );
+        await s.write(KEY.DOWN);
+        await s.waitForPredicate(
+          () => s.vt.tokenIsBold("/session") && !s.vt.tokenIsBold("/settings"),
+          "second slash item /session highlighted (bold) after Down",
+        );
+        await s.write(KEY.ENTER);
+        await s.waitForText("Session ID:");
+        assert(
+          !s.vt.screenText().includes("Type to filter · Enter to change/open"),
+          `Down+Enter executed /settings (first) instead of /session (second):\n${s.vt.screenText()}`,
+        );
+        assert(mock.requests.length === 0, "/session must execute locally");
+        return "slash Down+Enter executed second command (/session), not first (/settings)";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 20. Escape dismisses slash autocomplete without quitting
+    await runScenario("autocomplete.slash_escape_dismisses", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/mo");
+        await s.waitForText("commands");
+        await s.write(KEY.ESC);
+        await s.waitForNoText("╭─ commands");
+        assert(s.exitCode === null, "Escape on popup must not exit");
+        return "Escape dismisses slash popup";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 21. @ fuzzy workspace file autocomplete popup & Enter completion
+    await runScenario("autocomplete.at_file_fuzzy_and_enter", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({ text: "ACK_AT" });
+        await s.write("inspect @mth");
+        await s.waitForText("files");
+        await s.waitForText("src/math.blood");
+        await s.write(KEY.ENTER);
+        await s.waitForText("@src/math.blood");
+        assert(mock.requests.length === 0, "Enter on @file popup must complete, not submit");
+        await s.write("now" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText.includes("@src/math.blood"), `expected @src/math.blood in ${JSON.stringify(req.userText)}`);
+        await s.waitForText("ACK_AT");
+        return "@ fuzzy popup + Enter completion OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 22. @ file autocomplete narrowing while typing + Tab completion
+    await runScenario("autocomplete.at_file_narrow_and_tab", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("@alpha");
+        await s.waitForText("alpha.txt");
+        await s.waitForText("alpha_two.txt");
+        await s.write("_");
+        await s.waitForNoText("alpha.txt");
+        await s.waitForText("alpha_two.txt");
+        await s.write(KEY.TAB);
+        await s.waitForText("@alpha_two.txt");
+        return "@ narrowing + Tab completion OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 23. Tab-forced file completion (`force_mode`): Down, Up, Backspace, Delete, Escape, reopen+Enter accept
+    await runScenario("autocomplete.tab_force_mode_nav_and_backspace", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("open src/ma");
+        await s.write(KEY.TAB);
+        await s.waitForText("files");
+        await s.waitForText("src/main.blood");
+        await s.waitForText("src/math.blood");
+        await s.waitForPredicate(
+          () => s.vt.screenText().includes("→ src/main.blood"),
+          "initial force_mode highlight on src/main.blood",
+        );
+        // Down -> second item, Up -> back to first item, Down -> second item again
+        await s.write(KEY.DOWN);
+        await s.waitForPredicate(
+          () => s.vt.screenText().includes("→ src/math.blood"),
+          "Down highlights src/math.blood",
+        );
+        await s.write(KEY.UP);
+        await s.waitForPredicate(
+          () => s.vt.screenText().includes("→ src/main.blood"),
+          "Up returns highlight to src/main.blood",
+        );
+        // Narrow to "src/mat" -> only math; then Backspace -> main reappears!
+        await s.write("t");
+        await s.waitForNoText("src/main.blood");
+        await s.waitForText("src/math.blood");
+        await s.write(KEY.BS);
+        await s.waitForText("src/main.blood");
+        // Narrow again with "t", move left before "t", forward Delete -> main reappears!
+        await s.write("t");
+        await s.waitForNoText("src/main.blood");
+        await s.write(KEY.LEFT + KEY.DEL);
+        await s.waitForText("src/main.blood");
+        // Escape dismisses popup
+        await s.write(KEY.ESC);
+        await s.waitForNoText("╭─ files");
+        // Re-open with Tab, Down to second item (src/math.blood), Enter accepts it!
+        await s.write(KEY.TAB);
+        await s.waitForText("╭─ files");
+        await s.waitForText("src/math.blood");
+        await s.write(KEY.DOWN);
+        await s.waitForPredicate(
+          () => s.vt.screenText().includes("→ src/math.blood"),
+          "reopened force_mode Down highlights src/math.blood",
+        );
+        await s.write(KEY.ENTER);
+        await s.waitForNoText("╭─ files");
+        await s.waitForPredicate(
+          () => s.vt.editorInputRowText().includes("open src/math.blood"),
+          "Enter accepted forced suggestion src/math.blood into editor row",
+        );
+        assert(mock.requests.length === 0, "Enter on force_mode popup must complete, not submit");
+        return "Tab force_mode Down/Up/BS/DEL/Escape/reopen+Down+Enter OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 24. Live SSE streaming reply rendering gated between chunks + usage footer update
+    await runScenario("streaming.sse_live_reply", async (env) => {
+      const s = await launchMito(bin, env);
+      let gateTimer: ReturnType<typeof setTimeout> | undefined;
+      let releaseChunk2!: () => void;
+      const chunk2Gate = new Promise<void>((res) => {
+        releaseChunk2 = res;
+      });
+      const release = () => {
+        if (gateTimer) {
+          clearTimeout(gateTimer);
+          gateTimer = undefined;
+        }
+        releaseChunk2();
+      };
+      let chunk2Released = false;
+      let chunk2Sent = false;
+      try {
+        mock.pushTurn({
+          chunks: ["STREAM_PART_1 ", "STREAM_PART_2 ", "STREAM_FINAL_TOKEN"],
+          beforeChunk: async (idx) => {
+            if (idx === 1) {
+              await Promise.race([
+                chunk2Gate,
+                new Promise<void>((res) => {
+                  gateTimer = setTimeout(res, 4000);
+                }),
+              ]);
+              chunk2Released = true;
+            }
+          },
+          onChunkSent: (idx) => {
+            if (idx === 1) chunk2Sent = true;
+          },
+        });
+        await s.write("say hi" + KEY.ENTER);
+        await s.waitForText("STREAM_PART_1");
+        assert(!chunk2Sent, "chunk 2 must not be sent before STREAM_PART_1 is painted on PTY screen");
+        assert(
+          !s.vt.screenText().includes("STREAM_PART_2"),
+          "STREAM_PART_2 must not be rendered before chunk 2 gate release",
+        );
+        release();
+        await s.waitForText("STREAM_PART_2");
+        await s.waitForText("STREAM_FINAL_TOKEN");
+        assert(chunk2Released && chunk2Sent, "chunk 2 was not released and sent after gate open");
+        await s.waitForText("↑55");
+        await s.waitForText("↓24");
+        return "gated live SSE chunk 1 painted before chunk 2 sent + usage stats OK";
+      } finally {
+        release();
+        await s.killAndClose();
+      }
+    });
+
+    // 25. Tool call display and exact role=tool + tool_call_id roundtrip
+    await runScenario("streaming.tool_call_display", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        mock.pushTurn({
+          toolCalls: [{ id: "tc_read_1", name: "read", args: { path: "README.md" } }],
+        });
+        mock.pushTurn({ text: "TOOL_DONE_OK" });
+        await s.write("read readme" + KEY.ENTER);
+        const req2 = await mock.waitForRequestCount(2, 8000);
+        const toolMsgs = req2.messages.filter((m) => m.role === "tool");
+        assert(
+          toolMsgs.length === 1,
+          `expected 1 role="tool" message in follow-up LLM request, got ${toolMsgs.length}: ${JSON.stringify(req2.messages)}`,
+        );
+        const toolMsg = toolMsgs[0];
+        assert(
+          toolMsg.tool_call_id === "tc_read_1",
+          `expected tool_call_id "tc_read_1", got ${JSON.stringify(toolMsg.tool_call_id)}`,
+        );
+        const toolContent = typeof toolMsg.content === "string" ? toolMsg.content : JSON.stringify(toolMsg.content);
+        assert(
+          toolContent.includes("Hello from readme!"),
+          `expected README.md content in tool response, got ${JSON.stringify(toolContent)}`,
+        );
+        await s.waitForText("TOOL_DONE_OK");
+        const screen = s.vt.screenText();
+        assert(screen.includes("README.md"), "expected README.md in tool display");
+        return "tool call card + exact role=tool/tool_call_id=tc_read_1 payload OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 26. Ctrl+C mid-stream abort cancels server stream, stabilizes chunksSent, next turn works
+    await runScenario("streaming.ctrl_c_abort_mid_stream", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        let aborted = false;
+        let chunksSent = 0;
+        mock.pushTurn({
+          chunks: ["PARTIAL_ABORT_TEST ", ...Array.from({ length: 20 }, (_, i) => `A${i} `)],
+          chunkDelayMs: 80,
+          holdOpen: true,
+          aborted: () => {
+            aborted = true;
+          },
+          onChunkSent: () => {
+            chunksSent++;
+          },
+        });
+        await s.write("hang please" + KEY.ENTER);
+        await s.waitForText("PARTIAL_ABORT_TEST");
+        await s.write(KEY.CTRL_C);
+        await s.waitForText("Operation aborted");
+        await s.waitForPredicate(() => aborted, "server-side abort after Ctrl+C", 2000);
+        const chunksAtAbort = chunksSent;
+        await sleep(200);
+        assert(aborted, "expected server-side aborted === true after Ctrl+C");
+        assert(
+          chunksSent === chunksAtAbort,
+          `chunksSent kept advancing after Ctrl+C abort: ${chunksAtAbort} -> ${chunksSent}`,
+        );
+        await s.waitForStable(120, 1500);
+        mock.pushTurn({ text: "AFTER_ABORT_OK" });
+        await s.write("recover" + KEY.ENTER);
+        await s.waitForText("AFTER_ABORT_OK");
+        return `Ctrl+C aborted server stream (chunksSent stable at ${chunksAtAbort}) + recovery OK`;
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 27. Escape mid-stream abort cancels server stream and stabilizes chunksSent
+    await runScenario("streaming.escape_abort_mid_stream", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        let aborted = false;
+        let chunksSent = 0;
+        mock.pushTurn({
+          chunks: ["ESC_PARTIAL ", ...Array.from({ length: 20 }, (_, i) => `E${i} `)],
+          chunkDelayMs: 80,
+          holdOpen: true,
+          aborted: () => {
+            aborted = true;
+          },
+          onChunkSent: () => {
+            chunksSent++;
+          },
+        });
+        await s.write("hang esc" + KEY.ENTER);
+        await s.waitForText("ESC_PARTIAL");
+        await s.write(KEY.ESC);
+        await s.waitForText("Operation aborted");
+        await s.waitForPredicate(() => aborted, "server-side abort after Escape", 2000);
+        const chunksAtAbort = chunksSent;
+        await sleep(200);
+        assert(aborted, "expected server-side aborted === true after Escape");
+        assert(
+          chunksSent === chunksAtAbort,
+          `chunksSent kept advancing after Escape abort: ${chunksAtAbort} -> ${chunksSent}`,
+        );
+        assert(s.exitCode === null, "Escape abort must keep session alive");
+        return `Escape aborted server stream (chunksSent stable at ${chunksAtAbort}) OK`;
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 28. /help and /hotkeys notices
+    await runScenario("overlay.help_and_hotkeys", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/help" + KEY.ENTER);
+        await s.waitForText("/model");
+        await s.waitForText("/thinking");
+        await s.write("/hotkeys" + KEY.ENTER);
+        await s.waitForText("ctrl+c");
+        await s.waitForText("shift+tab");
+        assert(mock.requests.length === 0, "/help and /hotkeys must not call LLM");
+        return "/help + /hotkeys rendered locally";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 29. /model interactive selector switches active model & subsequent LLM request
+    await runScenario("overlay.model_selector_switch", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/model" + KEY.ENTER);
+        await s.waitForText("mock-model");
+        await s.waitForText("mock-fast");
+        await s.write(KEY.DOWN + KEY.ENTER);
+        await s.waitForText("local/mock-fast");
+        mock.pushTurn({ text: "FAST_OK" });
+        await s.write("ping" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.model === "mock-fast", `expected model mock-fast, got ${JSON.stringify(req.model)}`);
+        await s.waitForText("FAST_OK");
+        return "/model overlay switched live model to mock-fast";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 30. /thinking selector + Shift+Tab cycle verified on wire reasoning_effort
+    await runScenario("overlay.thinking_selector_and_shift_tab", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/thinking" + KEY.ENTER);
+        await s.waitForText("Thinking Level");
+        // Select "low" (off -> minimal -> low) via Down, Down, Enter.
+        await s.write(KEY.DOWN + KEY.DOWN + KEY.ENTER);
+        await s.waitForText("local/mock-model · low");
+
+        mock.pushTurn({ text: "THINK_BEFORE" });
+        await s.write("turn before" + KEY.ENTER);
+        const req1 = await mock.waitForRequestCount(1);
+        await s.waitForText("THINK_BEFORE");
+        // Wait for Turn 1 to return to Idle (usage footer updated) before Shift+Tab;
+        // tui_driver.blood currently drops .ToggleThinking while streaming while view.blood
+        // already updates sess.state.thinking in the footer.
+        await s.waitForText("↑55");
+        const eff1 = req1.body.reasoning_effort;
+        assert(
+          eff1 === "low",
+          `expected /thinking selection to send reasoning_effort="low", got ${JSON.stringify(eff1)}`,
+        );
+
+        await s.write(KEY.SHIFT_TAB);
+        await s.waitForText("local/mock-model · medium");
+
+        mock.pushTurn({ text: "THINK_AFTER" });
+        await s.write("turn after" + KEY.ENTER);
+        const req2 = await mock.waitForRequestCount(2);
+        await s.waitForText("THINK_AFTER");
+        await s.waitForText("↑110");
+        const eff2 = req2.body.reasoning_effort;
+        assert(
+          eff2 === "medium",
+          `expected Shift+Tab to send reasoning_effort="medium", got ${JSON.stringify(eff2)}`,
+        );
+        return `/thinking selector + Shift+Tab verified on wire reasoning_effort (${eff1} -> ${eff2})`;
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 31. /settings modal opens, filters cleanly with gap between long label & value, Escape closes
+    await runScenario("overlay.settings_open_and_close", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/settings" + KEY.ENTER);
+        await s.waitForText("Settings");
+        await s.write("wheel");
+        await s.waitForText("Fullscreen wheel scrolling  3");
+        assert(
+          !s.vt.screenText().includes("Fullscreen wheel scrolling3"),
+          `Settings label/value overlap detected:\n${s.vt.screenText()}`,
+        );
+        await s.write(KEY.ESC);
+        await sleep(80);
+        await s.waitForNoText("Type to filter · Enter to change/open");
+        await s.write("/help" + KEY.ENTER);
+        await s.waitForText("/settings");
+        return "/settings overlay filter, column gap, Escape close OK";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 32. Ctrl+P cycles between available models
+    await runScenario("overlay.ctrl_p_model_cycle", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write(KEY.CTRL_P);
+        await s.waitForText("local/mock-fast");
+        await s.write(KEY.CTRL_P);
+        await s.waitForText("local/mock-model");
+        return "Ctrl+P cycled mock-model <-> mock-fast";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 33. Terminal resize (SIGWINCH / TIOCSWINSZ) triggers genuine repaint, preserves anchor, zero overflow
+    await runScenario("resize.sigwinch_preserves_anchor_and_bounds", async (env) => {
+      const s = await launchMito(bin, env, 96, 26);
+      try {
+        const longReply = Array.from(
+          { length: 28 },
+          (_, i) => `ANCHOR_ROW_${String(i + 1).padStart(2, "0")}: The quick brown fox jumps over the lazy dog.`,
+        ).join("\n");
+        mock.pushTurn({ text: longReply });
+        await s.write("generate" + KEY.ENTER);
+        await s.waitForText("ANCHOR_ROW_28");
+
+        // Scroll up so auto_follow is false and an upper row is anchored.
+        await s.write(KEY.PGUP + KEY.PGUP);
+        await s.waitForText("↑ 12 lines");
+        const beforeResizeLines = s.vt.lines().map((l) => l.trim()).filter((l) => l.includes("ANCHOR_ROW_"));
+        assert(beforeResizeLines.length > 0, "expected ANCHOR_ROW_ visible after PageUp");
+        const topAnchorToken = beforeResizeLines[0].match(/ANCHOR_ROW_\d+/)?.[0] ?? "";
+        assert(topAnchorToken !== "", `could not capture anchor token from ${beforeResizeLines[0]}`);
+        await s.waitForStable(100, 800);
+
+        // Shrink terminal width & height via real TIOCSWINSZ + SIGWINCH.
+        // VirtualTerminal.resize() clears the grid, so anchor & prompt frame
+        // can only reappear via a genuine post-SIGWINCH repaint.
+        await s.resize(58, 22);
+        await s.waitForPredicate(
+          () =>
+            s.vt.postResizeFrames > 0 &&
+            s.vt.screenText().includes(topAnchorToken) &&
+            s.vt.lines().some((l) => l.trimStart().startsWith(">")),
+          `post-SIGWINCH repaint with ${topAnchorToken} and prompt frame at 58x22`,
+          4000,
+        );
+        await s.waitForStable(150, 1500);
+        const shrinkFrames = s.vt.postResizeFrames;
+        assert(shrinkFrames > 0, `expected postResizeFrames > 0 after shrink resize, got ${shrinkFrames}`);
+        assert(s.vt.postResizeBytes > 0, `expected postResizeBytes > 0 after shrink resize, got ${s.vt.postResizeBytes}`);
+        assert(s.vt.overflowCount === 0, `column auto-wrap overflow detected after shrink resize: ${s.vt.overflowCount}`);
+        assert(s.vt.maxTrimmedLineWidth() <= 58, `overflow after shrink resize: ${s.vt.maxTrimmedLineWidth()} > 58`);
+        assert(
+          s.vt.screenText().includes(topAnchorToken),
+          `lost anchored item ${topAnchorToken} after resize 96x26 -> 58x22.\n${s.vt.screenText()}`,
+        );
+
+        // Grow back wider and verify genuine repaint + continued interactivity.
+        await s.resize(110, 32);
+        await s.waitForPredicate(
+          () =>
+            s.vt.postResizeFrames > 0 &&
+            s.vt.screenText().includes(topAnchorToken) &&
+            s.vt.lines().some((l) => l.trimStart().startsWith(">")),
+          `post-SIGWINCH repaint with ${topAnchorToken} and prompt frame at 110x32`,
+          4000,
+        );
+        await s.waitForStable(150, 1500);
+        const growFrames = s.vt.postResizeFrames;
+        assert(growFrames > 0, `expected postResizeFrames > 0 after grow resize, got ${growFrames}`);
+        assert(s.vt.overflowCount === 0, `column auto-wrap overflow detected after grow resize: ${s.vt.overflowCount}`);
+        assert(s.vt.maxTrimmedLineWidth() <= 110, `overflow after grow resize: ${s.vt.maxTrimmedLineWidth()} > 110`);
+        mock.pushTurn({ text: "POST_RESIZE_OK" });
+        await s.write("after resize" + KEY.ENTER);
+        await s.waitForText("POST_RESIZE_OK");
+        assert(s.vt.overflowCount === 0, `column auto-wrap overflow detected post-reply: ${s.vt.overflowCount}`);
+        return `resize 96x26->58x22(${shrinkFrames}f)->110x32(${growFrames}f) kept ${topAnchorToken}, overflowCount=0`;
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 34. CJK & emoji wide-character width/wrapping without overflowing narrow columns
+    await runScenario("unicode.cjk_emoji_width_no_overflow", async (env) => {
+      const s = await launchMito(bin, env, 52, 24);
+      try {
+        const msg = "你好世界日本語テスト 🚀🔥✨ end";
+        const reply = "REPLY_UTF8: こんにちは世界 🎉🎊 全角文字の幅テストが正常に折り返されること！";
+        mock.pushTurn({ text: reply });
+        await s.write(msg);
+        await s.waitForText("你好世界");
+        assert(s.vt.overflowCount === 0, `composer column overflow with CJK/emoji: overflowCount=${s.vt.overflowCount}`);
+        assert(s.vt.maxTrimmedLineWidth() <= 52, `composer overflow with CJK/emoji: ${s.vt.maxTrimmedLineWidth()} > 52`);
+        await s.write(KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.userText === msg, `UTF-8 corrupted: got ${JSON.stringify(req.userText)}`);
+        await s.waitForText("REPLY_UTF8");
+        await s.waitForText("折り返される");
+        assert(s.vt.overflowCount === 0, `transcript column overflow with CJK/emoji: overflowCount=${s.vt.overflowCount}`);
+        assert(s.vt.maxTrimmedLineWidth() <= 52, `transcript overflow with CJK/emoji: ${s.vt.maxTrimmedLineWidth()} > 52`);
+        return "CJK + emoji exact UTF-8 roundtrip, overflowCount=0 at 52 cols";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    // 35. Unknown slash command executes locally and NEVER calls LLM
+    await runScenario("slash.unknown_never_sent_to_llm", async (env) => {
+      const s = await launchMito(bin, env);
+      try {
+        await s.write("/nonexistent_cmd_xyz" + KEY.ENTER);
+        await s.waitForText("Unknown command");
+        await sleep(150);
+        assert(mock.requests.length === 0, "unknown slash command must never reach LLM");
+        return "unknown slash command stayed local";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+  } finally {
+    mock.stop();
+  }
+
+  if (filter && results.length === 0) {
+    console.error(`[e2e-mito-tui] filter ${JSON.stringify(filter)} matched 0 scenarios`);
+    process.exit(1);
+  }
+  const passed = results.filter((r) => r.status === "passed").length;
+  const failed = results.filter((r) => r.status === "failed").length;
+  console.log(`\n[e2e-mito-tui] ${passed} passed, ${failed} failed (${results.length} total)`);
+  if (failed > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
