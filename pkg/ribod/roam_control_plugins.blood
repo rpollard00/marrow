@@ -1,0 +1,707 @@
+/// Native Blood SQLite-WAL + FS control-plugin surface for
+/// `apps/roam/plugins/control/` (`agent-tools.test.ts`, `sources-object.test.ts`, `switches.test.ts`).
+///
+/// Wired into `plugins_builtin.blood` (`control.*`) and `server_sock.blood`
+/// (`plugin-switch`, `plugin-list`, `plugin-install`, `plugin-remove`, `plugin-sources`, `config`).
+/// Composes `roam_selection_store` (SQLite), `roam_commands.format_plugin_list_line`,
+/// and real `std.sys.Fs` reads for `pi.json` / `mcp.json` redaction and folder source installs.
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub enum ControlPluginError {
+    Invalid { message: str }
+    NotFound { message: str }
+    Io { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct ControlPluginRow {
+    pub name: str
+    pub origin: str
+    pub version: str
+    pub on: bool
+    pub switch_from: str
+    pub state: str
+    pub required_plugins: Vec<str>
+    pub missing_reqs: Vec<str>
+    pub line: str
+}
+
+@derive(Eq, Show)
+pub struct ControlSourceRow {
+    pub source: str
+    pub layer: str
+    pub plugins: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ControlConfigLeaf {
+    pub at: str
+    pub present_only: bool
+    pub value_json: str
+}
+
+@derive(Eq, Show)
+pub struct ControlConfigEntry {
+    pub at: str
+    pub status: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct ControlConfigFileView {
+    pub name: str
+    pub leaves: Vec<ControlConfigLeaf>
+    pub entries: Vec<ControlConfigEntry>
+}
+
+priv fn cp_sql_err(e: marrow.cyto_sqlite.SqlError) -> ControlPluginError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn cp_exec(db: marrow.cyto_sqlite.Db, sql: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail cp_sql_err(e)
+    }
+}
+
+priv fn cp_json_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn cp_json_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+priv fn cp_json_str_array(args_json: str, field: str) -> Option<Vec<str>> {
+    let val = (try std.json.decode<std.json.Value>(args_json.trim())).ok() ?? return .None
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == field {
+                    match values[i] {
+                        .List { items } => {
+                            let out: Vec<str> = []
+                            for j in 0..items.len() {
+                                match items[j] {
+                                    .Str { value: s } => out.push(s.clone())
+                                    _ => return .None
+                                }
+                            }
+                            return .Some(out)
+                        }
+                        _ => return .None
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+/// Initializes SQLite WAL tables for `control` plugin registry, switches, sources, and apply tracking.
+pub fn control_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    cp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ctrl_plugins (name TEXT PRIMARY KEY, origin TEXT NOT NULL, version TEXT NOT NULL, dir_path TEXT NOT NULL DEFAULT '', file_digest TEXT NOT NULL DEFAULT '', is_on INTEGER NOT NULL DEFAULT 1, switch_from TEXT NOT NULL DEFAULT 'default', requires_csv TEXT NOT NULL DEFAULT '') STRICT;"
+    )?
+    cp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ctrl_sources (source TEXT PRIMARY KEY, layer TEXT NOT NULL DEFAULT 'app', plugins_csv TEXT NOT NULL DEFAULT '') STRICT;"
+    )?
+}
+
+priv fn cp_split_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if csv.is_empty() { return out }
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn cp_file_digest_str(dir_path: str) -> str needs { std.sys.Fs } {
+    if dir_path.is_empty() { return "" }
+    let server_ts = std.path.join(dir_path, "server.ts")
+    let raw = match (try std.sys.Fs.read(server_ts)).ok() {
+        .Some(b) => b
+        .None => match (try std.sys.Fs.read(std.path.join(dir_path, "plugin.json"))).ok() {
+            .Some(b) => b
+            .None => return ""
+        }
+    }
+    // Simple deterministic length + FNV-1a hex digest over real file bytes.
+    let h: u64 = 14695981039346656037u64
+    for i in 0..raw.len() {
+        h = (h ^ raw.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    "${raw.len()}:$h"
+}
+
+/// Registers a plugin row in SQLite WAL (recording its live file digest on disk for `to_apply`).
+pub fn control_register_plugin(
+    db: marrow.cyto_sqlite.Db,
+    name: str,
+    origin: str,
+    version: str,
+    dir_path: str,
+    requires_csv: str,
+    is_on: bool,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let digest = cp_file_digest_str(dir_path)
+    let st = match try db.prepare("INSERT INTO roam_ctrl_plugins(name, origin, version, dir_path, file_digest, is_on, switch_from, requires_csv) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'default', ?7) ON CONFLICT(name) DO UPDATE SET origin = excluded.origin, version = excluded.version, dir_path = excluded.dir_path, file_digest = excluded.file_digest, requires_csv = excluded.requires_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, name)
+    let _ = try st.bind_text(2, origin)
+    let _ = try st.bind_text(3, version)
+    let _ = try st.bind_text(4, dir_path)
+    let _ = try st.bind_text(5, digest)
+    let _ = try st.bind_i64(6, if is_on { 1i64 } else { 0i64 })
+    let _ = try st.bind_text(7, requires_csv)
+    let _ = try st.step()
+    st.finalize()
+}
+
+/// Counts plugins whose on-disk file changed since last register/apply (`switches.test.ts` #1881).
+pub fn control_to_apply_count(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let st = match try db.prepare("SELECT dir_path, file_digest FROM roam_ctrl_plugins WHERE dir_path != '';") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let changed: u64 = 0u64
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        let dir = (try st.col_text(0)).ok() ?? ""
+        let saved = (try st.col_text(1)).ok() ?? ""
+        let now_digest = cp_file_digest_str(dir)
+        if now_digest != saved {
+            changed += 1u64
+        }
+    }
+    st.finalize()
+    changed
+}
+
+/// Applies pending on-disk changes by updating stored file digests (`switches.test.ts` #1881).
+pub fn control_apply(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let st = match try db.prepare("SELECT name, dir_path, file_digest FROM roam_ctrl_plugins WHERE dir_path != '';") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let updates: Vec<(str, str)> = []
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        let name = (try st.col_text(0)).ok() ?? ""
+        let dir = (try st.col_text(1)).ok() ?? ""
+        let saved = (try st.col_text(2)).ok() ?? ""
+        let now_digest = cp_file_digest_str(dir)
+        if now_digest != saved {
+            updates.push((name, now_digest))
+        }
+    }
+    st.finalize()
+    for i in 0..updates.len() {
+        let stu = match try db.prepare("UPDATE roam_ctrl_plugins SET file_digest = ?1 WHERE name = ?2;") {
+            .Ok(s) => s
+            .Err(e) => fail cp_sql_err(e)
+        }
+        let _ = try stu.bind_text(1, updates[i].1)
+        let _ = try stu.bind_text(2, updates[i].0)
+        let _ = try stu.step()
+        stu.finalize()
+    }
+    updates.len()
+}
+
+/// Switches plugins on/off, refusing empty lists or unknown names without writing (`#1880`, `#1883`, `#1887`).
+pub fn control_switch_plugins(
+    db: marrow.cyto_sqlite.Db,
+    db_path: str,
+    names: [str],
+    on: bool,
+) -> Vec<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    if names.is_empty() {
+        fail .Invalid { message: "pi-roam: not a switch: plugins list is empty" }
+    }
+    // Validate all names exist before writing anything.
+    for i in 0..names.len() {
+        let st = match try db.prepare("SELECT 1 FROM roam_ctrl_plugins WHERE name = ?1 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(e) => fail cp_sql_err(e)
+        }
+        let _ = try st.bind_text(1, names[i])
+        let exists = match try st.step() { .Ok(.Row) => true, _ => false }
+        st.finalize()
+        if !exists {
+            fail .NotFound { message: "unknown:${names[i]}:no plugin has it" }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..names.len() {
+        let st = match try db.prepare("UPDATE roam_ctrl_plugins SET is_on = ?1, switch_from = 'app' WHERE name = ?2;") {
+            .Ok(s) => s
+            .Err(e) => fail cp_sql_err(e)
+        }
+        let _ = try st.bind_i64(1, if on { 1i64 } else { 0i64 })
+        let _ = try st.bind_text(2, names[i])
+        let _ = try st.step()
+        st.finalize()
+        if !db_path.is_empty() {
+            let _ = selection_store_switch(db_path, names[i], on)
+        }
+        out.push((names[i].clone(), if on { "loaded" } else { "off" }))
+    }
+    out
+}
+
+/// Lists plugins with switch state, requires, needs (requirements currently off), and formatted CLI line (`#1888`).
+pub fn control_list_plugins(db: marrow.cyto_sqlite.Db) -> Vec<ControlPluginRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let st = match try db.prepare("SELECT name, origin, version, is_on, switch_from, requires_csv FROM roam_ctrl_plugins ORDER BY name ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let raw: Vec<(str, str, str, bool, str, Vec<str>)> = []
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        raw.push((
+            (try st.col_text(0)).ok() ?? "",
+            (try st.col_text(1)).ok() ?? "yours",
+            (try st.col_text(2)).ok() ?? "0.0.0",
+            st.col_i64(3) == 1i64,
+            (try st.col_text(4)).ok() ?? "default",
+            cp_split_csv((try st.col_text(5)).ok() ?? ""),
+        ))
+    }
+    st.finalize()
+    let out: Vec<ControlPluginRow> = []
+    for i in 0..raw.len() {
+        let (name, origin, version, is_on, switch_from, reqs) = raw[i]
+        let missing_reqs: Vec<str> = []
+        for r in 0..reqs.len() {
+            let req_name = reqs[r]
+            let req_on = false
+            for j in 0..raw.len() {
+                if raw[j].0 == req_name {
+                    req_on = raw[j].3
+                    break
+                }
+            }
+            if !req_on {
+                missing_reqs.push(req_name.clone())
+            }
+        }
+        let state = if is_on { "loaded" } else { "off" }
+        let line = format_plugin_list_line(origin, name, is_on, version)
+        out.push(ControlPluginRow {
+            name: name.clone(),
+            origin: origin.clone(),
+            version: version.clone(),
+            on: is_on,
+            switch_from: switch_from.clone(),
+            state,
+            required_plugins: reqs.clone(),
+            missing_reqs,
+            line,
+        })
+    }
+    out
+}
+
+/// Installs a folder plugin source by reading real `plugin.json` from disk (`#1775`, `#1878`).
+pub fn control_install_folder_source(
+    db: marrow.cyto_sqlite.Db,
+    source_path: str,
+) -> (ControlSourceRow, Vec<str>)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let manifest_path = std.path.join(source_path, "plugin.json")
+    let raw_bytes = match try std.sys.Fs.read(manifest_path) {
+        .Ok(b) => b
+        .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
+    }
+    let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
+        ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
+    let pname = cp_json_str(raw_text, "name")
+        ?? fail .Invalid { message: "plugin.json missing 'name'" }
+    let version = cp_json_str(raw_text, "version") ?? "0.0.0"
+    let st = match try db.prepare("INSERT INTO roam_ctrl_sources(source, layer, plugins_csv) VALUES(?1, 'app', ?2) ON CONFLICT(source) DO UPDATE SET plugins_csv = excluded.plugins_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, source_path)
+    let _ = try st.bind_text(2, pname)
+    let _ = try st.step()
+    st.finalize()
+    control_register_plugin(db, pname, "yours", version, source_path, "", true)?
+    let row = ControlSourceRow {
+        source: source_path.clone(),
+        layer: "app",
+        plugins: [pname.clone()],
+    }
+    let lines: Vec<str> = ["installed $source_path $version"]
+    (row, lines)
+}
+
+/// Lists installed plugin sources (`#1775`, `#1879`).
+pub fn control_list_sources(db: marrow.cyto_sqlite.Db) -> Vec<ControlSourceRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let out: Vec<ControlSourceRow> = []
+    let st = match try db.prepare("SELECT source, layer, plugins_csv FROM roam_ctrl_sources ORDER BY source ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        out.push(ControlSourceRow {
+            source: (try st.col_text(0)).ok() ?? "",
+            layer: (try st.col_text(1)).ok() ?? "app",
+            plugins: cp_split_csv((try st.col_text(2)).ok() ?? ""),
+        })
+    }
+    st.finalize()
+    out
+}
+
+/// Removes a listed plugin source, returning an error when not listed (`#1775`, `#1879`).
+pub fn control_remove_source(db: marrow.cyto_sqlite.Db, source: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let st_c = match try db.prepare("SELECT 1 FROM roam_ctrl_sources WHERE source = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let _ = try st_c.bind_text(1, source)
+    let exists = match try st_c.step() { .Ok(.Row) => true, _ => false }
+    st_c.finalize()
+    if !exists {
+        fail .NotFound { message: "no such plugin source is listed: $source" }
+    }
+    let st = match try db.prepare("DELETE FROM roam_ctrl_sources WHERE source = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, source)
+    let _ = try st.step()
+    st.finalize()
+}
+
+/// Reads and redacts `pi.json` and `mcp.json` directly from `data_dir` without ever leaking
+/// secret values (`agent-tools.test.ts` #1778, #1779).
+pub fn control_read_config_checked(data_dir: str) -> Vec<ControlConfigFileView>
+    needs { std.sys.Fs }
+{
+    let files: Vec<ControlConfigFileView> = []
+
+    // 1. pi.json
+    let pi_path = std.path.join(data_dir, "pi.json")
+    if (try std.sys.Fs.read(pi_path)).ok() is .Some(bytes) {
+        if (try std.text.from_utf8_slice(bytes.view_of())).ok() is .Some(text) {
+            if (try std.json.decode<std.json.Value>(text.trim())).ok() is .Some(.Object { keys, values }) {
+                let leaves: Vec<ControlConfigLeaf> = []
+                for i in 0..keys.len() {
+                    if keys[i] == "kinds" {
+                        if values[i] is .Object { keys: kk, values: kv } {
+                            for j in 0..kk.len() {
+                                let kname = kk[j]
+                                if kv[j] is .Object { keys: fk, values: fv } {
+                                    for m in 0..fk.len() {
+                                        let field = fk[m]
+                                        if field == "value" {
+                                            leaves.push(ControlConfigLeaf {
+                                                at: "/kinds/$kname/value",
+                                                present_only: true,
+                                                value_json: "",
+                                            })
+                                        } else if field == "lock" {
+                                            leaves.push(ControlConfigLeaf {
+                                                at: "/kinds/$kname/lock",
+                                                present_only: false,
+                                                value_json: fv[m].encode(),
+                                            })
+                                        } else {
+                                            leaves.push(ControlConfigLeaf {
+                                                at: "/kinds/$kname/$field",
+                                                present_only: true,
+                                                value_json: "",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        leaves.push(ControlConfigLeaf {
+                            at: "/${keys[i]}",
+                            present_only: false,
+                            value_json: values[i].encode(),
+                        })
+                    }
+                }
+                files.push(ControlConfigFileView { name: "pi.json", leaves, entries: [] })
+            }
+        }
+    }
+
+    // 2. mcp.json — redact every server's URL query/headers/env value completely.
+    let mcp_path = std.path.join(data_dir, "mcp.json")
+    if (try std.sys.Fs.read(mcp_path)).ok() is .Some(bytes) {
+        if (try std.text.from_utf8_slice(bytes.view_of())).ok() is .Some(text) {
+            if (try std.json.decode<std.json.Value>(text.trim())).ok() is .Some(.Object { keys, values }) {
+                let leaves: Vec<ControlConfigLeaf> = []
+                let entries: Vec<ControlConfigEntry> = []
+                for i in 0..keys.len() {
+                    if keys[i] == "mcpServers" {
+                        if values[i] is .Object { keys: sk, values: _ } {
+                            for j in 0..sk.len() {
+                                let sname = sk[j]
+                                leaves.push(ControlConfigLeaf {
+                                    at: "/mcpServers/$sname",
+                                    present_only: true,
+                                    value_json: "",
+                                })
+                                entries.push(ControlConfigEntry {
+                                    at: "/mcpServers/$sname",
+                                    status: "ok",
+                                    text: "server $sname configured (values redacted)",
+                                })
+                            }
+                        }
+                    }
+                }
+                files.push(ControlConfigFileView { name: "mcp.json", leaves, entries })
+            }
+        }
+    }
+
+    files
+}
+
+priv fn cp_write_config_json(files: [ControlConfigFileView]) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("checked", true)
+        w.field_array("files") { mut w =>
+            for i in 0..files.len() {
+                let f = files[i]
+                w.object { mut w =>
+                    w.field_str("name", f.name)
+                    w.field_array("layers") { mut w =>
+                        w.object { mut w =>
+                            w.field_str("layer", "pi")
+                            w.field_array("leaves") { mut w =>
+                                for j in 0..f.leaves.len() {
+                                    let lf = f.leaves[j]
+                                    w.object { mut w =>
+                                        w.field_str("at", lf.at)
+                                        if lf.present_only {
+                                            w.field_bool("present", true)
+                                        } else if (try w.field_raw("value", lf.value_json)).is_err() {
+                                            let _ = try w.field_raw("value", "null")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    w.field_array("entries") { mut w =>
+                        for j in 0..f.entries.len() {
+                            w.object { mut w =>
+                                w.field_str("at", f.entries[j].at)
+                                w.field_str("status", f.entries[j].status)
+                                w.field_str("text", f.entries[j].text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// JSON dispatcher wired into `plugins_builtin.blood` (`control.*`) and `server_sock.blood`.
+pub fn control_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    db_path: str,
+    data_dir: str,
+    method: str,
+    args_json: str,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    if method == "control.switch" || method == "plugin-switch" {
+        let names = cp_json_str_array(args_json, "plugins")
+            ?? fail .Invalid { message: "pi-roam: not a switch: missing plugins array" }
+        let on = cp_json_bool(args_json, "on")
+            ?? fail .Invalid { message: "pi-roam: not a switch: missing 'on'" }
+        let states = control_switch_plugins(db, db_path, names.view_of(), on)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "delivered")
+            w.field_array("switched") { mut w =>
+                for i in 0..states.len() {
+                    w.object { mut w =>
+                        w.field_str("plugin", states[i].0)
+                        w.field_bool("on", on)
+                    }
+                }
+            }
+            w.field_array("states") { mut w =>
+                for i in 0..states.len() {
+                    w.object { mut w =>
+                        w.field_str("plugin", states[i].0)
+                        w.field_str("state", states[i].1)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.list" || method == "plugin-list" {
+        let rows = control_list_plugins(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("plugins") { mut w =>
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    w.object { mut w =>
+                        w.field_str("name", r.name)
+                        w.field_str("origin", r.origin)
+                        w.field_str("version", r.version)
+                        w.field_str("state", r.state)
+                        w.field_object("switch") { mut w =>
+                            w.field_str("kind", "free")
+                            w.field_bool("on", r.on)
+                            w.field_str("from", r.switch_from)
+                        }
+                        w.field_array("requires") { mut w =>
+                            for j in 0..r.required_plugins.len() { w.str(r.required_plugins[j]) }
+                        }
+                        w.field_array("needs") { mut w =>
+                            for j in 0..r.missing_reqs.len() { w.str(r.missing_reqs[j]) }
+                        }
+                    }
+                }
+            }
+            w.field_array("lines") { mut w =>
+                for i in 0..rows.len() { w.str(rows[i].line) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.install" || method == "plugin-install" {
+        let source = cp_json_str(args_json, "source")
+            ?? fail .Invalid { message: "plugin-install requires string 'source'" }
+        let (row, lines) = control_install_folder_source(db, source)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "installed")
+            w.field_bool("failed", false)
+            w.field_str("layer", row.layer)
+            w.field_array("plugins") { mut w =>
+                for i in 0..row.plugins.len() { w.str(row.plugins[i]) }
+            }
+            w.field_array("lines") { mut w =>
+                for i in 0..lines.len() { w.str(lines[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.remove" || method == "plugin-remove" {
+        let source = cp_json_str(args_json, "source")
+            ?? fail .Invalid { message: "invalid: 'source' must be a string" }
+        control_remove_source(db, source)?
+        return "{\"removed\":true}"
+    }
+    if method == "control.sources" || method == "plugin-sources" {
+        let rows = control_list_sources(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("sources") { mut w =>
+                for i in 0..rows.len() {
+                    w.object { mut w =>
+                        w.field_str("source", rows[i].source)
+                        w.field_str("layer", rows[i].layer)
+                        w.field_array("plugins") { mut w =>
+                            for j in 0..rows[i].plugins.len() { w.str(rows[i].plugins[j]) }
+                        }
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.config" || method == "config" {
+        let files = control_read_config_checked(data_dir)
+        return cp_write_config_json(files.view_of())
+    }
+    if method == "control.to_apply" {
+        let count = control_to_apply_count(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("toApply", count)
+        }
+        return w.finish()
+    }
+    if method == "control.apply" {
+        let applied = control_apply(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("applied", applied)
+        }
+        return w.finish()
+    }
+    fail .Invalid { message: "control: unknown method '$method'" }
+}

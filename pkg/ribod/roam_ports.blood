@@ -1,0 +1,882 @@
+/// Native Blood SQLite-WAL + `roam_things` RBAC service for
+/// `apps/roam/plugins/ports/` (`server.ts`, `worker.ts`, `messages.ts`).
+///
+/// Wired into `plugins_builtin.blood` as the built-in `"ports"` plugin (`ports.*`).
+/// Persists forwarded ports, carrier support per machine kind, per-tool switches,
+/// and restart-safe idempotency keys in `marrow.cyto_sqlite` WAL tables.
+namespace marrow.ribod
+pub const PORTS_TOOL_PREFIX: str = "pi__ports__forwards__"
+
+@derive(Eq, Show)
+pub enum PortsError {
+    OwnerOnly { message: str }
+    Forbidden { message: str }
+    NoCarrier { message: str }
+    Unavailable { message: str }
+    Invalid { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct PortForwardRow {
+    pub forward_id: str
+    pub machine_id: str
+    pub machine_slug: str
+    pub port: u64
+    pub name: str
+    pub url: str
+    pub is_public: bool
+    pub opened_by: str
+    pub session_id: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show)
+pub struct PortsSwitchRow {
+    pub thing_id: str
+    pub disabled: Vec<str>
+}
+
+priv fn pt_sql_err(e: marrow.cyto_sqlite.SqlError) -> PortsError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn pt_exec(db: marrow.cyto_sqlite.Db, sql: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail pt_sql_err(e)
+    }
+}
+
+priv fn pt_json_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn pt_json_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn pt_json_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+/// Initializes SQLite WAL schema for the `ports` built-in plugin.
+pub fn ports_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    match try marrow.ribo_things.init_archive_store(db) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+    pt_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ports_carriers (kind_name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, domain TEXT NOT NULL DEFAULT 'example') STRICT;"
+    )?
+    pt_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ports_forwards (forward_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, machine_slug TEXT NOT NULL, port INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', url TEXT NOT NULL, is_public INTEGER NOT NULL DEFAULT 0, opened_by TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL) STRICT;"
+    )?
+    pt_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ports_switches (thing_id TEXT PRIMARY KEY, disabled_csv TEXT NOT NULL DEFAULT '') STRICT;"
+    )?
+    pt_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ports_idempotency (idem_key TEXT PRIMARY KEY, forward_id TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;"
+    )?
+}
+
+/// Message catalog matching `apps/roam/plugins/ports/messages.ts` (#3786).
+pub fn ports_messages_catalog(override_pairs: [(str, str)]) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("title", "Port forwards"),
+        ("open", "Forward port"),
+        ("close", "Close forward"),
+        ("makePublic", "Make public"),
+        ("makePrivate", "Make private"),
+        ("ownerOnly", "only an owner changes port forwards"),
+        ("noCarrier", "this machine can't forward ports"),
+        ("copyLink", "Copy link"),
+        ("empty", "No forwarded ports"),
+        ("setupNeeded", "Remote access setup needed"),
+    ]
+    for i in 0..override_pairs.len() {
+        let (k, v) = override_pairs[i]
+        let found = false
+        for j in 0..base.len() {
+            if base[j].0 == k {
+                base[j] = (k.clone(), v.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            base.push((k.clone(), v.clone()))
+        }
+    }
+    base
+}
+
+/// Registers whether a machine kind supports port forwarding (`#3797`, `#3813`).
+pub fn ports_set_carrier(
+    db: marrow.cyto_sqlite.Db,
+    kind_name: str,
+    enabled: bool,
+    domain: str,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    let st = match try db.prepare("INSERT INTO roam_ports_carriers(kind_name, enabled, domain) VALUES(?1, ?2, ?3) ON CONFLICT(kind_name) DO UPDATE SET enabled = excluded.enabled, domain = excluded.domain;") {
+        .Ok(s) => s
+        .Err(e) => fail pt_sql_err(e)
+    }
+    let _ = try st.bind_text(1, kind_name)
+    let _ = try st.bind_i64(2, if enabled { 1i64 } else { 0i64 })
+    let _ = try st.bind_text(3, if domain.is_empty() { "example" } else { domain })
+    let res = try st.step()
+    st.finalize()
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail pt_sql_err(e)
+    }
+}
+
+priv fn pt_machine_meta(db: marrow.cyto_sqlite.Db, machine_id: str) -> (str, str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT COALESCE(p.workspace_id, ''), t.kind_name, t.name FROM roam_arch_things t LEFT JOIN roam_arch_places p ON p.thing_id = t.thing_id AND p.archived_at = 0 WHERE t.thing_id = ?1 AND t.archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return ("", "", machine_id.clone())
+    }
+    let _ = try st.bind_text(1, machine_id)
+    let out = match try st.step() {
+        .Ok(.Row) => (
+            (try st.col_text(0)).ok() ?? "",
+            (try st.col_text(1)).ok() ?? "",
+            (try st.col_text(2)).ok() ?? machine_id.clone(),
+        )
+        _ => ("", "", machine_id.clone())
+    }
+    st.finalize()
+    out
+}
+
+priv fn pt_carrier_for_kind(db: marrow.cyto_sqlite.Db, kind_name: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT enabled, domain FROM roam_ports_carriers WHERE kind_name = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, kind_name)
+    let out: Option<str> = match try st.step() {
+        .Ok(.Row) => {
+            if st.col_i64(0) == 1i64 {
+                .Some((try st.col_text(1)).ok() ?? "example")
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+priv fn pt_slug(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if (lower >= 97u8 && lower <= 122u8) || (lower >= 48u8 && lower <= 57u8) {
+            out.push_byte(lower)
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    if out.ends_with("-") {
+        let trimmed = out[0u64..(out.len() - 1u64)].clone()
+        return if trimmed.is_empty() { "box" } else { trimmed }
+    }
+    if out.is_empty() { "box" } else { out }
+}
+
+priv fn pt_role_at(db: marrow.cyto_sqlite.Db, ws: str, thing_id: str, party_key: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st_t = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st_t.bind_text(1, thing_id)
+    let _ = try st_t.bind_text(2, party_key)
+    let tr: Option<str> = match try st_t.step() {
+        .Ok(.Row) => (try st_t.col_text(0)).ok()
+        _ => .None
+    }
+    st_t.finalize()
+    if tr is .Some(r) {
+        if !r.is_empty() { return .Some(r) }
+    }
+    let cur = ws.clone()
+    while !cur.is_empty() {
+        let st_w = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let _ = try st_w.bind_text(1, cur)
+        let _ = try st_w.bind_text(2, party_key)
+        let wr: Option<str> = match try st_w.step() {
+            .Ok(.Row) => (try st_w.col_text(0)).ok()
+            _ => .None
+        }
+        st_w.finalize()
+        if wr is .Some(r) {
+            if !r.is_empty() { return .Some(r) }
+        }
+        let st_p = match try db.prepare("SELECT parent_id FROM roam_arch_workspaces WHERE workspace_id = ?1 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let _ = try st_p.bind_text(1, cur)
+        let parent: str = match try st_p.step() {
+            .Ok(.Row) => (try st_p.col_text(0)).ok() ?? ""
+            _ => ""
+        }
+        st_p.finalize()
+        if parent == cur { break }
+        cur = parent
+    }
+    .None
+}
+
+priv fn pt_is_hidden(db: marrow.cyto_sqlite.Db, ws: str, thing_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT shown FROM roam_arch_switches WHERE workspace_id = ?1 AND item_key = ?2 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let _ = try st.bind_text(1, ws)
+    let _ = try st.bind_text(2, "thing:$thing_id")
+    let hidden = match try st.step() {
+        .Ok(.Row) => st.col_i64(0) == 0i64
+        _ => false
+    }
+    st.finalize()
+    hidden
+}
+
+priv fn pt_get_disabled(db: marrow.cyto_sqlite.Db, thing_id: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let out: Vec<str> = []
+    let st = match try db.prepare("SELECT disabled_csv FROM roam_ports_switches WHERE thing_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let csv = match try st.step() {
+        .Ok(.Row) => (try st.col_text(0)).ok() ?? ""
+        _ => ""
+    }
+    st.finalize()
+    if csv.is_empty() { return out }
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn pt_contains(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+/// Flips a per-tool switch (`list`, `open`, `close`, `manage`) for a ports thing (`#3809`, `#3810`).
+pub fn ports_set_switch(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    tool: str,
+    on: bool,
+) -> PortsSwitchRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    let cur = pt_get_disabled(db, thing_id)
+    let next: Vec<str> = []
+    for i in 0..cur.len() {
+        if cur[i] != tool {
+            next.push(cur[i].clone())
+        }
+    }
+    if !on {
+        next.push(tool.clone())
+    }
+    let csv = std.text.join(next, ",")
+    let st = match try db.prepare("INSERT INTO roam_ports_switches(thing_id, disabled_csv) VALUES(?1, ?2) ON CONFLICT(thing_id) DO UPDATE SET disabled_csv = excluded.disabled_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail pt_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let _ = try st.bind_text(2, csv)
+    let _ = try st.step()
+    st.finalize()
+    PortsSwitchRow { thing_id: thing_id.clone(), disabled: next }
+}
+
+priv fn pt_get_forward_by_id(db: marrow.cyto_sqlite.Db, forward_id: str) -> Option<PortForwardRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT forward_id, machine_id, machine_slug, port, name, url, is_public, opened_by, session_id, created_at FROM roam_ports_forwards WHERE forward_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, forward_id)
+    let row: Option<PortForwardRow> = match try st.step() {
+        .Ok(.Row) => {
+            .Some(PortForwardRow {
+                forward_id: (try st.col_text(0)).ok() ?? "",
+                machine_id: (try st.col_text(1)).ok() ?? "",
+                machine_slug: (try st.col_text(2)).ok() ?? "",
+                port: st.col_i64(3).to_u64(),
+                name: (try st.col_text(4)).ok() ?? "",
+                url: (try st.col_text(5)).ok() ?? "",
+                is_public: st.col_i64(6) == 1i64,
+                opened_by: (try st.col_text(7)).ok() ?? "",
+                session_id: (try st.col_text(8)).ok() ?? "",
+                created_at: st.col_i64(9),
+            })
+        }
+        _ => .None
+    }
+    st.finalize()
+    row
+}
+
+priv fn pt_list_machine_forwards(db: marrow.cyto_sqlite.Db, machine_id: str) -> Vec<PortForwardRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let out: Vec<PortForwardRow> = []
+    let st = match try db.prepare("SELECT forward_id, machine_id, machine_slug, port, name, url, is_public, opened_by, session_id, created_at FROM roam_ports_forwards WHERE machine_id = ?1 ORDER BY created_at ASC, forward_id ASC;") {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let _ = try st.bind_text(1, machine_id)
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        out.push(PortForwardRow {
+            forward_id: (try st.col_text(0)).ok() ?? "",
+            machine_id: (try st.col_text(1)).ok() ?? "",
+            machine_slug: (try st.col_text(2)).ok() ?? "",
+            port: st.col_i64(3).to_u64(),
+            name: (try st.col_text(4)).ok() ?? "",
+            url: (try st.col_text(5)).ok() ?? "",
+            is_public: st.col_i64(6) == 1i64,
+            opened_by: (try st.col_text(7)).ok() ?? "",
+            session_id: (try st.col_text(8)).ok() ?? "",
+            created_at: st.col_i64(9),
+        })
+    }
+    st.finalize()
+    out
+}
+
+priv fn pt_insert_forward(
+    db: marrow.cyto_sqlite.Db,
+    machine_id: str,
+    machine_slug: str,
+    domain: str,
+    port: u64,
+    name: str,
+    opened_by: str,
+    session_id: str,
+    idem_key: Option<str>,
+    now_ms: i64,
+) -> PortForwardRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    if idem_key is .Some(ik) {
+        if !ik.is_empty() {
+            let st_k = match try db.prepare("SELECT forward_id FROM roam_ports_idempotency WHERE idem_key = ?1 LIMIT 1;") {
+                .Ok(s) => s
+                .Err(e) => fail pt_sql_err(e)
+            }
+            let _ = try st_k.bind_text(1, ik)
+            let existing: Option<str> = match try st_k.step() {
+                .Ok(.Row) => (try st_k.col_text(0)).ok()
+                _ => .None
+            }
+            st_k.finalize()
+            if existing is .Some(fid) {
+                if pt_get_forward_by_id(db, fid) is .Some(r) {
+                    return r
+                }
+            }
+        }
+    }
+    let fid = "f-$port-$now_ms"
+    let url = "https://fwd--$machine_slug--$fid.$domain"
+    let st = match try db.prepare("INSERT INTO roam_ports_forwards(forward_id, machine_id, machine_slug, port, name, url, is_public, opened_by, session_id, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9);") {
+        .Ok(s) => s
+        .Err(e) => fail pt_sql_err(e)
+    }
+    let _ = try st.bind_text(1, fid)
+    let _ = try st.bind_text(2, machine_id)
+    let _ = try st.bind_text(3, machine_slug)
+    let _ = try st.bind_i64(4, port.to_i64())
+    let _ = try st.bind_text(5, name)
+    let _ = try st.bind_text(6, url)
+    let _ = try st.bind_text(7, opened_by)
+    let _ = try st.bind_text(8, session_id)
+    let _ = try st.bind_i64(9, now_ms)
+    let res = try st.step()
+    st.finalize()
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail pt_sql_err(e)
+    }
+    if idem_key is .Some(ik) {
+        if !ik.is_empty() {
+            let st_i = match try db.prepare("INSERT OR IGNORE INTO roam_ports_idempotency(idem_key, forward_id, created_at) VALUES(?1, ?2, ?3);") {
+                .Ok(s) => s
+                .Err(e) => fail pt_sql_err(e)
+            }
+            let _ = try st_i.bind_text(1, ik)
+            let _ = try st_i.bind_text(2, fid)
+            let _ = try st_i.bind_i64(3, now_ms)
+            let _ = try st_i.step()
+            st_i.finalize()
+        }
+    }
+    PortForwardRow {
+        forward_id: fid,
+        machine_id: machine_id.clone(),
+        machine_slug: machine_slug.clone(),
+        port,
+        name: name.clone(),
+        url,
+        is_public: false,
+        opened_by: opened_by.clone(),
+        session_id: session_id.clone(),
+        created_at: now_ms,
+    }
+}
+
+/// Human `ForwardsOn.open` (`#3792`, `#3795`, `#3797`).
+pub fn ports_human_open(
+    db: marrow.cyto_sqlite.Db,
+    caller_kind: str,
+    machine_id: str,
+    port: u64,
+    name: str,
+    opened_by: str,
+    now_ms: i64,
+) -> PortForwardRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if caller_kind == "worker" || caller_kind == "agent" {
+        fail .Forbidden { message: "forbidden: forwards are for people" }
+    }
+    if caller_kind != "owner" {
+        fail .OwnerOnly { message: "ownerOnly: only an owner opens" }
+    }
+    if port == 0u64 || port > 65_535u64 {
+        fail .Invalid { message: "invalid port: $port" }
+    }
+    let (_, kind, mname) = pt_machine_meta(db, machine_id)
+    let domain = pt_carrier_for_kind(db, kind)
+        ?? fail .NoCarrier { message: "noCarrier: no carrier, no open" }
+    pt_insert_forward(db, machine_id, pt_slug(mname), domain, port, name, opened_by, "", .None, now_ms)?
+}
+
+/// Human `ForwardsOn.setPublic` (`#3792`, `#3795`).
+pub fn ports_human_set_public(
+    db: marrow.cyto_sqlite.Db,
+    caller_kind: str,
+    forward_id: str,
+    is_public: bool,
+) -> PortForwardRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if caller_kind == "worker" || caller_kind == "agent" {
+        fail .Forbidden { message: "forbidden: forwards are for people" }
+    }
+    if caller_kind != "owner" {
+        fail .OwnerOnly { message: "ownerOnly: only an owner makes public" }
+    }
+    let st = match try db.prepare("UPDATE roam_ports_forwards SET is_public = ?1 WHERE forward_id = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail pt_sql_err(e)
+    }
+    let _ = try st.bind_i64(1, if is_public { 1i64 } else { 0i64 })
+    let _ = try st.bind_text(2, forward_id)
+    let _ = try st.step()
+    st.finalize()
+    pt_get_forward_by_id(db, forward_id)
+        ?? fail .Invalid { message: "forward not found: $forward_id" }
+}
+
+/// Human `ForwardsOn.close` (`#3792`, `#3793`, `#3795`).
+pub fn ports_human_close(
+    db: marrow.cyto_sqlite.Db,
+    caller_kind: str,
+    forward_id: str,
+) -> Option<PortForwardRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if caller_kind == "worker" || caller_kind == "agent" {
+        fail .Forbidden { message: "forbidden: forwards are for people" }
+    }
+    if caller_kind != "owner" {
+        fail .OwnerOnly { message: "ownerOnly: only an owner closes" }
+    }
+    let prev = pt_get_forward_by_id(db, forward_id)
+    let st = match try db.prepare("DELETE FROM roam_ports_forwards WHERE forward_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail pt_sql_err(e)
+    }
+    let _ = try st.bind_text(1, forward_id)
+    let _ = try st.step()
+    st.finalize()
+    prev
+}
+
+/// Human `ForwardsOn.list` — owner bypasses workspace tool switches; viewer needs live role
+/// on the machine; worker/agent is forbidden (`#3793`, `#3794`, `#3795`, `#3797`).
+pub fn ports_human_list(
+    db: marrow.cyto_sqlite.Db,
+    caller_kind: str,
+    caller_id: str,
+    workspace_id: str,
+    machine_id: str,
+) -> (str, Vec<PortForwardRow>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if caller_kind == "worker" || caller_kind == "agent" {
+        fail .Forbidden { message: "forbidden: forwards are for people" }
+    }
+    let (m_ws, kind, _) = pt_machine_meta(db, machine_id)
+    let eff_ws = if workspace_id.is_empty() { m_ws } else { workspace_id }
+    if caller_kind != "owner" {
+        let role = pt_role_at(db, eff_ws, machine_id, "person/$caller_id") ?? "none"
+        if role == "none" {
+            fail .Forbidden { message: "denied: no access to machine $machine_id" }
+        }
+    }
+    if pt_carrier_for_kind(db, kind).is_none() {
+        return ("none", [])
+    }
+    ("ready", pt_list_machine_forwards(db, machine_id))
+}
+
+/// Lists tools offered to a session's agent based on `Use` grant and switches (`#3809`-`#3811`).
+pub fn ports_worker_offered_tools(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    ports_thing_id: str,
+    session_id: str,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if pt_role_at(db, workspace_id, ports_thing_id, "agent/$session_id") is .Some("none") {
+        return []
+    }
+    let disabled = pt_get_disabled(db, ports_thing_id)
+    let out: Vec<str> = []
+    if !pt_contains(disabled.view_of(), "list") { out.push("${PORTS_TOOL_PREFIX}list") }
+    if !pt_contains(disabled.view_of(), "open") { out.push("${PORTS_TOOL_PREFIX}open") }
+    if !pt_contains(disabled.view_of(), "close") { out.push("${PORTS_TOOL_PREFIX}close") }
+    if !pt_contains(disabled.view_of(), "manage") {
+        out.push("${PORTS_TOOL_PREFIX}config")
+        out.push("${PORTS_TOOL_PREFIX}switch")
+    }
+    out
+}
+
+/// Agent tool `open` with Work, switch, carrier, and restart-safe idempotency checks (`#3807`-`#3813`).
+pub fn ports_worker_open(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    ports_thing_id: str,
+    machine_id: str,
+    session_id: str,
+    port: u64,
+    name: str,
+    idem_key: Option<str>,
+    now_ms: i64,
+) -> PortForwardRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    let disabled = pt_get_disabled(db, ports_thing_id)
+    if pt_contains(disabled.view_of(), "open") {
+        fail .Forbidden { message: "tool open is switched off" }
+    }
+    if pt_role_at(db, workspace_id, ports_thing_id, "agent/$session_id") is .Some("none") {
+        fail .Forbidden { message: "port forwards are not available to the caller here" }
+    }
+    if pt_is_hidden(db, workspace_id, machine_id) {
+        fail .Forbidden { message: "machine is not available to the caller here" }
+    }
+    let (_, kind, mname) = pt_machine_meta(db, machine_id)
+    let domain = pt_carrier_for_kind(db, kind)
+        ?? fail .NoCarrier { message: "machine can't forward ports" }
+    pt_insert_forward(db, machine_id, pt_slug(mname), domain, port, name, "agent/$session_id", session_id, idem_key, now_ms)?
+}
+
+/// Agent tool `close` (`#3807`, `#3809`).
+pub fn ports_worker_close(
+    db: marrow.cyto_sqlite.Db,
+    ports_thing_id: str,
+    machine_id: str,
+    port: u64,
+) -> Option<PortForwardRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    let disabled = pt_get_disabled(db, ports_thing_id)
+    if pt_contains(disabled.view_of(), "close") {
+        fail .Forbidden { message: "tool close is switched off" }
+    }
+    let rows = pt_list_machine_forwards(db, machine_id)
+    let target: Option<PortForwardRow> = .None
+    for i in 0..rows.len() {
+        if rows[i].port == port {
+            target = .Some(rows[i].clone())
+            break
+        }
+    }
+    if target is .Some(t) {
+        let st = match try db.prepare("DELETE FROM roam_ports_forwards WHERE forward_id = ?1;") {
+            .Ok(s) => s
+            .Err(e) => fail pt_sql_err(e)
+        }
+        let _ = try st.bind_text(1, t.forward_id)
+        let _ = try st.step()
+        st.finalize()
+        return .Some(t)
+    }
+    .None
+}
+
+/// Agent tool `config` — refused while `manage` is switched off (`#3810`).
+pub fn ports_worker_config(
+    db: marrow.cyto_sqlite.Db,
+    ports_thing_id: str,
+) -> PortsSwitchRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    let disabled = pt_get_disabled(db, ports_thing_id)
+    if pt_contains(disabled.view_of(), "manage") {
+        fail .Forbidden { message: "config refused: manage is switched off" }
+    }
+    PortsSwitchRow { thing_id: ports_thing_id.clone(), disabled }
+}
+
+priv fn pt_write_forward(mut w: std.json.Writer, r: PortForwardRow) -> () {
+    w.object { mut w =>
+        w.field_str("forward", r.forward_id)
+        w.field_str("machine", r.machine_id)
+        w.field_u64("port", r.port)
+        w.field_str("name", r.name)
+        w.field_str("url", r.url)
+        w.field_bool("public", r.is_public)
+        w.field_str("session", r.session_id)
+    }
+}
+
+/// JSON dispatcher wired into `plugins_builtin.blood` (`ports.*`).
+pub fn ports_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    now_ms: i64,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { PortsError }
+{
+    ports_init_db(db)?
+    if method == "ports.messages" {
+        let cat = ports_messages_catalog([])
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            for i in 0..cat.len() {
+                w.field_str(cat[i].0, cat[i].1)
+            }
+        }
+        return w.finish()
+    }
+    if method == "ports.set_carrier" {
+        let kind = pt_json_str(args_json, "kind")
+            ?? fail .Invalid { message: "missing 'kind'" }
+        let enabled = pt_json_bool(args_json, "enabled") ?? true
+        let domain = pt_json_str(args_json, "domain") ?? "example"
+        ports_set_carrier(db, kind, enabled, domain)?
+        return "{\"ok\":true}"
+    }
+    if method == "ports.switch" {
+        let tid = pt_json_str(args_json, "thingId") ?? "pi.ports"
+        let tool = pt_json_str(args_json, "tool")
+            ?? fail .Invalid { message: "missing 'tool'" }
+        let on = pt_json_bool(args_json, "on")
+            ?? fail .Invalid { message: "missing 'on'" }
+        let row = ports_set_switch(db, tid, tool, on)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("disabled") { mut w =>
+                for i in 0..row.disabled.len() { w.str(row.disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "ports.offered" {
+        let ws = pt_json_str(args_json, "workspace") ?? "pi"
+        let tid = pt_json_str(args_json, "thingId") ?? "pi.ports"
+        let sid = pt_json_str(args_json, "sessionId") ?? principal.clone()
+        let offered = ports_worker_offered_tools(db, ws, tid, sid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("tools") { mut w =>
+                for i in 0..offered.len() { w.str(offered[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "ports.config" {
+        let tid = pt_json_str(args_json, "thingId") ?? "pi.ports"
+        let row = ports_worker_config(db, tid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("thingId", row.thing_id)
+            w.field_array("disabled") { mut w =>
+                for i in 0..row.disabled.len() { w.str(row.disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "ports.open" {
+        let ckind = pt_json_str(args_json, "callerKind") ?? "owner"
+        let mid = pt_json_str(args_json, "machine")
+            ?? fail .Invalid { message: "missing 'machine'" }
+        let port = pt_json_u64(args_json, "port")
+            ?? fail .Invalid { message: "missing 'port'" }
+        let name = pt_json_str(args_json, "name") ?? ""
+        let r = if ckind == "agent" || ckind == "worker" {
+            let ws = pt_json_str(args_json, "workspace") ?? "pi"
+            let tid = pt_json_str(args_json, "portsThing") ?? "pi.ports"
+            let sid = pt_json_str(args_json, "sessionId") ?? principal.clone()
+            let ik = pt_json_str(args_json, "idempotencyKey")
+            ports_worker_open(db, ws, tid, mid, sid, port, name, ik, now_ms)?
+        } else {
+            ports_human_open(db, ckind, mid, port, name, principal, now_ms)?
+        }
+        let w = std.json.Writer.new()
+        pt_write_forward(mut w, r)
+        return w.finish()
+    }
+    if method == "ports.set_public" {
+        let ckind = pt_json_str(args_json, "callerKind") ?? "owner"
+        let fid = pt_json_str(args_json, "forward")
+            ?? fail .Invalid { message: "missing 'forward'" }
+        let is_pub = pt_json_bool(args_json, "public") ?? false
+        let r = ports_human_set_public(db, ckind, fid, is_pub)?
+        let w = std.json.Writer.new()
+        pt_write_forward(mut w, r)
+        return w.finish()
+    }
+    if method == "ports.close" {
+        let ckind = pt_json_str(args_json, "callerKind") ?? "owner"
+        let closed = if ckind == "agent" || ckind == "worker" {
+            let tid = pt_json_str(args_json, "portsThing") ?? "pi.ports"
+            let mid = pt_json_str(args_json, "machine")
+                ?? fail .Invalid { message: "missing 'machine'" }
+            let port = pt_json_u64(args_json, "port")
+                ?? fail .Invalid { message: "missing 'port'" }
+            ports_worker_close(db, tid, mid, port)?
+        } else {
+            let fid = pt_json_str(args_json, "forward")
+                ?? fail .Invalid { message: "missing 'forward'" }
+            ports_human_close(db, ckind, fid)?
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match closed {
+                .Some(c) => {
+                    w.field_object("closed") { mut w =>
+                        w.field_str("forward", c.forward_id)
+                        w.field_u64("port", c.port)
+                    }
+                }
+                .None => w.field_null("closed")
+            }
+        }
+        return w.finish()
+    }
+    if method == "ports.list" {
+        let ckind = pt_json_str(args_json, "callerKind") ?? "owner"
+        let cid = pt_json_str(args_json, "callerId") ?? principal.clone()
+        let ws = pt_json_str(args_json, "workspace") ?? ""
+        let mid = pt_json_str(args_json, "machine")
+            ?? fail .Invalid { message: "missing 'machine'" }
+        let (status, rows) = if ckind == "agent" || ckind == "worker" {
+            ("ready", pt_list_machine_forwards(db, mid))
+        } else {
+            ports_human_list(db, ckind, cid, ws, mid)?
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("status", status)
+            w.field_array("forwards") { mut w =>
+                for i in 0..rows.len() {
+                    pt_write_forward(mut w, rows[i])
+                }
+            }
+        }
+        return w.finish()
+    }
+    fail .Invalid { message: "ports: unknown method '$method'" }
+}

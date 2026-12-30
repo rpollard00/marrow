@@ -1,0 +1,957 @@
+/// Native Blood SQLite-WAL + FS + Process + `roam_things` service for
+/// `apps/roam/plugins/environments/` (`server.ts`, `this-device.ts`, `worker.ts`, `local-mode.ts`).
+///
+/// Wired into `plugins_builtin.blood` as the built-in `"environments"` plugin (`environments.*`).
+/// Composes:
+/// - `marrow.ribo_things.arch_*` for `This device` singleton persistence, fixed last-link
+///   removal protection, and real role grants (`read`, `use`, `work`).
+/// - Real `std.sys.Fs` for directory listing, file reading, and file writing.
+/// - Real `marrow.mito_tools.exec_bash` for running commands in a conversation's folder.
+/// - Real `roam_terminals_store` for kept terminals surviving reconnects.
+namespace marrow.ribod
+
+pub const ENV_PLUGIN_NAME: str = "pi.environments"
+pub const ENV_THIS_DEVICE_KIND: str = "pi.environments.this-device"
+pub const ENV_THIS_DEVICE_NAME: str = "This device"
+
+@derive(Eq, Show)
+pub enum EnvironmentsError {
+    Invalid { code: str, message: str }
+    Forbidden { code: str, message: str }
+    Uninstalled { message: str }
+    Unavailable { message: str }
+    Db { message: str }
+    Io { message: str }
+}
+
+@derive(Eq, Show)
+pub struct ThisDeviceRecord {
+    pub thing_id: str
+    pub workspace_id: str
+    pub kind: str
+    pub name: str
+    pub made_by: str
+    pub served: bool
+}
+
+@derive(Eq, Show)
+pub struct EnvExecResult {
+    pub exit_code: i32
+    pub output: str
+    pub mode: str
+    pub cwd: str
+}
+
+@derive(Eq, Show)
+pub struct EnvListEntry {
+    pub path: str
+    pub is_dir: bool
+}
+
+@derive(Eq, Show)
+pub struct WorkerEnvContribution {
+    pub kind: str
+    pub plugin_name: str
+}
+
+@derive(Eq, Show)
+pub struct EnvRegistryReport {
+    pub active: Vec<WorkerEnvContribution>
+    pub duplicates: Vec<str>
+}
+
+priv fn env_sql_err(e: marrow.cyto_sqlite.SqlError) -> EnvironmentsError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn env_exec_stmt(db: marrow.cyto_sqlite.Db, sql: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail env_sql_err(e)
+    }
+}
+
+priv fn env_json_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn env_json_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+priv fn env_json_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn env_json_str_array(args_json: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let val = (try std.json.decode<std.json.Value>(args_json.trim())).ok() ?? return out
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == field {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                match items[j] {
+                                    .Str { value: s } => out.push(s.clone())
+                                    _ => ()
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Initializes SQLite WAL schema for `environments` plugin state alongside `roam_arch_*`.
+pub fn environments_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    match try marrow.ribo_things.init_archive_store(db) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+    env_exec_stmt(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_env_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;"
+    )?
+    env_exec_stmt(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_env_worker_envs (kind TEXT NOT NULL, plugin_name TEXT NOT NULL, PRIMARY KEY (kind, plugin_name)) STRICT;"
+    )?
+    env_exec_stmt(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_env_grants_issued (grant_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, thing_id TEXT NOT NULL, cwd TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;"
+    )?
+}
+
+priv fn env_meta_get(db: marrow.cyto_sqlite.Db, key: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT value FROM roam_env_meta WHERE key = ?1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, key)
+    let out: Option<str> = match try st.step() {
+        .Ok(.Row) => (try st.col_text(0)).ok()
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+priv fn env_meta_set(db: marrow.cyto_sqlite.Db, key: str, value: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    let st = match try db.prepare("INSERT INTO roam_env_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value;") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let _ = try st.bind_text(1, key)
+    let _ = try st.bind_text(2, value)
+    let res = try st.step()
+    st.finalize()
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail env_sql_err(e)
+    }
+}
+
+priv fn env_thing_exists_in_arch(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<(str, str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT COALESCE(p.workspace_id, ''), t.kind_name, t.name FROM roam_arch_things t LEFT JOIN roam_arch_places p ON p.thing_id = t.thing_id AND p.archived_at = 0 WHERE t.thing_id = ?1 AND t.archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let out: Option<(str, str, str)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+priv fn env_find_this_device_in_arch(db: marrow.cyto_sqlite.Db) -> Option<(str, str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT t.thing_id, COALESCE(p.workspace_id, ''), t.name FROM roam_arch_things t LEFT JOIN roam_arch_places p ON p.thing_id = t.thing_id AND p.archived_at = 0 WHERE t.kind_name = ?1 AND t.archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, ENV_THIS_DEVICE_KIND)
+    let out: Option<(str, str, str)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+/// Ensures the single `"This device"` thing exists in `pi_ws`, returning the same record
+/// across restarts/reopens (`server.test.ts` #2069, #2070).
+pub fn environments_ensure_this_device(
+    db: marrow.cyto_sqlite.Db,
+    pi_ws: str,
+) -> ThisDeviceRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let served = (env_meta_get(db, "served") ?? "1") == "1"
+    if env_find_this_device_in_arch(db) is .Some((tid, ws, name)) {
+        return ThisDeviceRecord {
+            thing_id: tid,
+            workspace_id: ws,
+            kind: ENV_THIS_DEVICE_KIND,
+            name,
+            made_by: "plugin:$ENV_PLUGIN_NAME",
+            served,
+        }
+    }
+    // Ensure root workspace exists in `roam_arch_workspaces`.
+    let has_ws = match try db.prepare("SELECT 1 FROM roam_arch_workspaces WHERE workspace_id = ?1 LIMIT 1;") {
+        .Ok(st) => {
+            let _ = try st.bind_text(1, pi_ws)
+            let found = match try st.step() {
+                .Ok(.Row) => true
+                _ => false
+            }
+            st.finalize()
+            found
+        }
+        .Err(_) => false
+    }
+    if !has_ws {
+        match try marrow.ribo_things.arch_create_workspace(db, pi_ws, "pi", "Pi", "", false, false) {
+            .Ok(_) => ()
+            .Err(e) => fail .Db { message: "$e" }
+        }
+    }
+    let tid = "this-device"
+    match try marrow.ribo_things.arch_create_thing(db, tid, ENV_THIS_DEVICE_KIND, ENV_THIS_DEVICE_NAME, pi_ws, true) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+    env_meta_set(db, "this_device_id", tid)?
+    env_meta_set(db, "this_device_ws", pi_ws)?
+    env_meta_set(db, "this_device_made_by", "plugin:$ENV_PLUGIN_NAME")?
+    if env_meta_get(db, "served").is_none() {
+        env_meta_set(db, "served", "1")?
+    }
+    ThisDeviceRecord {
+        thing_id: tid,
+        workspace_id: pi_ws.clone(),
+        kind: ENV_THIS_DEVICE_KIND,
+        name: ENV_THIS_DEVICE_NAME,
+        made_by: "plugin:$ENV_PLUGIN_NAME",
+        served,
+    }
+}
+
+/// Counts how many `roam_arch_things` rows exist for `This device` (restart uniqueness check).
+pub fn environments_count_this_device(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let st = match try db.prepare("SELECT COUNT(*) FROM roam_arch_things WHERE kind_name = ?1 AND archived_at = 0;") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let _ = try st.bind_text(1, ENV_THIS_DEVICE_KIND)
+    let count: u64 = match try st.step() {
+        .Ok(.Row) => {
+            let v = st.col_i64(0)
+            if v > 0i64 { v.to_u64() } else { 0u64 }
+        }
+        _ => 0u64
+    }
+    st.finalize()
+    count
+}
+
+/// Refuses removing the last link of `"This device"` from its workspace (`fixedStays`, #2071).
+pub fn environments_remove_thing(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    if env_thing_exists_in_arch(db, thing_id) is .Some((_, kind, _)) {
+        if kind == ENV_THIS_DEVICE_KIND {
+            fail .Invalid { code: "invalid", message: "fixedStays: This device stays fixed in Pi" }
+        }
+    }
+    match try marrow.ribo_things.arch_remove_thing(db, workspace_id, thing_id) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+}
+
+/// Updates whether the `environments` plugin is currently serving (`#2072`, `#2076`).
+pub fn environments_set_served(db: marrow.cyto_sqlite.Db, served: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    env_meta_set(db, "served", if served { "1" } else { "0" })?
+}
+
+/// Returns `"ready"` while served or `"UNINSTALLED"` when the plugin is unloaded (`#2072`, `#2076`).
+pub fn environments_status(db: marrow.cyto_sqlite.Db, thing_id: str) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let served = (env_meta_get(db, "served") ?? "1") == "1"
+    if !served {
+        return "UNINSTALLED"
+    }
+    if env_thing_exists_in_arch(db, thing_id).is_none() {
+        return "UNINSTALLED"
+    }
+    "ready"
+}
+
+priv fn env_role_at(db: marrow.cyto_sqlite.Db, workspace_id: str, thing_id: str, party_key: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    // Direct thing role wins over workspace role; then walk parent workspaces.
+    let st_t = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st_t.bind_text(1, thing_id)
+    let _ = try st_t.bind_text(2, party_key)
+    let tr: Option<str> = match try st_t.step() {
+        .Ok(.Row) => (try st_t.col_text(0)).ok()
+        _ => .None
+    }
+    st_t.finalize()
+    if tr is .Some(r) {
+        if !r.is_empty() { return .Some(r) }
+    }
+    let cur = workspace_id.clone()
+    while !cur.is_empty() {
+        let st_w = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let _ = try st_w.bind_text(1, cur)
+        let _ = try st_w.bind_text(2, party_key)
+        let wr: Option<str> = match try st_w.step() {
+            .Ok(.Row) => (try st_w.col_text(0)).ok()
+            _ => .None
+        }
+        st_w.finalize()
+        if wr is .Some(r) {
+            if !r.is_empty() { return .Some(r) }
+        }
+        let st_p = match try db.prepare("SELECT parent_id FROM roam_arch_workspaces WHERE workspace_id = ?1 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let _ = try st_p.bind_text(1, cur)
+        let parent: str = match try st_p.step() {
+            .Ok(.Row) => (try st_p.col_text(0)).ok() ?? ""
+            _ => ""
+        }
+        st_p.finalize()
+        if parent == cur { break }
+        cur = parent
+    }
+    .None
+}
+
+priv fn env_is_switch_hidden(db: marrow.cyto_sqlite.Db, workspace_id: str, thing_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let item_key = "thing:$thing_id"
+    let st = match try db.prepare("SELECT shown FROM roam_arch_switches WHERE workspace_id = ?1 AND item_key = ?2 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let _ = try st.bind_text(1, workspace_id)
+    let _ = try st.bind_text(2, item_key)
+    let hidden: bool = match try st.step() {
+        .Ok(.Row) => st.col_i64(0) == 0i64
+        _ => false
+    }
+    st.finalize()
+    hidden
+}
+
+/// Computes effective machine grants (`read`, `use`, `work`) for a caller from real
+/// `roam_arch_roles` and `roam_arch_switches` (`server.test.ts` #2073, #2074).
+pub fn environments_granted_roles(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+    caller_kind: str,
+    caller_id: str,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    if env_is_switch_hidden(db, workspace_id, thing_id) {
+        return []
+    }
+    if caller_kind == "owner" {
+        return ["read", "use"]
+    }
+    if caller_kind == "worker" || caller_kind == "agent" {
+        let party_key = "agent/$caller_id"
+        if env_role_at(db, workspace_id, thing_id, party_key) is .Some(r) {
+            if r == "none" { return [] }
+        }
+        return ["work"]
+    }
+    // Person principal.
+    let party_key = "person/$caller_id"
+    match env_role_at(db, workspace_id, thing_id, party_key) {
+        .Some("owner") => ["read", "use"]
+        .Some("admin") => ["read", "use"]
+        .Some("editor") => ["read", "use"]
+        .Some("participant") => ["read", "use"]
+        .Some("viewer") => ["read"]
+        .Some("none") => []
+        _ => []
+    }
+}
+
+/// Offers every makeable machine kind, never `"pi.environments.this-device"` (#2075).
+pub fn environments_makes(registered_kinds: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..registered_kinds.len() {
+        let k = registered_kinds[i]
+        if k != ENV_THIS_DEVICE_KIND && !k.is_empty() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Checks live `Work` grant and records an issued environment handle in SQLite (`#2091`-`#2094`).
+pub fn environments_issue_handle(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+    cwd: str,
+    session_id: str,
+    now_ms: i64,
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let grants = environments_granted_roles(db, workspace_id, thing_id, "agent", session_id)?
+    let has_work = false
+    for i in 0..grants.len() {
+        if grants[i] == "work" { has_work = true }
+    }
+    if !has_work {
+        return .None
+    }
+    if env_thing_exists_in_arch(db, thing_id).is_none() {
+        return .None
+    }
+    let grant_id = "env:$session_id:$thing_id:$now_ms"
+    let st = match try db.prepare("INSERT INTO roam_env_grants_issued(grant_id, workspace_id, thing_id, cwd, created_at) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(grant_id) DO UPDATE SET cwd = excluded.cwd;") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let _ = try st.bind_text(1, grant_id)
+    let _ = try st.bind_text(2, workspace_id)
+    let _ = try st.bind_text(3, thing_id)
+    let _ = try st.bind_text(4, cwd)
+    let _ = try st.bind_i64(5, now_ms)
+    let _ = try st.step()
+    st.finalize()
+    .Some(grant_id)
+}
+
+/// Validates that an issued environment handle is known and still holds `Work` (`#2097`, `#2098`, `#2101`, `#2102`).
+pub fn environments_verify_handle(
+    db: marrow.cyto_sqlite.Db,
+    grant_id: str,
+    session_id: str,
+    for_fetch: bool,
+) -> (str, str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let st = match try db.prepare("SELECT workspace_id, thing_id, cwd FROM roam_env_grants_issued WHERE grant_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let _ = try st.bind_text(1, grant_id)
+    let row: Option<(str, str, str)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    let .Some((ws, tid, cwd)) = row else {
+        if for_fetch {
+            fail .Forbidden { code: "foreignEnv", message: "requests run only from where a machine's environment runs" }
+        }
+        fail .Forbidden { code: "foreignEnv", message: "programs start only where a machine's environment runs" }
+    }
+    let grants = environments_granted_roles(db, ws, tid, "agent", session_id)?
+    let has_work = false
+    for i in 0..grants.len() {
+        if grants[i] == "work" { has_work = true }
+    }
+    if !has_work {
+        fail .Forbidden { code: "workRevoked", message: "machine no longer lets the agents work" }
+    }
+    (ws, tid, cwd)
+}
+
+/// Returns `"daemon"` when `flag == Some("1")`, else `"local"` (`#2042`, `#2079`, `#2080`).
+pub fn environments_this_device_mode_from(flag: Option<str>) -> str {
+    match flag {
+        .Some("1") => "daemon"
+        _ => "local"
+    }
+}
+
+/// Renders the `<machine>` prompt line or the exact no-machine fallback (`#2092`, `#2103`, `#2105`, `#2106`).
+pub fn environments_machine_prompt(
+    machine_name: Option<str>,
+    cwd: Option<str>,
+    foreign_env: bool,
+) -> Option<str> {
+    if foreign_env {
+        return .None
+    }
+    match (machine_name, cwd) {
+        (.Some(name), .Some(dir)) if !name.is_empty() => {
+            .Some("<machine>\nTools run on $name, in $dir.\n</machine>")
+        }
+        _ => .Some("No machine is available here: commands cannot run.")
+    }
+}
+
+/// Registers worker environment contributions in SQLite WAL, keeping the first plugin by name
+/// per kind and reporting duplicates (`#2087`, `#2088`).
+pub fn environments_register_worker_env(
+    db: marrow.cyto_sqlite.Db,
+    kind: str,
+    plugin_name: str,
+) -> EnvRegistryReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let st = match try db.prepare("INSERT OR IGNORE INTO roam_env_worker_envs(kind, plugin_name) VALUES(?1, ?2);") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let _ = try st.bind_text(1, kind)
+    let _ = try st.bind_text(2, plugin_name)
+    let _ = try st.step()
+    st.finalize()
+    environments_worker_registry_report(db)?
+}
+
+/// Returns active first-by-plugin-name worker environments and duplicate reports (`#2087`, `#2088`).
+pub fn environments_worker_registry_report(db: marrow.cyto_sqlite.Db) -> EnvRegistryReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let st = match try db.prepare("SELECT kind, plugin_name FROM roam_env_worker_envs ORDER BY kind ASC, plugin_name ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail env_sql_err(e)
+    }
+    let active: Vec<WorkerEnvContribution> = []
+    let duplicates: Vec<str> = []
+    let last_kind = ""
+    let last_winner = ""
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        let k = (try st.col_text(0)).ok() ?? ""
+        let p = (try st.col_text(1)).ok() ?? ""
+        if k == last_kind {
+            duplicates.push("duplicate environment for $k from $p (kept $last_winner)")
+        } else {
+            last_kind = k.clone()
+            last_winner = p.clone()
+            active.push(WorkerEnvContribution { kind: k, plugin_name: p })
+        }
+    }
+    st.finalize()
+    EnvRegistryReport { active, duplicates }
+}
+
+priv fn env_collect_files_recursive(
+    root: str,
+    rel_prefix: str,
+    mut out: Vec<EnvListEntry>,
+    max_entries: u64,
+) -> ()
+    needs { std.sys.Fs }
+{
+    if out.len() >= max_entries { return }
+    let full = if rel_prefix.is_empty() { root.clone() } else { std.path.join(root, rel_prefix) }
+    let entries = match try std.sys.Fs.list(full) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
+    // Sort names deterministically.
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    for i in 0..names.len() {
+        for j in (i + 1u64)..names.len() {
+            if names[j] < names[i] {
+                let tmp = names[i].clone()
+                names[i] = names[j].clone()
+                names[j] = tmp
+            }
+        }
+    }
+    for i in 0..names.len() {
+        if out.len() >= max_entries { return }
+        let name = names[i]
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let child_full = std.path.join(full, name)
+        let is_dir = match (try std.sys.Fs.stat(child_full)).ok() {
+            .Some(st) => st.kind == .Dir
+            .None => false
+        }
+        out.push(EnvListEntry { path: rel.clone(), is_dir })
+        if is_dir {
+            env_collect_files_recursive(root, rel, mut out, max_entries)
+        }
+    }
+}
+
+/// Lists files recursively under `dir` using real `std.sys.Fs` (`#2042`, `#2079`, `#2080`).
+pub fn environments_list_files(dir: str, max_entries: u64) -> Vec<EnvListEntry>
+    needs { std.sys.Fs }
+    fails { EnvironmentsError }
+{
+    let cap = if max_entries == 0u64 { 200u64 } else { max_entries }
+    let out: Vec<EnvListEntry> = []
+    env_collect_files_recursive(dir, "", mut out, cap)
+    out
+}
+
+/// Runs a real shell command in `cwd` after checking `Work` grant via `roam_arch_*` (`#2089`, `#2095`).
+pub fn environments_exec_cmd(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+    session_id: str,
+    cwd: str,
+    command: str,
+    mode_override: Option<str>,
+) -> EnvExecResult
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    let grants = environments_granted_roles(db, workspace_id, thing_id, "agent", session_id)?
+    let has_work = false
+    for i in 0..grants.len() {
+        if grants[i] == "work" { has_work = true }
+    }
+    if !has_work {
+        fail .Forbidden { code: "denied", message: "machine no longer lets the agents work" }
+    }
+    let mode: str = match mode_override {
+        .Some(m) => m.clone()
+        .None => "local"
+    }
+    let bash_args = std.json.Writer.new()
+    bash_args.object { mut w =>
+        w.field_str("command", command)
+        w.field_u64("timeout", 10u64)
+    }
+    let outcome = marrow.mito_tools.exec_bash(bash_args.finish(), cwd, 10_000u64)
+    let exit_code: i32 = if outcome.is_error { 1 } else { 0 }
+    EnvExecResult {
+        exit_code,
+        output: outcome.text_concat(),
+        mode,
+        cwd: cwd.clone(),
+    }
+}
+
+/// JSON dispatcher wired into `plugins_builtin.blood` (`environments.*`).
+pub fn environments_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    now_ms: i64,
+) -> str
+    needs {
+        marrow.cyto_sqlite.SqlSys,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        marrow.sys.PiSysFfi,
+    }
+    fails { EnvironmentsError }
+{
+    environments_init_db(db)?
+    if method == "environments.this_device" {
+        let pi_ws = env_json_str(args_json, "workspace") ?? "pi"
+        let rec = environments_ensure_this_device(db, pi_ws)?
+        let count = environments_count_this_device(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("thingId", rec.thing_id)
+            w.field_str("workspace", rec.workspace_id)
+            w.field_str("kind", rec.kind)
+            w.field_str("name", rec.name)
+            w.field_str("madeBy", rec.made_by)
+            w.field_bool("served", rec.served)
+            w.field_u64("count", count)
+        }
+        return w.finish()
+    }
+    if method == "environments.status" {
+        let tid = env_json_str(args_json, "thingId") ?? "this-device"
+        let status = environments_status(db, tid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("status", status)
+        }
+        return w.finish()
+    }
+    if method == "environments.set_served" {
+        let served = env_json_bool(args_json, "served") ?? true
+        environments_set_served(db, served)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("served", served)
+        }
+        return w.finish()
+    }
+    if method == "environments.remove" {
+        let ws = env_json_str(args_json, "workspace") ?? "pi"
+        let tid = env_json_str(args_json, "thingId")
+            ?? fail .Invalid { code: "invalid", message: "missing 'thingId'" }
+        environments_remove_thing(db, ws, tid)?
+        return "{\"removed\":true}"
+    }
+    if method == "environments.grants" {
+        let ws = env_json_str(args_json, "workspace") ?? "pi"
+        let tid = env_json_str(args_json, "thingId") ?? "this-device"
+        let ckind = env_json_str(args_json, "callerKind") ?? "person"
+        let cid = env_json_str(args_json, "callerId") ?? principal.clone()
+        let grants = environments_granted_roles(db, ws, tid, ckind, cid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("granted") { mut w =>
+                for i in 0..grants.len() { w.str(grants[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "environments.makes" {
+        let kinds = env_json_str_array(args_json, "kinds")
+        let makes = environments_makes(kinds.view_of())
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("makes") { mut w =>
+                for i in 0..makes.len() { w.str(makes[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "environments.list_files" {
+        let dir = env_json_str(args_json, "dir")
+            ?? fail .Invalid { code: "invalid", message: "missing 'dir'" }
+        let max_e = env_json_u64(args_json, "maxEntries") ?? 200u64
+        let entries = environments_list_files(dir, max_e)?
+        let mode = environments_this_device_mode_from(env_json_str(args_json, "localEnvFlag"))
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("mode", mode)
+            w.field_array("entries") { mut w =>
+                for i in 0..entries.len() {
+                    w.object { mut w =>
+                        w.field_str("path", entries[i].path)
+                        w.field_bool("isDir", entries[i].is_dir)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "environments.read_file" {
+        let path = env_json_str(args_json, "path")
+            ?? fail .Invalid { code: "invalid", message: "missing 'path'" }
+        let bytes = match try std.sys.Fs.read(path) {
+            .Ok(b) => b
+            .Err(e) => fail .Io { message: "read failed: $e" }
+        }
+        let text = (try std.text.from_utf8_slice(bytes.view_of())).ok()
+            ?? fail .Io { message: "invalid utf-8" }
+        let mode = environments_this_device_mode_from(env_json_str(args_json, "localEnvFlag"))
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("text", text)
+            w.field_str("mode", mode)
+        }
+        return w.finish()
+    }
+    if method == "environments.write_file" {
+        let path = env_json_str(args_json, "path")
+            ?? fail .Invalid { code: "invalid", message: "missing 'path'" }
+        let text = env_json_str(args_json, "text") ?? ""
+        match try std.sys.Fs.write(path, std.bytes.of_str(text)) {
+            .Ok(_) => ()
+            .Err(e) => fail .Io { message: "write failed: $e" }
+        }
+        let mode = environments_this_device_mode_from(env_json_str(args_json, "localEnvFlag"))
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("mode", mode)
+        }
+        return w.finish()
+    }
+    if method == "environments.exec" {
+        let ws = env_json_str(args_json, "workspace") ?? "pi"
+        let tid = env_json_str(args_json, "thingId") ?? "this-device"
+        let sid = env_json_str(args_json, "sessionId") ?? principal.clone()
+        let cwd = env_json_str(args_json, "cwd") ?? "."
+        let cmd = env_json_str(args_json, "command")
+            ?? fail .Invalid { code: "invalid", message: "missing 'command'" }
+        let mode_ov = env_json_str(args_json, "mode")
+        let res = environments_exec_cmd(db, ws, tid, sid, cwd, cmd, mode_ov)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_i64("exitCode", res.exit_code.to_i64())
+            w.field_str("output", res.output)
+            w.field_str("mode", res.mode)
+            w.field_str("cwd", res.cwd)
+        }
+        return w.finish()
+    }
+    if method == "environments.prompt" {
+        let mname = env_json_str(args_json, "machineName")
+        let cwd = env_json_str(args_json, "cwd")
+        let foreign = env_json_bool(args_json, "foreign") ?? false
+        let p = environments_machine_prompt(mname, cwd, foreign)
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match p {
+                .Some(s) => w.field_str("machine", s)
+                .None => w.field_null("machine")
+            }
+        }
+        return w.finish()
+    }
+    if method == "environments.issue_handle" {
+        let ws = env_json_str(args_json, "workspace") ?? "pi"
+        let tid = env_json_str(args_json, "thingId") ?? "this-device"
+        let cwd = env_json_str(args_json, "cwd") ?? "."
+        let sid = env_json_str(args_json, "sessionId") ?? principal.clone()
+        let gid = environments_issue_handle(db, ws, tid, cwd, sid, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match gid {
+                .Some(id) => w.field_str("handle", id)
+                .None => w.field_null("handle")
+            }
+        }
+        return w.finish()
+    }
+    if method == "environments.verify_handle" {
+        let gid = env_json_str(args_json, "handle")
+            ?? fail .Invalid { code: "invalid", message: "missing 'handle'" }
+        let sid = env_json_str(args_json, "sessionId") ?? principal.clone()
+        let for_fetch = env_json_bool(args_json, "forFetch") ?? false
+        let (ws, tid, cwd) = environments_verify_handle(db, gid, sid, for_fetch)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("workspace", ws)
+            w.field_str("thingId", tid)
+            w.field_str("cwd", cwd)
+        }
+        return w.finish()
+    }
+    if method == "environments.register_worker_env" {
+        let kind = env_json_str(args_json, "kind")
+            ?? fail .Invalid { code: "invalid", message: "missing 'kind'" }
+        let pname = env_json_str(args_json, "plugin")
+            ?? fail .Invalid { code: "invalid", message: "missing 'plugin'" }
+        let rep = environments_register_worker_env(db, kind, pname)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("active") { mut w =>
+                for i in 0..rep.active.len() {
+                    w.object { mut w =>
+                        w.field_str("kind", rep.active[i].kind)
+                        w.field_str("plugin", rep.active[i].plugin_name)
+                    }
+                }
+            }
+            w.field_array("duplicates") { mut w =>
+                for i in 0..rep.duplicates.len() { w.str(rep.duplicates[i]) }
+            }
+        }
+        return w.finish()
+    }
+    fail .Invalid { code: "invalid", message: "environments: unknown method '$method'" }
+}

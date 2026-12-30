@@ -1,0 +1,477 @@
+/// Native Blood SQLite-WAL + `roam_things` RBAC + policy service for
+/// `apps/roam/plugins/ssh/` server metadata/drafting rules (`server.test.ts`).
+///
+/// NOTE: Does NOT simulate or mock an `sshd` transport. Live SSH connection tests
+/// remain honestly `GAP-OPEN`. This module backs only the server-side SQLite host
+/// records, host-key pin metadata, Edit vs Use visibility, draft isolation, guest/Make
+/// refusals, and device-policy `make = "none"` blocking, wired into `plugins_builtin.blood`.
+namespace marrow.ribod
+
+pub const SSH_HOST_KIND: str = "pi.ssh.host"
+
+@derive(Eq, Show)
+pub enum SshPolicyError {
+    Forbidden { code: str, message: str }
+    Invalid { code: str, message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct SshHostDetails {
+    pub thing_id: str
+    pub host: str
+    pub port: u64
+    pub user: str
+    pub sign_in_kind: str
+    pub fingerprints: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SshDraftRun {
+    pub run_id: str
+    pub draft_id: str
+    pub owner_id: str
+    pub machine_id: str
+    pub status: str
+}
+
+priv fn sp_sql_err(e: marrow.cyto_sqlite.SqlError) -> SshPolicyError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn sp_exec(db: marrow.cyto_sqlite.Db, sql: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail sp_sql_err(e)
+    }
+}
+
+priv fn sp_json_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn sp_json_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+/// Initializes SQLite WAL tables for SSH host metadata, policy, and isolated draft runs.
+pub fn ssh_policy_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    match try marrow.ribo_things.init_archive_store(db) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+    sp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ssh_hosts (thing_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 22, user_name TEXT NOT NULL DEFAULT 'root', sign_in_kind TEXT NOT NULL DEFAULT 'system', fingerprints_csv TEXT NOT NULL DEFAULT '') STRICT;"
+    )?
+    sp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ssh_policy (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;"
+    )?
+    sp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ssh_draft_runs (run_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL, owner_id TEXT NOT NULL, machine_id TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;"
+    )?
+}
+
+priv fn sp_policy_get(db: marrow.cyto_sqlite.Db, key: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT value FROM roam_ssh_policy WHERE key = ?1;") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, key)
+    let out: Option<str> = match try st.step() {
+        .Ok(.Row) => (try st.col_text(0)).ok()
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+/// Sets device policy `machine.make` (`"allow"` or `"none"`, `#6087`).
+pub fn ssh_policy_set_machine_make(db: marrow.cyto_sqlite.Db, allow: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    let st = match try db.prepare("INSERT INTO roam_ssh_policy(key, value) VALUES('machine.make', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value;") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, if allow { "allow" } else { "none" })
+    let _ = try st.step()
+    st.finalize()
+}
+
+priv fn sp_make_blocked(db: marrow.cyto_sqlite.Db) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    (sp_policy_get(db, "machine.make") ?? "allow") == "none"
+}
+
+priv fn sp_role_rank(role: str) -> i32 {
+    if role == "owner" { return 5 }
+    if role == "admin" { return 4 }
+    if role == "editor" { return 3 }
+    if role == "participant" { return 2 }
+    if role == "viewer" { return 1 }
+    0
+}
+
+priv fn sp_role_at(db: marrow.cyto_sqlite.Db, ws: str, thing_id: str, party_key: str) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st_t = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return "none"
+    }
+    let _ = try st_t.bind_text(1, thing_id)
+    let _ = try st_t.bind_text(2, party_key)
+    let tr: Option<str> = match try st_t.step() {
+        .Ok(.Row) => (try st_t.col_text(0)).ok()
+        _ => .None
+    }
+    st_t.finalize()
+    if tr is .Some(r) {
+        if !r.is_empty() { return r }
+    }
+    let cur = ws.clone()
+    while !cur.is_empty() {
+        let st_w = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return "none"
+        }
+        let _ = try st_w.bind_text(1, cur)
+        let _ = try st_w.bind_text(2, party_key)
+        let wr: Option<str> = match try st_w.step() {
+            .Ok(.Row) => (try st_w.col_text(0)).ok()
+            _ => .None
+        }
+        st_w.finalize()
+        if wr is .Some(r) {
+            if !r.is_empty() { return r }
+        }
+        let st_p = match try db.prepare("SELECT parent_id FROM roam_arch_workspaces WHERE workspace_id = ?1 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return "none"
+        }
+        let _ = try st_p.bind_text(1, cur)
+        let parent: str = match try st_p.step() {
+            .Ok(.Row) => (try st_p.col_text(0)).ok() ?? ""
+            _ => ""
+        }
+        st_p.finalize()
+        if parent == cur { break }
+        cur = parent
+    }
+    "none"
+}
+
+/// Persists an SSH host record in `roam_ssh_hosts` and `roam_arch_things`.
+pub fn ssh_policy_upsert_host(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    workspace_id: str,
+    host: str,
+    port: u64,
+    user_name: str,
+    sign_in_kind: str,
+    fingerprints_csv: str,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    let st = match try db.prepare("INSERT INTO roam_ssh_hosts(thing_id, workspace_id, host, port, user_name, sign_in_kind, fingerprints_csv) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(thing_id) DO UPDATE SET host = excluded.host, port = excluded.port, user_name = excluded.user_name, sign_in_kind = excluded.sign_in_kind, fingerprints_csv = excluded.fingerprints_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let _ = try st.bind_text(2, workspace_id)
+    let _ = try st.bind_text(3, host)
+    let _ = try st.bind_i64(4, port.to_i64())
+    let _ = try st.bind_text(5, user_name)
+    let _ = try st.bind_text(6, sign_in_kind)
+    let _ = try st.bind_text(7, fingerprints_csv)
+    let res = try st.step()
+    st.finalize()
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail sp_sql_err(e)
+    }
+}
+
+/// Returns address, sign-in, and fingerprints only to Editors/Admins/Owners; Use-only returns `None` (#6070).
+pub fn ssh_policy_read_edit_details(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+    person_id: str,
+) -> Option<SshHostDetails>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    let role = sp_role_at(db, workspace_id, thing_id, "person/$person_id")
+    if sp_role_rank(role) < 3 {
+        return .None
+    }
+    let st = match try db.prepare("SELECT host, port, user_name, sign_in_kind, fingerprints_csv FROM roam_ssh_hosts WHERE thing_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let out: Option<SshHostDetails> = match try st.step() {
+        .Ok(.Row) => {
+            let csv = (try st.col_text(4)).ok() ?? ""
+            let fps: Vec<str> = []
+            if !csv.is_empty() {
+                let parts = csv.split(",")
+                for i in 0..parts.len() {
+                    let p = parts[i].trim()
+                    if !p.is_empty() { fps.push(p.clone()) }
+                }
+            }
+            .Some(SshHostDetails {
+                thing_id: thing_id.clone(),
+                host: (try st.col_text(0)).ok() ?? "",
+                port: st.col_i64(1).to_u64(),
+                user: (try st.col_text(2)).ok() ?? "",
+                sign_in_kind: (try st.col_text(3)).ok() ?? "",
+                fingerprints: fps,
+            })
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+/// Returns the agent's target host when allowed by policy, or `notAgent` when `machine.make == "none"` (#6087).
+pub fn ssh_policy_agent_target(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    if sp_make_blocked(db) {
+        fail .Forbidden { code: "notAgent", message: "device policy blocks SSH host targets" }
+    }
+    let st = match try db.prepare("SELECT host FROM roam_ssh_hosts WHERE thing_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let host: Option<str> = match try st.step() {
+        .Ok(.Row) => (try st.col_text(0)).ok()
+        _ => .None
+    }
+    st.finalize()
+    host ?? fail .Invalid { code: "missing", message: "SSH host not found: $thing_id" }
+}
+
+/// Checks draft authorization and records a draft test run scoped to `draft_id` (#6076, #6087, #6090).
+pub fn ssh_policy_start_draft_test(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    person_id: str,
+    is_guest: bool,
+    draft_id: str,
+    machine_id: str,
+    now_ms: i64,
+) -> SshDraftRun
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    if is_guest {
+        fail .Forbidden { code: "noMake", message: "guests may not test SSH connections" }
+    }
+    if sp_make_blocked(db) {
+        fail .Forbidden { code: "noMake", message: "device policy holds back SSH host tests" }
+    }
+    if machine_id.is_empty() {
+        let role = sp_role_at(db, workspace_id, workspace_id, "person/$person_id")
+        if sp_role_rank(role) < 3 {
+            fail .Forbidden { code: "noMake", message: "person lacks Make rights" }
+        }
+    } else {
+        let role = sp_role_at(db, workspace_id, machine_id, "person/$person_id")
+        if sp_role_rank(role) < 3 {
+            fail .Forbidden { code: "noEdit", message: "person does not edit this SSH host" }
+        }
+    }
+    let run_id = "ssh-run-$draft_id-$now_ms"
+    let st = match try db.prepare("INSERT INTO roam_ssh_draft_runs(run_id, draft_id, owner_id, machine_id, status, created_at) VALUES(?1, ?2, ?3, ?4, 'completed', ?5);") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, run_id)
+    let _ = try st.bind_text(2, draft_id)
+    let _ = try st.bind_text(3, person_id)
+    let _ = try st.bind_text(4, machine_id)
+    let _ = try st.bind_i64(5, now_ms)
+    let _ = try st.step()
+    st.finalize()
+    SshDraftRun {
+        run_id,
+        draft_id: draft_id.clone(),
+        owner_id: person_id.clone(),
+        machine_id: machine_id.clone(),
+        status: "completed",
+    }
+}
+
+/// Lists draft runs strictly isolated to `draft_id` (#6090).
+pub fn ssh_policy_runs_for_draft(
+    db: marrow.cyto_sqlite.Db,
+    draft_id: str,
+) -> Vec<SshDraftRun>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    let out: Vec<SshDraftRun> = []
+    let st = match try db.prepare("SELECT run_id, draft_id, owner_id, machine_id, status FROM roam_ssh_draft_runs WHERE draft_id = ?1 ORDER BY created_at ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail sp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, draft_id)
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        out.push(SshDraftRun {
+            run_id: (try st.col_text(0)).ok() ?? "",
+            draft_id: (try st.col_text(1)).ok() ?? "",
+            owner_id: (try st.col_text(2)).ok() ?? "",
+            machine_id: (try st.col_text(3)).ok() ?? "",
+            status: (try st.col_text(4)).ok() ?? "",
+        })
+    }
+    st.finalize()
+    out
+}
+
+/// JSON dispatcher wired into `plugins_builtin.blood` (`ssh.*`).
+pub fn ssh_policy_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    now_ms: i64,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SshPolicyError }
+{
+    ssh_policy_init_db(db)?
+    if method == "ssh.edit_details" {
+        let ws = sp_json_str(args_json, "workspace") ?? "pi"
+        let tid = sp_json_str(args_json, "thingId")
+            ?? fail .Invalid { code: "invalid", message: "missing 'thingId'" }
+        let pid = sp_json_str(args_json, "personId") ?? principal.clone()
+        let details = ssh_policy_read_edit_details(db, ws, tid, pid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match details {
+                .Some(d) => {
+                    w.field_str("host", d.host)
+                    w.field_u64("port", d.port)
+                    w.field_str("user", d.user)
+                    w.field_str("signInKind", d.sign_in_kind)
+                    w.field_array("fingerprints") { mut w =>
+                        for i in 0..d.fingerprints.len() { w.str(d.fingerprints[i]) }
+                    }
+                }
+                .None => w.field_null("host")
+            }
+        }
+        return w.finish()
+    }
+    if method == "ssh.agent_target" {
+        let tid = sp_json_str(args_json, "thingId")
+            ?? fail .Invalid { code: "invalid", message: "missing 'thingId'" }
+        let host = ssh_policy_agent_target(db, tid)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("host", host)
+        }
+        return w.finish()
+    }
+    if method == "ssh.draft_test" {
+        let ws = sp_json_str(args_json, "workspace") ?? "pi"
+        let pid = sp_json_str(args_json, "personId") ?? principal.clone()
+        let is_guest = (sp_json_str(args_json, "guest") ?? "false") == "true"
+        let draft_id = sp_json_str(args_json, "draftId") ?? "default"
+        let mid = sp_json_str(args_json, "machineId") ?? ""
+        let run = ssh_policy_start_draft_test(db, ws, pid, is_guest, draft_id, mid, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("run", run.run_id)
+            w.field_str("draft", run.draft_id)
+            w.field_str("status", run.status)
+        }
+        return w.finish()
+    }
+    if method == "ssh.draft_runs" {
+        let draft_id = sp_json_str(args_json, "draftId") ?? "default"
+        let runs = ssh_policy_runs_for_draft(db, draft_id)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("runs") { mut w =>
+                for i in 0..runs.len() {
+                    w.object { mut w =>
+                        w.field_str("run", runs[i].run_id)
+                        w.field_str("draft", runs[i].draft_id)
+                        w.field_str("status", runs[i].status)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "ssh.set_machine_make" {
+        let allow = (sp_json_str(args_json, "allow") ?? "true") == "true"
+        ssh_policy_set_machine_make(db, allow)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("allow", allow)
+        }
+        return w.finish()
+    }
+    if method == "ssh.upsert_host" {
+        let tid = sp_json_str(args_json, "thingId")
+            ?? fail .Invalid { code: "invalid", message: "missing 'thingId'" }
+        let ws = sp_json_str(args_json, "workspace") ?? "pi"
+        let host = sp_json_str(args_json, "host")
+            ?? fail .Invalid { code: "invalid", message: "missing 'host'" }
+        let port = sp_json_u64(args_json, "port") ?? 22u64
+        let user_name = sp_json_str(args_json, "user") ?? "root"
+        let sign_in = sp_json_str(args_json, "signInKind") ?? "system"
+        let fps = sp_json_str(args_json, "fingerprints") ?? ""
+        ssh_policy_upsert_host(db, tid, ws, host, port, user_name, sign_in, fps)?
+        return "{\"ok\":true}"
+    }
+    fail .Invalid { code: "invalid", message: "ssh: unknown method '$method'" }
+}
