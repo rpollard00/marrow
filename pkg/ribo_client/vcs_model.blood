@@ -1124,3 +1124,188 @@ pub fn VcsService.send(
     v.store.open_comments(session, ids)
     .Ok((mine.len(), payload))
 }
+
+// ── Load slots (`apps/roam/plugins/vcs/load.ts`) ────────────────────────────
+
+/// Concurrency state for `LoadSlots`: bounds simultaneous loads to `max`, hands
+/// finished/failed slots to the first waiting ticket (FIFO), and cancels queued
+/// tickets without running them or leaking their slot.
+@derive(Eq, Show)
+pub struct LoadSlotState {
+    pub max: u64
+    pub running: u64
+    pub next_ticket: u64
+    pub waiting: Vec<u64>
+    pub granted: Vec<u64>
+}
+
+pub fn LoadSlotState.new(max: u64) -> LoadSlotState {
+    LoadSlotState {
+        max: if max == 0u64 { 1u64 } else { max },
+        running: 0u64,
+        next_ticket: 1u64,
+        waiting: [],
+        granted: [],
+    }
+}
+
+/// Shared abort state for a single waiting `LoadSlots` request.
+@derive(Eq, Show)
+pub struct LoadCancelToken {
+    pub reason: Option<str>
+    pub ticket: Option<u64>
+}
+
+pub fn LoadCancelToken.new() -> LoadCancelToken {
+    LoadCancelToken { reason: .None, ticket: .None }
+}
+
+priv fn vec_remove_u64_at(xs: Vec<u64>, idx: u64) -> (Vec<u64>, Option<u64>) {
+    let out: Vec<u64> = []
+    let removed: Option<u64> = .None
+    for i in 0..xs.len() {
+        if i == idx {
+            removed = .Some(xs[i])
+        } else {
+            out.push(xs[i])
+        }
+    }
+    (out, removed)
+}
+
+/// Attempts to acquire a slot immediately, or enqueues a FIFO ticket.
+/// Returns `.Ok(.None)` when acquired immediately, `.Ok(.Some(ticket))` when queued,
+/// or `.Err(reason)` when `cancel_reason` is already set before queueing.
+pub fn LoadSlotState.try_acquire(mut st: LoadSlotState, cancel_reason: Option<str>) -> Result<Option<u64>, str> {
+    if st.running < st.max {
+        st.running += 1u64
+        return .Ok(.None)
+    }
+    if cancel_reason is .Some(reason) {
+        return .Err(reason.clone())
+    }
+    let ticket = st.next_ticket
+    st.next_ticket += 1u64
+    st.waiting.push(ticket)
+    .Ok(.Some(ticket))
+}
+
+/// Polls whether `ticket` has been handed a slot or cancelled while waiting.
+pub fn LoadSlotState.poll_ticket(mut st: LoadSlotState, ticket: u64, cancel_reason: Option<str>) -> Result<bool, str> {
+    let found_granted: Option<u64> = .None
+    for i in 0..st.granted.len() {
+        if st.granted[i] == ticket {
+            found_granted = .Some(i)
+            break
+        }
+    }
+    if found_granted is .Some(gi) {
+        let (next_g, _) = vec_remove_u64_at(st.granted.clone(), gi)
+        st.granted = next_g
+        return .Ok(true)
+    }
+    if cancel_reason is .Some(reason) {
+        for i in 0..st.waiting.len() {
+            if st.waiting[i] == ticket {
+                let (next_w, _) = vec_remove_u64_at(st.waiting.clone(), i)
+                st.waiting = next_w
+                break
+            }
+        }
+        return .Err(reason.clone())
+    }
+    .Ok(false)
+}
+
+/// Removes a cancelled `ticket` from `waiting`; if a slot was already handed to it
+/// in `granted` before cancellation completed, passes that slot on to the next waiter.
+pub fn LoadSlotState.abort_ticket(mut st: LoadSlotState, ticket: u64) -> bool {
+    for i in 0..st.waiting.len() {
+        if st.waiting[i] == ticket {
+            let (next_w, _) = vec_remove_u64_at(st.waiting.clone(), i)
+            st.waiting = next_w
+            return true
+        }
+    }
+    for i in 0..st.granted.len() {
+        if st.granted[i] == ticket {
+            let (next_g, _) = vec_remove_u64_at(st.granted.clone(), i)
+            st.granted = next_g
+            st.release_slot()
+            return true
+        }
+    }
+    false
+}
+
+/// Hands the ending load's slot to the first waiting ticket (FIFO), or decrements `running`.
+pub fn LoadSlotState.release_slot(mut st: LoadSlotState) {
+    if !st.waiting.is_empty() {
+        let (next_w, first) = vec_remove_u64_at(st.waiting.clone(), 0u64)
+        st.waiting = next_w
+        if first is .Some(next) {
+            st.granted.push(next)
+        }
+    } else if st.running > 0u64 {
+        st.running -= 1u64
+    }
+}
+
+/// Aborts a waiting load token with `reason`. Removes its ticket from the queue (or passes
+/// on a just-granted slot) atomically under the `slots` lock so a cancelled load never runs.
+pub fn load_cancel_abort(
+    slots: std.sync.Shared<std.sync.Mutex<LoadSlotState>>,
+    cancel: std.sync.Shared<std.sync.Mutex<LoadCancelToken>>,
+    reason: str
+) {
+    slots.with_mutex { mut st =>
+        let t_opt: Option<u64> = cancel.with_mutex { mut tok =>
+            if tok.reason is .None {
+                tok.reason = .Some(reason.clone())
+            }
+            tok.ticket
+        }
+        if t_opt is .Some(t) {
+            let _ = st.abort_ticket(t)
+        }
+    }
+}
+
+/// Acquires a load slot, waiting in FIFO order until one is free or `cancel` is aborted.
+pub fn load_slot_acquire(
+    slots: std.sync.Shared<std.sync.Mutex<LoadSlotState>>,
+    cancel: std.sync.Shared<std.sync.Mutex<LoadCancelToken>>
+) -> Result<(), str> needs { SshEnvPosix } {
+    let ticket_opt: Result<Option<u64>, str> = slots.with_mutex { mut st =>
+        let r = cancel.with_mutex { tok => tok.reason.clone() }
+        let res = st.try_acquire(r)
+        if res is .Ok(.Some(t)) {
+            cancel.with_mutex { mut tok =>
+                tok.ticket = .Some(t)
+            }
+        }
+        res
+    }
+    let ticket = match ticket_opt {
+        .Ok(.None) => return .Ok(())
+        .Ok(.Some(t)) => t
+        .Err(e) => return .Err(e.clone())
+    }
+    while true {
+        let step: Result<bool, str> = slots.with_mutex { mut st =>
+            let r = cancel.with_mutex { tok => tok.reason.clone() }
+            st.poll_ticket(ticket, r)
+        }
+        match step {
+            .Ok(true) => return .Ok(())
+            .Ok(false) => SshEnvPosix.bp_se_sleep_ms(1)
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Ok(())
+}
+
+/// Releases a load slot held by the caller, handing it to the next waiting ticket (FIFO).
+pub fn load_slot_release(slots: std.sync.Shared<std.sync.Mutex<LoadSlotState>>) {
+    slots.with_mutex { mut st => st.release_slot() }
+}
