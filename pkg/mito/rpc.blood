@@ -2413,10 +2413,27 @@ priv struct RpcBashJob {
 
 /// Runs an interruptible shell command in its own process group so `abort_bash` kills it
 /// immediately (<50 ms) with `cancelled: true` and zero post-abort output (N14).
+/// Kills every tracked detached shell process group (used on stdin EOF after dispose).
+priv fn kill_tracked_detached_bash_groups(
+    bash_pgid: std.sync.Shared<std.sync.Mutex<Option<u32>>>,
+    tracked_pgids: std.sync.Shared<std.sync.Mutex<Vec<u32>>>
+) -> () needs { marrow.sys.PiSysFfi } {
+    let pgids: Vec<u32> = tracked_pgids.with_mutex { mut list => std.mem.take(mut list) }
+    if (bash_pgid.with_mutex { mut p => std.mem.take(mut p) }) is .Some(active_pgid) {
+        let already = for g in pgids { if g == active_pgid { break true } } else { false }
+        if !already { pgids.push(active_pgid) }
+    }
+    for pgid in pgids {
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+    }
+}
+
 priv fn exec_rpc_bash_abortable(
     command: str,
     cwd: str,
     bash_pgid: std.sync.Shared<std.sync.Mutex<Option<u32>>>,
+    tracked_pgids: std.sync.Shared<std.sync.Mutex<Vec<u32>>>,
     bash_aborted: std.sync.Shared<std.sync.Atomic<bool>>
 ) -> (str, i32, bool, bool)
     needs { std.sys.Process, marrow.sys.PiSysFfi }
@@ -2435,6 +2452,10 @@ priv fn exec_rpc_bash_abortable(
     }
     let pgid = child.pid()
     bash_pgid.with_mutex { mut p => p = .Some(pgid) }
+    tracked_pgids.with_mutex { mut list =>
+        let seen = for g in list { if g == pgid { break true } } else { false }
+        if !seen { list.push(pgid) }
+    }
     child.close_stdin()
 
     let collected = std.bytes.Bytes.new()
@@ -2476,6 +2497,13 @@ priv fn exec_rpc_bash_abortable(
 
     let exit_opt = (try child.wait()).ok()
     bash_pgid.with_mutex { mut p => p = .None }
+    tracked_pgids.with_mutex { mut list =>
+        let kept: Vec<u32> = []
+        for g in list {
+            if g != pgid { kept.push(g) }
+        }
+        list = kept
+    }
 
     if was_cancelled || (bash_aborted.with { a => a.load(.SeqCst) }) {
         return ("", -1i32, true, false)
@@ -2807,8 +2835,19 @@ pub fn run_rpc_stdio_async(
     let bash_pgid = std.sync.Shared.new_mutex(Option<u32>.None)
     defer std.sync.Shared.release_mutex(move bash_pgid)
 
+    let tracked_pgids = std.sync.Shared.new_mutex(Vec<u32>.new())
+    defer std.sync.Shared.release_mutex(move tracked_pgids)
+
     let bash_aborted = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move bash_aborted)
+
+    let startup_ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let startup_lines = sess_box.with_mutex { mut s =>
+        s.emit_session_start_once("startup", startup_ts)
+    }
+    if !startup_lines.is_empty() {
+        let _ = write_jsonl_lines_locked(stdout_lock, startup_lines)
+    }
 
     let job_ch = std.sync.Channel.new<RpcPromptJob>(16u64)
     let job_sink = job_ch.sink()
@@ -2823,19 +2862,77 @@ pub fn run_rpc_stdio_async(
             let bw_sess = sess_box.share()
             let bw_out = stdout_lock.share()
             let bw_pgid = bash_pgid.share()
+            let bw_tracked = tracked_pgids.share()
             let bw_aborted = bash_aborted.share()
+            let bw_ext = ext_host.share()
             let bw_cwd = cwd.clone()
             defer std.sync.Shared.release_mutex(move bw_sess)
             defer std.sync.Shared.release_mutex(move bw_out)
             defer std.sync.Shared.release_mutex(move bw_pgid)
+            defer std.sync.Shared.release_mutex(move bw_tracked)
             defer std.sync.Shared.release_atomic(move bw_aborted)
+            defer close_shared_ext_host(move bw_ext)
 
             loop {
                 let .Ok(bjob) = try bash_ch.recv() else { break }
+                // Emit `user_bash` extension hook and fail closed on thrown/invalid results (#9068).
+                let ub_pw = std.json.Writer.new()
+                ub_pw.object { mut w =>
+                    w.field_str("type", "user_bash")
+                    w.field_str("command", bjob.command)
+                    w.field_bool("excludeFromContext", false)
+                    w.field_str("cwd", bw_cwd)
+                }
+                let ub_opts = marrow.mito_extensions.ExtCallOptions {
+                    cwd: bw_cwd.clone(),
+                    has_ui: false,
+                    mode: "rpc",
+                }
+                if ext_host_emit_event(bw_ext, "user_bash", ub_pw.finish(), ub_opts) is .Some(ub_res) {
+                    if ub_res.blocked || !ub_res.errors.is_empty() {
+                        let err_msg = if !ub_res.reason.is_empty() {
+                            ub_res.reason.clone()
+                        } else if !ub_res.errors.is_empty() {
+                            ub_res.errors[0u64].error.clone()
+                        } else {
+                            "user_bash handler failed"
+                        }
+                        let ev_w = std.json.Writer.new()
+                        ev_w.object { mut w =>
+                            w.field_str("type", "extension_error")
+                            w.field_str("event", "user_bash")
+                            w.field_str("error", err_msg)
+                        }
+                        let _ = write_jsonl_lines_locked(bw_out, [
+                            ev_w.finish(),
+                            encode_rpc_err(bjob.req_id_raw, "bash", err_msg),
+                        ])
+                        continue
+                    }
+                    if ub_res.action == "handled" {
+                        let pbytes = std.bytes.of_str(ub_res.payload_json)
+                        let pcur = std.json.Cursor.new(pbytes.view_of())
+                        if c_field(pcur, "result") is .Some(rc) {
+                            if c_raw(rc) is .Some(raw_res) {
+                                let rw = std.json.Writer.new()
+                                rw.object { mut w =>
+                                    write_rpc_id(mut w, bjob.req_id_raw)
+                                    w.field_str("type", "response")
+                                    w.field_str("command", "bash")
+                                    w.field_bool("success", true)
+                                    write_raw_json_or(mut w, "data", raw_res, "{}")
+                                }
+                                let _ = write_jsonl_lines_locked(bw_out, [rw.finish()])
+                                continue
+                            }
+                        }
+                    }
+                }
                 let (output, exit_code, cancelled, truncated) = exec_rpc_bash_abortable(
                     bjob.command,
                     bw_cwd,
                     bw_pgid,
+                    bw_tracked,
                     bw_aborted
                 )
                 if !cancelled {
@@ -3077,9 +3174,12 @@ pub fn run_rpc_stdio_async(
 
         std.sync.Sink.close(job_sink)
         std.sync.Sink.release(move job_sink)
+        std.tasks.Task.join_ok(move worker)
+        // After dispose/active turn finishes on stdin EOF, kill any tracked detached shell trees.
+        bash_aborted.with { a => a.store(true, .SeqCst) }
+        kill_tracked_detached_bash_groups(bash_pgid, tracked_pgids)
         std.sync.Sink.close(bash_sink)
         std.sync.Sink.release(move bash_sink)
-        std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move bash_worker)
         0u8
     }
