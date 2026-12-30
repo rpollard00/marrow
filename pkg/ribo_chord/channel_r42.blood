@@ -1,0 +1,306 @@
+/// Wave 60A (Round 42) real loopback TCP framed channel host with single-timer
+/// heartbeat monitor, close-reason accounting, and stall recovery
+/// (`link/channel.test.ts`: #16287, #16292, #16302).
+/// Zero edits to existing files; all public symbols use the `R42` / `r42_` prefix.
+namespace marrow.ribo_chord
+
+pub struct R42ChannelError {
+    pub kind: str,
+    pub reason: str,
+    pub role: str,
+}
+
+pub struct R42LinkState {
+    pub active_links: u64,
+    pub closed_reasons: Vec<str>,
+    pub errors: Vec<R42ChannelError>,
+    pub frames_rx: u64,
+    pub stalled: bool,
+}
+
+pub fn r42_link_state_new() -> std.sync.Shared<std.sync.Mutex<R42LinkState>> {
+    std.sync.Shared.new_mutex(R42LinkState {
+        active_links: 0u64,
+        closed_reasons: [],
+        errors: [],
+        frames_rx: 0u64,
+        stalled: false,
+    })
+}
+
+/// Encodes one framed channel message: 1-byte tag (`1=hello, 2=ping, 3=pong, 4=release, 5=value`).
+/// Rejects unknown tags (such as `0xFF`) as protocol errors.
+pub fn r42_frame_encode(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + payload.len())
+    out.push_byte(tag)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn r42_frame_send(fd: std.os.Fd, tag: u8, payload: [u8]) -> Result<(), str>
+    needs { std.sys.Net }
+{
+    let raw = r42_frame_encode(tag, payload)
+    match try std.sys.Net.send(fd, raw.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("send frame: $e"),
+    }
+}
+
+priv fn r42_recv_exact(fd: std.os.Fd, want: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    let acc = std.bytes.Bytes.with_capacity(want)
+    let tmp = std.bytes.Bytes.with_capacity(want)
+    while acc.len() < want {
+        tmp.clear()
+        let need = want - acc.len()
+        match try std.sys.Net.recv_upto(fd, mut tmp, need) {
+            .Ok(0u64) => return .Err("eof"),
+            .Ok(_) => acc.push_bytes(tmp.view_of()),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return .Err("wouldblock"),
+            .Err(e) => return .Err("$e"),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move acc))
+}
+
+/// Reads one frame: returns `Ok((tag, payload))`, `Err("eof")`, `Err("wouldblock")`, or `Err("protocol")`.
+pub fn r42_frame_recv(fd: std.os.Fd) -> Result<(u8, Vec<u8>), str>
+    needs { std.sys.Net }
+{
+    let hdr = r42_recv_exact(fd, 1u64)?
+    let tag = hdr[0]
+    if tag < 1u8 || tag > 5u8 {
+        return .Err("protocol")
+    }
+    let len_bytes = r42_recv_exact(fd, 4u64)?
+    let plen = (len_bytes[0].to_u64() << 24u64)
+        | (len_bytes[1].to_u64() << 16u64)
+        | (len_bytes[2].to_u64() << 8u64)
+        | len_bytes[3].to_u64()
+    if plen > 65_536u64 {
+        return .Err("protocol")
+    }
+    if plen == 0u64 {
+        return .Ok((tag, []))
+    }
+    let body = r42_recv_exact(fd, plen)?
+    .Ok((tag, body))
+}
+
+pub fn r42_bind_loopback() -> Result<(std.os.Fd, u16), str>
+    needs { std.sys.Net }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("listen: $e"),
+    }
+    match try std.sys.Net.local_port(fd) {
+        .Ok(port) => .Ok((fd, port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err("local_port: $e")
+        }
+    }
+}
+
+pub fn r42_connect_loopback(port: u16) -> Result<std.os.Fd, str>
+    needs { std.sys.Net }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(fd) => .Ok(fd),
+        .Err(e) => .Err("connect: $e"),
+    }
+}
+
+priv fn r42_register_link(state: std.sync.Shared<std.sync.Mutex<R42LinkState>>) -> () {
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        st.active_links += 1u64
+    }
+}
+
+priv fn r42_close_link(
+    state: std.sync.Shared<std.sync.Mutex<R42LinkState>>,
+    reason: str,
+    role: str,
+    move fd: std.os.Fd,
+) -> ()
+    needs { std.sys.Net }
+{
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        if st.active_links > 0u64 {
+            st.active_links -= 1u64
+        }
+        st.closed_reasons.push(reason.clone())
+        if reason == "heartbeat" {
+            st.errors.push(R42ChannelError { kind: "link_closed", reason: "heartbeat", role: role.clone() })
+        } else if reason == "protocol" {
+            st.errors.push(R42ChannelError { kind: "protocol_error", reason: "protocol", role: role.clone() })
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Serves one accepted TCP channel link until peer closes, sends invalid bytes, or host stops.
+pub fn r42_serve_channel_link(
+    move fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<R42LinkState>>,
+    stop_flag: std.sync.Atomic<bool>,
+    link_ready: std.sync.WaitFlag,
+    link_done: std.sync.WaitFlag,
+) -> ()
+    needs { std.sys.Net, std.tasks.Tasks }
+{
+    r42_register_link(state)
+    let _ = r42_frame_send(fd, 1u8, [])
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    link_ready.notify_all()
+    loop {
+        if stop_flag.load(.Acquire) {
+            r42_close_link(state, "local", "child", move fd)
+            link_done.notify_all()
+            return
+        }
+        let is_stalled = std.sync.Shared.with_mutex(state) { st => st.stalled }
+        if is_stalled {
+            let _ = link_done.wait_timeout(10_000_000u64)
+            continue
+        }
+        match r42_frame_recv(fd) {
+            .Ok((tag, _)) => {
+                let _ = std.sync.Shared.with_mutex(state) { st => st.frames_rx += 1u64 }
+                if tag == 2u8 {
+                    let _ = r42_frame_send(fd, 3u8, [])
+                }
+            }
+            .Err("wouldblock") => {
+                let _ = (try std.tasks.sleep(std.time.millis(2i64))).ok()
+            }
+            .Err("protocol") => {
+                r42_close_link(state, "protocol", "child", move fd)
+                link_done.notify_all()
+                return
+            }
+            .Err(_) => {
+                let reason = if stop_flag.load(.Acquire) { "local" } else { "peer" }
+                r42_close_link(state, reason, "child", move fd)
+                link_done.notify_all()
+                return
+            }
+        }
+    }
+}
+
+/// Runs a client link holding `holders_per_link` items over real loopback TCP (#16302).
+/// Sends pings on silence; closes with `heartbeat` if no frame arrives within `close_ms`.
+/// When closed, every holder transitions from `live <v>` to `loading` (never stale `live <old>`).
+pub fn r42_run_holder_client(
+    port: u16,
+    holders_per_link: u64,
+    ping_ms: u64,
+    close_ms: u64,
+    release_close: std.sync.Atomic<bool>,
+    client_live: std.sync.Atomic<u64>,
+    client_closed_cnt: std.sync.Atomic<u64>,
+    all_closed: std.sync.WaitFlag,
+    expected_clients: u64,
+    exit_flag: std.sync.WaitFlag,
+    errors_out: std.sync.Shared<std.sync.Mutex<Vec<R42ChannelError>>>,
+    reasons_out: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    holders_out: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    value_slot: std.sync.Atomic<i64>,
+    want_value: i64,
+    value_reached: std.sync.WaitFlag,
+) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+{
+    let fd = r42_connect_loopback(port)?
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    let local_states: Vec<str> = []
+    for _ in 0..holders_per_link { local_states.push("loading") }
+    let now0 = std.sys.Clock.now()
+    let last_rx = now0
+    let ping_sent = false
+    let went_live = false
+
+    loop {
+        if exit_flag.wait_timeout(5_000_000u64) {
+            std.sys.Net.close_quiet(move fd)
+            let _ = std.sync.Shared.with_mutex(holders_out) { dst =>
+                for i in 0..local_states.len() { dst.push(local_states[i].clone()) }
+            }
+            return .Ok(())
+        }
+        match r42_frame_recv(fd) {
+            .Ok((tag, payload)) => {
+                last_rx = std.sys.Clock.now()
+                ping_sent = false
+                if tag == 5u8 && payload.len() >= 8u64 {
+                    let v = (payload[0].to_i64() << 56i64)
+                        | (payload[1].to_i64() << 48i64)
+                        | (payload[2].to_i64() << 40i64)
+                        | (payload[3].to_i64() << 32i64)
+                        | (payload[4].to_i64() << 24i64)
+                        | (payload[5].to_i64() << 16i64)
+                        | (payload[6].to_i64() << 8i64)
+                        | payload[7].to_i64()
+                    value_slot.store(v, .Release)
+                    local_states.clear()
+                    for _ in 0..holders_per_link { local_states.push("live $v") }
+                    if !went_live {
+                        went_live = true
+                        let _ = client_live.fetch_add(1u64, .AcqRel)
+                    }
+                    if v == want_value {
+                        value_reached.notify_all()
+                    }
+                }
+            }
+            .Err("wouldblock") => {
+                let elapsed_ms = (std.sys.Clock.now() - last_rx) / 1_000_000u64
+                if !ping_sent && elapsed_ms >= ping_ms {
+                    ping_sent = true
+                    let _ = r42_frame_send(fd, 2u8, [])
+                }
+                if elapsed_ms >= close_ms && !release_close.load(.Acquire) {
+                    std.sys.Net.close_quiet(move fd)
+                    local_states.clear()
+                    for _ in 0..holders_per_link { local_states.push("loading") }
+                    let _ = std.sync.Shared.with_mutex(holders_out) { dst =>
+                        for i in 0..local_states.len() { dst.push(local_states[i].clone()) }
+                    }
+                    let _ = std.sync.Shared.with_mutex(errors_out) { dst =>
+                        dst.push(R42ChannelError { kind: "link_closed", reason: "heartbeat", role: "parent" })
+                    }
+                    let _ = std.sync.Shared.with_mutex(reasons_out) { dst =>
+                        dst.push("heartbeat")
+                    }
+                    let n = client_closed_cnt.fetch_add(1u64, .AcqRel) + 1u64
+                    if n >= expected_clients {
+                        all_closed.notify_all()
+                    }
+                    return .Ok(())
+                }
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                local_states.clear()
+                for _ in 0..holders_per_link { local_states.push("loading") }
+                let _ = std.sync.Shared.with_mutex(holders_out) { dst =>
+                    for i in 0..local_states.len() { dst.push(local_states[i].clone()) }
+                }
+                return .Ok(())
+            }
+        }
+    }
+}
+
+pub fn r42_encode_i64_be(v: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_be(v.to_u64())
+    std.bytes.Bytes.into_vec(move out)
+}

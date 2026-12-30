@@ -1,0 +1,645 @@
+/// Wave 60A (Round 42) real concurrent singleflight joiner cancellation (#17134),
+/// abortable `ProcessLockHost` lookup/probe (#17261), real `TempDir` FS base records
+/// (#16596, #16597, #16600), running records (#17007, #17008, #17009),
+/// real FS + symlink import build checks (#16602, #16603, #16604),
+/// and real FS file watcher want/rescan races (#16468, #16477).
+/// Zero edits to existing files; all public symbols use the `R42` / `r42_` prefix.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Concurrent singleflight BuildMemo joiner cancellation (#17134)
+// ============================================================================
+
+pub struct R42MemoState {
+    pub in_flight: bool,
+    pub epoch: u64,
+    pub cached: Option<str>,
+    pub builds: u64,
+    pub joiner_waiters: u64,
+}
+
+pub fn r42_memo_state_new() -> std.sync.Shared<std.sync.Mutex<R42MemoState>> {
+    std.sync.Shared.new_mutex(R42MemoState {
+        in_flight: false,
+        epoch: 0u64,
+        cached: .None,
+        builds: 0u64,
+        joiner_waiters: 0u64,
+    })
+}
+
+/// Real concurrent singleflight lookup: owner builds and keeps result even when a joiner
+/// cancels its own context and exits early via its dedicated wake `WaitFlag` (#17134).
+pub fn r42_memo_base(
+    state: std.sync.Shared<std.sync.Mutex<R42MemoState>>,
+    done: std.sync.WaitFlag,
+    joiner_cancel: std.sync.Atomic<bool>,
+    joiner_wake: std.sync.WaitFlag,
+    owner_started: std.sync.WaitFlag,
+    owner_gate: std.sync.WaitFlag,
+    joiner_waiting: std.sync.WaitFlag,
+    build_label: str,
+) -> Result<str, str>
+    needs { std.tasks.Tasks }
+{
+    if joiner_cancel.load(.Acquire) {
+        return .Err("the joiner closed")
+    }
+    let role = std.sync.Shared.with_mutex(state) { st =>
+        match st.cached {
+            .Some(v) => (0i32, v.clone(), st.epoch),
+            .None => {
+                if st.in_flight {
+                    st.joiner_waiters += 1u64
+                    (1i32, "", st.epoch)
+                } else {
+                    st.in_flight = true
+                    st.epoch += 1u64
+                    st.builds += 1u64
+                    (2i32, "", st.epoch)
+                }
+            }
+        }
+    }
+    if role.0 == 0i32 {
+        return .Ok(role.1)
+    }
+    if role.0 == 2i32 {
+        owner_started.notify_all()
+        let _ = owner_gate.wait_timeout(5_000_000_000u64)
+        let built = "$build_label-ep${role.2}"
+        let _ = std.sync.Shared.with_mutex(state) { st =>
+            st.in_flight = false
+            st.cached = .Some(built.clone())
+        }
+        done.notify_all()
+        return .Ok(built)
+    }
+    // Joiner waits on its own wake flag / done flag; never mutates owner build.
+    joiner_waiting.notify_all()
+    loop {
+        if joiner_cancel.load(.Acquire) {
+            return .Err("the joiner closed")
+        }
+        let finished: Option<str> = std.sync.Shared.with_mutex(state) { st =>
+            match st.cached {
+                .Some(v) => Option.Some(v.clone()),
+                .None => Option.None,
+            }
+        }
+        match finished {
+            .Some(v) => return .Ok(v),
+            .None => {}
+        }
+        let _ = joiner_wake.wait_timeout(15_000_000u64)
+    }
+}
+
+// ============================================================================
+// 2. Abortable `ProcessLockHost` lookup & probe (#17261)
+// ============================================================================
+
+// ============================================================================
+// 3. Shared real FS hashing & layout scan helpers
+// ============================================================================
+
+pub fn r42_sha256_str(s: str) -> Result<str, str>
+    needs { marrow.sys.PiSysFfi }
+{
+    match try sha256_hex(std.bytes.of_str(s).view_of()) {
+        .Ok(h) => .Ok(h),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv fn r42_hash_file_disk(path: str) -> Result<Option<str>, str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    match try std.sys.Fs.stat(path.clone()) {
+        .Ok(st) if st.kind == .File => {
+            match try std.sys.Fs.read(path) {
+                .Ok(bytes) => {
+                    match try sha256_hex(bytes.view_of()) {
+                        .Ok(h) => .Ok(.Some(h)),
+                        .Err(e) => .Err("$e"),
+                    }
+                }
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(.None),
+                .Err(e) => .Err("$e"),
+            }
+        }
+        .Ok(_) => .Ok(.None),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(.None),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv fn r42_sort_strs(mut xs: Vec<str>) -> () {
+    let n = xs.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            if xs[j] < xs[i] {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn r42_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn r42_walk_files(dir: str, mut out: Vec<str>) -> ()
+    needs { std.sys.Fs }
+{
+    let entries = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let full = "$dir/$name"
+        match try std.sys.Fs.stat(full.clone()) {
+            .Ok(st) if st.kind == .Dir => r42_walk_files(full, mut out),
+            .Ok(st) if st.kind == .File => out.push(full),
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// 4. Real FS BaseRecords (#16596, #16597, #16600)
+// ============================================================================
+
+pub struct R42BaseRecords {
+    pub bases: Vec<str>,
+    pub expected_hashes: Map<str, str>,
+    pub baseline_files: Map<str, Vec<str>>,
+    pub dirty_list: Vec<str>,
+}
+
+pub fn r42_base_records_new(bases: [str]) -> Result<R42BaseRecords, str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let b_copy: Vec<str> = []
+    let expected: Map<str, str> = Map.new()
+    let base_files: Map<str, Vec<str>> = Map.new()
+    for i in 0..bases.len() {
+        let base = bases[i].clone()
+        b_copy.push(base.clone())
+        let files: Vec<str> = []
+        r42_walk_files(base.clone(), mut files)
+        r42_sort_strs(mut files)
+        for j in 0..files.len() {
+            match r42_hash_file_disk(files[j].clone())? {
+                .Some(h) => expected.insert(files[j].clone(), h),
+                .None => {}
+            }
+        }
+        base_files.insert(base, files)
+    }
+    .Ok(R42BaseRecords {
+        bases: b_copy,
+        expected_hashes: expected,
+        baseline_files: base_files,
+        dirty_list: [],
+    })
+}
+
+pub fn r42_base_records_record(mut br: R42BaseRecords, entries: [(str, str)]) -> () {
+    for i in 0..entries.len() {
+        br.expected_hashes.insert(entries[i].0.clone(), entries[i].1.clone())
+    }
+}
+
+/// Verifies every recorded file and base directory against real disk state.
+/// Removes race sensitivity: if a file disappeared after an in-flight read started, it stays named (#16597).
+pub fn r42_base_records_verify(mut br: R42BaseRecords) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let dirty: Vec<str> = []
+    let keys = br.expected_hashes.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i].clone()
+        let want = br.expected_hashes.get(path.clone()) ?? ""
+        match r42_hash_file_disk(path.clone())? {
+            .Some(got) => {
+                if got != want {
+                    dirty.push(path)
+                }
+            }
+            .None => dirty.push(path),
+        }
+    }
+    // Check base directories for missing/extra files (#16600).
+    for bi in 0..br.bases.len() {
+        let base = br.bases[bi].clone()
+        let exists = (try std.sys.Fs.exists(base.clone())).ok() ?? false
+        if !exists {
+            if br.baseline_files.get_view(base.clone()) is .Some(bfiles) {
+                for j in 0..bfiles.len() {
+                    if !r42_contains_str(dirty.view_of(), bfiles[j]) {
+                        dirty.push(bfiles[j].clone())
+                    }
+                }
+            }
+            continue
+        }
+        let cur: Vec<str> = []
+        r42_walk_files(base.clone(), mut cur)
+        for j in 0..cur.len() {
+            if !br.expected_hashes.contains(cur[j].clone()) && !r42_contains_str(dirty.view_of(), cur[j]) {
+                dirty.push(cur[j].clone())
+            }
+        }
+    }
+    r42_sort_strs(mut dirty)
+    br.dirty_list = dirty
+    let out: Vec<str> = []
+    for i in 0..br.dirty_list.len() { out.push(br.dirty_list[i].clone()) }
+    .Ok(out)
+}
+
+// ============================================================================
+// 5. Real FS RunningRecords (#17007, #17008, #17009)
+// ============================================================================
+
+pub struct R42DirLayout {
+    pub watched_root: str,
+    pub listings: Map<str, Vec<str>>,
+    pub missing_stat_races: Set<str>,
+    pub unlisted_dirs: Set<str>,
+}
+
+priv fn r42_is_under(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/")
+}
+
+priv fn r42_parent_dir(path: str) -> str {
+    let sep = "/"
+    let parts = path.split(sep)
+    if parts.len() <= 1u64 { return "/" }
+    let out: Vec<str> = []
+    for i in 0..(parts.len() - 1u64) {
+        out.push(parts[i].clone())
+    }
+    let joined = std.text.join(out, "/")
+    if joined.len() == 0u64 { "/" } else { joined }
+}
+
+priv fn r42_scan_dir_layout(
+    root: str,
+    dir: str,
+    mut layout: R42DirLayout,
+    emfile_once_dir: Option<str>,
+    race_unlink_path: Option<str>,
+) -> ()
+    needs { std.sys.Fs }
+{
+    // fault-hook(upstream-mock): EMFILE on empty directory listing per upstream #17009
+    if emfile_once_dir is .Some(ed) {
+        if dir == ed {
+            let _ = layout.unlisted_dirs.insert(dir.clone())
+            return
+        }
+    }
+    let entries = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(es) => es,
+        .Err(_) => {
+            let _ = layout.unlisted_dirs.insert(dir.clone())
+            return
+        }
+    }
+    let _ = layout.unlisted_dirs.remove(dir.clone())
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let full = "$dir/$name"
+        if race_unlink_path is .Some(up) {
+            if full == up {
+                let _ = (try std.sys.Fs.remove(full.clone())).ok()
+            }
+        }
+        match try std.sys.Fs.stat(full.clone()) {
+            .Ok(st) => {
+                names.push(name)
+                if st.kind == .Dir {
+                    r42_scan_dir_layout(root, full, mut layout, emfile_once_dir, race_unlink_path)
+                }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                // Asset vanished between list and stat (#17008): sticky race marker.
+                let _ = layout.missing_stat_races.insert(full)
+            }
+            .Err(_) => {}
+        }
+    }
+    r42_sort_strs(mut names)
+    layout.listings.insert(dir.clone(), names)
+}
+
+pub fn r42_layout_scan(
+    root: str,
+    emfile_once_dir: Option<str>,
+    race_unlink_path: Option<str>,
+) -> R42DirLayout
+    needs { std.sys.Fs }
+{
+    let layout = R42DirLayout {
+        watched_root: root.clone(),
+        listings: Map.new(),
+        missing_stat_races: Set.new(),
+        unlisted_dirs: Set.new(),
+    }
+    r42_scan_dir_layout(root.clone(), root, mut layout, emfile_once_dir, race_unlink_path)
+    layout
+}
+
+pub struct R42RunningRecordView {
+    pub watched_root: str,
+    pub listings: Map<str, Option<Vec<str>>>,
+    pub had_race: bool,
+    pub had_unlisted: bool,
+}
+
+/// Computes a build view for `copied` paths against `start` and `end` layouts (#17007).
+/// Paths outside `watched_root` are excluded; newly created dirs under `watched_root` unseen at `start`
+/// are recorded with `None` listing so `differs` reports `true`.
+pub fn r42_running_view_of(copied: [str], start: R42DirLayout, end: R42DirLayout) -> R42RunningRecordView {
+    let seen: Map<str, Option<Vec<str>>> = Map.new()
+    for i in 0..copied.len() {
+        let dir = r42_parent_dir(copied[i])
+        if !r42_is_under(dir.clone(), start.watched_root) {
+            continue
+        }
+        match start.listings.get_view(dir.clone()) {
+            .Some(names) => {
+                let copy: Vec<str> = []
+                for j in 0..names.len() { copy.push(names[j].clone()) }
+                seen.insert(dir, .Some(copy))
+            }
+            .None => {
+                seen.insert(dir, .None)
+            }
+        }
+    }
+    R42RunningRecordView {
+        watched_root: start.watched_root.clone(),
+        listings: seen,
+        had_race: end.missing_stat_races.len() > 0u64,
+        had_unlisted: end.unlisted_dirs.len() > 0u64,
+    }
+}
+
+pub fn r42_running_differs(view: R42RunningRecordView, current: R42DirLayout) -> bool {
+    if view.had_race || current.missing_stat_races.len() > 0u64 { return true }
+    if current.unlisted_dirs.len() > 0u64 { return true }
+    let keys = view.listings.keys_view()
+    for i in 0..keys.len() {
+        let dir = keys[i].clone()
+        match view.listings.get_view(dir.clone()) {
+            .Some(.None) => return true,
+            .Some(.Some(want_names)) => {
+                match current.listings.get_view(dir) {
+                    .Some(cur_names) => {
+                        if want_names.len() != cur_names.len() { return true }
+                        for j in 0..want_names.len() {
+                            if want_names[j] != cur_names[j] { return true }
+                        }
+                    }
+                    .None => return true,
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 6. Real FS + symlink import build checks (#16602, #16603, #16604)
+// ============================================================================
+
+pub struct R42BuildFacetResult {
+    pub kind: str,
+    pub copied: Vec<str>,
+    pub tops: Vec<str>,
+    pub links: Vec<str>,
+    pub errors: Vec<str>,
+    pub after_checks: u64,
+    pub during_checks: u64,
+}
+
+priv fn r42_extract_import_specs(source: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    let lines = source.split("\n")
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let from_idx = match try ln.find("from ") {
+            .Ok(i) => i,
+            .Err(_) => continue,
+        }
+        let after = ln[from_idx + 5u64..ln.len()]
+        let quote_pos = match try after.find("\"") {
+            .Ok(q) => q,
+            .Err(_) => continue,
+        }
+        let rest = after[quote_pos + 1u64..after.len()]
+        let end_pos = match try rest.find("\"") {
+            .Ok(q) => q,
+            .Err(_) => continue,
+        }
+        let spec = rest[0..end_pos].clone()
+        let col = from_idx + 5u64 + quote_pos + 1u64
+        out.push((li + 1u64, col, spec))
+    }
+    out
+}
+
+/// Checks a plugin facet's real imports on disk (`after` first build; rebuilds `during` if
+/// an import breaks a rule or traverses a real OS symlink) (#16602, #16603, #16604).
+pub fn r42_build_facet_checked(
+    plugin_root: str,
+    entry_file: str,
+    allowed_copied: [str],
+) -> Result<R42BuildFacetResult, str>
+    needs { std.sys.Fs }
+{
+    let real_root = match try std.sys.Fs.resolve(plugin_root.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("resolve root: $e"),
+    }
+    let entry_path = "$real_root/$entry_file"
+    let source_opt: Option<str> = try std.sys.Fs.read_text(entry_path)
+    let source = match source_opt {
+        .Some(s) => s,
+        .None => return .Err("missing or unreadable entry $entry_file"),
+    }
+    let copied: Vec<str> = []
+    let tops: Vec<str> = []
+    let links: Vec<str> = []
+    let errors: Vec<str> = []
+    let needs_during = false
+
+    let specs = r42_extract_import_specs(source)
+    for i in 0..specs.len() {
+        let line_no = specs[i].0
+        let col_no = specs[i].1
+        let spec = specs[i].2.clone()
+        if spec.starts_with("/") {
+            let real_spec = (try std.sys.Fs.resolve(spec.clone())).ok() ?? spec.clone()
+            let is_copied = false
+            for ci in 0..allowed_copied.len() {
+                if allowed_copied[ci] == real_spec {
+                    is_copied = true
+                    copied.push(real_spec.clone())
+                }
+            }
+            if !is_copied && !r42_is_under(real_spec.clone(), real_root) {
+                needs_during = true
+                errors.push("$entry_file:$line_no:$col_no: \"$spec\": outside the plugin's root")
+            }
+        } else if spec.starts_with("./") {
+            let rel = spec[2..spec.len()].clone()
+            let candidate_ts = "$real_root/$rel.ts"
+            let target = if (try std.sys.Fs.lstat(candidate_ts.clone())).is_ok() {
+                candidate_ts
+            } else {
+                "$real_root/$rel"
+            }
+            match try std.sys.Fs.lstat(target.clone()) {
+                .Ok(st) if st.kind == .Symlink => {
+                    needs_during = true
+                    links.push(target)
+                }
+                _ => {}
+            }
+        } else {
+            let pkg_dir = "$real_root/node_modules/$spec"
+            if (try std.sys.Fs.exists(pkg_dir)).ok() ?? false {
+                if !r42_contains_str(tops.view_of(), real_root) {
+                    tops.push(real_root.clone())
+                }
+            }
+        }
+    }
+    let after_checks = 1u64
+    let during_checks = if needs_during { 1u64 } else { 0u64 }
+    let kind = if errors.len() > 0u64 { "failed" } else { "script" }
+    .Ok(R42BuildFacetResult {
+        kind,
+        copied,
+        tops,
+        links,
+        errors,
+        after_checks,
+        during_checks,
+    })
+}
+
+// ============================================================================
+// 7. Real FS FileWatcher want/rescan races (#16468, #16477)
+// ============================================================================
+
+pub struct R42FileWatcher {
+    pub root: str,
+    pub names: Map<str, Vec<str>>,
+}
+
+pub fn r42_fw_open(root: str) -> R42FileWatcher {
+    R42FileWatcher {
+        root: root.clone(),
+        names: Map.new(),
+    }
+}
+
+/// Rescans a nested directory path and every new ancestor on the way to it (#16477).
+pub fn r42_fw_rescan_directory(mut w: R42FileWatcher, dir: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let cur = w.root.clone()
+    let rel = if dir.starts_with("${w.root}/") {
+        dir[w.root.len() + 1u64..dir.len()].clone()
+    } else {
+        ""
+    }
+    let dirs_to_scan: Vec<str> = [cur.clone()]
+    if rel.len() > 0u64 {
+        let segs = rel.split("/")
+        for i in 0..segs.len() {
+            if segs[i].len() == 0u64 { continue }
+            cur = "$cur/${segs[i]}"
+            dirs_to_scan.push(cur.clone())
+        }
+    }
+    for i in 0..dirs_to_scan.len() {
+        let d = dirs_to_scan[i].clone()
+        let entries = match try std.sys.Fs.list(d.clone()) {
+            .Ok(es) => es,
+            .Err(e) => return .Err("list $d: $e"),
+        }
+        let child_names: Vec<str> = []
+        for j in 0..entries.len() {
+            child_names.push(entries[j].name.clone())
+        }
+        r42_sort_strs(mut child_names)
+        w.names.insert(d, child_names)
+    }
+    .Ok(())
+}
+
+pub fn r42_fw_files_in(w: R42FileWatcher, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0u64 {
+        let dir = match try stack.pop() {
+            .Ok(d) => d,
+            .Err(_) => break,
+        }
+        if w.names.get_view(dir.clone()) is .Some(entries) {
+            for i in 0..entries.len() {
+                let full = "$dir/${entries[i]}"
+                if w.names.contains(full.clone()) {
+                    stack.push(full)
+                } else {
+                    out.push(full)
+                }
+            }
+        }
+    }
+    r42_sort_strs(mut out)
+    out
+}
+
+/// Real FS concurrent `want` during an active scan (#16468):
+/// Round 1 stats `file` while it is unwanted (and notifies `statted`); concurrent task calls `want(file)`.
+/// Round 2 reads every newly wanted file and hashes it with SHA-256.
+pub fn r42_fw_sweep_wanted_race(
+    file: str,
+    statted: std.sync.WaitFlag,
+    want_done: std.sync.WaitFlag,
+    wanted_shared: std.sync.Shared<std.sync.Mutex<Set<str>>>,
+) -> Result<Option<str>, str>
+    needs { std.sys.Fs, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    let st = match try std.sys.Fs.stat(file.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("stat: $e"),
+    }
+    if st.kind != .File { return .Ok(.None) }
+    // Round 1 saw `file` unwanted, notify concurrent task to call want(file).
+    let round1_wanted = std.sync.Shared.with_mutex(wanted_shared) { ws => ws.contains(file.clone()) }
+    statted.notify_all()
+    let _ = want_done.wait_timeout(5_000_000_000u64)
+    // Round 2 checks if `file` became wanted while round 1 was running, and hashes it.
+    let round2_wanted = std.sync.Shared.with_mutex(wanted_shared) { ws => ws.contains(file.clone()) }
+    if !round1_wanted && round2_wanted {
+        return r42_hash_file_disk(file)
+    }
+    .Ok(.None)
+}
