@@ -1,0 +1,323 @@
+/// Wave 62B (Round 45, Batch 156 Delta-Audited) upstream `apps/roam/plugins/*` wired parity tests.
+/// Approved (5): #6950, #525, #526, #2640, #2641.
+namespace marrow.ribod
+
+priv fn r45_open_db(td: std.r#test.TempDir, name: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    marrow.cyto_sqlite.Db.open(std.path.join(td.path(), name), marrow.cyto_sqlite.OPEN_READ_WRITE)?
+}
+
+priv fn r45_outcome_text(out: marrow.mito_tools.ToolOutcome) -> str {
+    let text = ""
+    for i in 0..out.content.len() {
+        match out.content[i] {
+            .Text { text: t } => {
+                if !text.is_empty() { text = "$text\n" }
+                text = "$text$t"
+            }
+            _ => ()
+        }
+    }
+    text
+}
+
+priv fn r45_backup_folder(td_path: str) -> str
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { DaemonError }
+{
+    let bk = std.path.join(td_path, "bk")
+    let _ = fs_sync_put_batch(bk, "server-a", 0u64, 1u64, "a", std.bytes.of_str("db").view_of(), true, .Some(10i64), false)?
+    bk
+}
+
+priv fn r45_exists(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(p)).ok() ?? false
+}
+
+test "parity(roam): [tools/e2e.test.ts] [#6950] offers read, write, edit and bash directly, and they change files on This device" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let td = std.r#test.TempDir.with_prefix("w62b1")?
+        defer { let _ = try td.close() }
+        let db = r45_open_db(td, "t6950.sqlite")?
+        defer db.close()
+        assert(tool_sets_init_db(db).is_ok())
+        assert(tool_sets_make_place(db, "s1", "pi", true).is_ok())
+
+        let callable = tool_sets_callable(db, "s1")
+        assert(callable.contains("pi__tools__coding__read"))
+        assert(callable.contains("pi__tools__coding__write"))
+        assert(callable.contains("pi__tools__coding__edit"))
+        assert(callable.contains("pi__tools__coding__bash"))
+
+        let work = std.path.join(td.path(), "work")
+        std.sys.Fs.make_dir_all(work)?
+        let locks = marrow.mito_tools.new_shared_path_lock_table()
+        defer marrow.mito_tools.release_path_lock_table(move locks)
+
+        let w_out = tool_sets_exec_coding_tool(
+            db, "s1", "write", "{\"path\":\"notes.txt\",\"content\":\"hello\\n\"}", work, 5000u64, locks,
+        )
+        assert(w_out is .Ok(o) && !o.is_error)
+
+        let e_out = tool_sets_exec_coding_tool(
+            db, "s1", "edit", "{\"path\":\"notes.txt\",\"edits\":[{\"oldText\":\"hello\",\"newText\":\"hello world\"}]}", work, 5000u64, locks,
+        )
+        assert(e_out is .Ok(o) && !o.is_error)
+
+        let r_out = tool_sets_exec_coding_tool(
+            db, "s1", "read", "{\"path\":\"notes.txt\"}", work, 5000u64, locks,
+        )
+        match r_out {
+            .Ok(o) => {
+                assert(!o.is_error)
+                assert(r45_outcome_text(o).contains("hello world"))
+            }
+            .Err(_) => assert(false)
+        }
+
+        let b_out = tool_sets_exec_coding_tool(
+            db, "s1", "bash", "{\"command\":\"wc -c notes.txt\"}", work, 5000u64, locks,
+        )
+        match b_out {
+            .Ok(o) => {
+                assert(!o.is_error)
+                assert(r45_outcome_text(o).contains("12"))
+            }
+            .Err(_) => assert(false)
+        }
+
+        let disk_text = std.sys.Fs.read_text(std.path.join(work, "notes.txt"))?
+        assert(disk_text == "hello world\n")
+    }
+}
+
+test "parity(roam): [onboarding.test.ts] [#525] outlives its caller: a page going away mid-pull stops waiting, and the restore stages and restarts by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
+        let td = std.r#test.TempDir.with_prefix("w62b2")?
+        defer { let _ = try td.close() }
+        let bk = r45_backup_folder(td.path())?
+        let store_path = std.path.join(td.path(), "s525.sqlite")
+        let s_init = BackupStoreDb.open(store_path.clone())?
+        s_init.close()
+        let data = std.path.join(td.path(), "d525")
+
+        let gate = SharedRestoreGate.new()
+        defer gate.release()
+        let caller_cancelled = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move caller_cancelled)
+        let entered_ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move entered_ch)
+        let resume_ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move resume_ch)
+        let caller_done_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move caller_done_ch)
+
+        let worker_state: RestoringState = .Idle
+        let caller_res: Result<(), OnboardingError> = .Ok(())
+        let data_w = data.clone()
+        let bk_w = bk.clone()
+        let sp_w = store_path.clone()
+
+        scope {
+            let t_worker = fork {
+                let g_w = gate.share()
+                let ent_w = entered_ch
+                let res_w = resume_ch
+                let done_w = caller_done_ch
+                let st_out: RestoringState = match try BackupStoreDb.open(sp_w.clone()) {
+                    .Ok(sw) => {
+                        let ob = BackupOnboarding.new(data_w.clone(), true, g_w.snapshot())
+                        let st = ob.restore_on_shared_gate(
+                            g_w,
+                            sw,
+                            bk_w,
+                            "a",
+                            .None,
+                            || (),
+                            || { let _ = ent_w.send(1u8) },
+                            res_w,
+                        )
+                        sw.close()
+                        st
+                    }
+                    .Err(e) => .Failed { key: "restoreFailed", details: "$e" }
+                }
+                let _ = done_w.send(1u8)
+                g_w.release()
+                st_out
+            }
+
+            // Wait until the detached worker has entered the real pull phase.
+            let _ = (try entered_ch.recv()).ok()
+            // Caller disconnects mid-pull and stops waiting immediately.
+            caller_cancelled.with { a => a.store(true, .Release) }
+            let _ = caller_done_ch.send(1u8)
+            caller_res = wait_restore_caller(caller_cancelled, caller_done_ch)
+            // Unblock the pull; the detached worker still stages and restarts by itself.
+            let _ = resume_ch.send(1u8)
+            worker_state = match std.tasks.Task.join(move t_worker) { .Ok(v) => v, _ => .Failed { key: "join", details: "" } }
+        }
+
+        assert(caller_res is .Err(.Failed { msg: "the page went away" }))
+        assert(worker_state == .Staged)
+        assert(r45_exists(std.path.join(staged_dir_of(data), ".complete")))
+        let snap = gate.snapshot()
+        assert(snap.committed && snap.restarts == 1u64)
+    }
+}
+
+test "parity(roam): [onboarding.test.ts] [#526] outlives a caller cancelled while it takes the gate: the Pi takes changes again once it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
+        let td = std.r#test.TempDir.with_prefix("w62b3")?
+        defer { let _ = try td.close() }
+        let empty_bk = std.path.join(td.path(), "empty_bk")
+        std.sys.Fs.make_dir_all(empty_bk)?
+        let store_path = std.path.join(td.path(), "s526.sqlite")
+        let s_init = BackupStoreDb.open(store_path.clone())?
+        s_init.close()
+        let data = std.path.join(td.path(), "d526")
+
+        let gate = SharedRestoreGate.new()
+        defer gate.release()
+        let caller_cancelled = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move caller_cancelled)
+        let gate_taken_ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move gate_taken_ch)
+        let resume_ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move resume_ch)
+        let caller_done_ch: std.sync.Channel<u8> = std.sync.Channel.new(2u64)
+        defer std.sync.Channel.release(move caller_done_ch)
+
+        let worker_state: RestoringState = .Idle
+        let caller_res: Result<(), OnboardingError> = .Ok(())
+        let sp_w = store_path.clone()
+        let bk_w = empty_bk.clone()
+        let data_w = data.clone()
+
+        scope {
+            let t_worker = fork {
+                let g_w = gate.share()
+                let taken_w = gate_taken_ch
+                let res_w = resume_ch
+                let st_out: RestoringState = match try BackupStoreDb.open(sp_w.clone()) {
+                    .Ok(sw) => {
+                        let ob = BackupOnboarding.new(data_w.clone(), true, g_w.snapshot())
+                        let st = ob.restore_on_shared_gate(
+                            g_w,
+                            sw,
+                            bk_w,
+                            "a",
+                            .None,
+                            || { let _ = taken_w.send(1u8) },
+                            || (),
+                            res_w,
+                        )
+                        sw.close()
+                        st
+                    }
+                    .Err(e) => .Failed { key: "restoreFailed", details: "$e" }
+                }
+                g_w.release()
+                st_out
+            }
+
+            // Cancel caller right after the worker takes the gate.
+            let _ = (try gate_taken_ch.recv()).ok()
+            caller_cancelled.with { a => a.store(true, .Release) }
+            let _ = caller_done_ch.send(1u8)
+            caller_res = wait_restore_caller(caller_cancelled, caller_done_ch)
+            // Release worker to finish against empty backup folder (no backup of "a").
+            let _ = resume_ch.send(1u8)
+            worker_state = match std.tasks.Task.join(move t_worker) { .Ok(v) => v, _ => .Failed { key: "join", details: "" } }
+        }
+
+        assert(caller_res is .Err(.Failed { .. }))
+        assert(worker_state is .Failed { key: "noBackupThere", .. })
+        // Gate released cleanly: Pi takes changes again.
+        let snap = gate.snapshot()
+        assert(!snap.held && !snap.stuck && !snap.committed)
+        assert(gate.begin("session"))
+        gate.end()
+        let s_after = BackupStoreDb.open(store_path)?
+        defer s_after.close()
+        s_after.add_session("after")?
+        assert(!s_after.is_new_pi())
+    }
+}
+
+test "parity(roam): [get-thing.test.ts] [#2640] throws a failure that is no no-access denial as it came, with no further get" {
+    let calls1 = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move calls1)
+    let c1_cb = std.sync.Shared.share(calls1)
+    let r_mismatch = harness_get_thing_with_getter(
+        "worker",
+        "s1",
+        "test.board",
+        "b1",
+        |_step, contract| {
+            std.sync.Shared.with_mutex(c1_cb) { mut log => log.push(contract.clone()) }
+            .Err(.SchemaMismatch { message: "does not match the served v2" })
+        },
+    )
+    std.sync.Shared.release_mutex(move c1_cb)
+    assert(r_mismatch == .Err(.SchemaMismatch { message: "does not match the served v2" }))
+    let count1 = std.sync.Shared.with_mutex(calls1) { mut log => log.len() }
+    assert(count1 == 1u64)
+
+    let calls2 = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move calls2)
+    let c2_cb = std.sync.Shared.share(calls2)
+    let r_cancel = harness_get_thing_with_getter(
+        "worker",
+        "s1",
+        "test.board",
+        "b1",
+        |_step, contract| {
+            std.sync.Shared.with_mutex(c2_cb) { mut log => log.push(contract.clone()) }
+            .Err(.Cancelled { message: "the call was stopped" })
+        },
+    )
+    std.sync.Shared.release_mutex(move c2_cb)
+    assert(r_cancel == .Err(.Cancelled { message: "the call was stopped" }))
+    let count2 = std.sync.Shared.with_mutex(calls2) { mut log => log.len() }
+    assert(count2 == 1u64)
+}
+
+test "parity(roam): [get-thing.test.ts] [#2641] throws catchingUp, broken, deadline and cancellation at each step as they came, no further get" {
+    let failures: Vec<HarnessGetFailure> = [
+        .CatchingUp { message: "things: the kind's grants are being read again" },
+        .Broken { message: "the binding is broken" },
+        .Deadline { message: "the hold's deadline passed" },
+        .Cancelled { message: "the call was stopped" },
+    ]
+    for fi in 0..failures.len() {
+        let target_fail = failures[fi].clone()
+        for step_idx in 1u64..4u64 {
+            let gets = std.sync.Shared.new_mutex<Vec<str>>([])
+            let gets_cb = std.sync.Shared.share(gets)
+            let res = harness_get_thing_with_getter(
+                "worker",
+                "s1",
+                "test.board",
+                "b",
+                |step, contract| {
+                    std.sync.Shared.with_mutex(gets_cb) { mut log => log.push(contract.clone()) }
+                    if step == step_idx {
+                        .Err(target_fail.clone())
+                    } else if step == 1u64 {
+                        .Err(.NotGiven)
+                    } else {
+                        .Ok("w")
+                    }
+                },
+            )
+            std.sync.Shared.release_mutex(move gets_cb)
+            let n = std.sync.Shared.with_mutex(gets) { mut log => log.len() }
+            std.sync.Shared.release_mutex(move gets)
+            assert(res == .Err(target_fail.clone()))
+            assert(n == step_idx)
+        }
+    }
+}

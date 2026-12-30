@@ -40,6 +40,7 @@ pub struct RestoreFaults {
 }
 
 /// Shared server-lifetime restore gate (persists across backup plugin reloads).
+@derive(Eq, Show)
 pub struct RestoreGate {
     pub held: bool = false
     pub holder: Option<str> = .None
@@ -68,6 +69,56 @@ pub fn RestoreGate.end(mut g: RestoreGate) -> () {
     }
     g.held = false
     g.holder = .None
+}
+
+/// Thread-safe server-lifetime restore gate backed by `std.sync.Shared<std.sync.Mutex<RestoreGate>>`
+/// so a detached restore worker outlives a disconnected or cancelled caller (`#525`, `#526`).
+pub struct SharedRestoreGate {
+    pub inner: std.sync.Shared<std.sync.Mutex<RestoreGate>>
+}
+
+pub fn SharedRestoreGate.new() -> SharedRestoreGate {
+    SharedRestoreGate { inner: std.sync.Shared.new_mutex<RestoreGate>(RestoreGate.new()) }
+}
+
+pub fn SharedRestoreGate.share(sg: SharedRestoreGate) -> SharedRestoreGate {
+    SharedRestoreGate { inner: std.sync.Shared.share(sg.inner) }
+}
+
+pub fn SharedRestoreGate.release(move sg: SharedRestoreGate) -> () {
+    std.sync.Shared.release_mutex(move sg.inner)
+}
+
+pub fn SharedRestoreGate.begin(sg: SharedRestoreGate, holder: str) -> bool {
+    std.sync.Shared.with_mutex(sg.inner) { mut g =>
+        g.begin(holder)
+    }
+}
+
+pub fn SharedRestoreGate.end(sg: SharedRestoreGate) -> () {
+    std.sync.Shared.with_mutex(sg.inner) { mut g =>
+        g.end()
+    }
+}
+
+pub fn SharedRestoreGate.mark_committed(sg: SharedRestoreGate) -> () {
+    std.sync.Shared.with_mutex(sg.inner) { mut g =>
+        g.committed = true
+        g.restarts += 1u64
+    }
+}
+
+pub fn SharedRestoreGate.mark_stuck(sg: SharedRestoreGate, details: str) -> () {
+    std.sync.Shared.with_mutex(sg.inner) { mut g =>
+        g.stuck = true
+        g.stuck_details = details.clone()
+    }
+}
+
+pub fn SharedRestoreGate.snapshot(sg: SharedRestoreGate) -> RestoreGate {
+    std.sync.Shared.with_mutex(sg.inner) { mut g =>
+        g.clone()
+    }
 }
 
 pub fn staged_dir_of(data_dir: str) -> str {
@@ -293,6 +344,102 @@ pub fn BackupOnboarding.restore(
     gate.committed = true
     gate.restarts += 1u64
     ob.state = .Staged
+}
+
+/// Runs a restore transaction on a shared mutex-protected `SharedRestoreGate` (`#525`, `#526`).
+/// Intended to run on a detached `fork` worker task so cancelling or disconnecting the caller
+/// never aborts the restore:
+/// - Acquires `gate` under the real mutex, then calls `on_gate_acquired()`.
+/// - Checks `store.is_new_pi()` strictly after acquiring `gate`.
+/// - Calls `on_pull_entered()` and waits on `pull_resume_ch` before calling `restore_pi_from_folder`
+///   into `<data_dir>/staged`, writing `.complete` atomically on success and releasing `gate` on failure.
+/// - Returns the worker's final `RestoringState` after updating `gate`.
+pub fn BackupOnboarding.restore_on_shared_gate(
+    mut ob: BackupOnboarding,
+    gate: SharedRestoreGate,
+    store: BackupStoreDb,
+    backup_root: str,
+    device: str,
+    carry_over_file: Option<CarryOverFile>,
+    on_gate_acquired: () -> (),
+    on_pull_entered: () -> (),
+    pull_resume_ch: std.sync.Channel<u8>,
+) -> RestoringState
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    if !ob.supervised {
+        let st = RestoringState.Failed { key: "notSupervised", details: "" }
+        ob.state = st.clone()
+        return st
+    }
+    let staged = staged_dir_of(ob.data_dir)
+    let mark = std.path.join(staged, ".complete")
+    let snap = gate.snapshot()
+    if ((try std.sys.Fs.exists(mark)).ok() ?? false) || snap.committed {
+        let key = if snap.held && snap.holder != .Some("backup") { "restoreUnderway" } else { "restoring" }
+        let st = RestoringState.Failed { key, details: "" }
+        ob.state = st.clone()
+        return st
+    }
+    if !gate.begin("backup") {
+        let st = RestoringState.Failed { key: "restoreUnderway", details: "" }
+        ob.state = st.clone()
+        return st
+    }
+    on_gate_acquired()
+
+    if !store.is_new_pi() {
+        gate.end()
+        let st = RestoringState.Failed { key: "notNewPi", details: "" }
+        ob.state = st.clone()
+        return st
+    }
+
+    ob.state = .Pulling
+    on_pull_entered()
+    let _ = (try pull_resume_ch.recv()).ok()
+
+    let pull_res = try restore_pi_from_folder(staged, backup_root, .Some(device.clone()), false, .None)
+    if pull_res is .Err(e) {
+        ob_try_rm_staged(staged)
+        gate.end()
+        let st = match e {
+            .NoBackup { .. } => RestoringState.Failed { key: "noBackupThere", details: "" }
+            .AmbiguousDevice { .. } => RestoringState.Failed { key: "noBackupThere", details: "" }
+            .TargetNotEmpty => RestoringState.Failed { key: "restoring", details: "" }
+            .PullFailed { msg, .. } => RestoringState.Failed { key: "restoreFailed", details: msg.clone() }
+            .Io { msg } => RestoringState.Failed { key: "restoreFailed", details: msg.clone() }
+        }
+        ob.state = st.clone()
+        return st
+    }
+
+    if carry_over_file is .Some(cof) {
+        let _ = try stage_carry_over(staged, .Some(cof.clone()))
+    }
+
+    let _ = RoamNetFfi.write_file_atomic(
+        std.bytes.of_str(staged).view_of(),
+        std.bytes.of_str(".complete").view_of(),
+        std.bytes.of_str("1").view_of(),
+        0o600u32,
+    )
+    gate.mark_committed()
+    ob.state = .Staged
+    .Staged
+}
+
+/// Waits on behalf of an RPC caller until either the caller cancels or the detached
+/// restore worker signals completion on `done_ch` (`#525`, `#526`).
+pub fn wait_restore_caller(
+    caller_cancelled: std.sync.Shared<std.sync.Atomic<bool>>,
+    done_ch: std.sync.Channel<u8>,
+) -> Result<(), OnboardingError> {
+    let _ = (try done_ch.recv()).ok()
+    if (caller_cancelled.with { a => a.load(.Acquire) }) {
+        return .Err(.Failed { msg: "the page went away" })
+    }
+    .Ok(())
 }
 
 /// Applies a completed staged restore to `live_data_dir` on restart, handling recovery key custody:
