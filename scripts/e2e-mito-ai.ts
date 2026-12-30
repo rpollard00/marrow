@@ -36,6 +36,10 @@ interface TurnUsage {
   cacheRead?: number;
   cacheWrite?: number;
   reasoning?: number;
+  /** OpenRouter reported usage accounting. */
+  cost?: number;
+  isByok?: boolean;
+  upstreamCost?: number;
 }
 
 interface MockTurn {
@@ -49,6 +53,11 @@ interface MockTurn {
   httpStatus?: number;
   httpBody?: string;
   contentType?: string;
+  httpHeaders?: Record<string, string>;
+  retryAfter?: string;
+  retryAfterMs?: string;
+  /** Raw SSE frames (already formatted including `data:` / blank lines). */
+  rawSse?: string[];
   /** OpenAI Responses encrypted reasoning replay payload on output_item.done. */
   reasoningEncrypted?: string;
   /** OpenAI Responses: omit response.output_item.done for function calls. */
@@ -66,6 +75,7 @@ interface MockTurn {
 interface CapturedRequest {
   protocol: "completions" | "responses" | "google" | "unknown";
   path: string;
+  query: string;
   method: string;
   headers: Record<string, string>;
   rawBody: string;
@@ -192,6 +202,7 @@ function createMockAiServer() {
       const captured: CapturedRequest = {
         protocol,
         path: url.pathname,
+        query: url.search,
         method: req.method,
         headers,
         rawBody,
@@ -206,13 +217,21 @@ function createMockAiServer() {
       if (turn.httpStatus !== undefined) {
         const status = turn.httpStatus;
         const errBody = turn.httpBody ?? '{"error":{"message":"mock provider error"}}';
-        return new Response(errBody, {
-          status,
-          headers: {
-            "Content-Type": turn.contentType ?? "application/json",
-            ...(turn.httpStatus === 429 ? { "Retry-After": "0" } : {}),
-          },
-        });
+        const respHeaders: Record<string, string> = {
+          "Content-Type": turn.contentType ?? "application/json",
+          ...(turn.httpHeaders ?? {}),
+        };
+        if (turn.retryAfter !== undefined) respHeaders["Retry-After"] = turn.retryAfter;
+        if (turn.retryAfterMs !== undefined) respHeaders["Retry-After-Ms"] = turn.retryAfterMs;
+        if (
+          turn.httpStatus === 429 &&
+          respHeaders["Retry-After"] === undefined &&
+          respHeaders["retry-after"] === undefined &&
+          turn.retryAfterMs === undefined
+        ) {
+          respHeaders["Retry-After"] = "0";
+        }
+        return new Response(errBody, { status, headers: respHeaders });
       }
 
       const streamResponse = (
@@ -281,6 +300,15 @@ function createMockAiServer() {
           },
         });
       };
+
+      if (turn.rawSse !== undefined) {
+        return streamResponse(async (send, closed) => {
+          for (const frame of turn.rawSse!) {
+            if (closed()) return;
+            if (!send(frame)) return;
+          }
+        });
+      }
 
       if (protocol === "completions") {
         const model = typeof body.model === "string" ? body.model : "mock-model";
@@ -354,6 +382,13 @@ function createMockAiServer() {
           }
           if (u.reasoning) {
             usage.completion_tokens_details = { reasoning_tokens: u.reasoning };
+          }
+          if (u.cost !== undefined) {
+            usage.cost = u.cost;
+            usage.is_byok = u.isByok ?? false;
+            if (u.upstreamCost !== undefined) {
+              usage.cost_details = { upstream_inference_cost: u.upstreamCost };
+            }
           }
           if (!sendDelta({}, finish, { usage })) return;
           send("data: [DONE]\n\n");
@@ -794,6 +829,143 @@ function defaultModelsConfig(origin: string) {
           },
         },
       },
+      "s5-mistral": {
+        name: "S5 Mistral Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "mistral-conversations",
+        apiKey: "sk-mistral-key",
+        headers: { "X-Mistral-Hdr": "mistral-hdr" },
+        models: [
+          {
+            id: "mistral-magistral",
+            name: "S5 Mistral Magistral",
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+          },
+          {
+            id: "mistral-effort",
+            name: "S5 Mistral Effort",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+            thinkingLevelMap: {
+              off: "none",
+              minimal: null,
+              low: null,
+              medium: null,
+              high: "high",
+              xhigh: null,
+              max: "max",
+            },
+          },
+          {
+            id: "mistral-plain",
+            name: "S5 Mistral Plain",
+            reasoning: false,
+            input: ["text", "image"],
+            contextWindow: 128000,
+            maxTokens: 2048,
+          },
+        ],
+      },
+      openrouter: {
+        baseUrl: `${origin}/api/v1`,
+        apiKey: "sk-openrouter-key",
+      },
+      groq: {
+        baseUrl: `${origin}/openai/v1`,
+        apiKey: "gsk-loopback-key",
+      },
+      cerebras: {
+        baseUrl: `${origin}/v1`,
+        apiKey: "csk-loopback-key",
+      },
+      xai: {
+        baseUrl: `${origin}/v1`,
+        apiKey: "xai-loopback-key",
+      },
+      azure: {
+        baseUrl: `${origin}/openai/v1?api-version=2025-01-01-preview`,
+        apiKey: "az-loopback-key",
+        headers: { "X-Azure-Custom": "az-hdr" },
+      },
+      "s5-ollama": {
+        name: "S5 Ollama Local Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        models: [
+          { id: "llama-local", name: "S5 Local Llama", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
+      "s5-azdep": {
+        name: "S5 Azure Deployment Path Loopback",
+        baseUrl: `${origin}/openai/deployments/mydeploy?api-version=2024-10-21`,
+        api: "azure-openai-responses",
+        apiKey: "sk-azdep-key",
+        models: [
+          { id: "dep-model", name: "S5 Azure Deploy Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
+      "s5-azdefault": {
+        name: "S5 Azure Default Version Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "azure-openai-responses",
+        apiKey: "sk-azdef-key",
+        models: [
+          { id: "dep-default", name: "S5 Azure Default Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
+      "s5-authcust": {
+        name: "S5 Custom Auth Header Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        apiKey: "sk-provider-secret",
+        headers: { Authorization: "Bearer custom-auth-token", "X-Static": "static-hdr" },
+        models: [
+          {
+            id: "cust-model",
+            name: "S5 Custom Auth Model",
+            reasoning: false,
+            contextWindow: 64000,
+            maxTokens: 2048,
+            headers: { "X-Model-Env": "${S5_HEADER_ENV}", "X-Model-Cmd": "!printf 'model-cmd-ok'" },
+          },
+        ],
+      },
+      "s5-authon": {
+        name: "S5 AuthHeader True Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        apiKey: "sk-authon-secret",
+        authHeader: true,
+        headers: { Authorization: "Bearer ignored-config-token", "X-AuthOn": "yes" },
+        models: [
+          { id: "authon-model", name: "S5 AuthOn Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
+      "s5-azcust": {
+        name: "S5 Azure Custom Header Loopback",
+        baseUrl: `${origin}/v1?api-version=2024-10-21`,
+        api: "azure-openai-responses",
+        apiKey: "az-provider-secret",
+        headers: { "api-key": "custom-az-key", "X-Az": "yes" },
+        models: [
+          { id: "azcust-model", name: "S5 Azure Custom Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
+      "s5-gcust": {
+        name: "S5 Google Custom Header Loopback",
+        baseUrl: `${origin}/v1beta`,
+        api: "google-generative-ai",
+        apiKey: "google-provider-secret",
+        headers: { "x-goog-api-key": "custom-goog-key", "X-Goog-Extra": "gb" },
+        models: [
+          { id: "gem-cust", name: "S5 Gemini Custom Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+        ],
+      },
     },
   };
 }
@@ -1121,6 +1293,11 @@ class RpcClient {
     this.proc.stdin.flush();
   }
 
+  sendRawLine(line: string) {
+    this.proc.stdin.write(`${line}\n`);
+    this.proc.stdin.flush();
+  }
+
   waitFor(
     pred: (ev: Record<string, unknown>) => boolean,
     label: string,
@@ -1255,6 +1432,244 @@ async function main() {
     } finally {
       await rpc.close().catch(() => {});
     }
+  };
+
+  const abortThenFollowUpRpcScenario = async (
+    env: IsolatedEnv,
+    provider: string,
+    model: string,
+    slowTurn: MockTurn,
+  ) => {
+    mock.setTurns([slowTurn, { text: "FOLLOWUP_CLEAN_OK" }]);
+    const rpc = new RpcClient(
+      bin,
+      [...BASE_FLAGS, "--provider", provider, "--model", model, "--mode", "rpc", "--session-dir", env.sessionsDir, "--tools", "none"],
+      env,
+    );
+    try {
+      rpc.send({ id: "p1", type: "prompt", message: "Stream slowly" });
+      const p1 = await rpc.waitForResponse("p1");
+      assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+      await rpc.waitFor(
+        (ev) => ev.type === "message_update" && JSON.stringify(ev).includes("slow-0"),
+        "first slow chunk",
+        15_000,
+      );
+      const t0 = performance.now();
+      rpc.send({ id: "a1", type: "abort" });
+      const a1 = await rpc.waitForResponse("a1");
+      assert(a1.success === true, `abort failed: ${JSON.stringify(a1)}`);
+      const abortedEnd = await rpc.waitFor(
+        (ev) => ev.type === "agent_end" && ev.aborted === true,
+        "agent_end(aborted=true)",
+        10_000,
+      );
+      const elapsed = Math.round(performance.now() - t0);
+      assert(abortedEnd.aborted === true, `expected aborted agent_end: ${JSON.stringify(abortedEnd)}`);
+      assert(elapsed < 4_000, `abort took too long (${elapsed}ms)`);
+      await waitUntil(() => mock.abortedCount > 0, 2_000, "mock SSE abort");
+
+      rpc.send({ id: "p2", type: "prompt", message: "Continue cleanly" });
+      const p2 = await rpc.waitForResponse("p2");
+      assert(p2.success === true, `follow-up prompt failed: ${JSON.stringify(p2)}`);
+      const followMsg = await rpc.waitFor(
+        (ev) =>
+          ev.type === "message_end" &&
+          (ev.message as Record<string, unknown> | undefined)?.role === "assistant" &&
+          JSON.stringify(ev).includes("FOLLOWUP_CLEAN_OK"),
+        "follow-up assistant message",
+        15_000,
+      );
+      assert(
+        messageStopReason(followMsg.message as Record<string, unknown>) === "stop",
+        `follow-up not clean stop: ${JSON.stringify(followMsg)}`,
+      );
+      await rpc.waitFor(
+        (ev) => ev.type === "agent_end" && ev.aborted === false,
+        "follow-up agent_end(aborted=false)",
+        10_000,
+      );
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req2 = mock.requests[1];
+      let parsed2: Record<string, unknown> = {};
+      try {
+        parsed2 = JSON.parse(req2.rawBody) as Record<string, unknown>;
+      } catch (err) {
+        assert(false, `follow-up request body invalid JSON: ${String(err)}`);
+      }
+      if (provider === "s5-google") {
+        assert(req2.path.includes(`/models/${model}:streamGenerateContent`), `follow-up request path=${req2.path}`);
+      } else {
+        assert(parsed2.model !== undefined, `follow-up request missing model: ${req2.rawBody.slice(0, 200)}`);
+      }
+      assert(req2.rawBody.includes("Continue cleanly"), `follow-up request missing user prompt: ${req2.rawBody.slice(0, 600)}`);
+      assert(!req2.rawBody.includes("slow-49"), "follow-up request leaked last aborted chunk");
+      await waitUntil(() => mock.inFlightCount === 0, 2_000, "aborted stream cleanup");
+      assert(mock.inFlightCount === 0, `in-flight requests leaked: ${mock.inFlightCount}`);
+      const code = await rpc.close();
+      assert(code === 0, `rpc exited ${code}: stderr=${rpc.stderr}`);
+      return `aborted in ${elapsed}ms then clean follow-up (2 requests, serverAborted=${mock.abortedCount})`;
+    } finally {
+      await rpc.close().catch(() => {});
+    }
+  };
+
+  const rpcTruncatedThenFollowUpScenario = async (
+    env: IsolatedEnv,
+    provider: string,
+    model: string,
+    errorNeedle: string,
+  ) => {
+    mock.setTurns([
+      {
+        slowChunks: 1,
+        slowDelayMs: 1,
+        slowTextPrefix: "slow",
+      },
+      { text: "RECOVERED_AFTER_TRUNCATION" },
+    ]);
+    // Replace first turn with a truncated raw SSE stream for the selected protocol.
+    if (provider === "s5-responses") {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ type: "response.created", response: { id: "resp_trunc", status: "in_progress", model } }),
+            sseFrame({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "partial-before-eof" }),
+          ],
+        },
+        { text: "RECOVERED_AFTER_TRUNCATION" },
+      ]);
+    } else if (provider === "s5-google") {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ candidates: [{ content: { role: "model", parts: [{ text: "partial-before-eof" }] } }] }),
+          ],
+        },
+        { text: "RECOVERED_AFTER_TRUNCATION" },
+      ]);
+    } else {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ id: "chatcmpl-trunc", object: "chat.completion.chunk", created: 1, model, choices: [{ index: 0, delta: { role: "assistant", content: "partial-before-eof" }, finish_reason: null }] }),
+            "data: [DONE]\n\n",
+          ],
+        },
+        { text: "RECOVERED_AFTER_TRUNCATION" },
+      ]);
+    }
+    const rpc = new RpcClient(
+      bin,
+      [...BASE_FLAGS, "--provider", provider, "--model", model, "--mode", "rpc", "--session-dir", env.sessionsDir, "--tools", "none"],
+      env,
+    );
+    try {
+      rpc.send({ id: "p1", type: "prompt", message: "Truncated stream prompt" });
+      const p1 = await rpc.waitForResponse("p1");
+      assert(p1.success === true, `first prompt failed: ${JSON.stringify(p1)}`);
+      const errEvt = await rpc.waitFor(
+        (ev) => {
+          const serialized = JSON.stringify(ev);
+          return (ev.type === "message_end" || ev.type === "agent_end") && serialized.includes(errorNeedle);
+        },
+        `truncated error containing ${errorNeedle}`,
+        15_000,
+      );
+      assert(mock.requests.length === 1, `truncated turn should issue 1 request, got ${mock.requests.length}`);
+      rpc.send({ id: "p2", type: "prompt", message: "Continue after truncation" });
+      const p2 = await rpc.waitForResponse("p2");
+      assert(p2.success === true, `recovery prompt failed: ${JSON.stringify(p2)}`);
+      const okMsg = await rpc.waitFor(
+        (ev) =>
+          ev.type === "message_end" &&
+          (ev.message as Record<string, unknown> | undefined)?.role === "assistant" &&
+          JSON.stringify(ev).includes("RECOVERED_AFTER_TRUNCATION"),
+        "recovered assistant message",
+        15_000,
+      );
+      assert(messageStopReason(okMsg.message as Record<string, unknown>) === "stop", `recovery not clean stop: ${JSON.stringify(okMsg)}`);
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const code = await rpc.close();
+      assert(code === 0, `rpc exited ${code}: stderr=${rpc.stderr}`);
+      return `error surfaced (${errorNeedle}), follow-up recovered cleanly`;
+    } finally {
+      await rpc.close().catch(() => {});
+    }
+  };
+
+  const retrySettings = (maxRetries: number, maxRetryDelayMs: number) =>
+    `${JSON.stringify(
+      {
+        retry: {
+          enabled: false,
+          maxRetries: 0,
+          provider: { maxRetries, maxRetryDelayMs },
+        },
+        cacheWarming: "off",
+        autoCompact: false,
+      },
+      null,
+      2,
+    )}\n`;
+
+  const runSurrogateToolLoop = async (
+    env: IsolatedEnv,
+    provider: string,
+    model: string,
+    kind: "completions" | "responses" | "google" | "mistral",
+  ) => {
+    const filePath = join(env.cwd, "surrogate.txt");
+    writeFileSync(
+      filePath,
+      "tool lone:\\uD83D low:\\uDE48 pair:\\uD83D\\uDE48 emoji:🙈 cjk:日本語\n",
+      "utf8",
+    );
+    mock.setTurns([
+      {
+        toolCalls: [{ id: "call_sur_tool", name: "read", arguments: { path: "surrogate.txt" } }],
+      },
+      { text: "SURROGATE_TOOL_DONE" },
+    ]);
+    const res = await runMito(
+      bin,
+      modelArgs(provider, model, ["--mode", "json", "--tools", "read", "Read surrogate file"]),
+      env,
+    );
+    assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+    const events = parseJsonLines(res.stdout);
+    const { ends } = toolExecutions(events);
+    assert(ends.get("call_sur_tool")?.isError === false, `tool failed: ${JSON.stringify(ends.get("call_sur_tool"))}`);
+    assert(ends.get("call_sur_tool")!.text.includes("🙈"), "tool result lost emoji");
+    assert(messageText(lastAssistant(events)).includes("SURROGATE_TOOL_DONE"), "final text missing");
+    assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+    const req2 = mock.requests[1];
+    const raw = req2.rawBody;
+    const expected = "tool lone: low: pair:\\uD83D\\uDE48 emoji:🙈 cjk:日本語\n";
+    assert(!raw.includes("lone:\\uD83D"), `lone high surrogate leaked in outbound ${kind} body`);
+    assert(!raw.includes("low:\\uDE48"), `lone low surrogate leaked in outbound ${kind} body`);
+    assert((raw.match(/\\uD83D/gi) ?? []).length === 1, `${kind}: expected one valid high surrogate escape in raw body`);
+    assert((raw.match(/\\uDE48/gi) ?? []).length === 1, `${kind}: expected one valid low surrogate escape in raw body`);
+    assert(raw.includes("🙈") && raw.includes("日本語"), `${kind}: emoji/CJK missing in raw body`);
+    const body = req2.body as Record<string, any>;
+    if (kind === "completions" || kind === "mistral") {
+      const msgs = body.messages as Array<Record<string, any>>;
+      const toolMsg = msgs.find((m) => m.role === "tool");
+      assert(toolMsg !== undefined, "tool message missing in replay");
+      assert(String(toolMsg!.content) === expected, `${kind} tool result mismatch: ${JSON.stringify(toolMsg!.content)}`);
+    } else if (kind === "responses") {
+      const input = body.input as Array<Record<string, any>>;
+      const out = input.find((it) => it.type === "function_call_output");
+      assert(out !== undefined, "function_call_output missing in replay");
+      assert(out!.output === expected, `responses tool output mismatch: ${JSON.stringify(out!.output)}`);
+    } else {
+      const contents = body.contents as Array<Record<string, any>>;
+      const respPart = contents.flatMap((c) => (c.parts ?? []) as Array<Record<string, any>>).find((p) => p.functionResponse !== undefined);
+      assert(respPart !== undefined, "functionResponse missing in replay");
+      const out = respPart!.functionResponse.response.output;
+      assert(out === expected, `google tool output mismatch: ${JSON.stringify(out)}`);
+    }
+    return `${kind} outbound tool result sanitized; valid pair/emoji/CJK preserved`;
   };
 
   try {
@@ -2146,6 +2561,926 @@ async function main() {
         slowDelayMs: 120,
         slowTextPrefix: "slow",
       });
+    });
+
+    // ======================================================================
+    // Mistral Conversations wire contracts
+    // ======================================================================
+
+    await runScenario("43. Mistral wire: headers, x-affinity, prompt_cache_key, reasoning_effort, native thinking SSE", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ id: "mistral-1", choices: [{ index: 0, delta: { content: [{ type: "thinking", thinking: [{ type: "text", text: "M think " }] }] } }] }),
+            sseFrame({ id: "mistral-1", choices: [{ index: 0, delta: { content: [{ type: "thinking", thinking: [{ type: "text", text: "done" }] }, { type: "text", text: "M answer" }] } }] }),
+            sseFrame({
+              id: "mistral-1",
+              choices: [{ index: 0, finish_reason: "stop", delta: {} }],
+              usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25, prompt_tokens_details: { cached_tokens: 3 } },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-mistral", "mistral-effort", ["--thinking", "high", "--mode", "json", "Mistral prompt"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      assert(thinkingDeltas(events) === "M think done", `thinking=${JSON.stringify(thinkingDeltas(events))}`);
+      assert(textDeltas(events) === "M answer", `text=${JSON.stringify(textDeltas(events))}`);
+      const msg = lastAssistant(events);
+      assert(messageText(msg) === "M answer", `message text=${messageText(msg)}`);
+      assert(messageStopReason(msg) === "stop", `stopReason=${messageStopReason(msg)}`);
+      const usage = messageUsage(msg);
+      assert(usage.input === 17 && usage.cacheRead === 3 && usage.output === 5 && usage.totalTokens === 25, `usage=${JSON.stringify(usage)}`);
+
+      const req = mock.requests[0];
+      assert(req.protocol === "completions", `protocol=${req.protocol}`);
+      assert(req.path === "/v1/chat/completions", `path=${req.path}`);
+      assert(req.headers.authorization === "Bearer sk-mistral-key", `auth=${req.headers.authorization}`);
+      assert(headerValue(req, "accept") === "text/event-stream", `accept=${headerValue(req, "accept")}`);
+      assert(headerValue(req, "x-mistral-hdr") === "mistral-hdr", `custom header missing: ${JSON.stringify(req.headers)}`);
+      assert(typeof headerValue(req, "user-agent") === "string" && String(headerValue(req, "user-agent")).length > 0, "user-agent missing");
+      const affinity = headerValue(req, "x-affinity");
+      assert(typeof affinity === "string" && affinity.length > 0, `x-affinity missing: ${JSON.stringify(req.headers)}`);
+      const body = req.body as Record<string, any>;
+      assert(body.stream === true, "stream != true");
+      assert(body.model === "mistral-effort", `model=${body.model}`);
+      assert(body.reasoning_effort === "high", `reasoning_effort=${JSON.stringify(body.reasoning_effort)}`);
+      assert(body.prompt_mode === undefined, `prompt_mode should be absent: ${JSON.stringify(body.prompt_mode)}`);
+      assert(body.prompt_cache_key === affinity, `prompt_cache_key=${body.prompt_cache_key} affinity=${affinity}`);
+      const msgs = body.messages as Array<Record<string, any>>;
+      assert(msgs[0].role === "system" && typeof msgs[0].content === "string" && msgs[0].content.length > 0, `system missing: ${JSON.stringify(msgs[0])}`);
+      assert(msgs.some((m) => m.role === "user" && String(m.content).includes("Mistral prompt")), "user prompt missing");
+      return `path=/v1/chat/completions, x-affinity=${affinity}, reasoning_effort=high, native thinking/text/usage ok`;
+    });
+
+    await runScenario("44. Mistral Magistral prompt_mode reasoning and thinking-off omission", async (env) => {
+      mock.setTurns([{ text: "MAG_HIGH_OK" }, { text: "MAG_OFF_OK" }]);
+      const rHigh = await runMito(bin, modelArgs("s5-mistral", "mistral-magistral", ["--thinking", "high", "--print", "hi"]), env);
+      assert(rHigh.code === 0, `high exit ${rHigh.code}: ${rHigh.stderr}`);
+      const bodyHigh = mock.requests[0].body as Record<string, any>;
+      assert(bodyHigh.prompt_mode === "reasoning", `expected prompt_mode=reasoning: ${JSON.stringify(bodyHigh.prompt_mode)}`);
+      assert(bodyHigh.reasoning_effort === undefined, `expected no reasoning_effort: ${JSON.stringify(bodyHigh.reasoning_effort)}`);
+      const rOff = await runMito(bin, modelArgs("s5-mistral", "mistral-magistral", ["--thinking", "off", "--print", "hi"]), env);
+      assert(rOff.code === 0, `off exit ${rOff.code}: ${rOff.stderr}`);
+      const bodyOff = mock.requests[1].body as Record<string, any>;
+      assert(bodyOff.prompt_mode === undefined && bodyOff.reasoning_effort === undefined, `thinking-off emitted controls: ${JSON.stringify(bodyOff)}`);
+      return "Magistral high uses prompt_mode=reasoning; off omits reasoning controls";
+    });
+
+    await runScenario("45. Mistral tool loop replays 9-char tool id, prefix:false, thinking-off reasoning_effort none", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              id: "m-tool",
+              choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_read_1", type: "function", function: { name: "read", arguments: '{"path":' } }] } }],
+            }),
+            sseFrame({
+              id: "m-tool",
+              choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] }, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+        { text: "MISTRAL_TOOL_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-mistral", "mistral-effort", ["--thinking", "off", "--mode", "json", "--tools", "read", "Read file"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_read_1")?.isError === false, `tool execution failed: ${JSON.stringify(ends.get("call_read_1"))}`);
+      assert(ends.get("call_read_1")!.text.includes("ALPHA_FILE_CONTENT"), "read result wrong");
+      assert(messageText(lastAssistant(events)).includes("MISTRAL_TOOL_DONE"), "final text missing");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const body2 = mock.requests[1].body as Record<string, any>;
+      assert(body2.reasoning_effort === "none", `thinking-off reasoning_effort=${JSON.stringify(body2.reasoning_effort)}`);
+      const msgs2 = body2.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst !== undefined && asst.prefix === false, `assistant missing prefix:false: ${JSON.stringify(asst)}`);
+      const tc = asst!.tool_calls[0] as Record<string, any>;
+      const normId = String(tc.id);
+      assert(/^[A-Za-z0-9]{9}$/.test(normId), `tool call id not 9-char alphanumeric: ${normId}`);
+      const toolMsg = msgs2.find((m) => m.role === "tool");
+      assert(toolMsg !== undefined && toolMsg.tool_call_id === normId, `tool_call_id mismatch: ${JSON.stringify(toolMsg)}`);
+      assert(String(toolMsg!.content).includes("ALPHA_FILE_CONTENT"), "tool content missing in replay");
+      return `normalized tool id=${normId}, prefix:false, reasoning_effort=none`;
+    });
+
+    // ======================================================================
+    // OpenRouter / xAI / Groq / Cerebras / Ollama / Azure wire contracts
+    // ======================================================================
+
+    await runScenario("46. OpenRouter wire: attribution+affinity headers, reasoning effort high, wire body", async (env) => {
+      mock.setTurns([{ reasoning: ["or think"], text: "OPENROUTER_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("openrouter", "moonshotai/kimi-k2.6", ["--thinking", "high", "--print", "or prompt"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("OPENROUTER_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.path === "/api/v1/chat/completions", `path=${req.path}`);
+      assert(req.headers.authorization === "Bearer sk-openrouter-key", `auth=${req.headers.authorization}`);
+      assert(headerValue(req, "http-referer") === "https://pi.dev", `referer=${headerValue(req, "http-referer")}`);
+      assert(headerValue(req, "x-openrouter-title") === "pi", `title=${headerValue(req, "x-openrouter-title")}`);
+      assert(headerValue(req, "x-openrouter-categories") === "cli-agent", `categories=${headerValue(req, "x-openrouter-categories")}`);
+      assert(typeof headerValue(req, "x-session-id") === "string" && headerValue(req, "x-session-id")!.length > 0, `x-session-id missing: ${JSON.stringify(req.headers)}`);
+      const body = req.body as Record<string, any>;
+      assert(JSON.stringify(body.reasoning) === '{"effort":"high"}', `reasoning=${JSON.stringify(body.reasoning)}`);
+      assert(body.model === "moonshotai/kimi-k2.6", `model=${body.model}`);
+      assert(body.stream === true, "stream != true");
+      return "OpenRouter path/auth/attribution/affinity/reasoning high verified";
+    });
+
+    await runScenario("47. OpenRouter thinking off sends reasoning.effort none and reports provider cost (non-BYOK + BYOK)", async (env) => {
+      mock.setTurns([
+        { text: "OR_OFF_OK" },
+        {
+          text: "OR_COST_OK",
+          usage: { input: 100, output: 20, total: 120, cost: 0.004, isByok: false, upstreamCost: 0.003 },
+        },
+        {
+          text: "OR_BYOK_OK",
+          usage: { input: 100, output: 20, total: 120, cost: 0.0002, isByok: true, upstreamCost: 0.003 },
+        },
+      ]);
+      const rOff = await runMito(bin, modelArgs("openrouter", "moonshotai/kimi-k2.6", ["--thinking", "off", "--print", "off"]), env);
+      assert(rOff.code === 0, `off exit ${rOff.code}: ${rOff.stderr}`);
+      const bodyOff = mock.requests[0].body as Record<string, any>;
+      assert(JSON.stringify(bodyOff.reasoning) === '{"effort":"none"}', `reasoning off=${JSON.stringify(bodyOff.reasoning)}`);
+
+      const rCost = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--mode", "json", "cost"]), env);
+      assert(rCost.code === 0, `cost exit ${rCost.code}: ${rCost.stderr}`);
+      const usageCost = messageUsage(lastAssistant(parseJsonLines(rCost.stdout)));
+      const total1 = Number((usageCost.cost as Record<string, unknown>).total);
+      assert(Math.abs(total1 - 0.004) < 1e-6, `non-BYOK cost total=${total1} usage=${JSON.stringify(usageCost)}`);
+
+      const rByok = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--mode", "json", "byok"]), env);
+      assert(rByok.code === 0, `byok exit ${rByok.code}: ${rByok.stderr}`);
+      const usageByok = messageUsage(lastAssistant(parseJsonLines(rByok.stdout)));
+      const total2 = Number((usageByok.cost as Record<string, unknown>).total);
+      assert(Math.abs(total2 - 0.0032) < 1e-6, `BYOK cost total=${total2} usage=${JSON.stringify(usageByok)}`);
+      return `reasoning.effort=none; costs nonByok=${total1} byok=${total2}`;
+    });
+
+    await runScenario("48. xAI catalog routes built-in models through Responses with wire body/headers", async (env) => {
+      const list = await runMito(bin, [...BASE_FLAGS, "--list-models", "xai"], env);
+      assert(list.code === 0, `list exit ${list.code}: ${list.stderr}`);
+      assert(list.stdout.includes("xai\tgrok-4.7\t500000\t500000\tyes\tyes"), `grok-4.7 row missing: ${list.stdout}`);
+      assert(list.stdout.includes("xai\tgrok-4.3\t256000\t64000\tyes\tyes"), `grok-4.3 row missing: ${list.stdout}`);
+
+      mock.setTurns([{ text: "XAI_MEDIUM_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("xai", "grok-4.5", ["--thinking", "medium", "--system-prompt", "xAI developer system", "--print", "hi xai"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("XAI_MEDIUM_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.protocol === "responses", `protocol=${req.protocol}`);
+      assert(req.path === "/v1/responses", `path=${req.path}`);
+      assert(req.headers.authorization === "Bearer xai-loopback-key", `auth=${req.headers.authorization}`);
+      const ua = headerValue(req, "user-agent") ?? "";
+      assert(ua.startsWith("pi/"), `user-agent=${ua}`);
+      assert(typeof headerValue(req, "session-id") === "string", `session-id missing: ${JSON.stringify(req.headers)}`);
+      assert(headerValue(req, "session_id") === undefined, `session_id must not be sent: ${JSON.stringify(req.headers)}`);
+      const body = req.body as Record<string, any>;
+      assert(body.model === "grok-4.5", `model=${body.model}`);
+      assert(body.stream === true, "stream != true");
+      assert(body.store === false, `store=${JSON.stringify(body.store)}`);
+      assert(typeof body.prompt_cache_key === "string" && body.prompt_cache_key.length > 0, `prompt_cache_key missing: ${JSON.stringify(body)}`);
+      assert(body.prompt_cache_retention === undefined, `xai must omit prompt_cache_retention: ${JSON.stringify(body.prompt_cache_retention)}`);
+      assert(JSON.stringify(body.reasoning) === '{"effort":"medium"}', `reasoning=${JSON.stringify(body.reasoning)}`);
+      assert(JSON.stringify(body.include) === '["reasoning.encrypted_content"]', `include=${JSON.stringify(body.include)}`);
+      assert(body.instructions === undefined, `xai must use developer input instead of instructions: ${JSON.stringify(body.instructions)}`);
+      const input = body.input as Array<Record<string, any>>;
+      assert(input.some((it) => it.role === "developer" && String(it.content).includes("xAI developer system")), `developer system missing: ${JSON.stringify(input.slice(0, 3))}`);
+      return `list rows + /responses store:false include encrypted developer input reasoning=medium`;
+    });
+
+    await runScenario("49. xAI thinking off omits reasoning; grok-4.7 xhigh effort honored", async (env) => {
+      mock.setTurns([{ text: "XAI_OFF_OK" }, { text: "XAI_XHIGH_OK" }]);
+      const rOff = await runMito(bin, modelArgs("xai", "grok-4.5", ["--thinking", "off", "--print", "off"]), env);
+      assert(rOff.code === 0, `off exit ${rOff.code}: ${rOff.stderr}`);
+      const bodyOff = mock.requests[0].body as Record<string, any>;
+      assert(bodyOff.reasoning === undefined, `grok-4.5 off should omit reasoning: ${JSON.stringify(bodyOff.reasoning)}`);
+      assert(JSON.stringify(bodyOff.include) === '["reasoning.encrypted_content"]', `include missing on off: ${JSON.stringify(bodyOff.include)}`);
+      assert(bodyOff.store === false, "store false missing");
+
+      const rX = await runMito(bin, modelArgs("xai", "grok-4.7", ["--thinking", "xhigh", "--print", "xhigh"]), env);
+      assert(rX.code === 0, `xhigh exit ${rX.code}: ${rX.stderr}`);
+      const bodyX = mock.requests[1].body as Record<string, any>;
+      assert(JSON.stringify(bodyX.reasoning) === '{"effort":"xhigh"}', `xhigh reasoning=${JSON.stringify(bodyX.reasoning)}`);
+      return "grok-4.5 off omits reasoning + encrypted include; grok-4.7 xhigh verified";
+    });
+
+    await runScenario("50. Groq/Cerebras OpenAI-compat wire: bearer auth, system role, strict off, reasoning_effort", async (env) => {
+      mock.setTurns([{ text: "GROQ_OK" }, { text: "CEREBRAS_OK" }]);
+      const g = await runMito(
+        bin,
+        modelArgs("groq", "openai/gpt-oss-120b", ["--thinking", "high", "--tools", "read", "--mode", "json", "groq"]),
+        env,
+      );
+      assert(g.code === 0, `groq exit ${g.code}: ${g.stderr}`);
+      const reqG = mock.requests[0];
+      assert(reqG.path === "/openai/v1/chat/completions", `groq path=${reqG.path}`);
+      assert(reqG.headers.authorization === "Bearer gsk-loopback-key", `groq auth=${reqG.headers.authorization}`);
+      const bodyG = reqG.body as Record<string, any>;
+      assert(bodyG.model === "openai/gpt-oss-120b", `groq model=${bodyG.model}`);
+      assert(JSON.stringify(bodyG.reasoning_effort) === '"high"', `groq reasoning_effort=${JSON.stringify(bodyG.reasoning_effort)}`);
+      const msgsG = bodyG.messages as Array<Record<string, any>>;
+      assert(msgsG[0].role === "system", `groq expected system role: ${JSON.stringify(msgsG[0])}`);
+      assert(!reqG.rawBody.includes('"strict"'), `groq must omit strict tools: ${reqG.rawBody.slice(0, 500)}`);
+
+      const c = await runMito(
+        bin,
+        modelArgs("cerebras", "gpt-oss-120b", ["--thinking", "high", "--tools", "read", "--mode", "json", "cerebras"]),
+        env,
+      );
+      assert(c.code === 0, `cerebras exit ${c.code}: ${c.stderr}`);
+      const reqC = mock.requests[1];
+      assert(reqC.path === "/v1/chat/completions", `cerebras path=${reqC.path}`);
+      assert(reqC.headers.authorization === "Bearer csk-loopback-key", `cerebras auth=${reqC.headers.authorization}`);
+      const bodyC = reqC.body as Record<string, any>;
+      assert(bodyC.model === "gpt-oss-120b", `cerebras model=${bodyC.model}`);
+      assert(JSON.stringify(bodyC.reasoning_effort) === '"high"', `cerebras reasoning_effort=${JSON.stringify(bodyC.reasoning_effort)}`);
+      const msgsC = bodyC.messages as Array<Record<string, any>>;
+      assert(msgsC[0].role === "system", `cerebras expected system role: ${JSON.stringify(msgsC[0])}`);
+      assert(!reqC.rawBody.includes('"strict"'), "cerebras must omit strict");
+      return "groq=/openai/v1 + cerebras=/v1, bearer auth, system role, no strict, reasoning_effort=high";
+    });
+
+    await runScenario("51. Ollama local OpenAI-compat provider sends no auth headers without apiKey", async (env) => {
+      mock.setTurns([{ text: "OLLAMA_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-ollama", "llama-local", ["--print", "local prompt"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("OLLAMA_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.path === "/v1/chat/completions", `path=${req.path}`);
+      for (const h of ["authorization", "x-api-key", "api-key", "x-goog-api-key"]) {
+        assert(req.headers[h] === undefined, `unexpected auth header ${h}=${req.headers[h]}`);
+      }
+      const body = req.body as Record<string, any>;
+      assert(body.model === "llama-local", `model=${body.model}`);
+      const msgs = body.messages as Array<Record<string, any>>;
+      assert(msgs[0].role === "system", `expected system role for local compat: ${JSON.stringify(msgs[0])}`);
+      assert(body.stream_options?.include_usage === true, `stream_options missing: ${JSON.stringify(body.stream_options)}`);
+      return "local provider path/body ok with zero auth headers";
+    });
+
+    await runScenario("52. Azure OpenAI Responses wire: api-key, api-version query, deployment map, store:false, reasoning", async (env) => {
+      mock.setTurns([{ text: "AZURE_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("azure", "gpt-6.1-terra", ["--thinking", "medium", "--print", "azure prompt"]),
+        env,
+        20_000,
+        { AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "gpt-6.1-terra=my-deploy" },
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("AZURE_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.protocol === "responses", `protocol=${req.protocol}`);
+      assert(req.path === "/openai/v1/responses", `path=${req.path}`);
+      assert(req.query === "?api-version=2025-01-01-preview", `query=${req.query}`);
+      assert(req.headers["api-key"] === "az-loopback-key", `api-key=${req.headers["api-key"]}`);
+      assert(req.headers.authorization === undefined, `azure must not send bearer auth: ${req.headers.authorization}`);
+      assert(headerValue(req, "x-azure-custom") === "az-hdr", `custom header missing: ${JSON.stringify(req.headers)}`);
+      const body = req.body as Record<string, any>;
+      assert(body.model === "my-deploy", `mapped deployment model=${body.model}`);
+      assert(body.store === false, `store=${JSON.stringify(body.store)}`);
+      assert(JSON.stringify(body.reasoning) === '{"effort":"medium"}', `reasoning=${JSON.stringify(body.reasoning)}`);
+      return `path=/openai/v1/responses${req.query}, api-key header, deployment my-deploy, store:false`;
+    });
+
+    await runScenario("53. Azure deployment URL path + explicit api-version and default v1 api-version", async (env) => {
+      mock.setTurns([{ text: "AZDEP_OK" }, { text: "AZDEF_OK" }]);
+      const dep = await runMito(bin, modelArgs("s5-azdep", "dep-model", ["--print", "dep"]), env);
+      assert(dep.code === 0, `azdep exit ${dep.code}: ${dep.stderr}`);
+      const reqDep = mock.requests[0];
+      assert(reqDep.path === "/openai/deployments/mydeploy/responses", `deploy path=${reqDep.path}`);
+      assert(reqDep.query === "?api-version=2024-10-21", `deploy query=${reqDep.query}`);
+      assert(reqDep.headers["api-key"] === "sk-azdep-key", `azdep api-key=${reqDep.headers["api-key"]}`);
+      const bodyDep = reqDep.body as Record<string, any>;
+      assert(bodyDep.model === "dep-model", `azdep model=${bodyDep.model}`);
+
+      const def = await runMito(bin, modelArgs("s5-azdefault", "dep-default", ["--print", "def"]), env);
+      assert(def.code === 0, `azdef exit ${def.code}: ${def.stderr}`);
+      const reqDef = mock.requests[1];
+      assert(reqDef.path === "/v1/responses", `default path=${reqDef.path}`);
+      assert(reqDef.query === "?api-version=v1", `default query=${reqDef.query}`);
+      assert(reqDef.headers["api-key"] === "sk-azdef-key", `azdef api-key=${reqDef.headers["api-key"]}`);
+      return "deployment path preserved with api-version; default api-version=v1 appended";
+    });
+
+    // ======================================================================
+    // authHeader false/true + custom header merge/override
+    // ======================================================================
+
+    await runScenario("54. authHeader:false custom Authorization + model $ENV/!cmd headers override provider key", async (env) => {
+      mock.setTurns([{ text: "AUTHCUST_OK" }]);
+      const res = await runMito(bin, modelArgs("s5-authcust", "cust-model", ["--print", "authcust"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const req = mock.requests[0];
+      assert(req.headers.authorization === "Bearer custom-auth-token", `authorization=${req.headers.authorization}`);
+      assert(headerValue(req, "x-static") === "static-hdr", "x-static missing");
+      assert(headerValue(req, "x-model-env") === "header-from-env", `x-model-env=${headerValue(req, "x-model-env")}`);
+      assert(headerValue(req, "x-model-cmd") === "model-cmd-ok", `x-model-cmd=${headerValue(req, "x-model-cmd")}`);
+      assert(!JSON.stringify(req.headers).includes("sk-provider-secret"), `provider API key leaked into headers: ${JSON.stringify(req.headers)}`);
+      return "custom Authorization won; model $ENV/!cmd resolved; provider key not leaked";
+    });
+
+    await runScenario("55. authHeader:true overrides configured Authorization with Bearer apiKey", async (env) => {
+      mock.setTurns([{ text: "AUTHON_OK" }]);
+      const res = await runMito(bin, modelArgs("s5-authon", "authon-model", ["--print", "authon"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const req = mock.requests[0];
+      assert(req.headers.authorization === "Bearer sk-authon-secret", `authorization=${req.headers.authorization}`);
+      assert(headerValue(req, "x-authon") === "yes", "x-authon missing");
+      assert(!JSON.stringify(req.headers).includes("ignored-config-token"), `configured token should be overridden: ${JSON.stringify(req.headers)}`);
+      return "authHeader:true applied Bearer sk-authon-secret over configured Authorization";
+    });
+
+    await runScenario("56. Azure custom api-key header overrides provider key without leaking secret", async (env) => {
+      mock.setTurns([{ text: "AZCUST_OK" }]);
+      const res = await runMito(bin, modelArgs("s5-azcust", "azcust-model", ["--print", "azcust"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const req = mock.requests[0];
+      assert(req.path === "/v1/responses", `path=${req.path}`);
+      assert(req.query === "?api-version=2024-10-21", `query=${req.query}`);
+      assert(req.headers["api-key"] === "custom-az-key", `api-key=${req.headers["api-key"]}`);
+      assert(req.headers.authorization === undefined, `authorization leaked: ${req.headers.authorization}`);
+      assert(headerValue(req, "x-az") === "yes", "x-az missing");
+      assert(!JSON.stringify(req.headers).includes("az-provider-secret"), `provider secret leaked: ${JSON.stringify(req.headers)}`);
+      const body = req.body as Record<string, any>;
+      assert(body.store === false, "store:false missing");
+      return "api-key custom header won; no Authorization/secret leak; api-version preserved";
+    });
+
+    await runScenario("57. Gemini custom x-goog-api-key header overrides provider key and suppresses URL key", async (env) => {
+      mock.setTurns([{ text: "GCUST_OK" }]);
+      const res = await runMito(bin, modelArgs("s5-gcust", "gem-cust", ["--print", "gcust"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const req = mock.requests[0];
+      assert(req.path === "/v1beta/models/gem-cust:streamGenerateContent", `path=${req.path}`);
+      assert(req.query === "?alt=sse", `query should omit key= when custom auth header set: ${req.query}`);
+      assert(req.headers["x-goog-api-key"] === "custom-goog-key", `x-goog-api-key=${req.headers["x-goog-api-key"]}`);
+      assert(req.headers.authorization === undefined, `authorization leaked: ${req.headers.authorization}`);
+      assert(headerValue(req, "x-goog-extra") === "gb", "x-goog-extra missing");
+      assert(!JSON.stringify(req.headers).includes("google-provider-secret"), "google provider secret leaked into headers");
+      return "custom x-goog-api-key won, no key= query, no provider secret in headers";
+    });
+
+    // ======================================================================
+    // Live HTTP retry / Retry-After / terminal failure propagation
+    // ======================================================================
+
+    await runScenario(
+      "58. provider retry retries 429/500/503 honoring Retry-After-Ms",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 429, retryAfterMs: "10", httpBody: JSON.stringify({ error: { message: "rate limited 429" } }) },
+          { httpStatus: 500, retryAfterMs: "10", httpBody: "server error 500" },
+          { httpStatus: 503, retryAfterMs: "10", httpBody: "service unavailable 503" },
+          { text: "RETRY_RECOVERED" },
+        ]);
+        const t0 = performance.now();
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "retry once"]), env);
+        const elapsed = Math.round(performance.now() - t0);
+        assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+        assert(res.stdout.includes("RETRY_RECOVERED"), `stdout=${JSON.stringify(res.stdout)}`);
+        assert(mock.requests.length === 4, `expected 4 attempts, got ${mock.requests.length}`);
+        assert(elapsed < 4_000, `retry suite too slow: ${elapsed}ms`);
+        return `4 attempts (429,500,503,200) succeeded in ${elapsed}ms`;
+      },
+      { settingsRaw: retrySettings(3, 2000) },
+    );
+
+    await runScenario(
+      "59. provider retry honors Retry-After: 1 (seconds) before succeeding",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 429, retryAfter: "1", httpBody: JSON.stringify({ error: { message: "wait a second" } }) },
+          { text: "AFTER_RETRY_AFTER_OK" },
+        ]);
+        const t0 = performance.now();
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "retry delay"]), env);
+        const elapsed = Math.round(performance.now() - t0);
+        assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+        assert(res.stdout.includes("AFTER_RETRY_AFTER_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+        assert(mock.requests.length === 2, `expected 2 attempts, got ${mock.requests.length}`);
+        assert(elapsed >= 850, `Retry-After 1 was not honored: ${elapsed}ms`);
+        assert(elapsed < 5_000, `Retry-After wait too long: ${elapsed}ms`);
+        return `honored Retry-After: 1 in ${elapsed}ms`;
+      },
+      { settingsRaw: retrySettings(1, 3000) },
+    );
+
+    await runScenario(
+      "60. provider retry rejects Retry-After above maxRetryDelayMs without retrying",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 429, retryAfter: "120", httpBody: JSON.stringify({ error: { message: "rate limited cap" } }) },
+          { text: "SHOULD_NOT_REACH" },
+        ]);
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "cap"]), env);
+        const combined = `${res.stdout}\n${res.stderr}`;
+        assert(mock.requests.length === 1, `expected 1 attempt, got ${mock.requests.length}`);
+        assert(combined.includes("Server requested 120s retry delay (max: 1s)"), `missing cap diagnostic: ${combined.slice(0, 500)}`);
+        assert(res.code !== 0, `expected failure exit code, got ${res.code}`);
+        return `cap rejected immediately with 1 attempt: ${combined.trim().slice(0, 140)}`;
+      },
+      { settingsRaw: retrySettings(2, 1000) },
+    );
+
+    await runScenario(
+      "61. provider retry honors x-should-retry:false on 429",
+      async (env) => {
+        mock.setTurns([
+          {
+            httpStatus: 429,
+            retryAfterMs: "0",
+            httpHeaders: { "x-should-retry": "false" },
+            httpBody: JSON.stringify({ error: { message: "no-retry-marker" } }),
+          },
+          { text: "SHOULD_NOT_REACH" },
+        ]);
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "no retry"]), env);
+        const combined = `${res.stdout}\n${res.stderr}`;
+        assert(mock.requests.length === 1, `expected 1 attempt, got ${mock.requests.length}`);
+        assert(combined.includes("no-retry-marker"), `missing provider error marker: ${combined.slice(0, 500)}`);
+        return `x-should-retry:false stopped after 1 attempt`;
+      },
+      { settingsRaw: retrySettings(2, 2000) },
+    );
+
+    await runScenario(
+      "62. provider retry does not retry terminal 400/401/403 errors",
+      async (env) => {
+        for (const status of [400, 401, 403]) {
+          mock.setTurns([
+            {
+              httpStatus: status,
+              httpBody: JSON.stringify({ error: { message: `terminal-marker-${status}` } }),
+            },
+            { text: "SHOULD_NOT_REACH" },
+          ]);
+          const before = mock.requests.length;
+          const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", `terminal ${status}`]), env);
+          const combined = `${res.stdout}\n${res.stderr}`;
+          assert(mock.requests.length === before + 1, `status ${status} made ${mock.requests.length - before} attempts`);
+          assert(combined.includes(`terminal-marker-${status}`), `status ${status} error body missing: ${combined.slice(0, 400)}`);
+          assert(res.code !== 0, `status ${status} expected non-zero exit, got ${res.code}`);
+        }
+        return "400/401/403 each made exactly 1 attempt and surfaced clean errors";
+      },
+      { settingsRaw: retrySettings(2, 2000) },
+    );
+
+    await runScenario(
+      "63. RPC prompt reports terminal 403 error cleanly without retry",
+      async (env) => {
+        mock.setTurns([
+          {
+            httpStatus: 403,
+            httpBody: JSON.stringify({ error: { message: "rpc forbidden 403-marker" } }),
+          },
+        ]);
+        const rpc = new RpcClient(
+          bin,
+          [...BASE_FLAGS, "--provider", "s5-oai", "--model", "mock-model", "--mode", "rpc", "--session-dir", env.sessionsDir, "--tools", "none"],
+          env,
+        );
+        try {
+          rpc.send({ id: "p1", type: "prompt", message: "Trigger 403" });
+          const p1 = await rpc.waitForResponse("p1");
+          assert(p1.success === true, `prompt command failed: ${JSON.stringify(p1)}`);
+          await rpc.waitFor(
+            (ev) => JSON.stringify(ev).includes("rpc forbidden 403-marker"),
+            "RPC event carrying 403 error",
+            15_000,
+          );
+          assert(mock.requests.length === 1, `RPC 403 retried unexpectedly: ${mock.requests.length}`);
+          const code = await rpc.close();
+          assert(code === 0, `rpc exited ${code}: stderr=${rpc.stderr}`);
+          return "RPC emitted clean 403 error marker after 1 attempt";
+        } finally {
+          await rpc.close().catch(() => {});
+        }
+      },
+      { settingsRaw: retrySettings(2, 2000) },
+    );
+
+    // ======================================================================
+    // #13897 Real surrogate sanitization on outbound tool results / raw JSON RPC
+    // ======================================================================
+
+    await runScenario("64. Surrogate sanitization in Completions tool result output", async (env) => {
+      return runSurrogateToolLoop(env, "s5-oai", "mock-model", "completions");
+    });
+
+    await runScenario("65. Surrogate sanitization in Responses tool result output", async (env) => {
+      return runSurrogateToolLoop(env, "s5-responses", "resp-model", "responses");
+    });
+
+    await runScenario("66. Surrogate sanitization in Google Gemini tool result output", async (env) => {
+      return runSurrogateToolLoop(env, "s5-google", "gemini-2.5-flash", "google");
+    });
+
+    await runScenario("67. Surrogate sanitization in Mistral tool result output", async (env) => {
+      return runSurrogateToolLoop(env, "s5-mistral", "mistral-plain", "mistral");
+    });
+
+    await runScenario("68. RPC raw JSON escaped lone surrogates are sanitized before outbound wire", async (env) => {
+      mock.setTurns([{ text: "RAW_SURROGATE_OK" }]);
+      const rpc = new RpcClient(
+        bin,
+        [...BASE_FLAGS, "--provider", "s5-oai", "--model", "mock-model", "--mode", "rpc", "--tools", "none"],
+        env,
+      );
+      try {
+        rpc.sendRawLine(
+          '{"id":"p1","type":"prompt","message":"raw lone:\\uD83D low:\\uDE48 pair:\\uD83D\\uDE48 emoji:🙈 cjk:日本語"}',
+        );
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+        await rpc.waitFor(
+          (ev) =>
+            ev.type === "message_end" &&
+            JSON.stringify(ev).includes("RAW_SURROGATE_OK"),
+          "assistant completion for raw surrogate prompt",
+          15_000,
+        );
+        assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+        const raw = mock.requests[0].rawBody;
+        assert(raw.includes("🙈") && raw.includes("日本語"), `emoji/CJK missing: ${raw.slice(0, 500)}`);
+        const msgs = mock.requests[0].body.messages as Array<Record<string, any>>;
+        const userText = msgs
+          .filter((m) => m.role === "user")
+          .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+          .join("\n");
+        assert(userText.includes("raw lone") && userText.includes("pair") && userText.includes("emoji"), `prompt text missing: ${userText}`);
+        assert((raw.match(/uD83D/gi) ?? []).length <= 1, `unpaired high surrogate escape leaked into raw JSON: ${raw.slice(0, 500)}`);
+        assert((raw.match(/uDE48/gi) ?? []).length <= 1, `unpaired low surrogate escape leaked into raw JSON: ${raw.slice(0, 500)}`);
+        const code = await rpc.close();
+        assert(code === 0, `rpc exited ${code}: stderr=${rpc.stderr}`);
+        return "raw RFC JSON lone surrogate escapes sanitized; valid pair/emoji/CJK preserved";
+      } finally {
+        await rpc.close().catch(() => {});
+      }
+    });
+
+    // ======================================================================
+    // OpenAI Responses edge cases: refusal, reasoning parts, cache/store body
+    // ======================================================================
+
+    await runScenario("69. Responses refusal deltas + refusal message item done surface as text", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ type: "response.created", response: { id: "resp_ref", status: "in_progress", model: "resp-model" } }),
+            sseFrame({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_ref", role: "assistant", status: "in_progress", content: [] } }),
+            sseFrame({ type: "response.refusal.delta", output_index: 0, item_id: "msg_ref", content_index: 0, delta: "I cannot help " }),
+            sseFrame({ type: "response.refusal.delta", output_index: 0, item_id: "msg_ref", content_index: 0, delta: "with that." }),
+            sseFrame({
+              type: "response.output_item.done",
+              output_index: 0,
+              item: {
+                type: "message",
+                id: "msg_ref",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "refusal", refusal: "I cannot help with that." }],
+              },
+            }),
+            sseFrame({
+              type: "response.completed",
+              response: { id: "resp_ref", status: "completed", usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 } },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--mode", "json", "refuse"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      assert(textDeltas(events) === "I cannot help with that.", `text deltas=${JSON.stringify(textDeltas(events))}`);
+      const msg = lastAssistant(events);
+      assert(messageText(msg) === "I cannot help with that.", `message text=${messageText(msg)}`);
+      assert(messageStopReason(msg) === "stop", `stopReason=${messageStopReason(msg)}`);
+      const usage = messageUsage(msg);
+      assert(usage.input === 9 && usage.output === 4 && usage.totalTokens === 13, `usage=${JSON.stringify(usage)}`);
+      return "refusal deltas + refusal output_item.done preserved text/usage";
+    });
+
+    await runScenario("70. Responses reasoning_summary_part.done separates summary parts", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ type: "response.created", response: { id: "resp_rs", status: "in_progress", model: "resp-model" } }),
+            sseFrame({ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_parts", summary: [] } }),
+            sseFrame({ type: "response.reasoning_summary_text.delta", output_index: 0, item_id: "rs_parts", delta: "First" }),
+            sseFrame({ type: "response.reasoning_summary_part.done", output_index: 0, item_id: "rs_parts", summary_index: 0 }),
+            sseFrame({ type: "response.reasoning_summary_text.delta", output_index: 0, item_id: "rs_parts", delta: "Second" }),
+            sseFrame({ type: "response.reasoning_summary_part.done", output_index: 0, item_id: "rs_parts", summary_index: 1 }),
+            sseFrame({
+              type: "response.output_item.done",
+              output_index: 0,
+              item: { type: "reasoning", id: "rs_parts", summary: [{ type: "summary_text", text: "First" }, { type: "summary_text", text: "Second" }] },
+            }),
+            sseFrame({ type: "response.output_text.delta", output_index: 1, content_index: 0, delta: "FINAL_AFTER_REASONING" }),
+            sseFrame({
+              type: "response.completed",
+              response: { id: "resp_rs", status: "completed", usage: { input_tokens: 11, output_tokens: 6, total_tokens: 17 } },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--mode", "json", "split summary"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      assert(thinkingDeltas(events) === "First\n\nSecond\n\n", `thinking deltas=${JSON.stringify(thinkingDeltas(events))}`);
+      const msg = lastAssistant(events);
+      const thinkBlock = (msg.content as Array<Record<string, unknown>>).find((b) => b.type === "thinking");
+      assert(thinkBlock?.thinking === "First\n\nSecond", `final thinking=${JSON.stringify(thinkBlock)}`);
+      assert(messageText(msg) === "FINAL_AFTER_REASONING", `text=${messageText(msg)}`);
+      return "summary part done inserted separator; final thinking normalized";
+    });
+
+    await runScenario("71. Responses request body sends store:false, include encrypted, prompt cache key on reasoning", async (env) => {
+      mock.setTurns([{ text: "RESP_BODY_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-responses", "resp-model", ["--thinking", "high", "--print", "body check"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const req = mock.requests[0];
+      const body = req.body as Record<string, any>;
+      assert(body.store === false, `store=${JSON.stringify(body.store)}`);
+      assert(body.stream === true, "stream missing");
+      assert(JSON.stringify(body.reasoning) === '{"effort":"high"}', `reasoning=${JSON.stringify(body.reasoning)}`);
+      assert(JSON.stringify(body.include) === '["reasoning.encrypted_content"]', `include=${JSON.stringify(body.include)}`);
+      assert(typeof body.prompt_cache_key === "string" && body.prompt_cache_key.length > 0, "prompt_cache_key missing");
+      assert(body.prompt_cache_retention === undefined, `unexpected prompt_cache_retention: ${JSON.stringify(body.prompt_cache_retention)}`);
+      assert(typeof headerValue(req, "session-id") === "string", "session-id header missing");
+      return `store:false + include encrypted + reasoning high + prompt_cache_key=${body.prompt_cache_key.slice(0, 8)}...`;
+    });
+
+    // ======================================================================
+    // Parallel tool-call streaming across protocols
+    // ======================================================================
+
+    await runScenario("72. Completions interleaved parallel tool-call streaming executes both reads", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ id: "chatcmpl-par", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] }),
+            sseFrame({ id: "chatcmpl-par", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_par_a", type: "function", function: { name: "read", arguments: '{"pa' } }] }, finish_reason: null }] }),
+            sseFrame({ id: "chatcmpl-par", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_par_b", type: "function", function: { name: "read", arguments: '{"pa' } }] }, finish_reason: null }] }),
+            sseFrame({ id: "chatcmpl-par", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.txt"}' } }] }, finish_reason: null }] }),
+            sseFrame({ id: "chatcmpl-par", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: 'th":"b.txt"}' } }] }, finish_reason: null }] }),
+            sseFrame({
+              id: "chatcmpl-par",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+        { text: "PARALLEL_COMPLETIONS_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-oai", "mock-model", ["--mode", "json", "--tools", "read", "Read both parallel"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.size === 2, `tool execution count=${ends.size}`);
+      assert(ends.get("call_par_a")?.isError === false && ends.get("call_par_a")!.text.includes("ALPHA_FILE_CONTENT"), "call_par_a bad");
+      assert(ends.get("call_par_b")?.isError === false && ends.get("call_par_b")!.text.includes("BETA_FILE_CONTENT"), "call_par_b bad");
+      assert(messageText(lastAssistant(events)).includes("PARALLEL_COMPLETIONS_DONE"), "final text missing");
+      const msgs2 = mock.requests[1].body.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst?.tool_calls?.length === 2, `assistant tool_calls=${JSON.stringify(asst?.tool_calls)}`);
+      assert(msgs2.filter((m) => m.role === "tool").length === 2, "expected 2 tool result messages");
+      return "2 interleaved tool calls finalized/replayed/executed";
+    });
+
+    await runScenario("73. Responses interleaved parallel tool-call streaming executes both reads", async (env) => {
+      const fc = (idx: number, id: string, callId: string) => ({
+        type: "response.output_item.added",
+        output_index: idx,
+        item: { type: "function_call", id, call_id: callId, name: "read", arguments: "" },
+      });
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ type: "response.created", response: { id: "resp_par", status: "in_progress", model: "resp-model" } }),
+            sseFrame(fc(0, "fc_par_a", "call_r_a")),
+            sseFrame(fc(1, "fc_par_b", "call_r_b")),
+            sseFrame({ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_par_a", delta: '{"pa' }),
+            sseFrame({ type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_par_b", delta: '{"pa' }),
+            sseFrame({ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_par_a", delta: 'th":"a.txt"}' }),
+            sseFrame({ type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_par_b", delta: 'th":"b.txt"}' }),
+            sseFrame({ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_par_a", arguments: '{"path":"a.txt"}' }),
+            sseFrame({ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_par_b", arguments: '{"path":"b.txt"}' }),
+            sseFrame({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_par_a", call_id: "call_r_a", name: "read", arguments: '{"path":"a.txt"}' } }),
+            sseFrame({ type: "response.output_item.done", output_index: 1, item: { type: "function_call", id: "fc_par_b", call_id: "call_r_b", name: "read", arguments: '{"path":"b.txt"}' } }),
+            sseFrame({
+              type: "response.completed",
+              response: { id: "resp_par", status: "completed", usage: { input_tokens: 16, output_tokens: 8, total_tokens: 24 } },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+        { text: "PARALLEL_RESPONSES_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-responses", "resp-model", ["--mode", "json", "--tools", "read", "Read both aligned"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.size === 2, `tool execution count=${ends.size}`);
+      assert(ends.get("call_r_a")?.isError === false && ends.get("call_r_a")!.text.includes("ALPHA_FILE_CONTENT"), "call_r_a bad");
+      assert(ends.get("call_r_b")?.isError === false && ends.get("call_r_b")!.text.includes("BETA_FILE_CONTENT"), "call_r_b bad");
+      assert(messageText(lastAssistant(events)).includes("PARALLEL_RESPONSES_DONE"), "final text missing");
+      const req2Raw = mock.requests[1].rawBody;
+      assert(req2Raw.includes('"call_id":"call_r_a"') && req2Raw.includes('"call_id":"call_r_b"'), "both function_call ids not replayed");
+      assert(req2Raw.includes("ALPHA_FILE_CONTENT") && req2Raw.includes("BETA_FILE_CONTENT"), "both tool outputs not replayed");
+      return "2 interleaved responses tool calls finalized/replayed/executed";
+    });
+
+    await runScenario("74. Google Gemini multiple parallel functionCall parts execute both reads", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              candidates: [
+                {
+                  content: {
+                    role: "model",
+                    parts: [
+                      { functionCall: { id: "gpar_a", name: "read", args: { path: "a.txt" } }, thoughtSignature: "sig_a" },
+                      { functionCall: { id: "gpar_b", name: "read", args: { path: "b.txt" } } },
+                    ],
+                  },
+                  finishReason: "STOP",
+                },
+              ],
+              usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 5, totalTokenCount: 17 },
+            }),
+          ],
+        },
+        { text: "PARALLEL_GOOGLE_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-google", "gemini-2.5-flash", ["--mode", "json", "--tools", "read", "Read both gemini"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.size === 2, `tool execution count=${ends.size}`);
+      assert(ends.get("gpar_a")?.isError === false && ends.get("gpar_a")!.text.includes("ALPHA_FILE_CONTENT"), "gpar_a bad");
+      assert(ends.get("gpar_b")?.isError === false && ends.get("gpar_b")!.text.includes("BETA_FILE_CONTENT"), "gpar_b bad");
+      assert(messageText(lastAssistant(events)).includes("PARALLEL_GOOGLE_DONE"), "final text missing");
+      const req2 = mock.requests[1].rawBody;
+      assert((req2.match(/functionResponse/g) ?? []).length === 2, `expected 2 functionResponse parts: ${req2.slice(0, 800)}`);
+      return "2 Gemini functionCall parts executed and both functionResponses replayed";
+    });
+
+    // ======================================================================
+    // Mid-stream abort + immediate clean follow-up on same RPC session
+    // ======================================================================
+
+    await runScenario("75. RPC abort mid-stream Completions then immediate clean follow-up", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "s5-oai", "mock-model", {
+        slowChunks: 50,
+        slowDelayMs: 120,
+        slowTextPrefix: "slow",
+      });
+    });
+
+    await runScenario("76. RPC abort mid-stream Responses then immediate clean follow-up", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "s5-responses", "resp-model", {
+        slowChunks: 50,
+        slowDelayMs: 120,
+        slowTextPrefix: "slow",
+      });
+    });
+
+    await runScenario("77. RPC abort mid-stream Gemini then immediate clean follow-up", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "s5-google", "gemini-2.5-flash", {
+        slowChunks: 50,
+        slowDelayMs: 120,
+        slowTextPrefix: "slow",
+      });
+    });
+
+    // ======================================================================
+    // Malformed / truncated SSE recovery across protocols
+    // ======================================================================
+
+    await runScenario("78. Completions truncated SSE without finish_reason errors then clean follow-up", async (env) => {
+      return rpcTruncatedThenFollowUpScenario(env, "s5-oai", "mock-model", "Stream ended without finish_reason");
+    });
+
+    await runScenario("79. Responses truncated SSE without terminal event errors then clean follow-up", async (env) => {
+      return rpcTruncatedThenFollowUpScenario(env, "s5-responses", "resp-model", "OpenAI Responses stream ended before a terminal response event");
+    });
+
+    await runScenario("80. Gemini truncated SSE without finish reason errors then clean follow-up", async (env) => {
+      return rpcTruncatedThenFollowUpScenario(env, "s5-google", "gemini-2.5-flash", "Google stream ended without a finish reason after receiving 1 chunks");
+    });
+
+    await runScenario("81. Malformed SSE JSON frames are ignored and valid frame completes (Completions + Gemini)", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            "data: {this-is-not-json}\n\n",
+            sseFrame({ id: "mal-ok", object: "chat.completion.chunk", created: 1, model: "mock-model", choices: [{ index: 0, delta: { content: "MALFORMED_RECOVERED" }, finish_reason: "stop" }] }),
+            "data: [DONE]\n\n",
+          ],
+        },
+        {
+          rawSse: [
+            "data: {still-not-json}\n\n",
+            sseFrame({
+              candidates: [{ content: { role: "model", parts: [{ text: "GEMINI_MALFORMED_RECOVERED" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+            }),
+          ],
+        },
+      ]);
+      const r1 = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "malformed"]), env);
+      assert(r1.code === 0, `completions exit ${r1.code}: ${r1.stderr}`);
+      assert(r1.stdout.includes("MALFORMED_RECOVERED"), `completions stdout=${JSON.stringify(r1.stdout)}`);
+      const r2 = await runMito(bin, modelArgs("s5-google", "gemini-2.5-flash", ["--print", "malformed gemini"]), env);
+      assert(r2.code === 0, `gemini exit ${r2.code}: ${r2.stderr}`);
+      assert(r2.stdout.includes("GEMINI_MALFORMED_RECOVERED"), `gemini stdout=${JSON.stringify(r2.stdout)}`);
+      return "malformed JSON frames ignored; valid frames completed on both protocols";
+    });
+
+    await runScenario("82. Gemini SSE final frame without trailing blank line flushes at EOF", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            `data: ${JSON.stringify({
+              candidates: [{ content: { role: "model", parts: [{ text: "EOF_FLUSH_OK" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 },
+            })}`,
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-google", "gemini-2.5-flash", ["--print", "eof flush"]), env);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("EOF_FLUSH_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      return "trailing Gemini SSE frame flushed without blank line";
+    });
+
+    await runScenario("83. Mistral provider error finish_reason surfaces cleanly", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              id: "m-err",
+              model: "mistral-plain",
+              choices: [{ index: 0, finish_reason: "error", delta: {} }],
+              usage: { prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 },
+            }),
+            "data: [DONE]\n\n",
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-mistral", "mistral-plain", ["--print", "mistral error"]), env);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert(res.code !== 0, `expected non-zero exit for provider error stop, got ${res.code}`);
+      assert(combined.includes("Provider stopped with: error"), `missing Mistral provider error: ${combined.slice(0, 500)}`);
+      return `Mistral finish_reason=error surfaced cleanly (exit=${res.code})`;
     });
   } finally {
     mock.stop();

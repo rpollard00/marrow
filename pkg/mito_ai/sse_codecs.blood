@@ -2404,7 +2404,8 @@ pub fn build_openai_responses_body_with_grammar(
     let sys_text = SystemMessage.render(req.system)
     let is_codex = req.model.api == .OpenAiCodexResponses
     let is_chatgpt_sign_in = !is_codex && is_chatgpt_sign_in_request(req.model, req.api_key)
-    let sys_as_developer = is_codex && req.model.id.starts_with("gpt-6")
+    let is_xai = pa_ascii_lower(req.model.provider) == "xai"
+    let sys_as_developer = (is_codex && req.model.id.starts_with("gpt-6")) || is_xai
     let allow_max_output = !is_chatgpt_sign_in && (req.model.compat.supports_max_output_tokens ?? true)
     let use_additional_tools = (req.model.compat.supports_additional_tools ?? false)
         && (req.model.compat.supports_mid_convo_system_messages ?? false)
@@ -2420,6 +2421,7 @@ pub fn build_openai_responses_body_with_grammar(
     w.object { mut w =>
         w.field_str("model", req.model.id)
         w.field_bool("stream", true)
+        w.field_bool("store", false)
         if !sys_text.is_empty() && !sys_as_developer {
             w.field_str("instructions", sanitize_surrogates(sys_text))
         }
@@ -2445,7 +2447,7 @@ pub fn build_openai_responses_body_with_grammar(
             if req.session_id is .Some(sid) && !sid.is_empty() {
                 w.field_str("prompt_cache_key", clamp_codex_cache_key(sid))
             }
-            if (req.cache_retention ?? "") == "long" {
+            if (req.cache_retention ?? "") == "long" && !is_xai && req.model.api != .AzureOpenAiResponses {
                 w.field_str("prompt_cache_retention", "24h")
                 if (req.model.compat.prompt_cache_key_mode ?? "") == "explicit" {
                     w.field_object("prompt_cache_options") { mut w =>
@@ -2475,6 +2477,11 @@ pub fn build_openai_responses_body_with_grammar(
                     }
                     break
                 }
+            }
+        }
+        if req.model.reasoning && (is_xai || eff_thinking_r != .Off) {
+            w.field_array("include") { mut w =>
+                w.str("reasoning.encrypted_content")
             }
         }
         w.field_array("input") { mut w =>
@@ -2780,6 +2787,8 @@ pub struct OpenAiResponsesAcc {
     pub provider_event_fn: Option<fn(str, Model)> = .None
     /// Enables strict terminal event & `output_item.done` verification (#13182..#13191).
     pub strict_terminal_checks: bool = false
+    /// Live HTTP transport requires a terminal response event (truncated SSE must error).
+    pub require_terminal_event: bool = false
     /// Tracks content indexes of tool calls that received `output_item.done`.
     pub finished_tool_cis: Vec<u64> = []
     /// Tracks whether parallel tool calls arrived without `output_index`.
@@ -2954,7 +2963,12 @@ pub fn OpenAiResponsesAcc.feed(
             append_thinking_block(mut acc.msg, ci, delta)
             events.push(.ThinkingDelta { content_index: ci, delta })
         }
-    } else if ev_type == "response.output_text.delta" {
+    } else if ev_type == "response.reasoning_summary_part.done" {
+        if acc.think_idx is .Some(ci) {
+            append_thinking_block(mut acc.msg, ci, "\n\n")
+            events.push(.ThinkingDelta { content_index: ci, delta: "\n\n" })
+        }
+    } else if ev_type == "response.output_text.delta" || ev_type == "response.refusal.delta" {
         let delta = if obj_field(cur, "delta") is .Some(v) { c_str(v) ?? "" } else { "" }
         if !delta.is_empty() {
             let ci = match acc.text_idx {
@@ -3213,23 +3227,48 @@ pub fn OpenAiResponsesAcc.feed(
                     events.push(.ThinkingStart { content_index: ci })
                 }
                 if acc.think_idx is .Some(ti) {
-                    // Populate summary text if no reasoning deltas were streamed
-                    if acc.msg.content[ti] is .Thinking { thinking, .. } && thinking.is_empty() {
-                        if obj_field(item, "summary") is .Some(sarr) && c_kind(sarr) == .Array {
-                            let sparts: Vec<str> = []
-                            let siter = sarr
-                            while ((try siter.next_elem()).ok() ?? .None) is .Some(sp) {
-                                if obj_field(sp, "text") is .Some(stv) {
-                                    if c_str(stv) is .Some(st) && !st.is_empty() {
-                                        sparts.push(st)
-                                    }
+                    let collected: Option<str> = .None
+                    if obj_field(item, "summary") is .Some(sarr) && c_kind(sarr) == .Array {
+                        let sparts: Vec<str> = []
+                        let siter = sarr
+                        while ((try siter.next_elem()).ok() ?? .None) is .Some(sp) {
+                            if obj_field(sp, "text") is .Some(stv) {
+                                if c_str(stv) is .Some(st) && !st.is_empty() {
+                                    sparts.push(st)
                                 }
                             }
-                            if !sparts.is_empty() {
-                                let joined_sum = join_strs(sparts, "\n\n")
-                                append_thinking_block(mut acc.msg, ti, joined_sum.clone())
-                                events.push(.ThinkingDelta { content_index: ti, delta: joined_sum })
+                        }
+                        if !sparts.is_empty() {
+                            collected = .Some(join_strs(sparts, "\n\n"))
+                        }
+                    }
+                    if collected.is_none() && obj_field(item, "content") is .Some(carr) && c_kind(carr) == .Array {
+                        let cparts: Vec<str> = []
+                        let citer = carr
+                        while ((try citer.next_elem()).ok() ?? .None) is .Some(cp) {
+                            if obj_field(cp, "text") is .Some(ctv) {
+                                if c_str(ctv) is .Some(ct) && !ct.is_empty() {
+                                    cparts.push(ct)
+                                }
                             }
+                        }
+                        if !cparts.is_empty() {
+                            collected = .Some(join_strs(cparts, "\n\n"))
+                        }
+                    }
+                    if collected is .Some(final_sum) {
+                        let was_empty = false
+                        let cur_b = acc.msg.content[ti].clone()
+                        if cur_b is .Thinking { thinking, thinking_signature, redacted } {
+                            was_empty = thinking.is_empty()
+                            acc.msg.content[ti] = .Thinking {
+                                thinking: final_sum.clone(),
+                                thinking_signature: thinking_signature.clone(),
+                                redacted,
+                            }
+                        }
+                        if was_empty {
+                            events.push(.ThinkingDelta { content_index: ti, delta: final_sum })
                         }
                     }
                     if obj_field(item, "encrypted_content") is .Some(ecv) {
@@ -3241,25 +3280,55 @@ pub fn OpenAiResponsesAcc.feed(
                         }
                     }
                 }
-            } else if itype == "message" && acc.text_idx.is_none() {
+            } else if itype == "message" {
                 if obj_field(item, "content") is .Some(carr) && c_kind(carr) == .Array {
+                    let parts: Vec<str> = []
                     let citer = carr
                     while ((try citer.next_elem()).ok() ?? .None) is .Some(part) {
-                        if obj_field(part, "text") is .Some(tv) {
+                        let ptype = if obj_field(part, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
+                        if ptype == "refusal" {
+                            if obj_field(part, "refusal") is .Some(rv) {
+                                if c_str(rv) is .Some(t) && !t.is_empty() {
+                                    parts.push(t)
+                                }
+                            }
+                        } else if obj_field(part, "text") is .Some(tv) {
                             if c_str(tv) is .Some(t) && !t.is_empty() {
-                                let ci = match acc.text_idx {
-                                    .Some(i) => i
-                                    .None => {
-                                        let i = acc.msg.content.len()
-                                        acc.msg.content.push(.Text { text: "" })
-                                        acc.text_idx = .Some(i)
-                                        events.push(.TextStart { content_index: i })
-                                        i
+                                parts.push(t)
+                            }
+                        }
+                    }
+                    let joined = join_strs(parts, "")
+                    if !joined.is_empty() {
+                        let pending: Option<str> = .None
+                        let existing_ci: Option<u64> = acc.text_idx
+                        match existing_ci {
+                            .Some(i) => {
+                                if acc.msg.content[i] is .Text { text, .. } {
+                                    if text.is_empty() {
+                                        pending = .Some(joined)
+                                    } else if joined.starts_with(text.clone()) && joined.len() > text.len() {
+                                        pending = .Some(joined[text.len()..joined.len()].clone())
                                     }
                                 }
-                                append_text_block(mut acc.msg, ci, t)
-                                events.push(.TextDelta { content_index: ci, delta: t })
                             }
+                            .None => {
+                                pending = .Some(joined)
+                            }
+                        }
+                        if pending is .Some(inc) {
+                            let ci = match existing_ci {
+                                .Some(i) => i
+                                .None => {
+                                    let i = acc.msg.content.len()
+                                    acc.msg.content.push(.Text { text: "" })
+                                    acc.text_idx = .Some(i)
+                                    events.push(.TextStart { content_index: i })
+                                    i
+                                }
+                            }
+                            append_text_block(mut acc.msg, ci, inc.clone())
+                            events.push(.TextDelta { content_index: ci, delta: inc })
                         }
                     }
                 }
@@ -3459,11 +3528,11 @@ pub fn OpenAiResponsesAcc.finish(mut acc: OpenAiResponsesAcc, mut events: Vec<Ai
             })
         }
     }
-    if acc.strict_terminal_checks {
+    if acc.strict_terminal_checks || acc.require_terminal_event {
         if !acc.is_terminal {
             acc.msg.stop_reason = .Error
             acc.msg.error_message = .Some("OpenAI Responses stream ended before a terminal response event")
-        } else if acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted {
+        } else if acc.strict_terminal_checks && acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted {
             for p in acc.item_map {
                 let done = false
                 for fci in acc.finished_tool_cis {
@@ -3971,6 +4040,8 @@ pub struct GoogleGenAiAcc {
     pub text_idx: Option<u64> = .None
     pub think_idx: Option<u64> = .None
     pub call_seq: u64 = 0u64
+    pub chunk_count: u64 = 0u64
+    pub saw_finish_reason: bool = false
 }
 
 pub fn GoogleGenAiAcc.new(model: Model) -> GoogleGenAiAcc {
@@ -4031,6 +4102,7 @@ pub fn GoogleGenAiAcc.feed(
     let bytes = std.bytes.of_str(trimmed)
     let raw_cur = std.json.Cursor.new(bytes)
     if c_kind(raw_cur) != .Object { return }
+    acc.chunk_count = acc.chunk_count + 1u64
 
     if obj_field(raw_cur, "error") is .Some(ev) && c_kind(ev) != .Null {
         acc.msg.stop_reason = .Error
@@ -4190,6 +4262,7 @@ pub fn GoogleGenAiAcc.feed(
         }
     }
     if finish_reason_raw is .Some(fr) {
+        acc.saw_finish_reason = true
         if fr == "STOP" {
             acc.msg.stop_reason = if has_tool_call { .ToolUse } else { .Stop }
         } else if fr == "MAX_TOKENS" || fr == "CONTINUATION" {
@@ -4214,6 +4287,11 @@ pub fn GoogleGenAiAcc.finish(mut acc: GoogleGenAiAcc, mut events: Vec<AiEvent>) 
             events.push(.TextEnd { content_index: ti, text: text.clone() })
         }
     }
+    if acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted && !acc.saw_finish_reason {
+        acc.msg.stop_reason = .Error
+        let prefix = if acc.msg.api == .GoogleVertex { "Google Vertex" } else { "Google" }
+        acc.msg.error_message = .Some("$prefix stream ended without a finish reason after receiving ${acc.chunk_count} chunks")
+    }
     if acc.msg.usage.total_tokens == 0u64 {
         acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
     }
@@ -4229,22 +4307,31 @@ pub fn GoogleGenAiAcc.finish(mut acc: GoogleGenAiAcc, mut events: Vec<AiEvent>) 
 // 5. Azure OpenAI Responses (`azure-openai-responses`)
 // ============================================================================
 
-/// Builds the Azure OpenAI Responses endpoint URL, preserving any `?api-version=...` query string.
+/// Builds the Azure OpenAI Responses endpoint URL, preserving any `?api-version=...` query string
+/// and defaulting `api-version=v1` when absent (matching the Azure OpenAI SDK `defaultQuery`).
 pub fn build_azure_openai_responses_url(base_url: str) -> str {
     let q_opt: Option<u64> = try base_url.find("?")
-    match q_opt {
+    let joined = match q_opt {
         .Some(qi) => {
             let path_part = base_url[0u64..qi]
             let query_part = base_url[qi..base_url.len()]
-            let joined = join_url(path_part, "/responses")
-            "$joined$query_part"
+            let with_responses = join_url(path_part, "/responses")
+            "$with_responses$query_part"
         }
         .None => join_url(base_url, "/responses")
+    }
+    if joined.contains("api-version=") {
+        joined
+    } else if joined.contains("?") {
+        "$joined&api-version=v1"
+    } else {
+        "$joined?api-version=v1"
     }
 }
 
 pub fn build_azure_openai_responses_body(req: StreamRequest) -> str {
-    build_openai_responses_body(req)
+    let dep = req.model.wire_model_id ?? req.model.id
+    build_azure_openai_responses_body_ext(req, dep)
 }
 
 // ============================================================================
@@ -4252,158 +4339,14 @@ pub fn build_azure_openai_responses_body(req: StreamRequest) -> str {
 // ============================================================================
 
 /// Builds a Mistral `/chat/completions` streaming request body with strict 9-char
-/// alphanumeric tool call IDs (`[a-zA-Z0-9]{9}`).
+/// alphanumeric tool call IDs (`[a-zA-Z0-9]{9}`), reasoning mode controls, prompt cache key,
+/// tool choice/parallel flags, thinking replay and surrogate sanitization.
 pub fn build_mistral_conversations_body(req: StreamRequest) -> str {
-    let mistral_model = req.model.clone()
-    mistral_model.api = .MistralConversations
-    let clean_msgs = transform_messages(req.messages, mistral_model)
-    let sys_text = SystemMessage.render(req.system)
-    let w = std.json.Writer.new()
-    w.object { mut w =>
-        w.field_str("model", req.model.id)
-        w.field_bool("stream", true)
-        if req.max_tokens is .Some(mt) {
-            w.field_u64("max_tokens", mt)
-        }
-        if req.temperature is .Some(t) {
-            w.field_f64("temperature", t)
-        }
-        w.field_array("messages") { mut w =>
-            if !sys_text.is_empty() {
-                w.object { mut w =>
-                    w.field_str("role", "system")
-                    w.field_str("content", sanitize_surrogates(sys_text))
-                }
-            }
-            for m in clean_msgs {
-                match m {
-                    .User { msg } => {
-                        w.object { mut w =>
-                            w.field_str("role", "user")
-                            let has_img = false
-                            for b in msg.content {
-                                if b is .Image { .. } && req.model.supports_images { has_img = true }
-                            }
-                            if !has_img {
-                                let parts: Vec<str> = []
-                                for b in msg.content {
-                                    if b is .Text { text, .. } { parts.push(text.clone()) }
-                                }
-                                w.field_str("content", sanitize_surrogates(join_strs(parts, "")))
-                            } else {
-                                w.field_array("content") { mut w =>
-                                    for b in msg.content {
-                                        match b {
-                                            .Text { text, .. } => {
-                                                w.object { mut w =>
-                                                    w.field_str("type", "text")
-                                                    w.field_str("text", sanitize_surrogates(text))
-                                                }
-                                            }
-                                            .Image { data_base64, mime_type } => {
-                                                w.object { mut w =>
-                                                    w.field_str("type", "image_url")
-                                                    w.field_str("image_url", "data:$mime_type;base64,$data_base64")
-                                                }
-                                            }
-                                            _ => ()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .Assistant { msg } => {
-                        w.object { mut w =>
-                            w.field_str("role", "assistant")
-                            let txt_parts: Vec<str> = []
-                            let calls: Vec<(str, str, str)> = []
-                            for b in msg.content {
-                                match b {
-                                    .Text { text, .. } => txt_parts.push(text.clone())
-                                    .ToolCall { id, name, arguments_json, .. } => {
-                                        let norm_id = normalize_mistral_tool_call_id(id)
-                                        calls.push((norm_id, name.clone(), sanitize_surrogates(arguments_json)))
-                                    }
-                                    _ => ()
-                                }
-                            }
-                            w.field_str("content", sanitize_surrogates(join_strs(txt_parts, "")))
-                            if !calls.is_empty() {
-                                w.field_array("tool_calls") { mut w =>
-                                    for c in calls {
-                                        w.object { mut w =>
-                                            w.field_str("id", c.0)
-                                            w.field_str("type", "function")
-                                            w.field_object("function") { mut w =>
-                                                w.field_str("name", c.1)
-                                                w.field_str("arguments", c.2)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .ToolResult { msg } => {
-                        w.object { mut w =>
-                            w.field_str("role", "tool")
-                            w.field_str("tool_call_id", normalize_mistral_tool_call_id(msg.tool_call_id))
-                            w.field_str("name", msg.tool_name)
-                            let has_img = false
-                            for b in msg.content {
-                                if b is .Image { .. } && req.model.supports_images { has_img = true }
-                            }
-                            if !has_img {
-                                let parts: Vec<str> = []
-                                for b in msg.content {
-                                    if b is .Text { text, .. } { parts.push(text.clone()) }
-                                }
-                                w.field_str("content", sanitize_surrogates(join_strs(parts, "\n")))
-                            } else {
-                                w.field_array("content") { mut w =>
-                                    for b in msg.content {
-                                        match b {
-                                            .Text { text, .. } => {
-                                                w.object { mut w =>
-                                                    w.field_str("type", "text")
-                                                    w.field_str("text", sanitize_surrogates(text))
-                                                }
-                                            }
-                                            .Image { data_base64, mime_type } => {
-                                                w.object { mut w =>
-                                                    w.field_str("type", "image_url")
-                                                    w.field_str("image_url", "data:$mime_type;base64,$data_base64")
-                                                }
-                                            }
-                                            _ => ()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !req.tools.is_empty() {
-            let mistral_strict = req.model.compat.supports_strict_mode ?? false
-            w.field_array("tools") { mut w =>
-                for td in req.tools {
-                    w.object { mut w =>
-                        w.field_str("type", "function")
-                        w.field_object("function") { mut w =>
-                            w.field_str("name", td.name)
-                            w.field_str("description", td.description)
-                            write_raw_field(mut w, "parameters", td.parameters_schema_json)
-                            w.field_bool("strict", mistral_strict && td.strict == .Some(true))
-                        }
-                    }
-                }
-            }
-        }
-    }
-    w.finish()
+    let (prompt_mode, reasoning_effort) = select_mistral_reasoning_mode(req.model.clone(), req.thinking)
+    build_mistral_wire_payload_ext(req, MistralWireExtras {
+        prompt_mode: prompt_mode,
+        reasoning_effort: reasoning_effort,
+    })
 }
 
 // ============================================================================
@@ -4865,6 +4808,27 @@ pub fn BedrockConverseAcc.finish(mut acc: BedrockConverseAcc, mut events: Vec<Ai
 // 9. Unified Request Dispatchers (All 11 `KnownApi` Variants — Zero UnsupportedApi)
 // ============================================================================
 
+priv fn sse_has_header_named(headers: Vec<(str, str)>, target_lower: str) -> bool {
+    for h in headers {
+        if pa_ascii_lower(h.0) == target_lower { return true }
+    }
+    false
+}
+
+priv fn sse_has_custom_google_auth(req: StreamRequest) -> bool {
+    if sse_has_header_named(req.headers, "x-goog-api-key")
+        || sse_has_header_named(req.headers, "authorization")
+    {
+        return true
+    }
+    if sse_has_header_named(req.model.headers, "x-goog-api-key")
+        || sse_has_header_named(req.model.headers, "authorization")
+    {
+        return true
+    }
+    false
+}
+
 /// Builds the wire endpoint URL for any of the 11 `KnownApi` variants.
 pub fn build_request_url(req: StreamRequest) -> str {
     match req.model.api {
@@ -4876,7 +4840,11 @@ pub fn build_request_url(req: StreamRequest) -> str {
         .GoogleGenerativeAi => {
             let key = req.api_key ?? ""
             let base = join_url(req.model.base_url, "/models/${req.model.id}:streamGenerateContent?alt=sse")
-            if key.is_empty() { base } else { "$base&key=$key" }
+            if key.is_empty() || sse_has_custom_google_auth(req) {
+                base
+            } else {
+                "$base&key=$key"
+            }
         }
         .GoogleVertex => build_google_vertex_url(req.model.base_url, req.model.id)
         .GoogleGeminiCli => build_google_gemini_cli_url(req.model.base_url, req.model.id)
@@ -4899,7 +4867,10 @@ pub fn build_request_body(req: StreamRequest) -> str {
         .MistralConversations => build_mistral_conversations_body(req)
         .PiMessages => build_pi_messages_body(req)
         .OpenAiResponses | .OpenAiCodexResponses => build_openai_responses_body(req)
-        .AzureOpenAiResponses => build_azure_openai_responses_body(req)
+        .AzureOpenAiResponses => {
+            let dep = req.model.wire_model_id ?? req.model.id
+            build_azure_openai_responses_body_ext(req, dep)
+        }
         .AnthropicMessages => build_anthropic_messages_body(req)
         .GoogleGenerativeAi => build_google_genai_body(req)
         .GoogleVertex => build_google_vertex_body(req)
@@ -5005,6 +4976,12 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
     if !oc_session.is_empty() {
         out = merge_headers(out, oc_session)
     }
+    let auth = build_auth_headers(req)
+    // Custom model/request auth headers override provider API-key defaults; `authHeader: true`
+    // instead applies `Authorization: Bearer` after configured headers (upstream `withConfiguredAuth`).
+    if !auth.is_empty() && !req.model.auth_header {
+        out = merge_headers(out, auth.clone())
+    }
     if !req.model.headers.is_empty() {
         out = merge_headers(out, req.model.headers)
     }
@@ -5044,8 +5021,12 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
     if !req.headers.is_empty() {
         out = merge_headers(out, req.headers)
     }
-    let auth = build_auth_headers(req)
-    if !auth.is_empty() {
+    if req.model.api == .MistralConversations && cache_retention != "none" {
+        if req.session_id is .Some(sid) && !sid.is_empty() && !sse_has_header_named(out, "x-affinity") {
+            out = merge_headers(out, [("x-affinity", sid.clone())])
+        }
+    }
+    if !auth.is_empty() && req.model.auth_header {
         out = merge_headers(out, auth)
     }
     // Cloudflare AI Gateway: add `cf-aig-authorization`, preserve BYOK inline Authorization (#12994..#12997).
@@ -5171,6 +5152,15 @@ priv fn run_http_stream(
     if req.allow_http {
         cfg.allow_http = true
     }
+    let max_retries = if req.max_retries > 0u64 {
+        req.max_retries
+    } else {
+        req.model.provider_max_retries ?? 0u64
+    }
+    let max_retry_delay: Option<u64> = match req.max_retry_delay_ms {
+        .Some(v) => .Some(v)
+        .None => req.model.provider_max_retry_delay_ms
+    }
     let attempt: u64 = 0u64
     let stream = loop {
         let hreq = build_stream_http_request(req, url, body, is_codex, is_mistral, use_zstd)?
@@ -5192,12 +5182,18 @@ priv fn run_http_stream(
         }
         let ram = opened.header("retry-after-ms")
         let ra = opened.header("retry-after")
+        let xsr = opened.header("x-should-retry")
         let err_body = (try opened.read_all_text()).ok() ?? ""
         http.HttpStream.close(move opened)
-        if attempt < req.max_retries && is_retryable_http_status(status) {
+        let retryable = match xsr {
+            .Some(v) if pa_ascii_lower(v.trim()) == "false" => false
+            .Some(v) if pa_ascii_lower(v.trim()) == "true" => true
+            _ => is_retryable_http_status(status)
+        }
+        if attempt < max_retries && retryable {
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
             let server_delay = parse_retry_after_ms(ram, ra, now_ms)
-            match compute_retry_delay_ms(attempt, 500u64, server_delay, req.max_retry_delay_ms) {
+            match compute_retry_delay_ms(attempt, 500u64, server_delay, max_retry_delay) {
                 .Ok(delay_ms) => {
                     if !sleep_retry_delay_abortable(delay_ms) {
                         let ab = make_aborted_message(req.model)
@@ -5309,6 +5305,7 @@ priv fn run_http_stream(
         }
         .OpenAiResponses | .OpenAiCodexResponses | .AzureOpenAiResponses => {
             let acc = OpenAiResponsesAcc.new(req.model)
+            acc.require_terminal_event = true
             emit_one(sink, .Start { partial: acc.msg.clone() })
             loop {
                 if AbortSignal.is_aborted() {
@@ -5453,6 +5450,15 @@ priv fn run_http_stream_cancellable(
     if req.allow_http {
         cfg.allow_http = true
     }
+    let max_retries = if req.max_retries > 0u64 {
+        req.max_retries
+    } else {
+        req.model.provider_max_retries ?? 0u64
+    }
+    let max_retry_delay: Option<u64> = match req.max_retry_delay_ms {
+        .Some(v) => .Some(v)
+        .None => req.model.provider_max_retry_delay_ms
+    }
     let attempt: u64 = 0u64
     let stream = loop {
         let hreq = build_stream_http_request(req, url, body, false, is_mistral, false)?
@@ -5476,12 +5482,18 @@ priv fn run_http_stream_cancellable(
         }
         let ram = opened.header("retry-after-ms")
         let ra = opened.header("retry-after")
+        let xsr = opened.header("x-should-retry")
         let err_body = (try opened.read_all_text_with_cancel(tok)).ok() ?? ""
         http.HttpStream.close(move opened)
-        if attempt < req.max_retries && is_retryable_http_status(status) {
+        let retryable = match xsr {
+            .Some(v) if pa_ascii_lower(v.trim()) == "false" => false
+            .Some(v) if pa_ascii_lower(v.trim()) == "true" => true
+            _ => is_retryable_http_status(status)
+        }
+        if attempt < max_retries && retryable {
             let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
             let server_delay = parse_retry_after_ms(ram, ra, now_ms)
-            match compute_retry_delay_ms(attempt, 500u64, server_delay, req.max_retry_delay_ms) {
+            match compute_retry_delay_ms(attempt, 500u64, server_delay, max_retry_delay) {
                 .Ok(delay_ms) => {
                     let remaining = delay_ms
                     while remaining > 0u64 {
@@ -5613,6 +5625,7 @@ priv fn run_http_stream_cancellable(
         }
         .OpenAiResponses | .OpenAiCodexResponses | .AzureOpenAiResponses => {
             let acc = OpenAiResponsesAcc.new(req.model)
+            acc.require_terminal_event = true
             emit_one(sink, .Start { partial: acc.msg.clone() })
             loop {
                 if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
