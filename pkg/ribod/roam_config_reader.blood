@@ -128,10 +128,183 @@ pub struct ConfigReader {
     pub state: PiConfigBootState = PiConfigBootState {}
     pub reported: Map<str, (u64, Vec<ConfigReportEntry>)> = Map.new()
     pub declarations: Map<str, ConfigDeclaration> = Map.new()
+    pub declared_reporters: Map<str, Vec<str>> = Map.new()
+    pub declared_generations: Map<str, u64> = Map.new()
+    pub declared_reported: Map<str, (u64, str)> = Map.new()
     pub withdrawn_watches: Vec<str> = []
     pub follower_ports: Vec<u16> = []
     pub next_generation: u64 = 1u64
+    pub watch_plan: Option<ConfigWatchPlan> = .None
     pub closed: bool = false
+}
+
+/// Real Linux `inotify`-backed watch plan (`apps/roam/src/config/watch-plan.ts`).
+/// Follows symlinks to their real parent directories (including linked empty drop-in dirs
+/// and targets outside declared config folders), updates watches on symlink re-pointing,
+/// and never watches immutable `/nix/store` unless an entry is writable.
+pub struct ConfigWatchPlan {
+    pub ifd: i32 = -1
+    pub wd_to_dir: Map<i32, str> = Map.new()
+    pub dir_to_wd: Map<str, i32> = Map.new()
+    pub dir_owners: Map<str, Vec<str>> = Map.new()
+    pub owner_dirs: Map<str, Vec<str>> = Map.new()
+}
+
+pub fn ConfigWatchPlan.new() -> ConfigWatchPlan needs { RoamNetFfi } {
+    let ifd = RoamNetFfi.inotify_open()
+    ConfigWatchPlan { ifd }
+}
+
+priv fn wp_is_immutable_store_dir(dir: str, mode_bits: u32) -> bool {
+    if dir == "/nix/store" {
+        return (mode_bits & 0o222u32) == 0u32
+    }
+    false
+}
+
+priv fn wp_parent_of(path: str) -> str {
+    let norm = std.path.normalize(path)
+    match try std.path.parent(norm) {
+        .Ok(p) => p
+        .Err(_) => norm
+    }
+}
+
+priv fn wp_resolve_watch_dir(path: str) -> Option<(str, u32)> needs { RoamNetFfi } {
+    let real = (posix_realpath(path)).ok() ?? path.clone()
+    match posix_lstat_detail(real) {
+        .Ok(st) => {
+            if st.kind == 2u32 {
+                .Some((real, st.mode))
+            } else {
+                let p = wp_parent_of(real)
+                let pm = match posix_lstat_detail(p) {
+                    .Ok(ps) => ps.mode
+                    .Err(_) => st.mode
+                }
+                .Some((p, st.mode | (pm & 0o000u32)))
+            }
+        }
+        .Err(_) => {
+            let p = wp_parent_of(path)
+            let real_p = (posix_realpath(p)).ok() ?? p
+            match posix_lstat_detail(real_p) {
+                .Ok(ps) if ps.kind == 2u32 => .Some((real_p, ps.mode))
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Replaces `owner`'s watched directories with the real resolved directories for `paths`.
+pub fn ConfigWatchPlan.update(mut wp: ConfigWatchPlan, owner: str, paths: [str]) -> () needs { RoamNetFfi } {
+    let next_dirs: Vec<str> = []
+    for i in 0..paths.len() {
+        if wp_resolve_watch_dir(paths[i]) is .Some((dir, mode)) {
+            if !wp_is_immutable_store_dir(dir, mode) && !next_dirs.contains(dir) {
+                next_dirs.push(dir)
+            }
+        }
+    }
+
+    // Release old dirs no longer needed by this owner.
+    if wp.owner_dirs.get_cloned(owner) is .Some(old_dirs) {
+        for i in 0..old_dirs.len() {
+            let od = old_dirs[i]
+            if next_dirs.contains(od) { continue }
+            if wp.dir_owners.get_cloned(od) is .Some(owners) {
+                let kept: Vec<str> = []
+                for j in 0..owners.len() {
+                    if owners[j] != owner { kept.push(owners[j].clone()) }
+                }
+                if kept.is_empty() {
+                    let _ = wp.dir_owners.remove(od)
+                    if wp.dir_to_wd.get_cloned(od) is .Some(wd) {
+                        if wp.ifd >= 0 {
+                            let _ = RoamNetFfi.inotify_rm(wp.ifd, wd)
+                        }
+                        let _ = wp.wd_to_dir.remove(wd)
+                        let _ = wp.dir_to_wd.remove(od)
+                    }
+                } else {
+                    wp.dir_owners.insert(od.clone(), kept)
+                }
+            }
+        }
+    }
+
+    // Arm new dirs before reading (no lost drop-in race).
+    for i in 0..next_dirs.len() {
+        let nd = next_dirs[i]
+        let owners = wp.dir_owners.get_cloned(nd) ?? []
+        if !owners.contains(owner) {
+            owners.push(owner.clone())
+        }
+        wp.dir_owners.insert(nd.clone(), owners)
+        if wp.dir_to_wd.get_cloned(nd).is_none() && wp.ifd >= 0 {
+            let wd = RoamNetFfi.inotify_add(wp.ifd, std.bytes.of_str(nd).view_of())
+            if wd >= 0 {
+                wp.dir_to_wd.insert(nd.clone(), wd)
+                wp.wd_to_dir.insert(wd, nd.clone())
+            }
+        }
+    }
+    wp.owner_dirs.insert(owner.clone(), next_dirs)
+}
+
+/// Returns owners watching `path`'s parent directory.
+pub fn ConfigWatchPlan.owners_of(wp: ConfigWatchPlan, path: str) -> Vec<str> {
+    let dir = wp_parent_of(path)
+    wp.dir_owners.get_cloned(dir) ?? []
+}
+
+/// Drains pending `inotify` events and returns changed directory paths.
+pub fn ConfigWatchPlan.drain_changed_dirs(wp: ConfigWatchPlan) -> Vec<str> needs { RoamNetFfi } {
+    let out: Vec<str> = []
+    if wp.ifd < 0 { return out }
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    for _ in 0..4096u64 { buf.push(0u8) }
+    let out_len: Vec<u64> = [0u64]
+    let rc = RoamNetFfi.inotify_read(
+        wp.ifd,
+        mut buf.items.slice_mut(0u64, 4096u64),
+        mut out_len.items.slice_mut(0u64, 1u64),
+    )
+    if rc < 0 || out_len[0] == 0u64 {
+        return out
+    }
+    // Each `struct inotify_event` starts with 4-byte LE `wd`, 4-byte mask, 4-byte cookie, 4-byte name len, then name.
+    let off: u64 = 0u64
+    let total = out_len[0]
+    while off + 16u64 <= total {
+        let wd_u = buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32)
+        let nlen = buf[off + 12u64].to_u64()
+            | (buf[off + 13u64].to_u64() << 8u64)
+            | (buf[off + 14u64].to_u64() << 16u64)
+            | (buf[off + 15u64].to_u64() << 24u64)
+        let wd = wd_u.to_i32()
+        if wp.wd_to_dir.get_cloned(wd) is .Some(d) {
+            if !out.contains(d) {
+                out.push(d)
+            }
+        }
+        off += 16u64 + nlen
+    }
+    out
+}
+
+pub fn ConfigWatchPlan.close(mut wp: ConfigWatchPlan) -> () needs { RoamNetFfi } {
+    if wp.ifd >= 0 {
+        RoamNetFfi.close(wp.ifd)
+        wp.ifd = -1
+    }
+    wp.wd_to_dir = Map.new()
+    wp.dir_to_wd = Map.new()
+    wp.dir_owners = Map.new()
+    wp.owner_dirs = Map.new()
 }
 
 pub fn server_only_pi_reporters() -> Vec<str> {
@@ -748,6 +921,31 @@ pub fn ConfigReader.reconcile(mut r: ConfigReader) -> () needs { std.sys.Fs, Roa
     if pport is .Some(p) && !same_bytes {
         r.follower_ports.push(p)
     }
+    // Refresh real inotify watch plan so symlink re-pointing moves watches immediately.
+    if std.mem.take(mut r.watch_plan) is .Some(wp) {
+        let watch_paths: Vec<str> = [std.path.join(r.places.config_dir, "pi.json")]
+        if r.places.admin_dir is .Some(ad) {
+            watch_paths.push(std.path.join(ad, "pi.json"))
+            watch_paths.push(std.path.join(ad, "pi.d"))
+        }
+        wp.update("pi.json", watch_paths.view_of())
+        r.watch_plan = .Some(wp)
+    }
+}
+
+/// Arms a real Linux `inotify` watch plan on this reader BEFORE reading files.
+pub fn ConfigReader.arm_watch_plan(mut r: ConfigReader) -> () needs { RoamNetFfi } {
+    let wp = match std.mem.take(mut r.watch_plan) {
+        .Some(existing) => existing
+        .None => ConfigWatchPlan.new()
+    }
+    let watch_paths: Vec<str> = [std.path.join(r.places.config_dir, "pi.json")]
+    if r.places.admin_dir is .Some(ad) {
+        watch_paths.push(std.path.join(ad, "pi.json"))
+        watch_paths.push(std.path.join(ad, "pi.d"))
+    }
+    wp.update("pi.json", watch_paths.view_of())
+    r.watch_plan = .Some(wp)
 }
 
 pub fn ConfigReader.report(mut r: ConfigReader, reporter: str, generation: u64, entries: [ConfigReportEntry]) -> () {
@@ -771,7 +969,7 @@ pub fn ConfigReader.reports(r: ConfigReader) -> Vec<ConfigFileReport> {
     }
     let entries: Vec<ConfigReportEntry> = []
     for i in 0..r.state.entries.len() { entries.push(r.state.entries[i].clone()) }
-    [ConfigFileReport {
+    let out: Vec<ConfigFileReport> = [ConfigFileReport {
         name: "pi.json",
         declared_by: "base",
         layers: r.state.layers.clone(),
@@ -779,13 +977,40 @@ pub fn ConfigReader.reports(r: ConfigReader) -> Vec<ConfigFileReport> {
         entries,
         pending,
     }]
+    let dkeys = r.declarations.keys_view()
+    for i in 0..dkeys.len() {
+        let k = dkeys[i]
+        if k.contains("#retired#") { continue }
+        let .Some(decl) = r.declarations.get_cloned(k) else { continue }
+        if !decl.active || decl.ended { continue }
+        let d_pending: Vec<str> = []
+        let reps = r.declared_reporters.get_cloned(decl.name) ?? []
+        for j in 0..reps.len() {
+            let rid = reps[j]
+            let heard = match r.declared_reported.get_cloned("${decl.name}\n$rid") {
+                .Some((g, _)) => g == decl.generation
+                .None => false
+            }
+            if !heard {
+                d_pending.push(rid.clone())
+            }
+        }
+        out.push(ConfigFileReport {
+            name: decl.name.clone(),
+            declared_by: decl.plugin.clone(),
+            pending: d_pending,
+        })
+    }
+    out
 }
 
-/// Checks configuration online: re-reads with `pi_again` owner rules and checks whether all
-/// server-only reporters have answered for the current generation.
-pub fn ConfigReader.check(mut r: ConfigReader) -> ConfigCheckResult needs { std.sys.Fs, RoamNetFfi } {
-    r.reconcile()
+/// Checks configuration online: returns `checked: false` when closed, settling a newer edit,
+/// or when any reporter (base or declared) has not reported for the CURRENT generation.
+pub fn ConfigReader.check_current_state(r: ConfigReader) -> ConfigCheckResult {
     let reps = r.reports()
+    if r.closed {
+        return ConfigCheckResult { checked: false, files: reps }
+    }
     let all_heard = true
     for i in 0..reps.len() {
         if !reps[i].pending.is_empty() {
@@ -793,6 +1018,16 @@ pub fn ConfigReader.check(mut r: ConfigReader) -> ConfigCheckResult needs { std.
         }
     }
     ConfigCheckResult { checked: all_heard, files: reps }
+}
+
+/// Checks configuration online: re-reads with `pi_again` owner rules and checks whether all
+/// server-only reporters have answered for the current generation.
+pub fn ConfigReader.check(mut r: ConfigReader) -> ConfigCheckResult needs { std.sys.Fs, RoamNetFfi } {
+    if r.closed {
+        return ConfigCheckResult { checked: false, files: r.reports() }
+    }
+    r.reconcile()
+    r.check_current_state()
 }
 
 /// Attaches a plugin-declared config file.
@@ -849,8 +1084,11 @@ pub fn ConfigReader.is_current(r: ConfigReader, name: str, generation: u64) -> b
     false
 }
 
-pub fn ConfigReader.close(mut r: ConfigReader) -> () {
+pub fn ConfigReader.close(mut r: ConfigReader) -> () needs { RoamNetFfi } {
     r.closed = true
+    if std.mem.take(mut r.watch_plan) is .Some(wp) {
+        wp.close()
+    }
 }
 
 priv fn cr_build_unchecked_summary(admin_raw: Option<str>, pi_raw: Option<str>) -> Option<str> {

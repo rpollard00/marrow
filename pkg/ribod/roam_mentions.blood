@@ -45,7 +45,7 @@ pub struct SentMentionRecord {
     pub label: str
     pub at: u64
     pub end: u64
-    pub outcome: MentionOutcome = .Expanded
+    pub outcome: MentionExpandOutcome = .Expanded
 }
 
 @derive(Eq, Show)
@@ -56,7 +56,7 @@ pub enum ComposerSegment {
 
 @derive(Eq, Show)
 pub struct MentionExpansionResult {
-    pub outcome: MentionOutcome
+    pub outcome: MentionExpandOutcome
     pub xml: str
     pub body: str
 }
@@ -454,3 +454,187 @@ pub fn format_file_mention_xml(
 pub fn check_mention_access(readable: bool) -> MentionCheckStatus {
     if readable { .Readable } else { .Unavailable }
 }
+
+// ---------------------------------------------------------------------------
+// Expansion, byte/line/image budgeting, slash rewrite & SQLite idempotency
+// (`apps/roam/plugins/mentions/expansion.ts`, `worker.ts`)
+// ---------------------------------------------------------------------------
+
+pub const MENTIONS_MAX: u64 = 20u64
+pub const MENTION_MAX_BYTES: u64 = 50_000u64
+pub const INPUT_MAX_BYTES: u64 = 200_000u64
+pub const MENTION_MAX_LINES: u64 = 2_000u64
+pub const MENTION_MAX_IMAGES_PER_MENTION: u64 = 1u64
+pub const MENTION_MAX_IMAGES_PER_INPUT: u64 = 4u64
+pub const MENTIONS_FORBIDDEN_REASON: str = "this session's agents may not read it; a person can give them a role where it is"
+
+@derive(Eq, Show)
+pub struct CutTextResult {
+    pub text: str
+    pub bytes: u64
+    pub lines: u64
+}
+
+priv fn utf8_char_len(lead: u8) -> u64 {
+    if (lead & 0x80u8) == 0u8 { return 1u64 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4u64 }
+    1u64
+}
+
+/// Cuts `text` to at most `max_lines` lines and `max_bytes` UTF-8 bytes without splitting a character.
+/// Never scans beyond the budget.
+pub fn cut_text(text: str, max_lines: u64, max_bytes: u64) -> CutTextResult {
+    if max_lines == 0u64 || max_bytes == 0u64 || text.is_empty() {
+        return CutTextResult { text: "", bytes: 0u64, lines: 0u64 }
+    }
+    let total = text.len()
+    let pos: u64 = 0u64
+    let lines: u64 = 1u64
+    let last_valid: u64 = 0u64
+    while pos < total {
+        let b = text.byte(pos)
+        if b == 10u8 {
+            if lines >= max_lines {
+                break
+            }
+            if pos + 1u64 > max_bytes {
+                break
+            }
+            lines += 1u64
+            pos += 1u64
+            last_valid = pos
+            continue
+        }
+        let clen = utf8_char_len(b)
+        if pos + clen > total || pos + clen > max_bytes {
+            break
+        }
+        pos += clen
+        last_valid = pos
+    }
+    if last_valid == 0u64 {
+        return CutTextResult { text: "", bytes: 0u64, lines: 0u64 }
+    }
+    CutTextResult {
+        text: text[0u64..last_valid].clone(),
+        bytes: last_valid,
+        lines,
+    }
+}
+
+/// Initializes SQLite WAL storage for idempotent mention inputs (`request_id` dedup + places).
+@derive(Eq, Show)
+pub enum MentionExpandOutcome {
+    Expanded
+    Unavailable
+    Cut
+    Over
+    Failed
+}
+
+pub fn roam_mentions_init_db(db: marrow.cyto_sqlite.Db) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    if (try db.exec(
+        "CREATE TABLE IF NOT EXISTS roam_mention_inputs (
+            request_id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            sender_xml TEXT NOT NULL,
+            said_text TEXT NOT NULL,
+            mentions_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );"
+    )) is .Err(e) {
+        return .Err("mentions db init failed: $e")
+    }
+    .Ok(())
+}
+
+/// Submits a mention input idempotently: a retry with the same `request_id` keeps ONE row.
+pub fn mentions_submit_input(
+    db: marrow.cyto_sqlite.Db,
+    request_id: str,
+    conversation_id: str,
+    sender_xml: str,
+    said_text: str,
+    mentions_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { marrow.cyto_sqlite.SqlSys } {
+    let chk = match try db.prepare("SELECT 1 FROM roam_mention_inputs WHERE request_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => return .Err("mentions check failed: $e")
+    }
+    let _ = try chk.bind_text(1, request_id)
+    let exists = (try chk.step()) is .Ok(.Row)
+    chk.finalize()
+    if exists {
+        return .Ok(false)
+    }
+    let ins = match try db.prepare(
+        "INSERT OR IGNORE INTO roam_mention_inputs(request_id, conversation_id, sender_xml, said_text, mentions_json, created_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6);"
+    ) {
+        .Ok(s) => s
+        .Err(e) => return .Err("mentions insert failed: $e")
+    }
+    let _ = try ins.bind_text(1, request_id)
+    let _ = try ins.bind_text(2, conversation_id)
+    let _ = try ins.bind_text(3, sender_xml)
+    let _ = try ins.bind_text(4, said_text)
+    let _ = try ins.bind_text(5, mentions_json)
+    let _ = try ins.bind_i64(6, now_ms)
+    let _ = try ins.step()
+    ins.finalize()
+    .Ok(true)
+}
+
+/// Counts stored mention inputs for a conversation.
+pub fn mentions_count_inputs(db: marrow.cyto_sqlite.Db, conversation_id: str) -> i64 needs { marrow.cyto_sqlite.SqlSys } {
+    let st = match try db.prepare("SELECT COUNT(*) FROM roam_mention_inputs WHERE conversation_id = ?1;") {
+        .Ok(s) => s
+        .Err(_) => return 0
+    }
+    let _ = try st.bind_text(1, conversation_id)
+    let n: i64 = if (try st.step()) is .Ok(.Row) { st.col_i64(0) } else { 0 }
+    st.finalize()
+    n
+}
+
+/// Dispatches `mentions.*` methods for `plugins_builtin.blood`.
+pub fn mentions_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    now_ms: i64,
+) -> Result<str, str> needs { marrow.cyto_sqlite.SqlSys } {
+    roam_mentions_init_db(db)?
+    if method == "mentions.submit" {
+        let req_id = ht_json_str(args_json, "requestId") ?? "default"
+        let conv_id = ht_json_str(args_json, "conversationId") ?? "root"
+        let sender = ht_json_str(args_json, "sender") ?? ""
+        let text = ht_json_str(args_json, "text") ?? ""
+        let mjson = ht_json_str(args_json, "mentions") ?? "[]"
+        let inserted = mentions_submit_input(db, req_id, conv_id, sender, text, mjson, now_ms)?
+        let total = mentions_count_inputs(db, conv_id)
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("inserted", inserted)
+            w.field_i64("count", total)
+        }
+        return .Ok(w.finish())
+    }
+    if method == "mentions.cut_text" {
+        let text = ht_json_str(args_json, "text") ?? ""
+        let max_lines = ht_json_u64(args_json, "maxLines") ?? MENTION_MAX_LINES
+        let max_bytes = ht_json_u64(args_json, "maxBytes") ?? MENTION_MAX_BYTES
+        let cut = cut_text(text, max_lines, max_bytes)
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("text", cut.text)
+            w.field_u64("bytes", cut.bytes)
+            w.field_u64("lines", cut.lines)
+        }
+        return .Ok(w.finish())
+    }
+    .Err("unknown mentions method: $method")
+}
+

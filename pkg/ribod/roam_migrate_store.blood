@@ -713,3 +713,342 @@ pub fn convert_store(db: marrow.cyto_sqlite.Db) -> Result<MigrateStoreResult, Mi
     }
     .Ok(MigrateStoreResult { lines })
 }
+
+// ---------------------------------------------------------------------------
+// Data-directory migration & pre-reset startup guard (`migrate.ts`, `pre-reset-check.ts`)
+// ---------------------------------------------------------------------------
+
+pub const MIGRATE_RESET_SCHEMA_VERSION: i64 = 4
+pub const MIGRATE_COMPLETE_MARKER: str = ".migrated"
+
+pub const PRE_RESET_REASON: str =
+    "holds a Pi's data from before Pi Roam's first release: convert it first with pi-roam migrate (it keeps the data as it was beside it)"
+
+@derive(Eq, Show)
+pub struct MigrateStoreReport {
+    pub store: str
+    pub lines: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MigrationReport {
+    pub stores: Vec<MigrateStoreReport> = []
+    pub backup: Option<str> = .None
+}
+
+priv fn ms_remove_tree(path: str) -> () needs { std.sys.Fs, RoamNetFfi } {
+    match posix_lstat_detail(path) {
+        .Err(_) => return
+        .Ok(st) => {
+            if st.kind == 2u32 {
+                if (try std.sys.Fs.list(path)) is .Ok(ents) {
+                    for i in 0..ents.len() {
+                        ms_remove_tree(std.path.join(path, ents[i].name))
+                    }
+                }
+                let _ = posix_rmdir(path)
+            } else {
+                let _ = RoamNetFfi.unlink(std.bytes.of_str(path).view_of())
+            }
+        }
+    }
+}
+
+priv fn ms_skipped_rel(parts: [str]) -> bool {
+    if parts.is_empty() { return false }
+    if parts.len() == 1u64 && parts[0u64] == "cache" { return true }
+    let leaf = parts[parts.len() - 1u64]
+    if leaf.ends_with(".sqlite-wal") || leaf.ends_with(".sqlite-shm") || leaf.ends_with(".sqlite-journal") {
+        return true
+    }
+    let backup_at: Option<u64> = .None
+    for i in 0..parts.len() {
+        if parts[i] == "backup" {
+            backup_at = .Some(i)
+            break
+        }
+    }
+    if backup_at is .Some(at) {
+        let is_top_or_worker = at == 0u64 || (parts[0u64] == "workers" && at == 2u64)
+        if is_top_or_worker && parts.len() == at + 2u64 && !parts[at + 1u64].ends_with(".json") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ms_sql_escape_lit(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push("''")
+        } else {
+            out.push(s[i..(i + 1u64)])
+        }
+    }
+    out
+}
+
+priv fn ms_backup_sqlite(src: str, dst: str) -> Result<(), MigrateRefusal> needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys } {
+    let bytes = match try std.sys.Fs.read(src) {
+        .Ok(b) => b
+        .Err(e) => return .Err(MigrateRefusal { message: "cannot read $src for backup: $e" })
+    }
+    if (try std.sys.Fs.write(dst, bytes)) is .Err(e) {
+        return .Err(MigrateRefusal { message: "cannot write $dst for backup: $e" })
+    }
+    let src_wal = "$src-wal"
+    if ((try std.sys.Fs.exists(src_wal)).ok() ?? false) {
+        if (try std.sys.Fs.read(src_wal)) is .Ok(wb) {
+            let dst_wal = "$dst-wal"
+            if (try std.sys.Fs.write(dst_wal, wb)) is .Ok(_) {
+                if (try marrow.cyto_sqlite.Db.open(dst, marrow.cyto_sqlite.OPEN_READ_WRITE)) is .Ok(wdb) {
+                    let _ = try wdb.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+                    wdb.close()
+                }
+                let _ = (try std.sys.Fs.remove(dst_wal)).ok()
+                let _ = (try std.sys.Fs.remove("$dst-shm")).ok()
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ms_copy_dir(
+    from: str,
+    to: str,
+    rel: Vec<str>,
+) -> Result<(), MigrateRefusal> needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
+    let _ = RoamNetFfi.mkdir_mode(std.bytes.of_str(to).view_of(), 0o700u32)
+    let ents = match try std.sys.Fs.list(from) {
+        .Ok(xs) => xs
+        .Err(e) => return .Err(MigrateRefusal { message: "cannot list $from: $e" })
+    }
+    for i in 0..ents.len() {
+        let name = ents[i].name
+        let next_rel: Vec<str> = []
+        for j in 0..rel.len() { next_rel.push(rel[j].clone()) }
+        next_rel.push(name.clone())
+        if ms_skipped_rel(next_rel.view_of()) {
+            continue
+        }
+        let src = std.path.join(from, name)
+        let dst = std.path.join(to, name)
+        let st = match posix_lstat_detail(src) {
+            .Ok(s) => s
+            .Err(e) => return .Err(MigrateRefusal { message: "cannot lstat $src: $e" })
+        }
+        if st.kind == 3u32 {
+            let target = match read_symlink_target(src) {
+                .Some(t) => t
+                .None => return .Err(MigrateRefusal { message: "cannot readlink $src" })
+            }
+            if RoamNetFfi.symlink(std.bytes.of_str(target).view_of(), std.bytes.of_str(dst).view_of()) < 0 {
+                return .Err(MigrateRefusal { message: "cannot symlink $dst -> $target" })
+            }
+        } else if st.kind == 2u32 {
+            ms_copy_dir(src, dst, next_rel)?
+        } else if st.kind == 4u32 {
+            continue
+        } else if name.ends_with(".sqlite") {
+            ms_backup_sqlite(src, dst)?
+        } else {
+            let bytes = match try std.sys.Fs.read(src) {
+                .Ok(b) => b
+                .Err(e) => return .Err(MigrateRefusal { message: "cannot read $src: $e" })
+            }
+            if (try std.sys.Fs.write(dst, bytes)) is .Err(e) {
+                return .Err(MigrateRefusal { message: "cannot write $dst: $e" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ms_swap_in(data_dir: str, copy_dir: str, backup_opt: Option<str>) -> Result<(), MigrateRefusal> needs { std.sys.Fs, RoamNetFfi } {
+    if RoamNetFfi.rename(std.bytes.of_str(copy_dir).view_of(), std.bytes.of_str(data_dir).view_of()) < 0 {
+        return .Err(MigrateRefusal { message: "cannot rename $copy_dir to $data_dir" })
+    }
+    if backup_opt is .Some(bdir) {
+        let old_cache = std.path.join(bdir, "cache")
+        let new_cache = std.path.join(data_dir, "cache")
+        let has_old = posix_lstat_detail(old_cache).is_ok()
+        let has_new = posix_lstat_detail(new_cache).is_ok()
+        if has_old && !has_new {
+            let _ = RoamNetFfi.rename(std.bytes.of_str(old_cache).view_of(), std.bytes.of_str(new_cache).view_of())
+        }
+    }
+    let marker = std.path.join(data_dir, MIGRATE_COMPLETE_MARKER)
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(marker).view_of())
+    .Ok(())
+}
+
+priv fn ms_finish_swap_if_interrupted(data_dir: str, copy_dir: str) -> Result<bool, MigrateRefusal> needs { std.sys.Fs, RoamNetFfi } {
+    let marker = std.path.join(copy_dir, MIGRATE_COMPLETE_MARKER)
+    if posix_lstat_detail(marker).is_err() {
+        return .Ok(false)
+    }
+    if posix_lstat_detail(data_dir).is_ok() {
+        return .Err(MigrateRefusal {
+            message: "$copy_dir is a converted copy marked complete beside $data_dir: remove the one you don't want",
+        })
+    }
+    let parent = (try std.path.parent(data_dir)).ok() ?? "."
+    let base = data_dir.clone()
+    let slash_parts = data_dir.split("/")
+    if !slash_parts.is_empty() {
+        base = slash_parts[slash_parts.len() - 1u64].clone()
+    }
+    let prefix = "$base.pre-reset-"
+    let backups: Vec<str> = []
+    if (try std.sys.Fs.list(parent)) is .Ok(ents) {
+        for i in 0..ents.len() {
+            if ents[i].name.starts_with(prefix) {
+                backups.push(ents[i].name.clone())
+            }
+        }
+    }
+    backups.sort()
+    let chosen: Option<str> = if backups.is_empty() {
+        .None
+    } else {
+        .Some(std.path.join(parent, backups[backups.len() - 1u64]))
+    }
+    ms_swap_in(data_dir, copy_dir, chosen)?
+    .Ok(true)
+}
+
+priv fn ms_convert_copy_stores(copy_dir: str) -> Result<Vec<MigrateStoreReport>, MigrateRefusal> needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys } {
+    let paths: Vec<str> = ["server/store.sqlite"]
+    let workers_dir = std.path.join(copy_dir, "workers")
+    if (try std.sys.Fs.list(workers_dir)) is .Ok(ents) {
+        let sessions: Vec<str> = []
+        for i in 0..ents.len() {
+            sessions.push(ents[i].name.clone())
+        }
+        sessions.sort()
+        for i in 0..sessions.len() {
+            let sp = std.path.join(copy_dir, "workers/${sessions[i]}/store.sqlite")
+            if ((try std.sys.Fs.exists(sp)).ok() ?? false) {
+                paths.push("workers/${sessions[i]}/store.sqlite")
+            }
+        }
+    }
+
+    let reports: Vec<MigrateStoreReport> = []
+    for i in 0..paths.len() {
+        let rel = paths[i]
+        let full = std.path.join(copy_dir, rel)
+        let db = match try marrow.cyto_sqlite.Db.open(full, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+            .Ok(d) => d
+            .Err(e) => return .Err(MigrateRefusal { message: "$rel: cannot open: $e" })
+        }
+        let conv = convert_store(db)
+        if conv is .Err(r) {
+            db.close()
+            return .Err(MigrateRefusal { message: "$rel: ${r.message}" })
+        }
+        if ms_table_exists(db, "chord_store_schema") {
+            let _ = try db.exec("UPDATE chord_store_schema SET version = $MIGRATE_RESET_SCHEMA_VERSION;")
+        }
+        db.close()
+        let ok_res = match conv {
+            .Ok(res) => res
+            .Err(_) => MigrateStoreResult {}
+        }
+        reports.push(MigrateStoreReport { store: rel.clone(), lines: ok_res.lines })
+    }
+    .Ok(reports)
+}
+
+/// Refuses a pre-reset data directory before opening any store for writing.
+/// Non-existent directories, non-Chord databases, and converted (schema v4) stores pass.
+pub fn refuse_pre_reset_data(data_dir: str) -> Result<(), MigrateRefusal> needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys } {
+    let store_path = std.path.join(data_dir, "server/store.sqlite")
+    if !((try std.sys.Fs.exists(store_path)).ok() ?? false) {
+        return .Ok(())
+    }
+    let db = match try marrow.cyto_sqlite.Db.open(store_path, marrow.cyto_sqlite.OPEN_READ_ONLY) {
+        .Ok(d) => d
+        .Err(_) => return .Ok(())
+    }
+    let pre_reset = false
+    if ms_table_exists(db, "chord_store_schema") && ms_table_exists(db, "chord_tables") {
+        let ver: i64 = 0
+        if (try db.prepare("SELECT version FROM chord_store_schema LIMIT 1;")) is .Ok(s) {
+            if (try s.step()) is .Ok(.Row) {
+                ver = s.col_i64(0)
+            }
+            s.finalize()
+        }
+        let has_tables = false
+        if (try db.prepare("SELECT 1 FROM chord_tables LIMIT 1;")) is .Ok(s2) {
+            has_tables = (try s2.step()) is .Ok(.Row)
+            s2.finalize()
+        }
+        pre_reset = ver == MIGRATE_PRE_SCHEMA_VERSION && has_tables
+    }
+    db.close()
+    if pre_reset {
+        return .Err(MigrateRefusal { message: "pi-roam: $data_dir $PRE_RESET_REASON" })
+    }
+    .Ok(())
+}
+
+/// Converts a stopped Pi's pre-reset data directory via a side-by-side copy (`<data>.migrating`).
+/// Never edits `data_dir` in place.
+pub fn migrate_data_dir(
+    data_dir: str,
+    dry_run: bool,
+    backup_stamp: str,
+) -> Result<MigrationReport, MigrateRefusal> needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
+    let copy_dir = "$data_dir.migrating"
+    if ms_finish_swap_if_interrupted(data_dir, copy_dir)? {
+        return .Ok(MigrationReport { stores: [], backup: .None })
+    }
+    let server_store = std.path.join(data_dir, "server/store.sqlite")
+    if !((try std.sys.Fs.exists(server_store)).ok() ?? false) {
+        return .Err(MigrateRefusal { message: "$data_dir holds no Pi's data (no server/store.sqlite)" })
+    }
+    let staged_dir = std.path.join(data_dir, "staged")
+    if posix_lstat_detail(staged_dir).is_ok() {
+        return .Err(MigrateRefusal {
+            message: "$data_dir holds data staged by a restore: start the pre-reset build once to take it, or remove $staged_dir",
+        })
+    }
+
+    ms_remove_tree(copy_dir)
+    let copy_res = ms_copy_dir(data_dir, copy_dir, [])
+    if copy_res is .Err(e) {
+        ms_remove_tree(copy_dir)
+        return .Err(e)
+    }
+    let stores_res = ms_convert_copy_stores(copy_dir)
+    if stores_res is .Err(e) {
+        ms_remove_tree(copy_dir)
+        return .Err(e.clone())
+    }
+    let stores = match stores_res {
+        .Ok(xs) => xs
+        .Err(_) => []
+    }
+    if dry_run {
+        ms_remove_tree(copy_dir)
+        return .Ok(MigrationReport { stores, backup: .None })
+    }
+
+    let marker = std.path.join(copy_dir, MIGRATE_COMPLETE_MARKER)
+    if (try std.sys.Fs.write(marker, std.bytes.of_str(""))) is .Err(e) {
+        ms_remove_tree(copy_dir)
+        return .Err(MigrateRefusal { message: "cannot write migration marker: $e" })
+    }
+    let backup_dir = "$data_dir.pre-reset-$backup_stamp"
+    if RoamNetFfi.rename(std.bytes.of_str(data_dir).view_of(), std.bytes.of_str(backup_dir).view_of()) < 0 {
+        let _ = RoamNetFfi.unlink(std.bytes.of_str(marker).view_of())
+        ms_remove_tree(copy_dir)
+        return .Err(MigrateRefusal { message: "cannot rename $data_dir to $backup_dir" })
+    }
+    ms_swap_in(data_dir, copy_dir, .Some(backup_dir.clone()))?
+    .Ok(MigrationReport { stores, backup: .Some(backup_dir) })
+}

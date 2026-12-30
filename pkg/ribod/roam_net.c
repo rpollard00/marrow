@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -580,7 +581,10 @@ int32_t bp_roam_net_write_fd(int32_t fd, const uint8_t *data, uint64_t len) {
     if (!data) return -EINVAL;
     uint64_t sent = 0u;
     while (sent < len) {
-        ssize_t n = write(fd, data + sent, (size_t)(len - sent));
+        ssize_t n = send(fd, data + sent, (size_t)(len - sent), MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = write(fd, data + sent, (size_t)(len - sent));
+        }
         if (n < 0) {
             if (errno == EINTR) continue;
             return -errno;
@@ -1915,5 +1919,13 @@ int32_t bp_roam_net_pty_foreground_name(
     if (len > (size_t)out_cap) len = (size_t)out_cap;
     if (out_name && len > 0) memcpy(out_name, buf, len);
     if (out_len) *out_len = (uint64_t)len;
+    return 0;
+}
+
+int32_t bp_roam_net_random_bytes(uint8_t *out, uint64_t len) {
+    if (!out && len > 0u) return -EINVAL;
+    if (len == 0u) return 0;
+    if (len > 1048576u) return -EINVAL;
+    if (RAND_bytes(out, (int)len) != 1) return -EIO;
     return 0;
 }
