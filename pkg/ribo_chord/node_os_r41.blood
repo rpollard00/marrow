@@ -1,0 +1,589 @@
+/// Wave 59A (Round 41) real OS subprocess, pipe, signal, concurrent singleflight,
+/// descriptor-limiter, and counting filesystem discovery helpers for `pkg/ribo_chord`.
+/// Zero edits to existing files; all public symbols use the `R41` / `r41_` prefix.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Real subprocess `runCommand` wrapper (#16667)
+// ============================================================================
+
+/// Delegates to `r38_run_command` (production helper in `node_runtime_r38.blood`).
+/// Returns the real OS spawn error when not cancelled, or `cancel_reason` when cancelled.
+pub fn r41_run_command(
+    program: str,
+    args: [str],
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    wait_marker: Option<str>,
+) -> Result<i32, str>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    r38_run_command(program, args, cancel_flag, cancel_reason, wait_marker)
+}
+
+// ============================================================================
+// 2. Real Bun base-process IPC with pipes & SIGKILL (#17116, #17118, #17119)
+// ============================================================================
+
+pub struct R41BaseChildOutcome {
+    pub kind: str,
+    pub payload: str,
+    pub spawn_attempts: u64,
+}
+
+priv fn r41_json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let field_opt: Option<std.json.Value> = try v.get(key)
+    match field_opt {
+        .Some(.Str { value }) => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+/// Runs a real Bun child script communicating over piped stdout.
+/// - Checks `cancel_flag` before spawning: if set, returns `Err(cancel_reason)` with zero spawns.
+/// - If `busy_wait_ms > 0`, parent deliberately stalls past the child's exit before draining stdout,
+///   proving buffered pipe data reaches a busy parent (#17116).
+/// - If `pid_slot` is provided, publishes the real OS child PID so a concurrent killer can SIGKILL it (#17118).
+pub fn r41_in_base_child(
+    script_path: str,
+    entry_path: str,
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    busy_wait_ms: u64,
+    has_pid_slot: bool,
+    pid_slot: std.sync.Atomic<u64>,
+    pid_ready: std.sync.WaitFlag,
+    attempts: std.sync.Atomic<u64>,
+) -> Result<R41BaseChildOutcome, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    if cancel_flag.load(.Acquire) {
+        return .Err(cancel_reason.clone())
+    }
+    let attempt_num = attempts.fetch_add(1u64, .AcqRel) + 1u64
+    let bun_bin = r38_resolve_bun_bin()
+    let cmd = std.sys.command(bun_bin)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, script_path.clone())
+    std.sys.arg(mut cmd, entry_path.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if cancel_flag.load(.Acquire) {
+                return .Err(cancel_reason.clone())
+            }
+            return .Err("base child spawn failed: $e")
+        }
+    }
+    let pid = child.pid()
+    if has_pid_slot {
+        pid_slot.store(pid.to_u64(), .Release)
+        pid_ready.notify_all()
+    }
+    if busy_wait_ms > 0u64 {
+        let start = std.sys.Clock.now()
+        let target = start + busy_wait_ms * 1_000_000u64
+        while std.sys.Clock.now() < target {
+            let _ = (try std.tasks.sleep(std.time.millis(5i64))).ok()
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        if cancel_flag.load(.Acquire) {
+            let _ = (try marrow.sys.kill_process_group(pid, 9i32)).ok()
+            child.abort()
+            return .Err(cancel_reason.clone())
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        match try child.read_stdout_within(mut chunk, 200_000_000u64) {
+            .Ok(n) if n > 0u64 => {
+                out.push_bytes(chunk.view_of()[0..n])
+            }
+            .Ok(_) => break,
+            .Err(_) => {
+                match try child.try_wait() {
+                    .Ok(.Some(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let status = try child.wait()
+    let text = match try out.to_str() {
+        .Ok(t) => t.trim().clone(),
+        .Err(_) => "",
+    }
+    if text.len() == 0u64 {
+        let detail = match status {
+            .Ok(.Code { code }) => "exit $code",
+            .Ok(_) => "signal",
+            .Err(e) => "$e",
+        }
+        return .Err("base child ended without an answer ($detail)")
+    }
+    let parsed = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("base child sent invalid json: $text"),
+    }
+    let kind = match r41_json_str_field(parsed, "kind") {
+        .Some(k) => k,
+        .None => return .Err("base child ended without an answer (missing kind)"),
+    }
+    .Ok(R41BaseChildOutcome {
+        kind,
+        payload: text,
+        spawn_attempts: attempt_num,
+    })
+}
+
+// ============================================================================
+// 3. Real concurrent singleflight BuildMemo (#17132)
+// ============================================================================
+
+pub struct R41MemoState {
+    pub in_flight: bool,
+    pub epoch: u64,
+    pub cached: Option<str>,
+    pub last_err: Option<str>,
+    pub waiter_count: u64,
+    pub owner_builds: u64,
+    pub retry_builds: u64,
+}
+
+pub fn r41_memo_state_new() -> std.sync.Shared<std.sync.Mutex<R41MemoState>> {
+    std.sync.Shared.new_mutex(R41MemoState {
+        in_flight: false,
+        epoch: 0u64,
+        cached: .None,
+        last_err: .None,
+        waiter_count: 0u64,
+        owner_builds: 0u64,
+        retry_builds: 0u64,
+    })
+}
+
+pub fn r41_memo_lookup_join_or_build(
+    state: std.sync.Shared<std.sync.Mutex<R41MemoState>>,
+    done: std.sync.WaitFlag,
+    is_owner: bool,
+    owner_started: std.sync.WaitFlag,
+    owner_gate: std.sync.WaitFlag,
+    owner_err_msg: str,
+    joiner_ready: std.sync.Atomic<u64>,
+    all_joiners_ready: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.tasks.Tasks }
+{
+    if is_owner {
+        let _ = std.sync.Shared.with_mutex(state) { st =>
+            st.in_flight = true
+            st.epoch += 1u64
+            st.owner_builds += 1u64
+            st.last_err = .None
+        }
+        owner_started.notify_all()
+        let _ = owner_gate.wait_timeout(5_000_000_000u64)
+        let _ = std.sync.Shared.with_mutex(state) { st =>
+            st.in_flight = false
+            st.epoch += 1u64
+            st.last_err = .Some(owner_err_msg.clone())
+        }
+        done.notify_all()
+        return .Err(owner_err_msg.clone())
+    }
+
+    let early_hit: Option<str> = Option.None
+    let joined_epoch: Option<u64> = std.sync.Shared.with_mutex(state) { st =>
+        match st.cached {
+            .Some(v) => {
+                early_hit = Option.Some(v.clone())
+                Option.None
+            }
+            .None => {
+                if st.in_flight {
+                    st.waiter_count += 1u64
+                    Option.Some(st.epoch)
+                } else {
+                    Option.None
+                }
+            }
+        }
+    }
+    match early_hit {
+        .Some(v) => return .Ok(v),
+        .None => {}
+    }
+    match joined_epoch {
+        .Some(ep) => {
+            let n = joiner_ready.fetch_add(1u64, .AcqRel) + 1u64
+            if n >= 3u64 {
+                all_joiners_ready.notify_all()
+            }
+            loop {
+                let still_running = std.sync.Shared.with_mutex(state) { st =>
+                    st.in_flight && st.epoch == ep
+                }
+                if !still_running { break }
+                let _ = done.wait_timeout(20_000_000u64)
+            }
+        }
+        .None => {}
+    }
+
+    loop {
+        let decision = std.sync.Shared.with_mutex(state) { st =>
+            match st.cached {
+                .Some(v) => (0i32, v.clone(), st.epoch),
+                .None => {
+                    if st.in_flight {
+                        (1i32, "", st.epoch)
+                    } else {
+                        st.in_flight = true
+                        st.epoch += 1u64
+                        st.retry_builds += 1u64
+                        (2i32, "", st.epoch)
+                    }
+                }
+            }
+        }
+        if decision.0 == 0i32 {
+            return .Ok(decision.1)
+        }
+        if decision.0 == 1i32 {
+            let _ = done.wait_timeout(20_000_000u64)
+            continue
+        }
+        let built = "bundle-epoch-${decision.2}"
+        let _ = std.sync.Shared.with_mutex(state) { st =>
+            st.in_flight = false
+            st.cached = .Some(built.clone())
+        }
+        done.notify_all()
+        return .Ok(built)
+    }
+}
+
+// ============================================================================
+// 4. Real concurrent & FS-backed FacetCache (#16741, #16742, #16743)
+// ============================================================================
+
+pub struct R41FacetCacheState {
+    pub in_flight: bool,
+    pub gen: u64,
+    pub builds: u64,
+    pub cache_hits: u64,
+    pub memory: Option<str>,
+}
+
+pub fn r41_facet_cache_state_new() -> std.sync.Shared<std.sync.Mutex<R41FacetCacheState>> {
+    std.sync.Shared.new_mutex(R41FacetCacheState {
+        in_flight: false,
+        gen: 0u64,
+        builds: 0u64,
+        cache_hits: 0u64,
+        memory: .None,
+    })
+}
+
+pub fn r41_facet_build_or_get(
+    cache_dir: str,
+    state: std.sync.Shared<std.sync.Mutex<R41FacetCacheState>>,
+    done: std.sync.WaitFlag,
+    key: str,
+    input_path: str,
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    use_gate: bool,
+    build_started: std.sync.WaitFlag,
+    build_gate: std.sync.WaitFlag,
+    waiter_waiting: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let entry_dir = "$cache_dir/$key"
+    let entry_file = "$entry_dir/script.js"
+
+    loop {
+        if cancel_flag.load(.Acquire) {
+            return .Err(cancel_reason.clone())
+        }
+        let step = std.sync.Shared.with_mutex(state) { st =>
+            match st.memory {
+                .Some(v) => {
+                    st.cache_hits += 1u64
+                    (0i32, v.clone())
+                }
+                .None => {
+                    if st.in_flight {
+                        (1i32, "")
+                    } else {
+                        st.in_flight = true
+                        st.gen += 1u64
+                        (2i32, "")
+                    }
+                }
+            }
+        }
+        if step.0 == 0i32 {
+            return .Ok(step.1)
+        }
+        if step.0 == 1i32 {
+            waiter_waiting.notify_all()
+            let _ = done.wait_timeout(10_000_000u64)
+            continue
+        }
+        let disk_opt: Option<str> = try std.sys.Fs.read_text(entry_file.clone())
+        match disk_opt {
+            .Some(cached_text) if cached_text.len() > 0u64 => {
+                let _ = std.sync.Shared.with_mutex(state) { st =>
+                    st.in_flight = false
+                    st.cache_hits += 1u64
+                    st.memory = .Some(cached_text.clone())
+                }
+                done.notify_all()
+                return .Ok(cached_text)
+            }
+            _ => {}
+        }
+        if use_gate {
+            build_started.notify_all()
+            let _ = build_gate.wait_timeout(5_000_000_000u64)
+        }
+        let src_opt: Option<str> = try std.sys.Fs.read_text(input_path.clone())
+        let src = match src_opt {
+            .Some(s) => s,
+            .None => {
+                let _ = std.sync.Shared.with_mutex(state) { st =>
+                    st.in_flight = false
+                }
+                done.notify_all()
+                return .Err("failed: read input: $input_path")
+            }
+        }
+        let built = "/*built*/$src"
+        let _ = std.sync.Shared.with_mutex(state) { st =>
+            st.builds += 1u64
+            st.memory = .Some(built.clone())
+            st.in_flight = false
+        }
+        if (try std.sys.Fs.make_dir_all(entry_dir.clone())).is_ok() {
+            let _ = (try std.sys.write_text(entry_file.clone(), built.clone())).ok()
+        }
+        done.notify_all()
+        return .Ok(built)
+    }
+}
+
+// ============================================================================
+// 5. Real concurrent 8-descriptor ContentReads limiter (#16426)
+// ============================================================================
+
+pub struct R41LimiterState {
+    pub in_flight: u64,
+    pub max_in_flight: u64,
+    pub peak: u64,
+    pub calls_log: Vec<str>,
+}
+
+pub fn r41_limiter_state_new(limit: u64) -> std.sync.Shared<std.sync.Mutex<R41LimiterState>> {
+    std.sync.Shared.new_mutex(R41LimiterState {
+        in_flight: 0u64,
+        max_in_flight: limit,
+        peak: 0u64,
+        calls_log: [],
+    })
+}
+
+priv fn r41_acquire_slot(
+    state: std.sync.Shared<std.sync.Mutex<R41LimiterState>>,
+    slot_free: std.sync.WaitFlag,
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    on_wait_count: std.sync.Atomic<u64>,
+    both_waiting: std.sync.WaitFlag,
+) -> Result<(), str>
+    needs { std.tasks.Tasks }
+{
+    let counted = false
+    loop {
+        if cancel_flag.load(.Acquire) {
+            return .Err(cancel_reason.clone())
+        }
+        let got = std.sync.Shared.with_mutex(state) { st =>
+            if st.in_flight < st.max_in_flight {
+                st.in_flight += 1u64
+                if st.in_flight > st.peak { st.peak = st.in_flight }
+                true
+            } else {
+                false
+            }
+        }
+        if got { return .Ok(()) }
+        if !counted {
+            counted = true
+            if on_wait_count.fetch_add(1u64, .AcqRel) + 1u64 >= 2u64 {
+                both_waiting.notify_all()
+            }
+        }
+        let _ = slot_free.wait_timeout(10_000_000u64)
+    }
+}
+
+priv fn r41_release_slot(
+    state: std.sync.Shared<std.sync.Mutex<R41LimiterState>>,
+    slot_free: std.sync.WaitFlag,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        if st.in_flight > 0u64 { st.in_flight -= 1u64 }
+    }
+    slot_free.notify_all()
+}
+
+pub fn r41_read_file_gated(
+    limit: u64,
+    state: std.sync.Shared<std.sync.Mutex<R41LimiterState>>,
+    slot_free: std.sync.WaitFlag,
+    path: str,
+    cancel_flag: std.sync.Atomic<bool>,
+    all_held: std.sync.WaitFlag,
+    release_gate: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let dummy_cnt = std.sync.Atomic.new<u64>(0u64)
+    r41_acquire_slot(state, slot_free, cancel_flag, "cancelled", dummy_cnt, all_held)?
+    let content_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let content = match content_opt {
+        .Some(s) => s,
+        .None => {
+            r41_release_slot(state, slot_free)
+            return .Err("read failed")
+        }
+    }
+    let count = std.sync.Shared.with_mutex(state) { st => st.in_flight }
+    if count == limit {
+        all_held.notify_all()
+    }
+    let _ = release_gate.wait_timeout(5_000_000_000u64)
+    r41_release_slot(state, slot_free)
+    .Ok(content)
+}
+
+pub fn r41_perform_task(
+    state: std.sync.Shared<std.sync.Mutex<R41LimiterState>>,
+    slot_free: std.sync.WaitFlag,
+    label: str,
+    value: i64,
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    waiting_n: std.sync.Atomic<u64>,
+    both_waiting: std.sync.WaitFlag,
+) -> Result<i64, str>
+    needs { std.tasks.Tasks }
+{
+    r41_acquire_slot(state, slot_free, cancel_flag, cancel_reason, waiting_n, both_waiting)?
+    if cancel_flag.load(.Acquire) {
+        r41_release_slot(state, slot_free)
+        return .Err(cancel_reason.clone())
+    }
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        st.calls_log.push(label.clone())
+    }
+    r41_release_slot(state, slot_free)
+    .Ok(value)
+}
+
+// ============================================================================
+// 6. Counting real FS glob discovery (#16712)
+// ============================================================================
+
+pub struct R41DiscoveryResult {
+    pub plugins: Vec<str>,
+    pub listed_dirs: Vec<str>,
+}
+
+priv fn r41_discover_walk(
+    root: str,
+    rel: str,
+    segments: [str],
+    depth: u64,
+    mut plugins: Vec<str>,
+    mut listed: Vec<str>,
+) -> ()
+    needs { std.sys.Fs }
+{
+    if depth >= segments.len() { return }
+    let full = if rel == "/" { root.clone() } else { "$root$rel" }
+    listed.push(rel.clone())
+    let entries = match try std.sys.Fs.list(full.clone()) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let seg = segments[depth]
+    let is_last = depth + 1u64 == segments.len()
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if seg == "*" || seg == name {
+            let child_full = "$full/$name"
+            let child_rel = if rel == "/" { "/$name" } else { "$rel/$name" }
+            let st = match try std.sys.Fs.stat(child_full.clone()) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if st.kind != .Dir { continue }
+            if is_last {
+                plugins.push(name)
+            } else {
+                r41_discover_walk(root, child_rel, segments, depth + 1u64, mut plugins, mut listed)
+            }
+        }
+    }
+}
+
+/// Lists only folders allowed by the glob's remaining segments (a plain `*` reads `/` alone).
+pub fn r41_list_plugin_root_counting(root: str) -> Result<R41DiscoveryResult, str>
+    needs { std.sys.Fs }
+{
+    let pkg_opt: Option<str> = try std.sys.Fs.read_text("$root/package.json")
+    let pkg_text = match pkg_opt {
+        .Some(s) => s,
+        .None => return .Err("read package.json failed"),
+    }
+    let parsed = match try std.json.Value.parse(pkg_text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("parse package.json: $e"),
+    }
+    let patterns: Vec<str> = []
+    let ch_opt: Option<std.json.Value> = try parsed.get("chord")
+    match ch_opt {
+        .Some(ch) => {
+            let p_opt: Option<std.json.Value> = try ch.get("plugins")
+            match p_opt {
+                .Some(.List { items }) => {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Str { value } => patterns.push(value.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let plugins: Vec<str> = []
+    let listed: Vec<str> = []
+    for pi in 0..patterns.len() {
+        let pat = patterns[pi]
+        let raw_segs = pat.split("/")
+        let segs: Vec<str> = []
+        for si in 0..raw_segs.len() {
+            if raw_segs[si].len() > 0u64 { segs.push(raw_segs[si].clone()) }
+        }
+        r41_discover_walk(root, "/", segs.view_of(), 0u64, mut plugins, mut listed)
+    }
+    .Ok(R41DiscoveryResult { plugins, listed_dirs: listed })
+}
