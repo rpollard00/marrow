@@ -145,8 +145,8 @@ priv fn append_sig_block(mut msg: AssistantMessage, idx: u64, sig: str) -> () {
 
 priv fn append_tool_args_block(mut msg: AssistantMessage, idx: u64, delta: str) -> () {
     let cur = msg.content[idx].clone()
-    if cur is .ToolCall { id, name, arguments_json, thought_signature } {
-        msg.content[idx] = .ToolCall { id, name, arguments_json: "$arguments_json$delta", thought_signature }
+    if cur is .ToolCall { id, name, arguments_json, thought_signature, tool_namespace } {
+        msg.content[idx] = .ToolCall { id, name, arguments_json: "$arguments_json$delta", thought_signature, tool_namespace }
     }
 }
 
@@ -415,7 +415,64 @@ priv fn sc_has_raw_entry(entries: Vec<(str, str)>, key: str) -> bool {
 }
 
 /// Estimates prompt input tokens for clamping `max_tokens` to remaining context window.
+/// Anchors on the most recent valid (non-error, non-aborted, `> 0`) assistant usage when present,
+/// matching upstream `packages/ai/src/utils/estimate.ts`.
 pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
+    let latest_prefix_ts: i64 = -9_000_000_000_000_000_000
+    let usage_idx: Option<u64> = .None
+    let usage_tokens: u64 = 0u64
+    for i in 0..req.messages.len() {
+        let msg_ts: i64 = match req.messages[i] {
+            .User { msg } => msg.timestamp_ms
+            .Assistant { msg } => msg.timestamp_ms
+            .ToolResult { msg } => msg.timestamp_ms
+        }
+        if req.messages[i] is .Assistant { msg } {
+            let total = if msg.usage.total_tokens > 0u64 {
+                msg.usage.total_tokens
+            } else {
+                msg.usage.input + msg.usage.output + msg.usage.cache_read + msg.usage.cache_write
+            }
+            if msg.timestamp_ms >= latest_prefix_ts
+                && msg.stop_reason != .Aborted
+                && msg.stop_reason != .Error
+                && total > 0u64
+            {
+                usage_idx = .Some(i)
+                usage_tokens = total
+            }
+        }
+        if msg_ts > latest_prefix_ts { latest_prefix_ts = msg_ts }
+    }
+    if usage_idx is .Some(last_idx) {
+        let trailing_chars: u64 = 0u64
+        for i in (last_idx + 1u64)..req.messages.len() {
+            match req.messages[i] {
+                .User { msg } => {
+                    for b in msg.content {
+                        if b is .Text { text, .. } { trailing_chars = trailing_chars + text.len() }
+                    }
+                }
+                .Assistant { msg } => {
+                    for b in msg.content {
+                        match b {
+                            .Text { text, .. } => trailing_chars = trailing_chars + text.len()
+                            .Thinking { thinking, .. } => trailing_chars = trailing_chars + thinking.len()
+                            .ToolCall { arguments_json, name, .. } => trailing_chars = trailing_chars + name.len() + arguments_json.len()
+                            _ => ()
+                        }
+                    }
+                }
+                .ToolResult { msg } => {
+                    for b in msg.content {
+                        if b is .Text { text, .. } { trailing_chars = trailing_chars + text.len() }
+                    }
+                }
+            }
+        }
+        let trailing_toks = if trailing_chars == 0u64 { 0u64 } else { (trailing_chars + 3u64) / 4u64 }
+        return usage_tokens + trailing_toks
+    }
     let chars: u64 = SystemMessage.render(req.system).len()
     for m in req.messages {
         match m {
@@ -444,15 +501,24 @@ pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
     (chars + 3u64) / 4u64
 }
 
-/// Clamps `desired` output tokens to remaining context window when input tokens are large.
+/// Clamps `desired` output tokens to fit inside the model's context window, matching
+/// upstream `clampMaxTokensToContext` (`CONTEXT_SAFETY_TOKENS = 4096`, `CONTEXT_SAFETY_RATIO = 0.15`,
+/// `MIN_OUTPUT_WITH_RATIO_MARGIN = 32768`, `MIN_MAX_TOKENS = 1`).
 pub fn clamp_max_tokens_to_context(model: Model, req: StreamRequest, desired: u64) -> u64 {
-    if model.context_window == 0u64 { return desired }
-    let est_in = estimate_request_input_tokens(req)
-    if est_in >= model.context_window {
-        return 1u64
+    if model.context_window == 0u64 {
+        return if desired < 1u64 { 1u64 } else { desired }
     }
-    let remaining = model.context_window - est_in
-    if desired > remaining { remaining } else { desired }
+    let input = estimate_request_input_tokens(req).to_i64()
+    let window = model.context_window.to_i64()
+    let ratio_margin = ((input * 15) + 99) / 100
+    let margin = if ratio_margin > 4096 { ratio_margin } else { 4096 }
+    let room = window - input - margin
+    if room < 32768 {
+        let fixed_room = window - input - 4096
+        room = if fixed_room < 32768 { fixed_room } else { 32768 }
+    }
+    let clamped_room = if room < 1 { 1u64 } else { room.to_u64() }
+    if desired < clamped_room { desired } else { clamped_room }
 }
 
 /// Resolves Cloudflare AI Gateway `/compat` base URL substituting account/gateway IDs from `env`.
@@ -787,8 +853,11 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                             let think_parts: Vec<str> = []
                             let think_sig: Option<str> = .None
                             let rd_replay_json: Option<str> = .None
+                            let opaque_replay: Option<str> = .None
+                            let opaque_field: str = "reasoning_text"
                             let encrypted_tc_details: Vec<str> = []
                             let calls: Vec<(str, str, str)> = []
+                            let same_model_msg = msg.model == req.model.id
                             for b in msg.content {
                                 match b {
                                     .Text { text, .. } => txt_parts.push(text.clone())
@@ -796,6 +865,15 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                         if !redacted {
                                             if thinking_signature is .Some(sig) && sc_is_reasoning_details_sig(sig) {
                                                 rd_replay_json = .Some(sig.clone())
+                                            } else if thinking_signature is .Some(sig) && sig.starts_with("{") && sig.contains("\"reasoning_opaque\"") {
+                                                if jv_decode(sig.clone()) is .Some(sv) {
+                                                    if jv_obj_field(sv.clone(), "reasoning_opaque") is .Some(.Str { value: op }) && !op.is_empty() {
+                                                        opaque_replay = .Some(op)
+                                                    }
+                                                    if jv_obj_field(sv, "field") is .Some(.Str { value: fnm }) && !fnm.is_empty() {
+                                                        opaque_field = fnm
+                                                    }
+                                                }
                                             }
                                             if !thinking.is_empty() {
                                                 think_parts.push(thinking.clone())
@@ -803,7 +881,7 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                             }
                                         }
                                     }
-                                    .ToolCall { id, name, arguments_json, thought_signature } => {
+                                    .ToolCall { id, name, arguments_json, thought_signature, .. } => {
                                         if thought_signature is .Some(ts) && sc_is_encrypted_reasoning_detail_obj(ts) {
                                             encrypted_tc_details.push(ts.clone())
                                         }
@@ -824,6 +902,14 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                 let _ = (try w.field_raw("reasoning_details", rdj)).ok()
                             } else if !encrypted_tc_details.is_empty() {
                                 let _ = (try w.field_raw("reasoning_details", "[${join_strs(encrypted_tc_details, ",")}]")).ok()
+                            } else if opaque_replay is .Some(op_val) {
+                                if same_model_msg {
+                                    w.field_str("reasoning_opaque", op_val)
+                                    if !think_parts.is_empty() {
+                                        let joined_think = sanitize_surrogates(join_strs(think_parts, "\n"))
+                                        w.field_str(opaque_field, joined_think)
+                                    }
+                                }
                             } else if !think_parts.is_empty() {
                                 let joined_think = sanitize_surrogates(join_strs(think_parts, "\n"))
                                 let field_name = if req.model.provider == "opencode-go" || req_reasoning_replay {
@@ -972,6 +1058,45 @@ pub struct OpenAiCompletionsAcc {
     pub last_native_finish_reason: Option<str> = .None
     pub last_finish_reason: Option<str> = .None
     pub reasoning_details_json: str = ""
+    pub reasoning_opaque: Option<str> = .None
+    pub reasoning_field: str = "reasoning_content"
+}
+
+/// Builds default OpenAI Chat Completions headers with Marrow's `User-Agent`,
+/// letting explicit header overrides replace it case-insensitively.
+pub fn build_openai_completions_headers(
+    api_key: str,
+    overrides: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("Authorization", "Bearer $api_key"),
+        ("User-Agent", default_user_agent()),
+        ("content-type", "application/json"),
+    ]
+    apply_header_overrides(base, overrides)
+}
+
+/// Builds default Google Generative AI headers with Marrow's `User-Agent`,
+/// letting explicit header overrides replace it case-insensitively.
+pub fn build_google_genai_headers(
+    api_key: str,
+    overrides: Vec<(str, Option<str>)>
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("x-goog-api-key", api_key.clone()),
+        ("User-Agent", default_user_agent()),
+        ("content-type", "application/json"),
+    ]
+    apply_header_overrides(base, overrides)
+}
+
+priv fn sc_format_opaque_sig(field: str, opaque: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("field", field)
+        w.field_str("reasoning_opaque", opaque)
+    }
+    w.finish()
 }
 
 pub fn OpenAiCompletionsAcc.new(model: Model) -> OpenAiCompletionsAcc {
@@ -1146,11 +1271,19 @@ pub fn OpenAiCompletionsAcc.feed(
         }
     }
     if !r_delta.is_empty() {
+        acc.reasoning_field = r_field.clone()
         let idx = match acc.think_idx {
             .Some(i) => i
             .None => {
                 let i = acc.msg.content.len()
-                acc.msg.content.push(.Thinking { thinking: "", thinking_signature: .Some(r_field) })
+                let init_sig = if !acc.reasoning_details_json.is_empty() {
+                    acc.reasoning_details_json.clone()
+                } else if acc.reasoning_opaque is .Some(op) {
+                    sc_format_opaque_sig(r_field.clone(), op)
+                } else {
+                    r_field.clone()
+                }
+                acc.msg.content.push(.Thinking { thinking: "", thinking_signature: .Some(init_sig) })
                 acc.think_idx = .Some(i)
                 events.push(.ThinkingStart { content_index: i })
                 i
@@ -1166,8 +1299,50 @@ pub fn OpenAiCompletionsAcc.feed(
                     redacted,
                 }
             }
+        } else if acc.reasoning_opaque is .Some(op) {
+            let cur_b = acc.msg.content[idx].clone()
+            if cur_b is .Thinking { thinking, redacted, .. } {
+                acc.msg.content[idx] = .Thinking {
+                    thinking,
+                    thinking_signature: .Some(sc_format_opaque_sig(acc.reasoning_field.clone(), op)),
+                    redacted,
+                }
+            }
         }
         events.push(.ThinkingDelta { content_index: idx, delta: r_delta })
+    }
+
+    // Capture `reasoning_opaque` (can arrive alone, in a later chunk, or in the same chunk as `reasoning_text`).
+    // When `reasoning_details` is also present, `reasoning_details` takes precedence on replay (#12418).
+    if obj_field(delta, "reasoning_opaque") is .Some(opv) {
+        if c_str(opv) is .Some(op) && !op.is_empty() {
+            acc.reasoning_opaque = .Some(op.clone())
+            let idx = match acc.think_idx {
+                .Some(i) => i
+                .None => {
+                    let i = acc.msg.content.len()
+                    let sig = if !acc.reasoning_details_json.is_empty() {
+                        acc.reasoning_details_json.clone()
+                    } else {
+                        sc_format_opaque_sig(acc.reasoning_field.clone(), op.clone())
+                    }
+                    acc.msg.content.push(.Thinking { thinking: "", thinking_signature: .Some(sig) })
+                    acc.think_idx = .Some(i)
+                    events.push(.ThinkingStart { content_index: i })
+                    i
+                }
+            }
+            if acc.reasoning_details_json.is_empty() {
+                let cur_b = acc.msg.content[idx].clone()
+                if cur_b is .Thinking { thinking, redacted, .. } {
+                    acc.msg.content[idx] = .Thinking {
+                        thinking,
+                        thinking_signature: .Some(sc_format_opaque_sig(acc.reasoning_field.clone(), op)),
+                        redacted,
+                    }
+                }
+            }
+        }
     }
 
     if obj_field(delta, "content") is .Some(cv) {
@@ -2021,8 +2196,12 @@ pub fn build_openai_responses_body_with_grammar(
                                         }
                                     }
                                 }
-                                .ToolCall { id, name, arguments_json, .. } => {
+                                .ToolCall { id, name, arguments_json, tool_namespace, .. } => {
                                     let same_provider = msg.provider == req.model.provider
+                                    let can_replay_ns = req.model.provider == "openai"
+                                        && req.model.api == .OpenAiResponses
+                                        && req.model.id != "gpt-5.2"
+                                        && !req.model.id.contains("codex-spark")
                                     let (cid, maybe_iid) = split_responses_tool_call_id(id.clone())
                                     if lookup_grammar_input_property(grammar_props.clone(), name.clone()) is .Some(input_prop) {
                                         let g_input = (get_grammar_tool_input(name.clone(), arguments_json.clone(), input_prop)).ok() ?? ""
@@ -2034,14 +2213,27 @@ pub fn build_openai_responses_body_with_grammar(
                                             w.field_str("call_id", cid)
                                             w.field_str("name", name)
                                             w.field_str("input", sanitize_surrogates(g_input))
+                                            if can_replay_ns {
+                                                if tool_namespace is .Some(ns) && !ns.is_empty() {
+                                                    w.field_str("namespace", ns)
+                                                }
+                                            }
                                             w.field_str("status", "completed")
                                         }
                                     } else {
                                         w.object { mut w =>
                                             w.field_str("type", "function_call")
-                                            w.field_str("call_id", id)
+                                            if same_provider {
+                                                if maybe_iid is .Some(iid) { w.field_str("id", iid) }
+                                            }
+                                            w.field_str("call_id", cid)
                                             w.field_str("name", name)
                                             w.field_str("arguments", sanitize_surrogates(arguments_json))
+                                            if can_replay_ns {
+                                                if tool_namespace is .Some(ns) && !ns.is_empty() {
+                                                    w.field_str("namespace", ns)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2232,8 +2424,8 @@ priv fn responses_find_tool_ci(acc: OpenAiResponsesAcc, item_id: str) -> Option<
 
 priv fn set_tool_args_block(mut msg: AssistantMessage, idx: u64, full_args: str) -> () {
     let cur = msg.content[idx].clone()
-    if cur is .ToolCall { id, name, thought_signature, .. } {
-        msg.content[idx] = .ToolCall { id, name, arguments_json: full_args.clone(), thought_signature }
+    if cur is .ToolCall { id, name, thought_signature, tool_namespace, .. } {
+        msg.content[idx] = .ToolCall { id, name, arguments_json: full_args.clone(), thought_signature, tool_namespace }
     }
 }
 
@@ -2429,8 +2621,21 @@ pub fn OpenAiResponsesAcc.feed(
             let itype = if obj_field(item, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
             if itype == "function_call" {
                 let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let ns_opt: Option<str> = match obj_field(item, "namespace") {
+                    .Some(nv) => match c_str(nv) {
+                        .Some(ns) if !ns.is_empty() => .Some(ns)
+                        _ => .None
+                    }
+                    .None => .None
+                }
                 if responses_find_tool_ci(acc, item_id.clone()) is .Some(ci) {
                     acc.finished_tool_cis.push(ci)
+                    if ns_opt is .Some(ns) {
+                        let cur_tc = acc.msg.content[ci].clone()
+                        if cur_tc is .ToolCall { id, name, arguments_json, thought_signature, .. } {
+                            acc.msg.content[ci] = .ToolCall { id, name, arguments_json, thought_signature, tool_namespace: .Some(ns) }
+                        }
+                    }
                 }
                 if obj_field(item, "arguments") is .Some(av) {
                     if c_str(av) is .Some(full_args) && !full_args.is_empty() {
@@ -2441,8 +2646,21 @@ pub fn OpenAiResponsesAcc.feed(
                 }
             } else if itype == "custom_tool_call" {
                 let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let ns_opt: Option<str> = match obj_field(item, "namespace") {
+                    .Some(nv) => match c_str(nv) {
+                        .Some(ns) if !ns.is_empty() => .Some(ns)
+                        _ => .None
+                    }
+                    .None => .None
+                }
                 if responses_find_tool_ci(acc, item_id.clone()) is .Some(ci) {
                     acc.finished_tool_cis.push(ci)
+                    if ns_opt is .Some(ns) {
+                        let cur_tc = acc.msg.content[ci].clone()
+                        if cur_tc is .ToolCall { id, name, arguments_json, thought_signature, .. } {
+                            acc.msg.content[ci] = .ToolCall { id, name, arguments_json, thought_signature, tool_namespace: .Some(ns) }
+                        }
+                    }
                     let final_in: Option<str> = if obj_field(item, "input") is .Some(v) { c_str(v) } else { .None }
                     for bi in 0..acc.grammar_buffers.len() {
                         if acc.grammar_buffers[bi].0 == ci {
@@ -2561,6 +2779,37 @@ pub fn OpenAiResponsesAcc.feed(
             if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
             if obj_field(resp, "end_turn") is .Some(etv) {
                 acc.msg.end_turn = c_bool(etv)
+            }
+            if obj_field(resp, "input_transformations") is .Some(itv) && c_kind(itv) == .Array {
+                let kept: Vec<OpenAiInputTransformation> = []
+                let titer = itv
+                while ((try titer.next_elem()).ok() ?? .None) is .Some(entry) {
+                    if c_kind(entry) != .Object { continue }
+                    let it_type = if obj_field(entry, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
+                    let it_id = if obj_field(entry, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                    let it_action = if obj_field(entry, "action") is .Some(v) { c_str(v) ?? "" } else { "" }
+                    let it_reason = if obj_field(entry, "reason") is .Some(v) { c_str(v) ?? "" } else { "" }
+                    if it_type == "reasoning"
+                        && it_action == "removed"
+                        && !it_id.is_empty()
+                        && !it_reason.is_empty()
+                        && it_reason != "turn_boundary"
+                    {
+                        kept.push(OpenAiInputTransformation {
+                            item_type: it_type,
+                            id: it_id,
+                            action: it_action,
+                            reason: it_reason,
+                        })
+                    }
+                }
+                if !kept.is_empty() {
+                    acc.msg.diagnostics.push(AssistantDiagnostic {
+                        diag_type: "openai_input_transformations",
+                        timestamp_ms: acc.msg.timestamp_ms,
+                        transformations: kept,
+                    })
+                }
             }
             if obj_field(resp, "status") is .Some(stv) {
                 if c_str(stv) is .Some(st) {
@@ -3261,84 +3510,107 @@ pub fn GoogleGenAiAcc.feed(
     let .Some(cands) = obj_field(cur, "candidates") else { return }
     let .Some(cand) = first_elem(cands) else { return }
 
+    let finish_reason_raw: Option<str> = .None
     if obj_field(cand, "finishReason") is .Some(frv) {
         if c_str(frv) is .Some(fr) && !fr.is_empty() {
-            acc.msg.stop_reason = StopReason.parse(fr)
+            finish_reason_raw = .Some(fr.clone())
+            acc.msg.raw_stop_reason = .Some(fr.clone())
         }
     }
-    let .Some(content) = obj_field(cand, "content") else { return }
-    let .Some(parts) = obj_field(content, "parts") else { return }
-    if c_kind(parts) != .Array { return }
-    let piter = parts
-    while ((try piter.next_elem()).ok() ?? .None) is .Some(part) {
-        // Per Google thought-signatures spec, ONLY `thought === true` indicates thinking content;
-        // `thoughtSignature` alone can appear on text or functionCall parts for replay.
-        let is_thought = if obj_field(part, "thought") is .Some(thv) { c_bool(thv) ?? false } else { false }
-        let sig_opt: Option<str> = if obj_field(part, "thoughtSignature") is .Some(sv) { c_str(sv) } else { .None }
+    let has_tool_call = false
+    for b in acc.msg.content {
+        if b is .ToolCall { .. } { has_tool_call = true; break }
+    }
+    if obj_field(cand, "content") is .Some(content) {
+        if obj_field(content, "parts") is .Some(parts) && c_kind(parts) == .Array {
+            let piter = parts
+            while ((try piter.next_elem()).ok() ?? .None) is .Some(part) {
+                // Per Google thought-signatures spec, ONLY `thought === true` indicates thinking content;
+                // `thoughtSignature` alone can appear on text or functionCall parts for replay.
+                let is_thought = if obj_field(part, "thought") is .Some(thv) { c_bool(thv) ?? false } else { false }
+                let sig_opt: Option<str> = if obj_field(part, "thoughtSignature") is .Some(sv) { c_str(sv) } else { .None }
 
-        if obj_field(part, "text") is .Some(tv) {
-            if c_str(tv) is .Some(delta) && !delta.is_empty() {
-                if is_thought {
-                    let ci = match acc.think_idx {
-                        .Some(i) => i
-                        .None => {
-                            let i = acc.msg.content.len()
-                            acc.msg.content.push(.Thinking { thinking: "" })
-                            acc.think_idx = .Some(i)
-                            events.push(.ThinkingStart { content_index: i })
-                            i
+                if obj_field(part, "text") is .Some(tv) {
+                    if c_str(tv) is .Some(delta) && !delta.is_empty() {
+                        if is_thought {
+                            let ci = match acc.think_idx {
+                                .Some(i) => i
+                                .None => {
+                                    let i = acc.msg.content.len()
+                                    acc.msg.content.push(.Thinking { thinking: "" })
+                                    acc.think_idx = .Some(i)
+                                    events.push(.ThinkingStart { content_index: i })
+                                    i
+                                }
+                            }
+                            append_thinking_block(mut acc.msg, ci, delta)
+                            let cur_tb = acc.msg.content[ci].clone()
+                            if cur_tb is .Thinking { thinking, thinking_signature, redacted } {
+                                let next_sig = retain_thought_signature(thinking_signature, sig_opt)
+                                acc.msg.content[ci] = .Thinking { thinking, thinking_signature: next_sig, redacted }
+                            }
+                            events.push(.ThinkingDelta { content_index: ci, delta })
+                        } else {
+                            let ci = match acc.text_idx {
+                                .Some(i) => i
+                                .None => {
+                                    let i = acc.msg.content.len()
+                                    acc.msg.content.push(.Text { text: "" })
+                                    acc.text_idx = .Some(i)
+                                    events.push(.TextStart { content_index: i })
+                                    i
+                                }
+                            }
+                            append_text_block(mut acc.msg, ci, delta)
+                            let cur_txt = acc.msg.content[ci].clone()
+                            if cur_txt is .Text { text, text_signature } {
+                                let next_sig = retain_thought_signature(text_signature, sig_opt)
+                                acc.msg.content[ci] = .Text { text, text_signature: next_sig }
+                            }
+                            events.push(.TextDelta { content_index: ci, delta })
                         }
                     }
-                    append_thinking_block(mut acc.msg, ci, delta)
-                    let cur_tb = acc.msg.content[ci].clone()
-                    if cur_tb is .Thinking { thinking, thinking_signature, redacted } {
-                        let next_sig = retain_thought_signature(thinking_signature, sig_opt)
-                        acc.msg.content[ci] = .Thinking { thinking, thinking_signature: next_sig, redacted }
+                }
+                if obj_field(part, "functionCall") is .Some(fc) && c_kind(fc) == .Object {
+                    let name = if obj_field(fc, "name") is .Some(nv) { c_str(nv) ?? "" } else { "" }
+                    let args = if obj_field(fc, "args") is .Some(av) {
+                        let raw_b = (try av.raw()).ok() ?? []
+                        if raw_b.is_empty() { "{}" } else { (try std.text.from_utf8_slice(raw_b)).ok() ?? "{}" }
+                    } else {
+                        "{}"
                     }
-                    events.push(.ThinkingDelta { content_index: ci, delta })
-                } else {
-                    let ci = match acc.text_idx {
-                        .Some(i) => i
-                        .None => {
-                            let i = acc.msg.content.len()
-                            acc.msg.content.push(.Text { text: "" })
-                            acc.text_idx = .Some(i)
-                            events.push(.TextStart { content_index: i })
-                            i
-                        }
+                    let id = if obj_field(fc, "id") is .Some(iv) {
+                        c_str(iv) ?? "gcall_${acc.call_seq}"
+                    } else {
+                        "gcall_${acc.call_seq}"
                     }
-                    append_text_block(mut acc.msg, ci, delta)
-                    let cur_txt = acc.msg.content[ci].clone()
-                    if cur_txt is .Text { text, text_signature } {
-                        let next_sig = retain_thought_signature(text_signature, sig_opt)
-                        acc.msg.content[ci] = .Text { text, text_signature: next_sig }
-                    }
-                    events.push(.TextDelta { content_index: ci, delta })
+                    acc.call_seq = acc.call_seq + 1u64
+                    let ci = acc.msg.content.len()
+                    let fc_sig = retain_thought_signature(.None, sig_opt)
+                    acc.msg.content.push(.ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_json: args.clone(),
+                        thought_signature: fc_sig,
+                    })
+                    has_tool_call = true
+                    events.push(.ToolCallStart { content_index: ci, id: id.clone(), name: name.clone() })
+                    events.push(.ToolCallEnd { content_index: ci, id, name, arguments_json: args })
                 }
             }
         }
-        if obj_field(part, "functionCall") is .Some(fc) && c_kind(fc) == .Object {
-            let name = if obj_field(fc, "name") is .Some(nv) { c_str(nv) ?? "" } else { "" }
-            let args = if obj_field(fc, "args") is .Some(av) {
-                let raw_b = (try av.raw()).ok() ?? []
-                if raw_b.is_empty() { "{}" } else { (try std.text.from_utf8_slice(raw_b)).ok() ?? "{}" }
-            } else {
-                "{}"
-            }
-            let id = "gcall_${acc.call_seq}"
-            acc.call_seq = acc.call_seq + 1u64
-            let ci = acc.msg.content.len()
-            let fc_sig = retain_thought_signature(.None, sig_opt)
-            acc.msg.content.push(.ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments_json: args.clone(),
-                thought_signature: fc_sig,
-            })
-            acc.msg.stop_reason = .ToolUse
-            events.push(.ToolCallStart { content_index: ci, id: id.clone(), name: name.clone() })
-            events.push(.ToolCallEnd { content_index: ci, id, name, arguments_json: args })
+    }
+    if finish_reason_raw is .Some(fr) {
+        if fr == "STOP" {
+            acc.msg.stop_reason = if has_tool_call { .ToolUse } else { .Stop }
+        } else if fr == "MAX_TOKENS" {
+            acc.msg.stop_reason = .Length
+        } else {
+            acc.msg.stop_reason = .Error
+            acc.msg.error_message = .Some("Provider stopped with: $fr")
         }
+    } else if has_tool_call && acc.msg.stop_reason == .Stop {
+        acc.msg.stop_reason = .ToolUse
     }
 }
 

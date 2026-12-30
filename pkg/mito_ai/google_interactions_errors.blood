@@ -301,7 +301,104 @@ pub fn run_google_interactions_stream(
     }
 }
 
-/// Parses a Google Interactions SSE payload (`step.delta` text, `interaction.completed` status).
+/// Formats the header-wait timeout error for Google Interactions requests.
+pub fn google_interactions_header_timeout_error(timeout_ms: u64) -> str {
+    "Google response headers timed out after ${timeout_ms}ms"
+}
+
+/// Builds a stateless Google Interactions request JSON body (`store: false`, `stream: true`,
+/// clamped `thinking_level`, `thinking_summaries: "auto"`, and no sampling parameters).
+pub fn build_google_interactions_request_body(req: StreamRequest) -> str {
+    let sys_text = SystemMessage.render(req.system)
+    let raw_level = ThinkingLevel.as_str(req.thinking)
+    let clamped_level = if req.model.id.contains("gemini-4") && raw_level == "minimal" {
+        "low"
+    } else if raw_level == "off" {
+        ""
+    } else {
+        raw_level
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model.id)
+        w.field_bool("store", false)
+        w.field_bool("stream", true)
+        if !sys_text.is_empty() {
+            w.field_str("system_instruction", sys_text)
+        }
+        if !req.tools.is_empty() {
+            w.field_array("tools") { mut w =>
+                for t in req.tools {
+                    w.object { mut w =>
+                        w.field_str("type", "function")
+                        w.field_str("name", t.name)
+                        w.field_str("description", t.description)
+                        let schema_raw = if t.parameters_schema_json.trim().is_empty() { "{}" } else { t.parameters_schema_json.clone() }
+                        let _ = (try w.field_raw("parameters", schema_raw)).ok()
+                    }
+                }
+            }
+        }
+        w.field_array("input") { mut w =>
+            for m in req.messages {
+                if m is .User { msg } {
+                    w.object { mut w =>
+                        w.field_str("role", "user")
+                        w.field_str("content", content_text(msg.content, "\n"))
+                    }
+                }
+            }
+        }
+        if !clamped_level.is_empty() {
+            w.field_object("generation_config") { mut w =>
+                w.field_str("thinking_level", clamped_level)
+                w.field_str("thinking_summaries", "auto")
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Runs Google Interactions stream enforcing `timeout_ms` strictly on header wait time,
+/// never cutting off a stream whose headers arrived in time even if body chunks take longer.
+pub fn stream_google_interactions_with_header_timeout(
+    model: Model,
+    timeout_ms: u64,
+    headers_wait_ms: u64,
+    sse_body: str
+) -> AssistantMessage {
+    if timeout_ms > 0u64 && headers_wait_ms > timeout_ms {
+        return AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some(google_interactions_header_timeout_error(timeout_ms)),
+        }
+    }
+    parse_google_interactions_sse(sse_body, model)
+}
+
+priv struct GiStepState {
+    pub step_index: u64
+    pub kind: str
+    pub block_index: u64
+    pub text: str = ""
+    pub sig: str = ""
+    pub call_id: str = ""
+    pub call_name: str = ""
+    pub args_buf: str = ""
+}
+
+priv fn gi_find_step(steps: Vec<GiStepState>, idx: u64) -> Option<u64> {
+    for i in 0..steps.len() {
+        if steps[i].step_index == idx { return .Some(i) }
+    }
+    .None
+}
+
+/// Parses a Google Interactions SSE payload (`step.start`, `step.delta`, `step.stop`,
+/// `interaction.completed`, and `error`), failing if the stream closes before `interaction.completed`.
 pub fn parse_google_interactions_sse(sse_text: str, model: Model) -> AssistantMessage {
     let msg = AssistantMessage {
         api: model.api,
@@ -309,26 +406,114 @@ pub fn parse_google_interactions_sse(sse_text: str, model: Model) -> AssistantMe
         model: model.id.clone(),
         stop_reason: .Stop,
     }
-    let buf = ""
+    let steps: Vec<GiStepState> = []
+    let saw_completed = false
     for line in sse_text.lines() {
         let trimmed = line.trim()
         if !trimmed.starts_with("data:") { continue }
         let payload = trimmed[5u64..trimmed.len()].trim()
-        if payload.is_empty() { continue }
+        if payload.is_empty() || payload == "[DONE]" { continue }
         let .Some(root) = jv_decode(payload) else { continue }
         let ev_type = match jv_obj_field(root.clone(), "event_type") { .Some(tv) => jv_str(tv) ?? "", .None => "" }
-        if ev_type == "step.delta" {
-            if jv_obj_field(root.clone(), "delta") is .Some(dv) {
-                if jv_obj_field(dv.clone(), "type") is .Some(.Str { value: "text" }) {
-                    if jv_obj_field(dv, "text") is .Some(.Str { value: t }) {
-                        buf = "$buf$t"
+        if ev_type == "step.start" {
+            let s_idx = match jv_obj_field(root.clone(), "index") { .Some(iv) => (jv_number_f64(iv) ?? 0.0).to_u64(), .None => 0u64 }
+            let step_obj = jv_obj_field(root.clone(), "step") ?? jv_obj([], [])
+            let s_kind = match jv_obj_field(step_obj.clone(), "type") { .Some(kv) => jv_str(kv) ?? "", .None => "" }
+            let bi = msg.content.len()
+            if s_kind == "thought" {
+                msg.content.push(.Thinking { thinking: "" })
+                steps.push(GiStepState { step_index: s_idx, kind: s_kind, block_index: bi })
+            } else if s_kind == "model_output" {
+                msg.content.push(.Text { text: "" })
+                steps.push(GiStepState { step_index: s_idx, kind: s_kind, block_index: bi })
+            } else if s_kind == "function_call" {
+                let cid = match jv_obj_field(step_obj.clone(), "id") { .Some(v) => jv_str(v) ?? "", .None => "" }
+                let cname = match jv_obj_field(step_obj, "name") { .Some(v) => jv_str(v) ?? "", .None => "" }
+                msg.content.push(.ToolCall { id: cid.clone(), name: cname.clone(), arguments_json: "{}" })
+                steps.push(GiStepState { step_index: s_idx, kind: s_kind, block_index: bi, call_id: cid, call_name: cname })
+            }
+        } else if ev_type == "step.delta" {
+            let s_idx = match jv_obj_field(root.clone(), "index") { .Some(iv) => (jv_number_f64(iv) ?? 0.0).to_u64(), .None => 0u64 }
+            let .Some(dv) = jv_obj_field(root.clone(), "delta") else { continue }
+            let d_type = match jv_obj_field(dv.clone(), "type") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            let pos = match gi_find_step(steps, s_idx) {
+                .Some(p) => p
+                .None => {
+                    let bi = msg.content.len()
+                    let auto_kind = if d_type == "thought_summary" || d_type == "thought_signature" {
+                        msg.content.push(.Thinking { thinking: "" })
+                        "thought"
+                    } else if d_type == "arguments_delta" {
+                        msg.content.push(.ToolCall { id: "call_$s_idx", name: "", arguments_json: "{}" })
+                        "function_call"
+                    } else {
+                        msg.content.push(.Text { text: "" })
+                        "model_output"
+                    }
+                    let new_pos = steps.len()
+                    steps.push(GiStepState { step_index: s_idx, kind: auto_kind, block_index: bi })
+                    new_pos
+                }
+            }
+            if d_type == "thought_summary" {
+                if jv_obj_field(dv, "content") is .Some(cv) {
+                    if jv_obj_field(cv, "text") is .Some(.Str { value: t }) {
+                        steps[pos].text = "${steps[pos].text}$t"
+                        let bi = steps[pos].block_index
+                        let sig_opt: Option<str> = if steps[pos].sig.is_empty() { .None } else { .Some(steps[pos].sig.clone()) }
+                        msg.content[bi] = .Thinking { thinking: steps[pos].text.clone(), thinking_signature: sig_opt }
+                    }
+                }
+            } else if d_type == "thought_signature" {
+                if jv_obj_field(dv, "signature") is .Some(.Str { value: s }) {
+                    steps[pos].sig = s.clone()
+                    let bi = steps[pos].block_index
+                    msg.content[bi] = .Thinking { thinking: steps[pos].text.clone(), thinking_signature: .Some(s) }
+                }
+            } else if d_type == "text" {
+                if jv_obj_field(dv, "text") is .Some(.Str { value: t }) {
+                    steps[pos].text = "${steps[pos].text}$t"
+                    let bi = steps[pos].block_index
+                    msg.content[bi] = .Text { text: steps[pos].text.clone() }
+                }
+            } else if d_type == "arguments_delta" {
+                if jv_obj_field(dv, "arguments") is .Some(.Str { value: chunk }) {
+                    steps[pos].args_buf = "${steps[pos].args_buf}$chunk"
+                    let bi = steps[pos].block_index
+                    msg.content[bi] = .ToolCall {
+                        id: steps[pos].call_id.clone(),
+                        name: steps[pos].call_name.clone(),
+                        arguments_json: steps[pos].args_buf.clone(),
                     }
                 }
             }
         } else if ev_type == "interaction.completed" {
+            saw_completed = true
             if jv_obj_field(root.clone(), "interaction") is .Some(iv) {
-                if jv_obj_field(iv, "id") is .Some(.Str { value: id }) {
+                if jv_obj_field(iv.clone(), "id") is .Some(.Str { value: id }) {
                     msg.response_id = .Some(id)
+                }
+                if jv_obj_field(iv.clone(), "status") is .Some(.Str { value: st }) {
+                    if st == "requires_action" {
+                        msg.stop_reason = .ToolUse
+                    } else if st == "completed" {
+                        msg.stop_reason = .Stop
+                    }
+                }
+                if jv_obj_field(iv, "usage") is .Some(uv) {
+                    let total_toks = match jv_obj_field(uv.clone(), "total_tokens") { .Some(v) => (jv_number_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+                    let total_in = match jv_obj_field(uv.clone(), "total_input_tokens") { .Some(v) => (jv_number_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+                    let total_cached = match jv_obj_field(uv.clone(), "total_cached_tokens") { .Some(v) => (jv_number_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+                    let total_out = match jv_obj_field(uv.clone(), "total_output_tokens") { .Some(v) => (jv_number_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+                    let total_thought = match jv_obj_field(uv, "total_thought_tokens") { .Some(v) => (jv_number_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+                    let uncached = if total_in >= total_cached { total_in - total_cached } else { 0u64 }
+                    msg.usage = Usage {
+                        input: uncached,
+                        cache_read: total_cached,
+                        output: total_out + total_thought,
+                        reasoning: total_thought,
+                        total_tokens: total_toks,
+                    }
                 }
             }
         } else if ev_type == "error" {
@@ -338,8 +523,9 @@ pub fn parse_google_interactions_sse(sse_text: str, model: Model) -> AssistantMe
             return msg
         }
     }
-    if !buf.is_empty() {
-        msg.content.push(.Text { text: buf })
+    if !saw_completed {
+        msg.stop_reason = .Error
+        msg.error_message = .Some("Google stream ended before interaction.completed")
     }
     msg
 }
