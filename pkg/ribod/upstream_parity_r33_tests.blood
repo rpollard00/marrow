@@ -1,0 +1,740 @@
+/// Upstream parity tests — Wave 45D Round 33 (`pkg/ribod`).
+///
+/// Strict 1 `#ID` per `test "parity(roam): [file.test.ts] [#ID] ..."`.
+/// Exercises real production entrypoints only:
+/// - `RoamDaemon` over loopback TCP HTTP/1.1 + `server.sock` (`daemon.blood`, `http_ws.blood`, `web_ui.blood`, `server_sock.blood`)
+/// - `dispatch_builtin_plugin` (`plugins_builtin.blood` -> `roam_environments.blood`, `roam_files_plugin.blood`)
+/// - `control_init_db` / `control_register_plugin` / `control_to_apply_count` via live `server.sock` `apply`
+///
+/// Backed by real `marrow.cyto_sqlite` WAL DBs, real `std.sys.Fs` under `TempDir.with_prefix("w45d")`,
+/// real loopback TCP sockets, real `AF_UNIX` `server.sock` + `flock`, real `exec_bash`, and real `fork` concurrency.
+namespace marrow.ribod
+
+priv fn r33_http_raw_bytes(port: u16, req_text: str) -> (str, Vec<u8>) needs { RoamNetFfi } {
+    let fds: Vec<i32> = [-1]
+    if RoamNetFfi.tcp_connect(port, 3000, mut fds.items.slice_mut(0u64, 1u64)) != 0 {
+        assert(false)
+        return ("", [])
+    }
+    let fd = fds[0]
+    defer RoamNetFfi.close(fd)
+    if write_socket_all(fd, std.bytes.of_str(req_text).view_of(), 3000).is_err() {
+        assert(false)
+        return ("", [])
+    }
+    let rx: Vec<u8> = []
+    loop () {
+        match read_socket_timed(fd, 4096u64, 2000) {
+            .Ok(chunk) => {
+                if chunk.is_empty() {
+                    break
+                }
+                append_bytes(mut rx, chunk.view_of())
+                continue()
+            }
+            .Err(_) => break
+        }
+    }
+    let sep_opt: Option<u64> = .None
+    if rx.len() >= 4u64 {
+        let limit = rx.len() - 3u64
+        for i in 0..limit {
+            if rx[i] == 13u8 && rx[i + 1u64] == 10u8 && rx[i + 2u64] == 13u8 && rx[i + 3u64] == 10u8 {
+                sep_opt = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(sep) = sep_opt else {
+        return ("", rx)
+    }
+    let hdr_str = (try std.text.from_utf8_slice(rx[0..sep])).ok() ?? ""
+    let body_start = sep + 4u64
+    let body: Vec<u8> = Vec.with_capacity(rx.len() - body_start)
+    for i in body_start..rx.len() {
+        body.push(rx[i])
+    }
+    (hdr_str, body)
+}
+
+priv fn r33_http_get(port: u16, path: str) -> (str, Vec<u8>) needs { RoamNetFfi } {
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    r33_http_raw_bytes(port, req)
+}
+
+priv fn r33_header_value(headers: str, name_lower: str) -> Option<str> {
+    let lines = headers.split("\r\n")
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        if (try ln.find(":")) is .Ok(pos) {
+            let k = ascii_lower_str(ln[0..pos].trim())
+            if k == name_lower {
+                return .Some(ln[(pos + 1u64)..ln.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn r33_json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn r33_be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+/// Validates a PNG byte stream end-to-end:
+/// - Exact 8-byte PNG signature
+/// - Walks every chunk to exact EOF verifying length bounds and IEEE 802.3 CRC32 (`std.hash.crc32`)
+/// - First chunk is `IHDR` (len 13): validates exact dimensions `(want_w, want_h)`, RGB 8-bit, compression/filter/interlace == 0
+/// - Concatenates all `IDAT` payloads and inflates via `std.compress.deflate.inflate_zlib`, asserting exact byte length `h * (1 + w * 3)`
+/// - Final chunk is `IEND` (len 0) at exact EOF
+priv fn r33_validate_png_rgb8(png: [u8], want_w: u32, want_h: u32) -> bool {
+    if png.len() < 8u64 + 25u64 + 12u64 { return false }
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8u64 {
+        if png[i] != sig[i] { return false }
+    }
+    let off: u64 = 8u64
+    let saw_ihdr = false
+    let saw_idat = false
+    let saw_iend = false
+    let idat: Vec<u8> = []
+    let chunk_idx: u64 = 0u64
+
+    while off < png.len() {
+        if saw_iend { return false }
+        if off + 12u64 > png.len() { return false }
+        let clen = r33_be_u32(png, off).to_u64()
+        let type_start = off + 4u64
+        let data_start = off + 8u64
+        let crc_start = data_start + clen
+        if crc_start + 4u64 > png.len() { return false }
+
+        // Verify chunk CRC32 over `chunk_type || chunk_data`.
+        let crc_input: Vec<u8> = Vec.with_capacity(4u64 + clen)
+        for j in type_start..crc_start {
+            crc_input.push(png[j])
+        }
+        let got_crc = r33_be_u32(png, crc_start)
+        let want_crc = std.hash.crc32(crc_input.view_of())
+        if got_crc != want_crc { return false }
+
+        let ctype = (try std.text.from_utf8_slice(png[type_start..data_start])).ok() ?? ""
+        if chunk_idx == 0u64 {
+            if ctype != "IHDR" || clen != 13u64 { return false }
+            let w = r33_be_u32(png, data_start)
+            let h = r33_be_u32(png, data_start + 4u64)
+            let bit_depth = png[data_start + 8u64]
+            let color_type = png[data_start + 9u64]
+            let compression = png[data_start + 10u64]
+            let filter_m = png[data_start + 11u64]
+            let interlace = png[data_start + 12u64]
+            if w != want_w || h != want_h { return false }
+            if bit_depth != 8u8 || color_type != 2u8 { return false }
+            if compression != 0u8 || filter_m != 0u8 || interlace != 0u8 { return false }
+            saw_ihdr = true
+        } else if ctype == "IDAT" {
+            if clen == 0u64 { return false }
+            saw_idat = true
+            for j in data_start..crc_start {
+                idat.push(png[j])
+            }
+        } else if ctype == "IEND" {
+            if clen != 0u64 { return false }
+            saw_iend = true
+        }
+
+        off = crc_start + 4u64
+        chunk_idx += 1u64
+    }
+    if !saw_ihdr || !saw_idat || !saw_iend || off != png.len() { return false }
+
+    // Decompress concatenated IDAT stream via real zlib inflate and check exact raw scanline size.
+    let expected_raw = want_h.to_u64() * (1u64 + want_w.to_u64() * 3u64)
+    let inf_opts = std.compress.deflate.Options {
+        max_out: expected_raw + 64u64
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS
+        size_hint: expected_raw + 64u64
+    }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(idat.view_of(), inf_opts) else {
+        return false
+    }
+    raw.len() == expected_raw
+}
+
+priv fn r33_parse_sizes_wh(sizes: str) -> Option<(u32, u32)> {
+    let parts = sizes.split("x")
+    if parts.len() != 2u64 { return .None }
+    let w = (try std.num.parse_u64(parts[0])).ok() ?? return .None
+    let h = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    if w == 0u64 || h == 0u64 || w > 65535u64 || h > 65535u64 { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+// ===========================================================================
+// 1. Installable PWA (`installable.test.ts`: #8450)
+// ===========================================================================
+
+test "parity(roam): [installable.test.ts] [#8450] names app in manifest with CRC32 and zlib-verified PNG icons" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let root_path = td.path()
+        let data_dir = std.path.join(root_path, "data")
+        let my_uid = RoamNetFfi.geteuid()
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let keep_ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move keep_ready_tx)
+        let ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move ready_tx)
+
+        let d1 = data_dir.clone()
+        let h1 = root_path.clone()
+        scope {
+            let srv = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: d1.clone(),
+                    home_dir: h1.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = ready_tx.send(daemon.port)
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(_) => {
+                        let _ = ready_tx.send(0u16)
+                    }
+                }
+            }
+            let port = (try ready_ch.recv()).ok() ?? 0u16
+            assert(port > 0u16)
+
+            let (mh, mb) = r33_http_get(port, "/manifest.webmanifest")
+            assert(mh.starts_with("HTTP/1.1 200 OK"))
+            assert(r33_header_value(mh, "content-type") == .Some("application/manifest+json"))
+            let mtext = (try std.text.from_utf8_slice(mb.view_of())).ok() ?? ""
+            let mval = (try std.json.decode<std.json.Value>(mtext)).ok() ?? .Null
+            assert(r33_json_obj_get(mval, "name") == .Some(.Str { value: "Pi Roam" }))
+            assert(r33_json_obj_get(mval, "start_url") == .Some(.Str { value: "/" }))
+            assert(r33_json_obj_get(mval, "display") == .Some(.Str { value: "standalone" }))
+
+            let .Some(.List { items: icons }) = r33_json_obj_get(mval, "icons") else {
+                assert(false)
+                let _ = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)
+                srv.join()
+                return
+            }
+            assert(icons.len() == 3u64)
+            let purposes: Vec<str> = []
+            for i in 0..icons.len() {
+                let ic = icons[i]
+                let .Some(.Str { value: src }) = r33_json_obj_get(ic, "src") else { assert(false); continue }
+                let .Some(.Str { value: sizes }) = r33_json_obj_get(ic, "sizes") else { assert(false); continue }
+                let .Some(.Str { value: typ }) = r33_json_obj_get(ic, "type") else { assert(false); continue }
+                let .Some(.Str { value: purpose }) = r33_json_obj_get(ic, "purpose") else { assert(false); continue }
+                purposes.push(purpose)
+
+                let (ih, ib) = r33_http_get(port, src)
+                assert(ih.starts_with("HTTP/1.1 200 OK"))
+                assert(r33_header_value(ih, "content-type") == .Some(typ))
+                let .Some((want_w, want_h)) = r33_parse_sizes_wh(sizes) else { assert(false); continue }
+                assert(r33_validate_png_rgb8(ib.view_of(), want_w, want_h))
+            }
+            assert(purposes == ["any", "any", "maskable"])
+
+            // Also verify embedded 180x180 apple-touch-icon.png has valid PNG chunks, CRC32s, and zlib IDAT.
+            let (ah, ab) = r33_http_get(port, "/icons/apple-touch-icon.png")
+            assert(ah.starts_with("HTTP/1.1 200 OK"))
+            assert(r33_header_value(ah, "content-type") == .Some("image/png"))
+            assert(r33_validate_png_rgb8(ab.view_of(), 180u32, 180u32))
+
+            let _ = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)
+            srv.join()
+        }
+        let _ = ()
+    }
+}
+
+// ===========================================================================
+// 2. Live RoamDaemon server.sock (`command.test.ts`: #8076, #8070)
+// ===========================================================================
+
+test "parity(roam): [command.test.ts] [#8076] applies changed plugins over server.sock and fails when stopped" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let root_path = td.path()
+        let data_dir = std.path.join(root_path, "data")
+        let db_path = std.path.join(data_dir, "server/store.sqlite")
+        let my_uid = RoamNetFfi.geteuid()
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+
+        // Fails on a Pi that does not run.
+        let before_res = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"apply\"}", my_uid, 2000)
+        assert(before_res.is_err())
+
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let keep_ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move keep_ready_tx)
+        let ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move ready_tx)
+
+        let d1 = data_dir.clone()
+        let h1 = root_path.clone()
+        scope {
+            let srv = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: d1.clone(),
+                    home_dir: h1.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = ready_tx.send(daemon.port)
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(_) => {
+                        let _ = ready_tx.send(0u16)
+                    }
+                }
+            }
+            let port = (try ready_ch.recv()).ok() ?? 0u16
+            assert(port > 0u16)
+
+            // Register a real on-disk plugin in SQLite WAL, edit its server.ts so apply has real work.
+            let pdir = std.path.join(root_path, "acme-ports")
+            assert((try std.sys.Fs.make_dir_all(pdir)).is_ok())
+            assert((try std.sys.Fs.write_atomic(std.path.join(pdir, "server.ts"), std.bytes.of_str("export default 1;\n").view_of())).is_ok())
+            match try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                .Ok(db) => {
+                    defer db.close()
+                    assert((try control_init_db(db)).is_ok())
+                    assert((try control_register_plugin(db, "acme.ports", "yours", "1.0.0", pdir, "", true)).is_ok())
+                    assert((try control_to_apply_count(db)).ok() == .Some(0u64))
+
+                    // Edit the plugin on disk so `control_to_apply_count` detects the changed file.
+                    assert((try std.sys.Fs.write_atomic(std.path.join(pdir, "server.ts"), std.bytes.of_str("export default 2;\n").view_of())).is_ok())
+                    assert((try control_to_apply_count(db)).ok() == .Some(1u64))
+
+                    let apply_reply = (try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"apply\"}", my_uid, 3000)).ok() ?? ""
+                    let av = (try std.json.decode<std.json.Value>(apply_reply.trim())).ok() ?? .Null
+                    assert(r33_json_obj_get(av, "kind") == .Some(.Str { value: "answer" }))
+                    assert(r33_json_obj_get(av, "value") == .Some(.Str { value: "applied" }))
+                    assert(r33_json_obj_get(av, "applied") == .Some(.Number { value: std.json.Number { text: "1" } }))
+                    assert((try control_to_apply_count(db)).ok() == .Some(0u64))
+                }
+                .Err(_) => {
+                    assert(false)
+                }
+            }
+
+            let _ = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)
+            srv.join()
+        }
+
+        // Fails again once the daemon has stopped.
+        let after_res = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"apply\"}", my_uid, 2000)
+        assert(after_res.is_err())
+    }
+}
+
+test "parity(roam): [command.test.ts] [#8070] starts once when two callers start same Pi concurrently" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let root_path = td.path()
+        let data_dir = std.path.join(root_path, "data")
+        let my_uid = RoamNetFfi.geteuid()
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+
+        let res_ch: std.sync.Channel<(bool, u16)> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.release(move res_ch)
+        let keep_tx = res_ch.sink()
+        defer std.sync.Sink.release(move keep_tx)
+        let tx1 = res_ch.sink()
+        defer std.sync.Sink.release(move tx1)
+        let tx2 = res_ch.sink()
+        defer std.sync.Sink.release(move tx2)
+
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(4u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let keep_ready_tx = ready_ch.sink()
+        defer std.sync.Sink.release(move keep_ready_tx)
+        let rtx1 = ready_ch.sink()
+        defer std.sync.Sink.release(move rtx1)
+        let rtx2 = ready_ch.sink()
+        defer std.sync.Sink.release(move rtx2)
+
+        let d1 = data_dir.clone()
+        let h1 = root_path.clone()
+        let d2 = data_dir.clone()
+        let h2 = root_path.clone()
+        let s1 = server_sock.clone()
+        let s2 = server_sock.clone()
+        scope {
+            let t1 = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: d1.clone(),
+                    home_dir: h1.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = rtx1.send(daemon.port)
+                        let _ = tx1.send((true, daemon.port))
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(.AddressInUse { .. }) => {
+                        let _ = (try ready_ch.recv()).ok() ?? 0u16
+                        let p: u16 = 0u16
+                        if (try server_sock_exchange(s1.clone(), "{\"kind\":\"status\"}", my_uid, 3000)) is .Ok(line) {
+                            let v = (try std.json.decode<std.json.Value>(line.trim())).ok() ?? .Null
+                            if r33_json_obj_get(v, "port") is .Some(.Number { value: n }) {
+                                p = ((try std.num.parse_u64(n.text)).ok() ?? 0u64).to_u16()
+                            }
+                        }
+                        let _ = tx1.send((false, p))
+                    }
+                    .Err(_) => {
+                        let _ = rtx1.send(0u16)
+                        let _ = tx1.send((false, 0u16))
+                    }
+                }
+            }
+            let t2 = fork {
+                let d_res = try RoamDaemon.start(DaemonOptions {
+                    data_dir: d2.clone(),
+                    home_dir: h2.clone(),
+                    port: 0u16,
+                    policy_path: .None,
+                    ready_fd: .None,
+                    expected_uid: .Some(my_uid),
+                })
+                match move d_res {
+                    .Ok(daemon) => {
+                        let _ = rtx2.send(daemon.port)
+                        let _ = tx2.send((true, daemon.port))
+                        daemon.run()
+                        RoamDaemon.close(move daemon)
+                    }
+                    .Err(.AddressInUse { .. }) => {
+                        let _ = (try ready_ch.recv()).ok() ?? 0u16
+                        let p: u16 = 0u16
+                        if (try server_sock_exchange(s2.clone(), "{\"kind\":\"status\"}", my_uid, 3000)) is .Ok(line) {
+                            let v = (try std.json.decode<std.json.Value>(line.trim())).ok() ?? .Null
+                            if r33_json_obj_get(v, "port") is .Some(.Number { value: n }) {
+                                p = ((try std.num.parse_u64(n.text)).ok() ?? 0u64).to_u16()
+                            }
+                        }
+                        let _ = tx2.send((false, p))
+                    }
+                    .Err(_) => {
+                        let _ = rtx2.send(0u16)
+                        let _ = tx2.send((false, 0u16))
+                    }
+                }
+            }
+            let r1 = (try res_ch.recv()).ok() ?? (false, 0u16)
+            let r2 = (try res_ch.recv()).ok() ?? (false, 0u16)
+            let winners = (if r1.0 { 1u64 } else { 0u64 }) + (if r2.0 { 1u64 } else { 0u64 })
+            assert(winners == 1u64)
+            assert(r1.1 > 0u16)
+            assert(r1.1 == r2.1)
+
+            let _ = try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 3000)
+            t1.join()
+            t2.join()
+        }
+        let _ = ()
+    }
+}
+
+// ===========================================================================
+// 3. This device home paths & files (`this-device-home.test.ts`: #11668, #11669, #11670)
+// ===========================================================================
+
+test "parity(roam): [this-device-home.test.ts] [#11668] runs and reports canonical cwd for alternate spelling on This device" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let placed = std.path.join(td.path(), "WebShop")
+        std.sys.Fs.make_dir_all(placed)?
+        let typed = "${td.path()}/./WebShop/"
+
+        let db_path = std.path.join(td.path(), "td11668.sqlite")
+        let chord_store = marrow.ribo_chord.ChordStore.open(db_path, true)?
+        defer marrow.ribo_chord.ChordStore.close(move chord_store)
+        let orch = marrow.mito_threads.ThreadOrchestrator.open(db_path, "local")?
+        defer marrow.mito_threads.ThreadOrchestrator.close(move orch)
+        let sip_key = marrow.ribo_auth.random_sip_key()?
+        let (coord, _rec, wake) = (run_startup_recovery(db_path, RoamNetFfi.getpid(), 1000, sip_key)?)?
+        let srv_cfg = marrow.ribo_things.RoamServerConfig.default_for_dir("roamd", td.path(), td.path())
+        let adm = marrow.ribo_things.RoamAdmission.new(move srv_cfg, load_startup_policy(.None)?)?
+        let _ = adm.set_role("person:owner", .Owner)
+        let mcp_svcs: Vec<marrow.mito_drivers.McpServerSpec> = []
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", 1000) } {
+            let td_json = dispatch_builtin_plugin("environments.this_device", "{\"workspace\":\"pi\"}", "person:owner", .LocalLoopback, chord_store, adm, mut coord, mut wake, mut orch, td.path(), mut mcp_svcs, 1000)?
+            let td_val = (try std.json.decode<std.json.Value>(td_json)).ok() ?? .Null
+            let .Some(.Str { value: tid }) = r33_json_obj_get(td_val, "thingId") else { assert(false); return }
+
+            let exec_args = "{\"workspace\":\"pi\",\"thingId\":\"$tid\",\"sessionId\":\"s1\",\"cwd\":\"$typed\",\"command\":\"pwd\"}"
+            let exec_json = dispatch_builtin_plugin("environments.exec", exec_args, "person:owner", .LocalLoopback, chord_store, adm, mut coord, mut wake, mut orch, td.path(), mut mcp_svcs, 1001)?
+            let ev = (try std.json.decode<std.json.Value>(exec_json)).ok() ?? .Null
+            assert(r33_json_obj_get(ev, "exitCode") == .Some(.Number { value: std.json.Number { text: "0" } }))
+            assert(r33_json_obj_get(ev, "cwd") == .Some(.Str { value: placed.clone() }))
+            let .Some(.Str { value: out_text }) = r33_json_obj_get(ev, "output") else { assert(false); return }
+            assert(out_text.trim() == placed)
+        }
+    }
+}
+
+test "parity(roam): [this-device-home.test.ts] [#11669] reads note with relative path inside session folder on This device" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let folder = std.path.join(td.path(), "webshop")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(std.path.join(folder, "note.txt"), std.bytes.of_str("hello from the webshop").view_of())?
+
+        let db_path = std.path.join(td.path(), "td11669.sqlite")
+        let chord_store = marrow.ribo_chord.ChordStore.open(db_path, true)?
+        defer marrow.ribo_chord.ChordStore.close(move chord_store)
+        let orch = marrow.mito_threads.ThreadOrchestrator.open(db_path, "local")?
+        defer marrow.mito_threads.ThreadOrchestrator.close(move orch)
+        let sip_key = marrow.ribo_auth.random_sip_key()?
+        let (coord, _rec, wake) = (run_startup_recovery(db_path, RoamNetFfi.getpid(), 1000, sip_key)?)?
+        let srv_cfg = marrow.ribo_things.RoamServerConfig.default_for_dir("roamd", td.path(), td.path())
+        let adm = marrow.ribo_things.RoamAdmission.new(move srv_cfg, load_startup_policy(.None)?)?
+        let _ = adm.set_role("person:owner", .Owner)
+        let mcp_svcs: Vec<marrow.mito_drivers.McpServerSpec> = []
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", 1000) } {
+            let td_json = dispatch_builtin_plugin("environments.this_device", "{\"workspace\":\"pi\"}", "person:owner", .LocalLoopback, chord_store, adm, mut coord, mut wake, mut orch, td.path(), mut mcp_svcs, 1000)?
+            let td_val = (try std.json.decode<std.json.Value>(td_json)).ok() ?? .Null
+            let .Some(.Str { value: tid }) = r33_json_obj_get(td_val, "thingId") else { assert(false); return }
+
+            let exec_args = "{\"workspace\":\"pi\",\"thingId\":\"$tid\",\"sessionId\":\"s1\",\"cwd\":\"$folder\",\"command\":\"cat note.txt\"}"
+            let exec_json = dispatch_builtin_plugin("environments.exec", exec_args, "person:owner", .LocalLoopback, chord_store, adm, mut coord, mut wake, mut orch, td.path(), mut mcp_svcs, 1001)?
+            let ev = (try std.json.decode<std.json.Value>(exec_json)).ok() ?? .Null
+            assert(r33_json_obj_get(ev, "exitCode") == .Some(.Number { value: std.json.Number { text: "0" } }))
+            let .Some(.Str { value: out_text }) = r33_json_obj_get(ev, "output") else { assert(false); return }
+            assert(out_text == "hello from the webshop")
+        }
+    }
+}
+
+test "parity(roam): [this-device-home.test.ts] [#11670] lists reads and completes files at This device home with canonical folder" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        marrow.ribo_widgets.ProcessBuildRunner
+    } {
+        let td = std.r#test.TempDir.with_prefix("w45d")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "src")
+        std.sys.Fs.make_dir_all(src)?
+        let app_ts = std.path.join(src, "app.ts")
+        std.sys.Fs.write_atomic(app_ts, std.bytes.of_str("export {};\n").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(src, "other.ts"), std.bytes.of_str("export const x = 1;\n").view_of())?
+
+        let db_path = std.path.join(td.path(), "td11670.sqlite")
+        let chord_store = marrow.ribo_chord.ChordStore.open(db_path, true)?
+        defer marrow.ribo_chord.ChordStore.close(move chord_store)
+        let orch = marrow.mito_threads.ThreadOrchestrator.open(db_path, "local")?
+        defer marrow.mito_threads.ThreadOrchestrator.close(move orch)
+        let sip_key = marrow.ribo_auth.random_sip_key()?
+        let (coord, _rec, wake) = (run_startup_recovery(db_path, RoamNetFfi.getpid(), 1000, sip_key)?)?
+        let srv_cfg = marrow.ribo_things.RoamServerConfig.default_for_dir("roamd", td.path(), td.path())
+        let adm = marrow.ribo_things.RoamAdmission.new(move srv_cfg, load_startup_policy(.None)?)?
+        let _ = adm.set_role("person:owner", .Owner)
+        let mcp_svcs: Vec<marrow.mito_drivers.McpServerSpec> = []
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", 1000) } {
+            let _ = dispatch_builtin_plugin(
+                "files.set_machine_role",
+                "{\"machine\":\"this-device\",\"principal_kind\":\"person\",\"principal_id\":\"person:owner\",\"role\":\"read\"}",
+                "person:owner",
+                .LocalLoopback,
+                chord_store,
+                adm,
+                mut coord,
+                mut wake,
+                mut orch,
+                td.path(),
+                mut mcp_svcs,
+                1000
+            )?
+            let _ = dispatch_builtin_plugin(
+                "files.place_set_source",
+                "{\"place\":\"pi\",\"machine\":\"this-device\",\"source_id\":\"home\",\"state\":\"ready\",\"folders\":[\"${td.path()}\"]}",
+                "person:owner",
+                .LocalLoopback,
+                chord_store,
+                adm,
+                mut coord,
+                mut wake,
+                mut orch,
+                td.path(),
+                mut mcp_svcs,
+                1001
+            )?
+
+            let read_json = dispatch_builtin_plugin(
+                "files.place_read",
+                "{\"place\":\"pi\",\"machine\":\"this-device\",\"path\":\"$app_ts\"}",
+                "person:owner",
+                .LocalLoopback,
+                chord_store,
+                adm,
+                mut coord,
+                mut wake,
+                mut orch,
+                td.path(),
+                mut mcp_svcs,
+                1002
+            )?
+            let rv = (try std.json.decode<std.json.Value>(read_json)).ok() ?? .Null
+            assert(r33_json_obj_get(rv, "content") == .Some(.Str { value: "export {};\n" }))
+
+            let typed = "${td.path()}/./src//"
+            let comp_json = dispatch_builtin_plugin(
+                "files.complete",
+                "{\"folder\":\"$typed\",\"prefix\":\"ap\"}",
+                "person:owner",
+                .LocalLoopback,
+                chord_store,
+                adm,
+                mut coord,
+                mut wake,
+                mut orch,
+                td.path(),
+                mut mcp_svcs,
+                1003
+            )?
+            let cv = (try std.json.decode<std.json.Value>(comp_json)).ok() ?? .Null
+            assert(r33_json_obj_get(cv, "folder") == .Some(.Str { value: src }))
+            assert(r33_json_obj_get(cv, "partial") == .Some(.Bool { value: false }))
+            let .Some(.List { items: ents }) = r33_json_obj_get(cv, "entries") else { assert(false); return }
+            assert(ents.len() == 1u64)
+            assert(ents[0] == .Str { value: "app.ts" })
+        }
+    }
+}
