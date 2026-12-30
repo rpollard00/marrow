@@ -1,0 +1,326 @@
+/// Server-side `pi.page-errors` and `pi.page-plugins` handlers backed by real SQLite WAL tables.
+///
+/// Mirrors `apps/roam/src/page-errors-server.ts` and `apps/roam/src/page-plugins-server.ts`:
+/// - `page_errors.report`: admits any signed-in `person:*` (refuses `worker:*` and others with Forbidden).
+///   Reads `roam_persons.is_owner` and `roam_persons.name` live from SQLite on every call/read so
+///   promotions and renames apply retroactively and live (never trusting caller-supplied owner flags).
+///   Deduplicates error rows by `(person_id, message)` incrementing `count`, and logs each distinct
+///   error message once in `roam_page_report_log`.
+/// - `page_plugins.failed`: admits ONLY a live owner (`roam_persons.is_owner == 1`); refuses non-owners
+///   and workers with Forbidden without recording or logging anything. Deduplicates log entries by
+///   `(plugin_name, lines_json)`.
+namespace marrow.ribod
+
+priv fn pr_exec(db: marrow.cyto_sqlite.Db, sql: str) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    match try db.exec(sql) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("page reports db error: $e")
+    }
+}
+
+/// Initializes SQLite WAL schema for `pi.page-errors` and `pi.page-plugins`.
+pub fn page_reports_init_db(db: marrow.cyto_sqlite.Db) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    roam_coding_identities_init_db(db)?;
+    pr_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_page_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            person_id TEXT NOT NULL,
+            message TEXT NOT NULL,
+            plugin_name TEXT,
+            is_owner INTEGER NOT NULL,
+            count INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(person_id, message)
+        );
+        CREATE TABLE IF NOT EXISTS roam_page_plugins (
+            plugin_name TEXT PRIMARY KEY,
+            lines_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_page_report_log (
+            kind TEXT NOT NULL,
+            dedup_key TEXT NOT NULL,
+            PRIMARY KEY (kind, dedup_key)
+        );"
+    )
+}
+
+priv fn pr_json_str(raw: str, field: str) -> Option<str> {
+    let val = (try std.json.decode<std.json.Value>(raw.trim())).ok() ?? return .None
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == field {
+            if values[i] is .Str { value: s } {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn pr_json_lines_json(raw: str, field: str) -> Option<str> {
+    let val = (try std.json.decode<std.json.Value>(raw.trim())).ok() ?? return .None
+    let .Object { keys, values } = val else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == field {
+            return match values[i] {
+                .Str { value: s } => .Some(s.clone())
+                .List { .. } => .Some(std.json.encode(values[i]))
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn pr_lookup_person(db: marrow.cyto_sqlite.Db, person_id: str) -> Option<(str, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare(
+        "SELECT name, is_owner FROM roam_persons WHERE person_id = ?1 LIMIT 1;"
+    ) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, person_id)
+    match try st.step() {
+        .Ok(.Row) => {
+            let name = (try st.col_text(0)).ok() ?? ""
+            let is_owner = st.col_i64(1) != 0
+            .Some((name, is_owner))
+        }
+        _ => .None
+    }
+}
+
+priv fn pr_log_once(db: marrow.cyto_sqlite.Db, kind: str, dedup_key: str) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare(
+        "INSERT OR IGNORE INTO roam_page_report_log(kind, dedup_key) VALUES(?1, ?2);"
+    ) {
+        .Ok(s) => s
+        .Err(e) => return .Err("page report log failed: $e")
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, kind)
+    let _ = try st.bind_text(2, dedup_key)
+    match try st.step() {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("page report log step failed: $e")
+    }
+}
+
+/// Dispatches `page_errors.*` and `page_plugins.*` methods for `plugins_builtin.blood`.
+/// Returns `Err((is_forbidden, message))` so the caller maps forbidden denials to `DaemonError.Forbidden`.
+pub fn page_reports_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    principal: str,
+    args_json: str,
+) -> Result<str, (bool, str)> needs { marrow.cyto_sqlite.SqlSys } {
+    if page_reports_init_db(db) is .Err(msg) {
+        return .Err((false, msg))
+    }
+
+    if method == "page_errors.report" {
+        if !principal.starts_with("person:") {
+            return .Err((true, "pi-roam: only a person's page reports its errors"))
+        }
+        let person_id = principal[7u64..principal.len()].clone()
+        let (_name, live_owner) = match pr_lookup_person(db, person_id) {
+            .Some(pair) => pair
+            .None => return .Err((true, "pi-roam: unknown person principal"))
+        }
+        let msg = pr_json_str(args_json, "message") ?? ""
+        if msg.is_empty() {
+            return .Err((false, "page_errors.report: message required"))
+        }
+        let plugin_opt = pr_json_str(args_json, "plugin")
+        let st = match try db.prepare(
+            "INSERT INTO roam_page_errors(person_id, message, plugin_name, is_owner, count)
+             VALUES(?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(person_id, message) DO UPDATE SET
+               is_owner = excluded.is_owner,
+               plugin_name = excluded.plugin_name,
+               count = roam_page_errors.count + 1;"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_errors insert failed: $e"))
+        }
+        defer st.finalize()
+        let _ = try st.bind_text(1, person_id)
+        let _ = try st.bind_text(2, msg)
+        match plugin_opt {
+            .Some(p) => { let _ = try st.bind_text(3, p) }
+            .None => { let _ = try st.bind_null(3) }
+        }
+        let _ = try st.bind_i64(4, if live_owner { 1 } else { 0 })
+        if (try st.step()) is .Err(e) {
+            return .Err((false, "page_errors step failed: $e"))
+        }
+        if pr_log_once(db, "page_error", msg) is .Err(e) {
+            return .Err((false, e))
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_bool("owner", live_owner)
+        }
+        return .Ok(w.finish())
+    }
+
+    if method == "page_errors.list" {
+        let st = match try db.prepare(
+            "SELECT e.person_id, COALESCE(p.name, ''), e.message, CASE WHEN e.plugin_name IS NULL THEN 1 ELSE 0 END, COALESCE(e.plugin_name, ''), e.is_owner, e.count
+             FROM roam_page_errors e
+             LEFT JOIN roam_persons p ON p.person_id = e.person_id
+             ORDER BY e.id ASC;"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_errors list failed: $e"))
+        }
+        defer st.finalize()
+        let rows: Vec<std.json.Value> = []
+        loop () {
+            match try st.step() {
+                .Ok(.Row) => {
+                    let pid = (try st.col_text(0)).ok() ?? ""
+                    let pname = (try st.col_text(1)).ok() ?? ""
+                    let msg = (try st.col_text(2)).ok() ?? ""
+                    let plug_null = st.col_i64(3) != 0
+                    let plug_val: std.json.Value = if plug_null {
+                        .Null
+                    } else {
+                        .Str { value: (try st.col_text(4)).ok() ?? "" }
+                    }
+                    let is_own = st.col_i64(5) != 0
+                    let cnt = st.col_i64(6)
+                    let ks: Vec<str> = ["person", "name", "message", "plugin", "owner", "count"]
+                    let vs: Vec<std.json.Value> = [
+                        .Str { value: pid },
+                        .Str { value: pname },
+                        .Str { value: msg },
+                        plug_val,
+                        .Bool { value: is_own },
+                        .Number { value: std.json.Number { text: "$cnt" } },
+                    ]
+                    rows.push(.Object { keys: move ks.items, values: move vs.items })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err((false, "page_errors list step failed: $e"))
+            }
+        }
+        let log_st = match try db.prepare(
+            "SELECT dedup_key FROM roam_page_report_log WHERE kind = 'page_error' ORDER BY dedup_key ASC;"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_errors log query failed: $e"))
+        }
+        defer log_st.finalize()
+        let logged: Vec<std.json.Value> = []
+        loop () {
+            match try log_st.step() {
+                .Ok(.Row) => {
+                    logged.push(.Str { value: (try log_st.col_text(0)).ok() ?? "" })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err((false, "page_errors log step failed: $e"))
+            }
+        }
+        let top_k: Vec<str> = ["errors", "logged"]
+        let top_v: Vec<std.json.Value> = [
+            .List { items: move rows.items },
+            .List { items: move logged.items },
+        ]
+        let out: std.json.Value = .Object { keys: move top_k.items, values: move top_v.items }
+        return .Ok(out.encode())
+    }
+
+    if method == "page_plugins.failed" {
+        if !principal.starts_with("person:") {
+            return .Err((true, "pi-roam: only an owner's page reports plugin load failures"))
+        }
+        let person_id = principal[7u64..principal.len()].clone()
+        let (_name, live_owner) = pr_lookup_person(db, person_id) ?? ("", false)
+        if !live_owner {
+            return .Err((true, "pi-roam: only an owner's page reports plugin load failures"))
+        }
+        let plugin_name = pr_json_str(args_json, "plugin") ?? ""
+        if plugin_name.is_empty() {
+            return .Err((false, "page_plugins.failed: plugin required"))
+        }
+        let lines_json = pr_json_lines_json(args_json, "lines") ?? "[]"
+        let st = match try db.prepare(
+            "INSERT OR REPLACE INTO roam_page_plugins(plugin_name, lines_json) VALUES(?1, ?2);"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_plugins insert failed: $e"))
+        }
+        defer st.finalize()
+        let _ = try st.bind_text(1, plugin_name)
+        let _ = try st.bind_text(2, lines_json)
+        if (try st.step()) is .Err(e) {
+            return .Err((false, "page_plugins step failed: $e"))
+        }
+        let log_key = "$plugin_name\n$lines_json"
+        if pr_log_once(db, "web_plugin_failed", log_key) is .Err(e) {
+            return .Err((false, e))
+        }
+        return .Ok("{\"ok\":true}")
+    }
+
+    if method == "page_plugins.list" {
+        let st = match try db.prepare(
+            "SELECT plugin_name, lines_json FROM roam_page_plugins ORDER BY plugin_name ASC;"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_plugins list failed: $e"))
+        }
+        defer st.finalize()
+        let rows: Vec<std.json.Value> = []
+        loop () {
+            match try st.step() {
+                .Ok(.Row) => {
+                    let pn = (try st.col_text(0)).ok() ?? ""
+                    let lj = (try st.col_text(1)).ok() ?? ""
+                    let ks: Vec<str> = ["plugin", "lines"]
+                    let vs: Vec<std.json.Value> = [.Str { value: pn }, .Str { value: lj }]
+                    rows.push(.Object { keys: move ks.items, values: move vs.items })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err((false, "page_plugins list step failed: $e"))
+            }
+        }
+        let log_st = match try db.prepare(
+            "SELECT dedup_key FROM roam_page_report_log WHERE kind = 'web_plugin_failed' ORDER BY dedup_key ASC;"
+        ) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, "page_plugins log query failed: $e"))
+        }
+        defer log_st.finalize()
+        let logged: Vec<std.json.Value> = []
+        loop () {
+            match try log_st.step() {
+                .Ok(.Row) => {
+                    logged.push(.Str { value: (try log_st.col_text(0)).ok() ?? "" })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err((false, "page_plugins log step failed: $e"))
+            }
+        }
+        let top_k: Vec<str> = ["failed", "logged"]
+        let top_v: Vec<std.json.Value> = [
+            .List { items: move rows.items },
+            .List { items: move logged.items },
+        ]
+        let out: std.json.Value = .Object { keys: move top_k.items, values: move top_v.items }
+        return .Ok(out.encode())
+    }
+
+    .Err((false, "unknown page report method: $method"))
+}
