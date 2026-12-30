@@ -170,6 +170,21 @@ sh "$ROOT/scripts/install.sh"
 [ "$("${M_BIN}/mito" --version)" = "mito 0.2.0 --version" ]
 echo "[smoke] PASS: tarball upgrade v0.1.0 -> v0.2.0 (atomic current swap + rollback dir preserved)"
 
+# 2b. P2 regression: 3-binary completion output on PATH MUST NOT suggest `marrow doctor`
+INSTALL_3BIN_OUT="$(PATH="${M_BIN}:${PATH}" \
+    MARROW_RELEASE_BASE_URL="$BASE_URL" \
+    MARROW_HOME="$M_HOME" \
+    MARROW_BIN_DIR="$M_BIN" \
+    XDG_DATA_HOME="$M_SHARE" \
+    NO_COLOR=1 \
+    sh "$ROOT/scripts/install.sh" 2>&1)"
+if printf '%s\n' "$INSTALL_3BIN_OUT" | grep -q 'marrow doctor'; then
+    echo "FAIL: 3-binary install completion hint falsely mentioned marrow doctor!" >&2
+    printf '%s\n' "$INSTALL_3BIN_OUT" >&2
+    exit 1
+fi
+echo "[smoke] PASS: 3-binary install completion hint omits marrow doctor when marrow is absent"
+
 # 3. AppImage mode: installs Ribo.AppImage + .desktop + mito/ribo/ribod shims
 AI_APPS="${TMP_ROOT}/apps"
 AI_BIN="${TMP_ROOT}/app-bin"

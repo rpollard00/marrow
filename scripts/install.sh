@@ -546,6 +546,7 @@ EOF
   printf '  %sInstalled Marrow %s (AppImage)%s\n' "$green" "$version" "$reset" >&2
   printf '    AppImage: %s\n' "$appimage_dest" >&2
   printf '    Commands: %s/{marrow,ribo,mito,ribod}\n\n' "$bin_dir" >&2
+  installed_marrow=true
 else
   asset_url="$(parse_manifest_field "$manifest_file" "tarball" "url")"
   asset_sha="$(parse_manifest_field "$manifest_file" "tarball" "sha256")"
@@ -632,8 +633,10 @@ else
   printf '  %sInstalled Marrow %s%s\n' "$green" "$version" "$reset" >&2
   printf '    Home:     %s/current -> versions/%s\n' "$marrow_home" "$version" >&2
   if [ -e "${target_dir}/bin/marrow" ]; then
+    installed_marrow=true
     printf '    Commands: %s/{marrow,mito,ribo,ribod}\n\n' "$bin_dir" >&2
   else
+    installed_marrow=false
     printf '    Commands: %s/{mito,ribo,ribod}\n\n' "$bin_dir" >&2
   fi
 fi
@@ -641,7 +644,11 @@ fi
 # Print clean PATH hint if bin_dir is not yet on PATH.
 case ":${PATH}:" in
   *":${bin_dir}:"* | *":${bin_dir}/:"*)
-    printf '  Run %smarrow doctor%s (stack), %smito%s (CLI), %sribo%s (desktop), or %sribod%s (daemon).\n\n' "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" >&2
+    if "${installed_marrow:-false}"; then
+      printf '  Run %smarrow doctor%s (stack), %smito%s (CLI), %sribo%s (desktop), or %sribod%s (daemon).\n\n' "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" >&2
+    else
+      printf '  Run %smito%s (CLI), %sribo%s (desktop), or %sribod%s (daemon).\n\n' "$bold" "$reset" "$bold" "$reset" "$bold" "$reset" >&2
+    fi
     ;;
   *)
     path_display="$bin_dir"

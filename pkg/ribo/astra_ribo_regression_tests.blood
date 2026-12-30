@@ -1,0 +1,470 @@
+/// Regression tests for Astra 6.3 Ribo Desktop UI P1/P2 audit findings:
+/// 1. Canonical root containment (symlink escape rejection in File Viewer & untracked Git preview)
+///    and pre-read `stat` size enforcement.
+/// 2. Cross-place cache invalidation (`Place A` vs `Place B` opening same relative filename)
+///    and missing-file retry recovery (no empty placeholder cached on failed read).
+/// 3. Real `ribod` transcript replay (`tool_result` joined by `toolCallId`, jump chip `summary`,
+///    assistant `thinking` field) and Inbox production hydration + IPC commit queue wiring.
+/// 4. Distinct Vulkan 1.4 rendered PNG outputs across `Compact` / `Default` / `Large` text scales.
+/// 5. Theme portal separation (`system_theme_is_light` updated without clobbering manual Dark/Light).
+/// 6. Non-blocking async terminal execution targeting original `session_id` with `unseen` notification.
+namespace marrow.ribo
+
+priv fn astra_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn astra_make_symlink(target: str, link_path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ln")
+    cmd.args.push("-s")
+    cmd.args.push(target.clone())
+    cmd.args.push(link_path.clone())
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn astra_run_git(dir: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(dir.clone())
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+test "astra-ribo-p1: file viewer and untracked git preview reject symlink escape and huge files" {
+    provide { std.sys.Host } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-symlink-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let proj_a = std.path.join(tmp.path(), "proj_a")
+            let secret_dir = std.path.join(tmp.path(), "sibling_secret")
+            std.sys.Fs.make_dir_all(proj_a)?
+            std.sys.Fs.make_dir_all(secret_dir)?
+
+            let ok_file = std.path.join(proj_a, "ok.txt")
+            std.sys.Fs.write(ok_file, std.bytes.of_str("INSIDE_PROJECT\n"))?
+            let secret_file = std.path.join(secret_dir, "secret.txt")
+            std.sys.Fs.write(secret_file, std.bytes.of_str("SECRET_SIBLING_DATA\n"))?
+            let escape_link = std.path.join(proj_a, "escape.txt")
+            assert astra_make_symlink(secret_file, escape_link)
+
+            // Direct containment and reader checks reject escaping symlink while allowing in-tree file.
+            assert nws_resolve_contained_path(proj_a, "ok.txt").is_some()
+            assert nws_resolve_contained_path(proj_a, "escape.txt").is_none()
+            assert nws_read_workspace_file(proj_a, "ok.txt", .None).is_some()
+            assert nws_read_workspace_file(proj_a, "escape.txt", .None).is_none()
+
+            // Untracked Git preview also rejects escaping symlink and never leaks sibling content.
+            assert astra_run_git(proj_a, ["init"])
+            let vcs = nws_load_workspace_vcs(proj_a, false)
+            assert vcs.is_git_repo
+            for i in 0..vcs.files.len() {
+                assert vcs.files[i].path != "escape.txt"
+                for li in 0..vcs.files[i].lines.len() {
+                    assert !vcs.files[i].lines[li].text.contains("SECRET_SIBLING_DATA")
+                }
+            }
+
+            // Pre-read stat size cap prevents loading files larger than NWS_MAX_FILE_PREVIEW_BYTES.
+            let huge_path = std.path.join(proj_a, "huge.bin")
+            let huge_len = NWS_MAX_FILE_PREVIEW_BYTES + 4096u64
+            let huge_bytes = Vec.filled<u8>(huge_len, 65u8)
+            std.sys.Fs.write(huge_path, huge_bytes)?
+            let huge_opt = nws_read_workspace_file(proj_a, "huge.bin", .None)
+            assert huge_opt.is_some()
+            if huge_opt is .Some(hf) {
+                assert hf.size_bytes == huge_len
+                assert hf.content.contains("File too large to preview")
+            }
+
+            // AppWindow dispatch also rejects escaping symlink without caching secret content.
+            let aw = AppWindow.open_headless(
+                "w-sym",
+                "Symlink",
+                WindowTarget.NativeChord { name: "local", data_dir: proj_a.clone(), chord_sock: std.path.join(proj_a, "c.sock") },
+                marrow.ribo_core.PiId.default_pi(),
+                "default",
+                .Dark,
+                proj_a,
+                1280u32,
+                720u32,
+                false,
+                .None
+            )
+            defer aw.close()
+            let ws = NativeWorkspaceState.new(std.path.join(proj_a, "c.sock"))
+            ws.places = [WorkspacePlace { id: "a", name: "A", path: proj_a.clone() }]
+            ws.active_place_id = "a"
+            aw.app.state.native_workspace = .Some(ws)
+            aw.dispatch_native_msg(.SelectWorkspaceFile { path: "escape.txt", jump_to_line: .None })
+            let s1 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert s1.open_files.lookup("escape.txt").is_none()
+        }
+    }
+}
+
+test "astra-ribo-p1-p2: cross-place switch invalidates file cache and missing file retries after creation" {
+    provide { std.sys.Host } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-place-cache-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir_a = std.path.join(tmp.path(), "place_a")
+            let dir_b = std.path.join(tmp.path(), "place_b")
+            std.sys.Fs.make_dir_all(dir_a)?
+            std.sys.Fs.make_dir_all(dir_b)?
+            std.sys.Fs.write(std.path.join(dir_a, "f.txt"), std.bytes.of_str("PLACE_A\n"))?
+            std.sys.Fs.write(std.path.join(dir_b, "f.txt"), std.bytes.of_str("PLACE_B\n"))?
+
+            let aw = AppWindow.open_headless(
+                "w-cache",
+                "Cache",
+                WindowTarget.NativeChord { name: "local", data_dir: dir_a.clone(), chord_sock: std.path.join(dir_a, "c.sock") },
+                marrow.ribo_core.PiId.default_pi(),
+                "default",
+                .Dark,
+                dir_a,
+                1280u32,
+                720u32,
+                false,
+                .None
+            )
+            defer aw.close()
+            let ws = NativeWorkspaceState.new(std.path.join(dir_a, "c.sock"))
+            ws.places = [
+                WorkspacePlace { id: "pa", name: "Place A", path: dir_a.clone() }
+                WorkspacePlace { id: "pb", name: "Place B", path: dir_b.clone() }
+            ]
+            ws.active_place_id = "pa"
+            aw.app.state.native_workspace = .Some(ws)
+
+            // Open f.txt in Place A.
+            aw.dispatch_native_msg(.SelectWorkspaceFile { path: "f.txt", jump_to_line: .None })
+            let sa = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert sa.open_files.lookup("f.txt").is_some()
+            if sa.open_files.lookup("f.txt") is .Some(fa) {
+                assert fa.content.contains("PLACE_A")
+            }
+
+            // Switch to Place B and open f.txt -> MUST show PLACE_B, never PLACE_A.
+            aw.dispatch_native_msg(.SelectPlace { id: "pb" })
+            aw.dispatch_native_msg(.SelectWorkspaceFile { path: "f.txt", jump_to_line: .None })
+            let sb = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert sb.active_place_id == "pb"
+            assert sb.open_files.lookup("f.txt").is_some()
+            if sb.open_files.lookup("f.txt") is .Some(fb) {
+                assert fb.content.contains("PLACE_B")
+                assert !fb.content.contains("PLACE_A")
+            }
+
+            // Select missing file -> must NOT cache empty placeholder; creating it later loads real content.
+            let later_path = std.path.join(dir_b, "later.txt")
+            aw.dispatch_native_msg(.SelectWorkspaceFile { path: "later.txt", jump_to_line: .None })
+            let sm1 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert sm1.open_files.lookup("later.txt").is_none()
+
+            std.sys.Fs.write(later_path, std.bytes.of_str("CREATED_LATER_CONTENT\n"))?
+            aw.dispatch_native_msg(.SelectWorkspaceFile { path: "later.txt", jump_to_line: .None })
+            let sm2 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert sm2.open_files.lookup("later.txt").is_some()
+            if sm2.open_files.lookup("later.txt") is .Some(fl) {
+                assert fl.content.contains("CREATED_LATER_CONTENT")
+            }
+        }
+    }
+}
+
+test "astra-ribo-p1: ribod tool_result and thinking replay plus inbox hydration and ipc commits" {
+    provide { std.sys.Host } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-history-inbox-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+
+            let aw = AppWindow.open_headless(
+                "w-hist",
+                "History",
+                WindowTarget.NativeChord { name: "local", data_dir: dir.clone(), chord_sock: std.path.join(dir, "c.sock") },
+                marrow.ribo_core.PiId.default_pi(),
+                "default",
+                .Dark,
+                dir,
+                1280u32,
+                720u32,
+                false,
+                .None
+            )
+            defer aw.close()
+
+            let ws = NativeWorkspaceState.new(std.path.join(dir, "c.sock"))
+            ws.active_thing_id = "th-1"
+            let payload = "{\"thingId\":\"th-1\",\"messages\":[{\"id\":1,\"kind\":\"user_message\",\"role\":\"user\",\"text\":\"check main\"},{\"id\":2,\"kind\":\"assistant_message\",\"role\":\"assistant\",\"thinking\":\"Inspect greeting location first.\",\"text\":\"Done checking.\",\"toolCalls\":[{\"id\":\"call-1\",\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"src/main.blood\\\"}\"},{\"id\":\"call-2\",\"name\":\"Bash\",\"arguments\":\"{}\"}]},{\"id\":3,\"kind\":\"tool_result\",\"role\":\"tool_result\",\"toolCallId\":\"call-1\",\"toolName\":\"Read\",\"output\":\"src/main.blood:8\\npub fn greeting()\",\"isError\":false},{\"id\":4,\"kind\":\"tool_result\",\"role\":\"tool_result\",\"toolCallId\":\"call-2\",\"toolName\":\"Bash\",\"output\":\"exit 1: boom\",\"isError\":true}],\"inbox\":[{\"id\":\"inb-1\",\"kind\":\"approval\",\"title\":\"Approve deploy\",\"detail\":\"Ship v0.1.20\",\"source\":\"ribod\",\"unread\":true,\"status\":\"pending\"},{\"id\":\"inb-2\",\"kind\":\"handoff\",\"title\":\"Review diff\",\"detail\":\"Two files changed\",\"source\":\"agent-2\",\"unread\":true,\"status\":\"pending\"}]}"
+            apply_workspace_json(mut ws, NWS_HOLD_CHAT, payload)
+
+            // Separate tool_result entries must merge onto assistant tool_calls by toolCallId (no orphan rows).
+            assert ws.messages.len() == 2u64
+            assert ws.messages[1].thinking_text == "Inspect greeting location first."
+            assert ws.messages[1].tool_calls.len() == 2u64
+            let tc1 = ws.messages[1].tool_calls[0]
+            assert tc1.id == "call-1"
+            assert tc1.status == "ok"
+            assert tc1.output.contains("pub fn greeting()")
+            assert tc1.summary == "src/main.blood:8"
+            assert nws_parse_file_line_ref(tc1.summary) == .Some(("src/main.blood", 8u64))
+
+            let tc2 = ws.messages[1].tool_calls[1]
+            assert tc2.id == "call-2"
+            assert tc2.status == "error"
+            assert tc2.output == "exit 1: boom"
+
+            // Inbox hydrated directly from apply_workspace_json.
+            assert ws.inbox_items.len() == 2u64
+            assert ws.inbox_items[0].id == "inb-1"
+            assert ws.inbox_items[1].id == "inb-2"
+
+            aw.app.state.native_workspace = .Some(ws)
+            aw.dispatch_native_msg(.ToggleInboxView)
+
+            // Undo cancels pending approve without emitting any IPC commit.
+            aw.dispatch_native_msg(.ApproveInboxItem { id: "inb-1" })
+            aw.dispatch_native_msg(.UndoInboxAction)
+            let su = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert su.inbox_committed_approvals.is_empty()
+            assert aw.pending_native_rpcs.is_empty()
+
+            // Approve + commit pushes to inbox_committed_approvals and dispatches IPC action!
+            aw.dispatch_native_msg(.ApproveInboxItem { id: "inb-1" })
+            aw.dispatch_native_msg(.DismissInboxUndo)
+            // Decline + commit pushes to inbox_committed_declines and dispatches IPC action!
+            aw.dispatch_native_msg(.DeclineInboxItem { id: "inb-2" })
+            aw.dispatch_native_msg(.DismissInboxUndo)
+
+            let sc = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert sc.inbox_committed_approvals.len() == 1u64
+            assert sc.inbox_committed_approvals[0] == "inb-1"
+            assert sc.inbox_committed_declines.len() == 1u64
+            assert sc.inbox_committed_declines[0] == "inb-2"
+            assert aw.pending_native_rpcs.len() == 2u64
+            assert aw.pending_native_rpcs[0] == .CommitInboxAction { item_id: "inb-1", action: "approve" }
+            assert aw.pending_native_rpcs[1] == .CommitInboxAction { item_id: "inb-2", action: "decline" }
+        }
+    }
+}
+
+test "astra-ribo-p2: vulkan text scale produces three distinct PNG outputs across compact, default, large" {
+    provide { std.sys.Host } {
+        provide { marrow.ribo_host.HostSys } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-zoom-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let ws = NativeWorkspaceState.new(std.path.join(tmp.path(), "c.sock"))
+            ws.connected = true
+            ws.places = [WorkspacePlace { id: "p1", name: "Marrow", path: tmp.path() }]
+            ws.active_place_id = "p1"
+            ws.messages = [
+                WorkspaceMsg { id: "u1", role: "user", text: "Compare Compact, Default, and Large font rendering." }
+                WorkspaceMsg { id: "a1", role: "assistant", text: "Each text scale must produce distinct glyph sizes and PNG bytes." }
+            ]
+
+            let hl = marrow.ribo_host.HostSys.headless_open(1280u32, 720u32, 1.0f32)
+            assert hl != 0u64
+            defer marrow.ribo_host.HostSys.headless_close(hl)
+            marrow.ribo_host.HostSys.headless_set_theme(hl, 0u32)
+
+            let scales: Vec<(TextScale, str)> = [
+                (.Compact, "compact.png")
+                (.Default, "default.png")
+                (.Large, "large.png")
+            ]
+            let pngs: Vec<Vec<u8>> = []
+            for i in 0..scales.len() {
+                let ws_s = ws.clone()
+                ws_s.text_scale = scales[i].0
+                let cs = ChromeState {
+                    theme: .Dark
+                    is_csd: true
+                    active_pi_name: "default"
+                    active_pi_state: .Running
+                    can_go_back: false
+                    can_go_home: true
+                    covered: false
+                    native_workspace: .Some(ws_s)
+                    viewport_w: 1280.0f32
+                    viewport_h: 720.0f32
+                }
+                let quads = render_chrome_headless(hl, cs, 1280.0f32, 720.0f32)
+                assert quads > 0u64
+                let out_path = std.path.join(tmp.path(), scales[i].1)
+                assert marrow.ribo_host.HostSys.headless_screenshot_png(hl, std.bytes.of_str(out_path).view_of()) == 1i32
+                pngs.push(std.sys.Fs.read(out_path)?)
+            }
+            assert !astra_bytes_equal(pngs[0].view_of(), pngs[1].view_of())
+            assert !astra_bytes_equal(pngs[1].view_of(), pngs[2].view_of())
+            assert !astra_bytes_equal(pngs[0].view_of(), pngs[2].view_of())
+        }
+    }
+}
+
+test "astra-ribo-p2: theme portal updates system_theme_is_light without clobbering manual choice" {
+    provide { std.sys.Host } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-theme-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+
+            let aw = AppWindow.open_headless(
+                "w-theme",
+                "Theme",
+                WindowTarget.NativeChord { name: "local", data_dir: dir.clone(), chord_sock: std.path.join(dir, "c.sock") },
+                marrow.ribo_core.PiId.default_pi(),
+                "default",
+                .Dark,
+                dir,
+                1280u32,
+                720u32,
+                false,
+                .None
+            )
+            defer aw.close()
+            let ws = NativeWorkspaceState.new(std.path.join(dir, "c.sock"))
+            ws.theme_preference = .System
+            aw.app.state.native_workspace = .Some(ws)
+
+            // Following System: portal switch to Light updates both flag and visible theme.
+            aw.apply_portal_color_scheme(.Light, .System)
+            assert aw.system_theme_is_light
+            assert theme_is_light(aw.app.state.theme)
+
+            // Manual Dark override must NOT be clobbered by subsequent portal changes.
+            aw.dispatch_native_msg(.SetThemePreference { pref: .Dark })
+            assert !theme_is_light(aw.app.state.theme)
+            aw.apply_portal_color_scheme(.Light, .System)
+            assert aw.system_theme_is_light
+            assert !theme_is_light(aw.app.state.theme)
+
+            // Portal changes to Dark while manual Dark is active -> flag updates to false.
+            aw.apply_portal_color_scheme(.Dark, .System)
+            assert !aw.system_theme_is_light
+            assert !theme_is_light(aw.app.state.theme)
+
+            // Portal changes back to Light while manual Dark is active -> flag updates to true, UI stays Dark.
+            aw.apply_portal_color_scheme(.Light, .System)
+            assert aw.system_theme_is_light
+            assert !theme_is_light(aw.app.state.theme)
+
+            // Reselecting System immediately picks up the fresh system_theme_is_light (Light).
+            aw.dispatch_native_msg(.SetThemePreference { pref: .System })
+            assert theme_is_light(aw.app.state.theme)
+        }
+    }
+}
+
+test "astra-ribo-p2: async terminal execution targets original session and lights unseen dot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            marrow.ribo_host.HostSys,
+            marrow.ribo_client.CommandTransport.Live,
+            marrow.ribo_client.ViewCookieExchange.Live
+        } {
+            let tmp = std.r#test.TempDir.with_prefix("astra-term-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+
+            let aw = AppWindow.open_headless(
+                "w-term",
+                "Term",
+                WindowTarget.NativeChord { name: "local", data_dir: dir.clone(), chord_sock: std.path.join(dir, "c.sock") },
+                marrow.ribo_core.PiId.default_pi(),
+                "default",
+                .Dark,
+                dir,
+                1280u32,
+                720u32,
+                false,
+                .None
+            )
+            defer aw.close()
+
+            let ch = std.sync.Channel.new<TerminalJobResult>(4u64)
+            defer std.sync.Channel.release(move ch)
+
+            let ws = NativeWorkspaceState.new(std.path.join(dir, "c.sock"))
+            ws.places = [WorkspacePlace { id: "p1", name: "P1", path: dir.clone() }]
+            ws.active_place_id = "p1"
+            aw.app.state.native_workspace = .Some(ws)
+
+            aw.dispatch_native_msg(.ToggleTerminalPane)
+            let s0 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            let sess1 = s0.active_terminal_id.clone()
+            aw.dispatch_native_msg(.TerminalInputChanged { text: "echo async-from-s1" })
+            aw.dispatch_native_msg(.RunTerminalInput)
+
+            // Dispatch returned immediately without blocking, queuing one job and marking session 1 Running.
+            assert aw.pending_terminal_jobs.len() == 1u64
+            let s1 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert s1.terminals[0].status == .Running
+            assert s1.terminals[0].id == sess1
+
+            // User switches to a new terminal session while command is in flight.
+            aw.dispatch_native_msg(.CreateTerminalSession)
+            let s2 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert s2.active_terminal_id != sess1
+
+            // Execute the queued job in a background fork and deliver back over the channel.
+            let jobs = std.mem.take(mut aw.pending_terminal_jobs)
+            let job0 = jobs[0].clone()
+            scope {
+                let t = fork {
+                    let res = nws_exec_terminal_job(job0)
+                    let _ = ch.try_send(res)
+                }
+                let _ = std.tasks.Task.join(move t)
+            }
+            assert aw.drain_terminal_events(ch) == 1u32
+
+            let s3 = aw.app.state.native_workspace ?? NativeWorkspaceState.new("")
+            assert s3.terminals[0].id == sess1
+            assert s3.terminals[0].status == .Exited { code: 0 }
+            assert s3.terminals[0].unseen
+            let saw_out = for li in 0..s3.terminals[0].lines.len() {
+                if s3.terminals[0].lines[li].text == "async-from-s1" { break true }
+            } else {
+                false
+            }
+            assert saw_out
+            assert !s3.terminals[1].unseen
+        }
+    }
+}
