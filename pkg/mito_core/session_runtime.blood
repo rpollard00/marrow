@@ -372,16 +372,31 @@ pub fn run_oauth_refresh_with_coordinator(
     RuntimeOAuthRefreshResult { aborted: false, saved: true, error: .None }
 }
 
+/// Result of a login-triggered background catalog refresh running on `SessionRuntime`.
+@derive(Eq, Show)
+pub struct RuntimeCatalogRefreshOutcome {
+    pub refresh: RuntimeOAuthRefreshResult
+    pub timeout_warning: Option<str> = .None
+}
+
 /// Coordinates session lifecycle replacement over a real `SessionEngine` + `SessionStore`.
+/// All embedded fields are non-linear value types so `SessionRuntime` remains freely droppable;
+/// cross-task synchronization uses explicit shared handles (`OAuthRefreshCoordinator`,
+/// `SessionOpGuard`, or `Shared<Mutex<SessionRuntime>>`) and `SessionRuntimeHooks`.
 pub struct SessionRuntime {
     pub session: SessionEngine
     pub cwd: str
     pub custom_session_dir: Option<str> = .None
+    pub agent_dir: Option<str> = .None
     pub next_seq: u64 = 1u64
     pub generation: u64 = 1u64
     pub runner_id: u64 = 1u64
     pub pending_diagnostics: Vec<RuntimeDiagnostic> = []
     pub reported_diagnostic_keys: Vec<str> = []
+    pub model_runtime_id: u64 = 1u64
+    pub next_model_runtime_id: u64 = 2u64
+    pub retired_model_runtime_ids: Vec<u64> = []
+    pub shares_model_runtime: bool = false
 }
 
 
@@ -394,6 +409,20 @@ pub fn create_session_runtime_from_services(
 ) -> SessionRuntime {
     session.apply_no_tools_policy(no_tools)
     SessionRuntime.new(session, cwd, sessions_dir)
+}
+
+/// Applies `no_tools` policy and ingests `<agent_dir>/models.json` diagnostics on SDK
+/// `SessionRuntime` creation (`#3592` / `#20284`).
+pub fn create_session_runtime_from_services_with_agent_dir(
+    mut session: SessionEngine,
+    cwd: str,
+    agent_dir: str,
+    sessions_dir: Option<str> = .None,
+    no_tools: Option<str> = .None,
+    shares_model_runtime: bool = false
+) -> SessionRuntime needs { std.sys.Fs } {
+    session.apply_no_tools_policy(no_tools)
+    SessionRuntime.new_with_agent_dir(session, cwd, sessions_dir, .Some(agent_dir.clone()), shares_model_runtime)
 }
 
 
@@ -513,6 +542,81 @@ pub fn SessionRuntime.new(
     }
 }
 
+/// Constructs a `SessionRuntime` bound to `agent_dir`, immediately collecting `models.json`
+/// diagnostics into `pending_diagnostics` so SDK runtimes report them (#20284).
+pub fn SessionRuntime.new_with_agent_dir(
+    session: SessionEngine,
+    cwd: str,
+    custom_session_dir: Option<str> = .None,
+    agent_dir: Option<str> = .None,
+    shares_model_runtime: bool = false
+) -> SessionRuntime needs { std.sys.Fs } {
+    let rt = SessionRuntime.new(session, cwd, custom_session_dir)
+    rt.agent_dir = agent_dir.clone()
+    rt.shares_model_runtime = shares_model_runtime
+    if agent_dir is .Some(ad) {
+        rt.ingest_diagnostics(collect_models_json_diagnostics(ad))
+    }
+    rt
+}
+
+/// Returns `true` when `runtime_id` was retired by a prior session replacement on this runtime.
+pub fn SessionRuntime.is_model_runtime_retired(rt: SessionRuntime, runtime_id: u64) -> bool {
+    for rid in rt.retired_model_runtime_ids {
+        if rid == runtime_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_rotate_model_runtime(mut rt: SessionRuntime) -> () needs { SessionRuntimeHooks } {
+    if !rt.shares_model_runtime {
+        let old_id = rt.model_runtime_id
+        rt.retired_model_runtime_ids.push(old_id)
+        rt.model_runtime_id = rt.next_model_runtime_id
+        rt.next_model_runtime_id = rt.next_model_runtime_id + 1u64
+        SessionRuntimeHooks.on_retire_model_runtime()
+    }
+}
+
+priv fn rt_ingest_agent_dir_diagnostics(mut rt: SessionRuntime) -> () needs { std.sys.Fs } {
+    if rt.agent_dir is .Some(ad) {
+        rt.ingest_diagnostics(collect_models_json_diagnostics(ad))
+    }
+}
+
+/// Runs a login-triggered background catalog refresh against `coord` for `runtime_id`.
+/// Cutting off a refresh by session replacement reports no timeout warning (#11692 / #21596).
+pub fn run_login_catalog_refresh(
+    coord: OAuthRefreshCoordinator,
+    runtime_id: u64,
+    auth_path: str,
+    provider_id: str,
+    wait_for_response: () -> (str, str, i64),
+    on_token_request_started: () -> ()
+) -> RuntimeCatalogRefreshOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let coord_ref = coord.share()
+    defer OAuthRefreshCoordinator.release(move coord_ref)
+    let refresh = run_oauth_refresh_with_coordinator(
+        coord_ref,
+        runtime_id,
+        auth_path,
+        provider_id,
+        wait_for_response,
+        on_token_request_started
+    )
+    // A refresh cut off because a session replacement retired its runtime reports NO timeout.
+    let timeout_warning: Option<str> = if refresh.aborted && coord.is_retired(runtime_id) {
+        .None
+    } else if refresh.aborted {
+        refresh.error.clone()
+    } else {
+        .None
+    }
+    RuntimeCatalogRefreshOutcome { refresh, timeout_warning }
+}
+
 pub fn SessionRuntime.session_file(rt: SessionRuntime) -> Option<str> {
     rt.session.store.file_path.clone()
 }
@@ -629,12 +733,13 @@ pub fn SessionRuntime.new_session(
     }
     let target_file = new_store.file_path.clone()
     SessionRuntimeHooks.on_shutdown(.New, target_file)
-    SessionRuntimeHooks.on_retire_model_runtime()
+    rt_rotate_model_runtime(mut rt)
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, false)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.New, prev_file)
+    rt_ingest_agent_dir_diagnostics(mut rt)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false }
 }
@@ -687,12 +792,13 @@ pub fn SessionRuntime.switch_session(
     rt.cwd = eff_cwd
 
     SessionRuntimeHooks.on_shutdown(.Resume, .Some(target_session_file.clone()))
-    SessionRuntimeHooks.on_retire_model_runtime()
+    rt_rotate_model_runtime(mut rt)
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, opened, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.Resume, prev_file)
+    rt_ingest_agent_dir_diagnostics(mut rt)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false }
 }
@@ -838,12 +944,13 @@ pub fn SessionRuntime.fork(
 
     let target_file = new_store.file_path.clone()
     SessionRuntimeHooks.on_shutdown(.Fork, target_file)
-    SessionRuntimeHooks.on_retire_model_runtime()
+    rt_rotate_model_runtime(mut rt)
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.Fork, prev_file)
+    rt_ingest_agent_dir_diagnostics(mut rt)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false, selected_text }
 }
@@ -970,7 +1077,7 @@ pub fn SessionRuntime.rebind_current_session_guarded(
 }
 
 /// Disposes the runtime: requests abort on the active session, settles outgoing work,
-/// waits for every in-flight OAuth refresh (including retired model runtimes, `#21591`-`#21592`),
+/// waits for every in-flight OAuth refresh (including retired model runtimes, `#21591`-`#21596`),
 /// and fires shutdown.
 pub fn SessionRuntime.dispose(
     mut rt: SessionRuntime
