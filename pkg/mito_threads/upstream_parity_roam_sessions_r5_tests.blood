@@ -1,0 +1,588 @@
+/// Wave 30J upstream parity test suite for `pkg/mito_threads` (Roam Sessions plugin r5).
+/// Exercises only real production code in `pkg/mito_threads/session_store.blood` backed by real
+/// SQLite WAL `STRICT` databases under `std.r#test.TempDir` (with real `fork` + `Shared<Mutex>`
+/// + `Channel` concurrency for `#5635` and `#5699`).
+///
+/// Production fixes/additions in `pkg/mito_threads/session_store.blood`:
+///   - `SessionStore.control_answer`: wraps `conv_exists`, `rs_conversations`, `rs_entries`, and
+///     backward author walk in one SQLite WAL deferred read snapshot (`BEGIN;` ... `COMMIT;`),
+///     eliminating torn reads between `state` and final assistant entry.
+///   - `START_PASS_MAX_CONCURRENT`, `StartPassResult`, `SessionStore.list_sessions_to_start`,
+///     `SessionStore.run_start_pass_with`: sweeps gone sessions via shared `list_gone_sessions`
+///     (leaving live `rs_agents` rows intact), selects busy/wake/active sessions (skipping
+///     removed, archived-effective, and idle; deduplicated), and starts at most 4 concurrently
+///     using real `fork` workers.
+///
+/// Adapted (7 cases — 1 `#ID` per dedicated `test "..."`, tagged `parity(roam): [file] [#ID] ...`):
+///   - `session-control.test.ts` (1): #5635
+///   - `start-pass.test.ts` (6): #5696, #5697, #5698, #5699, #5701, #5704
+///
+/// Valid NA-* (0 cases):
+///   - `#5472` (`global-defaults.test.ts:16`) was regex-flagged due to `navigator.platform`
+///     choosing Cmd+K vs Ctrl+K inside a Playwright `BROWSER_SKIP` test; it is a real browser test,
+///     not `NA-PLATFORM`, so it remains `GAP-OPEN`.
+///
+/// Held back GAP-OPEN (91 cases):
+///   - Browser/Playwright DOM (`BROWSER_SKIP`, `pageWorld`, `codingWorld`):
+///     #5444, #5445, #5446, #5469, #5470, #5471, #5472, #5505, #5506, #5507, #5508, #5519,
+///     #5647, #5648, #5652, #5764, #5765, #5766
+///   - Live Chord reactive runtime, plugin reload, object holding, multi-tab presence:
+///     #5339, #5340, #5373, #5378, #5379, #5382, #5383, #5447, #5452, #5473, #5474, #5475,
+///     #5477, #5478, #5513, #5548, #5549, #5550, #5551, #5552, #5561, #5590, #5591, #5592,
+///     #5597, #5695, #5700, #5702, #5703, #5705, #5706
+///   - Live Durable worker harness lifecycle / `ready()` cancellation / `SessionRemoved` hook /
+///     full `walk` plugin / `request-delivery` Question+elevation cards / LLM summary errors:
+///     #5355, #5357, #5359, #5584, #5585, #5586, #5587, #5588, #5589, #5632, #5633, #5634,
+///     #5657, #5763, #5767, #5768, #5769, #5770, #5771, #5772, #5773, #5774, #5775, #5776,
+///     #5777, #5778, #5779, #5780, #5781, #5782, #5783, #5784, #5794, #5795, #5796, #5797,
+///     #5798, #5800, #5801, #5802
+///   - Unimplemented i18n message catalog (`messages.ts`): #5509
+///   - Unimplemented live `pi.json` watcher + symlink push-once policy: #5453
+namespace marrow.mito_threads
+
+// ============================================================================
+// Local helpers
+// ============================================================================
+
+priv fn open_r5_store(tmp_path: str, file_name: str) -> SessionStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let db_path = std.path.join(tmp_path, file_name)
+    let s = SessionStore.open(db_path)?
+    errdefer SessionStore.close(move s)
+    s.bootstrap_pi("ws_pi", "defs_pi")?
+    s
+}
+
+priv fn make_r5_session(
+    mut s: SessionStore,
+    parent_id: str,
+    name: str,
+    by: SessionPrincipal
+) -> MadeSession
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ThreadError }
+{
+    s.make_session(MakeSessionInput { parent_id: parent_id.clone(), name: name.clone(), by: by.clone() })?
+}
+
+priv fn r5_report(
+    mut s: SessionStore,
+    session_id: str,
+    seq: i64,
+    busy: u64,
+    wake_at: Option<i64>,
+    active: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    s.set_current_incarnation(session_id, "inc_r5")?
+    let ans = s.own_agent_report(session_id, "inc_r5", SessionReport.whole(
+        seq,
+        busy,
+        [],
+        0,
+        0,
+        wake_at,
+        active,
+    ))?
+    assert ans == .Applied
+}
+
+priv struct R5PassLog {
+    pub events: Vec<str>
+    pub removed: Vec<str>
+    pub started: Vec<str>
+    pub in_flight: u64
+    pub max_in_flight: u64
+    pub hold_gate: bool
+}
+
+priv fn r5_remove_cb(sid: str, log: std.sync.Shared<std.sync.Mutex<R5PassLog>>) -> bool {
+    log.with_mutex { mut lg =>
+        lg.events.push("remove:$sid")
+        lg.removed.push(sid.clone())
+    }
+    true
+}
+
+priv fn r5_start_cb(sid: str, log: std.sync.Shared<std.sync.Mutex<R5PassLog>>) -> bool {
+    let gated = log.with_mutex { mut lg =>
+        lg.events.push("start:$sid")
+        lg.started.push(sid.clone())
+        lg.in_flight += 1u64
+        if lg.in_flight > lg.max_in_flight {
+            lg.max_in_flight = lg.in_flight
+        }
+        lg.hold_gate
+    }
+    if gated {
+        loop {
+            let released = log.with_mutex { lg => !lg.hold_gate }
+            if released { break }
+        }
+    }
+    log.with_mutex { mut lg =>
+        lg.in_flight -= 1u64
+    }
+    true
+}
+
+priv fn r5_contains_str(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+priv fn r5_index_of(list: [str], target: str) -> i64 {
+    for i in 0..list.len() {
+        if list[i] == target { return i.to_i64() }
+    }
+    -1
+}
+
+priv struct R5SnapStats {
+    pub writer_done: bool
+    pub working_obs: u64
+    pub idle_obs: u64
+    pub violations: u64
+    pub errs: u64
+}
+
+priv fn r5_5635_writer(
+    db_path: str,
+    sid: str,
+    rounds: u64,
+    ready: std.sync.Channel<bool>,
+    go: std.sync.Channel<bool>,
+    stats: std.sync.Shared<std.sync.Mutex<R5SnapStats>>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Ok(s) = try SessionStore.open(db_path) else {
+        stats.with_mutex { mut st =>
+            st.errs += 1u64
+            st.writer_done = true
+        }
+        return
+    }
+    defer SessionStore.close(move s)
+    let _ = ready.try_send(true)
+    let _ = (try go.recv()).ok()
+
+    for r in 0..rounds {
+        let ts = (r + 1u64).to_i64()
+        let begin1 = try s.db.begin_immediate()
+        if begin1 is .Err(_) {
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+        let reset_ok = try s_exec(s, "UPDATE rs_conversations SET live_run_active = 1 WHERE session_id = '$sid' AND conversation_key = '1'; DELETE FROM rs_entries WHERE session_id = '$sid' AND conversation_key = '1' AND role = 'assistant';")
+        if reset_ok is .Err(_) {
+            marrow.cyto_sqlite.Db.rollback(s.db)
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+        if (try s.db.commit()) is .Err(_) {
+            marrow.cyto_sqlite.Db.rollback(s.db)
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+
+        // Transition run from working -> idle and place the final assistant entry atomically.
+        let begin2 = try s.db.begin_immediate()
+        if begin2 is .Err(_) {
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+        let ins_ok = try append_conv_entry(s, sid, "1", ASSISTANT_ENTRY_KIND, "", "assistant", "done", "stop", .None, ts)
+        if ins_ok is .Err(_) {
+            marrow.cyto_sqlite.Db.rollback(s.db)
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+        let finish_ok = try s_exec(s, "UPDATE rs_conversations SET live_run_active = 0 WHERE session_id = '$sid' AND conversation_key = '1';")
+        if finish_ok is .Err(_) {
+            marrow.cyto_sqlite.Db.rollback(s.db)
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+        if (try s.db.commit()) is .Err(_) {
+            marrow.cyto_sqlite.Db.rollback(s.db)
+            stats.with_mutex { mut st => st.errs += 1u64 }
+            continue
+        }
+    }
+    stats.with_mutex { mut st => st.writer_done = true }
+}
+
+priv fn r5_5635_reader(
+    db_path: str,
+    sid: str,
+    ready: std.sync.Channel<bool>,
+    go: std.sync.Channel<bool>,
+    stats: std.sync.Shared<std.sync.Mutex<R5SnapStats>>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Ok(s) = try SessionStore.open(db_path) else {
+        stats.with_mutex { mut st => st.errs += 1u64 }
+        return
+    }
+    defer SessionStore.close(move s)
+    let _ = ready.try_send(true)
+    let _ = (try go.recv()).ok()
+
+    loop {
+        let done_before = stats.with_mutex { st => st.writer_done }
+        match try s.control_answer(sid, .Server, .Some("1"), 10u64) {
+            .Ok(ans) => {
+                let valid = if ans.state == "working" {
+                    ans.answers.is_empty()
+                } else if ans.state == "idle" {
+                    ans.answers.len() == 1u64 && ans.answers[0u64].text == "done"
+                } else {
+                    false
+                }
+                stats.with_mutex { mut st =>
+                    if ans.state == "working" {
+                        st.working_obs += 1u64
+                    } else if ans.state == "idle" {
+                        st.idle_obs += 1u64
+                    }
+                    if !valid {
+                        st.violations += 1u64
+                    }
+                }
+            }
+            .Err(_) => {
+                stats.with_mutex { mut st => st.errs += 1u64 }
+            }
+        }
+        if done_before { break }
+    }
+}
+
+priv fn r5_5699_gate_controller(
+    log: std.sync.Shared<std.sync.Mutex<R5PassLog>>,
+    observed_in_flight: std.sync.Shared<std.sync.Mutex<(u64, u64)>>
+) -> ()
+    needs { std.sys.Clock }
+{
+    for _iter in 0..500u64 {
+        let (inf, max_inf) = log.with_mutex { lg => (lg.in_flight, lg.max_in_flight) }
+        if inf >= START_PASS_MAX_CONCURRENT {
+            observed_in_flight.with_mutex { mut o =>
+                o = (inf, max_inf)
+            }
+            // Wait briefly while gated to confirm a 5th worker never enters concurrently.
+            std.time.sleep(std.time.millis(15))
+            let (inf2, max_inf2) = log.with_mutex { lg => (lg.in_flight, lg.max_in_flight) }
+            observed_in_flight.with_mutex { mut o =>
+                o = (inf2, max_inf2)
+            }
+            break
+        }
+        std.time.sleep(std.time.millis(2))
+    }
+    log.with_mutex { mut lg =>
+        lg.hold_gate = false
+    }
+}
+
+// ============================================================================
+// 1. session-control.test.ts (#5635)
+// ============================================================================
+
+test "parity(roam): [session-control.test.ts] [#5635] control_answer reads run state and final entry in one snapshot" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5635_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "roam_r5_5635.sqlite")
+        let sid = ""
+        {
+            let s = open_r5_store(tmp.path(), "roam_r5_5635.sqlite")?
+            defer SessionStore.close(move s)
+            let made = make_r5_session(mut s, "ws_pi", "Snapshot", .Server)?
+            sid = made.session_id
+            s.ensure_conversation(sid, "1")?
+            let _ = s.append_raw_entry(sid, "1", INPUT_ENTRY_KIND, "user", "one", "", .Some(.Person { person: "p_ann", name: "Ann" }), 1)?
+            s.set_conv_running(sid, "1", true)?
+        }
+
+        let ready = std.sync.Channel.new<bool>(4u64)
+        let go = std.sync.Channel.new<bool>(4u64)
+        let stats = std.sync.Shared.new_mutex<R5SnapStats>(R5SnapStats {
+            writer_done: false,
+            working_obs: 0u64,
+            idle_obs: 0u64,
+            violations: 0u64,
+            errs: 0u64,
+        })
+        defer std.sync.Shared.release_mutex(move stats)
+
+        scope {
+            let fw = fork { r5_5635_writer(db_path.clone(), sid.clone(), 40u64, ready, go, stats) }
+            let fr = fork { r5_5635_reader(db_path.clone(), sid.clone(), ready, go, stats) }
+            let _ = (try ready.recv()).ok()
+            let _ = (try ready.recv()).ok()
+            let _ = go.try_send(true)
+            let _ = go.try_send(true)
+            assert std.tasks.Task.join(move fw).is_ok()
+            assert std.tasks.Task.join(move fr).is_ok()
+        }
+        let _ = std.sync.Channel.into_vec(move ready)
+        let _ = std.sync.Channel.into_vec(move go)
+
+        let (w_obs, i_obs, viol, errs) = stats.with_mutex { st =>
+            (st.working_obs, st.idle_obs, st.violations, st.errs)
+        }
+        assert errs == 0u64
+        assert viol == 0u64
+        assert (w_obs + i_obs) > 0u64
+    }
+}
+
+// ============================================================================
+// 2. start-pass.test.ts (#5696, #5697, #5698, #5699, #5701, #5704)
+// ============================================================================
+
+test "parity(roam): [start-pass.test.ts] [#5696] sweeps gone sessions then starts working and wake sessions skipping archived and idle" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5696_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5696.sqlite")?
+        defer SessionStore.close(move s)
+
+        let working = make_r5_session(mut s, "ws_pi", "Working", .Server)?
+        let due = make_r5_session(mut s, "ws_pi", "Due", .Server)?
+        let later = make_r5_session(mut s, "ws_pi", "Later", .Server)?
+        let idle = make_r5_session(mut s, "ws_pi", "Idle", .Server)?
+        let archived = make_r5_session(mut s, "ws_pi", "Archived", .Server)?
+        s.make_place("ws_arch_p", "ws_pi", "ArchParent")?
+        let parent_archived = make_r5_session(mut s, "ws_arch_p", "UnderArchived", .Server)?
+
+        let now = now_unix_ms()
+        r5_report(mut s, working.session_id, 1, 1u64, .None, false)?
+        r5_report(mut s, due.session_id, 1, 0u64, .Some(now - 1), false)?
+        r5_report(mut s, later.session_id, 1, 0u64, .Some(now + 60000), false)?
+        r5_report(mut s, idle.session_id, 1, 0u64, .None, false)?
+        r5_report(mut s, archived.session_id, 1, 1u64, .None, false)?
+        r5_report(mut s, parent_archived.session_id, 1, 1u64, .None, false)?
+        s.set_workspace_archived(archived.session_id, true)?
+        s.set_workspace_archived("ws_arch_p", true)?
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let stored: Vec<str> = ["gone"]
+        let res = s.run_start_pass_with(.Ok(stored), log, r5_remove_cb, r5_start_cb)?
+
+        let expected: Vec<str> = [working.session_id.clone(), due.session_id.clone(), later.session_id.clone()]
+        expected.sort()
+        assert res.removed == ["gone"]
+        assert res.failed_removes.is_empty()
+        assert res.failed_starts.is_empty()
+        assert res.started == expected
+
+        let events = log.with_mutex { lg => lg.events.clone() }
+
+        let rm_idx = r5_index_of(events.view_of(), "remove:gone")
+        assert rm_idx == 0
+        assert r5_index_of(events.view_of(), "start:${working.session_id}") > rm_idx
+        assert r5_index_of(events.view_of(), "start:${due.session_id}") > rm_idx
+        assert r5_index_of(events.view_of(), "start:${later.session_id}") > rm_idx
+        assert !r5_contains_str(res.started.view_of(), idle.session_id)
+        assert !r5_contains_str(res.started.view_of(), archived.session_id)
+        assert !r5_contains_str(res.started.view_of(), parent_archived.session_id)
+    }
+}
+
+test "parity(roam): [start-pass.test.ts] [#5697] starts session whose only work is an active task outside a run" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5697_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5697.sqlite")?
+        defer SessionStore.close(move s)
+
+        let compacting = make_r5_session(mut s, "ws_pi", "Compacting", .Server)?
+        let idle = make_r5_session(mut s, "ws_pi", "Idle", .Server)?
+        r5_report(mut s, compacting.session_id, 1, 0u64, .None, true)?
+        r5_report(mut s, idle.session_id, 1, 0u64, .None, false)?
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let res = s.run_start_pass_with(.Ok([]), log, r5_remove_cb, r5_start_cb)?
+
+        assert res.started == [compacting.session_id]
+        assert res.removed.is_empty()
+    }
+}
+
+test "parity(roam): [start-pass.test.ts] [#5698] starts session that is both working and has a wake once" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5698_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5698.sqlite")?
+        defer SessionStore.close(move s)
+
+        let both = make_r5_session(mut s, "ws_pi", "Both", .Server)?
+        let other = make_r5_session(mut s, "ws_pi", "Other", .Server)?
+        let now = now_unix_ms()
+        r5_report(mut s, both.session_id, 1, 1u64, .Some(now - 1), true)?
+        r5_report(mut s, other.session_id, 1, 1u64, .None, false)?
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let res = s.run_start_pass_with(.Ok([]), log, r5_remove_cb, r5_start_cb)?
+
+        let expected: Vec<str> = [both.session_id, other.session_id]
+        expected.sort()
+        assert res.started.len() == 2u64
+        assert res.started == expected
+    }
+}
+
+test "parity(roam): [start-pass.test.ts] [#5699] starts at most four sessions concurrently" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5699_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5699.sqlite")?
+        defer SessionStore.close(move s)
+
+        let expected: Vec<str> = []
+        for i in 0..7u64 {
+            let made = make_r5_session(mut s, "ws_pi", "S$i", .Server)?
+            r5_report(mut s, made.session_id, 1, 1u64, .None, false)?
+            expected.push(made.session_id)
+        }
+        expected.sort()
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: true,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let observed = std.sync.Shared.new_mutex<(u64, u64)>((0u64, 0u64))
+        defer std.sync.Shared.release_mutex(move observed)
+
+        let res = StartPassResult { removed: [], failed_removes: [], reports: [], started: [], failed_starts: [] }
+        let pass_ok = false
+        scope {
+            let ctrl = fork { r5_5699_gate_controller(log, observed) }
+            match try s.run_start_pass_with(.Ok([]), log, r5_remove_cb, r5_start_cb) {
+                .Ok(r) => {
+                    res = r
+                    pass_ok = true
+                }
+                .Err(_) => {
+                    log.with_mutex { mut lg => lg.hold_gate = false }
+                }
+            }
+            assert std.tasks.Task.join(move ctrl).is_ok()
+        }
+        assert pass_ok
+        let (obs_inf, obs_max) = observed.with_mutex { o => o }
+        let (end_inf, end_max) = log.with_mutex { lg => (lg.in_flight, lg.max_in_flight) }
+
+        assert obs_inf == START_PASS_MAX_CONCURRENT
+        assert obs_max == START_PASS_MAX_CONCURRENT
+        assert end_inf == 0u64
+        assert end_max == START_PASS_MAX_CONCURRENT
+        assert res.started == expected
+        assert res.failed_starts.is_empty()
+    }
+}
+
+test "parity(roam): [start-pass.test.ts] [#5701] report updates start eligibility without starting until next pass" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5701_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5701.sqlite")?
+        defer SessionStore.close(move s)
+
+        let due = make_r5_session(mut s, "ws_pi", "Due", .Server)?
+        let later = make_r5_session(mut s, "ws_pi", "Later", .Server)?
+        let now = now_unix_ms()
+
+        // Between runner changes, reports persist wake/busy state without starting any session.
+        let before = s.list_sessions_to_start()?
+        assert before.is_empty()
+        r5_report(mut s, due.session_id, 1, 0u64, .Some(now - 1), false)?
+        r5_report(mut s, later.session_id, 1, 1u64, .Some(now + 50), false)?
+        let eligible = s.list_sessions_to_start()?
+        let expected: Vec<str> = [due.session_id.clone(), later.session_id.clone()]
+        expected.sort()
+        assert eligible == expected
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let res = s.run_start_pass_with(.Ok([]), log, r5_remove_cb, r5_start_cb)?
+
+        assert res.started == expected
+        assert res.failed_starts.is_empty()
+    }
+}
+
+test "parity(roam): [start-pass.test.ts] [#5704] session listed in sweep keeps its data while orphan is removed" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("r5_5704_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r5_store(tmp.path(), "roam_r5_5704.sqlite")?
+        defer SessionStore.close(move s)
+
+        let live = make_r5_session(mut s, "ws_pi", "Working", .Server)?
+        r5_report(mut s, live.session_id, 1, 1u64, .None, false)?
+
+        let log = std.sync.Shared.new_mutex<R5PassLog>(R5PassLog {
+            events: [],
+            removed: [],
+            started: [],
+            in_flight: 0u64,
+            max_in_flight: 0u64,
+            hold_gate: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let stored: Vec<str> = [live.session_id.clone(), "orphan"]
+        let res = s.run_start_pass_with(.Ok(stored), log, r5_remove_cb, r5_start_cb)?
+
+        assert res.removed == ["orphan"]
+        assert !r5_contains_str(res.removed.view_of(), live.session_id)
+        assert res.started == [live.session_id.clone()]
+        assert s.get_agent_by_session(live.session_id)?.is_some()
+    }
+}

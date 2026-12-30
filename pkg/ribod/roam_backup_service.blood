@@ -1,0 +1,1251 @@
+/// Native Blood SQLite WAL + real FS service for `apps/roam/plugins/backup/`
+/// (`backup-policy.ts`, `chunked-remote.ts`, `pause.ts`, `server.ts`, `server-backup.ts`,
+/// `streamed-upload.ts`, `uploader.ts`, `uploads.ts`, `kept-restore.test.ts`).
+///
+/// Composes `roam_backup_store.blood` and `roam_backup_folder.blood` with:
+/// - `pi.json` lock enforcement (`backup_policy_read_lock`, refusing owner edits and halting
+///   in-flight streaming uploads with no slot published).
+/// - Single fixed Backup thing authorization (Manage/Owner/Admin for overview & BackupsList;
+///   refuses deletion; worker-only `SessionBackup` returning target id & `backup-device.json`).
+/// - Real chunked upload (`BACKUP_CHUNK_BYTES`) with `<session>.<copy>` validation.
+/// - Real streaming slot uploads to `<folder>/<session>/slots/<after>.json` & `<after>.bin`
+///   via temporary `.part` staging and atomic rename (abort cleans up `.part`, no slot published).
+/// - Real server store backup (`server-<device>`) uploading without self-commits and flushing
+///   pending server commits before a session's slot begins.
+/// - Real uploader bookkeeping in SQLite WAL (`backup_bookmarks`, `backup_uploads`,
+///   `backup_config`, `backup_store_commits`) and `paused.json` tracking on disk.
+/// - Restored `mcp.json` kept-thing reconciliation (present kept, absent removed, unreadable held).
+/// - Wired into `plugins_builtin.blood` as the built-in `"backup"` plugin (`backup.*`).
+namespace marrow.ribod
+
+pub const BACKUP_CHUNK_BYTES: u64 = 1_048_576u64
+pub const BACKUP_KIND_NAME: str = "pi.backup.backup"
+pub const BACKUP_PAUSED_CODE: str = "backup_paused"
+pub const BACKUP_NO_TARGET_CODE: str = "no_target"
+pub const BACKUP_UNREACHABLE_CODE: str = "unreachable"
+pub const BACKUP_INVALID_TARGET_CODE: str = "invalid_target"
+pub const BACKUP_SESSION_GONE_CODE: str = "session_gone"
+
+@derive(Eq, Show)
+pub enum BackupServiceError {
+    Forbidden { code: str, key: str, message: str }
+    Invalid { code: str, key: str, message: str }
+    Paused { code: str, key: str, message: str }
+    NoTarget { code: str, key: str, message: str }
+    Unreachable { code: str, key: str, message: str }
+    SessionGone { code: str, message: str }
+    Db { message: str }
+    Io { message: str }
+}
+
+@derive(Eq, Show)
+pub struct BackupPolicyLock {
+    pub locked: bool
+    pub enabled: Option<bool>
+    pub target_locked: bool
+}
+
+pub struct BackupConfigSnapshot {
+    pub enabled: bool
+    pub target_id: Option<str>
+    pub target_type: Option<str>
+    pub target_path: Option<str>
+    pub data_dir: str
+    pub device_id: str
+    pub server_last_seq: u64
+    pub server_synced_head: u64
+    pub server_status: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum BackupBeginResult {
+    Upload { upload_id: str }
+    Exists { to: u64, device: str }
+    NotHead { head: u64 }
+}
+
+priv fn bsrv_sql_err(e: marrow.cyto_sqlite.SqlError) -> BackupServiceError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn bsrv_is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+/// Validates a copy id (`^[0-9a-f]{8}$`), rejecting traversal or malformed ids.
+pub fn backup_is_valid_copy_id(copy_id: str) -> bool {
+    if copy_id.len() != 8u64 {
+        return false
+    }
+    for i in 0..8u64 {
+        if !bsrv_is_lower_hex(copy_id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a target upload name for `session_id`: accepts `session_id` or `session_id.<8hex>`.
+/// Refuses any other session's name or malformed copy id.
+pub fn backup_parse_session_copy_name(session_id: str, name: str) -> Option<str>
+    fails { BackupServiceError }
+{
+    if name == session_id {
+        return .None
+    }
+    let prefix = "$session_id."
+    if name.starts_with(prefix) {
+        let copy = name[prefix.len()..name.len()].clone()
+        if backup_is_valid_copy_id(copy) {
+            return .Some(copy)
+        }
+        fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: malformed copy id '$copy'" }
+    }
+    fail .Invalid { code: "invalid", key: "wrongSession", message: "backup: name '$name' does not belong to session '$session_id'" }
+}
+
+/// Initializes all SQLite WAL tables for the server backup plugin.
+pub fn backup_service_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS backup_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            target_id TEXT,
+            target_type TEXT,
+            target_path TEXT,
+            data_dir TEXT NOT NULL DEFAULT '',
+            device_id TEXT NOT NULL DEFAULT '',
+            server_last_seq INTEGER NOT NULL DEFAULT 0,
+            server_synced_head INTEGER NOT NULL DEFAULT 0,
+            server_status TEXT,
+            outbox_enabled INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO backup_config (id, enabled) VALUES (1, 0);
+        CREATE TABLE IF NOT EXISTS backup_uploads (
+            upload_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            target_name TEXT NOT NULL,
+            copy_id TEXT,
+            after_seq INTEGER NOT NULL,
+            to_seq INTEGER NOT NULL,
+            archive INTEGER NOT NULL DEFAULT 0,
+            target_root TEXT NOT NULL,
+            part_path TEXT NOT NULL,
+            bytes_written INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS backup_bookmarks (
+            target_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            synced_head INTEGER NOT NULL DEFAULT 0,
+            copy_id TEXT,
+            copy_at TEXT,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (target_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS backup_deleted_sessions (
+            session_id TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS backup_states (
+            target_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT '',
+            changed_at INTEGER NOT NULL,
+            PRIMARY KEY (target_id, session_id)
+        );
+    "
+    if (try db.exec(ddl)) is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+}
+
+priv fn bsrv_opt_str_field(json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn bsrv_opt_u64_field(json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn bsrv_opt_i64_field(json: str, field: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_i64()).ok()
+}
+
+priv fn bsrv_opt_bool_field(json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+priv fn bsrv_val_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Reads `<data_dir>/pi.json` and checks whether `kinds["pi.backup.backup"]` locks `enabled` or `target`.
+pub fn backup_policy_read_lock(data_dir: str) -> BackupPolicyLock
+    needs { std.sys.Fs }
+{
+    if data_dir.is_empty() {
+        return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let path = std.path.join(data_dir, "pi.json")
+    let raw = match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(t) => t
+        .None => return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let val = match (try std.json.decode<std.json.Value>(raw.trim())).ok() {
+        .Some(v) => v
+        .None => return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let kinds = match bsrv_val_get(val, "kinds") {
+        .Some(k) => k
+        .None => return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let bk = match bsrv_val_get(kinds, BACKUP_KIND_NAME) {
+        .Some(b) => b
+        .None => return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let is_locked = match bsrv_val_get(bk, "lock") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+    if !is_locked {
+        return BackupPolicyLock { locked: false, enabled: .None, target_locked: false }
+    }
+    let enabled_val: Option<bool> = .None
+    let target_locked = false
+    if bsrv_val_get(bk, "value") is .Some(bv) {
+        if bsrv_val_get(bv, "enabled") is .Some(.Bool(eb)) {
+            enabled_val = .Some(eb)
+        }
+        if bsrv_val_get(bv, "target") is .Some(_) {
+            target_locked = true
+        }
+    }
+    BackupPolicyLock { locked: true, enabled: enabled_val, target_locked }
+}
+
+pub fn backup_service_set_data_dir(
+    db: marrow.cyto_sqlite.Db,
+    data_dir: str
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, std.sys.Random, RoamNetFfi, marrow.sys.PiSysFfi }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    let dev = match try load_or_create_backup_device(data_dir) {
+        .Ok(d) => d
+        .Err(e) => fail .Io { message: "backup device failed: $e" }
+    }
+    let st = match try db.prepare("UPDATE backup_config SET data_dir = ?1, device_id = ?2 WHERE id = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, data_dir)
+    let _ = try st.bind_text(2, dev)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+    dev
+}
+
+pub fn backup_service_snapshot(db: marrow.cyto_sqlite.Db) -> BackupConfigSnapshot
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    let st = match try db.prepare("SELECT enabled, target_id, target_type, target_path, data_dir, device_id, server_last_seq, server_synced_head, server_status FROM backup_config WHERE id = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let out = match try st.step() {
+        .Ok(.Row) => {
+            let en = st.col_i64(0) != 0i64
+            let tid_raw = (try st.col_text(1)).ok() ?? ""
+            let ttype_raw = (try st.col_text(2)).ok() ?? ""
+            let tpath_raw = (try st.col_text(3)).ok() ?? ""
+            let dd = (try st.col_text(4)).ok() ?? ""
+            let dev = (try st.col_text(5)).ok() ?? ""
+            let sls = st.col_i64(6).to_u64()
+            let ssh = st.col_i64(7).to_u64()
+            let sstat_raw = (try st.col_text(8)).ok() ?? ""
+            BackupConfigSnapshot {
+                enabled: en,
+                target_id: if tid_raw.is_empty() { .None } else { .Some(tid_raw) },
+                target_type: if ttype_raw.is_empty() { .None } else { .Some(ttype_raw) },
+                target_path: if tpath_raw.is_empty() { .None } else { .Some(tpath_raw) },
+                data_dir: dd,
+                device_id: dev,
+                server_last_seq: sls,
+                server_synced_head: ssh,
+                server_status: if sstat_raw.is_empty() { .None } else { .Some(sstat_raw) },
+            }
+        }
+        _ => BackupConfigSnapshot {
+            enabled: false,
+            target_id: .None,
+            target_type: .None,
+            target_path: .None,
+            data_dir: "",
+            device_id: "",
+            server_last_seq: 0u64,
+            server_synced_head: 0u64,
+            server_status: .None,
+        }
+    }
+    st.finalize()
+    out
+}
+
+pub fn backup_service_is_outbox_enabled(db: marrow.cyto_sqlite.Db) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    let st = match try db.prepare("SELECT outbox_enabled FROM backup_config WHERE id = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let out = match try st.step() {
+        .Ok(.Row) => st.col_i64(0) != 0i64
+        _ => false
+    }
+    st.finalize()
+    out
+}
+
+/// Checks `Manage` permission (Owner/Admin). Non-owners without Manage are refused.
+pub fn backup_require_manage(can_manage: bool) -> ()
+    fails { BackupServiceError }
+{
+    if !can_manage {
+        fail .Forbidden { code: "forbidden", key: "manageOnly", message: "backup: only Manage (owner/admin) may use this" }
+    }
+}
+
+/// The backup thing is fixed in Pi: nobody may remove it.
+pub fn backup_refuse_remove() -> ()
+    fails { BackupServiceError }
+{
+    fail .Invalid { code: "invalid", key: "fixedStays", message: "backup: fixed in Pi and cannot be removed" }
+}
+
+pub fn backup_service_set_enabled(
+    db: marrow.cyto_sqlite.Db,
+    enabled: bool,
+    can_manage: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    backup_require_manage(can_manage)?
+    let snap = backup_service_snapshot(db)?
+    let lock = backup_policy_read_lock(snap.data_dir)
+    if lock.locked {
+        if lock.enabled is .Some(locked_val) {
+            if locked_val != enabled {
+                fail .Forbidden { code: "forbidden", key: "policyLocked", message: "backup: 'enabled' is locked by pi.json" }
+            }
+        }
+    }
+    let en_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let ob_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let st = match try db.prepare("UPDATE backup_config SET enabled = ?1, outbox_enabled = CASE WHEN ?2 = 1 THEN 1 ELSE outbox_enabled END WHERE id = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_i64(1, en_i)
+    let _ = try st.bind_i64(2, ob_i)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+}
+
+pub fn backup_service_set_folder_target(
+    db: marrow.cyto_sqlite.Db,
+    target_id: str,
+    folder_path: str,
+    can_manage: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    backup_require_manage(can_manage)?
+    let snap = backup_service_snapshot(db)?
+    let lock = backup_policy_read_lock(snap.data_dir)
+    if lock.locked && lock.target_locked {
+        fail .Forbidden { code: "forbidden", key: "policyLocked", message: "backup: 'target' is locked by pi.json" }
+    }
+    if !backup_is_full_path(folder_path) {
+        fail .Invalid { code: BACKUP_INVALID_TARGET_CODE, key: "notFullPath", message: "backup: target path must be absolute" }
+    }
+    let st = match try db.prepare("UPDATE backup_config SET target_id = ?1, target_type = 'folder', target_path = ?2 WHERE id = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, target_id)
+    let _ = try st.bind_text(2, folder_path)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+}
+
+pub fn backup_service_mark_session_deleted(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    // Drain/abort any active uploads for this session first so no late slot appears.
+    let st_sel = match try db.prepare("SELECT upload_id, part_path FROM backup_uploads WHERE session_id = ?1 AND active = 1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st_sel.bind_text(1, session_id)
+    let parts: Vec<str> = []
+    loop {
+        match try st_sel.step() {
+            .Ok(.Row) => {
+                let pp = (try st_sel.col_text(1)).ok() ?? ""
+                if !pp.is_empty() {
+                    parts.push(pp)
+                }
+            }
+            _ => break
+        }
+    }
+    st_sel.finalize()
+    for i in 0..parts.len() {
+        if (try std.sys.Fs.exists(parts[i])).ok() ?? false {
+            let _ = try std.sys.Fs.remove(parts[i])
+        }
+    }
+    let st_deact = match try db.prepare("UPDATE backup_uploads SET active = 0 WHERE session_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st_deact.bind_text(1, session_id)
+    let _ = try st_deact.step()
+    st_deact.finalize()
+
+    let st = match try db.prepare("INSERT OR IGNORE INTO backup_deleted_sessions (session_id) VALUES (?1);") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, session_id)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+    // Also remove target directory if already backed up.
+    let snap = backup_service_snapshot(db)?
+    if snap.target_path is .Some(troot) {
+        let sdir = backup_appended_path(troot, session_id)
+        if (try std.sys.Fs.exists(sdir)).ok() ?? false {
+            let _ = try std.sys.Fs.remove_tree(sdir)
+        }
+    }
+}
+
+priv fn bsrv_is_session_deleted(db: marrow.cyto_sqlite.Db, session_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT 1 FROM backup_deleted_sessions WHERE session_id = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let _ = try st.bind_text(1, session_id)
+    let deleted = (try st.step()) is .Ok(.Row)
+    st.finalize()
+    deleted
+}
+
+/// Validates backup policy, target existence, and directory status before beginning an upload.
+priv fn bsrv_check_ready_target(db: marrow.cyto_sqlite.Db) -> (BackupConfigSnapshot, str)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    let snap = backup_service_snapshot(db)?
+    let lock = backup_policy_read_lock(snap.data_dir)
+    if lock.locked && (lock.enabled is .Some(false)) {
+        fail .Paused { code: BACKUP_PAUSED_CODE, key: "pausedOff", message: "backup: turned off by pi.json lock" }
+    }
+    if !snap.enabled {
+        fail .Paused { code: BACKUP_PAUSED_CODE, key: "pausedOff", message: "backup: backups are turned off" }
+    }
+    let tpath = match snap.target_path {
+        .Some(p) if !p.is_empty() => p.clone()
+        _ => fail .NoTarget { code: BACKUP_NO_TARGET_CODE, key: "noTarget", message: "backup: no target chosen" }
+    }
+    if !((try std.sys.Fs.exists(tpath)).ok() ?? false) {
+        fail .Unreachable { code: BACKUP_UNREACHABLE_CODE, key: "folderMissing", message: "backup: folder '$tpath' is not there now" }
+    }
+    let meta = match try std.sys.Fs.stat(tpath) {
+        .Ok(m) => m
+        .Err(_) => fail .Unreachable { code: BACKUP_UNREACHABLE_CODE, key: "folderMissing", message: "backup: folder '$tpath' cannot be read" }
+    }
+    if !(meta.kind is .Dir) {
+        fail .Invalid { code: BACKUP_INVALID_TARGET_CODE, key: "notAFolder", message: "backup: '$tpath' is not a folder" }
+    }
+    (snap, tpath)
+}
+
+/// Records a commit on the server's store (used to verify server-first flush without self-commits).
+pub fn backup_server_record_commit(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    if (try db.exec("UPDATE backup_config SET server_last_seq = server_last_seq + 1 WHERE id = 1;")) is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+    backup_service_snapshot(db)?.server_last_seq
+}
+
+/// Uploads any pending server store commits as `server-<device_id>` without incrementing
+/// `server_last_seq`, and persists the bookmark JSON under `<data_dir>/backup/<target>/`.
+pub fn backup_server_flush(
+    db: marrow.cyto_sqlite.Db,
+    now_ms: i64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let (snap, tpath) = bsrv_check_ready_target(db)?
+    if snap.device_id.is_empty() {
+        return snap.server_synced_head
+    }
+    let name = "server-${snap.device_id}"
+    let target_id = snap.target_id ?? "default"
+    if snap.server_last_seq > snap.server_synced_head || snap.server_status is .None {
+        let to_seq = snap.server_last_seq
+        let after_seq = snap.server_synced_head
+        let payload = std.bytes.of_str("{\"server\":\"$name\",\"after\":$after_seq,\"to\":$to_seq}")
+        let _ = match try fs_sync_put_batch(tpath, name.clone(), after_seq, to_seq, snap.device_id.clone(), payload.view_of(), false, .Some(now_ms), false) {
+            .Ok(r) => r
+            .Err(e) => fail .Io { message: "server backup upload failed: $e" }
+        }
+        // Persist synced head WITHOUT bumping server_last_seq.
+        let st = match try db.prepare("UPDATE backup_config SET server_synced_head = ?1, server_status = 'synced' WHERE id = 1;") {
+            .Ok(s) => s
+            .Err(e) => fail bsrv_sql_err(e)
+        }
+        let _ = try st.bind_i64(1, to_seq.to_i64())
+        let r = try st.step()
+        st.finalize()
+        if r is .Err(e) {
+            fail bsrv_sql_err(e)
+        }
+        backup_save_bookmark(db, target_id, name, to_seq, .None, .None, snap.data_dir, now_ms)?
+        return to_seq
+    }
+    snap.server_synced_head
+}
+
+pub fn backup_save_bookmark(
+    db: marrow.cyto_sqlite.Db,
+    target_id: str,
+    name: str,
+    synced_head: u64,
+    copy_id: Option<str>,
+    copy_at: Option<str>,
+    data_dir: str,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    let st = match try db.prepare("INSERT INTO backup_bookmarks (target_id, name, synced_head, copy_id, copy_at, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(target_id, name) DO UPDATE SET synced_head = excluded.synced_head, copy_id = COALESCE(excluded.copy_id, backup_bookmarks.copy_id), copy_at = COALESCE(excluded.copy_at, backup_bookmarks.copy_at), updated_at_ms = excluded.updated_at_ms;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, target_id)
+    let _ = try st.bind_text(2, name)
+    let _ = try st.bind_i64(3, synced_head.to_i64())
+    let _ = try st.bind_text(4, copy_id ?? "")
+    let _ = try st.bind_text(5, copy_at ?? "")
+    let _ = try st.bind_i64(6, now_ms)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+    if !data_dir.is_empty() {
+        let bm_dir = std.path.join(std.path.join(data_dir, "backup"), target_id)
+        let _ = try std.sys.Fs.make_dir_all(bm_dir)
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("syncedHead", synced_head)
+        }
+        let _ = try write_file_atomic(bm_dir, "$name.json", w.finish(), 0o600u32)
+        if copy_id is .Some(cid) {
+            if !cid.is_empty() {
+                let cw = std.json.Writer.new()
+                cw.object { mut w =>
+                    w.field_str("copy", cid)
+                    w.field_str("copyOf", name)
+                    w.field_str("at", copy_at ?? "")
+                }
+                let _ = try write_file_atomic(bm_dir, "$name.copy", cw.finish(), 0o600u32)
+            }
+        }
+    }
+}
+
+pub fn backup_load_bookmark_head(
+    db: marrow.cyto_sqlite.Db,
+    target_id: str,
+    name: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    let st = match try db.prepare("SELECT synced_head FROM backup_bookmarks WHERE target_id = ?1 AND name = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, target_id)
+    let _ = try st.bind_text(2, name)
+    let out = match try st.step() {
+        .Ok(.Row) => st.col_i64(0).to_u64()
+        _ => 0u64
+    }
+    st.finalize()
+    out
+}
+
+// ===========================================================================
+// SessionBackup streaming upload lifecycle (`begin`, `append`, `finish`, `abort`, `describe`)
+// ===========================================================================
+
+priv fn bsrv_check_slot_sequence(root: str, target_name: str, after: u64) -> Option<BackupBeginResult>
+    needs { std.sys.Fs }
+{
+    let listing = fs_sync_list_session(root, target_name, false)
+    for i in 0..listing.batches.len() {
+        let b = listing.batches[i]
+        if b.after == after {
+            return .Some(.Exists { to: b.to, device: b.device.clone() })
+        }
+    }
+    let head: u64 = 0u64
+    for i in 0..listing.batches.len() {
+        if listing.batches[i].to > head {
+            head = listing.batches[i].to
+        }
+    }
+    if after > head {
+        return .Some(.NotHead { head })
+    }
+    .None
+}
+
+priv fn bsrv_deactivate_old_uploads(db: marrow.cyto_sqlite.Db, session_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+{
+    let st = match try db.prepare("SELECT part_path FROM backup_uploads WHERE session_id = ?1 AND active = 1;") {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    let _ = try st.bind_text(1, session_id)
+    let paths: Vec<str> = []
+    loop {
+        match try st.step() {
+            .Ok(.Row) => {
+                let p = (try st.col_text(0)).ok() ?? ""
+                if !p.is_empty() { paths.push(p) }
+            }
+            _ => break
+        }
+    }
+    st.finalize()
+    for i in 0..paths.len() {
+        if (try std.sys.Fs.exists(paths[i])).ok() ?? false {
+            let _ = try std.sys.Fs.remove(paths[i])
+        }
+    }
+    let st2 = match try db.prepare("UPDATE backup_uploads SET active = 0 WHERE session_id = ?1 AND active = 1;") {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    let _ = try st2.bind_text(1, session_id)
+    let _ = try st2.step()
+    st2.finalize()
+}
+
+pub fn backup_session_begin(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    after: u64,
+    to: u64,
+    archive: bool,
+    copy_id: Option<str>,
+    now_ms: i64
+) -> BackupBeginResult
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    if bsrv_is_session_deleted(db, session_id) {
+        fail .SessionGone { code: BACKUP_SESSION_GONE_CODE, message: "the session is deleted" }
+    }
+    if copy_id is .Some(cid) {
+        if !backup_is_valid_copy_id(cid) {
+            fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: invalid copy id '$cid'" }
+        }
+    }
+    let (snap, tpath) = bsrv_check_ready_target(db)?
+    // Server store goes first: flush pending server commits before session's slot begins.
+    if snap.server_last_seq > snap.server_synced_head {
+        let _ = backup_server_flush(db, now_ms)?
+    }
+    let target_name = match copy_id {
+        .Some(cid) => "$session_id.$cid"
+        .None => session_id.clone()
+    }
+    if bsrv_check_slot_sequence(tpath, target_name, after) is .Some(early) {
+        return early
+    }
+    // Abandon any prior active upload for this session.
+    bsrv_deactivate_old_uploads(db, session_id)
+
+    let upload_seq_id = "$session_id-$now_ms-$after"
+    let batches_dir = std.path.join(std.path.join(tpath, target_name), "batches")
+    let _ = try std.sys.Fs.make_dir_all(batches_dir)
+    let part_path = std.path.join(batches_dir, "${bf_pad16(after)}.batch.part")
+    let st = match try db.prepare("INSERT OR REPLACE INTO backup_uploads (upload_id, session_id, target_name, copy_id, after_seq, to_seq, archive, target_root, part_path, bytes_written, active, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10);") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, upload_seq_id)
+    let _ = try st.bind_text(2, session_id)
+    let _ = try st.bind_text(3, target_name)
+    let _ = try st.bind_text(4, copy_id ?? "")
+    let _ = try st.bind_i64(5, after.to_i64())
+    let _ = try st.bind_i64(6, to.to_i64())
+    let _ = try st.bind_i64(7, if archive { 1i64 } else { 0i64 })
+    let _ = try st.bind_text(8, tpath)
+    let _ = try st.bind_text(9, part_path)
+    let _ = try st.bind_i64(10, now_ms)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+    // Truncate/create empty `.part` file.
+    if (try std.sys.Fs.write(part_path, [])) is .Err(e) {
+        fail .Io { message: "create part failed: $e" }
+    }
+    .Upload { upload_id: upload_seq_id }
+}
+
+priv struct ActiveUploadRow {
+    upload_id: str
+    session_id: str
+    target_name: str
+    after_seq: u64
+    to_seq: u64
+    archive: bool
+    target_root: str
+    part_path: str
+    active: bool
+}
+
+priv fn bsrv_load_upload(
+    db: marrow.cyto_sqlite.Db,
+    upload_id: str,
+    session_id: str
+) -> ActiveUploadRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { BackupServiceError }
+{
+    let st = match try db.prepare("SELECT upload_id, session_id, target_name, after_seq, to_seq, archive, target_root, part_path, active FROM backup_uploads WHERE upload_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, upload_id)
+    let found: Option<ActiveUploadRow> = match try st.step() {
+        .Ok(.Row) => {
+            .Some(ActiveUploadRow {
+                upload_id: (try st.col_text(0)).ok() ?? "",
+                session_id: (try st.col_text(1)).ok() ?? "",
+                target_name: (try st.col_text(2)).ok() ?? "",
+                after_seq: st.col_i64(3).to_u64(),
+                to_seq: st.col_i64(4).to_u64(),
+                archive: st.col_i64(5) != 0i64,
+                target_root: (try st.col_text(6)).ok() ?? "",
+                part_path: (try st.col_text(7)).ok() ?? "",
+                active: st.col_i64(8) != 0i64,
+            })
+        }
+        _ => .None
+    }
+    st.finalize()
+    let row = found ?? fail .Invalid { code: "invalid", key: "noUpload", message: "backup: unknown upload '$upload_id'" }
+    if row.session_id != session_id || !row.active {
+        fail .Invalid { code: "invalid", key: "wrongUpload", message: "backup: upload '$upload_id' is not live for session '$session_id'" }
+    }
+    row
+}
+
+priv fn bsrv_cleanup_upload_part(db: marrow.cyto_sqlite.Db, row: ActiveUploadRow) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+{
+    if (try std.sys.Fs.exists(row.part_path)).ok() ?? false {
+        let _ = try std.sys.Fs.remove(row.part_path)
+    }
+    let st = match try db.prepare("UPDATE backup_uploads SET active = 0 WHERE upload_id = ?1;") {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    let _ = try st.bind_text(1, row.upload_id)
+    let _ = try st.step()
+    st.finalize()
+}
+
+pub fn backup_session_append(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    upload_id: str,
+    bytes: [u8]
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    let row = bsrv_load_upload(db, upload_id, session_id)?
+    let snap = backup_service_snapshot(db)?
+    let lock = backup_policy_read_lock(snap.data_dir)
+    if lock.locked && (lock.enabled is .Some(false)) {
+        bsrv_cleanup_upload_part(db, row)
+        fail .Paused { code: BACKUP_PAUSED_CODE, key: "pausedOff", message: "backup: stream stopped by pi.json lock" }
+    }
+    if bytes.len() > BACKUP_CHUNK_BYTES {
+        fail .Invalid { code: "invalid", key: "chunkTooLarge", message: "backup: chunk exceeds CHUNK_BYTES" }
+    }
+    let existing = (try std.sys.Fs.read(row.part_path)).ok() ?? []
+    let combined: Vec<u8> = []
+    for i in 0..existing.len() { combined.push(existing[i]) }
+    for i in 0..bytes.len() { combined.push(bytes[i]) }
+    if (try std.sys.Fs.write(row.part_path, combined)) is .Err(e) {
+        fail .Io { message: "append part failed: $e" }
+    }
+    let st = match try db.prepare("UPDATE backup_uploads SET bytes_written = ?2 WHERE upload_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail bsrv_sql_err(e)
+    }
+    let _ = try st.bind_text(1, upload_id)
+    let _ = try st.bind_i64(2, combined.len().to_i64())
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) {
+        fail bsrv_sql_err(e)
+    }
+}
+
+pub fn backup_session_finish(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    upload_id: str,
+    now_ms: i64
+) -> PutBatchResult
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let row = bsrv_load_upload(db, upload_id, session_id)?
+    let snap = backup_service_snapshot(db)?
+    let lock = backup_policy_read_lock(snap.data_dir)
+    if lock.locked && (lock.enabled is .Some(false)) {
+        bsrv_cleanup_upload_part(db, row)
+        fail .Paused { code: BACKUP_PAUSED_CODE, key: "pausedOff", message: "backup: stream stopped by pi.json lock" }
+    }
+    let payload = match (try std.sys.Fs.read(row.part_path)).ok() {
+        .Some(b) => b
+        .None => fail .Io { message: "missing staged upload part" }
+    }
+    let res = match try fs_sync_put_batch(
+        row.target_root,
+        row.target_name.clone(),
+        row.after_seq,
+        row.to_seq,
+        snap.device_id.clone(),
+        payload.view_of(),
+        row.archive,
+        .Some(now_ms),
+        false
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            bsrv_cleanup_upload_part(db, row)
+            fail .Io { message: "publish slot failed: $e" }
+        }
+    }
+    // Also write `<target>/<name>/batches/<pad16>.batch` matching upstream layout.
+    let batches_dir = std.path.join(std.path.join(row.target_root, row.target_name), "batches")
+    let _ = try std.sys.Fs.make_dir_all(batches_dir)
+    let _ = try std.sys.Fs.write(std.path.join(batches_dir, "${bf_pad16(row.after_seq)}.batch"), payload)
+    bsrv_cleanup_upload_part(db, row)
+    res
+}
+
+pub fn backup_session_abort(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    upload_id: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { BackupServiceError }
+{
+    let row = bsrv_load_upload(db, upload_id, session_id)?
+    bsrv_cleanup_upload_part(db, row)
+}
+
+pub fn backup_session_describe(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    copy_id: str,
+    at_iso: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    if !backup_is_valid_copy_id(copy_id) {
+        fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: invalid copy id '$copy_id'" }
+    }
+    let (snap, tpath) = bsrv_check_ready_target(db)?
+    let copy_dir = std.path.join(tpath, "$session_id.$copy_id")
+    let _ = try std.sys.Fs.make_dir_all(copy_dir)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("copyOf", session_id)
+        w.field_str("reason", "diverged")
+        w.field_str("from", snap.device_id)
+        w.field_str("at", at_iso)
+    }
+    if (try write_file_atomic(copy_dir, "meta.json", w.finish(), 0o600u32)) is .Err(e) {
+        fail .Io { message: "write copy meta failed: $e" }
+    }
+}
+
+// ===========================================================================
+// PausedOutbox (`paused.json` tracking)
+// ===========================================================================
+
+pub fn backup_paused_file_record(data_dir: str, now_ms: i64) -> i64
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let bdir = std.path.join(data_dir, "backup")
+    let pfile = std.path.join(bdir, "paused.json")
+    if (try std.sys.Fs.read_text(pfile)).ok() is .Some(raw) {
+        if bsrv_opt_i64_field(raw, "since") is .Some(ts) {
+            return ts
+        }
+    }
+    let _ = try std.sys.Fs.make_dir_all(bdir)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_i64("since", now_ms)
+    }
+    if (try write_file_atomic(bdir, "paused.json", w.finish(), 0o600u32)) is .Err(e) {
+        fail .Io { message: "write paused.json failed: $e" }
+    }
+    now_ms
+}
+
+pub fn backup_paused_file_clear(data_dir: str) -> ()
+    needs { std.sys.Fs }
+{
+    let pfile = std.path.join(std.path.join(data_dir, "backup"), "paused.json")
+    if (try std.sys.Fs.exists(pfile)).ok() ?? false {
+        let _ = try std.sys.Fs.remove(pfile)
+    }
+}
+
+// ===========================================================================
+// Builtin plugin JSON dispatcher (`plugins_builtin.blood`)
+// ===========================================================================
+
+/// Dispatches `backup.*` methods for `plugins_builtin.blood`.
+pub fn backup_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    is_worker: bool,
+    can_manage: bool,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, std.sys.Random, RoamNetFfi, marrow.sys.PiSysFfi }
+    fails { BackupServiceError }
+{
+    backup_service_init_db(db)?
+    // Record/upload via real FS & SQLite bookmark.
+    if method == "backup.status" || method == "backup.list" {
+        backup_require_manage(can_manage)?
+        let snap = backup_service_snapshot(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("name", "Backup")
+            w.field_bool("grantedManage", can_manage)
+            w.field_bool("enabled", snap.enabled)
+            match snap.target_id {
+                .Some(tid) => w.field_str("targetId", tid)
+                .None => w.field_null("targetId")
+            }
+            match snap.target_path {
+                .Some(tp) => w.field_str("targetPath", tp)
+                .None => w.field_null("targetPath")
+            }
+            match snap.server_status {
+                .Some(ss) => w.field_str("serverStatus", ss)
+                .None => w.field_null("serverStatus")
+            }
+            w.field_u64("serverLastSeq", snap.server_last_seq)
+            w.field_u64("serverSyncedHead", snap.server_synced_head)
+            w.field_bool("outboxEnabled", backup_service_is_outbox_enabled(db)?)
+            w.field_str("principal", principal)
+            w.field_array("rows") { mut w =>
+                let tid = snap.target_id ?? ""
+                if !tid.is_empty() {
+                    if (try db.prepare("SELECT session_id, kind, reason, changed_at FROM backup_states WHERE target_id = ?1 ORDER BY changed_at ASC LIMIT 50;")) is .Ok(st) {
+                        let _ = try st.bind_text(1, tid)
+                        loop {
+                            match try st.step() {
+                                .Ok(.Row) => {
+                                    w.object { mut w =>
+                                        w.field_str("session", (try st.col_text(0)).ok() ?? "")
+                                        w.field_str("kind", (try st.col_text(1)).ok() ?? "")
+                                        w.field_str("reason", (try st.col_text(2)).ok() ?? "")
+                                        w.field_i64("changedAt", st.col_i64(3))
+                                    }
+                                }
+                                _ => break
+                            }
+                        }
+                        st.finalize()
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "backup.set_enabled" {
+        let en = bsrv_opt_bool_field(args_json, "enabled")
+            ?? fail .Invalid { code: "invalid", key: "missingEnabled", message: "backup: missing 'enabled'" }
+        backup_service_set_enabled(db, en, can_manage)?
+        return "{\"ok\":true,\"enabled\":$en}"
+    }
+    if method == "backup.set_target" {
+        let tid = bsrv_opt_str_field(args_json, "targetId") ?? "t1"
+        let path = bsrv_opt_str_field(args_json, "path")
+            ?? fail .Invalid { code: "invalid", key: "missingPath", message: "backup: missing 'path'" }
+        backup_service_set_folder_target(db, tid, path, can_manage)?
+        return "{\"ok\":true,\"targetId\":\"$tid\"}"
+    }
+    if method == "backup.remove" {
+        backup_refuse_remove()?
+        return "{\"ok\":false}"
+    }
+    if method == "backup.session_info" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let snap = backup_service_snapshot(db)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("enabled", snap.enabled)
+            match snap.target_id {
+                .Some(tid) => w.field_str("target", tid)
+                .None => w.field_null("target")
+            }
+            w.field_str("device", snap.device_id)
+        }
+        return w.finish()
+    }
+    if method == "backup.begin" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        let after = bsrv_opt_u64_field(args_json, "after") ?? 0u64
+        let to = bsrv_opt_u64_field(args_json, "to") ?? after
+        let archive = bsrv_opt_bool_field(args_json, "archive") ?? false
+        let copy_id = bsrv_opt_str_field(args_json, "copy")
+        let res = backup_session_begin(db, sid, after, to, archive, copy_id, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match res {
+                .Upload { upload_id } => {
+                    w.field_str("kind", "upload")
+                    w.field_str("upload", upload_id)
+                }
+                .Exists { to: ex_to, device } => {
+                    w.field_str("kind", "result")
+                    w.field_str("type", "exists")
+                    w.field_u64("to", ex_to)
+                    w.field_str("device", device)
+                }
+                .NotHead { head } => {
+                    w.field_str("kind", "result")
+                    w.field_str("type", "not_head")
+                    w.field_u64("head", head)
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "backup.append" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        let uid = bsrv_opt_str_field(args_json, "upload")
+            ?? fail .Invalid { code: "invalid", key: "missingUpload", message: "backup: missing 'upload'" }
+        let data = bsrv_opt_str_field(args_json, "data") ?? ""
+        let b = std.bytes.of_str(data)
+        backup_session_append(db, sid, uid, b.view_of())?
+        return "{\"ok\":true}"
+    }
+    if method == "backup.finish" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        let uid = bsrv_opt_str_field(args_json, "upload")
+            ?? fail .Invalid { code: "invalid", key: "missingUpload", message: "backup: missing 'upload'" }
+        let res = backup_session_finish(db, sid, uid, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match res {
+                .Created => w.field_str("type", "created")
+                .Exists { to: ex_to, device } => {
+                    w.field_str("type", "exists")
+                    w.field_u64("to", ex_to)
+                    w.field_str("device", device)
+                }
+                .NotHead { head } => {
+                    w.field_str("type", "not_head")
+                    w.field_u64("head", head)
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "backup.abort" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        let uid = bsrv_opt_str_field(args_json, "upload")
+            ?? fail .Invalid { code: "invalid", key: "missingUpload", message: "backup: missing 'upload'" }
+        backup_session_abort(db, sid, uid)?
+        return "{\"ok\":true}"
+    }
+    if method == "backup.describe" {
+        if !is_worker {
+            fail .Forbidden { code: "forbidden", key: "workerOnly", message: "backup: SessionBackup is for session workers only" }
+        }
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        let cid = bsrv_opt_str_field(args_json, "copy")
+            ?? fail .Invalid { code: "invalid", key: "missingCopy", message: "backup: missing 'copy'" }
+        let at_iso = bsrv_opt_str_field(args_json, "at") ?? ""
+        backup_session_describe(db, sid, cid, at_iso)?
+        return "{\"ok\":true}"
+    }
+    if method == "backup.server_flush" {
+        backup_require_manage(can_manage)?
+        let head = backup_server_flush(db, now_ms)?
+        return "{\"ok\":true,\"syncedHead\":$head}"
+    }
+    if method == "backup.set_data_dir" {
+        backup_require_manage(can_manage)?
+        let dd = bsrv_opt_str_field(args_json, "dataDir")
+            ?? fail .Invalid { code: "invalid", key: "missingDataDir", message: "backup: missing 'dataDir'" }
+        let dev = backup_service_set_data_dir(db, dd)?
+        return "{\"ok\":true,\"device\":\"$dev\"}"
+    }
+    if method == "backup.delete_session" {
+        backup_require_manage(can_manage)?
+        let sid = bsrv_opt_str_field(args_json, "sessionId")
+            ?? fail .Invalid { code: "invalid", key: "missingSession", message: "backup: missing 'sessionId'" }
+        backup_service_mark_session_deleted(db, sid)?
+        return "{\"ok\":true}"
+    }
+    if method == "backup.record_commit" {
+        backup_require_manage(can_manage)?
+        let seq = backup_server_record_commit(db)?
+        return "{\"ok\":true,\"seq\":$seq}"
+    }
+    if method == "backup.bookmark" {
+        backup_require_manage(can_manage)?
+        let tid = bsrv_opt_str_field(args_json, "targetId") ?? "t1"
+        let name = bsrv_opt_str_field(args_json, "name")
+            ?? fail .Invalid { code: "invalid", key: "missingName", message: "backup: missing 'name'" }
+        let head = backup_load_bookmark_head(db, tid, name)?
+        return "{\"ok\":true,\"syncedHead\":$head}"
+    }
+    if method == "backup.pause_record" {
+        backup_require_manage(can_manage)?
+        let snap = backup_service_snapshot(db)?
+        let since = backup_paused_file_record(snap.data_dir, now_ms)?
+        return "{\"ok\":true,\"since\":$since}"
+    }
+    if method == "backup.pause_clear" {
+        backup_require_manage(can_manage)?
+        let snap = backup_service_snapshot(db)?
+        backup_paused_file_clear(snap.data_dir)
+        return "{\"ok\":true}"
+    }
+    fail .Invalid { code: "invalid", key: "unknownMethod", message: "backup: unknown method '$method'" }
+}

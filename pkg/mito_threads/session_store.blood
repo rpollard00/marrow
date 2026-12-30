@@ -2899,18 +2899,15 @@ pub fn SessionStore.append_raw_entry(
     append_conv_entry(s, session_id, conv_key, kind, "", role, text_content, stop_reason, author, timestamp_ms)?
 }
 
-pub fn SessionStore.control_answer(
+priv fn control_answer_snapshot(
     s: SessionStore,
     session_id: str,
-    caller: SessionPrincipal,
-    conversation: Option<str>,
-    entries_limit: u64 = 1u64
+    key: str,
+    entries_limit: u64
 ) -> ControlAnswerResult
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    admit_session_control(caller)?
-    let key = resolve_control_key(s, session_id, conversation)?
     if !conv_exists(s, session_id, key)? {
         fail .InvalidInput { detail: "sessions: no conversation $key here" }
     }
@@ -2918,7 +2915,10 @@ pub fn SessionStore.control_answer(
     defer marrow.cyto_sqlite.Stmt.finalize(move st_end)
     s_bt(st_end, 1, session_id)?
     s_bt(st_end, 2, key)?
-    if s_step(st_end)? is .Row && st_end.col_i64(0) != 0 {
+    let .Row = s_step(st_end)? else {
+        fail .InvalidInput { detail: "sessions: no conversation $key here" }
+    }
+    if st_end.col_i64(0) != 0 {
         fail .AccessDenied { detail: "sessions: this session's work ended" }
     }
     let run_active = st_end.col_i64(1) != 0
@@ -3026,6 +3026,27 @@ pub fn SessionStore.control_answer(
         oldest_first.push(answers[rev].clone())
     }
     ControlAnswerResult { state, answers: oldest_first }
+}
+
+pub fn SessionStore.control_answer(
+    s: SessionStore,
+    session_id: str,
+    caller: SessionPrincipal,
+    conversation: Option<str>,
+    entries_limit: u64 = 1u64
+) -> ControlAnswerResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    admit_session_control(caller)?
+    let key = resolve_control_key(s, session_id, conversation)?
+    // Read conversation run state and entries inside one WAL snapshot so a run finishing
+    // concurrently cannot yield `{ state: "working", words: ["done"] }`.
+    s_exec(s, "BEGIN;")?
+    errdefer marrow.cyto_sqlite.Db.rollback(s.db)
+    let snap = control_answer_snapshot(s, session_id, key, entries_limit)?
+    s_exec(s, "COMMIT;")?
+    snap
 }
 
 pub fn SessionStore.control_stop(
@@ -4415,6 +4436,32 @@ pub fn SessionStore.defaults_convert_policy_location(
     }
 }
 
+priv fn list_gone_sessions(
+    s: SessionStore,
+    stored_sessions: Result<Vec<str>, str>
+) -> (Vec<str>, Vec<str>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let gone: Vec<str> = []
+    let reports: Vec<str> = []
+    let list = match stored_sessions {
+        .Ok(items) => items
+        .Err(err_msg) => {
+            reports.push("sweep could not list stored sessions: $err_msg")
+            return (gone, reports)
+        }
+    }
+    for i in 0..list.len() {
+        let sid = list[i]
+        if s.get_agent_by_session(sid)?.is_some() {
+            continue
+        }
+        gone.push(sid.clone())
+    }
+    (gone, reports)
+}
+
 /// Sweeps stored runner sessions that have no `rs_agents` row (`sweep.ts`).
 /// Continues past individual removal errors and records every report line.
 /// When `stored_sessions` is `.Err(msg)` (listing failed), reports the failure and deletes nothing.
@@ -4428,19 +4475,9 @@ pub fn SessionStore.sweep_gone_sessions(
 {
     let removed: Vec<str> = []
     let failed: Vec<str> = []
-    let reports: Vec<str> = []
-    let list = match stored_sessions {
-        .Ok(items) => items
-        .Err(err_msg) => {
-            reports.push("sweep could not list stored sessions: $err_msg")
-            return (removed, failed, reports)
-        }
-    }
-    for i in 0..list.len() {
-        let sid = list[i]
-        if s.get_agent_by_session(sid)?.is_some() {
-            continue
-        }
+    let (gone, reports) = list_gone_sessions(s, stored_sessions)?
+    for i in 0..gone.len() {
+        let sid = gone[i]
         if remove_fn(sid) {
             removed.push(sid.clone())
             reports.push("deleted the workers' data of a session gone: $sid")
@@ -4450,6 +4487,161 @@ pub fn SessionStore.sweep_gone_sessions(
         }
     }
     (removed, failed, reports)
+}
+
+pub const START_PASS_MAX_CONCURRENT: u64 = 4u64
+
+@derive(Eq, Show)
+pub struct StartPassResult {
+    pub removed: Vec<str>
+    pub failed_removes: Vec<str>
+    pub reports: Vec<str>
+    pub started: Vec<str>
+    pub failed_starts: Vec<str>
+}
+
+/// Lists live (non-removed, non-archived-effective) sessions that need starting in a start pass:
+/// `busy > 0` OR `wake_at IS NOT NULL` OR `active != 0`. Deduplicated and sorted by `session_id`.
+pub fn SessionStore.list_sessions_to_start(s: SessionStore) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st = s_prep(s, "SELECT DISTINCT a.session_id FROM rs_agents a JOIN rs_workspaces w ON w.id = a.session_id WHERE w.removed = 0 AND (a.busy > 0 OR a.wake_at IS NOT NULL OR a.active != 0) ORDER BY a.session_id ASC;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    let out: Vec<str> = []
+    loop {
+        match s_step(st)? {
+            .Row => {
+                let sid = col_text_req(st, 0)?
+                if s.is_workspace_archived_effective(sid)? {
+                    continue
+                }
+                out.push(sid)
+            }
+            .Done => break
+        }
+    }
+    out
+}
+
+priv struct StartPassState {
+    pub queue: Vec<str>
+    pub next_idx: u64
+    pub started: Vec<str>
+    pub failed_starts: Vec<str>
+}
+
+priv fn start_pass_worker<C>(
+    shared_state: std.sync.Shared<std.sync.Mutex<StartPassState>>,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool
+) -> () {
+    loop {
+        let next_sid: Option<str> = shared_state.with_mutex { mut st =>
+            if st.next_idx >= st.queue.len() {
+                .None
+            } else {
+                let sid = st.queue[st.next_idx].clone()
+                st.next_idx += 1u64
+                .Some(sid)
+            }
+        }
+        let .Some(sid) = next_sid else { break }
+        let ok = start_fn(sid.clone(), ctx)
+        shared_state.with_mutex { mut st =>
+            if ok {
+                st.started.push(sid)
+            } else {
+                st.failed_starts.push(sid)
+            }
+        }
+    }
+}
+
+/// Runs a Roam start pass (`start-pass.ts`):
+/// 1. Sweeps stored sessions with no `rs_agents` row via `remove_fn` (leaving live sessions untouched).
+/// 2. Queries `list_sessions_to_start()` (busy, wake set, or active task; skips archived and idle; deduplicated).
+/// 3. Starts eligible sessions across at most `max_concurrent` (default `START_PASS_MAX_CONCURRENT = 4`)
+///    concurrent `fork` workers.
+pub fn SessionStore.run_start_pass_with<C>(
+    s: SessionStore,
+    stored_sessions: Result<Vec<str>, str>,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    remove_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    max_concurrent: u64 = START_PASS_MAX_CONCURRENT
+) -> StartPassResult
+    needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks }
+    fails { ThreadError }
+{
+    let removed: Vec<str> = []
+    let failed_removes: Vec<str> = []
+    let (gone, reports) = list_gone_sessions(s, stored_sessions)?
+    for i in 0..gone.len() {
+        let sid = gone[i]
+        if remove_fn(sid.clone(), ctx) {
+            removed.push(sid.clone())
+            reports.push("deleted the workers' data of a session gone: $sid")
+        } else {
+            failed_removes.push(sid.clone())
+            reports.push("session $sid, gone, is still there")
+        }
+    }
+
+    let to_start = s.list_sessions_to_start()?
+    if to_start.is_empty() {
+        return StartPassResult { removed, failed_removes, reports, started: [], failed_starts: [] }
+    }
+
+    let cap = if max_concurrent == 0u64 {
+        1u64
+    } else if max_concurrent > START_PASS_MAX_CONCURRENT {
+        START_PASS_MAX_CONCURRENT
+    } else {
+        max_concurrent
+    }
+    let worker_count = if to_start.len() < cap { to_start.len() } else { cap }
+
+    let shared_state = std.sync.Shared.new_mutex<StartPassState>(StartPassState {
+        queue: to_start,
+        next_idx: 0u64,
+        started: [],
+        failed_starts: [],
+    })
+    scope {
+        if worker_count == 1u64 {
+            let t0 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let _ = std.tasks.Task.join(move t0)
+        } else if worker_count == 2u64 {
+            let t0 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t1 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+        } else if worker_count == 3u64 {
+            let t0 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t1 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t2 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+        } else {
+            let t0 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t1 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t2 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let t3 = fork { start_pass_worker(shared_state, ctx, start_fn) }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+        }
+    }
+    let (started, failed_starts) = shared_state.with_mutex { st =>
+        (st.started.clone(), st.failed_starts.clone())
+    }
+    std.sync.Shared.release_mutex(move shared_state)
+    started.sort()
+    failed_starts.sort()
+    StartPassResult { removed, failed_removes, reports, started, failed_starts }
 }
 
 /// Runs `EXPLAIN QUERY PLAN` on a SQL statement against the real SQLite store (`plans.test.ts`).

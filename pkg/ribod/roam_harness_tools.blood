@@ -1,0 +1,637 @@
+/// Native Blood SQLite WAL service for `apps/roam/plugins/harness/`
+/// (`archive-tool.ts`, `codemode-choice.ts`, `codemode-tools.ts`).
+///
+/// Composes `marrow.ribo_things.arch_*` (`arch_archive_workspace`, `arch_restore_workspace`,
+/// `arch_query_archived_list`) with agent role/Move/self-session/ancestor enforcement, and
+/// persists `pi.harness.codemode` switches and output budgets in SQLite WAL.
+/// Wired into `plugins_builtin.blood` as the built-in `"harness"` plugin (`harness.*`).
+namespace marrow.ribod
+
+pub const HARNESS_DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000u64
+pub const HARNESS_ARCHIVE_PAGE_SIZE: u64 = 50u64
+
+@derive(Eq, Show)
+pub enum HarnessToolError {
+    Invalid { message: str }
+    Forbidden { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct HarnessArchiveResult {
+    pub archived: bool
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct HarnessRestoreResult {
+    pub restored: bool
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct HarnessArchivedPage {
+    pub rows: Vec<marrow.ribo_things.ArchiveRow>
+    pub next: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct HarnessCodemodeRecord {
+    pub thing_id: str
+    pub workspace_id: str
+    pub enabled: bool
+    pub max_output_tokens: u64
+    pub disabled: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct HarnessCodemodeChoice {
+    pub enabled: bool
+    pub max_output_tokens: u64
+    pub managing: Vec<str>
+}
+
+priv fn ht_sql_err(e: marrow.cyto_sqlite.SqlError) -> HarnessToolError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn ht_things_err(e: marrow.ribo_things.ThingsError) -> HarnessToolError {
+    .Db { message: "$e" }
+}
+
+priv fn ht_no_role_msg(workspace_id: str) -> str {
+    "$workspace_id is no place you have a role in (pi__things__workspace__workspaces lists them; pi__things__workspace__ask_elevation asks for Admin for your session or a place above it)"
+}
+
+priv fn ht_ws_meta(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Option<(str, str, str, i64)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let st = match try db.prepare("SELECT parent_id, name, path_text, archived_at FROM roam_arch_workspaces WHERE workspace_id = ?1 AND cut_by = '';") {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let _ = try st.bind_text(1, workspace_id)
+    let out: Option<(str, str, str, i64)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+                st.col_i64(3),
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+priv fn ht_direct_role_for_agent(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    session_id: str
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let party_key = "agent/$session_id"
+    let cur = workspace_id.clone()
+    while !cur.is_empty() {
+        let st = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = ?1 AND party_key = ?2 AND archived_at = 0 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let _ = try st.bind_text(1, cur)
+        let _ = try st.bind_text(2, party_key)
+        let role_opt: Option<str> = match try st.step() {
+            .Ok(.Row) => (try st.col_text(0)).ok()
+            _ => .None
+        }
+        st.finalize()
+        if role_opt is .Some(r) {
+            if !r.is_empty() {
+                return .Some(r)
+            }
+        }
+        match ht_ws_meta(db, cur) {
+            .Some((parent, _, _, _)) => {
+                if parent == cur { break }
+                cur = parent
+            }
+            .None => break
+        }
+    }
+    .None
+}
+
+priv fn ht_role_has_move(role: str) -> bool {
+    role == "editor" || role == "admin" || role == "owner"
+}
+
+priv fn ht_is_ancestor_of(db: marrow.cyto_sqlite.Db, maybe_anc: str, desc: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let cur = desc.clone()
+    while !cur.is_empty() {
+        if cur == maybe_anc {
+            return true
+        }
+        match ht_ws_meta(db, cur) {
+            .Some((parent, _, _, _)) => {
+                if parent == cur { break }
+                cur = parent
+            }
+            .None => break
+        }
+    }
+    false
+}
+
+/// Archives `workspace_id` on behalf of `session_id`'s agents via `marrow.ribo_things.arch_archive_workspace`.
+pub fn harness_archive_place(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    workspace_id: str,
+    now_ms: i64
+) -> HarnessArchiveResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    if workspace_id == session_id {
+        fail .Forbidden { message: "you can't archive your own session here: pi__sessions__session__archive archives it once your run ends" }
+    }
+    if ht_is_ancestor_of(db, workspace_id, session_id) {
+        fail .Forbidden { message: "you can't archive your own session or a place above it" }
+    }
+    let (parent_id, ws_name, _, _) = match ht_ws_meta(db, workspace_id) {
+        .Some(m) => m
+        .None => fail .Forbidden { message: ht_no_role_msg(workspace_id) }
+    }
+    let parent_role = ht_direct_role_for_agent(db, parent_id, session_id)
+    let self_role = ht_direct_role_for_agent(db, workspace_id, session_id)
+    if parent_role is .None && self_role is .None {
+        fail .Forbidden { message: ht_no_role_msg(workspace_id) }
+    }
+    match parent_role {
+        .Some(r) if ht_role_has_move(r) => ()
+        _ => fail .Forbidden { message: "you may not archive $workspace_id: your role where it lives gives no Move" }
+    }
+    let _ = match try marrow.ribo_things.arch_archive_workspace(db, parent_id, workspace_id, now_ms) {
+        .Ok(stamp) => stamp
+        .Err(e) => fail ht_things_err(e)
+    }
+    HarnessArchiveResult { archived: true, name: ws_name }
+}
+
+/// Restores `workspace_id` by its id alone via `marrow.ribo_things.arch_restore_workspace`.
+pub fn harness_restore_place(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    workspace_id: str
+) -> HarnessRestoreResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    let uniform_none = "$workspace_id is no archived workspace you can restore"
+    let (parent_id, ws_name, _, arch_at) = match ht_ws_meta(db, workspace_id) {
+        .Some(m) => m
+        .None => fail .Invalid { message: uniform_none }
+    }
+    if arch_at == 0i64 {
+        fail .Invalid { message: uniform_none }
+    }
+    // Parent must be live (an archived workspace inside an archived parent cannot be restored directly).
+    match ht_ws_meta(db, parent_id) {
+        .Some((_, _, _, p_arch)) if p_arch == 0i64 => ()
+        _ => fail .Invalid { message: uniform_none }
+    }
+    let parent_role = ht_direct_role_for_agent(db, parent_id, session_id)
+    let self_role = ht_direct_role_for_agent(db, workspace_id, session_id)
+    if parent_role is .None && self_role is .None {
+        fail .Invalid { message: uniform_none }
+    }
+    match parent_role {
+        .Some(r) if ht_role_has_move(r) => ()
+        _ => fail .Forbidden { message: "you may not restore $workspace_id: your role where it lives gives no Move" }
+    }
+    let _ = match try marrow.ribo_things.arch_restore_workspace(db, parent_id, workspace_id) {
+        .Ok(stats) => stats
+        .Err(e) => fail ht_things_err(e)
+    }
+    HarnessRestoreResult { restored: true, name: ws_name }
+}
+
+/// Lists archived places below `root_ws` (newest first, page size 50), refusing inert ancestors or no-role places.
+pub fn harness_list_archived(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    root_ws: str,
+    now_ms: i64,
+    after: u64
+) -> HarnessArchivedPage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    if ht_direct_role_for_agent(db, root_ws, session_id) is .None {
+        fail .Forbidden { message: ht_no_role_msg(root_ws) }
+    }
+    let caller = marrow.ribo_things.WorldCaller.Agent { session_id: session_id.clone() }
+    let res = match try marrow.ribo_things.arch_query_archived_list(db, root_ws, caller, now_ms, HARNESS_ARCHIVE_PAGE_SIZE, after) {
+        .Ok(r) => r
+        .Err(e) => fail ht_things_err(e)
+    }
+    let next_opt: Option<u64> = if res.more_after {
+        .Some(after + res.rows.len())
+    } else {
+        .None
+    }
+    HarnessArchivedPage { rows: res.rows, next: next_opt }
+}
+
+// ===========================================================================
+// Codemode thing switches & budget (`pi.harness.codemode`)
+// ===========================================================================
+
+pub fn harness_codemode_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS pi_harness_codemode (
+            thing_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            max_output_tokens INTEGER NOT NULL DEFAULT 10000,
+            disabled_csv TEXT NOT NULL DEFAULT '',
+            is_pi_seed INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO pi_harness_codemode (thing_id, workspace_id, enabled, max_output_tokens, disabled_csv, is_pi_seed)
+            VALUES ('pi.harness.codemode.seed', 'pi', 1, 10000, '', 1);
+    "
+    if (try db.exec(ddl)) is .Err(e) {
+        fail ht_sql_err(e)
+    }
+}
+
+priv fn ht_split_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if csv.trim().is_empty() { return out }
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn ht_join_csv(items: Vec<str>) -> str {
+    let clean: Vec<str> = []
+    for i in 0..items.len() {
+        let s = items[i].trim()
+        if !s.is_empty() && !clean.contains(s) { clean.push(s) }
+    }
+    clean.sort()
+    std.text.join(clean, ",")
+}
+
+pub fn harness_codemode_make(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    workspace_id: str,
+    enabled: bool,
+    max_output_tokens: u64,
+    disabled: [str]
+) -> HarnessCodemodeRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    harness_codemode_init_db(db)?
+    let dvec: Vec<str> = []
+    for i in 0..disabled.len() { dvec.push(disabled[i].clone()) }
+    let csv = ht_join_csv(dvec)
+    let st = match try db.prepare("INSERT INTO pi_harness_codemode (thing_id, workspace_id, enabled, max_output_tokens, disabled_csv, is_pi_seed) VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(thing_id) DO UPDATE SET workspace_id = excluded.workspace_id, enabled = excluded.enabled, max_output_tokens = excluded.max_output_tokens, disabled_csv = excluded.disabled_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail ht_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let _ = try st.bind_text(2, workspace_id)
+    let _ = try st.bind_i64(3, if enabled { 1i64 } else { 0i64 })
+    let _ = try st.bind_i64(4, max_output_tokens.to_i64())
+    let _ = try st.bind_text(5, csv)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) { fail ht_sql_err(e) }
+    HarnessCodemodeRecord {
+        thing_id: thing_id.clone(),
+        workspace_id: workspace_id.clone(),
+        enabled,
+        max_output_tokens,
+        disabled: ht_split_csv(csv),
+    }
+}
+
+pub fn harness_codemode_get(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<HarnessCodemodeRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    harness_codemode_init_db(db)?
+    let st = match try db.prepare("SELECT thing_id, workspace_id, enabled, max_output_tokens, disabled_csv FROM pi_harness_codemode WHERE thing_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail ht_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let out: Option<HarnessCodemodeRecord> = match try st.step() {
+        .Ok(.Row) => {
+            .Some(HarnessCodemodeRecord {
+                thing_id: (try st.col_text(0)).ok() ?? "",
+                workspace_id: (try st.col_text(1)).ok() ?? "",
+                enabled: st.col_i64(2) != 0i64,
+                max_output_tokens: st.col_i64(3).to_u64(),
+                disabled: ht_split_csv((try st.col_text(4)).ok() ?? ""),
+            })
+        }
+        _ => .None
+    }
+    st.finalize()
+    out
+}
+
+pub fn harness_codemode_switch_tool(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    tool: str,
+    on: bool
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    let cur = harness_codemode_get(db, thing_id)?
+        ?? fail .Invalid { message: "harness: unknown codemode thing '$thing_id'" }
+    let next: Vec<str> = []
+    for i in 0..cur.disabled.len() {
+        if cur.disabled[i] != tool { next.push(cur.disabled[i].clone()) }
+    }
+    if !on { next.push(tool.clone()) }
+    let csv = ht_join_csv(next)
+    let st = match try db.prepare("UPDATE pi_harness_codemode SET disabled_csv = ?2 WHERE thing_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail ht_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let _ = try st.bind_text(2, csv)
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) { fail ht_sql_err(e) }
+    ht_split_csv(csv)
+}
+
+pub fn harness_codemode_configure(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    max_output_tokens: u64
+) -> HarnessCodemodeRecord
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    let cur = harness_codemode_get(db, thing_id)?
+        ?? fail .Invalid { message: "harness: unknown codemode thing '$thing_id'" }
+    let st = match try db.prepare("UPDATE pi_harness_codemode SET max_output_tokens = ?2 WHERE thing_id = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail ht_sql_err(e)
+    }
+    let _ = try st.bind_text(1, thing_id)
+    let _ = try st.bind_i64(2, max_output_tokens.to_i64())
+    let r = try st.step()
+    st.finalize()
+    if r is .Err(e) { fail ht_sql_err(e) }
+    HarnessCodemodeRecord {
+        thing_id: cur.thing_id,
+        workspace_id: cur.workspace_id,
+        enabled: cur.enabled,
+        max_output_tokens,
+        disabled: cur.disabled,
+    }
+}
+
+pub fn harness_codemode_effective(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str
+) -> HarnessCodemodeChoice
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    harness_codemode_init_db(db)?
+    let st = match try db.prepare("SELECT enabled, max_output_tokens, disabled_csv FROM pi_harness_codemode WHERE workspace_id = ?1 AND is_pi_seed = 0 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail ht_sql_err(e)
+    }
+    let _ = try st.bind_text(1, workspace_id)
+    let found: Option<(bool, u64, str)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                st.col_i64(0) != 0i64,
+                st.col_i64(1).to_u64(),
+                (try st.col_text(2)).ok() ?? "",
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    let (en, mot, csv) = match found {
+        .Some(triple) => triple
+        .None => {
+            let st2 = match try db.prepare("SELECT enabled, max_output_tokens, disabled_csv FROM pi_harness_codemode WHERE is_pi_seed = 1 LIMIT 1;") {
+                .Ok(s) => s
+                .Err(e) => fail ht_sql_err(e)
+            }
+            let s_triple = match try st2.step() {
+                .Ok(.Row) => (
+                    st2.col_i64(0) != 0i64,
+                    st2.col_i64(1).to_u64(),
+                    (try st2.col_text(2)).ok() ?? "",
+                )
+                _ => (true, HARNESS_DEFAULT_MAX_OUTPUT_TOKENS, "")
+            }
+            st2.finalize()
+            s_triple
+        }
+    }
+    let disabled = ht_split_csv(csv)
+    let managing: Vec<str> = []
+    if !disabled.contains("manage") {
+        managing.push("pi__harness__codemode__config")
+        managing.push("pi__harness__codemode__configure")
+        managing.push("pi__harness__codemode__make")
+        managing.push("pi__harness__codemode__switch")
+    }
+    HarnessCodemodeChoice { enabled: en, max_output_tokens: mot, managing }
+}
+
+priv fn ht_json_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn ht_json_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn ht_json_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+/// Dispatches `harness.*` methods for `plugins_builtin.blood`.
+pub fn harness_tools_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { HarnessToolError }
+{
+    if method == "harness.archive" {
+        let ws = ht_json_str(args_json, "workspace")
+            ?? fail .Invalid { message: "harness: missing 'workspace'" }
+        let sid = ht_json_str(args_json, "sessionId") ?? principal.clone()
+        let res = harness_archive_place(db, sid, ws, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("archived", res.archived)
+            w.field_str("name", res.name)
+        }
+        return w.finish()
+    }
+    if method == "harness.restore" {
+        let ws = ht_json_str(args_json, "workspace")
+            ?? fail .Invalid { message: "harness: missing 'workspace'" }
+        let sid = ht_json_str(args_json, "sessionId") ?? principal.clone()
+        let res = harness_restore_place(db, sid, ws)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("restored", res.restored)
+            w.field_str("name", res.name)
+        }
+        return w.finish()
+    }
+    if method == "harness.archived" {
+        let ws = ht_json_str(args_json, "workspace")
+            ?? fail .Invalid { message: "harness: missing 'workspace'" }
+        let sid = ht_json_str(args_json, "sessionId") ?? principal.clone()
+        let after = ht_json_u64(args_json, "after") ?? 0u64
+        let pg = harness_list_archived(db, sid, ws, now_ms, after)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("rows") { mut w =>
+                for i in 0..pg.rows.len() {
+                    let r = pg.rows[i]
+                    w.object { mut w =>
+                        w.field_str("workspace", r.workspace_id)
+                        w.field_str("parent", r.parent_id)
+                        w.field_str("kind", r.kind_name)
+                        w.field_str("name", r.name)
+                    }
+                }
+            }
+            if pg.next is .Some(n) {
+                w.field_u64("next", n)
+            }
+        }
+        return w.finish()
+    }
+    if method == "harness.codemode_config" {
+        let ws = ht_json_str(args_json, "workspaceId") ?? "pi"
+        let tid = ht_json_str(args_json, "thingId")
+        let eff = harness_codemode_effective(db, ws)?
+        if eff.managing.is_empty() {
+            fail .Forbidden { message: "harness: codemode manage is turned off" }
+        }
+        let rec = match tid {
+            .Some(id) => harness_codemode_get(db, id)?
+            .None => harness_codemode_get(db, "pi.harness.codemode.seed")?
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match rec {
+                .Some(r) => {
+                    w.field_bool("enabled", r.enabled)
+                    w.field_u64("maxOutputTokens", r.max_output_tokens)
+                    w.field_array("disabled") { mut w =>
+                        for i in 0..r.disabled.len() { w.str(r.disabled[i]) }
+                    }
+                }
+                .None => {
+                    w.field_bool("enabled", eff.enabled)
+                    w.field_u64("maxOutputTokens", eff.max_output_tokens)
+                    w.field_array("disabled") { mut w =>
+                        for _ in 0..0u64 { w.str("") }
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "harness.codemode_switch" {
+        let tid = ht_json_str(args_json, "thingId")
+            ?? fail .Invalid { message: "harness: missing 'thingId'" }
+        let tool = ht_json_str(args_json, "tool")
+            ?? fail .Invalid { message: "harness: missing 'tool'" }
+        let on = ht_json_bool(args_json, "on")
+            ?? fail .Invalid { message: "harness: missing 'on'" }
+        let disabled = harness_codemode_switch_tool(db, tid, tool, on)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("disabled") { mut w =>
+                for i in 0..disabled.len() { w.str(disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "harness.codemode_configure" {
+        let tid = ht_json_str(args_json, "thingId")
+            ?? fail .Invalid { message: "harness: missing 'thingId'" }
+        let mot = ht_json_u64(args_json, "maxOutputTokens")
+            ?? fail .Invalid { message: "harness: missing 'maxOutputTokens'" }
+        let rec = harness_codemode_configure(db, tid, mot)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("maxOutputTokens", rec.max_output_tokens)
+            w.field_bool("enabled", rec.enabled)
+        }
+        return w.finish()
+    }
+    if method == "harness.codemode_make" {
+        let tid = ht_json_str(args_json, "thingId")
+            ?? fail .Invalid { message: "harness: missing 'thingId'" }
+        let ws = ht_json_str(args_json, "workspaceId") ?? "pi"
+        let en = ht_json_bool(args_json, "enabled") ?? true
+        let mot = ht_json_u64(args_json, "maxOutputTokens") ?? HARNESS_DEFAULT_MAX_OUTPUT_TOKENS
+        let manage_off = ht_json_bool(args_json, "manageOff") ?? false
+        let disabled: Vec<str> = if manage_off { ["manage"] } else { [] }
+        let rec = harness_codemode_make(db, tid, ws, en, mot, disabled.view_of())?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("thingId", rec.thing_id)
+            w.field_bool("enabled", rec.enabled)
+            w.field_u64("maxOutputTokens", rec.max_output_tokens)
+        }
+        return w.finish()
+    }
+    fail .Invalid { message: "harness: unknown method '$method'" }
+}
