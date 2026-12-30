@@ -1417,9 +1417,19 @@ pub fn SourcesBase.submit_change_notifying_sink(
 pub fn SourcesBase.startup_publish(
     mut b: SourcesBase
 ) -> Vec<str> needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
+    let (published, _) = b.startup_publish_detailed()?
+    published
+}
+
+/// Like `startup_publish`, and also returns `OwedRepository` entries pairing each
+/// changed/recreated symlink with its source key (matching upstream `startupChange`).
+pub fn SourcesBase.startup_publish_detailed(
+    mut b: SourcesBase
+) -> (Vec<str>, Vec<OwedRepository>) needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
     let _ = b.reconcile_pi_json()
     let eff = b.effective()
     let published: Vec<str> = []
+    let owed: Vec<OwedRepository> = []
     for s in eff.sources {
         if s.may_run is .Some(art) {
             if find_record_entry(b.records.view_of(), s.source) is .Some(rec) {
@@ -1428,6 +1438,10 @@ pub fn SourcesBase.startup_publish(
                     if cur != .Some(target_path.clone()) {
                         if (try publish_link(b.root, s.link, target_path)) is .Ok(_) {
                             published.push(s.link.clone())
+                            owed.push(OwedRepository {
+                                repository: s.link.clone(),
+                                source: s.source.clone(),
+                            })
                         }
                     }
                 }
@@ -1440,5 +1454,207 @@ pub fn SourcesBase.startup_publish(
         delete_record_entry(mut b.records, d.source)
     }
     b.save_state()?
-    published
+    (published, owed)
+}
+
+/// Startup source plan entry matching upstream `apps/roam/src/plugin-sources/start.ts`.
+@derive(Eq, Show)
+pub enum StartupChange {
+    Promote { source: str, running: SourceArtifact, copy_id: Option<str> }
+    Recover { source: str }
+    Supersede { source: str }
+    Delete { source: str }
+}
+
+@derive(Eq, Show)
+pub struct StartPlan {
+    pub links: Vec<WantedLink>
+    pub missing: Vec<str>
+    pub changes: Vec<StartupChange>
+}
+
+priv fn copy_marked_load_failed(copies: str, id: str) -> bool needs { std.sys.Fs } {
+    match copy_state(copies, id) {
+        .Complete { record } => record.load_failed
+        _ => false
+    }
+}
+
+priv fn run_target_for(s: EffectiveSource, rec: Option<SourceRecordEntry>, copies: str) -> Option<str> {
+    let .Some(may) = s.may_run else { return .None }
+    let .Some(r) = rec else { return .None }
+    if may is .Dir { path } {
+        return .Some(path.clone())
+    }
+    match r.copy_id {
+        .Some(cid) => .Some(copy_package(copies, cid))
+        .None => .None
+    }
+}
+
+/// Computes the startup link & record plan from `eff` and real on-disk copy states.
+/// A standing pending install whose target copy is complete is promoted unless marked
+/// `load_failed: true` (in which case the running artifact keeps serving and the install
+/// stays pending for Retry); a target whose copy is missing becomes `Recover`.
+pub fn plan_start(eff: EffectiveList, records: [SourceRecordEntry], copies: str) -> StartPlan needs { std.sys.Fs } {
+    let links: Vec<WantedLink> = []
+    let missing: Vec<str> = []
+    let changes: Vec<StartupChange> = []
+    for s in eff.sources {
+        let rec = find_record_entry(records, s.source)
+        let handled = false
+        if rec.clone() is .Some(r) {
+            if r.pending == .Install {
+                if r.layer != s.layer || r.request != s.request {
+                    changes.push(.Supersede { source: s.source.clone() })
+                } else {
+                    let linked: Option<str> = match r.target.clone() {
+                        .Some(t) => whole_at(t, r.target_copy_id.clone(), s.source, copies)
+                        .None => .None
+                    }
+                    let failed_load = match r.target_copy_id.clone() {
+                        .Some(tcid) => copy_marked_load_failed(copies, tcid)
+                        .None => false
+                    }
+                    if linked is .Some(_) && failed_load {
+                        if run_target_for(s.clone(), .Some(r.clone()), copies) is .Some(rt) {
+                            links.push(WantedLink { name: s.link.clone(), target: rt })
+                        }
+                        handled = true
+                    } else if r.target.clone() is .Some(t) && linked is .Some(lp) {
+                        links.push(WantedLink { name: s.link.clone(), target: lp })
+                        changes.push(.Promote { source: s.source.clone(), running: t.clone(), copy_id: r.target_copy_id.clone() })
+                        handled = true
+                    } else {
+                        changes.push(.Recover { source: s.source.clone() })
+                    }
+                }
+            } else if r.pending == .Remove {
+                changes.push(.Supersede { source: s.source.clone() })
+            }
+        }
+        if !handled {
+            if run_target_for(s.clone(), rec, copies) is .Some(rt) {
+                links.push(WantedLink { name: s.link.clone(), target: rt })
+            } else if s.source.starts_with("dir:") && s.case_kind == "exact_recovery" {
+                missing.push(s.source.clone())
+            }
+        }
+    }
+    for d in eff.dropped {
+        changes.push(.Delete { source: d.source.clone() })
+    }
+    StartPlan { links, missing, changes }
+}
+
+/// Retries a standing pending install by flipping the symlink first and then attempting
+/// to clear `load_failed` in `copy.json`. If writing `copy.json` fails (for example,
+/// read-only directory), the flipped symlink and promoted record still stand so the
+/// new version runs.
+pub fn SourcesBase.retry_pending_clearing_mark(
+    mut b: SourcesBase,
+    source: str,
+    revision: i64
+) -> SubmitResult needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
+    let _ = b.reconcile_pi_json()
+    let eff = b.effective()
+    let gen_now = b.file_generation
+    let .Some(view) = find_effective_source(eff, source) else {
+        return SubmitResult { source: source.clone(), label: source.clone(), outcome: .Refused { why: "$source is no longer listed" }, published_links: [], generation: gen_now }
+    }
+    let .Some(b_rec) = find_record_entry(b.records.view_of(), source) else {
+        return SubmitResult { source: source.clone(), label: view.label, outcome: .Refused { why: "${view.label} has no record" }, published_links: [], generation: gen_now }
+    }
+    if b_rec.revision != revision || b_rec.pending != .Install {
+        return SubmitResult { source: source.clone(), label: view.label, outcome: .Refused { why: "${view.label}'s pending change no longer stands" }, published_links: [], generation: gen_now }
+    }
+    let .Some(target_art) = b_rec.target else {
+        return SubmitResult { source: source.clone(), label: view.label, outcome: .Refused { why: "${view.label} has no target artifact" }, published_links: [], generation: gen_now }
+    }
+    let .Some(target_path) = whole_at(target_art.clone(), b_rec.target_copy_id.clone(), source, b.copies) else {
+        return SubmitResult { source: source.clone(), label: view.label, outcome: .Refused { why: "${view.label}: target copy missing" }, published_links: [], generation: gen_now }
+    }
+    match try publish_link(b.root, view.link, target_path) {
+        .Ok(_) => ()
+        .Err(derr) => {
+            return SubmitResult { source: source.clone(), label: view.label, outcome: .Pending { why: disk_error_why(derr) }, published_links: [], generation: gen_now }
+        }
+    }
+    // Best-effort clear of load_failed mark: the symlink already flipped, so keep the rollout.
+    if b_rec.target_copy_id.clone() is .Some(tcid) {
+        if copy_state(b.copies, tcid) is .Complete { record } {
+            if record.load_failed {
+                let cleared = CopyRecord {
+                    source: record.source.clone(),
+                    request: record.request.clone(),
+                    artifact: record.artifact.clone(),
+                    deps: record.deps,
+                    provisional: record.provisional,
+                    load_failed: false,
+                }
+                let _ = (try write_copy_record(b.copies, tcid, cleared)).ok()
+            }
+        }
+    }
+    let committed = SourceRecordEntry {
+        source: source.clone(),
+        layer: view.layer.clone(),
+        request: view.request.clone(),
+        running: .Some(target_art.clone()),
+        running_request: .Some(b_rec.request.clone()),
+        copy_id: b_rec.target_copy_id.clone(),
+        target: .None,
+        target_copy_id: .None,
+        pending: .None,
+        pending_why: .None,
+        failed_request: .None,
+        failed_generation: 0,
+        failed_why: .None,
+        revision: b_rec.revision + 1,
+    }
+    put_record_entry(mut b.records, committed)
+    b.save_state()?
+    SubmitResult {
+        source: source.clone(),
+        label: view.label,
+        outcome: .Retried { artifact: .Some(target_art) },
+        published_links: [view.link],
+        generation: gen_now,
+    }
+}
+
+/// Checks whether a candidate plugin set satisfies `required` names while counting
+/// plugins from non-admitted owner sources as absent (`admin-plugins.test.ts`).
+pub fn check_required_set_admitted(
+    plugins: [PluginRow],
+    admitted_plugins: [str],
+    required_names: [str]
+) -> Result<(), str> {
+    let available: Vec<str> = []
+    for row in plugins {
+        if row.origin == "installed" && !str_vec_contains(admitted_plugins, row.plugin) {
+            continue
+        }
+        if row.manifest is .Some(m) {
+            available.push(m.name.clone())
+        }
+    }
+    for req in required_names {
+        if !str_vec_contains(available.view_of(), req) {
+            return .Err("required plugin $req is missing or from an unadmitted source")
+        }
+    }
+    for row in plugins {
+        if row.origin == "installed" && !str_vec_contains(admitted_plugins, row.plugin) {
+            continue
+        }
+        if row.manifest is .Some(m) {
+            for dep in m.reqs {
+                if !str_vec_contains(available.view_of(), dep) {
+                    return .Err("${m.name} requires $dep, which is missing or from an unadmitted source")
+                }
+            }
+        }
+    }
+    .Ok(())
 }
