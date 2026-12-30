@@ -1739,6 +1739,12 @@ pub struct ClassifierModel {
     pub send_image_opt_in_header: Option<bool> = .None
     pub input_limits_json: Option<str> = .None
     pub supports_images: bool = true
+    /// Explicit per-field image compat override (`compat.imageInput`).
+    pub compat_image_input: Option<str> = .None
+    /// Explicit per-field opt-in header override (`compat.sendImageOptInHeader`).
+    pub compat_send_image_opt_in_header: Option<bool> = .None
+    pub output_price_per_million: f64 = 0.0
+    pub model_type: str = "classifier"
 }
 
 /// Question definition for System One classification requests.
@@ -1780,6 +1786,9 @@ pub struct ClassifierResult {
     pub error_message: Option<str> = .None
     pub answers: Vec<(str, ClassifierAnswer)> = []
     pub usage: Usage = Usage {}
+    pub response_id: Option<str> = .None
+    pub timestamp_ms: i64 = 0
+    pub has_usage: bool = false
 }
 
 /// Returns the built-in Cloudflare Workers AI System One classifier models.
@@ -2200,6 +2209,725 @@ pub fn parse_system_one_response(model: ClassifierModel, raw: str) -> Classifier
         }
     }
     ClassifierResult { stop_reason: .Stop, answers }
+}
+
+// ============================================================================
+// 10b-2. Robust System One + OpenAI Decisions Classifier Runtime
+// ============================================================================
+
+/// Result of one classifier HTTP attempt, enabling deterministic retry/timeout tests.
+@derive(Eq, Show)
+pub enum ClassifierPostOutcome {
+    Response { status: u16, body: str, headers: Vec<(str, str)> = [] }
+    Timeout
+    Cancelled
+    Network { detail: str }
+}
+
+/// Per-request options for classifier calls.
+@derive(Eq, Show)
+pub struct ClassifierCallOptions {
+    pub headers: Vec<(str, Option<str>)> = []
+    pub timeout_ms: Option<u64> = .None
+    pub max_retries: u64 = 2u64
+    pub max_retry_delay_ms: Option<u64> = .None
+    pub aborted: bool = false
+    pub temperature: Option<f64> = .None
+}
+
+priv fn clf_usage_token_count(v: Option<std.json.Value>) -> u64 {
+    match v {
+        .Some(nv) => match jv_number_f64(nv) {
+            .Some(f) => if f == f && f > 0.0 && f != (1.0 / 0.0) { f.to_u64() } else { 0u64 }
+            .None => 0u64,
+        }
+        .None => 0u64,
+    }
+}
+
+/// Parses System One / Decisions `{ input_tokens, output_tokens, ... }` usage, pricing from the
+/// classifier model. Missing or malformed token fields yield `.None`; non-number fields read 0.
+pub fn parse_classifier_usage_value(usage_val: std.json.Value, model: ClassifierModel) -> Option<Usage> {
+    if !(usage_val is .Object { .. }) { return .None }
+    let iv = jv_obj_field(usage_val.clone(), "input_tokens")
+    let ov = jv_obj_field(usage_val.clone(), "output_tokens")
+    if iv.is_none() && ov.is_none() { return .None }
+    let total_input = clf_usage_token_count(iv)
+    let output = clf_usage_token_count(ov)
+    let cache_read: u64 = 0u64
+    let cache_write: u64 = 0u64
+    if jv_obj_field(usage_val.clone(), "input_tokens_details") is .Some(details) {
+        if details is .Object { .. } {
+            let cr = clf_usage_token_count(jv_obj_field(details.clone(), "cached_tokens"))
+            cache_read = if cr < total_input { cr } else { total_input }
+            let cw = clf_usage_token_count(jv_obj_field(details.clone(), "cache_write_tokens"))
+            let rem = total_input - cache_read
+            cache_write = if cw < rem { cw } else { rem }
+        }
+    }
+    let uncached = total_input - cache_read - cache_write
+    let in_cost = (uncached.to_f64() * model.input_price_per_million) / 1_000_000.0
+        + (cache_read.to_f64() * model.input_price_per_million) / 1_000_000.0
+        + (cache_write.to_f64() * model.input_price_per_million) / 1_000_000.0
+    let out_cost = (output.to_f64() * model.output_price_per_million) / 1_000_000.0
+    .Some(Usage {
+        input: uncached,
+        output,
+        cache_read,
+        cache_write,
+        total_tokens: total_input + output,
+        cost: Cost { input: in_cost, output: out_cost, cache_read: 0.0, cache_write: 0.0, total: in_cost + out_cost, total_from_provider: false },
+        reasoning: 0u64,
+        image_output: .None,
+    })
+}
+
+priv fn clf_opt_num_field(v: std.json.Value, key: str) -> Option<f64> {
+    match jv_obj_field(v, key.clone()) {
+        .Some(nv) => jv_number_f64(nv),
+        .None => .None,
+    }
+}
+
+priv fn clf_apply_openrouter_cost(usage: Usage, usage_val: std.json.Value, model: ClassifierModel) -> Usage {
+    if !is_openrouter_model(model.provider.clone(), model.base_url.clone()) {
+        return usage
+    }
+    let cost_opt: Option<f64> = match jv_obj_field(usage_val.clone(), "cost") {
+        .Some(v) => jv_number_f64(v),
+        .None => .None,
+    }
+    let byok_opt: Option<bool> = match jv_obj_field(usage_val.clone(), "is_byok") {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+    let details_opt: Option<OpenRouterCostDetails> = match jv_obj_field(usage_val.clone(), "cost_details") {
+        .Some(cd) if cd is .Object { .. } => .Some(OpenRouterCostDetails {
+            upstream_inference_cost: clf_opt_num_field(cd.clone(), "upstream_inference_cost"),
+            upstream_inference_prompt_cost: clf_opt_num_field(cd.clone(), "upstream_inference_prompt_cost"),
+            upstream_inference_completions_cost: clf_opt_num_field(cd.clone(), "upstream_inference_completions_cost"),
+            server_tool_cost: clf_opt_num_field(cd, "server_tool_cost"),
+        }),
+        _ => .None,
+    }
+    let applied = apply_openrouter_reported_cost(usage, OpenRouterUsageAccounting {
+        cost: cost_opt,
+        is_byok: byok_opt,
+        cost_details: details_opt,
+    }, false)
+    let out_usage = applied.usage
+    if applied.total_from_provider {
+        out_usage.cost.total_from_provider = true
+    }
+    out_usage
+}
+
+priv fn clf_image_format(mime: str, assets_only: bool) -> Option<str> {
+    let low = pa_ascii_lower(mime)
+    if low == "image/png" { return .Some("png") }
+    if low == "image/jpeg" || low == "image/jpg" { return .Some("jpeg") }
+    if !assets_only && (low == "image/webp" || low == "image/gif") { return .Some(low) }
+    .None
+}
+
+/// Builds a System One request with image validation, per-field compat overrides, and
+/// case-insensitive header overrides supporting null suppression.
+pub fn build_system_one_request_r11(
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    api_key: str,
+    opts: ClassifierCallOptions = ClassifierCallOptions {}
+) -> std.Result<(str, Vec<(str, str)>, str), str> {
+    let base = if model.base_url.is_empty() { "https://api.typesafe.ai/v1" } else { model.base_url.clone() }
+    let trimmed = pa_strip_trailing_slashes(base)
+    let url = if model.api == "cloudflare-workers-ai-system-one" {
+        if trimmed.ends_with("/ai/run") { trimmed.clone() } else { "$trimmed/run" }
+    } else if pa_ascii_lower(trimmed.clone()).contains("githubcopilot.com") && !trimmed.ends_with("/v1") {
+        "$trimmed/v1/systemone"
+    } else {
+        "$trimmed/systemone"
+    }
+    let detected_state_urls = is_openrouter_model(model.provider.clone(), model.base_url.clone())
+    let detected_input = if detected_state_urls { "state-image-urls" } else { "assets" }
+    let detected_optin = !detected_state_urls
+    let use_state_urls = (model.compat_image_input.clone() ?? model.image_input.clone()) == "state-image-urls"
+    let image_input = model.compat_image_input.clone() ?? if model.image_input.is_empty() { detected_input } else { model.image_input.clone() }
+    let _ = use_state_urls
+    let send_opt_in = model.compat_send_image_opt_in_header
+        ?? model.send_image_opt_in_header
+        ?? detected_optin
+    if !ctx.images.is_empty() {
+        if model.max_images_per_request > 0u64 && ctx.images.len() > model.max_images_per_request {
+            return .Err("System One API accepts at most ${model.max_images_per_request} images for ${model.id}, got ${ctx.images.len()}")
+        }
+        for im in ctx.images.clone() {
+            if image_input == "assets" {
+                if clf_image_format(im.mime_type.clone(), true).is_none() {
+                    return .Err("System One API accepts PNG and JPEG images for ${model.id}, got ${im.mime_type}")
+                }
+            } else if image_input == "images" {
+                if clf_image_format(im.mime_type.clone(), false).is_none() {
+                    return .Err("System One API accepts PNG, JPEG, and WebP images for ${model.id}, got ${im.mime_type}")
+                }
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", model.id.clone())
+        if !ctx.images.is_empty() && image_input == "state-image-urls" {
+            w.field_array("state") { mut w =>
+                for im in ctx.images.clone() {
+                    w.object { mut w =>
+                        w.field_str("type", "image_url")
+                        w.field_object("image_url") { mut w =>
+                            w.field_str("url", "data:${im.mime_type};base64,${im.data_base64}")
+                        }
+                    }
+                }
+                let _ = (try w.raw(ctx.state_json.clone())).ok()
+            }
+        } else if !ctx.images.is_empty() && image_input == "assets" {
+            w.field_array("state") { mut w =>
+                for i in 0..ctx.images.len() {
+                    w.str("<image-${i + 1u64}>")
+                }
+                let _ = (try w.raw(ctx.state_json.clone())).ok()
+            }
+            w.field_object("assets") { mut w =>
+                for i in 0..ctx.images.len() {
+                    let im = ctx.images[i].clone()
+                    let fmt = clf_image_format(im.mime_type.clone(), true) ?? "png"
+                    w.field_object("<image-${i + 1u64}>") { mut w =>
+                        w.field_str("type", "image")
+                        w.field_str("format", fmt)
+                        w.field_str("data_base64", im.data_base64.clone())
+                    }
+                }
+            }
+        } else if !ctx.images.is_empty() && image_input == "images" {
+            w.field_array("images") { mut w =>
+                for im in ctx.images.clone() {
+                    w.str("data:${im.mime_type};base64,${im.data_base64}")
+                }
+            }
+            pa_write_raw_field(mut w, "state", ctx.state_json.clone())
+        } else {
+            pa_write_raw_field(mut w, "state", ctx.state_json.clone())
+        }
+        w.field_object("questions") { mut w =>
+            for q in ctx.questions.clone() {
+                let wire_type = if q.qtype == "bool" { "noul" } else { q.qtype.clone() }
+                w.field_object(q.id.clone()) { mut w =>
+                    w.field_str("type", wire_type)
+                    w.field_str("instructions", q.instructions.clone())
+                    w.field_object("criteria") { mut w =>
+                        for c in q.criteria.clone() {
+                            w.field_str(c.0.clone(), c.1.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base_hdrs: Vec<(str, str)> = []
+    if !api_key.is_empty() {
+        base_hdrs.push(("authorization", "Bearer $api_key"))
+    }
+    if !ctx.images.is_empty() && send_opt_in && image_input != "state-image-urls" {
+        base_hdrs.push(("typesafe-danger-zone-images", "true"))
+    }
+    let mut_hdrs = if model.headers.is_empty() { base_hdrs } else { merge_headers(base_hdrs, model.headers.clone()) }
+    let hdrs = if opts.headers.is_empty() { mut_hdrs } else { apply_header_overrides(mut_hdrs, opts.headers.clone()) }
+    .Ok((url, hdrs, w.finish()))
+}
+
+priv fn clf_required_number(v: std.json.Value, label: str, field: str) -> std.Result<f64, str> {
+    match jv_number_f64(v) {
+        .Some(f) => if f == f && f != (1.0 / 0.0) && f != (-1.0 / 0.0) { .Ok(f) } else { .Err("${label} returned an invalid $field") },
+        .None => .Err("${label} returned an invalid $field"),
+    }
+}
+
+priv fn clf_parse_answers_value(
+    label: str,
+    answers_val: std.json.Value,
+    ctx: ClassifierContext
+) -> std.Result<Vec<(str, ClassifierAnswer)>, str> {
+    if !(answers_val is .Object { .. }) {
+        return .Err("${label} returned an unexpected response")
+    }
+    let out: Vec<(str, ClassifierAnswer)> = []
+    for q in ctx.questions.clone() {
+        let .Some(ans) = jv_obj_field(answers_val, q.id.clone()) else {
+            return .Err("${label} did not return an answer for ${q.id}")
+        }
+        if !(ans is .Object { .. }) {
+            return .Err("${label} did not return an answer for ${q.id}")
+        }
+        let atype = match jv_obj_field(ans.clone(), "type") {
+            .Some(tv) => jv_str(tv) ?? "",
+            .None => "",
+        }
+        if q.qtype == "choice" {
+            let choice = match jv_obj_field(ans.clone(), "choice") {
+                .Some(cv) => jv_str(cv) ?? "",
+                .None => "",
+            }
+            if atype != "choice" || choice.is_empty() {
+                return .Err("${label} did not return a choice answer for ${q.id}")
+            }
+            let probs: Vec<(str, f64)> = []
+            match jv_obj_field(ans.clone(), "probabilities") {
+                .Some(pv) if pv is .Object { .. } => {
+                    let pks = jv_obj_keys(pv.clone())
+                    let pvs = jv_obj_vals(pv)
+                    for i in 0..pks.len() {
+                        let p = clf_required_number(pvs[i], label, "probability for ${q.id}.${pks[i]}")?
+                        probs.push((pks[i].clone(), p))
+                    }
+                }
+                _ => return .Err("${label} returned invalid probabilities for ${q.id}")
+            }
+            let conf = clf_required_number(
+                jv_obj_field(ans.clone(), "confidence").unwrap_or(.Null),
+                label,
+                "confidence for ${q.id}"
+            )?
+            out.push((q.id.clone(), .Choice { choice, confidence: conf, probabilities: probs }))
+        } else if q.qtype == "score" {
+            if atype != "score" {
+                return .Err("${label} did not return a score answer for ${q.id}")
+            }
+            let score = clf_required_number(
+                jv_obj_field(ans.clone(), "score").unwrap_or(.Null),
+                label,
+                "score for ${q.id}"
+            )?
+            let conf = clf_required_number(
+                jv_obj_field(ans.clone(), "confidence").unwrap_or(.Null),
+                label,
+                "confidence for ${q.id}"
+            )?
+            out.push((q.id.clone(), .Score { score, confidence: conf }))
+        } else {
+            if atype != "noul" && atype != "bool" {
+                return .Err("${label} did not return a bool answer for ${q.id}")
+            }
+            let prob_val = match jv_obj_field(ans.clone(), "noul") {
+                .Some(v) => v,
+                .None => jv_obj_field(ans.clone(), "probability").unwrap_or(.Null),
+            }
+            let prob = clf_required_number(prob_val, label, "probability for ${q.id}")?
+            out.push((q.id.clone(), .Bool { probability: prob }))
+        }
+    }
+    .Ok(out)
+}
+
+/// Parses a System One response against the request context, validating every question,
+/// preserving usage on malformed answers, and applying OpenRouter reported cost accounting.
+pub fn parse_system_one_response_for_ctx(
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    raw: str
+) -> ClassifierResult {
+    let .Some(root) = jv_decode(raw) else {
+        return ClassifierResult { stop_reason: .Error, error_message: .Some("System One API returned an unexpected response"), answers: [], usage: Usage {}, response_id: .None }
+    }
+    if !(root is .Object { .. }) {
+        return ClassifierResult { stop_reason: .Error, error_message: .Some("System One API returned an unexpected response"), answers: [], usage: Usage {}, response_id: .None }
+    }
+    if jv_obj_field(root.clone(), "result").is_some() {
+        return parse_cloudflare_system_one_response(model.clone(), raw)
+    }
+    let out = ClassifierResult { stop_reason: .Stop, error_message: .None, answers: [], usage: Usage {}, response_id: .None }
+    if jv_obj_field(root.clone(), "id") is .Some(.Str { value }) {
+        out.response_id = .Some(value.clone())
+    }
+    // Usage is set before answer parsing: a muted/malformed response was still billed.
+    match jv_obj_field(root.clone(), "usage") {
+        .Some(usage_val) if usage_val is .Object { .. } => {
+            if parse_classifier_usage_value(usage_val.clone(), model.clone()) is .Some(u) {
+                out.usage = clf_apply_openrouter_cost(u, usage_val, model.clone())
+                out.has_usage = true
+            }
+        }
+        _ => ()
+    }
+    let answers_val = jv_obj_field(root.clone(), "answers").unwrap_or(.Null)
+    match clf_parse_answers_value("System One API", answers_val, ctx) {
+        .Ok(answers) => {
+            out.answers = answers
+            out
+        }
+        .Err(msg) => {
+            out.answers = []
+            out.stop_reason = .Error
+            out.error_message = .Some(msg)
+            out
+        }
+    }
+}
+
+/// Raw classifier post callback signature used by `classify_system_one_with`.
+/// Args: url, headers, body, attempt-index (0-based).
+pub fn classify_system_one_with(
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    api_key: str,
+    opts: ClassifierCallOptions,
+    post_fn: (str, Vec<(str, str)>, str, u64) -> ClassifierPostOutcome
+) -> ClassifierResult {
+    if model.api != "typesafe-system-one" {
+        return ClassifierResult {
+            stop_reason: .Error,
+            error_message: .Some("Unsupported classifier API: ${model.api}"),
+            answers: [],
+            usage: Usage {},
+            response_id: .None,
+        }
+    }
+    if !ctx.images.is_empty() && !model.supports_images {
+        return ClassifierResult {
+            stop_reason: .Error,
+            error_message: .Some("System One API does not support image input for ${model.id}"),
+            answers: [],
+            usage: Usage {},
+            response_id: .None,
+        }
+    }
+    let (url, hdrs, body) = match build_system_one_request_r11(model.clone(), ctx.clone(), api_key, opts.clone()) {
+        .Ok(v) => v
+        .Err(msg) => return ClassifierResult {
+            stop_reason: .Error,
+            error_message: .Some(msg),
+            answers: [],
+            usage: Usage {},
+            response_id: .None,
+        },
+    }
+    let attempt: u64 = 0u64
+    while attempt <= opts.max_retries {
+        if opts.aborted {
+            return ClassifierResult {
+                stop_reason: .Aborted,
+                error_message: .Some("Request was aborted"),
+                answers: [],
+                usage: Usage {},
+                response_id: .None,
+            }
+        }
+        match post_fn(url, hdrs, body, attempt) {
+            .Timeout => {
+                return ClassifierResult {
+                    stop_reason: .Error,
+                    error_message: .Some("Request timed out after ${opts.timeout_ms ?? 0u64}ms"),
+                    answers: [],
+                    usage: Usage {},
+                    response_id: .None,
+                }
+            }
+            .Cancelled => {
+                return ClassifierResult {
+                    stop_reason: .Aborted,
+                    error_message: .Some("Request was aborted"),
+                    answers: [],
+                    usage: Usage {},
+                    response_id: .None,
+                }
+            }
+            .Network { detail } => {
+                return ClassifierResult {
+                    stop_reason: .Error,
+                    error_message: .Some("System One API error: $detail"),
+                    answers: [],
+                    usage: Usage {},
+                    response_id: .None,
+                }
+            }
+            .Response { status, body: resp_body, headers } => {
+                if status >= 200u16 && status < 300u16 {
+                    return parse_system_one_response_for_ctx(model.clone(), ctx.clone(), resp_body)
+                }
+                if attempt < opts.max_retries && is_retryable_http_status(status) {
+                    let retry_ms: Option<u64> = .None
+                    let ra: Option<str> = .None
+                    let ram: Option<str> = .None
+                    for h in headers.clone() {
+                        let low = pa_ascii_lower(h.0.clone())
+                        if low == "retry-after-ms" { ram = .Some(h.1.clone()) }
+                        if low == "retry-after" { ra = .Some(h.1.clone()) }
+                    }
+                    retry_ms = parse_retry_after_ms(ram, ra, 0)
+                    if retry_ms is .Some(ms) {
+                        if opts.max_retry_delay_ms is .Some(cap) && cap > 0u64 && ms > cap {
+                            return ClassifierResult {
+                                stop_reason: .Error,
+                                error_message: .Some("Server requested ${(ms + 999u64) / 1000u64}s retry delay (max: ${(cap + 999u64) / 1000u64}s)"),
+                                answers: [],
+                                usage: Usage {},
+                                response_id: .None,
+                            }
+                        }
+                    }
+                    attempt = attempt + 1u64
+                    continue
+                }
+                return ClassifierResult {
+                    stop_reason: .Error,
+                    error_message: .Some("System One API error (${status}): ${resp_body}"),
+                    answers: [],
+                    usage: Usage {},
+                    response_id: .None,
+                }
+            }
+        }
+    }
+    ClassifierResult { stop_reason: .Error, error_message: .Some("System One API request failed"), answers: [], usage: Usage {}, response_id: .None }
+}
+
+/// Builds OpenAI Decisions request body (`POST <baseUrl>/decisions`).
+pub fn build_openai_decisions_request(
+    model: ClassifierModel,
+    ctx: ClassifierContext
+) -> std.Result<(str, str), str> {
+    if model.api != "openai-decisions" && model.api != "pi-decision" {
+        return .Err("Unsupported classifier API: ${model.api}")
+    }
+    let base = pa_strip_trailing_slashes(if model.base_url.is_empty() { "https://api.openai.com/v1" } else { model.base_url.clone() })
+    let url = if model.api == "openai-decisions" { "$base/decisions" } else { "$base/decision" }
+    if model.api == "pi-decision" {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("model", model.id.clone())
+            w.field_object("context") { mut w =>
+                pa_write_raw_field(mut w, "state", ctx.state_json.clone())
+                if !ctx.images.is_empty() {
+                    w.field_array("images") { mut w =>
+                        for im in ctx.images.clone() {
+                            w.object { mut w =>
+                                w.field_str("type", "image")
+                                w.field_str("data", im.data_base64.clone())
+                                w.field_str("mimeType", im.mime_type.clone())
+                            }
+                        }
+                    }
+                }
+                w.field_object("questions") { mut w =>
+                    for q in ctx.questions.clone() {
+                        w.field_object(q.id.clone()) { mut w =>
+                            w.field_str("type", q.qtype.clone())
+                            w.field_str("instructions", q.instructions.clone())
+                            w.field_object("criteria") { mut w =>
+                                for c in q.criteria.clone() { w.field_str(c.0, c.1) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok((url, w.finish()))
+    }
+    if ctx.images.len() > 128u64 {
+        return .Err("OpenAI Decisions accepts at most 128 images, got ${ctx.images.len()}")
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", model.id.clone())
+        if ctx.images.is_empty() {
+            w.field_str("input", ctx.state_json.clone())
+        } else {
+            w.field_array("input") { mut w =>
+                w.object { mut w =>
+                    w.field_str("role", "user")
+                    w.field_array("content") { mut w =>
+                        w.object { mut w =>
+                            w.field_str("type", "input_text")
+                            w.field_str("text", ctx.state_json.clone())
+                        }
+                        for im in ctx.images.clone() {
+                            w.object { mut w =>
+                                w.field_str("type", "input_image")
+                                w.field_str("image_url", "data:${im.mime_type};base64,${im.data_base64}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.field_array("questions") { mut w =>
+            for q in ctx.questions.clone() {
+                let wire_type = if q.qtype == "bool" { "predicate" } else { q.qtype.clone() }
+                let instructions = if q.qtype == "bool" {
+                    let means: Vec<str> = []
+                    for c in q.criteria.clone() {
+                        if c.0 == "true" && !c.1.is_empty() { means.push("True means: ${c.1}") }
+                        if c.0 == "false" && !c.1.is_empty() { means.push("False means: ${c.1}") }
+                    }
+                    if means.is_empty() { q.instructions.clone() } else { "${q.instructions}\n\n${join_strs(means, "\n")}" }
+                } else {
+                    q.instructions.clone()
+                }
+                w.object { mut w =>
+                    w.field_str("type", wire_type)
+                    w.field_str("name", q.id.clone())
+                    w.field_str("instructions", instructions)
+                    if q.qtype == "choice" {
+                        w.field_array("choices") { mut w =>
+                            for c in q.criteria.clone() {
+                                w.object { mut w =>
+                                    w.field_str("value", c.0.clone())
+                                    if !c.1.is_empty() { w.field_str("description", c.1.clone()) }
+                                }
+                            }
+                        }
+                    } else if q.qtype == "score" {
+                        w.field_array("levels") { mut w =>
+                            for c in q.criteria.clone() {
+                                w.object { mut w => w.field_str("label", c.0.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok((url, w.finish()))
+}
+
+/// Parses OpenAI Decisions `{ answers: [{ type, name, ... }] }` output against the context.
+pub fn parse_openai_decisions_response(
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    raw: str
+) -> ClassifierResult {
+    let label = "OpenAI Decisions"
+    let .Some(root) = jv_decode(raw) else {
+        return ClassifierResult { stop_reason: .Error, error_message: .Some("$label returned an unexpected response"), answers: [], usage: Usage {}, response_id: .None }
+    }
+    if !(root is .Object { .. }) {
+        return ClassifierResult { stop_reason: .Error, error_message: .Some("$label returned an unexpected response"), answers: [], usage: Usage {}, response_id: .None }
+    }
+    let out = ClassifierResult { stop_reason: .Stop, error_message: .None, answers: [], usage: Usage {}, response_id: .None }
+    if jv_obj_field(root.clone(), "id") is .Some(.Str { value }) { out.response_id = .Some(value.clone()) }
+    if jv_obj_field(root.clone(), "usage") is .Some(uv) {
+        if parse_classifier_usage_value(uv.clone(), model.clone()) is .Some(u) {
+            out.usage = clf_apply_openrouter_cost(u, uv, model.clone())
+            out.has_usage = true
+        }
+    }
+    let .Some(ans_list_val) = jv_obj_field(root.clone(), "answers") else {
+        out.stop_reason = .Error
+        out.error_message = .Some("$label returned an unexpected response")
+        return out
+    }
+    if !(ans_list_val is .List { .. }) {
+        out.stop_reason = .Error
+        out.error_message = .Some("$label returned an unexpected response")
+        return out
+    }
+    let ans_list = jv_list_items(ans_list_val)
+    for q in ctx.questions.clone() {
+        let found: Option<std.json.Value> = .None
+        for i in 0..ans_list.len() {
+            let a = ans_list[i].clone()
+            if a is .Object { .. } {
+                if jv_obj_field(a.clone(), "name") is .Some(.Str { value: nm }) && nm == q.id {
+                    found = .Some(a)
+                    break
+                }
+            }
+        }
+        let .Some(answer) = found else {
+            out.stop_reason = .Error
+            out.error_message = .Some("$label did not return an answer for ${q.id}")
+            out.answers = []
+            return out
+        }
+        let atype = match jv_obj_field(answer.clone(), "type") { .Some(tv) => jv_str(tv) ?? "", .None => "" }
+        if atype == "refusal" {
+            out.stop_reason = .Error
+            out.error_message = .Some("$label refused to answer ${q.id}")
+            out.answers = []
+            return out
+        }
+        if q.qtype == "bool" {
+            if atype != "predicate" && atype != "bool" {
+                out.stop_reason = .Error
+                out.error_message = .Some("$label did not return a predicate answer for ${q.id}")
+                out.answers = []
+                return out
+            }
+            let prob = match clf_required_number(jv_obj_field(answer.clone(), "probability").unwrap_or(.Null), label, "probability for ${q.id}") {
+                .Ok(v) => v
+                .Err(e) => { out.stop_reason = .Error; out.error_message = .Some(e); out.answers = []; return out }
+            }
+            out.answers.push((q.id.clone(), .Bool { probability: prob }))
+        } else if q.qtype == "choice" {
+            let choice = match jv_obj_field(answer.clone(), "choice") { .Some(cv) => jv_str(cv) ?? "", .None => "" }
+            if atype != "choice" || choice.is_empty() {
+                out.stop_reason = .Error
+                out.error_message = .Some("$label did not return a choice answer for ${q.id}")
+                out.answers = []
+                return out
+            }
+            let probs: Vec<(str, f64)> = []
+            match jv_obj_field(answer.clone(), "probabilities") {
+                .Some(pv) if pv is .List { .. } => {
+                    let arr = jv_list_items(pv)
+                    for i in 0..arr.len() {
+                        let item = arr[i].clone()
+                        let .Some(val) = jv_obj_field(item.clone(), "value") else {
+                            out.stop_reason = .Error
+                            out.error_message = .Some("$label returned invalid probabilities for ${q.id}")
+                            out.answers = []
+                            return out
+                        }
+                        let .Some(vs) = jv_str(val) else {
+                            out.stop_reason = .Error
+                            out.error_message = .Some("$label returned invalid probabilities for ${q.id}")
+                            out.answers = []
+                            return out
+                        }
+                        let prob = match clf_required_number(jv_obj_field(item, "probability").unwrap_or(.Null), label, "probability for ${q.id}.${vs}") {
+                            .Ok(v) => v
+                            .Err(e) => { out.stop_reason = .Error; out.error_message = .Some(e); out.answers = []; return out }
+                        }
+                        probs.push((vs, prob))
+                    }
+                }
+                _ => {
+                    out.stop_reason = .Error
+                    out.error_message = .Some("$label returned invalid probabilities for ${q.id}")
+                    out.answers = []
+                    return out
+                }
+            }
+            let conf = match clf_required_number(jv_obj_field(answer.clone(), "confidence").unwrap_or(.Null), label, "confidence for ${q.id}") {
+                .Ok(v) => v
+                .Err(e) => { out.stop_reason = .Error; out.error_message = .Some(e); out.answers = []; return out }
+            }
+            out.answers.push((q.id.clone(), .Choice { choice, confidence: conf, probabilities: probs }))
+        } else {
+            if atype != "score" {
+                out.stop_reason = .Error
+                out.error_message = .Some("$label did not return a score answer for ${q.id}")
+                out.answers = []
+                return out
+            }
+            let score = match clf_required_number(jv_obj_field(answer.clone(), "score").unwrap_or(.Null), label, "score for ${q.id}") {
+                .Ok(v) => v
+                .Err(e) => { out.stop_reason = .Error; out.error_message = .Some(e); out.answers = []; return out }
+            }
+            let conf = match clf_required_number(jv_obj_field(answer, "confidence").unwrap_or(.Null), label, "confidence for ${q.id}") {
+                .Ok(v) => v
+                .Err(e) => { out.stop_reason = .Error; out.error_message = .Some(e); out.answers = []; return out }
+            }
+            out.answers.push((q.id.clone(), .Score { score, confidence: conf }))
+        }
+    }
+    out
 }
 
 // ============================================================================

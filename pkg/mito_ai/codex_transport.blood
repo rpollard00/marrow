@@ -1,0 +1,141 @@
+/// OpenAI Codex Responses transport state: SSE zstd framing, retry/abort listener cleanup,
+/// timeout/fallback decisions, account-scoped cached WebSocket session state, response
+/// input deltas, and raw provider event forwarding.
+namespace marrow.mito_ai
+
+// ----------------------------------------------------------------------------
+// SSE zstd request bodies (`content-encoding: zstd`)
+// ----------------------------------------------------------------------------
+
+/// Wraps bytes in a standards-compliant Zstandard frame using raw/uncompressed blocks.
+/// The Codex SSE endpoint accepts Content-Encoding: zstd; this encoder is always available
+/// without a native zstd library.
+pub fn codex_zstd_compress(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 24u64)
+    out.push(0x28u8)
+    out.push(0xB5u8)
+    out.push(0x2Fu8)
+    out.push(0xFDu8)
+    // Frame_Header_Descriptor: FCS_Field_Size=3 (8 byte content size), Single_Segment=1.
+    out.push(0xE0u8)
+    let size = data.len()
+    for shift in 0..8u64 {
+        out.push(((size >> (shift * 8u64)) & 0xFFu64).to_u8())
+    }
+    let max_block: u64 = 131_072u64
+    let total = data.len()
+    if total == 0u64 {
+        // Last raw block, size 0.
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        return out
+    }
+    let offset: u64 = 0u64
+    while offset < total {
+        let remaining = total - offset
+        let chunk = if remaining > max_block { max_block } else { remaining }
+        let last = offset + chunk >= total
+        let hdr: u64 = (if last { 1u64 } else { 0u64 }) | (chunk << 3u64)
+        out.push((hdr & 0xFFu64).to_u8())
+        out.push(((hdr >> 8u64) & 0xFFu64).to_u8())
+        out.push(((hdr >> 16u64) & 0xFFu64).to_u8())
+        for i in offset..(offset + chunk) {
+            out.push(data[i])
+        }
+        offset = offset + chunk
+    }
+    out
+}
+
+/// Decodes raw-block Zstandard frames produced by `codex_zstd_compress` (round-trip helper).
+pub fn codex_zstd_decode_raw(frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 12u64 { return .None }
+    if frame[0u64] != 0x28u8 || frame[1u64] != 0xB5u8 || frame[2u64] != 0x2Fu8 || frame[3u64] != 0xFDu8 {
+        return .None
+    }
+    let desc = frame[4u64]
+    if (desc & 0x20u8) == 0u8 { return .None } // only single-segment frames
+    let fcs_flag = desc.to_u64() >> 6u64
+    let fcs_len: u64 = if fcs_flag == 0u64 { 1u64 } else if fcs_flag == 1u64 { 2u64 } else if fcs_flag == 2u64 { 4u64 } else { 8u64 }
+    let pos: u64 = 5u64
+    if pos + fcs_len > frame.len() { return .None }
+    let declared: u64 = 0u64
+    for i in 0..fcs_len {
+        declared = declared | (frame[pos + i].to_u64() << (i * 8u64))
+    }
+    pos = pos + fcs_len
+    let out: Vec<u8> = Vec.with_capacity(declared)
+    while pos + 3u64 <= frame.len() {
+        let h0 = frame[pos].to_u64()
+        let h1 = frame[pos + 1u64].to_u64()
+        let h2 = frame[pos + 2u64].to_u64()
+        let hdr = h0 | (h1 << 8u64) | (h2 << 16u64)
+        let last = (hdr & 1u64) != 0u64
+        let btype = (hdr >> 1u64) & 3u64
+        let bsize = hdr >> 3u64
+        pos = pos + 3u64
+        if btype != 0u64 { return .None }
+        if pos + bsize > frame.len() { return .None }
+        for i in 0..bsize {
+            out.push(frame[pos + i])
+        }
+        pos = pos + bsize
+        if last { break }
+    }
+    if out.len() != declared { return .None }
+    .Some(out)
+}
+
+/// Returns the SSE request headers for a Codex request including `content-encoding: zstd`.
+pub fn codex_sse_headers(req: StreamRequest) -> Vec<(str, str)> {
+    let base = build_request_headers(req.clone())
+    if req.model.api == .OpenAiCodexResponses {
+        return merge_headers(base, [("content-encoding", "zstd")])
+    }
+    base
+}
+
+/// Encodes the JSON body for Codex SSE requests as a zstd-compressed byte buffer.
+pub fn codex_sse_encoded_body(req: StreamRequest) -> Vec<u8> {
+    let body = build_openai_responses_body(req)
+    codex_zstd_compress(std.bytes.of_str(body).view_of())
+}
+
+// ----------------------------------------------------------------------------
+// Transport timeout errors & WebSocket headers
+// ----------------------------------------------------------------------------
+
+pub fn codex_sse_headers_timeout_error(timeout_ms: u64) -> str {
+    "Codex SSE response headers timed out after ${timeout_ms}ms"
+}
+
+pub fn codex_sse_body_aborted_error() -> str {
+    "Request was aborted"
+}
+
+pub const CODEX_WS_MAX_AGE_MS: i64 = 45 * 60 * 1000
+pub const CODEX_WS_BETA: str = "responses_websockets=2026-02-06"
+
+pub fn build_codex_websocket_headers(
+    token: str,
+    account_id: str,
+    request_id: str,
+    custom_headers: Vec<(str, str)> = []
+) -> Vec<(str, str)> {
+    let base: Vec<(str, str)> = [
+        ("originator", "pi"),
+        ("User-Agent", default_user_agent()),
+        ("OpenAI-Beta", CODEX_WS_BETA.clone()),
+        ("x-client-request-id", request_id.clone()),
+        ("session-id", request_id.clone()),
+        ("Authorization", "Bearer $token"),
+    ]
+    let with_acct = if account_id.is_empty() { base } else { merge_headers(base, [("chatgpt-account-id", account_id.clone())]) }
+    if custom_headers.is_empty() { with_acct } else { merge_headers(with_acct, custom_headers) }
+}
+
+
+
+
+

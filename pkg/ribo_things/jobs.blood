@@ -1,0 +1,379 @@
+/// Durable SQLite store job runner (`jobs.test.ts`):
+/// - `pi.things.retire` (removed thing delete / refused make undo)
+/// - `pi.things.remove` (workspace subtree removal)
+/// - `pi.things.gone` (workspace gone telling)
+/// - `pi.things.sign-out` (removed persons steps)
+/// Enforces:
+/// - Crash resumption & 5-crash wait-for-new-code gate scoped to kind plugin / record owner /
+///   store incarnation / contribution identity
+/// - Exponential backoff retry with error logging
+/// - Coordination with `RunningCalls` (`mark` / `quiet_since` / `CLEANUP_RERUNS_COUNTER`)
+///   so concurrent/mid-run/older-holder calls trigger safe reruns after calls drain.
+namespace marrow.ribo_things
+
+pub const JOB_MAX_CRASHES_BEFORE_WAIT: u64 = 5u64
+pub const JOB_FIRST_BACKOFF_MS: i64 = 1000
+
+@derive(Copy, Eq, Show)
+pub enum StoreJobKind {
+    Retire
+    Remove
+    Gone
+    SignOut
+}
+
+pub fn StoreJobKind.name(k: StoreJobKind) -> str {
+    match k {
+        .Retire => "pi.things.retire"
+        .Remove => "pi.things.remove"
+        .Gone => "pi.things.gone"
+        .SignOut => "pi.things.sign-out"
+    }
+}
+
+pub fn StoreJobKind.from_name(s: str) -> StoreJobKind {
+    if s == "pi.things.retire" { .Retire }
+    else if s == "pi.things.remove" { .Remove }
+    else if s == "pi.things.gone" { .Gone }
+    else { .SignOut }
+}
+
+@derive(Eq, Show)
+pub struct StoreJobRow {
+    pub job_id: str
+    pub kind: StoreJobKind
+    pub target_id: str
+    pub plugin_id: str
+    pub record_owner: Option<str>
+    pub crashes: u64
+    pub waiting_new_code: bool
+    pub let_through_once: bool
+    pub waiting_plugin_loaded: bool
+    pub retry_at_ms: i64
+    pub backoff_ms: i64
+    pub attempts: u64
+    pub last_code_token: u64
+    pub is_undo: bool
+}
+
+pub struct StoreJobRunner {
+    pub db: marrow.cyto_sqlite.Db
+    pub incarnation: u64
+    pub cleanup_reruns: u64
+    pub error_log: Vec<str>
+    pub runs_log: Vec<(str, str)> // (job_kind_name, target_id)
+    pub calls: RunningCalls
+}
+
+pub fn init_store_jobs(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_store_jobs (
+            job_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            plugin_id TEXT NOT NULL,
+            record_owner TEXT,
+            crashes INTEGER NOT NULL DEFAULT 0,
+            waiting_new_code INTEGER NOT NULL DEFAULT 0,
+            let_through_once INTEGER NOT NULL DEFAULT 0,
+            waiting_plugin_loaded INTEGER NOT NULL DEFAULT 0,
+            retry_at_ms INTEGER NOT NULL DEFAULT 0,
+            backoff_ms INTEGER NOT NULL DEFAULT 1000,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_code_token INTEGER NOT NULL DEFAULT 1,
+            is_undo INTEGER NOT NULL DEFAULT 0
+        );"
+    match try db.exec(sql) { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn StoreJobRunner.open(move db: marrow.cyto_sqlite.Db, incarnation: u64) -> StoreJobRunner
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match try init_store_jobs(db) {
+        .Ok(_) => {}
+        .Err(e) => { db.close(); fail move e }
+    }
+    // A new process incarnation releases jobs waiting on code after 5 crashes (possibly new code).
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "UPDATE roam_store_jobs SET waiting_new_code = 0, let_through_once = 1
+             WHERE waiting_new_code = 1;"
+        )?
+        defer st.finalize()
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => { db.close(); fail map_sql_err(e) } }
+    StoreJobRunner {
+        db,
+        incarnation,
+        cleanup_reruns: 0u64,
+        error_log: [],
+        runs_log: [],
+        calls: RunningCalls.new(),
+    }
+}
+
+pub fn StoreJobRunner.enqueue(
+    mut r: StoreJobRunner,
+    job_id: str,
+    kind: StoreJobKind,
+    target_id: str,
+    plugin_id: str,
+    record_owner: Option<str>,
+    code_token: u64,
+    is_undo: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare(
+            "INSERT OR REPLACE INTO roam_store_jobs
+             (job_id, kind, target_id, plugin_id, record_owner, crashes, waiting_new_code, let_through_once, waiting_plugin_loaded, retry_at_ms, backoff_ms, attempts, last_code_token, is_undo)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, 0, ?6, 0, ?7, ?8);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        st.bind_text(2, kind.name())?
+        st.bind_text(3, target_id)?
+        st.bind_text(4, plugin_id)?
+        match record_owner { .Some(o) => st.bind_text(5, o)?, .None => st.bind_null(5)? }
+        st.bind_i64(6, JOB_FIRST_BACKOFF_MS)?
+        st.bind_i64(7, code_token.to_i64())?
+        st.bind_i64(8, if is_undo { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn StoreJobRunner.get_job(r: StoreJobRunner, job_id: str) -> Option<StoreJobRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let gr: Result<Option<StoreJobRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare(
+            "SELECT job_id, kind, target_id, plugin_id, COALESCE(record_owner, ''), record_owner IS NULL, crashes, waiting_new_code,
+                    let_through_once, waiting_plugin_loaded, retry_at_ms, backoff_ms, attempts, last_code_token, is_undo
+             FROM roam_store_jobs WHERE job_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        if st.step()? == .Row {
+            let ro: Option<str> = if st.col_i64(5) != 0 { .None } else { .Some(st.col_text(4)?) }
+            .Some(StoreJobRow {
+                job_id: st.col_text(0)?,
+                kind: StoreJobKind.from_name(st.col_text(1)?),
+                target_id: st.col_text(2)?,
+                plugin_id: st.col_text(3)?,
+                record_owner: ro,
+                crashes: st.col_i64(6).to_u64(),
+                waiting_new_code: st.col_i64(7) != 0,
+                let_through_once: st.col_i64(8) != 0,
+                waiting_plugin_loaded: st.col_i64(9) != 0,
+                retry_at_ms: st.col_i64(10),
+                backoff_ms: st.col_i64(11),
+                attempts: st.col_i64(12).to_u64(),
+                last_code_token: st.col_i64(13).to_u64(),
+                is_undo: st.col_i64(14) != 0,
+            })
+        } else {
+            .None
+        }
+    }
+    match gr { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn StoreJobRunner.pending_count(r: StoreJobRunner, kind: StoreJobKind) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match try {
+        let st = r.db.prepare("SELECT COUNT(*) FROM roam_store_jobs WHERE kind = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, kind.name())?
+        if st.step()? == .Row { st.col_i64(0).to_u64() } else { 0u64 }
+    } { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn StoreJobRunner.set_plugin_loaded(mut r: StoreJobRunner, plugin_id: str, loaded: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare("UPDATE roam_store_jobs SET waiting_plugin_loaded = ?2 WHERE plugin_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, plugin_id)?
+        st.bind_i64(2, if loaded { 0 } else { 1 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Notifies the runner of a plugin reload with `new_code_token`.
+/// Only releases waiting jobs whose owning plugin/record_owner matches AND whose code token changed!
+pub fn StoreJobRunner.notify_plugin_reload(
+    mut r: StoreJobRunner,
+    plugin_id: str,
+    new_code_token: u64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let ids_res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare("SELECT job_id FROM roam_store_jobs WHERE waiting_new_code = 1;")?
+        defer st.finalize()
+        let out: Vec<str> = []
+        while st.step()? == .Row { out.push(st.col_text(0)?) }
+        out
+    }
+    let ids = match ids_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    let jobs: Vec<StoreJobRow> = []
+    for i in 0..ids.len() {
+        if r.get_job(ids[i])? is .Some(jr) { jobs.push(jr) }
+    }
+
+    let woken = 0u64
+    for i in 0..jobs.len() {
+        let j = jobs[i]
+        // `Remove` code belongs to the store itself: only a new process incarnation wakes it.
+        if j.kind == .Remove { continue }
+        let owner_matches = match j.record_owner {
+            .Some(ro) => ro == plugin_id
+            .None => j.plugin_id == plugin_id
+        }
+        if !owner_matches { continue }
+        // Same contribution token = no new code!
+        if new_code_token == j.last_code_token { continue }
+        let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = r.db.prepare(
+                "UPDATE roam_store_jobs SET waiting_new_code = 0, let_through_once = 1, last_code_token = ?2 WHERE job_id = ?1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, j.job_id)?
+            st.bind_i64(2, new_code_token.to_i64())?
+            let _ = st.step()?
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+        woken += 1u64
+    }
+    woken
+}
+
+/// Checks whether a job is eligible to run at `now_ms`.
+pub fn StoreJobRunner.can_run(r: StoreJobRunner, job_id: str, now_ms: i64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(j) = r.get_job(job_id)? else { return false }
+    if j.waiting_plugin_loaded { return false }
+    if j.waiting_new_code && !j.let_through_once { return false }
+    if j.retry_at_ms > now_ms { return false }
+    true
+}
+
+/// Records a crash mid-hook; after 5 crashes, sets `waiting_new_code = 1`.
+pub fn StoreJobRunner.record_crash(mut r: StoreJobRunner, job_id: str, now_ms: i64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(j) = r.get_job(job_id)? else { return false }
+    let next_crashes = j.crashes + 1u64
+    let next_attempts = j.attempts + 1u64
+    let wait = next_crashes >= JOB_MAX_CRASHES_BEFORE_WAIT
+    r.runs_log.push((j.kind.name(), j.target_id.clone()))
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare(
+            "UPDATE roam_store_jobs SET crashes = ?2, attempts = ?3, waiting_new_code = ?4, let_through_once = 0, retry_at_ms = ?5 WHERE job_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        st.bind_i64(2, next_crashes.to_i64())?
+        st.bind_i64(3, next_attempts.to_i64())?
+        st.bind_i64(4, if wait { 1 } else { 0 })?
+        st.bind_i64(5, now_ms)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    wait
+}
+
+/// Records a thrown hook error, logs it, and schedules exponential backoff retry.
+pub fn StoreJobRunner.record_throw(mut r: StoreJobRunner, job_id: str, now_ms: i64, err_msg: str) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(j) = r.get_job(job_id)? else { return 0 }
+    let delay = j.backoff_ms
+    let next_delay = delay * 2
+    r.runs_log.push((j.kind.name(), j.target_id.clone()))
+    r.error_log.push("the retirement of ${j.target_id}: $err_msg")
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare(
+            "UPDATE roam_store_jobs SET attempts = ?2, retry_at_ms = ?3, backoff_ms = ?4 WHERE job_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        st.bind_i64(2, (j.attempts + 1u64).to_i64())?
+        st.bind_i64(3, now_ms + delay)?
+        st.bind_i64(4, next_delay)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    delay
+}
+
+/// Completes a job if no calls ran during/after `mark`; otherwise keeps it queued and increments `cleanup_reruns`.
+pub fn StoreJobRunner.run_with_call_watch(
+    mut r: StoreJobRunner,
+    job_id: str,
+    watch: CallWatch,
+    mark: CallMark,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(j) = r.get_job(job_id)? else { return false }
+    if !r.can_run(job_id, now_ms)? { return false }
+    r.runs_log.push((j.kind.name(), j.target_id.clone()))
+    if j.is_undo || r.calls.quiet_since(watch, mark) {
+        let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = r.db.prepare("DELETE FROM roam_store_jobs WHERE job_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, job_id)?
+            let _ = st.step()?
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+        return true
+    }
+    // Wait until idle; when caller ends, next pass reruns and increments `cleanup_reruns`.
+    if r.calls.is_idle(watch) {
+        r.cleanup_reruns += 1u64
+        let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = r.db.prepare("UPDATE roam_store_jobs SET attempts = attempts + 1 WHERE job_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, job_id)?
+            let _ = st.step()?
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    false
+}
+
+/// Drops a pending job (e.g. a thing moved out of a removed workspace keeps its data).
+pub fn StoreJobRunner.cancel_job(mut r: StoreJobRunner, job_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = r.db.prepare("DELETE FROM roam_store_jobs WHERE job_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}

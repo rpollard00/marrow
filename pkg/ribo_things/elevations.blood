@@ -1,0 +1,836 @@
+/// SQLite-backed Elevations store (`elevations.ts`, `elevations.test.ts`):
+/// - Temporary or standing Admin grant for a party (person, group, or session's agents) at a workspace.
+/// - Integrated with `ExpiriesQueue` for automatic expiry, re-arming for nearer end, and reopen sweep.
+/// - Automatically marks an elevated agent's own session `private = 1` when elevated outside it;
+///   keeps it private after take-back/expiry until holders open it; restores re-close active elevations
+///   and sweep expired ones without closing the session.
+/// - Cascades on person removal, group removal, place removal, session removal, and moves leaving a
+///   group's manager subtree (counted with role rows); move reports name elevated parties losing Admin.
+/// - Incremental walk counter (`role_walks`) tracks only holders at and below the changed elevation's place.
+namespace marrow.ribo_things
+
+@derive(Eq, Show)
+pub struct ElevationRow {
+    pub at_workspace: str
+    pub party_key: str
+    pub until_ms: i64 // 0 = no end (NO_TIME)
+    pub by_key: str
+}
+
+@derive(Eq, Show)
+pub struct ElevationMoveReport {
+    pub parties: Vec<(str, str)> // (party_key, "admin")
+}
+
+@derive(Eq, Show)
+pub struct ElevationWatcher {
+    pub workspace_id: str
+    pub party_key: str
+    pub last_rung: AccessRung
+    pub told_count: u64
+}
+
+pub struct ElevationStore {
+    pub db: marrow.cyto_sqlite.Db
+    pub expiries: ExpiriesQueue
+    pub role_walks: u64
+    pub watchers: Vec<ElevationWatcher>
+}
+
+pub fn init_elevation_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS elev_workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            is_private INTEGER NOT NULL DEFAULT 0,
+            archived_at INTEGER NOT NULL DEFAULT 0,
+            removed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS elev_persons (
+            person_id TEXT PRIMARY KEY,
+            removed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS elev_groups (
+            group_id TEXT PRIMARY KEY,
+            manager_workspace_id TEXT,
+            removed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS elev_group_members (
+            group_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            PRIMARY KEY (group_id, person_id)
+        );
+        CREATE TABLE IF NOT EXISTS elev_roles (
+            workspace_id TEXT NOT NULL,
+            party_key TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, party_key)
+        );
+        CREATE TABLE IF NOT EXISTS elev_elevations (
+            at_workspace TEXT NOT NULL,
+            party_key TEXT NOT NULL,
+            until_ms INTEGER NOT NULL DEFAULT 0,
+            by_key TEXT NOT NULL,
+            PRIMARY KEY (at_workspace, party_key)
+        );"
+    match try db.exec(sql) {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.open(move db: marrow.cyto_sqlite.Db, now_ms: i64) -> ElevationStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match try init_elevation_store(db) {
+        .Ok(_) => {}
+        .Err(e) => { db.close(); fail move e }
+    }
+    let st_store = ElevationStore {
+        db,
+        expiries: ExpiriesQueue.new(now_ms),
+        role_walks: 0u64,
+        watchers: [],
+    }
+    // Sweep elevations whose end passed while store was closed.
+    match try st_store.sweep_expired(now_ms) {
+        .Ok(_) => {}
+        .Err(e) => { st_store.db.close(); fail move e }
+    }
+    // Re-arm remaining timed elevations into ExpiriesQueue.
+    let all = match try st_store.list_all_elevations() {
+        .Ok(rows) => rows
+        .Err(e) => { st_store.db.close(); fail move e }
+    }
+    for i in 0..all.len() {
+        if all[i].until_ms > 0 {
+            let ek = "${all[i].at_workspace}|${all[i].party_key}"
+            st_store.expiries.set("elev", ek, ek, .Some(all[i].until_ms))
+        }
+    }
+    st_store
+}
+
+pub fn ElevationStore.add_workspace(
+    mut s: ElevationStore,
+    workspace_id: str,
+    parent_id: Option<str>,
+    is_private: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "INSERT OR REPLACE INTO elev_workspaces (workspace_id, parent_id, is_private, archived_at, removed)
+             VALUES (?1, ?2, ?3, 0, 0);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        match parent_id {
+            .Some(p) => st.bind_text(2, p)?
+            .None => st.bind_null(2)?
+        }
+        st.bind_i64(3, if is_private { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.add_person(mut s: ElevationStore, person_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("INSERT OR REPLACE INTO elev_persons (person_id, removed) VALUES (?1, 0);")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.add_group(mut s: ElevationStore, group_id: str, manager_workspace_id: Option<str>) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("INSERT OR REPLACE INTO elev_groups (group_id, manager_workspace_id, removed) VALUES (?1, ?2, 0);")?
+        defer st.finalize()
+        st.bind_text(1, group_id)?
+        match manager_workspace_id {
+            .Some(m) => st.bind_text(2, m)?
+            .None => st.bind_null(2)?
+        }
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.set_role(
+    mut s: ElevationStore,
+    workspace_id: str,
+    party_key: str,
+    role: AccessRung
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("INSERT OR REPLACE INTO elev_roles (workspace_id, party_key, role) VALUES (?1, ?2, ?3);")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, party_key)?
+        st.bind_text(3, role.as_str())?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.roles_at(s: ElevationStore, workspace_id: str) -> Vec<(str, AccessRung)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<(str, AccessRung)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("SELECT party_key, role FROM elev_roles WHERE workspace_id = ?1 ORDER BY party_key ASC;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        let out: Vec<(str, AccessRung)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, AccessRung.from_str(st.col_text(1)?)))
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn ws_info(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Option<(Option<str>, bool, bool, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<(Option<str>, bool, bool, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT COALESCE(parent_id, ''), parent_id IS NULL, is_private, archived_at, removed FROM elev_workspaces WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        if st.step()? == .Row {
+            let par: Option<str> = if st.col_i64(1) != 0 { .None } else { .Some(st.col_text(0)?) }
+            .Some((par, st.col_i64(2) != 0, st.col_i64(3) != 0, st.col_i64(4) != 0))
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.is_private(s: ElevationStore, workspace_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match ws_info(s.db, workspace_id)? {
+        .Some((_, priv_flag, _, _)) => priv_flag
+        .None => false
+    }
+}
+
+priv fn elev_set_private_raw(db: marrow.cyto_sqlite.Db, workspace_id: str, priv_flag: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE elev_workspaces SET is_private = ?2 WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_i64(2, if priv_flag { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn agent_session_of_party(party_key: str) -> Option<str> {
+    if party_key.starts_with("agent/") {
+        .Some(party_key[6u64..party_key.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn person_id_of_party(party_key: str) -> Option<str> {
+    if party_key.starts_with("person/") {
+        .Some(party_key[7u64..party_key.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn group_id_of_party(party_key: str) -> Option<str> {
+    if party_key.starts_with("group/") {
+        .Some(party_key[6u64..party_key.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn is_ws_archived_chain(db: marrow.cyto_sqlite.Db, workspace_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cur: Option<str> = .Some(workspace_id.clone())
+    let guard = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let .Some(id) = cur else { break }
+        let .Some((par, _, arch, removed)) = ws_info(db, id)? else { return true }
+        if arch || removed { return true }
+        cur = par
+    }
+    false
+}
+
+priv fn is_in_subtree(db: marrow.cyto_sqlite.Db, candidate: str, root: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cur: Option<str> = .Some(candidate.clone())
+    let guard = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let .Some(id) = cur else { break }
+        if id == root { return true }
+        let .Some((par, _, _, _)) = ws_info(db, id)? else { return false }
+        cur = par
+    }
+    false
+}
+
+priv fn is_elev_active_raw(db: marrow.cyto_sqlite.Db, at_workspace: str, party_key: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let exists: bool = match try {
+        let st = db.prepare("SELECT 1 FROM elev_elevations WHERE at_workspace = ?1 AND party_key = ?2;")?
+        defer st.finalize()
+        st.bind_text(1, at_workspace)?
+        st.bind_text(2, party_key)?
+        st.step()? == .Row
+    } {
+        .Ok(b) => b
+        .Err(e) => fail map_sql_err(e)
+    }
+    if !exists { return false }
+    if is_ws_archived_chain(db, at_workspace)? { return false }
+    if agent_session_of_party(party_key) is .Some(sid) {
+        if is_ws_archived_chain(db, sid)? { return false }
+    }
+    true
+}
+
+pub fn ElevationStore.is_elevated_active(s: ElevationStore, at_workspace: str, party_key: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    is_elev_active_raw(s.db, at_workspace, party_key)?
+}
+
+pub fn ElevationStore.list_all_elevations(s: ElevationStore) -> Vec<ElevationRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<ElevationRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("SELECT at_workspace, party_key, until_ms, by_key FROM elev_elevations ORDER BY at_workspace, party_key;")?
+        defer st.finalize()
+        let out: Vec<ElevationRow> = []
+        while st.step()? == .Row {
+            out.push(ElevationRow {
+                at_workspace: st.col_text(0)?,
+                party_key: st.col_text(1)?,
+                until_ms: st.col_i64(2),
+                by_key: st.col_text(3)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.elevations_of(s: ElevationStore, party_key: str) -> Vec<ElevationRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<ElevationRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("SELECT at_workspace, party_key, until_ms, by_key FROM elev_elevations WHERE party_key = ?1 ORDER BY at_workspace;")?
+        defer st.finalize()
+        st.bind_text(1, party_key)?
+        let out: Vec<ElevationRow> = []
+        while st.step()? == .Row {
+            out.push(ElevationRow {
+                at_workspace: st.col_text(0)?,
+                party_key: st.col_text(1)?,
+                until_ms: st.col_i64(2),
+                by_key: st.col_text(3)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn ElevationStore.elevations_at(s: ElevationStore, at_workspace: str) -> Vec<ElevationRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<ElevationRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("SELECT at_workspace, party_key, until_ms, by_key FROM elev_elevations WHERE at_workspace = ?1 ORDER BY party_key;")?
+        defer st.finalize()
+        st.bind_text(1, at_workspace)?
+        let out: Vec<ElevationRow> = []
+        while st.step()? == .Row {
+            out.push(ElevationRow {
+                at_workspace: st.col_text(0)?,
+                party_key: st.col_text(1)?,
+                until_ms: st.col_i64(2),
+                by_key: st.col_text(3)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => rows
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Computes `party_key`'s effective role at `workspace_id`, honoring Private stops and active elevations.
+pub fn ElevationStore.role_at(mut s: ElevationStore, workspace_id: str, party_key: str) -> AccessRung
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    s.role_walks += 1u64
+    let cur: Option<str> = .Some(workspace_id.clone())
+    let best = AccessRung.None
+    let guard = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let .Some(id) = cur else { break }
+        let .Some((par, is_priv, _, _)) = ws_info(s.db, id)? else { break }
+        if is_elev_active_raw(s.db, id, party_key)? {
+            return .Admin
+        }
+        let r: Result<Option<AccessRung>, marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("SELECT role FROM elev_roles WHERE workspace_id = ?1 AND party_key = ?2;")?
+            defer st.finalize()
+            st.bind_text(1, id)?
+            st.bind_text(2, party_key)?
+            if st.step()? == .Row { .Some(AccessRung.from_str(st.col_text(0)?)) } else { .None }
+        }
+        let rv_opt = match r {
+            .Ok(v) => v
+            .Err(e) => fail map_sql_err(e)
+        }
+        if rv_opt is .Some(rv) {
+            if rv.rank() > best.rank() { best = rv }
+        }
+        if is_priv { break }
+        cur = par
+    }
+    best
+}
+
+/// Computes `(present, inert)` for `party_key` at `workspace_id`.
+/// An elevation makes its party present at its place; ancestors on the path are inert (`present = false`).
+pub fn ElevationStore.presence_at(mut s: ElevationStore, workspace_id: str, party_key: str) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.role_at(workspace_id, party_key)? != .None {
+        return .Some(true)
+    }
+    // Check if party has any active elevation strictly below `workspace_id`.
+    let elevs = s.elevations_of(party_key)?
+    for i in 0..elevs.len() {
+        let at = elevs[i].at_workspace
+        if at != workspace_id && is_elev_active_raw(s.db, at, party_key)? && is_in_subtree(s.db, at, workspace_id)? {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+/// Returns places where `party_key` is offered by pickers (present via role or active elevation).
+pub fn ElevationStore.offering_places(s: ElevationStore, party_key: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let out: Vec<str> = []
+    let role_places: Vec<str> = match try {
+        let st = s.db.prepare("SELECT workspace_id FROM elev_roles WHERE party_key = ?1 AND role != 'none';")?
+        defer st.finalize()
+        st.bind_text(1, party_key)?
+        let v: Vec<str> = []
+        while st.step()? == .Row { v.push(st.col_text(0)?) }
+        v
+    } {
+        .Ok(v) => v
+        .Err(e) => fail map_sql_err(e)
+    }
+    for i in 0..role_places.len() {
+        if !is_ws_archived_chain(s.db, role_places[i])? && !out.contains(role_places[i]) {
+            out.push(role_places[i].clone())
+        }
+    }
+    let elevs = s.elevations_of(party_key)?
+    for i in 0..elevs.len() {
+        let at = elevs[i].at_workspace
+        if is_elev_active_raw(s.db, at, party_key)? && !out.contains(at) {
+            out.push(at.clone())
+        }
+    }
+    out
+}
+
+pub fn ElevationStore.attach_watcher(mut s: ElevationStore, workspace_id: str, party_key: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let r = s.role_at(workspace_id, party_key)?
+    s.watchers.push(ElevationWatcher {
+        workspace_id: workspace_id.clone(),
+        party_key: party_key.clone(),
+        last_rung: r,
+        told_count: 0u64,
+    })
+}
+
+priv fn notify_elevation_watchers(mut s: ElevationStore, at_workspace: str, party_key: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    for i in 0..s.watchers.len() {
+        if s.watchers[i].party_key == party_key && is_in_subtree(s.db, s.watchers[i].workspace_id, at_workspace)? {
+            let next_r = s.role_at(s.watchers[i].workspace_id, party_key)?
+            if next_r != s.watchers[i].last_rung {
+                s.watchers[i].last_rung = next_r
+                s.watchers[i].told_count += 1u64
+            }
+        }
+    }
+}
+
+/// Grants or replaces an elevation for `(at_workspace, party_key)`.
+pub fn ElevationStore.elevate(
+    mut s: ElevationStore,
+    at_workspace: str,
+    party_key: str,
+    until_ms: i64,
+    by_key: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if until_ms < 0 || (until_ms > 0 && until_ms <= s.expiries.clock.now_ms) {
+        fail .InvalidInput { msg: "elevation ends in the future" }
+    }
+    if person_id_of_party(party_key) is .Some(pid) {
+        let exists: bool = match try {
+            let st = s.db.prepare("SELECT 1 FROM elev_persons WHERE person_id = ?1 AND removed = 0;")?
+            defer st.finalize()
+            st.bind_text(1, pid)?
+            st.step()? == .Row
+        } { .Ok(b) => b, .Err(e) => fail map_sql_err(e) }
+        if !exists { fail .InvalidInput { msg: "no person '$pid'" } }
+    }
+    if group_id_of_party(party_key) is .Some(gid) {
+        let exists: bool = match try {
+            let st = s.db.prepare("SELECT 1 FROM elev_groups WHERE group_id = ?1 AND removed = 0;")?
+            defer st.finalize()
+            st.bind_text(1, gid)?
+            st.step()? == .Row
+        } { .Ok(b) => b, .Err(e) => fail map_sql_err(e) }
+        if !exists { fail .InvalidInput { msg: "no group '$gid'" } }
+    }
+    if agent_session_of_party(party_key) is .Some(sid) {
+        let .Some((_, _, _, removed)) = ws_info(s.db, sid)? else {
+            fail .InvalidInput { msg: "removed session '$sid'" }
+        }
+        if removed || is_ws_archived_chain(s.db, sid)? {
+            fail .InvalidInput { msg: "archived or removed session '$sid'" }
+        }
+        // Grant outside the agents' own session makes the session Private in the same commit.
+        if at_workspace != sid {
+            elev_set_private_raw(s.db, sid, true)?
+        }
+    }
+
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "INSERT OR REPLACE INTO elev_elevations (at_workspace, party_key, until_ms, by_key)
+             VALUES (?1, ?2, ?3, ?4);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, at_workspace)?
+        st.bind_text(2, party_key)?
+        st.bind_i64(3, until_ms)?
+        st.bind_text(4, by_key)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+
+    let ek = "$at_workspace|$party_key"
+    if until_ms > 0 {
+        s.expiries.set("elev", ek, ek, .Some(until_ms))
+    } else {
+        s.expiries.set("elev", ek, ek, .None)
+    }
+    notify_elevation_watchers(mut s, at_workspace, party_key)?
+}
+
+/// Attempts to change a workspace's Private flag; refuses opening a session with a standing external elevation.
+pub fn ElevationStore.set_private(mut s: ElevationStore, workspace_id: str, priv_flag: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if !priv_flag {
+        let party = "agent/$workspace_id"
+        let elevs = s.elevations_of(party)?
+        for i in 0..elevs.len() {
+            if elevs[i].at_workspace != workspace_id && is_elev_active_raw(s.db, elevs[i].at_workspace, party)? {
+                fail .InvalidInput { msg: "session stays Private while elevated outside it" }
+            }
+        }
+    }
+    elev_set_private_raw(s.db, workspace_id, priv_flag)?
+}
+
+/// Removes an elevation. If `caller_key` is provided, requires Share (Admin) at `at_workspace`
+/// (which includes the elevated agents themselves via their elevation).
+pub fn ElevationStore.take_back(
+    mut s: ElevationStore,
+    at_workspace: str,
+    party_key: str,
+    caller_key: Option<str>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if caller_key is .Some(ck) {
+        if s.role_at(at_workspace, ck)? != .Admin {
+            fail .Forbidden { reason: "caller has no Share at $at_workspace" }
+        }
+    }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("DELETE FROM elev_elevations WHERE at_workspace = ?1 AND party_key = ?2;")?
+        defer st.finalize()
+        st.bind_text(1, at_workspace)?
+        st.bind_text(2, party_key)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+    let ek = "$at_workspace|$party_key"
+    s.expiries.set("elev", ek, ek, .None)
+    notify_elevation_watchers(mut s, at_workspace, party_key)?
+}
+
+pub fn ElevationStore.sweep_expired(mut s: ElevationStore, now_ms: i64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let expired: Vec<(str, str)> = match try {
+        let st = s.db.prepare("SELECT at_workspace, party_key FROM elev_elevations WHERE until_ms > 0 AND until_ms <= ?1;")?
+        defer st.finalize()
+        st.bind_i64(1, now_ms)?
+        let v: Vec<(str, str)> = []
+        while st.step()? == .Row { v.push((st.col_text(0)?, st.col_text(1)?)) }
+        v
+    } { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+
+    for i in 0..expired.len() {
+        let (at, pk) = expired[i]
+        s.take_back(at, pk, .None)?
+    }
+    expired.len()
+}
+
+pub fn ElevationStore.advance_clock(mut s: ElevationStore, delta_ms: i64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    s.expiries.advance(delta_ms)
+    s.sweep_expired(s.expiries.clock.now_ms)?
+}
+
+pub fn ElevationStore.set_archived(mut s: ElevationStore, workspace_id: str, archived: bool, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE elev_workspaces SET archived_at = ?2 WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_i64(2, if archived { if now_ms > 0 { now_ms } else { 1 } } else { 0 })?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+    if !archived {
+        // Restore sweeps expired elevations FIRST so ended ones never close any session.
+        let _ = s.sweep_expired(now_ms)?
+        // Any remaining active external agent elevation at or below this place re-closes its session.
+        let all = s.list_all_elevations()?
+        for i in 0..all.len() {
+            let row = all[i]
+            if is_in_subtree(s.db, row.at_workspace, workspace_id)? {
+                if agent_session_of_party(row.party_key) is .Some(sid) {
+                    if row.at_workspace != sid && is_elev_active_raw(s.db, row.at_workspace, row.party_key)? {
+                        elev_set_private_raw(s.db, sid, true)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn ElevationStore.remove_person(mut s: ElevationStore, person_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE elev_persons SET removed = 1 WHERE person_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        let _ = st.step()?
+        let st2 = s.db.prepare("DELETE FROM elev_elevations WHERE party_key = ?1;")?
+        defer st2.finalize()
+        st2.bind_text(1, "person/$person_id")?
+        let _ = st2.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ElevationStore.remove_group(mut s: ElevationStore, group_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE elev_groups SET removed = 1 WHERE group_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, group_id)?
+        let _ = st.step()?
+        let st2 = s.db.prepare("DELETE FROM elev_elevations WHERE party_key = ?1;")?
+        defer st2.finalize()
+        st2.bind_text(1, "group/$group_id")?
+        let _ = st2.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn ElevationStore.remove_workspace(mut s: ElevationStore, workspace_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE elev_workspaces SET removed = 1 WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        let _ = st.step()?
+        let st2 = s.db.prepare("DELETE FROM elev_elevations WHERE at_workspace = ?1 OR party_key = ?2;")?
+        defer st2.finalize()
+        st2.bind_text(1, workspace_id)?
+        st2.bind_text(2, "agent/$workspace_id")?
+        let _ = st2.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Computes which elevated parties above `workspace_id` lose Admin when `workspace_id` moves to `to_parent`.
+pub fn ElevationStore.move_report(s: ElevationStore, workspace_id: str, to_parent: str) -> ElevationMoveReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let all = s.list_all_elevations()?
+    let parties: Vec<(str, str)> = []
+    for i in 0..all.len() {
+        let row = all[i]
+        let above_src = row.at_workspace != workspace_id && is_in_subtree(s.db, workspace_id, row.at_workspace)?
+        let above_dst = is_in_subtree(s.db, to_parent, row.at_workspace)?
+        if above_src && !above_dst && is_elev_active_raw(s.db, row.at_workspace, row.party_key)? {
+            parties.push((row.party_key.clone(), "admin"))
+        }
+    }
+    ElevationMoveReport { parties: move parties }
+}
+
+/// Moves `workspace_id` under `to_parent`, deleting any group elevation whose managing workspace
+/// no longer covers `workspace_id`, returning the count of removed rows.
+pub fn ElevationStore.move_workspace(mut s: ElevationStore, workspace_id: str, to_parent: str) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE elev_workspaces SET parent_id = ?2 WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, to_parent)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+
+    let removed_count = 0u64
+    let at_rows = s.elevations_at(workspace_id)?
+    for i in 0..at_rows.len() {
+        let pk = at_rows[i].party_key
+        if group_id_of_party(pk) is .Some(gid) {
+            let mgr_res: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+                let st = s.db.prepare("SELECT COALESCE(manager_workspace_id, ''), manager_workspace_id IS NULL FROM elev_groups WHERE group_id = ?1;")?
+                defer st.finalize()
+                st.bind_text(1, gid)?
+                if st.step()? == .Row && st.col_i64(1) == 0 { .Some(st.col_text(0)?) } else { .None }
+            }
+            let mgr = match mgr_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+            if mgr is .Some(mws) {
+                if !is_in_subtree(s.db, workspace_id, mws)? {
+                    s.take_back(workspace_id, pk, .None)?
+                    removed_count += 1u64
+                }
+            }
+        }
+    }
+    removed_count
+}

@@ -1,0 +1,493 @@
+/// Virtual-clock expiry queue (`expiries.ts`) and deadline scheduler loop (`deadlines.ts`)
+/// for `marrow.ribo_things`:
+/// - `ExpiriesQueue`: single-timer earliest-deadline queue with move/replace semantics,
+///   owner drop, batch reconciliation, error isolation, close, and stepped `i32::MAX` delays.
+/// - `DeadlineLoop`: arms on head change, pauses during restore (firing overdue expiry when
+///   restore ends), retries failed read/write turns after 1000ms backoff, and disarms on cancel.
+namespace marrow.ribo_things
+
+pub const MAX_SETTIMEOUT_MS: i64 = 2147483647
+pub const DEADLINE_RETRY_BACKOFF_MS: i64 = 1000
+
+@derive(Eq, Show)
+pub struct ExpiryEntry {
+    pub owner: str
+    pub key: str
+    pub value: str
+    pub at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct ScheduledTimer {
+    pub id: u64
+    pub fire_at_ms: i64
+    pub delay_ms: i64
+}
+
+/// Deterministic virtual clock supporting timer arming, cancellation, and advancement.
+pub struct VirtualClock {
+    pub now_ms: i64
+    pub next_id: u64
+    pub timers: Vec<ScheduledTimer>
+    pub armed_delays: Vec<i64>
+}
+
+pub fn VirtualClock.new(start_ms: i64) -> VirtualClock {
+    VirtualClock {
+        now_ms: start_ms,
+        next_id: 1u64,
+        timers: [],
+        armed_delays: [],
+    }
+}
+
+pub fn VirtualClock.armed_count(c: VirtualClock) -> u64 {
+    c.timers.len()
+}
+
+pub fn VirtualClock.arm(mut c: VirtualClock, delay_ms: i64) -> u64 {
+    let clamped = if delay_ms < 0 { 0 } else { delay_ms }
+    let id = c.next_id
+    c.next_id += 1u64
+    c.armed_delays.push(clamped)
+    c.timers.push(ScheduledTimer {
+        id,
+        fire_at_ms: c.now_ms + clamped,
+        delay_ms: clamped,
+    })
+    id
+}
+
+pub fn VirtualClock.disarm(mut c: VirtualClock, id: u64) -> bool {
+    let next: Vec<ScheduledTimer> = []
+    let removed = false
+    for i in 0..c.timers.len() {
+        if c.timers[i].id == id {
+            removed = true
+        } else {
+            next.push(ScheduledTimer {
+                id: c.timers[i].id,
+                fire_at_ms: c.timers[i].fire_at_ms,
+                delay_ms: c.timers[i].delay_ms,
+            })
+        }
+    }
+    c.timers = move next
+    removed
+}
+
+pub fn VirtualClock.last_armed_delay(c: VirtualClock) -> Option<i64> {
+    if c.armed_delays.len() == 0u64 {
+        .None
+    } else {
+        .Some(c.armed_delays[c.armed_delays.len() - 1u64])
+    }
+}
+
+/// Stepped delay handle mirroring `SYSTEM_CLOCK.setTimer` for delays past `2_147_483_647` ms.
+pub struct SteppedTimer {
+    pub remaining_ms: i64
+    pub armed: bool
+    pub fired_count: u64
+    pub last_step_ms: i64
+}
+
+pub fn SteppedTimer.start(delay_ms: i64) -> SteppedTimer {
+    let step = if delay_ms > MAX_SETTIMEOUT_MS { MAX_SETTIMEOUT_MS } else if delay_ms < 0 { 0 } else { delay_ms }
+    let rem = if delay_ms < 0 { 0 } else { delay_ms }
+    SteppedTimer {
+        remaining_ms: rem,
+        armed: true,
+        fired_count: 0u64,
+        last_step_ms: step,
+    }
+}
+
+pub fn SteppedTimer.disarm(mut t: SteppedTimer) -> () {
+    t.armed = false
+}
+
+pub fn SteppedTimer.tick(mut t: SteppedTimer, delta_ms: i64) -> bool {
+    if !t.armed || delta_ms < 0 {
+        return false
+    }
+    let step = if delta_ms > MAX_SETTIMEOUT_MS { MAX_SETTIMEOUT_MS } else { delta_ms }
+    if step >= t.remaining_ms {
+        t.remaining_ms = 0
+        t.armed = false
+        t.fired_count += 1u64
+        t.last_step_ms = 0
+        return true
+    }
+    t.remaining_ms -= step
+    t.last_step_ms = if t.remaining_ms > MAX_SETTIMEOUT_MS { MAX_SETTIMEOUT_MS } else { t.remaining_ms }
+    false
+}
+
+/// Single-timer expiry queue keyed by `(owner, key)` with earliest-first dispatch.
+pub struct ExpiriesQueue {
+    pub clock: VirtualClock
+    pub entries: Vec<ExpiryEntry>
+    pub handed_batches: Vec<Vec<ExpiryEntry>>
+    pub reported_errors: Vec<str>
+    pub closed: bool
+    priv timer_id: Option<u64>
+    priv timer_at_ms: Option<i64>
+    priv batch_depth: u64
+    priv fail_next_batch: bool
+}
+
+pub fn ExpiriesQueue.new(start_ms: i64) -> ExpiriesQueue {
+    ExpiriesQueue {
+        clock: VirtualClock.new(start_ms),
+        entries: [],
+        handed_batches: [],
+        reported_errors: [],
+        closed: false,
+        timer_id: .None,
+        timer_at_ms: .None,
+        batch_depth: 0u64,
+        fail_next_batch: false,
+    }
+}
+
+pub fn ExpiriesQueue.size(q: ExpiriesQueue) -> u64 {
+    q.entries.len()
+}
+
+pub fn ExpiriesQueue.fail_next(mut q: ExpiriesQueue) -> () {
+    q.fail_next_batch = true
+}
+
+priv fn earliest_entry_time(entries: [ExpiryEntry]) -> Option<i64> {
+    if entries.len() == 0u64 {
+        return .None
+    }
+    let min_t = entries[0].at_ms
+    for i in 1..entries.len() {
+        if entries[i].at_ms < min_t {
+            min_t = entries[i].at_ms
+        }
+    }
+    .Some(min_t)
+}
+
+priv fn disarm_queue_timer(mut q: ExpiriesQueue) -> () {
+    match q.timer_id {
+        .Some(id) => {
+            let _ = q.clock.disarm(id)
+            q.timer_id = .None
+            q.timer_at_ms = .None
+        }
+        .None => {}
+    }
+}
+
+priv fn reconcile_queue_timer(mut q: ExpiriesQueue) -> () {
+    if q.closed || q.batch_depth > 0u64 {
+        return
+    }
+    let .Some(top_at) = earliest_entry_time(q.entries.view_of()) else {
+        disarm_queue_timer(mut q)
+        return
+    }
+    match q.timer_at_ms {
+        .Some(cur_at) => {
+            if top_at < cur_at {
+                disarm_queue_timer(mut q)
+                let delay = top_at - q.clock.now_ms
+                let tid = q.clock.arm(delay)
+                q.timer_id = .Some(tid)
+                q.timer_at_ms = .Some(top_at)
+            }
+        }
+        .None => {
+            let delay = top_at - q.clock.now_ms
+            let tid = q.clock.arm(delay)
+            q.timer_id = .Some(tid)
+            q.timer_at_ms = .Some(top_at)
+        }
+    }
+}
+
+/// Inserts, moves, or removes an expiry entry for `(owner, key)`.
+pub fn ExpiriesQueue.set(
+    mut q: ExpiriesQueue,
+    owner: str,
+    key: str,
+    value: str,
+    at_ms: Option<i64>
+) -> () {
+    if q.closed { return }
+    let next: Vec<ExpiryEntry> = []
+    for i in 0..q.entries.len() {
+        if !(q.entries[i].owner == owner && q.entries[i].key == key) {
+            next.push(ExpiryEntry {
+                owner: q.entries[i].owner.clone(),
+                key: q.entries[i].key.clone(),
+                value: q.entries[i].value.clone(),
+                at_ms: q.entries[i].at_ms,
+            })
+        }
+    }
+    match at_ms {
+        .Some(t) => next.push(ExpiryEntry {
+            owner: owner.clone(),
+            key: key.clone(),
+            value: value.clone(),
+            at_ms: t,
+        })
+        .None => {}
+    }
+    q.entries = move next
+    if at_ms.is_none() {
+        let next_min = earliest_entry_time(q.entries.view_of())
+        match next_min {
+            .None => disarm_queue_timer(mut q)
+            .Some(m) => {
+                if q.timer_at_ms != .Some(m) {
+                    disarm_queue_timer(mut q)
+                    if q.batch_depth == 0u64 {
+                        let tid = q.clock.arm(m - q.clock.now_ms)
+                        q.timer_id = .Some(tid)
+                        q.timer_at_ms = .Some(m)
+                    }
+                }
+            }
+        }
+    } else {
+        reconcile_queue_timer(mut q)
+    }
+}
+
+pub fn ExpiriesQueue.drop_owner(mut q: ExpiriesQueue, owner: str) -> () {
+    if q.closed { return }
+    let next: Vec<ExpiryEntry> = []
+    for i in 0..q.entries.len() {
+        if q.entries[i].owner != owner {
+            next.push(ExpiryEntry {
+                owner: q.entries[i].owner.clone(),
+                key: q.entries[i].key.clone(),
+                value: q.entries[i].value.clone(),
+                at_ms: q.entries[i].at_ms,
+            })
+        }
+    }
+    q.entries = move next
+    match earliest_entry_time(q.entries.view_of()) {
+        .None => disarm_queue_timer(mut q)
+        .Some(m) => {
+            if q.batch_depth == 0u64 && q.timer_at_ms != .Some(m) {
+                disarm_queue_timer(mut q)
+                let tid = q.clock.arm(m - q.clock.now_ms)
+                q.timer_id = .Some(tid)
+                q.timer_at_ms = .Some(m)
+            }
+        }
+    }
+}
+
+pub fn ExpiriesQueue.begin_batch(mut q: ExpiriesQueue) -> () {
+    q.batch_depth += 1u64
+}
+
+pub fn ExpiriesQueue.end_batch(mut q: ExpiriesQueue) -> () {
+    if q.batch_depth > 0u64 {
+        q.batch_depth -= 1u64
+    }
+    if q.batch_depth == 0u64 {
+        disarm_queue_timer(mut q)
+        reconcile_queue_timer(mut q)
+    }
+}
+
+pub fn ExpiriesQueue.close(mut q: ExpiriesQueue) -> () {
+    q.closed = true
+    disarm_queue_timer(mut q)
+}
+
+/// Advances the queue's clock by `delta_ms`, firing due entries earliest-first in timestamp groups.
+pub fn ExpiriesQueue.advance(mut q: ExpiriesQueue, delta_ms: i64) -> () {
+    if q.closed { return }
+    let target_now = q.clock.now_ms + delta_ms
+    while !q.closed {
+        let .Some(next_at) = earliest_entry_time(q.entries.view_of()) else {
+            disarm_queue_timer(mut q)
+            break
+        }
+        if next_at > target_now {
+            break
+        }
+        q.clock.now_ms = next_at
+        disarm_queue_timer(mut q)
+        let due: Vec<ExpiryEntry> = []
+        let remaining: Vec<ExpiryEntry> = []
+        for i in 0..q.entries.len() {
+            let e = q.entries[i]
+            if e.at_ms == next_at {
+                due.push(ExpiryEntry {
+                    owner: e.owner.clone(),
+                    key: e.key.clone(),
+                    value: e.value.clone(),
+                    at_ms: e.at_ms,
+                })
+            } else {
+                remaining.push(ExpiryEntry {
+                    owner: e.owner.clone(),
+                    key: e.key.clone(),
+                    value: e.value.clone(),
+                    at_ms: e.at_ms,
+                })
+            }
+        }
+        q.entries = move remaining
+        q.handed_batches.push(move due)
+        if q.fail_next_batch {
+            q.fail_next_batch = false
+            q.reported_errors.push("boom")
+        }
+        reconcile_queue_timer(mut q)
+    }
+    q.clock.now_ms = target_now
+}
+
+// ============================================================================
+// Request deadline loop (`deadlines.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DeadlineEntry {
+    pub request_id: str
+    pub at_ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeadlineFailMode {
+    None
+    FailFirstRead
+    FailFirstWrite
+}
+
+/// Coordinates request expiry scheduling against restore state, retry backoff, and cancellation.
+pub struct DeadlineLoop {
+    pub clock: VirtualClock
+    pub head: Option<DeadlineEntry>
+    pub restoring: bool
+    pub cancelled: bool
+    pub read_attempts: u64
+    pub write_attempts: u64
+    pub writes: Vec<DeadlineEntry>
+    priv timer_id: Option<u64>
+    priv fail_mode: DeadlineFailMode
+    priv in_backoff: bool
+}
+
+pub fn DeadlineLoop.new(start_ms: i64, move initial: Option<DeadlineEntry>, fail_mode: DeadlineFailMode) -> DeadlineLoop {
+    let lp = DeadlineLoop {
+        clock: VirtualClock.new(start_ms),
+        head: initial,
+        restoring: false,
+        cancelled: false,
+        read_attempts: 0u64,
+        write_attempts: 0u64,
+        writes: [],
+        timer_id: .None,
+        fail_mode,
+        in_backoff: false,
+    }
+    reconcile_deadline_loop(mut lp)
+    lp
+}
+
+priv fn disarm_deadline_timer(mut lp: DeadlineLoop) -> () {
+    match lp.timer_id {
+        .Some(id) => {
+            let _ = lp.clock.disarm(id)
+            lp.timer_id = .None
+        }
+        .None => {}
+    }
+}
+
+priv fn reconcile_deadline_loop(mut lp: DeadlineLoop) -> () {
+    disarm_deadline_timer(mut lp)
+    if lp.cancelled || lp.restoring {
+        return
+    }
+    lp.read_attempts += 1u64
+    if lp.fail_mode == .FailFirstRead && lp.read_attempts == 1u64 {
+        lp.in_backoff = true
+        let tid = lp.clock.arm(DEADLINE_RETRY_BACKOFF_MS)
+        lp.timer_id = .Some(tid)
+        return
+    }
+    let .Some(due) = lp.head else {
+        lp.in_backoff = false
+        return
+    }
+    let due_id = due.request_id.clone()
+    let due_at = due.at_ms
+    let delay = due_at - lp.clock.now_ms
+    if delay <= 0 {
+        lp.write_attempts += 1u64
+        if lp.fail_mode == .FailFirstWrite && lp.write_attempts == 1u64 {
+            lp.in_backoff = true
+            let tid = lp.clock.arm(DEADLINE_RETRY_BACKOFF_MS)
+            lp.timer_id = .Some(tid)
+            return
+        }
+        lp.in_backoff = false
+        lp.head = .None
+        lp.writes.push(DeadlineEntry { request_id: due_id, at_ms: due_at })
+    } else {
+        lp.in_backoff = false
+        let tid = lp.clock.arm(delay)
+        lp.timer_id = .Some(tid)
+    }
+}
+
+pub fn DeadlineLoop.set_head(mut lp: DeadlineLoop, move next: Option<DeadlineEntry>) -> () {
+    lp.head = next
+    reconcile_deadline_loop(mut lp)
+}
+
+pub fn DeadlineLoop.set_restoring(mut lp: DeadlineLoop, restoring: bool) -> () {
+    lp.restoring = restoring
+    reconcile_deadline_loop(mut lp)
+}
+
+pub fn DeadlineLoop.cancel(mut lp: DeadlineLoop) -> () {
+    lp.cancelled = true
+    lp.in_backoff = false
+    disarm_deadline_timer(mut lp)
+}
+
+pub fn DeadlineLoop.advance(mut lp: DeadlineLoop, delta_ms: i64) -> () {
+    if lp.cancelled { return }
+    lp.clock.now_ms += delta_ms
+    if lp.restoring { return }
+    let due_now = for i in 0..lp.clock.timers.len() {
+        if lp.clock.timers[i].fire_at_ms <= lp.clock.now_ms {
+            break true
+        }
+    } else {
+        false
+    }
+    if due_now {
+        if lp.in_backoff {
+            lp.in_backoff = false
+            disarm_deadline_timer(mut lp)
+            let .Some(due) = lp.head else { return }
+            let due_id = due.request_id.clone()
+            let due_at = due.at_ms
+            if lp.fail_mode == .FailFirstRead {
+                lp.read_attempts += 1u64
+            }
+            lp.write_attempts += 1u64
+            lp.head = .None
+            lp.writes.push(DeadlineEntry { request_id: due_id, at_ms: due_at })
+        } else {
+            reconcile_deadline_loop(mut lp)
+        }
+    }
+}
