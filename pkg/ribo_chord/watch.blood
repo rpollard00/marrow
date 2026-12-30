@@ -1,0 +1,701 @@
+/// Serialized watch handles (`Watch` for JSON frames with PendingOps folding and `NativeWatch`
+/// for in-process values with bounded 100-value collapse), modeling upstream
+/// `packages/chord/src/watch.ts` and `packages/chord/test/watch.test.ts`.
+/// The lifecycle is explicit and synchronous: `start`, `begin_call`/`finish_call` model the
+/// single-call-at-a-time microtask drain, while `advance`, `fail`, `end`, `end_after_delivery`,
+/// `stop`, `abort`, and `observe_abort` implement every terminal reason and reference release.
+namespace marrow.ribo_chord
+
+pub const MAX_PENDING_NATIVE_VALUES: u64 = 100u64;
+
+@derive(Eq, Show)
+pub enum WatchEndKind {
+    Stopped
+    Aborted
+    Ended
+    ListenerError { error_text: str }
+    Failed { error_text: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchCallKind {
+    Value
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct WatchContext {
+    pub frame: Option<str>
+    pub has_abort_signal: bool
+}
+
+pub fn WatchContext.none() -> WatchContext {
+    WatchContext { frame: .None, has_abort_signal: false }
+}
+
+pub fn WatchContext.frame(name: str) -> WatchContext {
+    WatchContext { frame: .Some(name.clone()), has_abort_signal: false }
+}
+
+pub fn WatchContext.with_abort(name: Option<str>) -> WatchContext {
+    WatchContext {
+        frame: match name {
+            .Some(f) => .Some(f.clone())
+            .None => .None
+        },
+        has_abort_signal: true,
+    }
+}
+
+/// One listener call: plain data only (`{ kind, value, ops, retired }` or a failed call).
+@derive(Eq)
+pub struct WatchCall {
+    pub kind: WatchCallKind,
+    pub call_id: u64,
+    pub value: std.json.Value,
+    pub ops: Vec<DeltaOp>,
+    pub retired: bool,
+    pub error_text: str,
+}
+
+pub fn WatchCall.value_frame(
+    call_id: u64,
+    value: std.json.Value,
+    ops: [DeltaOp],
+    retired: bool
+) -> WatchCall {
+    let copied: Vec<DeltaOp> = Vec.with_capacity(ops.len())
+    for i in 0..ops.len() {
+        copied.push(DeltaOp.clone_op(ops[i]))
+    }
+    WatchCall {
+        kind: .Value,
+        call_id,
+        value: clone_json(value),
+        ops: move copied,
+        retired,
+        error_text: "",
+    }
+}
+
+pub fn WatchCall.failed_call(call_id: u64, error_text: str) -> WatchCall {
+    WatchCall {
+        kind: .Failed,
+        call_id,
+        value: .Null,
+        ops: [],
+        retired: false,
+        error_text: error_text.clone(),
+    }
+}
+
+pub struct WatchDelivery {
+    pub call: WatchCall,
+    pub context: WatchContext
+}
+
+priv fn watch_clone_ctx(c: WatchContext) -> WatchContext {
+    WatchContext {
+        frame: match c.frame {
+            .Some(f) => .Some(f.clone())
+            .None => .None
+        },
+        has_abort_signal: c.has_abort_signal,
+    }
+}
+
+/// JSON watch handle with `PendingOps` folding, lone-frame identity, retirement flag,
+/// failure replace semantics, newest-context delivery without abort signal, and one-shot lifecycle.
+pub struct Watch {
+    pub value: std.json.Value,
+    pub detach_calls: u64,
+    pub reported: Vec<str>,
+    pub started: bool,
+    pub running: bool,
+    pub ending: bool,
+    pub end: Option<WatchEndKind>,
+    priv ops: PendingOps,
+    priv lone: Option<WatchCall>,
+    priv newest_value: Option<std.json.Value>,
+    priv newest_ctx: Option<WatchContext>,
+    priv retired: bool,
+    priv failure: Option<WatchCall>,
+    priv replace: bool,
+    priv abort_installed: bool,
+    priv abort_signal: Option<u64>,
+    priv next_call_id: u64,
+}
+
+pub fn Watch.new_with_key(value: std.json.Value, sip_key: std.crypto.SipKey) -> Watch {
+    Watch {
+        value: clone_json(value),
+        detach_calls: 0u64,
+        reported: [],
+        started: false,
+        running: false,
+        ending: false,
+        end: .None,
+        ops: PendingOps.new_with_key(sip_key),
+        lone: .None,
+        newest_value: .None,
+        newest_ctx: .None,
+        retired: false,
+        failure: .None,
+        replace: false,
+        abort_installed: false,
+        abort_signal: .None,
+        next_call_id: 1u64,
+    }
+}
+
+pub fn Watch.is_open(w: Watch) -> bool {
+    w.end.is_none() && !w.ending
+}
+
+pub fn Watch.has_pending(w: Watch) -> bool {
+    w.newest_ctx.is_some()
+}
+
+pub fn Watch.pending_op_count(w: Watch) -> u64 {
+    w.ops.op_count()
+}
+
+pub fn Watch.is_replace_pending(w: Watch) -> bool {
+    w.ops.is_replace()
+}
+
+/// Queues a frame (value or failed call) before or during delivery.
+pub fn Watch.advance(mut w: Watch, call: WatchCall, context: WatchContext) -> () {
+    if call.kind == .Failed {
+        w.apply_fail(call, context)
+        return
+    }
+    if !w.is_open() { return }
+    if w.replace {
+        w.failure = .None
+    } else {
+        w.lone = if w.newest_ctx.is_none() { .Some(w.clone_call(call)) } else { .None }
+        let batch: Vec<DeltaOp> = Vec.with_capacity(call.ops.len())
+        for i in 0..call.ops.len() { batch.push(DeltaOp.clone_op(call.ops[i])) }
+        w.ops.push_batch(move batch)
+    }
+    w.newest_value = .Some(clone_json(call.value))
+    w.newest_ctx = .Some(watch_clone_ctx(context))
+    if call.retired { w.retired = true }
+}
+
+pub fn Watch.fail(mut w: Watch, error_text: str, context: WatchContext) -> () {
+    let id = w.next_call_id
+    w.next_call_id += 1u64
+    w.apply_fail(WatchCall.failed_call(id, error_text), context)
+}
+
+priv fn Watch.apply_fail(mut w: Watch, call: WatchCall, context: WatchContext) -> () {
+    if !w.is_open() { return }
+    let _ = w.ops.take()
+    w.lone = .None
+    w.newest_value = .None
+    w.failure = .Some(WatchCall {
+        kind: .Failed,
+        call_id: call.call_id,
+        value: .Null,
+        ops: [],
+        retired: false,
+        error_text: call.error_text.clone(),
+    })
+    w.newest_ctx = .Some(watch_clone_ctx(context))
+    w.replace = true
+}
+
+priv fn Watch.clone_call(w: Watch, c: WatchCall) -> WatchCall {
+    let _ = w
+    let ops: Vec<DeltaOp> = Vec.with_capacity(c.ops.len())
+    for i in 0..c.ops.len() { ops.push(DeltaOp.clone_op(c.ops[i])) }
+    WatchCall {
+        kind: c.kind,
+        call_id: c.call_id,
+        value: clone_json(c.value),
+        ops: move ops,
+        retired: c.retired,
+        error_text: c.error_text.clone(),
+    }
+}
+
+pub fn Watch.start(mut w: Watch) -> Result<(), str> {
+    if w.started { return .Err("Watch is already started") }
+    if w.end is .Some(_) { return .Err("Watch is stopped") }
+    w.started = true
+    .Ok(())
+}
+
+/// Begins the next listener call if started, not ended now, idle, and something is pending.
+/// The delivered context never carries the frame's abort signal.
+pub fn Watch.begin_call(mut w: Watch) -> Option<WatchDelivery> {
+    if !w.started || w.running || w.end is .Some(_) || w.newest_ctx.is_none() {
+        return .None
+    }
+    let ctx = match w.newest_ctx {
+        .Some(c) => WatchContext {
+            frame: match c.frame { .Some(f) => .Some(f.clone()), .None => .None },
+            has_abort_signal: false,
+        }
+        .None => WatchContext.none()
+    }
+    let call = w.take_next()
+    w.running = true
+    if call.kind == .Value {
+        w.value = clone_json(call.value)
+    }
+    .Some(WatchDelivery { call, context: ctx })
+}
+
+priv fn Watch.take_next(mut w: Watch) -> WatchCall {
+    if w.replace {
+        return w.take_after_failure()
+    }
+    let lone: Option<WatchCall> = match w.lone {
+        .Some(c) => {
+            let out = w.clone_call(c)
+            w.lone = .None
+            .Some(out)
+        }
+        .None => .None
+    }
+    let value: std.json.Value = match w.newest_value {
+        .Some(v) => clone_json(v)
+        .None => .Null
+    }
+    let batch = w.ops.take()
+    let retired = w.retired
+    w.newest_value = .None
+    w.newest_ctx = .None
+    w.retired = false
+    if lone is .Some(c) {
+        return c
+    }
+    let ops: Vec<DeltaOp> = match batch {
+        .Empty => []
+        .Ops { ops: inner } => {
+            let out: Vec<DeltaOp> = Vec.with_capacity(inner.len())
+            for i in 0..inner.len() { out.push(DeltaOp.clone_op(inner[i])) }
+            out
+        }
+        .Replace => [.Replace { value: clone_json(value) }]
+    }
+    let id = w.next_call_id
+    w.next_call_id += 1u64
+    WatchCall {
+        kind: .Value,
+        call_id: id,
+        value,
+        ops,
+        retired,
+        error_text: "",
+    }
+}
+
+priv fn Watch.take_after_failure(mut w: Watch) -> WatchCall {
+    w.newest_ctx = .None
+    if w.failure is .Some(f) {
+        let out = w.clone_call(f)
+        w.failure = .None
+        return out
+    }
+    let value: std.json.Value = match w.newest_value {
+        .Some(v) => clone_json(v)
+        .None => .Null
+    }
+    let retired = w.retired
+    w.newest_value = .None
+    w.retired = false
+    w.replace = false
+    let id = w.next_call_id
+    w.next_call_id += 1u64
+    WatchCall {
+        kind: .Value,
+        call_id: id,
+        value: clone_json(value),
+        ops: [.Replace { value: clone_json(value) }],
+        retired,
+        error_text: "",
+    }
+}
+
+/// Completes the running listener call. A throw reports once and ends `listener_error`.
+pub fn Watch.finish_call(mut w: Watch, ok: bool, error_text: str) -> () {
+    w.running = false
+    if !ok && w.end is .None {
+        w.reported.push(error_text.clone())
+        w.terminate(.ListenerError { error_text: error_text.clone() })
+        return
+    }
+    if w.end is .None && w.ending && !w.has_pending() {
+        w.terminate(.Ended)
+    }
+}
+
+pub fn Watch.end_after_delivery(mut w: Watch) -> () {
+    if w.end is .Some(_) || w.ending { return }
+    w.ending = true
+    if !w.running && !w.has_pending() {
+        w.terminate(.Ended)
+    }
+}
+
+pub fn Watch.end(mut w: Watch, kind: WatchEndKind) -> () {
+    w.terminate(kind)
+}
+
+pub fn Watch.stop(mut w: Watch) -> WatchEndKind {
+    if w.end is .None {
+        w.terminate(.Stopped)
+    }
+    match w.end {
+        .Some(k) => match k {
+            .Stopped => .Stopped
+            .Aborted => .Aborted
+            .Ended => .Ended
+            .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+            .Failed { error_text } => .Failed { error_text: error_text.clone() }
+        }
+        .None => .Stopped
+    }
+}
+
+pub fn Watch.abort(mut w: Watch) -> () {
+    w.terminate(.Aborted)
+}
+
+pub fn Watch.observe_abort(mut w: Watch, signal_id: u64, already_aborted: bool) -> Result<(), str> {
+    if w.abort_installed { return .Err("Watch abort is already installed") }
+    if w.end is .Some(_) { return .Ok(()) }
+    w.abort_installed = true
+    w.abort_signal = .Some(signal_id)
+    if already_aborted {
+        w.terminate(.Aborted)
+    }
+    .Ok(())
+}
+
+pub fn Watch.trigger_abort(mut w: Watch, signal_id: u64) -> () {
+    if w.abort_installed && w.abort_signal == .Some(signal_id) && w.end is .None {
+        w.terminate(.Aborted)
+    }
+}
+
+priv fn Watch.release_pending(mut w: Watch) -> () {
+    let _ = w.ops.take()
+    w.lone = .None
+    w.newest_value = .None
+    w.newest_ctx = .None
+    w.retired = false
+    w.failure = .None
+    w.replace = false
+}
+
+priv fn Watch.terminate(mut w: Watch, kind: WatchEndKind) -> () {
+    if w.end is .Some(_) { return }
+    let stored: WatchEndKind = match kind {
+        .Stopped => .Stopped
+        .Aborted => .Aborted
+        .Ended => .Ended
+        .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+        .Failed { error_text } => .Failed { error_text: error_text.clone() }
+    }
+    w.end = .Some(stored)
+    w.ending = false
+    w.release_pending()
+    w.abort_installed = false
+    w.abort_signal = .None
+    w.detach_calls += 1u64
+}
+
+pub fn Watch.closed_kind(w: Watch) -> Option<WatchEndKind> {
+    match w.end {
+        .Some(k) => .Some(match k {
+            .Stopped => .Stopped
+            .Aborted => .Aborted
+            .Ended => .Ended
+            .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+            .Failed { error_text } => .Failed { error_text: error_text.clone() }
+        })
+        .None => .None
+    }
+}
+
+pub fn Watch.is_listener_retained(w: Watch) -> bool {
+    w.started && w.end.is_none() && w.running
+}
+
+// ============================================================================
+// NativeWatch: ordered in-process values, bounded at 100 pending values
+// ============================================================================
+
+pub struct NativePendingValue {
+    pub value: std.json.Value,
+    pub context: WatchContext
+}
+
+pub struct NativeWatch {
+    pub value: std.json.Value,
+    pub detach_calls: u64,
+    pub reported: Vec<str>,
+    pub started: bool,
+    pub running: bool,
+    pub ending: bool,
+    pub end: Option<WatchEndKind>,
+    priv pending: Vec<NativePendingValue>,
+    priv head: u64,
+    priv replace_value: Option<std.json.Value>,
+    priv failure: Option<WatchCall>,
+    priv failure_ctx: Option<WatchContext>,
+    priv abort_installed: bool,
+    priv abort_signal: Option<u64>,
+    priv next_call_id: u64,
+}
+
+pub fn NativeWatch.new(value: std.json.Value, replace_value: Option<std.json.Value>) -> NativeWatch {
+    NativeWatch {
+        value: clone_json(value),
+        detach_calls: 0u64,
+        reported: [],
+        started: false,
+        running: false,
+        ending: false,
+        end: .None,
+        pending: [],
+        head: 0u64,
+        replace_value: match replace_value {
+            .Some(v) => .Some(clone_json(v))
+            .None => .None
+        },
+        failure: .None,
+        failure_ctx: .None,
+        abort_installed: false,
+        abort_signal: .None,
+        next_call_id: 1u64,
+    }
+}
+
+pub fn NativeWatch.is_open(w: NativeWatch) -> bool {
+    w.end.is_none() && !w.ending
+}
+
+pub fn NativeWatch.pending_count(w: NativeWatch) -> u64 {
+    if w.failure is .Some(_) { return 1u64 }
+    if w.head >= w.pending.len() { 0u64 } else { w.pending.len() - w.head }
+}
+
+pub fn NativeWatch.has_pending(w: NativeWatch) -> bool {
+    w.failure is .Some(_) || w.head < w.pending.len()
+}
+
+pub fn NativeWatch.advance(mut w: NativeWatch, value: std.json.Value, context: WatchContext) -> () {
+    if !w.is_open() { return }
+    w.failure = .None
+    w.failure_ctx = .None
+    let pending_count = if w.head >= w.pending.len() { 0u64 } else { w.pending.len() - w.head }
+    if pending_count < MAX_PENDING_NATIVE_VALUES {
+        w.pending.push(NativePendingValue {
+            value: clone_json(value),
+            context: watch_clone_ctx(context),
+        })
+    } else {
+        w.pending.clear()
+        w.head = 0u64
+        let kept = match w.replace_value {
+            .Some(v) => clone_json(v)
+            .None => clone_json(value)
+        }
+        w.pending.push(NativePendingValue {
+            value: kept,
+            context: watch_clone_ctx(context),
+        })
+    }
+}
+
+pub fn NativeWatch.fail(mut w: NativeWatch, error_text: str, context: WatchContext) -> () {
+    if !w.is_open() { return }
+    w.pending.clear()
+    w.head = 0u64
+    let id = w.next_call_id
+    w.next_call_id += 1u64
+    w.failure = .Some(WatchCall.failed_call(id, error_text))
+    w.failure_ctx = .Some(watch_clone_ctx(context))
+}
+
+pub fn NativeWatch.start(mut w: NativeWatch) -> Result<(), str> {
+    if w.started { return .Err("Watch is already started") }
+    if w.end is .Some(_) { return .Err("Watch is stopped") }
+    w.started = true
+    .Ok(())
+}
+
+pub fn NativeWatch.begin_call(mut w: NativeWatch) -> Option<WatchDelivery> {
+    if !w.started || w.running || w.end is .Some(_) || !w.has_pending() {
+        return .None
+    }
+    let ctx = match w.failure_ctx {
+        .Some(c) => WatchContext {
+            frame: match c.frame { .Some(f) => .Some(f.clone()), .None => .None },
+            has_abort_signal: false,
+        }
+        .None => {
+            if w.head < w.pending.len() {
+                WatchContext {
+                    frame: match w.pending[w.head].context.frame {
+                        .Some(f) => .Some(f.clone())
+                        .None => .None
+                    },
+                    has_abort_signal: false,
+                }
+            } else {
+                WatchContext.none()
+            }
+        }
+    }
+    let call = w.take_next_native()
+    w.running = true
+    if call.kind == .Value {
+        w.value = clone_json(call.value)
+    }
+    .Some(WatchDelivery { call, context: ctx })
+}
+
+priv fn NativeWatch.take_next_native(mut w: NativeWatch) -> WatchCall {
+    if w.failure is .Some(f) {
+        let out = WatchCall {
+            kind: f.kind,
+            call_id: f.call_id,
+            value: clone_json(f.value),
+            ops: [],
+            retired: false,
+            error_text: f.error_text.clone(),
+        }
+        w.failure = .None
+        w.failure_ctx = .None
+        return out
+    }
+    let head = w.head
+    let value = clone_json(w.pending[head].value)
+    w.head = head + 1u64
+    if w.head >= w.pending.len() {
+        w.pending.clear()
+        w.head = 0u64
+    } else if w.head >= 100u64 {
+        let rest: Vec<NativePendingValue> = Vec.with_capacity(w.pending.len() - w.head)
+        for i in w.head..w.pending.len() {
+            rest.push(NativePendingValue {
+                value: clone_json(w.pending[i].value),
+                context: watch_clone_ctx(w.pending[i].context),
+            })
+        }
+        w.pending = move rest
+        w.head = 0u64
+    }
+    let id = w.next_call_id
+    w.next_call_id += 1u64
+    WatchCall {
+        kind: .Value,
+        call_id: id,
+        value,
+        ops: [],
+        retired: false,
+        error_text: "",
+    }
+}
+
+pub fn NativeWatch.finish_call(mut w: NativeWatch, ok: bool, error_text: str) -> () {
+    w.running = false
+    if !ok && w.end is .None {
+        w.reported.push(error_text.clone())
+        w.terminate(.ListenerError { error_text: error_text.clone() })
+        return
+    }
+    if w.end is .None && w.ending && !w.has_pending() {
+        w.terminate(.Ended)
+    }
+}
+
+pub fn NativeWatch.end_after_delivery(mut w: NativeWatch) -> () {
+    if w.end is .Some(_) || w.ending { return }
+    w.ending = true
+    if !w.running && !w.has_pending() {
+        w.terminate(.Ended)
+    }
+}
+
+pub fn NativeWatch.end(mut w: NativeWatch, kind: WatchEndKind) -> () {
+    w.terminate(kind)
+}
+
+pub fn NativeWatch.stop(mut w: NativeWatch) -> WatchEndKind {
+    if w.end is .None {
+        w.terminate(.Stopped)
+    }
+    match w.end {
+        .Some(k) => match k {
+            .Stopped => .Stopped
+            .Aborted => .Aborted
+            .Ended => .Ended
+            .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+            .Failed { error_text } => .Failed { error_text: error_text.clone() }
+        }
+        .None => .Stopped
+    }
+}
+
+pub fn NativeWatch.abort(mut w: NativeWatch) -> () {
+    w.terminate(.Aborted)
+}
+
+pub fn NativeWatch.observe_abort(mut w: NativeWatch, signal_id: u64, already_aborted: bool) -> Result<(), str> {
+    if w.abort_installed { return .Err("Watch abort is already installed") }
+    if w.end is .Some(_) { return .Ok(()) }
+    w.abort_installed = true
+    w.abort_signal = .Some(signal_id)
+    if already_aborted {
+        w.terminate(.Aborted)
+    }
+    .Ok(())
+}
+
+pub fn NativeWatch.trigger_abort(mut w: NativeWatch, signal_id: u64) -> () {
+    if w.abort_installed && w.abort_signal == .Some(signal_id) && w.end is .None {
+        w.terminate(.Aborted)
+    }
+}
+
+priv fn NativeWatch.terminate(mut w: NativeWatch, kind: WatchEndKind) -> () {
+    if w.end is .Some(_) { return }
+    let stored: WatchEndKind = match kind {
+        .Stopped => .Stopped
+        .Aborted => .Aborted
+        .Ended => .Ended
+        .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+        .Failed { error_text } => .Failed { error_text: error_text.clone() }
+    }
+    w.end = .Some(stored)
+    w.ending = false
+    w.pending.clear()
+    w.head = 0u64
+    w.replace_value = .None
+    w.failure = .None
+    w.failure_ctx = .None
+    w.abort_installed = false
+    w.abort_signal = .None
+    w.detach_calls += 1u64
+}
+
+pub fn NativeWatch.closed_kind(w: NativeWatch) -> Option<WatchEndKind> {
+    match w.end {
+        .Some(k) => .Some(match k {
+            .Stopped => .Stopped
+            .Aborted => .Aborted
+            .Ended => .Ended
+            .ListenerError { error_text } => .ListenerError { error_text: error_text.clone() }
+            .Failed { error_text } => .Failed { error_text: error_text.clone() }
+        })
+        .None => .None
+    }
+}
