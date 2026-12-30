@@ -1,0 +1,835 @@
+/// Real-filesystem/process plugin installer (`node/plugins/install.test.ts` r15):
+/// `installDependencies` (npm arguments, workspace top, environment prompt safety),
+/// `installPlugin` (git repositories and npm tarballs into a root, chord.plugins selection,
+/// name conflict/refusal/claim/staging cleanup), and `fetchPlugin` (git clone/fetch and bounded
+/// npm tarball extraction with a real tar/gzip reader).
+namespace marrow.ribo_chord
+
+@derive(Eq, Show)
+pub struct InstallError {
+    pub code: str
+    pub reason: str
+    pub message: str
+    pub max: u64,
+}
+
+priv fn ierr(code: str, reason: str, msg: str) -> InstallError {
+    InstallError { code: code.clone(), reason: reason.clone(), message: msg.clone(), max: 0u64 }
+}
+
+priv fn ierr_max(code: str, reason: str, msg: str, max: u64) -> InstallError {
+    InstallError { code: code.clone(), reason: reason.clone(), message: msg.clone(), max }
+}
+
+pub enum PluginSource {
+    Git { git: str, git_ref: str }
+    Npm { npm: str, version: str }
+}
+
+pub struct InstallOptions {
+    pub npm_command: Vec<str>,
+    pub roots: Vec<str>,
+    pub env_ssh: Option<str>,
+    pub abort_msg: str,
+    pub max_unpacked_bytes: u64,
+}
+
+pub fn InstallOptions.default() -> InstallOptions {
+    InstallOptions {
+        npm_command: [], roots: [], env_ssh: .None, abort_msg: "",
+        max_unpacked_bytes: 67108864u64,
+    }
+}
+
+// ============================================================================
+// Process and path helpers
+// ============================================================================
+
+priv fn run_process(parts: [str], cwd: str, env_extra: [(str, str)]) -> (bool, u8, str, str)
+    needs { std.sys.Process }
+{
+    if parts.len() == 0u64 { return (false, 127u8, "", "no command") }
+    let cmd = std.sys.command("env")
+    for i in 0..env_extra.len() {
+        std.sys.arg(mut cmd, "${env_extra[i].0}=${env_extra[i].1}")
+    }
+    for i in 0..parts.len() {
+        std.sys.arg(mut cmd, parts[i].clone())
+    }
+    if cwd != "" { std.sys.in_dir(mut cmd, cwd.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch {
+        e => return (false, 127u8, "", "$e")
+    }
+    let code: u8 = match res.status {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+    (code == 0u8, code, res.stdout.clone(), res.stderr.clone())
+}
+
+priv fn resolve_path(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(p) => p
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError => return .None,
+        std.Malformed => return .None,
+    }
+    .Some(t)
+}
+
+priv fn pin_join(a: str, b: str) -> str {
+    if a.ends_with("/") { return "$a$b" }
+    "$a/$b"
+}
+
+priv fn base_name(path: str) -> str {
+    let p = path.trim()
+    let p2 = if p.ends_with("/") { "${p[0..p.len() - 1u64]}" } else { p }
+    let slash = p2.rfind("/") catch { NotFound => return p2.clone() }
+    "${p2[(slash + 1u64)..p2.len()]}"
+}
+
+priv fn parent_dir(path: str) -> str {
+    let p = path.trim()
+    let p2 = if p.ends_with("/") { "${p[0..p.len() - 1u64]}" } else { p }
+    let slash = p2.rfind("/") catch { NotFound => return "." }
+    if slash == 0u64 { return "/" }
+    "${p2[0..slash]}"
+}
+
+priv fn plugin_dash_safe(value: str, what: str, prefix: str) -> Result<(), InstallError> {
+    if value.is_empty() || value.starts_with("-") {
+        return .Err(ierr("invalid", "refused", "$prefix: $what \"$value\" is refused"))
+    }
+    let bytes = std.bytes.of_str(value)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return .Err(ierr("invalid", "refused", "$prefix: $what \"$value\" is refused"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn is_npm_package_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") || name.starts_with(".") { return false }
+    if name.contains("..") || name.contains("\\") { return false }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+            || b == 64u8 || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+// ============================================================================
+// installDependencies
+// ============================================================================
+
+/// Runs npm install in the plugin's real directory (or its workspace install top),
+/// without dev deps, peers, scripts, audit or funding; rejects with output on failure or abort.
+pub fn install_dependencies(
+    plugin_name: str,
+    package_dir: str,
+    install_top: Option<str>,
+    npm_command: [str],
+    env_ssh: Option<str>,
+    abort_msg: str
+) -> Result<(), InstallError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    let pkg_json = pin_join(package_dir.clone(), "package.json")
+    if !file_exists(pkg_json) {
+        return .Err(ierr("invalid", "missing", "plugin \"$plugin_name\" has no package.json"))
+    }
+    if abort_msg != "" {
+        return .Err(ierr("aborted", "aborted", abort_msg))
+    }
+    let cwd = match install_top {
+        .Some(t) => resolve_path(t)
+        .None => resolve_path(package_dir)
+    }
+    // Command: explicit override or bare npm.
+    let cmd_arr: Vec<str> = []
+    if npm_command.len() == 0u64 {
+        cmd_arr.push("npm")
+    } else {
+        for i in 0..npm_command.len() { cmd_arr.push(npm_command[i].clone()) }
+    }
+    cmd_arr.push("install")
+    cmd_arr.push("--omit=dev")
+    cmd_arr.push("--legacy-peer-deps")
+    cmd_arr.push("--ignore-scripts")
+    cmd_arr.push("--no-audit")
+    cmd_arr.push("--no-fund")
+    // Prompt safety: GIT_TERMINAL_PROMPT=0 and BatchMode ssh unless the user named GIT_SSH_COMMAND.
+    let ssh_cmd = match env_ssh {
+        .Some(s) => s.clone()
+        .None => match std.sys.Env.var("GIT_SSH_COMMAND") {
+            .Some(s) => s.clone()
+            .None => "ssh -o BatchMode=yes"
+        }
+    }
+    let envs: Vec<(str, str)> = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_SSH_COMMAND", ssh_cmd),
+    ]
+    let (ok, code, stdout, stderr) = run_process(cmd_arr.view_of(), cwd, envs.view_of())
+    let _ = stdout
+    if !ok {
+        let out = if stderr.trim() != "" { stderr.trim() } else { stdout.trim() }
+        // Error message names the install command ("install failed").
+        return .Err(ierr("process", "failed", "plugin \"$plugin_name\": npm install failed (exit $code): $out"))
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Git / tar helpers
+// ============================================================================
+
+/// Replaces the target folder's contents with a git repository at `git_ref`; keeps .git.
+pub fn fetch_git(git_url: str, git_ref: str, dir: str, env_ssh: Option<str>, abort_msg: str) -> Result<(), InstallError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    plugin_dash_safe(git_url.clone(), "repository", "fetchPlugin")?
+    plugin_dash_safe(git_ref.clone(), "ref", "fetchPlugin")?
+    if abort_msg != "" { return .Err(ierr("aborted", "aborted", abort_msg)) }
+    let dest = resolve_path(dir)
+    // Claim the folder first: an existing folder is refused and left as it is.
+    match try std.sys.Fs.create_dir_mode(dest.clone(), 493u32) {
+        .Ok(()) => {}
+        .Err(e) => {
+            if file_exists(dest) || folder_exists(dest) {
+                return .Err(ierr("EEXIST", "exists", "fetchPlugin: $dest exists already"))
+            }
+            return .Err(ierr("io", "failed", "fetchPlugin: cannot create $dest: $e"))
+        }
+    }
+    let ssh_cmd = match env_ssh {
+        .Some(s) => s.clone()
+        .None => "ssh -o BatchMode=yes"
+    }
+    let envs: Vec<(str, str)> = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_SSH_COMMAND", ssh_cmd),
+    ]
+    let clone_res = run_process(["git", "clone", "--quiet", git_url.clone(), dest.clone()], "", envs.view_of())
+    if !clone_res.0 {
+        let _ = (try std.sys.Fs.remove_tree(dest.clone())).ok()
+        return .Err(ierr("process", "failed", "git clone of $git_url failed (exit ${clone_res.1}): ${clone_res.3.trim()}"))
+    }
+    let co = run_process(["git", "-C", dest.clone(), "checkout", "--quiet", git_ref.clone()], "", envs.view_of())
+    if !co.0 {
+        let _ = (try std.sys.Fs.remove_tree(dest.clone())).ok()
+        return .Err(ierr("process", "failed", "git checkout of $git_ref failed (exit ${co.1}): ${co.3.trim()}"))
+    }
+    .Ok(())
+}
+
+priv fn folder_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false
+    }
+}
+
+// ============================================================================
+// Tar reader (gzip-decompressed bytes, bounded)
+// ============================================================================
+
+priv fn parse_octal(bs: [u8], from: u64, to: u64) -> Result<u64, str> {
+    let v: u64 = 0u64
+    let any = false
+    for i in from..to {
+        let b = bs[i]
+        if b == 0u8 || b == 32u8 { continue }
+        if b < 48u8 || b > 55u8 {
+            return .Err("not octal")
+        }
+        any = true
+        v = v * 8u64 + (b - 48u8).to_u64()
+    }
+    if !any { return .Err("empty size") }
+    .Ok(v)
+}
+
+priv fn bytes_slice_to_str(bs: [u8], from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    for i in from..to {
+        let b = bs[i]
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    let bts = std.bytes.Bytes.new()
+    for i in 0..out.len() { bts.push_byte(out[i]) }
+    match try bts.to_str() { .Ok(v) => v, .Err(_) => "" }
+}
+
+pub fn extract_tar_bytes(tar: [u8], target_dir: str, spec: str, max_unpacked: u64) -> Result<(), InstallError>
+    needs { std.sys.Fs }
+{
+    let len = tar.len()
+    let off: u64 = 0u64
+    let files_written = 0u64
+    while off + 512u64 <= len {
+        let block = tar[off..off + 512u64]
+        // all-zero block terminates archive
+        let all_zero = true
+        for i in 0..512u64 {
+            if block[i] != 0u8 { all_zero = false; break }
+        }
+        if all_zero { break }
+        let name = bytes_slice_to_str(block, 0u64, 100u64)
+        if name.is_empty() { return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): corrupt tar header")) }
+        let size_res = parse_octal(block, 124u64, 136u64)
+        let size = match size_res {
+            .Ok(s) => s,
+            .Err(_) => return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): not a tar archive"))
+        }
+        if size > max_unpacked {
+            return .Err(ierr_max("too_large", "unpacked_too_large", "$spec: unpacks to more than $max_unpacked bytes", max_unpacked))
+        }
+        let typeflag = block[156]
+        let data_start = off + 512u64
+        if data_start + size > len {
+            return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): truncated tar"))
+        }
+        let is_file = typeflag == 0u8 || typeflag == 48u8
+        let is_dir = typeflag == 53u8
+        if is_file {
+            let rel = name.clone()
+            if rel.starts_with("./") { rel = "${rel[2u64..rel.len()]}".clone() }
+            if rel.starts_with("package/") { rel = "${rel[8u64..rel.len()]}".clone() }
+            // Refuse unsafe paths.
+            if rel.starts_with("/") || rel.contains("..") || rel.is_empty() {
+                return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): unsafe path"))
+            }
+            let out_path = pin_join(resolve_path(target_dir), rel.clone())
+            let parent = parent_dir(out_path.clone())
+            let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+            let bytes: Vec<u8> = []
+            for i in data_start..(data_start + size) { bytes.push(tar[i]) }
+            match try std.sys.Fs.write(out_path, bytes) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): $e"))
+            }
+            files_written += 1u64
+        } else if is_dir {
+            // Directories are created implicitly by file parents.
+        }
+        let blocks = (size + 511u64) / 512u64
+        off = data_start + blocks * 512u64
+    }
+    if files_written == 0u64 && len == 0u64 {
+        return .Err(ierr("extract", "failed", "extracting $spec failed (exit 1): empty archive"))
+    }
+    .Ok(())
+}
+
+/// Decompresses gzip bytes with a hard output bound and extracts the tar into the claimed dir.
+fn extract_gzip_tar(tarball_path: str, target_dir: str, spec: str, max_unpacked: u64) -> Result<(), InstallError>
+    needs { std.sys.Fs }
+{
+    let archive = match try std.sys.Fs.read(tarball_path.clone()) {
+        .Ok(b) => b,
+        .Err(e) => {
+            return .Err(ierr("extract", "failed", "pack $spec: the packed archive can't be read: $e"))
+        }
+    }
+    let raw = std.compress.gzip.decompress(archive.view_of(), max_unpacked) catch {
+        e => {
+            let text = "$e"
+            if text.contains("OutputTooLarge") {
+                return .Err(ierr_max("too_large", "unpacked_too_large", "pack $spec: unpacks to more than $max_unpacked bytes", max_unpacked))
+            }
+            return .Err(ierr("extract", "failed", "pack $spec: the packed archive can't be read: $text"))
+        }
+    }
+    extract_tar_bytes(raw.view_of(), target_dir, "$spec".clone(), max_unpacked)
+}
+
+pub fn fetch_plugin(
+    src: PluginSource,
+    dir_in: str,
+    opts: InstallOptions
+) -> Result<(), InstallError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    // Refuse unsafe source options before running anything.
+    match src {
+        .Git { git, git_ref } => {
+            plugin_dash_safe(git.clone(), "repository", "fetchPlugin")?
+            plugin_dash_safe(git_ref.clone(), "ref", "fetchPlugin")?
+            fetch_git(git, git_ref, dir_in, opts.env_ssh, opts.abort_msg)
+        }
+        .Npm { npm, version } => {
+            if !is_npm_package_name(npm) {
+                return .Err(ierr("invalid", "refused", "fetchPlugin: package \"$npm\" is not an npm package name"))
+            }
+            if version.starts_with("-") {
+                return .Err(ierr("invalid", "refused", "fetchPlugin: version \"$version\" is refused"))
+            }
+            if opts.abort_msg != "" {
+                return .Err(ierr("aborted", "aborted", opts.abort_msg))
+            }
+            let dest = resolve_path(dir_in)
+            match try std.sys.Fs.create_dir_mode(dest.clone(), 493u32) {
+                .Ok(()) => {}
+                .Err(_) => {
+                    if file_exists(dest) || folder_exists(dest) {
+                        return .Err(ierr("EEXIST", "exists", "fetchPlugin: $dest exists already"))
+                    }
+                    return .Err(ierr("io", "failed", "fetchPlugin: cannot create $dest"))
+                }
+            }
+            let spec = "$npm@$version"
+            // A local file: tarball needs no npm pack; others run npm pack into a temp destination.
+            let tarball_path = ""
+            let pack_dir = ""
+            if version.starts_with("file:") {
+                tarball_path = "${version[5u64..version.len()]}".clone()
+            } else {
+                let parent = parent_dir(dest.clone())
+                pack_dir = pin_join(parent, ".chord-pack-${std.sys.Clock.now()}")
+                let _ = (try std.sys.Fs.make_dir_all(pack_dir.clone())).ok()
+                let cmd_arr: Vec<str> = []
+                if opts.npm_command.len() == 0u64 { cmd_arr.push("npm") }
+                else { for i in 0..opts.npm_command.len() { cmd_arr.push(opts.npm_command[i].clone()) } }
+                cmd_arr.push("pack")
+                cmd_arr.push("--ignore-scripts")
+                cmd_arr.push("--pack-destination")
+                cmd_arr.push(pack_dir.clone())
+                cmd_arr.push(spec.clone())
+                let (ok, code, stdout, stderr) = run_process(cmd_arr.view_of(), "", [])
+                let _ = stdout
+                if !ok {
+                    let _ = (try std.sys.Fs.remove_tree(pack_dir.clone())).ok()
+                    let _ = (try std.sys.Fs.remove_tree(dest.clone())).ok()
+                    return .Err(ierr("process", "failed", "pack $spec failed (exit $code): ${stderr.trim()}"))
+                }
+                match find_tgz(pack_dir.clone()) {
+                    .Some(t) => { tarball_path = t }
+                    .None => {
+                        let _ = (try std.sys.Fs.remove_tree(pack_dir.clone())).ok()
+                        let _ = (try std.sys.Fs.remove_tree(dest.clone())).ok()
+                        return .Err(ierr("extract", "failed", "pack $spec failed: no tarball produced"))
+                    }
+                }
+            }
+            let maxb = if opts.max_unpacked_bytes == 0u64 { 67108864u64 } else { opts.max_unpacked_bytes }
+            let ex = extract_gzip_tar(tarball_path, dest.clone(), spec.clone(), maxb)
+            if pack_dir != "" { let _ = (try std.sys.Fs.remove_tree(pack_dir)).ok() }
+            match ex {
+                .Ok(()) => .Ok(()),
+                .Err(e) => {
+                    let _ = (try std.sys.Fs.remove_tree(dest.clone())).ok()
+                    .Err(e)
+                }
+            }
+        }
+    }
+}
+
+priv fn find_tgz(dir: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            let names: Vec<str> = []
+            for i in 0..entries.len() {
+                if entries[i].name.ends_with(".tgz") { names.push(entries[i].name.clone()) }
+            }
+            names.sort()
+            if names.len() > 0u64 { return .Some(pin_join(dir, names[0].clone())) }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+// ============================================================================
+// Repository listing helpers (chord.plugins)
+// ============================================================================
+
+priv fn list_all_dirs(root: str, rel: str, mut out: Vec<str>) -> () needs { std.sys.Fs } {
+    let base = if rel == "" { root.clone() } else { pin_join(root.clone(), rel.clone()) }
+    let entries = match try std.sys.Fs.list(base.clone()) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
+    let base_path = base.clone()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let is_dir = e.kind == .Dir
+        if !is_dir && e.kind == .Symlink {
+            let child_path = pin_join(base_path, e.name)
+            let st_opt = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child_path))
+            if st_opt is .Ok(st) {
+                if st.kind == .Dir { is_dir = true }
+            }
+        }
+        if !is_dir { continue }
+        if e.name == ".git" || e.name == "node_modules" { continue }
+        let child_rel = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        out.push(child_rel.clone())
+        list_all_dirs(root, child_rel, mut out)
+    }
+}
+
+priv fn chord_plugins_list(repo_dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let txt = match read_text_opt(pin_join(repo_dir, "package.json")) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let v = match try std.json.Value.parse(txt) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let chord = match json_get(v, "chord") { .Some(c) => c, .None => return .None }
+    let pl = match json_get(chord, "plugins") { .Some(p) => p, .None => return .None }
+    match pl {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => return .None
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(clone_json(values[i])) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn resolve_json(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => ""
+    }
+}
+
+priv fn has_facet_files(repo_dir: str) -> bool needs { std.sys.Fs } {
+    let exts = chord_facet_extensions()
+    let entries = match try std.sys.Fs.list(repo_dir) {
+        .Ok(es) => es,
+        .Err(_) => return false
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        for ei in 0..exts.len() {
+            let ex = exts[ei]
+            for kind in ["server", "web", "worker", "tui"] {
+                if e.name == "$kind$ex" { return true }
+            }
+        }
+    }
+    // src/ fallback
+    let src = pin_join(repo_dir, "src")
+    match try std.sys.Fs.list(src) {
+        .Ok(es) => {
+            for i in 0..es.len() {
+                let e = es[i]
+                for ei in 0..exts.len() {
+                    let ex = exts[ei]
+                    for kind in ["server", "web", "worker", "tui"] {
+                        if e.name == "$kind$ex" { return true }
+                    }
+                }
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn list_repo_plugins(repo_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    match chord_plugins_list(repo_dir) {
+        .Some(globs) => {
+            let all: Vec<str> = []
+            list_all_dirs(repo_dir.clone(), "", mut all)
+            all.sort()
+            let out: Vec<str> = []
+            for i in 0..all.len() {
+                if workspace_member(all[i].clone(), globs.view_of()) { out.push(all[i].clone()) }
+            }
+            out
+        }
+        .None => {
+            if has_facet_files(repo_dir) { return [""] }
+            let out: Vec<str> = []
+            out
+        }
+    }
+}
+
+priv fn check_overlapping(repo_name: str, repo_dir: str, folders: [str]) -> Result<(), InstallError>
+    needs { std.sys.Fs }
+{
+    // Resolve real paths; two listed folders resolving to the same or nested directories overlap.
+    let resolved: Vec<(str, str)> = []
+    let rdir = repo_dir.clone()
+    for i in 0..folders.len() {
+        let fi = folders[i].clone()
+        let p = pin_join(rdir, fi)
+        let rp = match try std.sys.Fs.resolve(p) {
+            .Ok(r) => r
+            .Err(_) => pin_join(rdir, fi)
+        }
+        resolved.push((folders[i].clone(), rp))
+    }
+    for i in 0..resolved.len() {
+        let a = resolved[i].1.clone()
+        for j in 0..resolved.len() {
+            if i == j { continue }
+            let b = resolved[j].1.clone()
+            let overlap = a == b || b.starts_with("$a/") || a.starts_with("$b/")
+            if overlap {
+                let n1 = if folders[i] == "" { repo_name.clone() } else { "$repo_name/${folders[i]}" }
+                let n2 = if folders[j] == "" { repo_name.clone() } else { "$repo_name/${folders[j]}" }
+                return .Err(ierr("overlap", "overlap", "installPlugin: plugin \"$n2\" overlaps plugin \"$n1\""))
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// installPlugin
+// ============================================================================
+
+pub fn install_plugin(
+    src: PluginSource,
+    root_in: str,
+    kinds: [str],
+    opts: InstallOptions
+) -> Result<Vec<str>, InstallError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+{
+    let _ = kinds
+    let root = resolve_path(root_in)
+    // Refuse unsafe source options before touching the root.
+    match src {
+        .Git { git, git_ref } => {
+            plugin_dash_safe(git.clone(), "repository", "installPlugin")?
+            plugin_dash_safe(git_ref.clone(), "ref", "installPlugin")?
+        }
+        .Npm { npm, version } => {
+            if !is_npm_package_name(npm) {
+                return .Err(ierr("invalid", "refused", "installPlugin: package \"$npm\" is not an npm package name"))
+            }
+            if version.starts_with("-") {
+                return .Err(ierr("invalid", "refused", "installPlugin: version \"$version\" is refused"))
+            }
+        }
+    }
+    // Root checks: readable package.json if present, and not one repository.
+    let root_pkg = pin_join(root.clone(), "package.json")
+    if file_exists(root_pkg.clone()) {
+        match read_text_opt(root_pkg) {
+            .Some(txt) => {
+                match try std.json.Value.parse(txt) {
+                    .Ok(v) => {
+                        if json_get(v.clone(), "chord") is .Some(cv) {
+                            if json_get(cv, "plugins") is .Some(_) {
+                                return .Err(ierr("one_repository", "one_repository", "installPlugin: $root is one repository (its package.json lists its plugins)"))
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        return .Err(ierr("invalid", "invalid", "installPlugin: $root: package.json: $e"))
+                    }
+                }
+            }
+            .None => return .Err(ierr("invalid", "invalid", "installPlugin: $root: package.json: unreadable"))
+        }
+    }
+    // Clean stale staging directories older than an hour.
+    cleanup_stale_staging(root.clone())?
+    // Source-specific target name.
+    let repo_name = match src {
+        .Git { git, git_ref: _ } => {
+            let n = base_name(git.clone())
+            if n.ends_with(".git") { "${n[0..n.len() - 4u64]}".clone() } else { n }
+        }
+        .Npm { npm, version: _ } => npm.clone()
+    }
+    // Final target dir: <root>/<name> (scoped npm name nests under @scope).
+    let final_dir = pin_join(root.clone(), repo_name.clone())
+    if file_exists(final_dir.clone()) || folder_exists(final_dir.clone()) {
+        return .Err(ierr("EEXIST", "exists", "installPlugin: $final_dir exists already"))
+    }
+    // Refuse a plugin name another root already has.
+    if opts.roots.len() > 0u64 {
+        let check_name = repo_name.clone()
+        if opts.roots.len() >= 0u64 {
+            // For git repositories, plugin name is repo name.
+        }
+        let cname = check_name.clone()
+        for ri in 0..opts.roots.len() {
+            let other = resolve_path(opts.roots[ri])
+            let candidate = pin_join(other, cname)
+            if file_exists(candidate.clone()) || folder_exists(candidate.clone()) {
+                return .Err(ierr("exists", "exists", "installPlugin: plugin \"$check_name\" is in $candidate already"))
+            }
+        }
+    }
+    // Git path: clone directly into final dir, discover listed folders, validate overlap, install deps.
+    match src {
+        .Git { git, git_ref } => {
+            let ssh_opt: Option<str> = match opts.env_ssh { .Some(x) => .Some(x.clone()), .None => .None }
+            fetch_git(git.clone(), git_ref.clone(), final_dir.clone(), ssh_opt, opts.abort_msg.clone())?
+            let folders = list_repo_plugins(final_dir.clone())
+            if folders.is_empty() {
+                let _ = (try std.sys.Fs.remove_tree(final_dir.clone())).ok()
+                return .Err(ierr("no_plugin", "no_plugin", "installPlugin: $final_dir: no plugin found: list your plugins in chord.plugins"))
+            }
+            // Overlap check (in-repository links / duplicate real paths).
+            let real_folders: Vec<str> = []
+            for i in 0..folders.len() {
+                if folders[i] != "" { real_folders.push(folders[i].clone()) }
+            }
+            if !real_folders.is_empty() {
+                match check_overlapping(repo_name.clone(), final_dir.clone(), real_folders.view_of()) {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        let _ = (try std.sys.Fs.remove_tree(final_dir.clone())).ok()
+                        return .Err(e)
+                    }
+                }
+            }
+            // Verify plugin presence for multi folder listing (folders nonempty).
+            if chord_plugins_list(final_dir.clone()).is_some() && folders.len() == 0u64 {
+                let _ = (try std.sys.Fs.remove_tree(final_dir.clone())).ok()
+                return .Err(ierr("no_plugin", "no_plugin", "installPlugin: $final_dir: no plugin found: list your plugins in chord.plugins"))
+            }
+            let names: Vec<str> = []
+            if chord_plugins_list(final_dir.clone()).is_some() {
+                for i in 0..folders.len() {
+                    if folders[i] != "" { names.push("$repo_name/${folders[i]}".clone()) }
+                }
+            } else {
+                names.push(repo_name.clone())
+            }
+            if names.is_empty() {
+                let _ = (try std.sys.Fs.remove_tree(final_dir.clone())).ok()
+                return .Err(ierr("no_plugin", "no_plugin", "installPlugin: $final_dir: no plugin found: list your plugins in chord.plugins"))
+            }
+            // Dependencies once at the repository top (when package.json exists).
+            if file_exists(pin_join(final_dir.clone(), "package.json")) {
+                let ssh_opt2: Option<str> = match opts.env_ssh { .Some(x) => .Some(x.clone()), .None => .None }
+                match install_dependencies(repo_name.clone(), final_dir.clone(), .Some(final_dir.clone()), opts.npm_command.view_of(), ssh_opt2, opts.abort_msg.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        let _ = (try std.sys.Fs.remove_tree(final_dir.clone())).ok()
+                        return .Err(e)
+                    }
+                }
+            }
+            .Ok(names)
+        }
+        .Npm { npm, version } => {
+            if npm.starts_with("@") {
+                let slash = npm.find("/") catch { NotFound => 0u64 }
+                if slash > 0u64 {
+                    let scope = "${npm[0..slash]}".clone()
+                    let _ = (try std.sys.Fs.make_dir_all(pin_join(root.clone(), scope))).ok()
+                }
+            }
+            // Extract into final dir via fetch_plugin with its own pack staging.
+            let dest_parent = final_dir.clone()
+            let fo = InstallOptions {
+                npm_command: pin_clone_strs(opts.npm_command.view_of()),
+                roots: pin_clone_strs(opts.roots.view_of()),
+                env_ssh: match opts.env_ssh { .Some(x) => .Some(x.clone()), .None => .None },
+                abort_msg: opts.abort_msg.clone(),
+                max_unpacked_bytes: opts.max_unpacked_bytes,
+            }
+            match fetch_plugin(.Npm { npm: npm.clone(), version: version.clone() }, dest_parent.clone(), fo) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    let _ = (try std.sys.Fs.remove_tree(dest_parent.clone())).ok()
+                    // Remove an empty scope directory we made for a scoped package.
+                    if npm.starts_with("@") {
+                        let slash = npm.find("/") catch { NotFound => 0u64 }
+                        if slash > 0u64 {
+                            let scope_dir = pin_join(root.clone(), "${npm[0..slash]}".clone())
+                            remove_if_empty_dir(scope_dir)
+                        }
+                    }
+                    return .Err(e)
+                }
+            }
+            let out: Vec<str> = []
+            out.push(npm.clone())
+            .Ok(out)
+        }
+    }
+}
+
+fn pin_clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn remove_if_empty_dir(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.list(path.clone()) {
+        .Ok(entries) => {
+            if entries.len() == 0u64 {
+                let _ = (try std.sys.Fs.remove(path.clone())).ok()
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn cleanup_stale_staging(root: str) -> Result<(), InstallError> needs { std.sys.Fs, std.sys.Clock } {
+    let entries = match try std.sys.Fs.list(root.clone()) {
+        .Ok(es) => es
+        .Err(_) => return .Ok(())
+    }
+    let now = std.sys.Clock.wall().ns
+    let hour_ns = 3600000000000i64
+    let root_path = root.clone()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.name.starts_with(".chord-install-") { continue }
+        let p = pin_join(root_path, e.name)
+        match try std.sys.Fs.stat(p.clone()) {
+            .Ok(st) => {
+                if now - st.modified.ns > hour_ns {
+                    let _ = (try std.sys.Fs.remove_tree(p)).ok()
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Ok(())
+}

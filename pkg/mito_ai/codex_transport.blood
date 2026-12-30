@@ -135,6 +135,811 @@ pub fn build_codex_websocket_headers(
     if custom_headers.is_empty() { with_acct } else { merge_headers(with_acct, custom_headers) }
 }
 
+// ----------------------------------------------------------------------------
+// Account-scoped cached WebSocket pool, RFC 6455 framing, delta continuation,
+// and SSE fallback (`packages/ai/src/api/openai-codex-responses.ts`)
+// ----------------------------------------------------------------------------
+
+pub const CODEX_WS_DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000u64
+pub const CODEX_WS_LIMIT_CODE: str = "websocket_connection_limit_reached"
+pub const CODEX_WS_PREVIOUS_NOT_FOUND_CODE: str = "previous_response_not_found"
+
+/// Debug/telemetry stats per session (`OpenAICodexWebSocketDebugStats`).
+@derive(Eq, Show)
+pub struct CodexWsDebugStats {
+    pub requests: u64 = 0u64
+    pub connections_created: u64 = 0u64
+    pub connections_reused: u64 = 0u64
+    pub cached_context_requests: u64 = 0u64
+    pub store_true_requests: u64 = 0u64
+    pub full_context_requests: u64 = 0u64
+    pub delta_requests: u64 = 0u64
+    pub last_input_items: u64 = 0u64
+    pub last_delta_input_items: Option<u64> = .None
+    pub last_previous_response_id: Option<str> = .None
+    pub websocket_failures: u64 = 0u64
+    pub sse_fallbacks: u64 = 0u64
+    pub websocket_fallback_active: bool = false
+    pub last_websocket_error: Option<str> = .None
+}
+
+/// Cached continuation baseline for `previous_response_id` input deltas.
+@derive(Eq, Show)
+pub struct CodexWsContinuation {
+    pub base_body_sig: str
+    pub baseline_inputs: Vec<str>
+    pub last_response_id: str
+}
+
+/// Live cached WebSocket connection scoped to `(session_id, account_id)`.
+pub struct CodexWsConn {
+    pub session_id: str
+    pub account_id: str
+    pub fd: std.os.Fd
+    pub created_at_ms: i64
+    pub continuation: Option<CodexWsContinuation> = .None
+    pub initial_effort: Option<str> = .None
+    pub last_effort: Option<str> = .None
+    pub leftover: Vec<u8> = []
+}
+
+/// Request parameters for `CodexWsPool.stream`.
+@derive(Eq, Show)
+pub struct CodexWsRequest {
+    pub base_url: str
+    pub model_id: str
+    pub api_key: str
+    pub account_id: str = ""
+    pub session_id: Option<str> = .None
+    pub cache_retention: str = "short" // "none" | "short" | "long"
+    pub transport: str = "auto"        // "auto" | "sse" | "websocket-cached"
+    pub input_items: Vec<str> = []     // JSON-encoded response input items
+    pub reasoning_effort: Option<str> = .None
+    pub supports_mid_convo_effort: bool = false
+    pub idle_timeout_ms: u64 = 30_000u64
+    pub connect_timeout_ms: u64 = CODEX_WS_DEFAULT_CONNECT_TIMEOUT_MS
+    pub custom_headers: Vec<(str, str)> = []
+}
+
+/// Outcome of a Codex WebSocket (or SSE-fallback) turn.
+@derive(Eq, Show)
+pub struct CodexWsTurnResult {
+    pub used_transport: str // "websocket" | "sse"
+    pub stop_reason: str    // "stop" | "error"
+    pub response_id: str = ""
+    pub text: str = ""
+    pub error_message: Option<str> = .None
+    pub sent_previous_response_id: Option<str> = .None
+    pub sent_input_items: Vec<str> = []
+    pub sent_reasoning_effort: Option<str> = .None
+}
+
+/// Session- & account-scoped pool of open RFC 6455 Codex WebSocket connections.
+pub struct CodexWsPool {
+    pub conns: Vec<CodexWsConn> = []
+    pub stats: Vec<(str, CodexWsDebugStats)> = []
+    pub fallback_sessions: Vec<str> = []
+    pub closed_count: u64 = 0u64
+}
+
+pub fn CodexWsPool.new() -> CodexWsPool {
+    CodexWsPool {}
+}
+
+priv fn cws_find_stats(pool: CodexWsPool, sid: str) -> Option<u64> {
+    for i in 0..pool.stats.len() {
+        if pool.stats[i].0 == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cws_ensure_stats(mut pool: CodexWsPool, sid: str) -> u64 {
+    if cws_find_stats(pool, sid) is .Some(i) { return i }
+    let idx = pool.stats.len()
+    pool.stats.push((sid.clone(), CodexWsDebugStats {}))
+    idx
+}
+
+pub fn CodexWsPool.get_stats(pool: CodexWsPool, sid: str) -> Option<CodexWsDebugStats> {
+    let .Some(i) = cws_find_stats(pool, sid) else { return .None }
+    .Some(pool.stats[i].1.clone())
+}
+
+pub fn CodexWsPool.is_fallback_active(pool: CodexWsPool, sid: str) -> bool {
+    for s in pool.fallback_sessions {
+        if s == sid { return true }
+    }
+    false
+}
+
+priv fn cws_record_failure(mut pool: CodexWsPool, sid: Option<str>, err: str) -> () {
+    let .Some(s) = sid else { return }
+    let already = pool.is_fallback_active(s)
+    if !already { pool.fallback_sessions.push(s.clone()) }
+    let idx = cws_ensure_stats(mut pool, s)
+    pool.stats[idx].1.websocket_failures = pool.stats[idx].1.websocket_failures + 1u64
+    pool.stats[idx].1.last_websocket_error = .Some(err.clone())
+    pool.stats[idx].1.websocket_fallback_active = true
+}
+
+priv fn cws_record_sse_fallback(mut pool: CodexWsPool, sid: Option<str>) -> () {
+    let .Some(s) = sid else { return }
+    let idx = cws_ensure_stats(mut pool, s)
+    pool.stats[idx].1.sse_fallbacks = pool.stats[idx].1.sse_fallbacks + 1u64
+    pool.stats[idx].1.websocket_fallback_active = pool.is_fallback_active(s)
+}
+
+pub fn CodexWsPool.close_all(mut pool: CodexWsPool) -> () needs { std.sys.Net } {
+    let old = std.mem.replace(mut pool.conns, [])
+    old.drain_with { move c =>
+        cws_send_close(c.fd)
+        std.sys.Net.close_quiet(move c.fd)
+        pool.closed_count = pool.closed_count + 1u64
+    }
+}
+
+/// Closes all open connections and consumes the linear `CodexWsPool`.
+pub fn CodexWsPool.dispose(move pool: CodexWsPool) -> () needs { std.sys.Net } {
+    pool.conns.drain_with { move c =>
+        cws_send_close(c.fd)
+        std.sys.Net.close_quiet(move c.fd)
+    }
+}
+
+priv fn cws_parse_host_port_path(url: str) -> (str, u16, str) {
+    let rest = if url.starts_with("wss://") { url[6u64..url.len()] }
+        else if url.starts_with("ws://") { url[5u64..url.len()] }
+        else if url.starts_with("https://") { url[8u64..url.len()] }
+        else if url.starts_with("http://") { url[7u64..url.len()] }
+        else { url }
+    let slash = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 47u8 { slash = i; break }
+    }
+    let hostport = rest[0u64..slash]
+    let path = if slash < rest.len() { rest[slash..rest.len()] } else { "/codex/responses" }
+    let colon = hostport.len()
+    for i in 0..hostport.len() {
+        if hostport.byte(i) == 58u8 { colon = i; break }
+    }
+    let host = hostport[0u64..colon]
+    let port: u16 = if colon < hostport.len() {
+        let pstr = hostport[(colon + 1u64)..hostport.len()]
+        ((try std.num.parse_u64(pstr)).ok() ?? 80u64).to_u16()
+    } else if url.starts_with("wss://") || url.starts_with("https://") {
+        443u16
+    } else {
+        80u16
+    }
+    let final_path = if path.ends_with("/codex/responses") { path }
+        else if path.ends_with("/codex") { "$path/responses" }
+        else {
+            let trimmed = if path.ends_with("/") { path[0u64..(path.len() - 1u64)] } else { path }
+            "$trimmed/codex/responses"
+        }
+    (host.clone(), port, final_path.clone())
+}
+
+priv fn cws_parse_ipv4(host: str) -> std.sys.Ipv4Addr {
+    if host == "127.0.0.1" || host == "localhost" { return std.sys.Ipv4Addr.LOCALHOST }
+    let parts = host.split(".")
+    if parts.len() == 4u64 {
+        let a = ((try std.num.parse_u64(parts[0u64])).ok() ?? 127u64)
+        let b = ((try std.num.parse_u64(parts[1u64])).ok() ?? 0u64)
+        let c = ((try std.num.parse_u64(parts[2u64])).ok() ?? 0u64)
+        let d = ((try std.num.parse_u64(parts[3u64])).ok() ?? 1u64)
+        let packed = ((a & 0xFFu64) << 24u64) | ((b & 0xFFu64) << 16u64) | ((c & 0xFFu64) << 8u64) | (d & 0xFFu64)
+        return std.sys.Ipv4Addr { addr: packed.to_u32() }
+    }
+    std.sys.Ipv4Addr.LOCALHOST
+}
+
+priv fn cws_recv_chunk_timeout(
+    fd: std.os.Fd,
+    timeout_ms: u64,
+    timeout_label: str
+) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = now_epoch_ms() + timeout_ms.to_i64()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        match try std.sys.Net.recv(fd, mut chunk) {
+            .Ok(n) if n > 0u64 => {
+                let out: Vec<u8> = Vec.with_capacity(n)
+                let cv = chunk.view_of()
+                for i in 0..n { out.push(cv[i]) }
+                return .Ok(out)
+            }
+            .Ok(_) => return .Err("WebSocket closed")
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if timeout_ms > 0u64 && now_epoch_ms() >= deadline {
+                        return .Err(timeout_label.clone())
+                    }
+                    std.time.sleep(std.time.millis(2))
+                    continue
+                }
+                return .Err(timeout_label.clone())
+            }
+        }
+    }
+}
+
+priv fn cws_send_all(fd: std.os.Fd, data: [u8]) -> std.Result<(), str> needs { std.sys.Net } {
+    match try std.sys.Net.send(fd, data) {
+        .Ok(()) => .Ok(())
+        .Err(_) => .Err("WebSocket send failed")
+    }
+}
+
+/// Sends a masked RFC 6455 client frame (`opcode`: 0x1 text, 0x8 close, 0xA pong).
+pub fn cws_send_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> std.Result<(), str> needs { std.sys.Net } {
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 14u64)
+    frame.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    let plen = payload.len()
+    if plen <= 125u64 {
+        frame.push_byte(0x80u8 | plen.to_u8())
+    } else if plen <= 65_535u64 {
+        frame.push_byte(0x80u8 | 126u8)
+        frame.push_byte(((plen >> 8u64) & 0xFFu64).to_u8())
+        frame.push_byte((plen & 0xFFu64).to_u8())
+    } else {
+        frame.push_byte(0x80u8 | 127u8)
+        for s in 0..8u64 {
+            frame.push_byte(((plen >> ((7u64 - s) * 8u64)) & 0xFFu64).to_u8())
+        }
+    }
+    let m0 = 0x37u8
+    let m1 = 0xFAu8
+    let m2 = 0x21u8
+    let m3 = 0x3Du8
+    frame.push_byte(m0)
+    frame.push_byte(m1)
+    frame.push_byte(m2)
+    frame.push_byte(m3)
+    for i in 0..plen {
+        let k = i & 3u64
+        let mb = if k == 0u64 { m0 } else if k == 1u64 { m1 } else if k == 2u64 { m2 } else { m3 }
+        frame.push_byte(payload[i] ^ mb)
+    }
+    cws_send_all(fd, frame.view_of())
+}
+
+priv fn cws_send_close(fd: std.os.Fd) -> () needs { std.sys.Net } {
+    let _ = cws_send_frame(fd, 0x8u8, [0x03u8, 0xE8u8])
+}
+
+priv fn cws_read_exact(
+    fd: std.os.Fd,
+    mut leftover: Vec<u8>,
+    need: u64,
+    idle_timeout_ms: u64
+) -> std.Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock } {
+    let label = "WebSocket idle timeout after ${idle_timeout_ms}ms"
+    while leftover.len() < need {
+        match cws_recv_chunk_timeout(fd, idle_timeout_ms, label) {
+            .Ok(bytes) => {
+                for b in bytes { leftover.push(b) }
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(need)
+    for i in 0..need { out.push(leftover[i]) }
+    let rem: Vec<u8> = []
+    for i in need..leftover.len() { rem.push(leftover[i]) }
+    leftover = rem
+    .Ok(out)
+}
+
+/// Reads one RFC 6455 server frame -> `(opcode, payload)`.
+pub fn cws_recv_frame(
+    fd: std.os.Fd,
+    mut leftover: Vec<u8>,
+    idle_timeout_ms: u64
+) -> std.Result<(u8, Vec<u8>), str> needs { std.sys.Net, std.sys.Clock } {
+    let hdr = match cws_read_exact(fd, mut leftover, 2u64, idle_timeout_ms) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let opcode = hdr[0u64] & 0x0Fu8
+    let masked = (hdr[1u64] & 0x80u8) != 0u8
+    let len7 = (hdr[1u64] & 0x7Fu8).to_u64()
+    let plen = if len7 <= 125u64 {
+        len7
+    } else if len7 == 126u64 {
+        let ext = match cws_read_exact(fd, mut leftover, 2u64, idle_timeout_ms) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        (ext[0u64].to_u64() << 8u64) | ext[1u64].to_u64()
+    } else {
+        let ext = match cws_read_exact(fd, mut leftover, 8u64, idle_timeout_ms) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        let v = 0u64
+        for i in 0..8u64 { v = (v << 8u64) | ext[i].to_u64() }
+        v
+    }
+    let mask_bytes: Vec<u8> = []
+    if masked {
+        match cws_read_exact(fd, mut leftover, 4u64, idle_timeout_ms) {
+            .Ok(m) => { mask_bytes = m }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let payload = if plen == 0u64 {
+        []
+    } else {
+        match cws_read_exact(fd, mut leftover, plen, idle_timeout_ms) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+    }
+    if masked {
+        for i in 0..payload.len() {
+            payload[i] = payload[i] ^ mask_bytes[i & 3u64]
+        }
+    }
+    .Ok((opcode, payload))
+}
+
+priv fn cws_connect(
+    req: CodexWsRequest,
+    now_ms: i64
+) -> std.Result<CodexWsConn, str> needs { std.sys.Net, std.sys.Clock } {
+    let (host, port, path) = cws_parse_host_port_path(req.base_url)
+    let addr = std.sys.SocketAddr.V4 { ip: cws_parse_ipv4(host), port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => f
+        .Err(_) => return .Err("WebSocket connect failed")
+    }
+    let rid = req.session_id ?? "one-shot"
+    let hdrs = build_codex_websocket_headers(req.api_key, req.account_id, rid, req.custom_headers)
+    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+    req_buf.push_str("GET $path HTTP/1.1\r\n")
+    req_buf.push_str("Host: $host:$port\r\n")
+    req_buf.push_str("Upgrade: websocket\r\n")
+    req_buf.push_str("Connection: Upgrade\r\n")
+    req_buf.push_str("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    req_buf.push_str("Sec-WebSocket-Version: 13\r\n")
+    for h in hdrs {
+        req_buf.push_str("${h.0}: ${h.1}\r\n")
+    }
+    req_buf.push_str("\r\n")
+    match cws_send_all(fd, req_buf.view_of()) {
+        .Ok(()) => ()
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    let timeout_label = "WebSocket connect timeout after ${req.connect_timeout_ms}ms"
+    let deadline = now_epoch_ms() + req.connect_timeout_ms.to_i64()
+    let acc: Vec<u8> = []
+    let header_end: Option<u64> = .None
+    while header_end is .None {
+        let rem_i = deadline - now_epoch_ms()
+        if rem_i <= 0 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(timeout_label)
+        }
+        match cws_recv_chunk_timeout(fd, rem_i.to_u64(), timeout_label) {
+            .Ok(bytes) => {
+                for b in bytes { acc.push(b) }
+                if acc.len() >= 4u64 {
+                    for i in 0..(acc.len() - 3u64) {
+                        if acc[i] == 13u8 && acc[i + 1u64] == 10u8 && acc[i + 2u64] == 13u8 && acc[i + 3u64] == 10u8 {
+                            header_end = .Some(i + 4u64)
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(err)
+            }
+        }
+    }
+    let .Some(hend) = header_end else {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("WebSocket connect failed")
+    }
+    let hdr_bytes: Vec<u8> = []
+    for i in 0..hend { hdr_bytes.push(acc[i]) }
+    let hdr_str = (try std.text.from_utf8_slice(hdr_bytes.view_of())).ok() ?? ""
+    if !hdr_str.contains("101") {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("WebSocket upgrade rejected")
+    }
+    let leftover: Vec<u8> = []
+    for i in hend..acc.len() { leftover.push(acc[i]) }
+    .Ok(CodexWsConn {
+        session_id: if req.cache_retention == "none" { "" } else { req.session_id.clone() ?? "" },
+        account_id: req.account_id.clone(),
+        fd,
+        created_at_ms: now_ms,
+        leftover,
+    })
+}
+
+priv fn cws_encode_create_body(
+    req: CodexWsRequest,
+    cache_session_id: Option<str>,
+    prev_resp_id: Option<str>,
+    input_items: [str],
+    reasoning_effort: Option<str>
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "response.create")
+        w.field_str("model", req.model_id)
+        w.field_bool("store", false)
+        w.field_bool("stream", true)
+        if cache_session_id is .Some(csid) {
+            if !csid.is_empty() { w.field_str("prompt_cache_key", csid) }
+        }
+        if prev_resp_id is .Some(pid) {
+            w.field_str("previous_response_id", pid)
+        }
+        if reasoning_effort is .Some(eff) {
+            let _ = try w.field_raw("reasoning", "{\"effort\":\"$eff\",\"summary\":\"auto\"}")
+        }
+        let arr = std.bytes.Bytes.with_capacity(256u64)
+        arr.push_byte(91u8)
+        for i in 0..input_items.len() {
+            if i > 0u64 { arr.push_byte(44u8) }
+            arr.push_str(input_items[i])
+        }
+        arr.push_byte(93u8)
+        let arr_str = (try std.text.from_utf8_slice(arr.view_of())).ok() ?? "[]"
+        let _ = try w.field_raw("input", arr_str)
+    }
+    w.finish()
+}
+
+priv fn cws_compute_delta(
+    base_sig: str,
+    prev: CodexWsContinuation,
+    current_items: [str]
+) -> Option<Vec<str>> {
+    if prev.base_body_sig != base_sig { return .None }
+    if current_items.len() < prev.baseline_inputs.len() { return .None }
+    for i in 0..prev.baseline_inputs.len() {
+        if current_items[i] != prev.baseline_inputs[i] { return .None }
+    }
+    let delta: Vec<str> = []
+    for i in prev.baseline_inputs.len()..current_items.len() {
+        delta.push(current_items[i].clone())
+    }
+    .Some(delta)
+}
+
+priv fn cws_evict_conn(mut pool: CodexWsPool, sid: str, acct: str) -> Option<CodexWsConn> needs { std.sys.Net } {
+    let old = std.mem.replace(mut pool.conns, [])
+    let found_vec: Vec<CodexWsConn> = Vec.new_linear()
+    let next: Vec<CodexWsConn> = Vec.new_linear()
+    let matched = false
+    old.drain_with { move c =>
+        if !matched && c.session_id == sid && c.account_id == acct {
+            matched = true
+            found_vec.push_linear(move c)
+        } else {
+            next.push_linear(move c)
+        }
+    }
+    let empty = std.mem.replace(mut pool.conns, move next)
+    empty.drain_with { move unused =>
+        std.sys.Net.close_quiet(move unused.fd)
+    }
+    let popped = try found_vec.pop_linear()
+    found_vec.drain_with { move unused =>
+        std.sys.Net.close_quiet(move unused.fd)
+    }
+    match popped {
+        .Ok(c) => .Some(move c)
+        .Err(_) => .None
+    }
+}
+
+priv fn cws_sse_fallback(req: CodexWsRequest) -> CodexWsTurnResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let model = Model {
+        id: req.model_id.clone(),
+        name: req.model_id.clone(),
+        api: .OpenAiCodexResponses,
+        provider: "openai-codex",
+        base_url: req.base_url.clone(),
+        reasoning: true,
+        context_window: 400_000u64,
+        max_tokens: 128_000u64,
+    }
+    let sreq = StreamRequest {
+        model,
+        messages: [.User { msg: UserMessage { content: [.Text { text: "hello" }], timestamp_ms: 0 } }],
+        api_key: .Some(req.api_key.clone()),
+        headers: req.custom_headers.clone(),
+        allow_http: true,
+    }
+    let ch = std.sync.Channel.new<AiEvent>(16u64)
+    let sink = ch.sink()
+    let res = provide { HttpTransport, NoopAiObserver } {
+        try LlmTransport.stream(sreq, sink)
+    }
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move ch)
+    match res {
+        .Ok(am) => {
+            let txt = ""
+            for block in am.content {
+                if block is .Text { text, .. } { txt.push(text) }
+            }
+            CodexWsTurnResult {
+                used_transport: "sse",
+                stop_reason: if am.stop_reason == .Error { "error" } else { "stop" },
+                text: txt,
+                error_message: am.error_message,
+            }
+        }
+        .Err(_) => CodexWsTurnResult {
+            used_transport: "sse",
+            stop_reason: "error",
+            error_message: .Some("SSE fallback failed"),
+        }
+    }
+}
+
+priv fn cws_acquire_conn(
+    mut pool: CodexWsPool,
+    req: CodexWsRequest,
+    cache_session_id: Option<str>,
+    now_ms: i64
+) -> std.Result<(CodexWsConn, bool), str> needs { std.sys.Net, std.sys.Clock } {
+    if cache_session_id is .Some(sid) {
+        if cws_evict_conn(mut pool, sid, req.account_id) is .Some(existing) {
+            if now_ms - existing.created_at_ms >= CODEX_WS_MAX_AGE_MS {
+                cws_send_close(existing.fd)
+                std.sys.Net.close_quiet(move existing.fd)
+                pool.closed_count = pool.closed_count + 1u64
+            } else {
+                return .Ok((move existing, true))
+            }
+        }
+    }
+    match cws_connect(req, now_ms) {
+        .Ok(c) => .Ok((move c, false))
+        .Err(err) => {
+            cws_record_failure(mut pool, cache_session_id, err.clone())
+            .Err(err)
+        }
+    }
+}
+
+/// Executes one Codex turn over a real RFC 6455 WebSocket connection (reusing
+/// account-scoped cached connections when `cache_retention != "none"` and
+/// `created_at_ms` is within `CODEX_WS_MAX_AGE_MS`), retrying once on
+/// `websocket_connection_limit_reached` before output starts, falling back to
+/// real HTTP SSE on connect/pre-start idle timeout, and surfacing idle errors
+/// without SSE fallback once the stream has started.
+pub fn CodexWsPool.turn(
+    mut pool: CodexWsPool,
+    req: CodexWsRequest,
+    now_ms: i64
+) -> CodexWsTurnResult needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cache_session_id: Option<str> = if req.cache_retention == "none" {
+        .None
+    } else {
+        req.session_id.clone()
+    }
+    let use_cached = req.transport == "websocket-cached" || req.transport == "auto"
+    let base_sig = "${req.model_id}|${req.account_id}"
+    let fallback_active = match cache_session_id.clone() {
+        .Some(sid) => pool.is_fallback_active(sid)
+        .None => false
+    }
+    if req.transport == "sse" || fallback_active {
+        if fallback_active { cws_record_sse_fallback(mut pool, cache_session_id.clone()) }
+        return cws_sse_fallback(req)
+    }
+
+    let retried_limit = false
+    loop {
+        let .Ok((conn, reused)) = cws_acquire_conn(mut pool, req, cache_session_id, now_ms) else {
+            cws_record_sse_fallback(mut pool, cache_session_id.clone())
+            return cws_sse_fallback(req)
+        }
+        let eff_to_send: Option<str> = if req.supports_mid_convo_effort {
+            match conn.initial_effort.clone() {
+                .Some(init_e) => .Some(init_e)
+                .None => req.reasoning_effort.clone()
+            }
+        } else {
+            req.reasoning_effort.clone()
+        }
+        let prev_id: Option<str> = .None
+        let send_items: Vec<str> = req.input_items.clone()
+        if use_cached {
+            if conn.continuation.clone() is .Some(cont) {
+                if cws_compute_delta(base_sig, cont, req.input_items.view_of()) is .Some(delta) {
+                    prev_id = .Some(cont.last_response_id.clone())
+                    send_items = delta
+                    if req.supports_mid_convo_effort {
+                        if req.reasoning_effort is .Some(cur_eff) {
+                            let prev_eff = match conn.last_effort.clone() {
+                                .Some(e) => e
+                                .None => conn.initial_effort.clone() ?? ""
+                            }
+                            if cur_eff != prev_eff && !send_items.is_empty() {
+                                send_items.push("{\"type\":\"configuration_update\",\"effort\":\"$cur_eff\"}")
+                            }
+                            conn.last_effort = .Some(cur_eff.clone())
+                        }
+                    }
+                } else {
+                    conn.continuation = .None
+                }
+            }
+        }
+        if !reused && req.supports_mid_convo_effort && conn.initial_effort is .None {
+            conn.initial_effort = req.reasoning_effort.clone()
+            conn.last_effort = req.reasoning_effort.clone()
+        }
+        let payload = cws_encode_create_body(
+            req,
+            cache_session_id,
+            prev_id,
+            send_items.view_of(),
+            eff_to_send
+        )
+        if cache_session_id is .Some(sid) {
+            let si = cws_ensure_stats(mut pool, sid)
+            pool.stats[si].1.requests = pool.stats[si].1.requests + 1u64
+            if reused {
+                pool.stats[si].1.connections_reused = pool.stats[si].1.connections_reused + 1u64
+            } else {
+                pool.stats[si].1.connections_created = pool.stats[si].1.connections_created + 1u64
+            }
+            if use_cached {
+                pool.stats[si].1.cached_context_requests = pool.stats[si].1.cached_context_requests + 1u64
+            }
+            pool.stats[si].1.last_input_items = send_items.len()
+            if prev_id is .Some(pid) {
+                pool.stats[si].1.delta_requests = pool.stats[si].1.delta_requests + 1u64
+                pool.stats[si].1.last_delta_input_items = .Some(send_items.len())
+                pool.stats[si].1.last_previous_response_id = .Some(pid.clone())
+            } else {
+                pool.stats[si].1.full_context_requests = pool.stats[si].1.full_context_requests + 1u64
+                pool.stats[si].1.last_delta_input_items = .None
+                pool.stats[si].1.last_previous_response_id = .None
+            }
+        }
+        match cws_send_frame(conn.fd, 0x1u8, std.bytes.of_str(payload).view_of()) {
+            .Ok(()) => ()
+            .Err(err) => {
+                cws_send_close(conn.fd)
+                std.sys.Net.close_quiet(move conn.fd)
+                pool.closed_count = pool.closed_count + 1u64
+                cws_record_failure(mut pool, cache_session_id.clone(), err)
+                cws_record_sse_fallback(mut pool, cache_session_id.clone())
+                return cws_sse_fallback(req)
+            }
+        }
+        let started = false
+        let resp_id = ""
+        let out_text = ""
+        let limit_err = false
+        let ws_err: Option<str> = .None
+        loop {
+            match cws_recv_frame(conn.fd, mut conn.leftover, req.idle_timeout_ms) {
+                .Err(err) => {
+                    ws_err = .Some(err)
+                    break
+                }
+                .Ok((opcode, bytes)) => {
+                    if opcode == 0x8u8 {
+                        ws_err = .Some("WebSocket closed")
+                        break
+                    }
+                    if opcode == 0x9u8 {
+                        let _ = cws_send_frame(conn.fd, 0xAu8, bytes.view_of())
+                        continue
+                    }
+                    if opcode != 0x1u8 { continue }
+                    let text = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+                    let doc = jv_decode(text) ?? .Null
+                    let ev_type = match jv_obj_field(doc, "type") { .Some(v) => jv_str(v) ?? "", .None => "" }
+                    if ev_type == "error" {
+                        let eobj = jv_obj_field(doc, "error") ?? .Null
+                        let code = match jv_obj_field(eobj, "code") { .Some(v) => jv_str(v) ?? "", .None => "" }
+                        if code == CODEX_WS_LIMIT_CODE && !started && !retried_limit {
+                            limit_err = true
+                        } else {
+                            let emsg = match jv_obj_field(eobj, "message") { .Some(v) => jv_str(v) ?? code, .None => code }
+                            ws_err = .Some("Codex error: $emsg")
+                        }
+                        break
+                    }
+                    if !started { started = true }
+                    if ev_type == "response.created" {
+                        let robj = jv_obj_field(doc, "response") ?? .Null
+                        if jv_obj_field(robj, "id") is .Some(v) {
+                            if jv_str(v) is .Some(id) { resp_id = id }
+                        }
+                    } else if ev_type == "response.output_text.delta" {
+                        if jv_obj_field(doc, "delta") is .Some(v) {
+                            if jv_str(v) is .Some(d) { out_text.push(d) }
+                        }
+                    } else if ev_type == "response.completed" || ev_type == "response.done" {
+                        let robj = jv_obj_field(doc, "response") ?? .Null
+                        if resp_id.is_empty() {
+                            if jv_obj_field(robj, "id") is .Some(v) {
+                                if jv_str(v) is .Some(id) { resp_id = id }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if limit_err {
+            cws_send_close(conn.fd)
+            std.sys.Net.close_quiet(move conn.fd)
+            pool.closed_count = pool.closed_count + 1u64
+            retried_limit = true
+            continue
+        }
+        if ws_err is .Some(err) {
+            cws_send_close(conn.fd)
+            std.sys.Net.close_quiet(move conn.fd)
+            pool.closed_count = pool.closed_count + 1u64
+            cws_record_failure(mut pool, cache_session_id.clone(), err.clone())
+            if !started {
+                cws_record_sse_fallback(mut pool, cache_session_id.clone())
+                return cws_sse_fallback(req)
+            }
+            return CodexWsTurnResult {
+                used_transport: "websocket",
+                stop_reason: "error",
+                response_id: resp_id,
+                text: out_text,
+                error_message: .Some(err),
+                sent_previous_response_id: prev_id,
+                sent_input_items: send_items,
+                sent_reasoning_effort: eff_to_send,
+            }
+        }
+        // Success: keep connection only if cached session is active.
+        if cache_session_id is .Some(sid) {
+            if use_cached && !resp_id.is_empty() {
+                conn.continuation = .Some(CodexWsContinuation {
+                    base_body_sig: base_sig,
+                    baseline_inputs: req.input_items.clone(),
+                    last_response_id: resp_id.clone(),
+                })
+            }
+            pool.conns.push(conn)
+            let _ = sid
+        } else {
+            cws_send_close(conn.fd)
+            std.sys.Net.close_quiet(move conn.fd)
+            pool.closed_count = pool.closed_count + 1u64
+        }
+        return CodexWsTurnResult {
+            used_transport: "websocket",
+            stop_reason: "stop",
+            response_id: resp_id,
+            text: out_text,
+            sent_previous_response_id: prev_id,
+            sent_input_items: send_items,
+            sent_reasoning_effort: eff_to_send,
+        }
+    }
+}
+
+
 
 
 

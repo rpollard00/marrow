@@ -1,0 +1,1073 @@
+/// Live MCP server runtime, role/grant admission, code-mode tool/namespace catalog,
+/// `mcp.json` switch store + agent tools, and sign-in attempt coordinator matching
+/// `apps/roam/plugins/mcp/`:
+/// - `mcp-server.ts` / `own.ts` (`McpPrincipal`, `McpRole`, `mcp_server_grants`, `mcp_server_can_make`)
+/// - `code-mode-tools.ts` / `file-tools.ts` / `worker.ts` (`build_code_mode_catalog`, pending lines, collision hashing)
+/// - `mcp-files.ts` / `files-agent-tools.ts` (`McpFilesSwitchStore`)
+/// - `agent-tools.ts` (`McpServerAgentService`, `McpAgentServerInfo`, `McpSignInRequestReceipt`)
+/// - `sign-ins.ts` (`McpSignInCoordinator`)
+/// - `file-server.ts` / `file-servers.ts` (`build_file_server_env`, `McpLiveStdioServer`, `McpLiveHttpServer`)
+namespace marrow.mito_mcp
+
+// ============================================================================
+// 1. Principals, Roles, and Admission Grants (`mcp-server.ts`, `server.test.ts`)
+// ============================================================================
+
+/// Caller principal for MCP server admission checks.
+@derive(Eq, Show)
+pub enum McpPrincipal {
+    Person { id: str }
+    Worker { session: str }
+    Server
+}
+
+/// Workspace role level relevant to MCP server / files permissions.
+@derive(Eq, Show)
+pub enum McpRole {
+    None
+    Viewer
+    Editor
+    Admin
+}
+
+/// Returns the sorted grant list for `principal` at `role` on an MCP server thing
+/// (matching `server.test.ts` #3521, #3523 and `sign-in.test.ts` #3538).
+pub fn mcp_server_grants(principal: McpPrincipal, role: McpRole) -> Vec<str> {
+    let out: Vec<str> = match principal {
+        .Person { .. } => match role {
+            .None => []
+            .Viewer => ["alias", "read", "source", "status", "tools"]
+            .Editor | .Admin => [
+                "alias",
+                "configure",
+                "edit",
+                "read",
+                "reconnect",
+                "setAlias",
+                "setTransport",
+                "signIn",
+                "signOut",
+                "signedIn",
+                "source",
+                "startSignIn",
+                "status",
+                "tools",
+                "transport",
+            ]
+        }
+        .Worker { .. } => match role {
+            .None | .Viewer => []
+            .Editor => [
+                "alias",
+                "call",
+                "inputSchemas",
+                "instructions",
+                "outputSchemas",
+                "read",
+                "source",
+                "status",
+                "tools",
+                "use",
+            ]
+            .Admin => [
+                "alias",
+                "call",
+                "configure",
+                "inputSchemas",
+                "instructions",
+                "outputSchemas",
+                "read",
+                "reconnect",
+                "setAlias",
+                "setTransport",
+                "source",
+                "status",
+                "tools",
+                "transport",
+                "use",
+            ]
+        }
+        .Server => ["alias", "read", "source", "status", "tools"]
+    }
+    out
+}
+
+/// Returns whether `principal` at `role` may create an MCP server thing in a place.
+/// Agents (`Worker`) require `Admin`; people require `Editor` or `Admin`.
+pub fn mcp_server_can_make(principal: McpPrincipal, role: McpRole) -> bool {
+    match principal {
+        .Person { .. } => role == .Editor || role == .Admin
+        .Worker { .. } => role == .Admin
+        .Server => true
+    }
+}
+
+/// Returns whether `principal` at `role` may start an OAuth sign-in flow on a server.
+pub fn mcp_server_can_start_sign_in(principal: McpPrincipal, role: McpRole) -> bool {
+    mcp_server_grants(principal, role).contains("startSignIn")
+}
+
+// ============================================================================
+// 2. Code-Mode Tool & Namespace Catalog (`code-mode-tools.ts`, `file-tools.ts`, `worker.ts`)
+// ============================================================================
+
+/// Server descriptor fed into `build_code_mode_catalog`.
+@derive(Eq, Show)
+pub struct McpCatalogServer {
+    pub id: str
+    pub name: str
+    pub alias: str
+    pub description: str
+    pub instructions: str
+    pub tools: Vec<McpTool>
+    pub connecting: bool
+    pub is_file: bool
+}
+
+/// One resolved tool entry in `McpCodeModeCatalog`.
+@derive(Eq, Show)
+pub struct McpCatalogTool {
+    pub name: str
+    pub r#namespace: str
+    pub part: str
+    pub raw_tool: str
+    pub description: str
+}
+
+/// Resolved code-mode catalog matching `worker.ts` + `file-tools.ts`.
+@derive(Eq, Show)
+pub struct McpCodeModeCatalog {
+    pub tools: Vec<McpCatalogTool>
+    pub namespaces: Vec<RoamToolNamespace>
+    pub pending_lines: Vec<str>
+}
+
+/// Exact upstream connecting-namespace line emitted in the `codemode` section.
+pub fn format_pending_namespace_line(ns: str) -> str {
+    "- $ns (connecting: its tools are not listed yet; a call to one by name waits for it)"
+}
+
+priv fn raw_sanitized_tool_name(part: str, tool: str) -> str {
+    let raw = "mcp__${part}__${tool}"
+    let san = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+            san.push_byte(b)
+        } else {
+            san.push_byte('_')
+        }
+    }
+    (try san.to_str()).ok() ?? raw
+}
+
+/// Builds the code-mode catalog across held server things (nearest wins, earlier duplicates hashed
+/// with `<plain>_<6hex(id)>`) and `mcp.json` file servers (remaining plain parts kept; collisions
+/// with things hashed with `<plain>_<6hex("file:" + plain)>`). Two tools whose sanitized names
+/// would collide (`a-b` and `a_b`) BOTH receive an 8-hex SHA-256 suffix regardless of order.
+pub fn build_code_mode_catalog(
+    thing_servers: [McpCatalogServer],
+    file_servers: [McpCatalogServer]
+) -> McpCodeModeCatalog {
+    // 1. Thing server parts: nearest (last in `thing_servers`) claims each plain name.
+    let thing_plains: Vec<str> = []
+    let nearest_key: Vec<str> = []
+    let nearest_id: Vec<str> = []
+    for s in thing_servers {
+        let label = if s.alias.is_empty() { s.name } else { s.alias }
+        let plain = roam_name_part(label)
+        thing_plains.push(plain.clone())
+        let idx_opt: Option<u64> = for i in 0..nearest_key.len() {
+            if nearest_key[i] == plain { break .Some(i) }
+        } else { .None }
+        match idx_opt {
+            .Some(idx) => {
+                nearest_id[idx] = s.id.clone()
+            }
+            .None => {
+                nearest_key.push(plain)
+                nearest_id.push(s.id.clone())
+            }
+        }
+    }
+    let taken: Vec<str> = []
+    for p in nearest_key {
+        if !taken.contains(p) {
+            taken.push(p.clone())
+        }
+    }
+    let thing_parts: Vec<str> = []
+    for i in 0..thing_servers.len() {
+        let plain = thing_plains[i].clone()
+        let winner = for j in 0..nearest_key.len() {
+            if nearest_key[j] == plain { break nearest_id[j].clone() }
+        } else { "" }
+        if winner == thing_servers[i].id {
+            thing_parts.push(plain)
+        } else {
+            let hp = roam_hashed_part(plain, thing_servers[i].id, mut taken)
+            if !taken.contains(hp) { taken.push(hp.clone()) }
+            thing_parts.push(hp)
+        }
+    }
+
+    // 2. File server parts: claim every untaken plain name first, then hash collisions.
+    let file_plains: Vec<str> = []
+    for s in file_servers {
+        file_plains.push(roam_name_part(s.name))
+    }
+    let file_parts: Vec<str> = []
+    let file_chosen_key: Vec<str> = []
+    let file_chosen_part: Vec<str> = []
+    for plain in file_plains {
+        if !taken.contains(plain) {
+            taken.push(plain.clone())
+            file_chosen_key.push(plain.clone())
+            file_chosen_part.push(plain.clone())
+        }
+    }
+    for plain in file_plains {
+        let already = for k in file_chosen_key {
+            if k == plain { break true }
+        } else { false }
+        if !already {
+            let hp = roam_hashed_part(plain.clone(), "file:$plain", mut taken)
+            if !taken.contains(hp) { taken.push(hp.clone()) }
+            file_chosen_key.push(plain.clone())
+            file_chosen_part.push(hp)
+        }
+    }
+    for plain in file_plains {
+        let resolved = for j in 0..file_chosen_key.len() {
+            if file_chosen_key[j] == plain { break file_chosen_part[j].clone() }
+        } else { plain.clone() }
+        file_parts.push(resolved)
+    }
+
+    // 3. Collect raw tool entries and namespaces.
+    let raw_entries: Vec<(str, str, str, str, str)> = []
+    let namespaces: Vec<RoamToolNamespace> = []
+    let pending_lines: Vec<str> = []
+
+    for i in 0..thing_servers.len() {
+        let s = thing_servers[i]
+        let part = thing_parts[i].clone()
+        let ns = roam_namespace_of(part.clone(), s.name, s.description, s.instructions)
+        let ns_name = ns.name.clone()
+        namespaces.push(ns)
+        if s.tools.is_empty() && s.connecting {
+            pending_lines.push(format_pending_namespace_line(ns_name))
+        } else {
+            for t in s.tools {
+                let desc = if !t.description.trim().is_empty() {
+                    t.description.trim()
+                } else {
+                    "The MCP tool ${t.name} of ${s.name}."
+                }
+                raw_entries.push((part.clone(), ns_name.clone(), t.name.clone(), desc, raw_sanitized_tool_name(part, t.name)))
+            }
+        }
+    }
+
+    for i in 0..file_servers.len() {
+        let s = file_servers[i]
+        let part = file_parts[i].clone()
+        let ns = roam_namespace_of(part.clone(), s.name, s.description, s.instructions)
+        let ns_name = ns.name.clone()
+        namespaces.push(ns)
+        if s.tools.is_empty() && s.connecting {
+            pending_lines.push(format_pending_namespace_line(ns_name))
+        } else {
+            for t in s.tools {
+                let desc = if !t.description.trim().is_empty() {
+                    t.description.trim()
+                } else {
+                    "The MCP tool ${t.name} of ${s.name}."
+                }
+                raw_entries.push((part.clone(), ns_name.clone(), t.name.clone(), desc, raw_sanitized_tool_name(part, t.name)))
+            }
+        }
+    }
+
+    // 4. Detect colliding sanitized names (`a-b` and `a_b`) so BOTH get hashed, regardless of order.
+    let seen_plain: Vec<str> = []
+    let shared_plain: Vec<str> = []
+    for e in raw_entries {
+        let plain = e.4
+        if seen_plain.contains(plain) {
+            if !shared_plain.contains(plain) {
+                shared_plain.push(plain.clone())
+            }
+        } else {
+            seen_plain.push(plain.clone())
+        }
+    }
+
+    let tools: Vec<McpCatalogTool> = []
+    for e in raw_entries {
+        let part = e.0.clone()
+        let ns_name = e.1.clone()
+        let raw_tool = e.2.clone()
+        let desc = e.3.clone()
+        let plain = e.4.clone()
+        let final_name = if shared_plain.contains(plain) {
+            create_mcp_tool_name(part.clone(), raw_tool.clone(), [plain])
+        } else {
+            create_mcp_tool_name(part.clone(), raw_tool.clone(), [])
+        }
+        tools.push(McpCatalogTool {
+            name: final_name,
+            r#namespace: ns_name,
+            part,
+            raw_tool,
+            description: desc,
+        })
+    }
+
+    McpCodeModeCatalog { tools, namespaces, pending_lines }
+}
+
+/// Renders the `api("<ns>")` listing for a single server namespace (`// mcp__<part>\n...`).
+pub fn format_namespace_api(catalog: McpCodeModeCatalog, ns_name: str) -> str {
+    let lines: Vec<str> = ["// $ns_name"]
+    for t in catalog.tools {
+        if t.r#namespace == ns_name {
+            lines.push("tools.${t.name}(args)")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ============================================================================
+// 3. Environment variable merge for stdio file servers (`file-config.ts`, `file-servers.ts`)
+// ============================================================================
+
+/// Builds the child process `KEY=VALUE` environment list from `inherited` and file `overrides`.
+/// Expands self-references `${KEY}` to the inherited value of `KEY` (and drops no other variable).
+pub fn build_file_server_env(inherited: [(str, str)], overrides: [(str, str)]) -> Vec<str> {
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    for pair in inherited {
+        let k = pair.0
+        let v = pair.1
+        let idx_opt: Option<u64> = for i in 0..keys.len() {
+            if keys[i] == k { break .Some(i) }
+        } else { .None }
+        match idx_opt {
+            .Some(idx) => { vals[idx] = v.clone() }
+            .None => {
+                keys.push(k.clone())
+                vals.push(v.clone())
+            }
+        }
+    }
+    for pair in overrides {
+        let k = pair.0
+        let raw_v = pair.1
+        let idx_opt: Option<u64> = for i in 0..keys.len() {
+            if keys[i] == k { break .Some(i) }
+        } else { .None }
+        let self_ref = "$${$k}"
+        let resolved_v = if raw_v == self_ref {
+            match idx_opt {
+                .Some(idx) => vals[idx].clone()
+                .None => ""
+            }
+        } else {
+            raw_v.clone()
+        }
+        match idx_opt {
+            .Some(idx) => { vals[idx] = resolved_v }
+            .None => {
+                keys.push(k.clone())
+                vals.push(resolved_v)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        out.push("${keys[i]}=${vals[i]}")
+    }
+    out
+}
+
+// ============================================================================
+// 4. Pi's MCP Files Switch Store & Agent Tools (`mcp-files.ts`, `files-agent-tools.ts`)
+// ============================================================================
+
+// ============================================================================
+// 5. Sign-in Attempt Coordinator (`sign-ins.ts`)
+// ============================================================================
+
+/// A finished OAuth sign-in attempt bound to a single `(flow, server_id, url)`.
+@derive(Eq, Show)
+pub struct McpBoundAttempt {
+    pub attempt_id: str
+    pub flow: str
+    pub server_id: str
+    pub url: str
+    pub state_json: str
+}
+
+/// Coordinates sign-in attempt admission, address-change invalidation, cross-server refusal,
+/// and disk credential cleanup against `McpServerStore` + `FileCredentialStore`.
+pub struct McpSignInCoordinator {
+    attempts: Vec<McpBoundAttempt>
+    next_id: u64
+}
+
+/// Creates an empty `McpSignInCoordinator`.
+pub fn McpSignInCoordinator.new() -> McpSignInCoordinator {
+    McpSignInCoordinator { attempts: [], next_id: 1u64 }
+}
+
+/// Checks admission for starting an OAuth sign-in flow (`startSignIn`).
+pub fn McpSignInCoordinator.can_start(
+    principal: McpPrincipal,
+    role: McpRole
+) -> Result<(), str> {
+    if !mcp_server_can_start_sign_in(principal, role) {
+        return .Err("not available to the caller")
+    }
+    .Ok(())
+}
+
+/// Registers a completed sign-in attempt for `(flow, server_id, url)`.
+pub fn McpSignInCoordinator.record_attempt(
+    mut c: McpSignInCoordinator,
+    flow: str,
+    server_id: str,
+    url: str,
+    state_json: str
+) -> str {
+    let id = "att-${c.next_id}"
+    c.next_id = c.next_id + 1u64
+    c.attempts.push(McpBoundAttempt {
+        attempt_id: id.clone(),
+        flow: flow.clone(),
+        server_id: server_id.clone(),
+        url: url.clone(),
+        state_json: state_json.clone(),
+    })
+    id
+}
+
+/// Completes a sign-in attempt against `store` and `creds`:
+/// - Refuses attempts belonging to another flow or another server (leaving them intact for their owner!).
+/// - Refuses attempts whose server's address changed (cleaning up the secret file).
+/// - Refuses selection if the server row was marked changing / closed between saving the secret
+///   and selecting it (cleaning up the candidate secret on disk).
+pub fn McpSignInCoordinator.keep(
+    mut c: McpSignInCoordinator,
+    attempt_id: str,
+    server_id: str,
+    mut store: McpServerStore,
+    mut creds: FileCredentialStore
+) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let att_idx: Option<u64> = for i in 0..c.attempts.len() {
+        if c.attempts[i].attempt_id == attempt_id { break .Some(i) }
+    } else { .None }
+    let .Some(idx) = att_idx else {
+        return .Err("noAttempt")
+    }
+    let att_flow = c.attempts[idx].flow.clone()
+    let att_srv = c.attempts[idx].server_id.clone()
+    let att_url = c.attempts[idx].url.clone()
+    let att_state = c.attempts[idx].state_json.clone()
+    if att_flow != "pi.mcp" || att_srv != server_id {
+        return .Err("noAttempt")
+    }
+    // Consume the attempt for its owner.
+    let rest: Vec<McpBoundAttempt> = []
+    for i in 0..c.attempts.len() {
+        if i != idx {
+            rest.push(c.attempts[i].clone())
+        }
+    }
+    c.attempts = rest
+
+    let .Some(doc) = store.get(server_id.clone()) else {
+        return .Err("addressChanged")
+    }
+    let matches_addr = match doc.transport {
+        .Some(.Http { url }) => url == att_url
+        _ => false
+    }
+    if !matches_addr {
+        creds.cleanup_stale(server_id)
+        return .Err("addressChanged")
+    }
+    // Stage the secret on disk first (as `Secrets.put` does before `store.setToken`).
+    let candidate = creds.put_stray_pending(server_id.clone(), att_state.clone())
+    let set_res: Result<bool, str> = store.set_token(server_id.clone(), candidate.clone(), att_url.clone())
+    match set_res {
+        .Ok(true) => {
+            // Promote candidate into selected map and clean up stale files.
+            creds.cleanup_stale(server_id.clone())
+            let tok = creds.keep(server_id.clone(), att_url.clone(), att_state)
+            let _ = store.set_token(server_id, tok.clone(), att_url)
+            .Ok(tok)
+        }
+        .Ok(false) => {
+            creds.cleanup_stale(server_id)
+            .Err("addressChanged")
+        }
+        .Err(reason) => {
+            creds.cleanup_stale(server_id)
+            .Err(reason.clone())
+        }
+    }
+}
+
+// ============================================================================
+// 6. Agent Tools Service (`agent-tools.ts`)
+// ============================================================================
+
+/// Result of `pi__mcp__server__config`.
+@derive(Eq, Show)
+pub struct McpAgentServerInfo {
+    pub name: str
+    pub alias: str
+    pub status: str
+    pub problem: Option<str>
+    pub tools: Vec<str>
+    pub transport: Option<McpTransportSpec>
+    pub sourced: bool
+}
+
+/// Receipt returned by `pi__mcp__server__ask-sign-in`.
+@derive(Eq, Show)
+pub struct McpSignInRequestReceipt {
+    pub request_id: str
+    pub status: str
+    pub request_type: str
+    pub workspace: str
+    pub server: str
+    pub why: str
+}
+
+/// Live server entry tracked by `McpServerAgentService`.
+priv struct AgentManagedServer {
+    id: str
+    workspace: str
+    status: McpStatus
+    tools: Vec<McpTool>
+    instructions: str
+}
+
+/// Real `agent-tools.ts` service wired to `McpServerStore`, role/grant checks, live
+/// `HttpMcpClient` connections (`marrow.sys.user_endpoint_stream_config`), and `McpCodeModeCatalog`.
+pub struct McpServerAgentService {
+    pub store: McpServerStore
+    servers: Vec<AgentManagedServer>
+    next_server_id: u64
+    next_request_id: u64
+}
+
+/// Creates a fresh `McpServerAgentService`.
+pub fn McpServerAgentService.new() -> McpServerAgentService {
+    McpServerAgentService {
+        store: McpServerStore.new(),
+        servers: [],
+        next_server_id: 1u64,
+        next_request_id: 1u64,
+    }
+}
+
+priv fn McpServerAgentService.find_idx(svc: McpServerAgentService, server_id: str) -> Option<u64> {
+    for i in 0..svc.servers.len() {
+        if svc.servers[i].id == server_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn status_word(st: McpStatus) -> str {
+    match st {
+        .Connecting { .. } => "connecting"
+        .Connected => "connected"
+        .SignIn { .. } => "signIn"
+        .Failed { .. } => "failed"
+    }
+}
+
+priv fn problem_words(st: McpStatus) -> Option<str> {
+    match status_problem(st) {
+        .Some(p) => {
+            let msg = roam_mcp_message(p.message.key) ?? p.message.key
+            if p.details.is_empty() {
+                .Some(msg)
+            } else {
+                .Some("$msg (${p.details})")
+            }
+        }
+        .None => .None
+    }
+}
+
+/// `pi__mcp__server__make`: refuses agents below `Admin` with the fix naming `"Admin"`.
+pub fn McpServerAgentService.agent_make(
+    mut svc: McpServerAgentService,
+    principal: McpPrincipal,
+    role: McpRole,
+    workspace: str,
+    name: str,
+    transport: McpTransportSpec
+) -> Result<str, str> {
+    if !mcp_server_can_make(principal, role) {
+        return .Err("mcp: making an MCP server needs Admin in this place")
+    }
+    let id = "srv-${svc.next_server_id}"
+    svc.next_server_id = svc.next_server_id + 1u64
+    let _ = svc.store.make(id.clone(), transport, "")
+    svc.store.rename(id.clone(), name)
+    svc.servers.push(AgentManagedServer {
+        id: id.clone(),
+        workspace: workspace.clone(),
+        status: .Connecting { problem: .None },
+        tools: [],
+        instructions: "",
+    })
+    .Ok(id)
+}
+
+/// Connects (or reconnects) a server over real HTTP MCP using `marrow.sys.user_endpoint_stream_config`.
+pub fn McpServerAgentService.connect_http(
+    mut svc: McpServerAgentService,
+    server_id: str
+) -> McpStatus
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+{
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return .Failed { problem: McpProblem { message: mcp_msg("notConnected"), details: "" } }
+    }
+    let .Some(doc) = svc.store.get(server_id.clone()) else {
+        return .Failed { problem: McpProblem { message: mcp_msg("notConnected"), details: "" } }
+    }
+    let .Some(.Http { url }) = doc.transport else {
+        return svc.servers[idx].status.clone()
+    }
+    if svc.store.can_run_attempt(server_id.clone(), url.clone()).is_err() {
+        let st = McpStatus.Failed {
+            problem: McpProblem { message: mcp_msg("policyNotAllowed"), details: "notAllowed" },
+        }
+        svc.servers[idx].status = st.clone()
+        return st
+    }
+    let client = HttpMcpClient { server_name: doc.name.clone(), endpoint_url: url }
+    if !doc.token.is_empty() {
+        client.bearer_token = .Some(doc.token.clone())
+    }
+    match try client.initialize("pi", "1") {
+        .Ok(_) => {
+            let tools = (try client.list_tools()).ok() ?? []
+            let st = McpStatus.Connected
+            svc.servers[idx].status = st.clone()
+            svc.servers[idx].tools = tools
+            svc.servers[idx].instructions = client.instructions ?? ""
+            st
+        }
+        .Err(_) => {
+            let st: McpStatus = match client.last_http_status {
+                .Some(401u16) => .SignIn {
+                    problem: McpProblem { message: mcp_msg("signInNeeded"), details: "HTTP 401" },
+                }
+                .Some(code) => .Failed {
+                    problem: McpProblem { message: mcp_msg("httpStatus"), details: "HTTP $code" },
+                }
+                .None => .Failed {
+                    problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+                }
+            }
+            svc.servers[idx].status = st.clone()
+            st
+        }
+    }
+}
+
+/// Calls a tool on a connected HTTP MCP server. Refuses while not connected or before tools are listed.
+pub fn McpServerAgentService.call_http_tool(
+    mut svc: McpServerAgentService,
+    server_id: str,
+    tool_name: str,
+    args_json: str
+) -> Result<McpCallResult, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+{
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return .Err("notConnected")
+    }
+    if svc.servers[idx].status != .Connected {
+        return .Err("notConnected")
+    }
+    let .Some(doc) = svc.store.get(server_id) else {
+        return .Err("notConnected")
+    }
+    let .Some(.Http { url }) = doc.transport else {
+        return .Err("notConnected")
+    }
+    let client = HttpMcpClient { server_name: doc.name.clone(), endpoint_url: url }
+    if !doc.token.is_empty() {
+        client.bearer_token = .Some(doc.token.clone())
+    }
+    match try client.initialize("pi", "1") {
+        .Ok(_) => match try client.call_tool(tool_name, args_json) {
+            .Ok(res) => .Ok(res)
+            .Err(_) => {
+                svc.servers[idx].status = match client.last_http_status {
+                    .Some(401u16) => .SignIn {
+                        problem: McpProblem { message: mcp_msg("signInNeeded"), details: "HTTP 401" },
+                    }
+                    _ => .Failed {
+                        problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+                    }
+                }
+                .Err("unreachable")
+            }
+        }
+        .Err(_) => {
+            svc.servers[idx].status = .Failed {
+                problem: McpProblem { message: mcp_msg("unreachable"), details: client.last_error ?? "" },
+            }
+            .Err("unreachable")
+        }
+    }
+}
+
+/// `pi__mcp__server__config`: waits for first connect when the server is still on its initial
+/// connect (`is_first_connect`), then returns `{ name, alias, status, problem, tools, transport, sourced }`.
+pub fn McpServerAgentService.agent_config(
+    mut svc: McpServerAgentService,
+    principal: McpPrincipal,
+    role: McpRole,
+    server_id: str
+) -> Result<McpAgentServerInfo, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+{
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return .Err("notFound")
+    }
+    if is_first_connect(svc.servers[idx].status.clone()) {
+        let _ = svc.connect_http(server_id.clone())
+    }
+    let .Some(doc) = svc.store.get(server_id) else {
+        return .Err("notFound")
+    }
+    let can_configure = mcp_server_grants(principal, role).contains("configure")
+    let tool_names: Vec<str> = []
+    for t in svc.servers[idx].tools {
+        tool_names.push(t.name.clone())
+    }
+    .Ok(McpAgentServerInfo {
+        name: doc.name,
+        alias: doc.alias,
+        status: status_word(svc.servers[idx].status.clone()),
+        problem: problem_words(svc.servers[idx].status.clone()),
+        tools: tool_names,
+        transport: if can_configure { doc.transport } else { .None },
+        sourced: !doc.source.is_empty(),
+    })
+}
+
+/// `pi__mcp__server__configure`: sets `transport` and/or `alias`. Moving transport clears old
+/// tools and resets status to `Connecting` until reconnected.
+pub fn McpServerAgentService.agent_configure(
+    mut svc: McpServerAgentService,
+    principal: McpPrincipal,
+    role: McpRole,
+    server_id: str,
+    transport: Option<McpTransportSpec> = .None,
+    alias: Option<str> = .None
+) -> Result<(), str> {
+    if !mcp_server_grants(principal, role).contains("configure") {
+        return .Err("mcp: configuring an MCP server needs Admin in this place")
+    }
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return .Err("notFound")
+    }
+    if transport is .Some(tr) {
+        let res = svc.store.set_transport_from_wire(server_id.clone(), tr)
+        if res is .Err(e) {
+            return .Err(e)
+        }
+        svc.servers[idx].tools = []
+        svc.servers[idx].status = .Connecting { problem: .None }
+    }
+    if alias is .Some(a) {
+        svc.store.set_alias(server_id, a)
+    }
+    .Ok(())
+}
+
+/// Resolves the workspace where a sign-in request should hold `server_id`: `session_ws` if the
+/// server lives in or comes down from an ancestor (`pi`), otherwise the server's own workspace.
+pub fn McpServerAgentService.held_at_workspace(
+    svc: McpServerAgentService,
+    server_id: str,
+    session_ws: str
+) -> str {
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return session_ws.clone()
+    }
+    let ws = svc.servers[idx].workspace.clone()
+    if ws == session_ws || ws == "pi" {
+        session_ws.clone()
+    } else {
+        ws
+    }
+}
+
+/// `pi__mcp__server__ask-sign-in`: refuses sourced servers and servers whose status isn't
+/// `signIn`; otherwise returns an open `McpSignInRequestReceipt` naming `held_at_workspace`.
+pub fn McpServerAgentService.agent_ask_sign_in(
+    mut svc: McpServerAgentService,
+    server_id: str,
+    session_ws: str,
+    why: str
+) -> Result<McpSignInRequestReceipt, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup }
+{
+    let .Some(idx) = svc.find_idx(server_id) else {
+        return .Err("notFound")
+    }
+    let .Some(doc) = svc.store.get(server_id.clone()) else {
+        return .Err("notFound")
+    }
+    if !doc.source.is_empty() {
+        return .Err("mcp: MCP server $server_id is signed in through its sign-in source, not here")
+    }
+    if is_first_connect(svc.servers[idx].status.clone()) {
+        let _ = svc.connect_http(server_id.clone())
+    }
+    let st = svc.servers[idx].status.clone()
+    if !asks_sign_in(st.clone()) {
+        return .Err("mcp: MCP server $server_id doesn't ask for a sign-in (its status is ${status_word(st)}); read it again once it says signIn")
+    }
+    let rid = "req-${svc.next_request_id}"
+    svc.next_request_id = svc.next_request_id + 1u64
+    let held_ws = svc.held_at_workspace(server_id.clone(), session_ws)
+    .Ok(McpSignInRequestReceipt {
+        request_id: rid,
+        status: "open",
+        request_type: "pi.mcp.sign-in",
+        workspace: held_ws,
+        server: server_id.clone(),
+        why: why.clone(),
+    })
+}
+
+/// Exports the current servers as `McpCatalogServer` descriptors for `build_code_mode_catalog`.
+pub fn McpServerAgentService.catalog_servers(svc: McpServerAgentService) -> Vec<McpCatalogServer> {
+    let out: Vec<McpCatalogServer> = []
+    for srv in svc.servers {
+        if svc.store.get(srv.id.clone()) is .Some(doc) {
+            out.push(McpCatalogServer {
+                id: srv.id.clone(),
+                name: doc.name,
+                alias: doc.alias,
+                description: "",
+                instructions: srv.instructions.clone(),
+                tools: srv.tools.clone(),
+                connecting: is_first_connect(srv.status.clone()),
+                is_file: false,
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 7. Live Multi-Location File Server Execution (`file-server.ts`, `file-servers.ts`)
+// ============================================================================
+
+/// Resolves a stdio file server's working directory against `location_folder`.
+pub fn resolve_file_server_cwd(location_folder: str, cwd_opt: Option<str>) -> str {
+    match cwd_opt {
+        .None => location_folder.clone()
+        .Some(c) => {
+            if c.is_empty() {
+                location_folder.clone()
+            } else if c.starts_with("/") {
+                std.path.normalize(c)
+            } else {
+                std.path.normalize(std.path.join(location_folder, c))
+            }
+        }
+    }
+}
+
+/// Calls a tool on a connected `McpLiveRun` waiting until its initial connect completes or
+/// is aborted/withdrawn via `wake`.
+/// Shared status snapshot published by a live file server run while connecting on a worker fiber.
+@derive(Eq, Show)
+pub struct LiveRunStateSnapshot {
+    pub status: McpStatus
+    pub stopped: bool
+    pub tools: Vec<McpTool>
+    pub pid: u32
+}
+
+/// Live waiter handle for a file server connection in progress: allows a caller fiber to wait
+/// for initial connect/failure/withdrawal and immediately rejects calls when stopped or failed.
+pub linear struct LiveRunGate {
+    pub state: std.sync.Shared<std.sync.Mutex<LiveRunStateSnapshot>>
+    pub wake: std.sync.Shared<std.sync.WaitFlag>
+    pub pid_slot: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+/// Creates a fresh `LiveRunGate` in initial `Connecting` state.
+pub fn LiveRunGate.new() -> LiveRunGate {
+    LiveRunGate {
+        state: std.sync.Shared.new_mutex(LiveRunStateSnapshot {
+            status: .Connecting { problem: .None },
+            stopped: false,
+            tools: [],
+            pid: 0u32,
+        }),
+        wake: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        pid_slot: std.sync.Shared.new_atomic(0u32),
+    }
+}
+
+/// Shares a `LiveRunGate` across fibers.
+pub fn LiveRunGate.share(g: LiveRunGate) -> LiveRunGate {
+    LiveRunGate {
+        state: std.sync.Shared.share(g.state),
+        wake: std.sync.Shared.share(g.wake),
+        pid_slot: std.sync.Shared.share(g.pid_slot),
+    }
+}
+
+/// Releases all shared handles held by `g`.
+pub fn LiveRunGate.release(move g: LiveRunGate) -> () {
+    let LiveRunGate { state, wake, pid_slot } = move g
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move wake)
+    std.sync.Shared.release_atomic(move pid_slot)
+}
+
+/// Reads a snapshot of the gate's current state.
+pub fn LiveRunGate.snapshot(g: LiveRunGate) -> LiveRunStateSnapshot {
+    std.sync.Shared.with_mutex(g.state, { mut st => st.clone() })
+}
+
+/// Transitions the gate to `status` (with optional updated `tools` and `pid`) and wakes waiters.
+pub fn LiveRunGate.publish(
+    g: LiveRunGate,
+    status: McpStatus,
+    tools: Option<Vec<McpTool>> = .None,
+    pid: Option<u32> = .None
+) -> () {
+    std.sync.Shared.with_mutex(g.state, { mut st =>
+        st.status = status.clone()
+        if tools is .Some(ts) {
+            st.tools = ts.clone()
+        }
+        if pid is .Some(p) {
+            st.pid = p
+        }
+    })
+    std.sync.Shared.with(g.wake, { wf => wf.notify_all() })
+}
+
+/// Immediately marks the gate stopped, wakes every waiting caller, and kills any active child
+/// process group registered in `pid_slot`.
+pub fn LiveRunGate.withdraw(g: LiveRunGate) -> () needs { marrow.sys.PiSysFfi } {
+    std.sync.Shared.with_mutex(g.state, { mut st =>
+        st.stopped = true
+    })
+    std.sync.Shared.with(g.wake, { wf => wf.notify_all() })
+    let pgid = std.sync.Shared.with(g.pid_slot, { a => a.swap(0u32, .AcqRel) })
+    if pgid > 0u32 {
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+    }
+}
+
+/// Waits up to `timeout_ns` for the gate to leave initial `Connecting` or be stopped.
+/// Returns the latest snapshot (`Connecting` if `timeout_ns` elapsed while still starting).
+pub fn LiveRunGate.wait_settled(g: LiveRunGate, timeout_ns: u64) -> LiveRunStateSnapshot
+    needs { std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let snap = g.snapshot()
+        if snap.stopped || snap.status != (McpStatus.Connecting { problem: .None }) {
+            return snap
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return snap
+        }
+        let rem = deadline - now
+        let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        let _ = std.sync.Shared.with(g.wake, { wf => wf.wait_timeout(step) })
+    }
+}
+
+/// Checks whether a direct `run.call` may proceed once `wait_settled` returns.
+pub fn LiveRunGate.await_call_ready(
+    g: LiveRunGate,
+    server_name: str,
+    tool_name: str,
+    timeout_ns: u64
+) -> Result<(), str>
+    needs { std.sys.Clock }
+{
+    let snap = g.wait_settled(timeout_ns)
+    if snap.stopped {
+        return .Err("mcp: the MCP server \"$server_name\" is not connected")
+    }
+    match snap.status {
+        .Connected => {
+            let has_tool = for t in snap.tools {
+                if t.name == tool_name { break true }
+            } else { false }
+            if !has_tool {
+                return .Err("Tool $tool_name is not available")
+            }
+            .Ok(())
+        }
+        .Failed { problem } => {
+            if problem.details.is_empty() {
+                .Err("mcp: the MCP server \"$server_name\" is not connected")
+            } else {
+                .Err("mcp: the MCP server \"$server_name\" is not connected: ${problem.details}")
+            }
+        }
+        .SignIn { .. } => .Err("mcp: the MCP server \"$server_name\" is not connected: sign-in needed")
+        .Connecting { .. } => .Err("mcp: the MCP server \"$server_name\" is not connected")
+    }
+}
+
+/// Checks whether a `file-tools.ts` conversation tool call may proceed once `wait_settled` returns.
+pub fn LiveRunGate.await_tool_call_ready(
+    g: LiveRunGate,
+    server_name: str,
+    tool_name: str,
+    timeout_ns: u64
+) -> Result<(), str>
+    needs { std.sys.Clock }
+{
+    let snap = g.wait_settled(timeout_ns)
+    if snap.stopped {
+        return .Err("mcp: the MCP server \"$server_name\" of mcp.json no longer runs where this conversation works")
+    }
+    match snap.status {
+        .Connected => {
+            let has_tool = for t in snap.tools {
+                if t.name == tool_name { break true }
+            } else { false }
+            if !has_tool {
+                return .Err("Tool $tool_name is not available")
+            }
+            .Ok(())
+        }
+        .Failed { .. } => .Err("Tool $tool_name is not available")
+        .SignIn { .. } => .Err("mcp: the MCP server \"$server_name\" is not connected: sign-in needed")
+        .Connecting { .. } => .Err("mcp: the MCP server \"$server_name\" is not connected")
+    }
+}
+

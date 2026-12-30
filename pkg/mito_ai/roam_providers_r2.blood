@@ -1,0 +1,1160 @@
+/// Roam providers r2 production modules:
+/// - Compatible endpoint & configured provider contract (`compatible-flow.ts`,
+///   `compatible-requests.ts`, `model-provider.ts`)
+/// - Credential flows registry & lazy `piAiFlow` (`credential-flows.ts`)
+/// - Model mention expansion (`model-expansion.ts`)
+/// - Model provider account with shared definition cache & typed models
+///   (`model-provider-account.ts`)
+/// - Model provider models failure-recovery / archive / keyed remake helpers
+///   (`model-provider-models.ts`)
+/// - Pure `models-keeper.ts` `layer_entries` projection
+namespace marrow.mito_ai
+
+pub const ROAM_COMPATIBLE_TYPE: str = "compatible"
+pub const ROAM_COMPATIBLE_KIND: str = "pi.providers.compatible"
+pub const ROAM_COMPATIBLE_NAME: str = "Compatible endpoint"
+
+pub const ROAM_ERR_SIGN_IN_AT: str = "pi.providers.sign-in-at"
+pub const ROAM_ERR_NEEDS_MODEL: str = "pi.providers.needs-model"
+pub const ROAM_ERR_OWNERS_ONLY: str = "pi.providers.owners-only"
+
+pub const ROAM_NOT_OFFERED_REASON: str = "not offered to this session's agents: no model provider they may use here offers it; a person can give them one that does"
+pub const ROAM_MODEL_NAME_MAX: u64 = 200u64
+pub const ROAM_MODEL_CHECK_MS: u64 = 5_000u64
+
+// ============================================================================
+// 1. Compatible Endpoints & Configured Provider Contract
+// ============================================================================
+
+/// Public provider info visible to every signed-in reader (never contains baseUrl or secrets).
+@derive(Eq, Show)
+pub struct RoamPublicProviderInfo {
+    pub provider_type: str
+    pub provider_name: str
+    pub method: str
+    pub status: RoamLoginStatus
+    pub catalog_listed: bool
+}
+
+/// Role on a provider thing.
+@derive(Eq, Show, Copy)
+pub enum RoamThingRole {
+    None
+    Viewer
+    Admin
+}
+
+/// Projected provider handle capabilities for a caller principal + role.
+@derive(Eq, Show, Copy)
+pub struct RoamProviderCapabilities {
+    pub can_read_info: bool
+    pub can_configure: bool
+    pub can_sign_in: bool
+    pub can_authorize: bool
+}
+
+/// Projects Configure / SignIn / Authorize / Read capabilities matching `model-provider.ts`.
+/// - Maker (Admin person who owns/made the thing): Read + Configure + SignIn, no Authorize.
+/// - Agent with Admin: Read + Configure, no SignIn, Authorize (if Use granted).
+/// - Agent with Use (Viewer/None): Read + Authorize (unless Use withheld).
+/// - Viewer person: Read only.
+pub fn roam_provider_capabilities(
+    principal: RoamPrincipal,
+    role: RoamThingRole,
+    is_maker: bool,
+    is_owner: bool,
+    agent_use_allowed: bool = true
+) -> RoamProviderCapabilities {
+    match principal {
+        .Worker { .. } => RoamProviderCapabilities {
+            can_read_info: true,
+            can_configure: role == .Admin,
+            can_sign_in: false,
+            can_authorize: agent_use_allowed,
+        }
+        .Person { .. } => {
+            let can_manage = is_maker || is_owner
+            RoamProviderCapabilities {
+                can_read_info: true,
+                can_configure: role == .Admin || can_manage,
+                can_sign_in: can_manage,
+                can_authorize: false,
+            }
+        }
+        .Server => RoamProviderCapabilities {
+            can_read_info: true,
+            can_configure: false,
+            can_sign_in: false,
+            can_authorize: false,
+        }
+    }
+}
+
+/// Returns the public `info` view for a provider row (strips `baseUrl` and credentials).
+pub fn roam_public_provider_info(store: RoamProviderStore, provider: str) -> Option<RoamPublicProviderInfo> {
+    let .Some(idx) = rps_find_row(store, provider) else { return .None }
+    let r = store.rows[idx].clone()
+    let display_name = if r.provider_type == ROAM_COMPATIBLE_TYPE {
+        ROAM_COMPATIBLE_NAME
+    } else {
+        r.name.clone()
+    }
+    .Some(RoamPublicProviderInfo {
+        provider_type: r.provider_type,
+        provider_name: display_name,
+        method: r.method,
+        status: r.status,
+        catalog_listed: !r.pending_kept,
+    })
+}
+
+/// Returns the Configure-only connection route for a provider (refused for non-Configure callers).
+pub fn roam_provider_config_connection(
+    store: RoamProviderStore,
+    provider: str,
+    caps: RoamProviderCapabilities
+) -> std.Result<Option<RoamRoute>, RoamStoreError> {
+    if !caps.can_configure {
+        return .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "forbidden" })
+    }
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+    }
+    .Ok(.Some(store.rows[idx].route.clone()))
+}
+
+/// Compatible endpoints have no upstream catalog to refresh (`noCatalog`).
+pub fn roam_compatible_refresh(store: RoamProviderStore, provider: str) -> std.Result<(), RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+    }
+    if store.rows[idx].provider_type == ROAM_COMPATIBLE_TYPE {
+        return .Err(RoamStoreError { code: ROAM_ERR_NO_CATALOG, message: "compatible endpoint has no catalog" })
+    }
+    .Ok(())
+}
+
+/// Makes a compatible endpoint from a connection route and a signed-in attempt.
+/// Refuses missing key, missing connection, non-http(s) baseUrl, or unsupported API.
+pub fn roam_make_compatible(
+    mut store: RoamProviderStore,
+    mut sign_ins: RoamSignInManager,
+    provider: str,
+    name: str,
+    workspace: str,
+    maker: RoamPrincipal,
+    attempt: Option<str>,
+    connection: Option<RoamRoute>
+) -> std.Result<str, RoamStoreError> {
+    let .Some(conn) = connection else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "connection is required" })
+    }
+    let .Some(base_url) = conn.base_url.clone() else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "connection.baseUrl is required" })
+    }
+    if !is_roam_http_address(base_url) {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "connection.baseUrl must be http or https" })
+    }
+    let .Some(api) = conn.api.clone() else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "connection.api is required" })
+    }
+    if !is_roam_compatible_api(api) {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "unsupported compatible API" })
+    }
+    let .Some(att_id) = attempt else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NO_ATTEMPT, message: "sign-in attempt required" })
+    }
+    let cred_json = match sign_ins.adopt_as(att_id, maker, ROAM_COMPATIBLE_KIND, .None, true) {
+        .Ok(c) => c
+        .Err(err) => return .Err(err)
+    }
+    let .Some(cred) = roam_decode_credential(cred_json) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "invalid credential" })
+    }
+    let commit = RoamSignInCommit {
+        provider: provider.clone(),
+        name: name.clone(),
+        workspace: workspace.clone(),
+        provider_type: ROAM_COMPATIBLE_TYPE,
+        credential: cred,
+        available_models: [],
+    }
+    let tok = match store.create(commit) {
+        .Ok(t) => t
+        .Err(err) => return .Err(err)
+    }
+    if rps_find_row(store, provider) is .Some(idx) {
+        store.rows[idx].route = conn.clone()
+        store.rows[idx].signed_for = .Some(conn.clone())
+        store.rows[idx].config_revision = "rev-0"
+    }
+    .Ok(tok)
+}
+
+/// Checks whether a provider row has any owner-supplied key or header value.
+pub fn roam_has_owner_value(store: RoamProviderStore, provider: str) -> bool {
+    let .Some(idx) = rps_find_row(store, provider) else { return false }
+    let r = store.rows[idx].clone()
+    if r.key_from == .ConfigValue { return true }
+    for h in r.headers {
+        if is_roam_config_reference(h.1) { return true }
+    }
+    false
+}
+
+/// Enforces `owners-only`: if a provider carries an owner's key/header value,
+/// an Admin who is not an owner is refused.
+pub fn roam_guard_owners_only(
+    store: RoamProviderStore,
+    provider: str,
+    is_owner: bool
+) -> std.Result<(), RoamStoreError> {
+    if roam_has_owner_value(store, provider) && !is_owner {
+        return .Err(RoamStoreError { code: ROAM_ERR_OWNERS_ONLY, message: "providers: owners only" })
+    }
+    .Ok(())
+}
+
+/// Sets a custom model definition after rejecting `apiKey` fields (plaintext keys
+/// must never be stored in model definitions) and enforcing `owners-only`.
+/// Does NOT drop the endpoint's key when the model omits `api` or names the
+/// connection's own `api` (same route).
+pub fn roam_set_model_checked(
+    mut store: RoamProviderStore,
+    provider: str,
+    def: RoamCustomModelDef,
+    is_owner: bool = true
+) -> std.Result<str, RoamStoreError> {
+    match roam_guard_owners_only(store, provider, is_owner) {
+        .Ok(()) => ()
+        .Err(err) => return .Err(err)
+    }
+    if def.api_key is .Some(_) {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "model definition must not contain apiKey" })
+    }
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let route_api = store.rows[idx].route.api.clone()
+    let model_api = def.api.clone()
+    let same_api = match (route_api, model_api) {
+        (_, .None) => true
+        (.Some(ra), .Some(ma)) => ra == ma
+        (.None, .Some(_)) => false
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("id", def.id)
+        if def.name is .Some(n) { w.field_str("name", n) }
+        if def.api is .Some(a) { w.field_str("api", a) }
+        if def.base_url is .Some(b) { w.field_str("baseUrl", b) }
+        if def.reasoning is .Some(r) { w.field_bool("reasoning", r) }
+        if def.context_window is .Some(cw) { w.field_u64("contextWindow", cw) }
+        if def.max_tokens is .Some(mt) { w.field_u64("maxTokens", mt) }
+    }
+    let rev = match store.set_model(provider, def.id, .Some(w.finish())) {
+        .Ok(r) => r
+        .Err(err) => return .Err(err)
+    }
+    if same_api {
+        // Same API inherits the connection route; do not drop signed-in status.
+        if rps_find_row(store, provider) is .Some(ri) {
+            if store.rows[ri].status == .SignedIn {
+                store.rows[ri].signed_for = .Some(store.rows[ri].route.clone())
+            }
+        }
+    }
+    .Ok(rev)
+}
+
+/// Updates a provider's connection route and flips status to `SignInAgain` if the
+/// effective route changed.
+pub fn roam_set_connection_checked(
+    mut store: RoamProviderStore,
+    provider: str,
+    base_url: Option<str>,
+    api: Option<str>,
+    is_owner: bool = true
+) -> std.Result<str, RoamStoreError> {
+    match roam_guard_owners_only(store, provider, is_owner) {
+        .Ok(()) => ()
+        .Err(err) => return .Err(err)
+    }
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let prev_route = store.rows[idx].route.clone()
+    let next_url: Option<str> = match base_url { .Some(u) => .Some(u.clone()), .None => prev_route.base_url.clone() }
+    let next_api: Option<str> = match api { .Some(a) => .Some(a.clone()), .None => prev_route.api.clone() }
+    let rev = match store.set_connection(provider, next_url.clone(), next_api.clone()) {
+        .Ok(r) => r
+        .Err(err) => return .Err(err)
+    }
+    let next_route = RoamRoute { base_url: next_url, api: next_api }
+    if rps_find_row(store, provider) is .Some(ri) {
+        if !roam_same_route(prev_route, next_route) {
+            store.rows[ri].status = .SignInAgain
+            store.rows[ri].key_from = .None
+            store.rows[ri].signed_for = .None
+        }
+    }
+    .Ok(rev)
+}
+
+/// Signs a provider in at an expected configuration revision (`signInAt` / `signInAgain`).
+/// Refuses with `pi.providers.sign-in-at` when the connection/config revision moved.
+pub fn roam_sign_in_at(
+    mut store: RoamProviderStore,
+    mut sign_ins: RoamSignInManager,
+    provider: str,
+    principal: RoamPrincipal,
+    flow: str,
+    attempt: str,
+    expected_revision: str
+) -> std.Result<str, RoamStoreError> {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "provider not found" })
+    }
+    let current_rev = store.rows[idx].config_revision.clone()
+    if current_rev != expected_revision {
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AT, message: "providers: sign-in revision mismatch" })
+    }
+    let cred_json = match sign_ins.adopt_as(attempt, principal, flow, .None, true) {
+        .Ok(c) => c
+        .Err(err) => return .Err(err)
+    }
+    let .Some(cred) = roam_decode_credential(cred_json) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_INVALID, message: "invalid credential" })
+    }
+    let row = store.rows[idx].clone()
+    let commit = RoamSignInCommit {
+        provider: row.provider.clone(),
+        name: row.name.clone(),
+        workspace: row.workspace.clone(),
+        provider_type: row.provider_type.clone(),
+        credential: cred,
+        available_models: row.models.clone(),
+    }
+    store.replace(commit, .None, .Some(row.route))
+}
+
+/// Authorizes a request against a provider:
+/// - Rejects principals without Authorize capability (`forbidden`).
+/// - Allows empty `(model: .None, revision: .None)` only when the provider has no configuration.
+/// - Once configured, empty model fails with `pi.providers.needs-model`.
+/// - Unknown model fails with `pi.providers.not-offered`.
+/// - Mismatched revision fails with `pi.providers.stale`.
+pub fn roam_authorize_configured(
+    mut store: RoamProviderStore,
+    provider: str,
+    caps: RoamProviderCapabilities,
+    model: Option<str>,
+    revision: Option<str>,
+    bound_revisions: Vec<(str, str)>,
+    now_ms: i64
+) -> std.Result<RoamAuthGrant, RoamStoreError> {
+    if !caps.can_authorize {
+        return .Err(RoamStoreError { code: ROAM_ERR_FORBIDDEN, message: "forbidden" })
+    }
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+    }
+    let row = store.rows[idx].clone()
+    let has_config = !row.model_overrides.is_empty()
+        || !row.custom_models.is_empty()
+        || !row.headers.is_empty()
+        || row.route.base_url.is_some()
+        || row.route.api.is_some()
+    match model {
+        .None => {
+            if has_config {
+                return .Err(RoamStoreError { code: ROAM_ERR_NEEDS_MODEL, message: "providers: needs model" })
+            }
+            store.authorize_at(provider, now_ms)
+        }
+        .Some(mid) => {
+            let expected: Option<str> = .None
+            for pair in bound_revisions {
+                if pair.0 == mid { expected = .Some(pair.1.clone()); break }
+            }
+            let .Some(exp_rev) = expected else {
+                return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "providers: model not offered" })
+            }
+            match revision {
+                .Some(got_rev) if got_rev == exp_rev => store.authorize_at(provider, now_ms)
+                _ => .Err(RoamStoreError { code: ROAM_ERR_STALE, message: "providers: stale revision" })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Credential Flows Registry & Lazy Flow (`credential-flows.ts`)
+// ============================================================================
+
+/// One sign-in method offered by a credential flow.
+@derive(Eq, Show)
+pub struct RoamFlowMethod {
+    pub method: str // "oauth" | "api_key"
+    pub label: str
+    pub browser: bool = false
+}
+
+/// Provider-supplied display texts for sign-in methods.
+@derive(Eq, Show)
+pub struct RoamFlowLabels {
+    pub oauth: Option<str> = .None
+    pub api_key: Option<str> = .None
+    pub device_code: bool = false
+}
+
+/// Builds the ordered method list for a model provider kind's flow:
+/// OAuth first (opening browser unless `device_code`), then API key.
+pub fn roam_pi_ai_flow_methods(labels: RoamFlowLabels) -> Vec<RoamFlowMethod> {
+    let out: Vec<RoamFlowMethod> = []
+    if labels.oauth is .Some(o) {
+        out.push(RoamFlowMethod {
+            method: "oauth",
+            label: o.clone(),
+            browser: !labels.device_code,
+        })
+    }
+    if labels.api_key is .Some(a) {
+        out.push(RoamFlowMethod {
+            method: "api_key",
+            label: a.clone(),
+            browser: false,
+        })
+    }
+    out
+}
+
+/// A registered credential flow entry contributed by a plugin.
+@derive(Eq, Show)
+pub struct RoamFlowEntry {
+    pub flow: str
+    pub plugin: str
+    pub methods: Vec<RoamFlowMethod> = []
+    pub failures: RoamFailuresPolicy = .UpstreamAuth
+}
+
+/// Registry of credential flows keeping the first entry by plugin name and
+/// reporting duplicates.
+pub struct RoamCredentialFlows {
+    pub entries: Vec<RoamFlowEntry> = []
+    pub errors: Vec<str> = []
+}
+
+pub fn RoamCredentialFlows.new() -> RoamCredentialFlows {
+    RoamCredentialFlows {}
+}
+
+/// Registers a flow entry; if two plugins contribute the same flow name, the
+/// lexicographically first plugin name wins and the second is reported.
+pub fn RoamCredentialFlows.register(
+    mut reg: RoamCredentialFlows,
+    entry: RoamFlowEntry
+) -> () {
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].flow == entry.flow {
+            if entry.plugin < reg.entries[i].plugin {
+                let loser = reg.entries[i].plugin.clone()
+                reg.entries[i] = entry.clone()
+                reg.errors.push("flow ${entry.flow} contributed twice by $loser")
+            } else {
+                reg.errors.push("flow ${entry.flow} contributed twice by ${entry.plugin}")
+            }
+            return
+        }
+    }
+    reg.entries.push(entry.clone())
+}
+
+/// Looks up a registered flow entry by name.
+pub fn RoamCredentialFlows.get(reg: RoamCredentialFlows, flow: str) -> Option<RoamFlowEntry> {
+    for e in reg.entries {
+        if e.flow == flow { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Lazy provider flow wrapper: defers provider load until `run`, refuses to start
+/// login if cancelled via `std.tasks.CancelSource` while loading.
+pub struct RoamLazyProviderFlow {
+    pub flow: str
+    pub methods: Vec<RoamFlowMethod>
+    pub failures: RoamFailuresPolicy = .UpstreamAuth
+    pub load_count: u64 = 0u64
+    pub login_count: u64 = 0u64
+}
+
+pub fn RoamLazyProviderFlow.new(flow: str, labels: RoamFlowLabels) -> RoamLazyProviderFlow {
+    RoamLazyProviderFlow {
+        flow: flow.clone(),
+        methods: roam_pi_ai_flow_methods(labels),
+        failures: .UpstreamAuth,
+    }
+}
+
+/// Runs the lazy flow: invokes `load()`, checks `cancel.is_cancelled()` before
+/// invoking `login()`, and returns the resulting credential or abort error.
+pub fn RoamLazyProviderFlow.run(
+    mut f: RoamLazyProviderFlow,
+    method: str,
+    cancel: std.tasks.CancelSource,
+    load: () -> std.Result<(), str>,
+    login: (str) -> std.Result<RoamCredential, str>
+) -> std.Result<RoamCredential, RoamStoreError> {
+    if cancel.is_cancelled() {
+        return .Err(RoamStoreError { code: "aborted", message: "Request was aborted" })
+    }
+    f.load_count = f.load_count + 1u64
+    match load() {
+        .Ok(()) => ()
+        .Err(msg) => return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: msg })
+    }
+    if cancel.is_cancelled() {
+        return .Err(RoamStoreError { code: "aborted", message: "Request was aborted" })
+    }
+    f.login_count = f.login_count + 1u64
+    match login(method) {
+        .Ok(cred) => .Ok(cred)
+        .Err(msg) => .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: msg })
+    }
+}
+
+// ============================================================================
+// 3. Model Mention Expansion (`model-expansion.ts`)
+// ============================================================================
+
+/// Availability of a mentioned model or thinking level.
+@derive(Eq, Show, Copy)
+pub enum RoamMentionAvailability {
+    Readable
+    Unavailable
+}
+
+/// Result of expanding a mentioned model or thinking level.
+@derive(Eq, Show)
+pub enum RoamMentionExpansion {
+    Expanded { attributes: Vec<(str, str)>, content: Vec<str> }
+    Unavailable { reason: str }
+}
+
+/// Truncates a model or provider name to `ROAM_MODEL_NAME_MAX` (200) chars with `…`.
+pub fn roam_bounded_mention_name(name: str) -> str {
+    let count = 0u64
+    let byte_end = name.len()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            if count == ROAM_MODEL_NAME_MAX {
+                byte_end = i
+                break
+            }
+            count = count + 1u64
+        }
+    }
+    if byte_end < name.len() {
+        let prefix = name[0u64..byte_end]
+        "$prefix…"
+    } else {
+        name.clone()
+    }
+}
+
+/// Returns the mention IDs for a model subject.
+pub fn roam_model_mention_ids(subject: RoamModelSubject) -> Vec<(str, str)> {
+    [("provider", subject.provider.clone()), ("model", subject.model.clone())]
+}
+
+/// Returns the mention IDs for a thinking-level subject.
+pub fn roam_thinking_mention_ids(subject: RoamThinkingSubject) -> Vec<(str, str)> {
+    [("level", subject.level.clone())]
+}
+
+/// Expands a thinking-level mention (always readable, no attributes or content).
+pub fn roam_expand_thinking_mention(_subject: RoamThinkingSubject) -> RoamMentionExpansion {
+    .Expanded { attributes: [], content: [] }
+}
+
+/// Checks whether a mentioned model is readable right now.
+pub fn roam_model_mention_available(
+    svc: RoamSessionModelsService,
+    workspace: str,
+    subject: RoamModelSubject
+) -> RoamMentionAvailability {
+    let listed = svc.list_providers(workspace, .Own)
+    let has_provider = false
+    for p in listed { if p.provider == subject.provider { has_provider = true; break } }
+    if !has_provider { return .Unavailable }
+    match svc.definition(workspace, .Own, subject.provider, subject.model) {
+        .Ok(_) => .Readable
+        .Err(_) => .Unavailable
+    }
+}
+
+/// Checks model availability with a real clock deadline (`try_recv` + sleep loop).
+/// Returns `.Unavailable` if the provider list never completes or definition stalls past
+/// `timeout_ms` (production default: `ROAM_MODEL_CHECK_MS = 5_000u64`).
+pub fn roam_check_model_mention_deadline(
+    done_ch: std.sync.Channel<bool>,
+    timeout_ms: u64 = ROAM_MODEL_CHECK_MS
+) -> RoamMentionAvailability needs { std.sys.Clock } {
+    let deadline = now_epoch_ms() + timeout_ms.to_i64()
+    loop {
+        match done_ch.try_recv() {
+            .Ok(ok) => return if ok { .Readable } else { .Unavailable }
+            .Err(_) => {
+                if now_epoch_ms() >= deadline {
+                    return .Unavailable
+                }
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
+/// Expands a mentioned model:
+/// 1. Checks offered definition on `SessionModels`.
+/// 2. Reads provider name (invoking `read_provider_name`, allowing revocation to occur).
+/// 3. Re-checks live provider list to ensure Use wasn't taken back while reading the name.
+/// 4. Truncates model and provider names to `ROAM_MODEL_NAME_MAX` (200) chars with `…`.
+pub fn roam_expand_model_mention(
+    mut svc: RoamSessionModelsService,
+    workspace: str,
+    subject: RoamModelSubject,
+    read_provider_name: (mut RoamSessionModelsService) -> str
+) -> RoamMentionExpansion {
+    let listed_before = svc.list_providers(workspace, .Own)
+    let has_before = false
+    for p in listed_before { if p.provider == subject.provider { has_before = true; break } }
+    if !has_before { return .Unavailable { reason: ROAM_NOT_OFFERED_REASON } }
+    let (_, def) = match svc.definition(workspace, .Own, subject.provider, subject.model) {
+        .Ok(d) => d
+        .Err(_) => return .Unavailable { reason: ROAM_NOT_OFFERED_REASON }
+    }
+    let pname = read_provider_name(mut svc)
+    // Re-check live provider list after reading provider name (revocation guard).
+    let listed_after = svc.list_providers(workspace, .Own)
+    let has_after = false
+    for p in listed_after { if p.provider == subject.provider { has_after = true; break } }
+    if !has_after { return .Unavailable { reason: ROAM_NOT_OFFERED_REASON } }
+    .Expanded {
+        attributes: [
+            ("name", roam_bounded_mention_name(def.name)),
+            ("providerName", roam_bounded_mention_name(pname)),
+        ],
+        content: [],
+    }
+}
+
+// ============================================================================
+// 4. Model Provider Account (`model-provider-account.ts`)
+// ============================================================================
+
+/// Summary of an image or classifier model listed apart from chat models.
+@derive(Eq, Show)
+pub struct RoamTypedModelInfo {
+    pub model_type: str // "image" | "classifier"
+    pub model: str
+    pub name: str
+    pub input: Vec<str>
+    pub output: Vec<str> = []
+}
+
+/// Settings view of a chat model (`effective` vs catalog default vs `custom`).
+@derive(Eq, Show)
+pub struct RoamModelView {
+    pub effective: RoamComposedModel
+    pub catalog: Option<RoamComposedModel>
+    pub custom: bool
+}
+
+/// A model definition paired with its object revision and config setup revision.
+@derive(Eq, Show)
+pub struct RoamBoundModelDef {
+    pub model_id: str
+    pub model_type: str // "chat" | "image" | "classifier"
+    pub revision: str
+    pub setup_revision: str
+    pub composed: Option<RoamComposedModel> = .None
+}
+
+/// A typed (image/classifier) catalog model.
+@derive(Eq, Show)
+pub struct RoamTypedCatalogModel {
+    pub model_type: str // "image" | "classifier"
+    pub id: str
+    pub name: str
+    pub api: str
+    pub provider: str
+    pub base_url: str
+    pub input: Vec<str> = ["text"]
+    pub output: Vec<str> = []
+}
+
+/// Registered provider catalog source for `RoamProviderAccountRegistry`.
+@derive(Eq, Show)
+pub struct RoamRegisteredProviderCatalog {
+    pub provider_type: str
+    pub load_failed: Option<str> = .None
+    pub catalog_load_count: u64 = 0u64
+    pub chat_models: Vec<RoamComposedModel> = []
+    pub typed_models: Vec<RoamTypedCatalogModel> = []
+}
+
+/// Account registry sharing model definitions across accounts of the same provider
+/// and reloading only when that provider's own entry changes.
+pub struct RoamProviderAccountRegistry {
+    pub catalogs: Vec<RoamRegisteredProviderCatalog> = []
+    /// Shared materialized definitions keyed by `(provider_type, model_id)`.
+    pub shared_defs: Vec<(str, str, RoamComposedModel)> = []
+    /// Copy counter incremented ONLY when a model definition is materialized into `shared_defs`.
+    pub def_copy_count: u64 = 0u64
+    /// Revisions keyed by `(provider, model_id, content_sig)`.
+    pub revisions: Vec<(str, str, str, str)> = []
+    pub next_rev: u64 = 1u64
+    pub next_defined: u64 = 1u64
+    pub defined_tokens: Vec<(str, str, str)> = [] // (provider, cut_and_setup_sig, defined_rev)
+}
+
+pub fn RoamProviderAccountRegistry.new() -> RoamProviderAccountRegistry {
+    RoamProviderAccountRegistry {}
+}
+
+priv fn rar_find_cat(reg: RoamProviderAccountRegistry, ptype: str) -> Option<u64> {
+    for i in 0..reg.catalogs.len() {
+        if reg.catalogs[i].provider_type == ptype { return .Some(i) }
+    }
+    .None
+}
+
+/// Registers or reloads a provider's catalog entry. Other providers' catalogs are untouched.
+pub fn RoamProviderAccountRegistry.register_catalog(
+    mut reg: RoamProviderAccountRegistry,
+    provider_type: str,
+    chat_models: Vec<RoamComposedModel>,
+    typed_models: Vec<RoamTypedCatalogModel> = [],
+    load_failed: Option<str> = .None
+) -> () {
+    match rar_find_cat(reg, provider_type) {
+        .Some(idx) => {
+            reg.catalogs[idx].chat_models = chat_models.clone()
+            reg.catalogs[idx].typed_models = typed_models.clone()
+            reg.catalogs[idx].load_failed = load_failed.clone()
+            reg.catalogs[idx].catalog_load_count = reg.catalogs[idx].catalog_load_count + 1u64
+            // Invalidate only this provider's shared definitions.
+            let keep: Vec<(str, str, RoamComposedModel)> = []
+            for d in reg.shared_defs {
+                if d.0 != provider_type { keep.push(d.clone()) }
+            }
+            reg.shared_defs = keep
+        }
+        .None => {
+            reg.catalogs.push(RoamRegisteredProviderCatalog {
+                provider_type: provider_type.clone(),
+                load_failed: load_failed.clone(),
+                catalog_load_count: 1u64,
+                chat_models: chat_models.clone(),
+                typed_models: typed_models.clone(),
+            })
+        }
+    }
+}
+
+priv fn rar_materialize_def(
+    mut reg: RoamProviderAccountRegistry,
+    ptype: str,
+    model_id: str
+) -> Option<RoamComposedModel> {
+    for d in reg.shared_defs {
+        if d.0 == ptype && d.1 == model_id { return .Some(d.2.clone()) }
+    }
+    let .Some(ci) = rar_find_cat(reg, ptype) else { return .None }
+    for m in reg.catalogs[ci].chat_models {
+        if m.id == model_id {
+            reg.shared_defs.push((ptype.clone(), model_id.clone(), m.clone()))
+            reg.def_copy_count = reg.def_copy_count + 1u64
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn rar_revision_for(
+    mut reg: RoamProviderAccountRegistry,
+    provider: str,
+    model_id: str,
+    sig: str
+) -> str {
+    for r in reg.revisions {
+        if r.0 == provider && r.1 == model_id && r.2 == sig { return r.3.clone() }
+    }
+    let n = reg.next_rev
+    reg.next_rev = n + 1u64
+    let rev = "mrev-$n"
+    reg.revisions.push((provider.clone(), model_id.clone(), sig.clone(), rev.clone()))
+    rev
+}
+
+priv fn rar_defined_token(
+    mut reg: RoamProviderAccountRegistry,
+    provider: str,
+    sig: str
+) -> str {
+    for dt in reg.defined_tokens {
+        if dt.0 == provider && dt.1 == sig { return dt.2.clone() }
+    }
+    let n = reg.next_defined
+    reg.next_defined = n + 1u64
+    let tok = "def-$n"
+    reg.defined_tokens.push((provider.clone(), sig.clone(), tok.clone()))
+    tok
+}
+
+/// Snapshot of one account's models, typed models, catalog status, and `defined` revision.
+@derive(Eq, Show)
+pub struct RoamAccountSnapshot {
+    pub catalog_ok: bool
+    pub catalog_error: str = ""
+    pub rows: Vec<RoamModelInfo> = []
+    pub typed: Vec<RoamTypedModelInfo> = []
+    pub composed_chat: Vec<RoamComposedModel> = []
+    pub base_chat: Vec<RoamComposedModel> = []
+    pub custom_ids: Vec<str> = []
+    pub typed_defs: Vec<RoamTypedCatalogModel> = []
+    pub defined: str = ""
+    pub setup_revision: str = ""
+}
+
+priv fn rar_model_info_of(m: RoamComposedModel) -> RoamModelInfo {
+    RoamModelInfo {
+        model: m.id.clone(),
+        name: m.name.clone(),
+        reasoning: m.reasoning,
+        thinking_levels: roam_thinking_levels_of(m.reasoning, m.thinking_level_map.clone()),
+        context_window: m.context_window,
+        cost: RoamModelCost {
+            input: m.cost.input,
+            output: m.cost.output,
+            cache_read: m.cost.cache_read,
+            cache_write: m.cost.cache_write,
+        },
+    }
+}
+
+/// Computes the account snapshot for `(provider, provider_type)` composed with `config`.
+/// Never copies models outside the account's cut.
+pub fn RoamProviderAccountRegistry.snapshot(
+    mut reg: RoamProviderAccountRegistry,
+    store: RoamProviderStore,
+    provider: str,
+    provider_type: str,
+    config: Option<RoamComposeConfig> = .None
+) -> RoamAccountSnapshot {
+    let .Some(ri) = rps_find_row(store, provider) else {
+        return RoamAccountSnapshot { catalog_ok: true }
+    }
+    let row = store.rows[ri].clone()
+    if row.provider_type != provider_type {
+        return RoamAccountSnapshot { catalog_ok: true }
+    }
+    let cut_base: Vec<RoamComposedModel> = []
+    let typed_raw: Vec<RoamTypedCatalogModel> = []
+    if provider_type != ROAM_COMPATIBLE_TYPE {
+        let .Some(ci) = rar_find_cat(reg, provider_type) else {
+            return RoamAccountSnapshot { catalog_ok: true }
+        }
+        if reg.catalogs[ci].load_failed is .Some(err) {
+            return RoamAccountSnapshot { catalog_ok: false, catalog_error: err.clone() }
+        }
+        typed_raw = reg.catalogs[ci].typed_models.clone()
+        // Materialize ONLY models inside the account's cut (empty cut list = all models).
+        let ids_src: Vec<str> = if row.models.is_empty() {
+            let all_ids: Vec<str> = []
+            for cm in reg.catalogs[ci].chat_models { all_ids.push(cm.id.clone()) }
+            all_ids
+        } else {
+            row.models.clone()
+        }
+        for mid in ids_src {
+            if rar_materialize_def(mut reg, provider_type, mid) is .Some(m) {
+                cut_base.push(m)
+            }
+        }
+    }
+    let composed = match roam_compose_models(provider_type, cut_base.clone(), config.clone()) {
+        .Models { models } => models
+        .Failed { reason } => return RoamAccountSnapshot { catalog_ok: false, catalog_error: reason }
+    }
+    let rows: Vec<RoamModelInfo> = []
+    let chat_ids: Vec<str> = []
+    let sig_buf = std.bytes.Bytes.with_capacity(256u64)
+    sig_buf.push_str(row.config_revision)
+    for m in composed {
+        let info = rar_model_info_of(m.clone())
+        sig_buf.push_str("|${m.id}:${m.name}:${m.api}:${m.base_url}:${m.context_window}:${m.max_tokens}:${m.identity_token}")
+        if m.prompt_cache is .Some(pc) {
+            sig_buf.push_str(":pc=${pc.short ?? 0}:${pc.long ?? 0}")
+        }
+        rows.push(info)
+        chat_ids.push(m.id.clone())
+    }
+    let typed_defs: Vec<RoamTypedCatalogModel> = []
+    let typed_infos: Vec<RoamTypedModelInfo> = []
+    let cfg_url: Option<str> = match config.clone() { .Some(c) => c.base_url, .None => .None }
+    for tm in typed_raw {
+        // Leave out typed models that collide with a chat model id.
+        let collides = false
+        for cid in chat_ids { if cid == tm.id { collides = true; break } }
+        if collides { continue }
+        let kept_tm = tm.clone()
+        if cfg_url is .Some(u) { kept_tm.base_url = u.clone() }
+        typed_defs.push(kept_tm.clone())
+        typed_infos.push(RoamTypedModelInfo {
+            model_type: kept_tm.model_type.clone(),
+            model: kept_tm.id.clone(),
+            name: kept_tm.name.clone(),
+            input: kept_tm.input.clone(),
+            output: kept_tm.output.clone(),
+        })
+    }
+    let custom_ids: Vec<str> = []
+    if config is .Some(c) {
+        for cm in c.models { custom_ids.push(cm.id.clone()) }
+    }
+    let sig = (try std.text.from_utf8_slice(sig_buf.view_of())).ok() ?? ""
+    let def_tok = rar_defined_token(mut reg, provider, sig)
+    RoamAccountSnapshot {
+        catalog_ok: true,
+        rows,
+        typed: typed_infos,
+        composed_chat: composed,
+        base_chat: cut_base,
+        custom_ids,
+        typed_defs,
+        defined: def_tok,
+        setup_revision: row.config_revision,
+    }
+}
+
+/// Returns the bound definition + revision for a chat or typed model id.
+pub fn RoamProviderAccountRegistry.bound(
+    mut reg: RoamProviderAccountRegistry,
+    snap: RoamAccountSnapshot,
+    provider: str,
+    model_id: str
+) -> Option<RoamBoundModelDef> {
+    for m in snap.composed_chat {
+        if m.id == model_id {
+            let sig = "${m.id}|${m.api}|${m.base_url}|${m.context_window}|${m.max_tokens}|${m.reasoning}|${m.identity_token}"
+            let rev = rar_revision_for(mut reg, provider, model_id, sig)
+            return .Some(RoamBoundModelDef {
+                model_id: model_id.clone(),
+                model_type: "chat",
+                revision: rev,
+                setup_revision: snap.setup_revision.clone(),
+                composed: .Some(m.clone()),
+            })
+        }
+    }
+    for tm in snap.typed_defs {
+        if tm.id == model_id {
+            let sig = "${tm.model_type}|${tm.id}|${tm.api}|${tm.base_url}"
+            let rev = rar_revision_for(mut reg, provider, model_id, sig)
+            return .Some(RoamBoundModelDef {
+                model_id: model_id.clone(),
+                model_type: tm.model_type.clone(),
+                revision: rev,
+                setup_revision: snap.setup_revision.clone(),
+                composed: .None,
+            })
+        }
+    }
+    .None
+}
+
+/// Returns the Settings view (`effective`, `catalog`, `custom`) for a chat model only.
+pub fn roam_account_model_view(snap: RoamAccountSnapshot, model_id: str) -> Option<RoamModelView> {
+    for m in snap.composed_chat {
+        if m.id == model_id {
+            let cat: Option<RoamComposedModel> = .None
+            for b in snap.base_chat {
+                if b.id == model_id { cat = .Some(b.clone()); break }
+            }
+            let is_custom = false
+            for cid in snap.custom_ids {
+                if cid == model_id { is_custom = true; break }
+            }
+            return .Some(RoamModelView {
+                effective: m.clone(),
+                catalog: cat,
+                custom: is_custom,
+            })
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 5. ModelProviderModels Additions (`model-provider-models.ts`)
+// ============================================================================
+
+/// Updates rows after a source failure: always emits full remove+insert ops
+/// even when the recovered rows match the previous rows.
+pub fn roam_mpm_recover_after_failure(
+    mut mpm: RoamModelProviderModels,
+    next_rows: Vec<RoamModelInfo>
+) -> Vec<RoamRowDiffOp> {
+    let ops: Vec<RoamRowDiffOp> = []
+    let old_len = mpm.current_rows.len()
+    for i in 0..old_len {
+        ops.push(.Remove { index: old_len - 1u64 - i })
+    }
+    for i in 0..next_rows.len() {
+        ops.push(.Insert { index: i, row: next_rows[i].clone() })
+    }
+    mpm.current_rows = next_rows.clone()
+    ops
+}
+
+/// Marks a model provider's place archived/restored. Archived places list no rows
+/// without failing; restoring brings the rows back.
+pub fn roam_mpm_set_archived(
+    mut mpm: RoamModelProviderModels,
+    archived: bool,
+    restored_rows: Vec<RoamModelInfo> = []
+) -> Vec<RoamModelInfo> {
+    mpm.removed = archived
+    if archived {
+        mpm.current_rows = []
+    } else {
+        mpm.current_rows = restored_rows.clone()
+    }
+    mpm.current_rows.clone()
+}
+
+/// Remakes a keyed thing under its existing id, restoring its rows cleanly.
+pub fn roam_mpm_remake_keyed(
+    mut mpm: RoamModelProviderModels,
+    rows: Vec<RoamModelInfo>
+) -> Vec<RoamModelInfo> {
+    mpm.removed = false
+    mpm.current_rows = rows.clone()
+    mpm.current_rows.clone()
+}
+
+// ============================================================================
+// 6. Pure `models-keeper.ts` Layer Entries Projection
+// ============================================================================
+
+/// Result of projecting one provider entry from a `models.json` layer.
+@derive(Eq, Show)
+pub enum RoamLayerEntry {
+    Entry {
+        key: str
+        thing_kind: str
+        name: str
+        layer: RoamConfigLayer
+        note: str
+        checked_json: str
+    }
+    Refused {
+        key: str
+        reason: str
+    }
+    Waiting {
+        key: str
+        reason: str
+    }
+}
+
+/// Extracts own key/value pairs from a layer's `providers` JSON object (including
+/// keys named `"constructor"` or `"__proto__"` — never inheriting prototype names).
+pub fn roam_raw_layer_entries(raw_providers_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(doc) = jv_decode(raw_providers_json) else { return out }
+    let target = match jv_obj_field(doc, "providers") {
+        .Some(p) => p
+        .None => return out
+    }
+    let keys = jv_obj_keys(target)
+    let vals = jv_obj_vals(target)
+    for i in 0..keys.len() {
+        out.push((keys[i].clone(), jv_encode(jv_clone(vals[i]))))
+    }
+    out
+}
+
+priv fn r2_render_check_msg(msg: RoamCheckMessage) -> str {
+    if msg.key == "checkNoModels" { return "Lists no models." }
+    if msg.key == "checkOauthIgnored" { return "OAuth sign-ins are made in the app: oauth isn't applied." }
+    if msg.key == "checkAdminLiteral" { return "The administrator's layer may not hold a literal key." }
+    if msg.key == "checkSchema" { return "Doesn't fit the configuration schema." }
+    if msg.key == "checkName" { return "Invalid provider name." }
+    msg.key.clone()
+}
+
+/// Projects all entries of a `models.json` layer using `check_roam_provider_config`.
+/// - Built-in providers keep their built-in kind name and display name.
+/// - Other keys become compatible endpoints named by their key.
+/// - Built-in providers whose `loaded_builtins` entry is missing return `.Waiting`.
+/// - Bad entries return value-free `.Refused` while sibling entries succeed.
+/// - Entries containing `oauth` are applied without `oauth` with a note.
+/// - Literal keys in the `Admin` layer are refused value-free.
+pub fn roam_layer_entries(
+    layer: RoamConfigLayer,
+    raw_providers_json: str,
+    builtins: Vec<(str, str)>, // (provider_type, display_name)
+    loaded_builtins: Vec<(str, Vec<str>)> // (provider_type, apis)
+) -> Vec<RoamLayerEntry> {
+    let out: Vec<RoamLayerEntry> = []
+    let raw = roam_raw_layer_entries(raw_providers_json)
+    for pair in raw {
+        let key = pair.0.clone()
+        let entry_json = pair.1.clone()
+        let builtin_name: Option<str> = .None
+        for b in builtins {
+            if b.0 == key { builtin_name = .Some(b.1.clone()); break }
+        }
+        let kind_opt: Option<(RoamCheckKind, str, str)> = match builtin_name {
+            .None => .Some((.Compatible, ROAM_COMPATIBLE_KIND, key.clone()))
+            .Some(dname) => {
+                let apis_opt: Option<Vec<str>> = .None
+                for lb in loaded_builtins {
+                    if lb.0 == key { apis_opt = .Some(lb.1.clone()); break }
+                }
+                match apis_opt {
+                    .Some(apis) => .Some((.BuiltIn { provider_type: key.clone(), apis }, "pi.providers.$key", dname))
+                    .None => .None
+                }
+            }
+        }
+        let .Some((check_kind, thing_kind, display_name)) = kind_opt else {
+            out.push(.Waiting { key, reason: "Waiting for provider to load." })
+            continue
+        }
+        match check_roam_provider_config(check_kind, entry_json, .File { layer, key: key.clone() }) {
+            .Refused { reason } => {
+                out.push(.Refused { key, reason: r2_render_check_msg(reason) })
+            }
+            .Ok { config_json, ignored } => {
+                let note_parts: Vec<str> = []
+                for ig in ignored {
+                    note_parts.push(r2_render_check_msg(ig))
+                }
+                let note = std.text.join(note_parts, "; ")
+                out.push(.Entry {
+                    key,
+                    thing_kind,
+                    name: display_name,
+                    layer,
+                    note,
+                    checked_json: config_json,
+                })
+            }
+        }
+    }
+    out
+}

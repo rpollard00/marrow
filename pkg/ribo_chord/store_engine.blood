@@ -96,6 +96,23 @@ pub struct InLineToken {
     pub is_last: bool
 }
 
+pub struct SettledBarrier {
+    pub id: u64
+    pub target: u64
+}
+
+pub struct QueuedItem {
+    pub id: u64
+    pub kind: str // "commit" | "series" | "turn"
+    pub name: str
+    pub writes: Vec<ChordWrite>
+    pub fence_admit: bool
+    pub raises_id: Option<i64>
+    pub adopt_throws: bool
+    pub commits: Vec<SeriesCommit>
+    pub receipt_throws: bool
+}
+
 /// Full-featured Chord store engine backed by a real `ChordStore` (`marrow.cyto_sqlite`).
 pub linear struct StoreEngine {
     pub inner: ChordStore
@@ -117,6 +134,20 @@ pub linear struct StoreEngine {
     pub next_inline_id: u64
     pub last_inline_id: Option<u64>
     pub open_group_possible: bool
+    pub seq_helpers: u64
+    pub queued: Vec<QueuedItem>
+    pub next_queue_id: u64
+    pub issued_count: u64
+    pub processed_count: u64
+    pub settled_barriers: Vec<SettledBarrier>
+    pub next_settled_id: u64
+    pub queue_hold: bool
+    pub late_commit: Option<(str, Vec<ChordWrite>)>
+    pub throw_after_commit_turn: Option<str>
+    pub adopt_progress: Vec<(i64, i64)>
+    pub queued_outcomes: Vec<(u64, bool, i64)>
+    pub group_close_after_solo: bool
+    pub group_close_fault_before_solo: bool
 }
 
 /// Checks database PRAGMA encoding and returns an error if not UTF-8 (closing `db` on refusal, rule 12).
@@ -195,6 +226,20 @@ pub fn open_utf8_checked_store(path: str, outbox_enabled: bool) -> StoreEngine
                 next_inline_id: 1u64,
                 last_inline_id: .None,
                 open_group_possible: false,
+                seq_helpers: 0u64,
+                queued: [],
+                next_queue_id: 1u64,
+                issued_count: 0u64,
+                processed_count: 0u64,
+                settled_barriers: [],
+                next_settled_id: 1u64,
+                queue_hold: false,
+                late_commit: .None,
+                throw_after_commit_turn: .None,
+                adopt_progress: [],
+                queued_outcomes: [],
+                group_close_after_solo: false,
+                group_close_fault_before_solo: false,
             }
         }
         .Err(e) => {
@@ -228,6 +273,20 @@ pub fn StoreEngine.close(move eng: StoreEngine) -> ()
         next_inline_id: _,
         last_inline_id: _,
         open_group_possible: _,
+        seq_helpers: _,
+        queued: _,
+        next_queue_id: _,
+        issued_count: _,
+        processed_count: _,
+        settled_barriers: _,
+        next_settled_id: _,
+        queue_hold: _,
+        late_commit: _,
+        throw_after_commit_turn: _,
+        adopt_progress: _,
+        queued_outcomes: _,
+        group_close_after_solo: _,
+        group_close_fault_before_solo: _,
     } = move eng
     inner.close()
 }
@@ -541,7 +600,21 @@ pub fn StoreEngine.commit_one(
                 eng.alloc.raise(pre_next_id + created_count - 1)
                 eng.inner.next_id = eng.alloc.next_id
             }
-            .Err(("refused", "$e"))
+            let msg = match e {
+                .ConcurrencyConflict { document_id } => {
+                    let exp_rev: i64 = 0
+                    for wi in 0..writes.len() {
+                        match writes[wi] {
+                            .WriteBase { expected_revision, .. } => { exp_rev = expected_revision }
+                            .WriteDelta { expected_revision, .. } => { exp_rev = expected_revision }
+                            _ => {}
+                        }
+                    }
+                    "not live at revision $exp_rev (document $document_id)"
+                }
+                _ => "$e"
+            }
+            .Err(("refused", msg))
         }
         .Ok(.Refused { stored: _, last_seq: _, next_id: _, refused_index: _, reason }) => {
             .Err(("refused", reason))
@@ -659,7 +732,20 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
                 eng.commits_count += admitted_idx.len()
                 let ob_stmts: u64 = if eng.inner.outbox_enabled { admitted_idx.len() } else { 0u64 }
                 eng.statements_count += total_write_stmts + ob_stmts + 1u64
+                if eng.throw_after_commit_turn is .Some(_) {
+                    let thrown = match eng.throw_after_commit_turn {
+                        .Some(m) => m.clone()
+                        .None => ""
+                    }
+                    eng.throw_after_commit_turn = .None
+                    se_fail(mut eng, "post-commit turn threw: $thrown")
+                    for ai in 0..admitted_idx.len() {
+                        outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "thrown", message: thrown.clone() })
+                    }
+                    return outcomes
+                }
                 let stopped = false
+                let adopt_next_id = pre_next_id
                 for ai in 0..admitted_idx.len() {
                     let it = items[admitted_idx[ai]]
                     let st = stored[ai]
@@ -673,11 +759,34 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
                         outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
                         continue
                     }
+                    // Advance memory commit by commit as the group adopts.
+                    eng.inner.last_seq = st.seq
+                    adopt_next_id += st.created_ids.len().to_i64()
+                    eng.inner.next_id = adopt_next_id
+                    eng.adopt_progress.push((st.seq, adopt_next_id))
                     eng.events_log.push("adopt ${it.name} ${st.seq}")
                     let cids: Vec<i64> = Vec.with_capacity(st.created_ids.len())
                     for ci in 0..st.created_ids.len() { cids.push(st.created_ids[ci]) }
                     outcomes.push(.Stored { name: it.name.clone(), seq: st.seq, created_ids: move cids })
+                    // A commit issued during a group runs at the next turn (queued, not grouped).
+                    if eng.late_commit is .Some(_) {
+                        match eng.late_commit {
+                            .Some((lname, lwrites)) => {
+                                let qid = eng.next_queue_id
+                                eng.next_queue_id += 1u64
+                                eng.queued.push(QueuedItem {
+                                    id: qid, kind: "commit", name: lname.clone(), writes: lwrites.clone(),
+                                    fence_admit: true, raises_id: .None, adopt_throws: false, commits: [],
+                                    receipt_throws: false,
+                                })
+                                eng.issued_count += 1u64
+                            }
+                            .None => {}
+                        }
+                        eng.late_commit = .None
+                    }
                 }
+                eng.inner.next_id = next_id
                 if !stopped { eng.pending_announce = true }
                 return outcomes
             }
@@ -695,6 +804,14 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
     }
 
     // Solo fallback (after group rollback OR seq overflow).
+    if eng.group_close_fault_before_solo {
+        eng.group_close_fault_before_solo = false
+        se_fail(mut eng, "closing solo run backend failure")
+        for ai in 0..admitted_idx.len() {
+            outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "unavailable", message: "storage_failed" })
+        }
+        return outcomes
+    }
     for ai in 0..admitted_idx.len() {
         let it = items[admitted_idx[ai]]
         match eng.commit_one(it.writes.view_of(), true, it.raises_id, it.adopt_throws) {
@@ -706,6 +823,10 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
                 outcomes.push(.Rejected { name: it.name.clone(), code, message: msg })
             }
         }
+    }
+    if eng.group_close_after_solo {
+        eng.group_close_after_solo = false
+        eng.lifecycle = .Closed
     }
     outcomes
 }
@@ -751,7 +872,12 @@ pub fn StoreEngine.commit_series_ext(
                 eng.alloc.raise(pre_next_id + total_creates - 1)
                 eng.inner.next_id = eng.alloc.next_id
             }
-            .Err(("refused", "$e"))
+            let emsg = "$e"
+            if emsg.contains("seq overflow") {
+                se_fail(mut eng, "seq space exhausted")
+                return .Err(("unavailable", "storage_failed"))
+            }
+            .Err(("refused", emsg))
         }
         .Ok(outcome) => {
             match outcome {
@@ -759,6 +885,9 @@ pub fn StoreEngine.commit_series_ext(
                     eng.alloc.next_id = next_id
                     eng.committed_next_id = next_id
                     eng.commits_count += non_empty
+                    for si in 0..stored.len() {
+                        eng.events_log.push("receive ${stored[si].commit_index} ${stored[si].seq}")
+                    }
                     if non_empty > 0u64 {
                         let ob_stmts: u64 = if eng.inner.outbox_enabled { non_empty } else { 0u64 }
                         eng.statements_count += write_stmts + ob_stmts + 1u64
@@ -881,4 +1010,258 @@ pub fn StoreEngine.switch_outbox(mut eng: StoreEngine, on: bool) -> ()
             fail .Storage { msg: "storage_failed" }
         }
     }
+}
+
+
+// ============================================================================
+// Deferred queue / settled barriers / read transactions / helper scenarios (r15)
+// ============================================================================
+
+pub fn StoreEngine.set_queue_hold(mut eng: StoreEngine, hold: bool) -> () {
+    eng.queue_hold = hold
+}
+
+pub fn StoreEngine.enqueue_commit(
+    mut eng: StoreEngine,
+    name: str,
+    writes: [ChordWrite],
+    fence_admit: bool,
+    raises_id: Option<i64>,
+    adopt_throws: bool
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } {
+    let id = eng.next_queue_id
+    eng.next_queue_id += 1u64
+    eng.issued_count += 1u64
+    let ws: Vec<ChordWrite> = Vec.with_capacity(writes.len())
+    for i in 0..writes.len() { ws.push(se_clone_write(writes[i])) }
+    eng.queued.push(QueuedItem {
+        id, kind: "commit", name: name.clone(), writes: move ws, fence_admit,
+        raises_id, adopt_throws, commits: [], receipt_throws: false,
+    })
+    if !eng.queue_hold {
+        eng.release_queued()
+    }
+    eng.next_queue_id - 1u64
+}
+
+pub fn StoreEngine.enqueue_series(
+    mut eng: StoreEngine,
+    commits: [SeriesCommit],
+    receipt_throws: bool
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } {
+    let id = eng.next_queue_id
+    eng.next_queue_id += 1u64
+    eng.issued_count += 1u64
+    let cs: Vec<SeriesCommit> = Vec.with_capacity(commits.len())
+    for i in 0..commits.len() {
+        let ws: Vec<ChordWrite> = Vec.with_capacity(commits[i].writes.len())
+        for j in 0..commits[i].writes.len() { ws.push(se_clone_write(commits[i].writes[j])) }
+        let g = match commits[i].guard {
+            .None => SeriesGuard.None,
+            .DocRevision { document_id, expected_revision, expected_version } => SeriesGuard.DocRevision { document_id, expected_revision, expected_version },
+            .RequireLiveKey { owner, namespace_name, kind, key } => SeriesGuard.RequireLiveKey { owner: owner.clone(), namespace_name: namespace_name.clone(), kind: kind.clone(), key: key.clone() },
+            .CheckSqlError { sql } => SeriesGuard.CheckSqlError { sql: sql.clone() },
+        }
+        cs.push(SeriesCommit { guard: g, writes: move ws })
+    }
+    eng.queued.push(QueuedItem {
+        id: id, kind: "series", name: "series", writes: [], fence_admit: true,
+        raises_id: .None, adopt_throws: false, commits: move cs, receipt_throws,
+    })
+    if !eng.queue_hold {
+        eng.release_queued()
+    }
+    id
+}
+
+pub fn StoreEngine.enqueue_turn(mut eng: StoreEngine) -> u64 needs { marrow.cyto_sqlite.SqlSys } {
+    let id = eng.next_queue_id
+    eng.next_queue_id += 1u64
+    eng.issued_count += 1u64
+    eng.queued.push(QueuedItem {
+        id, kind: "turn", name: "", writes: [], fence_admit: true,
+        raises_id: .None, adopt_throws: false, commits: [], receipt_throws: false,
+    })
+    if !eng.queue_hold {
+        eng.release_queued()
+    }
+    eng.next_queue_id - 1u64
+}
+
+pub fn StoreEngine.release_queued(mut eng: StoreEngine) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let n = eng.queued.len()
+    for qi in 0..n {
+        let kind = eng.queued[qi].kind.clone()
+        let id = eng.queued[qi].id
+        if kind == "turn" {
+            eng.processed_count += 1u64
+            eng.events_log.push("turn")
+        } else if kind == "commit" {
+            let fence_admit = eng.queued[qi].fence_admit
+            let raises_id = eng.queued[qi].raises_id
+            let adopt_throws = eng.queued[qi].adopt_throws
+            let ws: Vec<ChordWrite> = Vec.with_capacity(eng.queued[qi].writes.len())
+            for j in 0..eng.queued[qi].writes.len() {
+                ws.push(se_clone_write(eng.queued[qi].writes[j]))
+            }
+            let nm = eng.queued[qi].name.clone()
+            eng.events_log.push("step $nm")
+            let res = eng.commit_one(ws.view_of(), fence_admit, raises_id, adopt_throws)
+            let ok: bool = res.is_ok()
+            let seq: i64 = match res { .Ok(s) => s, .Err(_) => -1i64 }
+            if ok { eng.events_log.push("adopted $nm $seq") }
+            eng.queued_outcomes.push((id, ok, seq))
+            eng.processed_count += 1u64
+        } else if kind == "series" {
+            let receipt_throws = eng.queued[qi].receipt_throws
+            let cs: Vec<SeriesCommit> = Vec.with_capacity(eng.queued[qi].commits.len())
+            for j in 0..eng.queued[qi].commits.len() {
+                let ws: Vec<ChordWrite> = Vec.with_capacity(eng.queued[qi].commits[j].writes.len())
+                for k in 0..eng.queued[qi].commits[j].writes.len() {
+                    ws.push(se_clone_write(eng.queued[qi].commits[j].writes[k]))
+                }
+                let g = match eng.queued[qi].commits[j].guard {
+                    .None => SeriesGuard.None,
+                    .DocRevision { document_id, expected_revision, expected_version } => SeriesGuard.DocRevision { document_id, expected_revision, expected_version },
+                    .RequireLiveKey { owner, namespace_name, kind, key } => SeriesGuard.RequireLiveKey { owner: owner.clone(), namespace_name: namespace_name.clone(), kind: kind.clone(), key: key.clone() },
+                    .CheckSqlError { sql } => SeriesGuard.CheckSqlError { sql: sql.clone() },
+                }
+                cs.push(SeriesCommit { guard: g, writes: move ws })
+            }
+            let res = eng.commit_series_ext(cs.view_of(), receipt_throws)
+            let ok: bool = res.is_ok()
+            let seq: i64 = match res { .Ok(.Committed { last_seq, .. }) => last_seq, _ => -1i64 }
+            eng.queued_outcomes.push((id, ok, seq))
+            eng.processed_count += 1u64
+        }
+    }
+    eng.queued.clear()
+}
+
+pub fn StoreEngine.settled_open(mut eng: StoreEngine) -> u64 {
+    let id = eng.next_settled_id
+    eng.next_settled_id += 1u64
+    eng.settled_barriers.push(SettledBarrier { id, target: eng.issued_count })
+    id
+}
+
+pub fn StoreEngine.settled_status(eng: StoreEngine, id: u64) -> str {
+    if eng.lifecycle is .Closed { return "resolved" }
+    for i in 0..eng.settled_barriers.len() {
+        if eng.settled_barriers[i].id == id {
+            if eng.processed_count >= eng.settled_barriers[i].target { return "resolved" }
+            return "pending"
+        }
+    }
+    "resolved"
+}
+
+/// Runs two table-record changes in one transaction and reports whether each later step
+/// observes the earlier record changed (SQLite transaction visibility).
+pub fn StoreEngine.group_table_visibility(
+    mut eng: StoreEngine,
+    table: str,
+    def1: str,
+    def2: str
+) -> (bool, bool)
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match try eng.inner.db.begin_immediate() {
+        .Ok(_) => {}
+        .Err(_) => return (false, false)
+    }
+    let ins1: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.inner.db.prepare("INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?1, ?2);")?
+        defer st.finalize()
+        st.bind_text(1, table.clone())?
+        st.bind_text(2, def1.clone())?
+        let _ = st.step()?
+        ()
+    }
+    match ins1 { .Ok(_) => {}, .Err(_) => { eng.inner.db.rollback(); return (false, false) } }
+    let seen1 = match StoreEngine.table_def(eng, table.clone()) { .Some(d) => d == def1, .None => false }
+    let ins2: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.inner.db.prepare("INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?1, ?2);")?
+        defer st.finalize()
+        st.bind_text(1, table.clone())?
+        st.bind_text(2, def2.clone())?
+        let _ = st.step()?
+        ()
+    }
+    match ins2 { .Ok(_) => {}, .Err(_) => { eng.inner.db.rollback(); return (false, false) } }
+    let seen2 = match StoreEngine.table_def(eng, table.clone()) { .Some(d) => d == def2, .None => false }
+    match try eng.inner.db.commit() { .Ok(_) => {}, .Err(_) => { eng.inner.db.rollback(); return (false, false) } }
+    (seen1, seen2)
+}
+
+pub fn StoreEngine.table_def(eng: StoreEngine, table: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let r: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.inner.db.prepare("SELECT definition FROM chord_tables WHERE name = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, table)?
+        if st.step()? == .Row {
+            .Some(st.col_text(0)?)
+        } else {
+            .None
+        }
+    }
+    match r {
+        .Ok(o) => o,
+        .Err(_) => .None
+    }
+}
+
+pub fn StoreEngine.series_table_visibility(
+    mut eng: StoreEngine,
+    table: str,
+    def1: str,
+    def2: str
+) -> Result<(bool, bool), (str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    // Commit def1 alone in a series, then def2; read table definition after each commit.
+    let c1 = SeriesCommit { guard: .None, writes: [.RegisterTable { name: table.clone(), definition_json: def1.clone() }] }
+    match eng.commit_series_ext([c1], false) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let seen1 = match eng.table_def(table.clone()) { .Some(d) => d == def1, .None => false }
+    let c2 = SeriesCommit { guard: .None, writes: [.RegisterTable { name: table.clone(), definition_json: def2.clone() }] }
+    match eng.commit_series_ext([c2], false) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let seen2 = match eng.table_def(table.clone()) { .Some(d) => d == def2, .None => false }
+    .Ok((seen1, seen2))
+}
+
+pub fn StoreEngine.arm_late_commit(mut eng: StoreEngine, name: str, writes: [ChordWrite]) -> () {
+    let ws: Vec<ChordWrite> = Vec.with_capacity(writes.len())
+    for i in 0..writes.len() { ws.push(se_clone_write(writes[i])) }
+    eng.late_commit = .Some((name.clone(), ws))
+}
+
+pub fn StoreEngine.arm_throw_after_group_commit(mut eng: StoreEngine, msg: str) -> () {
+    eng.throw_after_commit_turn = .Some(msg.clone())
+}
+
+pub fn StoreEngine.arm_close_during_solo(mut eng: StoreEngine, on: bool) -> () {
+    eng.group_close_after_solo = on
+}
+
+pub fn StoreEngine.arm_fault_close_during_solo(mut eng: StoreEngine, on: bool) -> () {
+    eng.group_close_fault_before_solo = on
+}
+
+pub fn StoreEngine.queued_result(eng: StoreEngine, id: u64) -> (bool, i64) {
+    for i in 0..eng.queued_outcomes.len() {
+        if eng.queued_outcomes[i].0 == id {
+            return (eng.queued_outcomes[i].1, eng.queued_outcomes[i].2)
+        }
+    }
+    (false, -1i64)
 }

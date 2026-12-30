@@ -1,0 +1,1610 @@
+/// Upstream parity tests (Wave 24A r2) for `apps/roam/plugins/providers/test/*.test.ts`
+/// and `packages/ai/test/openai-codex-stream.test.ts` (78 adapted cases).
+/// Every test exercises real production code in `pkg/mito_ai/` (including real loopback
+/// HTTP and RFC 6455 WebSocket servers via `std.sys.Net.listen` and `LlmTransport.stream`).
+///
+/// Held-back `GAP-OPEN` (11 cases requiring live cross-package DOM/browser/Chord/Things DB):
+/// - #4408..#4414 (`model-picker.test.ts`): Chromium DOM/CSS/AXTree/touch/history E2E
+/// - #4426, #4427, #4431 (`model-provider-models.test.ts`): live Chord hold/pending-attach/`ThingPlace`
+/// - #4471 (`model-provider.test.ts`): live Things/SQLite commit-refusal rollback hook
+///
+/// Valid `NA-*` (2 cases):
+/// - #4423 (`NA-TS-RUNTIME`): JS `WeakRef`/GC finalization check (Blood uses deterministic zero-RC)
+/// - #4527 (`NA-NO-ANTHROPIC`): vendor-specific tier fixture excluded by policy
+namespace marrow.mito_ai
+
+// ============================================================================
+// Loopback HTTP & RFC 6455 WebSocket helpers
+// ============================================================================
+
+priv fn r2_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    match try std.sys.Net.local_port(fd) {
+        .Ok(port) => (fd, port)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn r2_serve_one_http(
+    listener: std.os.Fd,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+    extra_headers: str = ""
+) -> str needs { std.sys.Net } {
+    let .Ok(cfd) = try std.sys.Net.accept(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move cfd)
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+    let received = std.bytes.Bytes.with_capacity(16_384u64)
+    loop {
+        buf.clear()
+        match try std.sys.Net.recv(cfd, mut buf) {
+            .Ok(n) if n > 0u64 => {
+                received.push_bytes(buf.view_of())
+                let cur = (try std.text.from_utf8_slice(received.view_of())).ok() ?? ""
+                if cur.contains("\r\n\r\n") { break }
+            }
+            _ => break
+        }
+    }
+    let bbytes = std.bytes.of_str(body)
+    let resp = "HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\n${extra_headers}Content-Length: ${bbytes.len()}\r\nConnection: close\r\n\r\n$body"
+    let rb = std.bytes.of_str(resp)
+    let _ = (try std.sys.Net.send(cfd, rb.view_of())).ok()
+    (try std.text.from_utf8_slice(received.view_of())).ok() ?? ""
+}
+
+priv fn r2_ws_send_server_text(fd: std.os.Fd, text: str) -> () needs { std.sys.Net } {
+    let payload = std.bytes.of_str(text)
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 10u64)
+    frame.push_byte(0x81u8)
+    let plen = payload.len()
+    if plen <= 125u64 {
+        frame.push_byte(plen.to_u8())
+    } else if plen <= 65_535u64 {
+        frame.push_byte(126u8)
+        frame.push_byte(((plen >> 8u64) & 0xFFu64).to_u8())
+        frame.push_byte((plen & 0xFFu64).to_u8())
+    } else {
+        frame.push_byte(127u8)
+        for s in 0..8u64 {
+            frame.push_byte(((plen >> ((7u64 - s) * 8u64)) & 0xFFu64).to_u8())
+        }
+    }
+    frame.push_bytes(payload.view_of())
+    let _ = (try std.sys.Net.send(fd, frame.view_of())).ok()
+}
+
+priv fn r2_ws_server_handshake(fd: std.os.Fd) -> (str, Vec<u8>) needs { std.sys.Net } {
+    let acc: Vec<u8> = []
+    let hend: Option<u64> = .None
+    while hend is .None {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        match try std.sys.Net.recv(fd, mut buf) {
+            .Ok(n) if n > 0u64 => {
+                let cv = buf.view_of()
+                for i in 0..n { acc.push(cv[i]) }
+                if acc.len() >= 4u64 {
+                    for i in 0..(acc.len() - 3u64) {
+                        if acc[i] == 13u8 && acc[i + 1u64] == 10u8 && acc[i + 2u64] == 13u8 && acc[i + 3u64] == 10u8 {
+                            hend = .Some(i + 4u64)
+                            break
+                        }
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    let split = hend ?? acc.len()
+    let hdr_bytes: Vec<u8> = []
+    for i in 0..split { hdr_bytes.push(acc[i]) }
+    let leftover: Vec<u8> = []
+    for i in split..acc.len() { leftover.push(acc[i]) }
+    let hdr = (try std.text.from_utf8_slice(hdr_bytes.view_of())).ok() ?? ""
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    let rb = std.bytes.of_str(resp)
+    let _ = (try std.sys.Net.send(fd, rb.view_of())).ok()
+    (hdr, leftover)
+}
+
+priv fn r2_ws_server_recv_text(fd: std.os.Fd, mut leftover: Vec<u8>) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    match cws_recv_frame(fd, mut leftover, 5_000u64) {
+        .Ok((0x1u8, bytes)) => (try std.text.from_utf8_slice(bytes.view_of())).ok()
+        _ => .None
+    }
+}
+
+priv fn r2_serve_hang_then_sse(listener: std.os.Fd, sse_body: str) -> () needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.accept(listener)) is .Ok(c_hang) {
+        std.time.sleep(std.time.millis(200))
+        std.sys.Net.close_quiet(move c_hang)
+        let _ = r2_serve_one_http(listener, 200u16, "OK", "text/event-stream", sse_body)
+    }
+}
+
+priv fn r2_serve_ws_hang_then_sse(listener: std.os.Fd, sse_body: str) -> () needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.accept(listener)) is .Ok(c_ws) {
+        let (_, left) = r2_ws_server_handshake(c_ws)
+        let _ = r2_ws_server_recv_text(c_ws, mut left)
+        std.time.sleep(std.time.millis(200))
+        std.sys.Net.close_quiet(move c_ws)
+        let _ = r2_serve_one_http(listener, 200u16, "OK", "text/event-stream", sse_body)
+    }
+}
+
+priv fn r2_serve_ws_started_idle(listener: std.os.Fd) -> () needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+        let (_, left) = r2_ws_server_handshake(cfd)
+        let _ = r2_ws_server_recv_text(cfd, mut left)
+        r2_ws_send_server_text(cfd, "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}")
+        std.time.sleep(std.time.millis(200))
+        std.sys.Net.close_quiet(move cfd)
+    }
+}
+
+priv fn r2_mk_hdr_lookup(raw: str, name_lower: str) -> str {
+    let lines = raw.split("\r\n")
+    for line in lines {
+        let low = ascii_lower(line)
+        let prefix = "$name_lower:"
+        if low.starts_with(prefix) {
+            return line[prefix.len()..line.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn r2_mk_compose_model(
+    id: str,
+    api: str,
+    base_url: str = "https://api.example.com",
+    headers: Vec<(str, str)> = [],
+    compat: Vec<RoamCompatEntry> = []
+) -> RoamComposedModel {
+    RoamComposedModel {
+        id: id.clone(),
+        name: id.clone(),
+        api: api.clone(),
+        provider: "acme",
+        base_url: base_url.clone(),
+        reasoning: true,
+        input: ["text", "image"],
+        cost: RoamComposeCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+        context_window: 200_000u64,
+        max_tokens: 64_000u64,
+        headers: headers.clone(),
+        compat: compat.clone(),
+        identity_token: "orig:$id",
+    }
+}
+
+priv fn r2_sign_in_key(
+    mut mgr: RoamSignInManager,
+    person: RoamPrincipal,
+    flow: str,
+    key: str
+) -> str {
+    let att = mgr.start(person, flow, "api_key").ok() ?? ""
+    let _ = mgr.finish_attempt(att.clone(), roam_encode_credential(.ApiKey { key: key.clone() }))
+    att
+}
+
+// ============================================================================
+// 1. compatible.test.ts (#4235..#4240)
+// ============================================================================
+
+test "parity(mito_ai): [compatible.test.ts] #4235 #4236 #4237 #4238 #4239 make, first model, same API, sign-in-at" {
+    let store = RoamProviderStore.new("/tmp/w24a-compat", "host-1")
+    let mgr = RoamSignInManager.new()
+    let ann = RoamPrincipal.Person { person: "ann" }
+    let conn = RoamRoute { base_url: .Some("http://127.0.0.1:1/v1"), api: .Some("openai-completions") }
+
+    // #4236: refused without key, without connection, or at non-http(s) address
+    assert roam_make_compatible(mut store, mut mgr, "c-nokey", "Local", "ws1", ann.clone(), .None, .Some(conn.clone())).is_err()
+    let att_noconn = r2_sign_in_key(mut mgr, ann.clone(), ROAM_COMPATIBLE_KIND, "sk-local")
+    assert roam_make_compatible(mut store, mut mgr, "c-noconn", "Local", "ws1", ann.clone(), .Some(att_noconn), .None).is_err()
+    let att_ftp = r2_sign_in_key(mut mgr, ann.clone(), ROAM_COMPATIBLE_KIND, "sk-local")
+    let ftp_conn = RoamRoute { base_url: .Some("ftp://example.invalid"), api: .Some("openai-completions") }
+    assert roam_make_compatible(mut store, mut mgr, "c-ftp", "Local", "ws1", ann.clone(), .Some(att_ftp), .Some(ftp_conn)).is_err()
+
+    // #4235: valid make -> signed in, no models yet, no catalog to refresh, address Configure-only
+    let att = r2_sign_in_key(mut mgr, ann.clone(), ROAM_COMPATIBLE_KIND, "sk-local")
+    let made = roam_make_compatible(mut store, mut mgr, "p-compat", "Local", "ws1", ann.clone(), .Some(att), .Some(conn.clone()))
+    assert made.is_ok()
+    let info = roam_public_provider_info(store, "p-compat")
+    assert info is .Some(pi)
+        && pi.provider_type == ROAM_COMPATIBLE_TYPE
+        && pi.provider_name == "Compatible endpoint"
+        && pi.method == "api_key"
+        && pi.status == .SignedIn
+        && pi.catalog_listed
+    let cfg_caps = roam_provider_capabilities(ann.clone(), .Admin, true, false)
+    let view_caps = roam_provider_capabilities(RoamPrincipal.Person { person: "bob" }, .Viewer, false, false)
+    assert match roam_provider_config_connection(store, "p-compat", cfg_caps) {
+        .Ok(.Some(r)) => r == conn
+        _ => false
+    }
+    assert roam_provider_config_connection(store, "p-compat", view_caps).is_err()
+    assert match roam_compatible_refresh(store, "p-compat") {
+        .Err(e) => e.code == ROAM_ERR_NO_CATALOG
+        _ => false
+    }
+
+    // #4237: first model inherits connection, keeps key, bound request gets key
+    let set1 = roam_set_model_checked(mut store, "p-compat", RoamCustomModelDef { id: "qwen" })
+    assert set1.is_ok()
+    let reg = RoamProviderAccountRegistry.new()
+    let cfg1 = RoamComposeConfig {
+        base_url: conn.base_url.clone(),
+        api: conn.api.clone(),
+        models: [RoamCustomModelDef { id: "qwen" }],
+    }
+    let snap = reg.snapshot(store, "p-compat", ROAM_COMPATIBLE_TYPE, .Some(cfg1))
+    assert snap.catalog_ok && snap.composed_chat.len() == 1u64
+    assert snap.composed_chat[0u64].api == "openai-completions"
+    assert snap.composed_chat[0u64].base_url == "http://127.0.0.1:1/v1"
+    let b = reg.bound(snap, "p-compat", "qwen")
+    assert b.is_some()
+    let brevs: Vec<(str, str)> = match b {
+        .Some(bd) => [(bd.model_id, bd.revision)]
+        .None => []
+    }
+    let agent_caps = roam_provider_capabilities(RoamPrincipal.Worker { session: "ws1" }, .None, false, false)
+    let auth = roam_authorize_configured(mut store, "p-compat", agent_caps, .Some("qwen"), .Some(brevs[0u64].1.clone()), brevs, 1_000i64)
+    assert match auth {
+        .Ok(g) => g.api_key == "sk-local"
+        _ => false
+    }
+
+    // #4238: added model naming connection's own API keeps endpoint SignedIn
+    let set2 = roam_set_model_checked(
+        mut store,
+        "p-compat",
+        RoamCustomModelDef { id: "qwen-2", api: .Some("openai-completions"), reasoning: .Some(false) }
+    )
+    assert set2.is_ok()
+    assert match roam_public_provider_info(store, "p-compat") {
+        .Some(pi) => pi.status == .SignedIn
+        .None => false
+    }
+
+    // #4239: sign-in again refused after address changed (stale revision)
+    let att_moved = r2_sign_in_key(mut mgr, ann.clone(), ROAM_COMPATIBLE_KIND, "test-typed")
+    let rev_before = store.rows[0u64].config_revision.clone()
+    let _ = roam_set_connection_checked(mut store, "p-compat", .Some("https://replacement.example"), .None)
+    let refused = roam_sign_in_at(mut store, mut mgr, "p-compat", ann, ROAM_COMPATIBLE_KIND, att_moved, rev_before)
+    assert match refused {
+        .Err(e) => e.code == ROAM_ERR_SIGN_IN_AT
+        _ => false
+    }
+}
+
+test "parity(mito_ai): [compatible.test.ts] #4240 sends each compatible API over real loopback HTTP with key and headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        for api_str in ROAM_COMPATIBLE_APIS {
+            let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+            let raw_req = ""
+            let res: std.Result<AssistantMessage, AiError> = .Err(.Cancelled)
+            scope {
+                let srv = fork {
+                    r2_serve_one_http(listener, 500u16, "Internal Server Error", "text/plain", "boom")
+                }
+                let api = KnownApi.parse(api_str)
+                let url = "http://127.0.0.1:$port"
+                let _ = marrow.sys.user_endpoint_stream_config(url)
+                let model = Model {
+                    id: "m",
+                    name: "m",
+                    api,
+                    provider: ROAM_COMPATIBLE_TYPE,
+                    base_url: url,
+                    reasoning: false,
+                    context_window: 1_000u64,
+                    max_tokens: 100u64,
+                }
+                let sreq = StreamRequest {
+                    model,
+                    messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }], timestamp_ms: 0 } }],
+                    api_key: .Some("sk-local"),
+                    headers: [("X-Configured", "c")],
+                    allow_http: true,
+                }
+                let ch = std.sync.Channel.new<AiEvent>(16u64)
+                let sink = ch.sink()
+                res = provide { HttpTransport, NoopAiObserver } {
+                    try LlmTransport.stream(sreq, sink)
+                }
+                raw_req = match srv.join() { .Ok(v) => v, .Err(_) => "" }
+                std.sync.Sink.release(move sink)
+                let _ = std.sync.Channel.into_vec(move ch)
+            }
+            std.sys.Net.close_quiet(move listener)
+
+            assert match res {
+                .Ok(am) => am.stop_reason == .Error
+                .Err(.HttpStatus { status, .. }) => status == 500u16
+                .Err(_) => false
+            }
+            assert r2_mk_hdr_lookup(raw_req, "x-configured") == "c"
+            let auth_hdr = r2_mk_hdr_lookup(raw_req, "authorization")
+            let goog_hdr = r2_mk_hdr_lookup(raw_req, "x-goog-api-key")
+            let combined = "$auth_hdr $goog_hdr"
+            assert combined.contains("sk-local")
+        }
+    }
+}
+
+// ============================================================================
+// 2. compose.test.ts (#4241..#4247)
+// ============================================================================
+
+test "parity(mito_ai): [compose.test.ts] #4241 #4242 #4243 #4244 #4245 #4246 #4247 model composition" {
+    let alpha = r2_mk_compose_model(
+        "alpha-1",
+        "openai-responses",
+        "https://api.acme.example",
+        [("x-catalog", "x")],
+        [RoamCompatEntry { key: "openRouterRouting", json_value: "{\"order\":[\"a\"]}" }]
+    )
+    let beta = r2_mk_compose_model("beta-1", "openai-responses", "https://api.acme.example")
+    let base: Vec<RoamComposedModel> = [alpha.clone(), beta.clone()]
+
+    // #4241: base itself without config; untouched models keep identity and catalog headers
+    assert match roam_compose_models("acme", base.clone(), .None) {
+        .Models { models } => models == base
+        .Failed { .. } => false
+    }
+    let ov_only = RoamComposeConfig {
+        model_overrides: [RoamModelOverride { id: "alpha-1", context_window: .Some(500_000u64) }],
+    }
+    match roam_compose_models("acme", base.clone(), .Some(ov_only)) {
+        .Models { models } => {
+            assert models[1u64].identity_token == beta.identity_token
+            assert models[0u64].context_window == 500_000u64
+            assert models[0u64].headers == [("x-catalog", "x")]
+        }
+        .Failed { .. } => assert false
+    }
+
+    // #4242: connection over every model, compat merged one level deeper
+    let conn_cfg = RoamComposeConfig {
+        base_url: .Some("https://proxy.example/acme"),
+        compat: [
+            RoamCompatEntry { key: "openRouterRouting", json_value: "{\"only\":[\"b\"]}" },
+            RoamCompatEntry { key: "supportsStore", json_value: "false" },
+        ],
+    }
+    match roam_compose_models("acme", base.clone(), .Some(conn_cfg)) {
+        .Models { models } => {
+            assert models[0u64].base_url == "https://proxy.example/acme"
+            assert models[1u64].base_url == "https://proxy.example/acme"
+            let has_order = false
+            let has_only = false
+            let has_store = false
+            for c in models[0u64].compat {
+                if c.key == "openRouterRouting" {
+                    has_order = c.json_value.contains("\"order\":[\"a\"]")
+                    has_only = c.json_value.contains("\"only\":[\"b\"]")
+                }
+                if c.key == "supportsStore" && c.json_value == "false" { has_store = true }
+            }
+            assert has_order && has_only && has_store
+        }
+        .Failed { .. } => assert false
+    }
+
+    // #4243: upserts custom models by id with defaults, without headers
+    let custom_cfg = RoamComposeConfig {
+        models: [
+            RoamCustomModelDef {
+                id: "beta-1",
+                context_window: .Some(1_000u64),
+                headers: [("x-model", "m")],
+            },
+            RoamCustomModelDef {
+                id: "local",
+                api: .Some("openai-completions"),
+                base_url: .Some("http://localhost:11434/v1"),
+            },
+        ],
+    }
+    match roam_compose_models("acme", base.clone(), .Some(custom_cfg)) {
+        .Models { models } => {
+            assert models.len() == 3u64
+            let b1 = models[1u64].clone()
+            assert b1.id == "beta-1"
+                && b1.name == "beta-1"
+                && b1.api == "openai-responses"
+                && b1.base_url == "https://api.acme.example"
+                && !b1.reasoning
+                && b1.input == ["text"]
+                && b1.context_window == 1_000u64
+                && b1.max_tokens == 16_384u64
+                && b1.headers.is_empty()
+            assert models[2u64].base_url == "http://localhost:11434/v1"
+            assert models[2u64].headers.is_empty()
+        }
+        .Failed { .. } => assert false
+    }
+
+    // #4244: defaults from first model of its API, else openai-completions, else first
+    let comp_m = r2_mk_compose_model("gpt", "openai-completions", "https://completions.example")
+    let resp_m = r2_mk_compose_model("resp", "openai-responses", "https://responses.example")
+    let def_cfg = RoamComposeConfig {
+        models: [
+            RoamCustomModelDef { id: "a" },
+            RoamCustomModelDef { id: "b", api: .Some("openai-responses") },
+            RoamCustomModelDef { id: "c", api: .Some("google-generative-ai") },
+        ],
+    }
+    match roam_compose_models("openai", [resp_m.clone(), comp_m.clone()], .Some(def_cfg)) {
+        .Models { models } => {
+            assert models[2u64].api == "openai-completions" && models[2u64].base_url == "https://completions.example"
+            assert models[3u64].api == "openai-responses" && models[3u64].base_url == "https://responses.example"
+            assert models[4u64].api == "google-generative-ai" && models[4u64].base_url == "https://completions.example"
+        }
+        .Failed { .. } => assert false
+    }
+    match roam_compose_models("x", [resp_m.clone()], .Some(RoamComposeConfig { models: [RoamCustomModelDef { id: "d" }] })) {
+        .Models { models } => assert models[1u64].api == "openai-responses"
+        .Failed { .. } => assert false
+    }
+
+    // #4245: follows a replaced model's API for the next model's defaults
+    let a = r2_mk_compose_model("a", "openai-completions", "https://a.example")
+    let b = r2_mk_compose_model("b", "openai-completions", "https://b.example")
+    let rep_cfg = RoamComposeConfig {
+        models: [
+            RoamCustomModelDef { id: "a", api: .Some("mistral-conversations"), base_url: .Some("https://moved.example") },
+            RoamCustomModelDef { id: "c", api: .Some("openai-completions") },
+        ],
+    }
+    match roam_compose_models("x", [a, b], .Some(rep_cfg)) {
+        .Models { models } => assert models[2u64].base_url == "https://b.example"
+        .Failed { .. } => assert false
+    }
+
+    // #4246: overrides applied last, field by field, unknown ids ignored
+    let ov_last = RoamComposeConfig {
+        models: [RoamCustomModelDef { id: "custom", api: .Some("openai-responses"), base_url: .Some("https://c.example") }],
+        model_overrides: [
+            RoamModelOverride { id: "custom", name: .Some("Custom"), cost: .Some(RoamComposeCostPatch { input: .Some(1.0) }) },
+            RoamModelOverride {
+                id: "alpha-1",
+                prompt_cache: .Some(RoamPromptCacheSpec { long: .Some(3_600u64) }),
+                sampling_by_level: [("high", "{\"top_p\":1}")],
+            },
+            RoamModelOverride { id: "unknown", context_window: .Some(1u64) },
+        ],
+    }
+    match roam_compose_models("acme", [alpha], .Some(ov_last)) {
+        .Models { models } => {
+            assert models.len() == 2u64
+            assert models[1u64].name == "Custom"
+            assert models[1u64].cost.input == 1.0 && models[1u64].cost.output == 0.0
+            assert models[0u64].prompt_cache == .Some(RoamPromptCacheSpec { long: .Some(3_600u64) })
+            assert models[0u64].sampling_by_level == [("high", "{\"top_p\":1}")]
+        }
+        .Failed { .. } => assert false
+    }
+
+    // #4247: refuses custom model with no API or no address, naming only the model id
+    assert match roam_compose_models("compatible", [], .Some(RoamComposeConfig {
+        base_url: .Some("https://x.example"),
+        models: [RoamCustomModelDef { id: "m" }],
+    })) {
+        .Failed { reason } => reason.contains("m") && !reason.contains("https://x.example")
+        .Models { .. } => false
+    }
+    assert match roam_compose_models("compatible", [], .Some(RoamComposeConfig {
+        api: .Some("openai-completions"),
+        models: [RoamCustomModelDef { id: "m" }],
+    })) {
+        .Failed { reason } => reason.contains("m") && !reason.contains("openai-completions")
+        .Models { .. } => false
+    }
+}
+
+// ============================================================================
+// 3. config-value.test.ts (#4276..#4280)
+// ============================================================================
+
+test "parity(mito_ai): [config-value.test.ts] #4276 #4277 #4278 #4279 #4280 parsing, resolving, references" {
+    // #4276: leading ! is a command
+    assert match parse_roam_config_value("!cat /run/secrets/acme") {
+        .Command { command } => command == "cat /run/secrets/acme"
+        _ => false
+    }
+    // #4277: $NAME and ${NAME} variables in order, deduplicated; command reads none
+    let ref1 = parse_roam_config_value(r"Bearer $TOKEN-${TEAM}x$TOKEN")
+    assert roam_config_variables(ref1) == ["TOKEN", "TEAM"]
+    assert roam_config_variables(parse_roam_config_value(r"!echo $TOKEN")).is_empty()
+
+    // #4278: literals, escapes, variables
+    let cases: Vec<(str, Vec<(str, str)>, str)> = [
+        ("sk-literal", [], "sk-literal"),
+        (r"$KEY", [("KEY", "v")], "v"),
+        (r"${KEY}", [("KEY", "v")], "v"),
+        (r"a${KEY}b", [("KEY", "v")], "avb"),
+        (r"$KEY_2x", [("KEY_2x", "v")], "v"),
+        (r"$$KEY", [("KEY", "v")], r"$KEY"),
+        (r"$!x", [], "!x"),
+        (r"cost $5", [], r"cost $5"),
+        (r"${not valid}", [], r"${not valid}"),
+        (r"${UNCLOSED", [], r"${UNCLOSED"),
+        (r"trailing $", [], r"trailing $"),
+    ]
+    for c in cases {
+        match parse_roam_config_value(c.0) {
+            .Template { parts } => {
+                assert match resolve_roam_template(parts, c.1) {
+                    .Value { value } => value == c.2
+                    _ => false
+                }
+            }
+            _ => assert false
+        }
+    }
+
+    // #4279: unset or empty variables reported once
+    match parse_roam_config_value(r"$A-$B-$A") {
+        .Template { parts } => {
+            assert match resolve_roam_template(parts, [("B", "")]) {
+                .Missing { names } => names == ["A", "B"]
+                _ => false
+            }
+        }
+        _ => assert false
+    }
+
+    // #4280: references are commands and templates reading variables; escapes alone are literals
+    assert is_roam_config_reference("!pass show key")
+    assert is_roam_config_reference(r"$KEY")
+    assert is_roam_config_reference(r"x-${KEY}")
+    assert !is_roam_config_reference("plain")
+    assert !is_roam_config_reference(r"$$5 and $!")
+    assert !is_roam_config_reference(r"cost $5")
+}
+
+// ============================================================================
+// 4. configured-provider.test.ts (#4281..#4289)
+// ============================================================================
+
+test "parity(mito_ai): [configured-provider.test.ts] #4281 #4282 #4283 #4284 #4285 #4286 #4287 #4288 #4289" {
+    let store = RoamProviderStore.new("/tmp/w24a-cfg", "host-1")
+    let mgr = RoamSignInManager.new()
+    let ann = RoamPrincipal.Person { person: "ann" }
+    let bob = RoamPrincipal.Person { person: "bob" }
+    let agent = RoamPrincipal.Worker { session: "ws1" }
+
+    // #4281: maker has Configure+SignIn, Admin agent has Configure without SignIn, Viewer has neither
+    let maker_caps = roam_provider_capabilities(ann.clone(), .Admin, true, false)
+    let admin_agent_caps = roam_provider_capabilities(agent.clone(), .Admin, false, false)
+    let viewer_caps = roam_provider_capabilities(bob, .Viewer, false, false)
+    assert maker_caps.can_configure && maker_caps.can_sign_in
+    assert admin_agent_caps.can_configure && !admin_agent_caps.can_sign_in
+    assert !viewer_caps.can_configure && !viewer_caps.can_sign_in
+
+    // Seed an OpenAI provider with two models
+    let att = r2_sign_in_key(mut mgr, ann.clone(), "pi.providers.openai", "sk-test")
+    let cred_json = mgr.adopt(att, "pi.providers.openai", .None, true).ok() ?? ""
+    let cred = roam_decode_credential(cred_json) ?? .ApiKey { key: "sk-test" }
+    let _ = store.create(RoamSignInCommit {
+        provider: "p-oa",
+        name: "OpenAI",
+        workspace: "ws1",
+        provider_type: "openai",
+        credential: cred,
+        available_models: ["m1", "m2"],
+    })
+    let reg = RoamProviderAccountRegistry.new()
+    reg.register_catalog("openai", [
+        r2_mk_compose_model("m1", "openai-responses", "https://api.openai.com/v1"),
+        r2_mk_compose_model("m2", "openai-responses", "https://api.openai.com/v1"),
+    ])
+
+    // #4287 (before config): {} authorize succeeds only while unconfigured
+    let agent_use = roam_provider_capabilities(agent.clone(), .None, false, false, true)
+    assert match roam_authorize_configured(mut store, "p-oa", agent_use, .None, .None, [], 1_000i64) {
+        .Ok(g) => g.api_key == "sk-test"
+        _ => false
+    }
+
+    // #4282: override changes only its model's revision and defined token
+    let snap0 = reg.snapshot(store, "p-oa", "openai", .None)
+    let b1_before = reg.bound(snap0.clone(), "p-oa", "m1")
+    let b2_before = reg.bound(snap0.clone(), "p-oa", "m2")
+    assert b1_before.is_some() && b2_before.is_some()
+    let rev_ov = store.set_override("p-oa", "m1", .Some("{\"contextWindow\":4321}"))
+    assert rev_ov.is_ok()
+    let cfg_ov = RoamComposeConfig {
+        model_overrides: [RoamModelOverride { id: "m1", context_window: .Some(4_321u64) }],
+    }
+    let snap1 = reg.snapshot(store, "p-oa", "openai", .Some(cfg_ov))
+    let b1_after = reg.bound(snap1.clone(), "p-oa", "m1")
+    let b2_after = reg.bound(snap1.clone(), "p-oa", "m2")
+    assert snap1.defined != snap0.defined
+    assert match (b1_before, b1_after.clone()) {
+        (.Some(a), .Some(b)) => a.revision != b.revision
+        _ => false
+    }
+    assert match (b2_before, b2_after.clone()) {
+        (.Some(a), .Some(b)) => a.revision == b.revision
+        _ => false
+    }
+    assert match roam_account_model_view(snap1.clone(), "m1") {
+        .Some(v) => v.effective.context_window == 4_321u64
+            && match v.catalog { .Some(c) => c.context_window != 4_321u64, .None => false }
+            && !v.custom
+        .None => false
+    }
+
+    // #4287 (after config): {} fails with needs-model; valid revision ok; bad rev stale; missing not-offered
+    let brevs: Vec<(str, str)> = match (b1_after.clone(), b2_after) {
+        (.Some(x), .Some(y)) => [(x.model_id, x.revision), (y.model_id, y.revision)]
+        _ => []
+    }
+    assert match roam_authorize_configured(mut store, "p-oa", agent_use, .None, .None, brevs.clone(), 1_000i64) {
+        .Err(e) => e.code == ROAM_ERR_NEEDS_MODEL
+        _ => false
+    }
+    assert match roam_authorize_configured(mut store, "p-oa", agent_use, .Some("m1"), .Some(brevs[0u64].1.clone()), brevs.clone(), 1_000i64) {
+        .Ok(g) => g.api_key == "sk-test"
+        _ => false
+    }
+    assert match roam_authorize_configured(mut store, "p-oa", agent_use, .Some("m1"), .Some("old"), brevs.clone(), 1_000i64) {
+        .Err(e) => e.code == ROAM_ERR_STALE
+        _ => false
+    }
+    assert match roam_authorize_configured(mut store, "p-oa", agent_use, .Some("nope"), .Some(brevs[0u64].1.clone()), brevs, 1_000i64) {
+        .Err(e) => e.code == ROAM_ERR_NOT_OFFERED
+        _ => false
+    }
+
+    // #4283: thinking levels reflect override and custom thinkingLevelMap
+    let sparse_map: Vec<(str, Option<str>)> = [
+        ("off", .None), ("minimal", .None), ("low", .Some("low")),
+        ("medium", .None), ("high", .Some("high")), ("xhigh", .None), ("max", .Some("max")),
+    ]
+    assert roam_thinking_levels_of(true, .Some(sparse_map)) == ["low", "high", "max"]
+    assert roam_thinking_levels_of(true, .Some([("minimal", .None), ("xhigh", .None), ("max", .Some("max"))])) == ["off", "low", "medium", "high", "max"]
+    assert roam_thinking_levels_of(false, .None) == ["off"]
+
+    // #4284: custom model defined without headers and shown as added (custom=true, catalog=None)
+    let custom_def = RoamCustomModelDef {
+        id: "my-model",
+        name: .Some("Mine"),
+        headers: [("X-Model", "m")],
+    }
+    let snap_c = reg.snapshot(store, "p-oa", "openai", .Some(RoamComposeConfig { models: [custom_def] }))
+    assert match roam_account_model_view(snap_c, "my-model") {
+        .Some(v) => v.custom && v.catalog.is_none() && v.effective.name == "Mine" && v.effective.headers.is_empty()
+        .None => false
+    }
+
+    // #4285: override changing only promptCache produces a new `defined` and updated tier
+    let tier_cfg = RoamComposeConfig {
+        model_overrides: [RoamModelOverride { id: "m1", prompt_cache: .Some(RoamPromptCacheSpec { short: .Some(1_234u64) }) }],
+    }
+    let snap_t = reg.snapshot(store, "p-oa", "openai", .Some(tier_cfg))
+    assert snap_t.defined != snap0.defined
+    let specs_t: Vec<Option<RoamPromptCacheSpec>> = []
+    for m in snap_t.composed_chat { specs_t.push(m.prompt_cache) }
+    let tiers_t = roam_tiers_in(specs_t)
+    assert tiers_t.len() == 1u64 && tiers_t[0u64].seconds == 1_234u64
+
+    // #4286: custom model refuses apiKey in its definition
+    assert match roam_set_model_checked(mut store, "p-oa", RoamCustomModelDef { id: "m1", api_key: .Some("TEST-SENTINEL") }) {
+        .Err(e) => e.code == ROAM_ERR_INVALID
+        _ => false
+    }
+
+    // #4288: owner's header value locks configuration to owners
+    let _ = store.set_header("p-oa", "X-Token", .Some(r"$TOKEN"))
+    assert match roam_guard_owners_only(store, "p-oa", false) {
+        .Err(e) => e.code == ROAM_ERR_OWNERS_ONLY
+        _ => false
+    }
+    assert roam_guard_owners_only(store, "p-oa", true).is_ok()
+
+    // #4289: route change asks for sign-in again; signInAt at config revision restores SignedIn
+    let route_rev = roam_set_connection_checked(mut store, "p-oa", .Some("https://proxy.example/openai"), .None, true)
+    assert route_rev.is_ok()
+    assert match roam_public_provider_info(store, "p-oa") {
+        .Some(pi) => pi.status == .SignInAgain
+        .None => false
+    }
+    let att_proxy = r2_sign_in_key(mut mgr, ann.clone(), "pi.providers.openai", "sk-proxy")
+    let rev_s = route_rev.ok() ?? ""
+    assert roam_sign_in_at(mut store, mut mgr, "p-oa", ann, "pi.providers.openai", att_proxy, rev_s).is_ok()
+    assert match roam_public_provider_info(store, "p-oa") {
+        .Some(pi) => pi.status == .SignedIn
+        .None => false
+    }
+}
+
+// ============================================================================
+// 5. credential-flows.test.ts (#4297..#4305)
+// ============================================================================
+
+test "parity(mito_ai): [credential-flows.test.ts] #4297 #4298 #4299 #4300 #4301 #4302 #4303 #4304" {
+    // #4297: registry keeps first by plugin name and reports duplicate
+    let reg = RoamCredentialFlows.new()
+    reg.register(RoamFlowEntry { flow: "test.twice", plugin: "test-b", methods: [], failures: .UpstreamAuth })
+    reg.register(RoamFlowEntry { flow: "test.twice", plugin: "test-a", methods: [], failures: .UpstreamAuth })
+    assert match reg.get("test.twice") {
+        .Some(e) => e.plugin == "test-a"
+        .None => false
+    }
+    assert reg.errors.len() == 1u64 && reg.errors[0u64].contains("contributed twice")
+
+    // #4298: OAuth first, then API key, labelled with provider text
+    let methods = roam_pi_ai_flow_methods(RoamFlowLabels {
+        oauth: .Some("Sign in with Test"),
+        api_key: .Some("Test API key"),
+    })
+    assert methods.len() == 2u64
+    assert methods[0u64].method == "oauth" && methods[0u64].label == "Sign in with Test" && methods[0u64].browser
+    assert methods[1u64].method == "api_key" && methods[1u64].label == "Test API key"
+    assert roam_pi_ai_flow_methods(RoamFlowLabels {}).is_empty()
+
+    // #4299 + #4301: lazy flow loads only when run, and failures policy is UpstreamAuth
+    let lf = RoamLazyProviderFlow.new("test.kind", RoamFlowLabels { api_key: .Some("Test API key") })
+    assert lf.failures == .UpstreamAuth
+    assert lf.load_count == 0u64
+    let cs1 = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs1)
+    let r1 = lf.run("api_key", cs1, { => .Ok(()) }, { _m => .Ok(.ApiKey { key: "k" }) })
+    assert r1.is_ok() && lf.load_count == 1u64 && lf.login_count == 1u64
+
+    // #4300: starts no login when cancelled via real CancelSource while provider loads
+    let cs2 = std.tasks.CancelSource.new()
+    let cs2_load = cs2.share()
+    defer std.tasks.CancelSource.close(move cs2)
+    defer std.tasks.CancelSource.close(move cs2_load)
+    let lf2 = RoamLazyProviderFlow.new("test.gated", RoamFlowLabels { api_key: .Some("Test API key") })
+    let r2 = lf2.run(
+        "api_key",
+        cs2,
+        { => cs2_load.cancel(); .Ok(()) },
+        { _m => .Ok(.ApiKey { key: "k" }) }
+    )
+    assert r2.is_err() && lf2.load_count == 1u64 && lf2.login_count == 0u64
+
+    // #4302: Auth table passes safe prefix only, strips secret token JSON
+    let f1 = roam_classify_sign_in_failure(
+        "OpenAI Codex token exchange failed (400): {\"access_token\":\"tok-SECRET\"}",
+        .UpstreamAuth
+    )
+    assert f1.said == .Known { key: "notCompleted" }
+    assert f1.detail == .Some("OpenAI Codex token exchange failed (400)")
+    assert f1.retry == "choose"
+
+    // #4303: unmatched error keeps only HTTP status
+    let f2 = roam_classify_sign_in_failure(
+        "Upstream failed: status=418; body={\"access_token\":\"tok-SECRET\"}",
+        .UpstreamAuth
+    )
+    assert f2.said == .Known { key: "failedTo" }
+    assert f2.detail == .Some("HTTP 418")
+
+    // #4304: non-Error thrown value yields general failedTo with no detail
+    let f3 = roam_classify_sign_in_failure("a thrown text", .UpstreamAuth)
+    assert f3.said == .Known { key: "failedTo" } && f3.detail is .None
+}
+
+test "parity(mito_ai): [credential-flows.test.ts] #4305 Copilot real login on empty 200 answer over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            r2_serve_one_http(listener, 200u16, "OK", "application/json", "")
+        }
+        let url = "http://127.0.0.1:$port/copilot_internal/v2/token"
+        let res = try exchange_github_copilot_token("gho-test-token", url)
+        let _ = srv.join()
+        std.sys.Net.close_quiet(move listener)
+        assert res.is_err()
+        let raw_err = match res {
+            .Err(e) => format_ai_error_body(e)
+            .Ok(_) => ""
+        }
+        let failure = roam_classify_sign_in_failure(raw_err, .UpstreamAuth)
+        assert failure.said == .Known { key: "failedTo" } && failure.detail is .None
+    }
+    }
+}
+
+// ============================================================================
+// 6. model-expansion.test.ts (#4359..#4364)
+// ============================================================================
+
+test "parity(mito_ai): [model-expansion.test.ts] #4359 #4360 #4361 #4362 #4363 #4364" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let svc = RoamSessionModelsService.new()
+        svc.sessions.push("ws1")
+        let model_info = RoamModelInfo {
+            model: "faux-1",
+            name: "faux-1",
+            reasoning: false,
+            thinking_levels: ["off"],
+            context_window: 128_000u64,
+            cost: RoamModelCost {},
+        }
+        svc.providers.push(RoamSessionProviderEntry {
+            provider: "p1",
+            name: "Faux",
+            provider_name: "Faux",
+            workspace: "ws1",
+            models: [model_info],
+        })
+
+        // #4359: offered model is readable and expands to ids, name, providerName, no content
+        let subj = RoamModelSubject { provider: "p1", model: "faux-1" }
+        assert roam_model_mention_ids(subj.clone()) == [("provider", "p1"), ("model", "faux-1")]
+        assert roam_model_mention_available(svc, "ws1", subj.clone()) == .Readable
+        let exp1 = roam_expand_model_mention(mut svc, "ws1", subj.clone(), { _s => "Faux" })
+        assert match exp1 {
+            .Expanded { attributes, content } =>
+                attributes == [("name", "faux-1"), ("providerName", "Faux")] && content.is_empty()
+            _ => false
+        }
+
+        // #4360: unoffered model or unlisted provider is unavailable with fixed reason
+        let missing_cases = [
+            RoamModelSubject { provider: "p1", model: "faux-missing" },
+            RoamModelSubject { provider: "nope", model: "faux-1" },
+        ]
+        for ms in missing_cases {
+            assert roam_model_mention_available(svc, "ws1", ms.clone()) == .Unavailable
+            assert match roam_expand_model_mention(mut svc, "ws1", ms, { _s => "Faux" }) {
+                .Unavailable { reason } => reason == ROAM_NOT_OFFERED_REASON
+                _ => false
+            }
+        }
+
+        // #4361: thinking level mention is always readable
+        let ts = RoamThinkingSubject { level: "high" }
+        assert roam_thinking_mention_ids(ts.clone()) == [("level", "high")]
+        assert match roam_expand_thinking_mention(ts) {
+            .Expanded { attributes, content } => attributes.is_empty() && content.is_empty()
+            _ => false
+        }
+
+        // #4362: Use revoked while reading provider name -> unavailable
+        let svc_rev = RoamSessionModelsService.new()
+        svc_rev.sessions.push("ws1")
+        svc_rev.providers.push(RoamSessionProviderEntry {
+            provider: "p1",
+            name: "Faux",
+            provider_name: "Faux",
+            workspace: "ws1",
+            models: [RoamModelInfo {
+                model: "faux-1",
+                name: "faux-1",
+                reasoning: false,
+                thinking_levels: ["off"],
+                context_window: 128_000u64,
+                cost: RoamModelCost {},
+            }],
+        })
+        let rev_out = roam_expand_model_mention(
+            mut svc_rev,
+            "ws1",
+            subj.clone(),
+            { mut s =>
+                let empty: Vec<RoamSessionProviderEntry> = []
+                s.providers = empty
+                "Faux"
+            }
+        )
+        assert match rev_out {
+            .Unavailable { reason } => reason == ROAM_NOT_OFFERED_REASON
+            _ => false
+        }
+
+        // #4363: names truncated to 200 chars with ellipsis
+        let long_buf = std.bytes.Bytes.with_capacity(1_000u64)
+        for _ in 0..1_000u64 { long_buf.push_byte(34u8) }
+        let long_name = (try std.text.from_utf8_slice(long_buf.view_of())).ok() ?? ""
+        let cut = roam_bounded_mention_name(long_name)
+        assert cut.len() == 203u64 && cut.ends_with("…")
+
+        // #4364: composer check deadline marks stalling list/definition unreadable
+        assert ROAM_MODEL_CHECK_MS == 5_000u64
+        let stalled_ch = std.sync.Channel.new<bool>(1u64)
+        let deadline_res = roam_check_model_mention_deadline(stalled_ch, 40u64)
+        assert deadline_res == .Unavailable
+        let _ = std.sync.Channel.into_vec(move stalled_ch)
+    }
+    }
+}
+
+// ============================================================================
+// 7. model-provider-account.test.ts (#4416..#4422)
+// ============================================================================
+
+test "parity(mito_ai): [model-provider-account.test.ts] #4416 #4417 #4418 #4419 #4420 #4421 #4422" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let store = RoamProviderStore.new("/tmp/w24a-acct", "host-1")
+        let small = r2_mk_compose_model("small", "openai-completions", "https://example.invalid")
+        let large = r2_mk_compose_model("large", "openai-completions", "https://example.invalid")
+
+        // #4416: provider loads asynchronously via Channel gate; cut models exposed only after live
+        let gate = std.sync.Channel.new<bool>(1u64)
+        let loaded = std.sync.Channel.new<bool>(1u64)
+        let loader = fork {
+            let loaded_s = loaded.sink()
+            let _ = try gate.recv()
+            let _ = loaded_s.try_send(true)
+            std.sync.Sink.release(move loaded_s)
+        }
+        let reg = RoamProviderAccountRegistry.new()
+        store.rows.push(RoamProviderRow {
+            provider: "t1",
+            name: "Gated",
+            workspace: "ws1",
+            provider_type: "test-gated",
+            method: "api_key",
+            status: .SignedIn,
+            models: ["small"],
+        })
+        let _ = gate.try_send(true)
+        let _ = try loaded.recv()
+        let _ = loader.join()
+        let _ = std.sync.Channel.into_vec(move gate)
+        let _ = std.sync.Channel.into_vec(move loaded)
+        reg.register_catalog("test-gated", [small.clone(), large.clone()])
+        let snap1 = reg.snapshot(store, "t1", "test-gated")
+        assert snap1.catalog_ok && snap1.rows.len() == 1u64 && snap1.rows[0u64].model == "small"
+        assert reg.bound(snap1.clone(), "t1", "large").is_none()
+
+        // #4417: missing row or unregistered provider -> empty models
+        let snap_none = reg.snapshot(store, "no-row", "test-gated")
+        let snap_other = reg.snapshot(store, "t1", "test-other")
+        assert snap_none.catalog_ok && snap_none.rows.is_empty()
+        assert snap_other.catalog_ok && snap_other.rows.is_empty()
+
+        // #4418: failed load reported as data (no models); recovers once new entry loads
+        reg.register_catalog("test-gated", [], [], .Some("its module won't load"))
+        let snap_fail = reg.snapshot(store, "t1", "test-gated")
+        assert !snap_fail.catalog_ok && snap_fail.catalog_error.contains("its module won't load") && snap_fail.rows.is_empty()
+        reg.register_catalog("test-gated", [small.clone(), large.clone()], [], .None)
+        let snap_rec = reg.snapshot(store, "t1", "test-gated")
+        assert snap_rec.catalog_ok && snap_rec.rows.len() == 1u64
+
+        // #4419: cut change updates models row by row, keeping unchanged row
+        let prev_rows = snap_rec.rows.clone()
+        store.rows[0u64].models = ["large", "small"]
+        let snap_cut = reg.snapshot(store, "t1", "test-gated")
+        let ops = roam_diff_model_rows(prev_rows, snap_cut.rows.clone())
+        assert !ops.is_empty() && snap_cut.rows.len() == 2u64
+        assert snap_cut.rows[0u64].model == "large" && snap_cut.rows[1u64].model == "small"
+
+        // #4420: copies no model outside cut and shares definitions across accounts
+        let reg2 = RoamProviderAccountRegistry.new()
+        reg2.register_catalog("test-counted", [small.clone(), large.clone()])
+        store.rows.push(RoamProviderRow {
+            provider: "c1", name: "C1", workspace: "ws1", provider_type: "test-counted",
+            method: "api_key", status: .SignedIn, models: ["small"],
+        })
+        store.rows.push(RoamProviderRow {
+            provider: "c2", name: "C2", workspace: "ws1", provider_type: "test-counted",
+            method: "api_key", status: .SignedIn, models: ["small"],
+        })
+        let _ = reg2.snapshot(store, "c1", "test-counted")
+        assert reg2.def_copy_count == 1u64
+        let _ = reg2.snapshot(store, "c2", "test-counted")
+        assert reg2.def_copy_count == 1u64
+
+        // #4421: reloading another provider does not re-read this provider's catalog
+        let count_before = reg2.catalogs[0u64].catalog_load_count
+        reg2.register_catalog("test-other", [small.clone()])
+        assert reg2.catalogs[0u64].catalog_load_count == count_before
+
+        // #4422: typed (image & classifier) models listed apart, colliding id dropped, model view returns None
+        reg2.register_catalog(
+            "test-typed",
+            [small.clone()],
+            [
+                RoamTypedCatalogModel { model_type: "image", id: "draw", name: "draw", api: "test-image", provider: "test-typed", base_url: "https://example.invalid", output: ["image"] },
+                RoamTypedCatalogModel { model_type: "classifier", id: "judge", name: "judge", api: "test-classifier", provider: "test-typed", base_url: "https://example.invalid" },
+                RoamTypedCatalogModel { model_type: "classifier", id: "small", name: "small", api: "test-classifier", provider: "test-typed", base_url: "https://example.invalid" },
+            ]
+        )
+        store.rows.push(RoamProviderRow {
+            provider: "ty1", name: "Typed", workspace: "ws1", provider_type: "test-typed",
+            method: "api_key", status: .SignedIn, models: ["small"],
+        })
+        let snap_ty = reg2.snapshot(store, "ty1", "test-typed")
+        assert snap_ty.typed.len() == 2u64
+        assert snap_ty.typed[0u64].model == "draw" && snap_ty.typed[1u64].model == "judge"
+        assert match reg2.bound(snap_ty.clone(), "ty1", "judge") {
+            .Some(b) => b.model_type == "classifier"
+            .None => false
+        }
+        assert roam_account_model_view(snap_ty, "draw").is_none()
+    }
+    }
+}
+
+// ============================================================================
+// 8. model-provider-models.test.ts (#4425, #4428, #4429, #4430)
+// ============================================================================
+
+test "parity(mito_ai): [model-provider-models.test.ts] #4425 #4428 #4429 #4430" {
+    let row_a = RoamModelInfo {
+        model: "a", name: "a", reasoning: false, thinking_levels: ["off"],
+        context_window: 100u64, cost: RoamModelCost {},
+    }
+    let mpm = RoamModelProviderModels { provider: "p1", provider_name: "P1", watch_count: 1u64, current_rows: [row_a.clone()] }
+
+    // #4425: value after failure is told whole (remove+insert) even when rows are identical
+    let ops = roam_mpm_recover_after_failure(mut mpm, [row_a.clone()])
+    assert ops.len() == 2u64
+    assert match ops[0u64].clone() {
+        .Remove { index } => index == 0u64
+        _ => false
+    }
+    assert match ops[1u64].clone() {
+        .Insert { index, row } => index == 0u64 && row.model == "a"
+        _ => false
+    }
+
+    // #4428: thing removed before attach lists none without failure
+    let removed_mpm = RoamModelProviderModels { provider: "p-gone", provider_name: "Gone", watch_count: 1u64 }
+    let r_rows = removed_mpm.mark_removed()
+    assert r_rows.is_empty() && removed_mpm.rows_value().is_ok()
+
+    // #4429: archived place lists none and restores rows when unarchived
+    assert roam_mpm_set_archived(mut mpm, true).is_empty() && mpm.rows_value().is_ok()
+    let restored = roam_mpm_set_archived(mut mpm, false, [row_a.clone()])
+    assert restored.len() == 1u64 && restored[0u64].model == "a"
+
+    // #4430: keyed thing remade under same id lists its models again
+    let _ = mpm.mark_removed()
+    let remade = roam_mpm_remake_keyed(mut mpm, [row_a])
+    assert remade.len() == 1u64 && !mpm.removed
+}
+
+// ============================================================================
+// 9. model-provider.test.ts (#4469, #4470, #4472, #4473, #4474, #4475)
+// ============================================================================
+
+test "parity(mito_ai): [model-provider.test.ts] #4469 #4470 #4472 #4473 #4474 #4475" {
+    let store = RoamProviderStore.new("/tmp/w24a-mp", "host-1")
+    let mgr = RoamSignInManager.new()
+    let ann = RoamPrincipal.Person { person: "ann" }
+    let bob = RoamPrincipal.Person { person: "bob" }
+    let marker = "sk-faux-provider-plaintext-not-in-row"
+
+    // #4469: adopts maker's sign-in and stores secret token instead of plaintext credential
+    let att = r2_sign_in_key(mut mgr, ann.clone(), "pi.providers.openai", marker)
+    let cred_json = mgr.adopt_as(att.clone(), ann.clone(), "pi.providers.openai", .None, true).ok() ?? ""
+    let cred = roam_decode_credential(cred_json) ?? .ApiKey { key: "" }
+    let tok = store.create(RoamSignInCommit {
+        provider: "p1", name: "Ann's OpenAI", workspace: "pi", provider_type: "openai",
+        credential: cred, available_models: ["m1"],
+    }).ok() ?? ""
+    assert !tok.is_empty() && tok != marker
+    assert store.rows[0u64].token == tok
+    assert store.rows[0u64].key_value.is_none()
+    let info = roam_public_provider_info(store, "p1")
+    assert info is .Some(pi) && pi.provider_type == "openai" && pi.status == .SignedIn
+
+    // #4470: refuses used, foreign, and wrong-flow attempts; wrong-flow stays usable
+    assert mgr.adopt_as(att, ann.clone(), "pi.providers.openai", .None, true).is_err()
+    let oa_att = r2_sign_in_key(mut mgr, ann.clone(), "pi.providers.mistral", "sk-m")
+    assert mgr.adopt_as(oa_att.clone(), bob, "pi.providers.mistral", .None, true).is_err()
+    assert mgr.adopt_as(oa_att.clone(), ann.clone(), "pi.providers.openai", .None, true).is_err()
+    assert mgr.adopt_as(oa_att, ann.clone(), "pi.providers.mistral", .None, true).is_ok()
+
+    // #4472: refuses Thing-bound attempt for Make and unbound Manage; accepts matching bound thing
+    let bound_att = mgr.start(ann.clone(), "pi.providers.openai", "api_key", true, .Some("p1"), .None, .None, false).ok() ?? ""
+    let _ = mgr.finish_attempt(bound_att.clone(), roam_encode_credential(.ApiKey { key: "sk-bound" }))
+    assert mgr.adopt_as(bound_att.clone(), ann.clone(), "pi.providers.openai", .None, true).is_err()
+    assert mgr.adopt_as(bound_att, ann.clone(), "pi.providers.openai", .Some("p1"), true).is_ok()
+
+    // #4473: authorize only for agents with Use; person lacks it; withheld Use takes it
+    let person_caps = roam_provider_capabilities(ann.clone(), .Admin, true, false)
+    let agent_ok = roam_provider_capabilities(RoamPrincipal.Worker { session: "pi" }, .None, false, false, true)
+    let agent_no_use = roam_provider_capabilities(RoamPrincipal.Worker { session: "pi" }, .None, false, false, false)
+    assert !person_caps.can_authorize
+    assert roam_authorize_configured(mut store, "p1", agent_ok, .None, .None, [], 1_000i64).is_ok()
+    assert roam_authorize_configured(mut store, "p1", agent_no_use, .None, .None, [], 1_000i64).is_err()
+
+    // #4474: signInAgain selects new secret and removes displaced binding
+    let new_tok = store.replace(RoamSignInCommit {
+        provider: "p1", name: "Ann's OpenAI", workspace: "pi", provider_type: "openai",
+        credential: .ApiKey { key: "sk-second" }, available_models: ["m1"],
+    }).ok() ?? ""
+    assert new_tok != tok
+    let (committed, pending) = store.binding_counts("p1")
+    assert committed == 1u64 && pending == 0u64
+    assert match store.authorize_at("p1", 2_000i64) {
+        .Ok(g) => g.api_key == "sk-second"
+        _ => false
+    }
+
+    // #4475: deletion removes provider metadata and secret bindings
+    store.remove("p1")
+    assert store.rows.is_empty()
+    let (c2, p2) = store.binding_counts("p1")
+    assert c2 == 0u64 && p2 == 0u64
+}
+
+// ============================================================================
+// 10. models-keeper.test.ts (#4518..#4523)
+// ============================================================================
+
+test "parity(mito_ai): [models-keeper.test.ts] #4518 #4519 #4520 #4521 #4522 #4523" {
+    let builtins: Vec<(str, str)> = [("openai", "OpenAI"), ("mistral", "Mistral")]
+    let loaded: Vec<(str, Vec<str>)> = [("openai", ["openai-responses", "openai-completions"])]
+
+    // #4518: raw entries preserve own keys including constructor and __proto__
+    let raw_json = "{ \"providers\": { \"constructor\": { \"apiKey\": \"x\" }, \"__proto__\": { \"apiKey\": \"y\" } } }"
+    let raw = roam_raw_layer_entries(raw_json)
+    assert raw.len() == 2u64
+    assert raw[0u64].0 == "constructor" && raw[1u64].0 == "__proto__"
+    assert roam_raw_layer_entries("{\"providers\":{}}").is_empty()
+
+    // #4519: built-in keeps its kind and display name; custom becomes compatible endpoint
+    let entries = roam_layer_entries(
+        .Pi,
+        "{\"providers\":{\"openai\":{\"baseUrl\":\"https://proxy.example\",\"apiKey\":\"!cat key\"},\"ollama\":{\"baseUrl\":\"http://localhost:11434/v1\",\"api\":\"openai-completions\",\"apiKey\":\"ollama\",\"models\":[{\"id\":\"qwen2.5-coder:7b\"}]}}}",
+        builtins.clone(),
+        loaded.clone()
+    )
+    assert entries.len() == 2u64
+    assert match entries[0u64].clone() {
+        .Entry { thing_kind, name, .. } => thing_kind == "pi.providers.openai" && name == "OpenAI"
+        _ => false
+    }
+    assert match entries[1u64].clone() {
+        .Entry { thing_kind, name, .. } => thing_kind == ROAM_COMPATIBLE_KIND && name == "ollama"
+        _ => false
+    }
+
+    // #4520: refuses bad entries value-free while keeping siblings; escapes pointer
+    let bad = roam_layer_entries(
+        .Pi,
+        "{\"providers\":{\"openai\":{\"baseUrl\":5,\"apiKey\":\"sk-SENTINEL-4242\"},\"ollama\":{\"baseUrl\":\"http://localhost:11434/v1\",\"api\":\"openai-completions\",\"apiKey\":\"sk-SENTINEL-4242\"},\"a/b~c\":{\"baseUrl\":\"http://x.example\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m\"}]}}}",
+        builtins.clone(),
+        loaded.clone()
+    )
+    assert match bad[0u64].clone() {
+        .Refused { reason, .. } => !reason.contains("SENTINEL")
+        _ => false
+    }
+    assert match bad[1u64].clone() {
+        .Refused { reason, .. } => reason == "Lists no models." && !reason.contains("SENTINEL")
+        _ => false
+    }
+    assert match bad[2u64].clone() {
+        .Entry { thing_kind, .. } => thing_kind == ROAM_COMPATIBLE_KIND
+        _ => false
+    }
+    assert roam_keeper_pointer("a/b~c") == "/providers/a~1b~0c"
+
+    // #4521: applies entry without oauth, noted, and checked JSON excludes oauth
+    let oauth_e = roam_layer_entries(
+        .Pi,
+        "{\"providers\":{\"openai\":{\"oauth\":\"radius\",\"baseUrl\":\"https://proxy.example\"}}}",
+        builtins.clone(),
+        loaded.clone()
+    )
+    assert match oauth_e[0u64].clone() {
+        .Entry { note, checked_json, .. } =>
+            note == "OAuth sign-ins are made in the app: oauth isn't applied."
+                && !checked_json.contains("oauth")
+                && checked_json.contains("https://proxy.example")
+        _ => false
+    }
+
+    // #4522: waits while built-in provider cannot be loaded
+    let wait_e = roam_layer_entries(
+        .Pi,
+        "{\"providers\":{\"mistral\":{\"baseUrl\":\"https://proxy.example\"}}}",
+        builtins.clone(),
+        loaded.clone()
+    )
+    assert match wait_e[0u64].clone() {
+        .Waiting { key, .. } => key == "mistral"
+        _ => false
+    }
+
+    // #4523: refuses literal key in Admin layer value-free
+    let admin_e = roam_layer_entries(
+        .Admin,
+        "{\"providers\":{\"openai\":{\"apiKey\":\"sk-SENTINEL-4242\"}}}",
+        builtins,
+        loaded
+    )
+    assert match admin_e[0u64].clone() {
+        .Refused { reason, .. } => !reason.contains("SENTINEL")
+        _ => false
+    }
+}
+
+// ============================================================================
+// 11. prompt-cache-tiers.test.ts (#4528..#4531)
+// ============================================================================
+
+test "parity(mito_ai): [prompt-cache-tiers.test.ts] #4528 #4529 #4530 #4531" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        // #4531: tiersIn deduplicates, orders short first then ascending seconds; empty when none
+        let got = roam_tiers_in([
+            .Some(RoamPromptCacheSpec { short: .Some(300u64), long: .Some(3_600u64) }),
+            .None,
+            .Some(RoamPromptCacheSpec {}),
+            .Some(RoamPromptCacheSpec { short: .Some(120u64) }),
+        ])
+        assert got == [
+            RoamPromptCacheTier { retention: "short", seconds: 120u64 },
+            RoamPromptCacheTier { retention: "short", seconds: 300u64 },
+            RoamPromptCacheTier { retention: "long", seconds: 3_600u64 },
+        ]
+        assert roam_tiers_in([.Some(RoamPromptCacheSpec {}), .None]).is_empty()
+
+        // #4528 + #4529: follows model changes, clears while reading, clears & reports on error
+        let tracker = RoamPromptCacheTiers.new("p1")
+        let g1 = tracker.begin_read()
+        assert tracker.tiers.is_empty()
+        tracker.finish_read(g1, [.Some(RoamPromptCacheSpec { short: .Some(300u64) })])
+        assert tracker.tiers == [RoamPromptCacheTier { retention: "short", seconds: 300u64 }]
+
+        let g2 = tracker.begin_read()
+        assert tracker.tiers.is_empty()
+        tracker.finish_read(g2, [.Some(RoamPromptCacheSpec { short: .Some(600u64) })])
+        assert tracker.tiers == [RoamPromptCacheTier { retention: "short", seconds: 600u64 }]
+
+        let g3 = tracker.begin_read()
+        tracker.fail_read(g3, "the test's definitions can't be read")
+        assert tracker.tiers.is_empty()
+        assert tracker.errors.len() == 1u64 && tracker.errors[0u64].contains("reading the prompt cache tiers")
+
+        // #4530: live loopback catalog refresh changing only promptCache.short updates tiers
+        let .Ok((l1, p1)) = try r2_bind_loopback() else { assert false; return }
+        let body1 = "[{\"id\":\"new-id\",\"name\":\"new-id\",\"api\":\"openai-responses\",\"provider\":\"openai\",\"baseUrl\":\"https://example.invalid\",\"reasoning\":true,\"input\":[\"text\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":200000,\"maxTokens\":8000,\"promptCache\":{\"short\":420}}]"
+        let srv1 = fork {
+            r2_serve_one_http(l1, 200u16, "OK", "application/json", body1, "ETag: \"420\"\r\n")
+        }
+        let cat = RoamProviderCatalog.open("openai", "/tmp/w24a-cat", .Some("http://127.0.0.1:$p1"), [], 0i64, ["openai"])
+        let _ = cat.refresh(1_000i64)
+        let _ = srv1.join()
+        std.sys.Net.close_quiet(move l1)
+        assert cat.models().len() == 1u64
+        assert cat.models()[0u64].raw_json.contains("\"short\":420")
+
+        let .Ok((l2, p2)) = try r2_bind_loopback() else { assert false; return }
+        let body2 = "[{\"id\":\"new-id\",\"name\":\"new-id\",\"api\":\"openai-responses\",\"provider\":\"openai\",\"baseUrl\":\"https://example.invalid\",\"reasoning\":true,\"input\":[\"text\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":200000,\"maxTokens\":8000,\"promptCache\":{\"short\":540}}]"
+        let srv2 = fork {
+            r2_serve_one_http(l2, 200u16, "OK", "application/json", body2, "ETag: \"540\"\r\n")
+        }
+        cat.origin = .Some("http://127.0.0.1:$p2")
+        let _ = cat.refresh(2_000i64)
+        let _ = srv2.join()
+        std.sys.Net.close_quiet(move l2)
+        assert cat.models()[0u64].raw_json.contains("\"short\":540")
+        assert !cat.models()[0u64].raw_json.contains("\"short\":420")
+    }
+    }
+}
+
+// ============================================================================
+// 12. openai-codex-stream.test.ts (#12972..#12980) — REAL loopback WS & SSE
+// ============================================================================
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12972 account-scoped cached websockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            let hdrs: Vec<str> = []
+            if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                let (h1, l1) = r2_ws_server_handshake(c1)
+                hdrs.push(h1)
+                let _ = r2_ws_server_recv_text(c1, mut l1)
+                r2_ws_send_server_text(c1, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}")
+                if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                    let (h2, l2) = r2_ws_server_handshake(c2)
+                    hdrs.push(h2)
+                    let _ = r2_ws_server_recv_text(c2, mut l2)
+                    r2_ws_send_server_text(c2, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}")
+                    let _ = r2_ws_server_recv_text(c1, mut l1)
+                    r2_ws_send_server_text(c1, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\"}}")
+                    std.sys.Net.close_quiet(move c2)
+                }
+                std.sys.Net.close_quiet(move c1)
+            }
+            hdrs
+        }
+        let pool = CodexWsPool.new()
+        let base = "ws://127.0.0.1:$port"
+        let r1 = pool.turn(CodexWsRequest { base_url: base.clone(), model_id: "gpt-5.1-codex", api_key: "tok-a", account_id: "account-a", session_id: .Some("shared-session"), transport: "websocket-cached" }, 1_000i64)
+        let r2 = pool.turn(CodexWsRequest { base_url: base.clone(), model_id: "gpt-5.1-codex", api_key: "tok-b", account_id: "account-b", session_id: .Some("shared-session"), transport: "websocket-cached" }, 1_001i64)
+        let r3 = pool.turn(CodexWsRequest { base_url: base, model_id: "gpt-5.1-codex", api_key: "tok-a", account_id: "account-a", session_id: .Some("shared-session"), transport: "websocket-cached" }, 1_002i64)
+        pool.close_all()
+        let seen = match srv.join() { .Ok(v) => v, .Err(_) => [] }
+        std.sys.Net.close_quiet(move listener)
+
+        assert r1.used_transport == "websocket" && r2.used_transport == "websocket" && r3.used_transport == "websocket"
+        assert seen.len() == 2u64
+        assert r2_mk_hdr_lookup(seen[0u64], "chatgpt-account-id") == "account-a"
+        assert r2_mk_hdr_lookup(seen[1u64], "chatgpt-account-id") == "account-b"
+        assert r2_mk_hdr_lookup(seen[0u64], "authorization") == "Bearer tok-a"
+        assert r2_mk_hdr_lookup(seen[1u64], "authorization") == "Bearer tok-b"
+        assert match pool.get_stats("shared-session") {
+            .Some(st) => st.connections_created == 2u64 && st.connections_reused == 1u64
+            .None => false
+        }
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12973 closes one-shot websockets when cacheRetention is none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            let bodies: Vec<str> = []
+            for i in 1..=2u64 {
+                if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+                    let (_, left) = r2_ws_server_handshake(cfd)
+                    if r2_ws_server_recv_text(cfd, mut left) is .Some(b) { bodies.push(b) }
+                    r2_ws_send_server_text(cfd, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_$i\",\"status\":\"completed\"}}")
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            bodies
+        }
+        let pool = CodexWsPool.new()
+        let req = CodexWsRequest {
+            base_url: "ws://127.0.0.1:$port",
+            model_id: "gpt-5.1-codex",
+            api_key: "tok",
+            session_id: .Some("one-off-summary"),
+            cache_retention: "none",
+            transport: "auto",
+            input_items: ["{\"role\":\"user\",\"content\":\"Say hello\"}"],
+        }
+        let _ = pool.turn(req.clone(), 1_000i64)
+        let _ = pool.turn(req, 1_001i64)
+        let bodies = match srv.join() { .Ok(v) => v, .Err(_) => [] }
+        std.sys.Net.close_quiet(move listener)
+
+        assert bodies.len() == 2u64
+        assert !bodies[0u64].contains("prompt_cache_key") && !bodies[1u64].contains("prompt_cache_key")
+        assert pool.closed_count == 2u64
+        assert pool.get_stats("one-off-summary").is_none()
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12974 #12976 SSE fallback on connect and pre-start idle timeouts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let sse_body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_sse\",\"status\":\"completed\"}}\n\n"
+        // #12974: first connection hangs before HTTP 101 upgrade -> connect timeout -> SSE fallback
+        let .Ok((listener1, port1)) = try r2_bind_loopback() else { assert false; return }
+        let srv1 = fork { r2_serve_hang_then_sse(listener1, sse_body) }
+        let pool1 = CodexWsPool.new()
+        let res1 = pool1.turn(CodexWsRequest {
+            base_url: "http://127.0.0.1:$port1",
+            model_id: "gpt-5.1-codex",
+            api_key: "tok",
+            session_id: .Some("ws-connect-timeout"),
+            transport: "auto",
+            connect_timeout_ms: 50u64,
+            idle_timeout_ms: 1_000u64,
+        }, 1_000i64)
+        let _ = srv1.join()
+        std.sys.Net.close_quiet(move listener1)
+        assert res1.used_transport == "sse" && res1.text.contains("Hello")
+        assert match pool1.get_stats("ws-connect-timeout") {
+            .Some(st) => st.websocket_failures == 1u64 && st.sse_fallbacks == 1u64 && st.websocket_fallback_active
+            .None => false
+        }
+        CodexWsPool.dispose(move pool1)
+
+        // #12976: WS upgrades but stays idle before first event -> idle timeout -> SSE fallback
+        let .Ok((listener2, port2)) = try r2_bind_loopback() else { assert false; return }
+        let srv2 = fork { r2_serve_ws_hang_then_sse(listener2, sse_body) }
+        let pool2 = CodexWsPool.new()
+        let res2 = pool2.turn(CodexWsRequest {
+            base_url: "http://127.0.0.1:$port2",
+            model_id: "gpt-5.1-codex",
+            api_key: "tok",
+            session_id: .Some("ws-idle-before-start"),
+            transport: "auto",
+            connect_timeout_ms: 1_000u64,
+            idle_timeout_ms: 50u64,
+        }, 1_000i64)
+        let _ = srv2.join()
+        std.sys.Net.close_quiet(move listener2)
+        assert res2.used_transport == "sse" && res2.text.contains("Hello")
+        assert match pool2.get_stats("ws-idle-before-start") {
+            .Some(st) => st.websocket_failures == 1u64 && st.sse_fallbacks == 1u64 && st.websocket_fallback_active
+            .None => false
+        }
+        CodexWsPool.dispose(move pool2)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12975 reconnects once on websocket_connection_limit_reached" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            let conns = 0u64
+            if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                conns = conns + 1u64
+                let (_, l1) = r2_ws_server_handshake(c1)
+                let _ = r2_ws_server_recv_text(c1, mut l1)
+                r2_ws_send_server_text(c1, "{\"type\":\"error\",\"error\":{\"code\":\"websocket_connection_limit_reached\"}}")
+                std.sys.Net.close_quiet(move c1)
+                if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                    conns = conns + 1u64
+                    let (_, l2) = r2_ws_server_handshake(c2)
+                    let _ = r2_ws_server_recv_text(c2, mut l2)
+                    r2_ws_send_server_text(c2, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\"}}")
+                    std.sys.Net.close_quiet(move c2)
+                }
+            }
+            conns
+        }
+        let pool = CodexWsPool.new()
+        let res = pool.turn(CodexWsRequest {
+            base_url: "ws://127.0.0.1:$port",
+            model_id: "gpt-5.1-codex",
+            api_key: "tok",
+            transport: "auto",
+        }, 1_000i64)
+        let conns = match srv.join() { .Ok(v) => v, .Err(_) => 0u64 }
+        std.sys.Net.close_quiet(move listener)
+
+        assert conns == 2u64
+        assert res.used_transport == "websocket" && res.stop_reason == "stop" && res.response_id == "resp_ok"
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12977 errors when websocket idle after stream started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork { r2_serve_ws_started_idle(listener) }
+        let pool = CodexWsPool.new()
+        let res = pool.turn(CodexWsRequest {
+            base_url: "ws://127.0.0.1:$port",
+            model_id: "gpt-5.1-codex",
+            api_key: "tok",
+            transport: "auto",
+            idle_timeout_ms: 50u64,
+        }, 1_000i64)
+        let _ = srv.join()
+        std.sys.Net.close_quiet(move listener)
+
+        assert res.used_transport == "websocket" && res.stop_reason == "error"
+        assert res.error_message == .Some("WebSocket idle timeout after 50ms")
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12978 opens fresh websocket after 45m connection age limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            let conns = 0u64
+            for i in 1..=2u64 {
+                if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+                    conns = conns + 1u64
+                    let (_, left) = r2_ws_server_handshake(cfd)
+                    let _ = r2_ws_server_recv_text(cfd, mut left)
+                    r2_ws_send_server_text(cfd, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_$i\",\"status\":\"completed\"}}")
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            conns
+        }
+        let pool = CodexWsPool.new()
+        let base = "ws://127.0.0.1:$port"
+        let t0: i64 = 1_000_000
+        let _ = pool.turn(CodexWsRequest { base_url: base.clone(), model_id: "gpt-5.1-codex", api_key: "tok", session_id: .Some("aged-ws-session"), transport: "websocket-cached" }, t0)
+        // Advance clock past 45-minute backend connection age limit (46 minutes).
+        let t1: i64 = t0 + 46i64 * 60i64 * 1_000i64
+        let _ = pool.turn(CodexWsRequest { base_url: base, model_id: "gpt-5.1-codex", api_key: "tok", session_id: .Some("aged-ws-session"), transport: "websocket-cached" }, t1)
+        pool.close_all()
+        let conns = match srv.join() { .Ok(v) => v, .Err(_) => 0u64 }
+        std.sys.Net.close_quiet(move listener)
+
+        assert conns == 2u64
+        assert match pool.get_stats("aged-ws-session") {
+            .Some(st) => st.connections_created == 2u64 && st.connections_reused == 0u64
+            .None => false
+        }
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-codex-stream.test.ts] #12979 #12980 input deltas and mid-conversation effort updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok((listener, port)) = try r2_bind_loopback() else { assert false; return }
+        let srv = fork {
+            let received: Vec<str> = []
+            if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+                let (_, left) = r2_ws_server_handshake(cfd)
+                for i in 1..=3u64 {
+                    if r2_ws_server_recv_text(cfd, mut left) is .Some(b) { received.push(b) }
+                    r2_ws_send_server_text(cfd, "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_$i\"}}")
+                    r2_ws_send_server_text(cfd, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_$i\",\"status\":\"completed\"}}")
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            received
+        }
+        let pool = CodexWsPool.new()
+        let base = "ws://127.0.0.1:$port"
+        let items1: Vec<str> = ["{\"role\":\"user\",\"content\":\"Turn 1\"}"]
+        let r1 = pool.turn(CodexWsRequest {
+            base_url: base.clone(), model_id: "gpt-6.2-sol", api_key: "tok",
+            session_id: .Some("session-effort-deltas"), transport: "websocket-cached",
+            input_items: items1.clone(), reasoning_effort: .Some("low"), supports_mid_convo_effort: true,
+        }, 1_000i64)
+        let items2: Vec<str> = [items1[0u64].clone(), "{\"role\":\"user\",\"content\":\"Turn 2\"}"]
+        let r2 = pool.turn(CodexWsRequest {
+            base_url: base.clone(), model_id: "gpt-6.2-sol", api_key: "tok",
+            session_id: .Some("session-effort-deltas"), transport: "websocket-cached",
+            input_items: items2.clone(), reasoning_effort: .Some("high"), supports_mid_convo_effort: true,
+        }, 1_001i64)
+        let items3: Vec<str> = [items2[0u64].clone(), items2[1u64].clone(), "{\"role\":\"user\",\"content\":\"Turn 3\"}"]
+        let r3 = pool.turn(CodexWsRequest {
+            base_url: base, model_id: "gpt-6.2-sol", api_key: "tok",
+            session_id: .Some("session-effort-deltas"), transport: "websocket-cached",
+            input_items: items3, reasoning_effort: .Some("high"), supports_mid_convo_effort: true,
+        }, 1_002i64)
+        pool.close_all()
+        let received = match srv.join() { .Ok(v) => v, .Err(_) => [] }
+        std.sys.Net.close_quiet(move listener)
+
+        assert received.len() == 3u64
+        // #12979: reasoning.effort pinned to initial "low", configuration_update emitted only on turn 2 change
+        assert r1.sent_reasoning_effort == .Some("low")
+        assert r2.sent_reasoning_effort == .Some("low")
+        assert r3.sent_reasoning_effort == .Some("low")
+        assert !received[0u64].contains("configuration_update")
+        assert received[1u64].contains("\"configuration_update\"") && received[1u64].contains("\"high\"")
+        assert !received[2u64].contains("configuration_update")
+        // #12980: only input deltas sent with previous_response_id chaining resp_1 -> resp_2
+        assert r1.sent_previous_response_id.is_none()
+        assert r2.sent_previous_response_id == .Some("resp_1")
+        assert r3.sent_previous_response_id == .Some("resp_2")
+        assert r2.sent_input_items.len() == 2u64 // Turn 2 + configuration_update:high
+        assert r3.sent_input_items.len() == 1u64 // Turn 3 only
+        assert !received[1u64].contains("Turn 1")
+        assert !received[2u64].contains("Turn 2")
+        assert match pool.get_stats("session-effort-deltas") {
+            .Some(st) => st.full_context_requests == 1u64 && st.delta_requests == 2u64
+            .None => false
+        }
+        CodexWsPool.dispose(move pool)
+    }
+    }
+}

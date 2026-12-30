@@ -1737,6 +1737,152 @@ priv fn apply_stdio_notifications(mut c: StdioMcpClient, notifs: Vec<McpNotifica
     }
 }
 
+/// Error returned by `StdioMcpClient.connect_with_cwd`, preserving any stderr output emitted
+/// by the server before exiting or failing `initialize`.
+pub struct StdioConnectError {
+    pub error: McpError
+    pub stderr: str
+}
+
+priv fn stdio_drain_stderr_text(mut child: std.sys.IoChild, timeout_ns: u64) -> str {
+    let tail = StderrTailBuffer.new(4_096u64)
+    let loops: u64 = 0u64
+    while loops < 16u64 {
+        loops = loops + 1u64
+        let chunk = std.bytes.Bytes.with_capacity(4_096u64)
+        let got = (try child.read_stderr_within(mut chunk, timeout_ns)).ok() ?? 0u64
+        if got == 0u64 {
+            break
+        }
+        let slice = chunk.view_of()[0u64..got]
+        if (try std.text.from_utf8_slice(slice)).ok() is .Some(txt) {
+            tail.push(txt)
+        }
+        if got < 4_096u64 {
+            break
+        }
+    }
+    tail.text()
+}
+
+/// Connects a stdio MCP server with optional `cwd`, optional replacement `env_entries`, and
+/// captured stderr on startup failure.
+pub fn StdioMcpClient.connect_with_cwd(
+    server_name: str,
+    program: str,
+    args: Vec<str>,
+    env_entries: Option<Vec<str>>,
+    cwd: str,
+    roots: Vec<McpRoot>,
+    timeout_ns: u64,
+    pid_slot: Option<view std.sync.Shared<std.sync.Atomic<u32>>> = .None
+) -> Result<StdioMcpClient, StdioConnectError>
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let cmd = std.sys.command(program)
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if env_entries is .Some(entries) {
+        cmd.env = .Some(entries.clone())
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
+        return .Err(StdioConnectError {
+            error: .SpawnFailed { detail: "failed to spawn MCP server $program" },
+            stderr: "",
+        })
+    }
+    let pgid = child.pid()
+    if pid_slot is .Some(slot) {
+        std.sync.Shared.with(slot, { a => a.store(pgid, .Release) })
+    }
+    let init_caps = if roots.is_empty() { "{}" } else { "{\"roots\":{\"listChanged\":true}}" }
+    let init_params = encode_initialize_params_with_capabilities(McpInitSpec {
+        client_name: "mito",
+        client_version: "0.1.0",
+        protocol_version: MCP_PROTOCOL_VERSION,
+        capabilities_json: init_caps.clone(),
+    })
+    let init_req = encode_rpc_request(1u64, "initialize", init_params)
+    let init_bytes = std.bytes.of_str("$init_req\n")
+    if (try child.write_all(init_bytes.view_of())).is_err() {
+        let stderr = stdio_drain_stderr_text(mut child, 100_000_000u64)
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+        let _ = (try child.wait()).ok()
+        if pid_slot is .Some(slot) {
+            std.sync.Shared.with(slot, { a => a.store(0u32, .Release) })
+        }
+        return .Err(StdioConnectError {
+            error: .Transport { detail: "failed to write MCP initialize" },
+            stderr,
+        })
+    }
+    let rx_buf = std.bytes.Bytes.new()
+    let init_notifs: Vec<McpNotification> = []
+    let init_line = match try read_rpc_response_for_id(mut child, mut rx_buf, 1u64, timeout_ns, roots, false, mut init_notifs) {
+        .Ok(l) => l
+        .Err(e) => {
+            let stderr = stdio_drain_stderr_text(mut child, 100_000_000u64)
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+            let _ = (try child.wait()).ok()
+            if pid_slot is .Some(slot) {
+                std.sync.Shared.with(slot, { a => a.store(0u32, .Release) })
+            }
+            return .Err(StdioConnectError { error: e, stderr })
+        }
+    }
+    let (negotiated, srv_info, srv_caps, srv_instr) = match try parse_initialize_metadata(init_line) {
+        .Ok(meta) => meta
+        .Err(e) => {
+            let stderr = stdio_drain_stderr_text(mut child, 50_000_000u64)
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+            let _ = (try child.wait()).ok()
+            if pid_slot is .Some(slot) {
+                std.sync.Shared.with(slot, { a => a.store(0u32, .Release) })
+            }
+            return .Err(StdioConnectError { error: e, stderr })
+        }
+    }
+    let notif = encode_rpc_notification("notifications/initialized", "{}")
+    let _ = (try child.write_all(std.bytes.of_str("$notif\n").view_of())).ok()
+    .Ok(StdioMcpClient {
+        child,
+        pgid,
+        server_name: server_name.clone(),
+        next_id: 2u64,
+        rx_buf,
+        protocol_version: negotiated,
+        server_info: srv_info,
+        server_capabilities_json: srv_caps,
+        instructions: srv_instr,
+        roots: roots.clone(),
+        notifications: init_notifs,
+        progress_events: [],
+        subscribed_resource_uris: [],
+        updated_resource_uris: [],
+        tools_dirty: true,
+        resources_dirty: true,
+        prompts_dirty: true,
+        cached_tools: [],
+        cached_resources: [],
+        cached_prompts: [],
+        stderr_tail: StderrTailBuffer.new(16_384u64),
+        closed: false,
+        stateless: false,
+        exit_guard: spawn_stdio_exit_guard(pgid),
+    })
+}
+
+/// Returns the spawned child's process-group leader PID.
+pub fn StdioMcpClient.pid(c: StdioMcpClient) -> u32 {
+    c.pgid
+}
+
 pub fn StdioMcpClient.connect_with_roots(
     server_name: str,
     program: str,

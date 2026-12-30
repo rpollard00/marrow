@@ -1,0 +1,1448 @@
+/// Real-filesystem file snapshot and scan model (`node/files/file-snapshot.test.ts` r15):
+/// tree/directory targets (skipping node_modules and .git), wanted-file states with real
+/// content hashes, stat-first sweep vs verify, racy-window reads, entries appeared/went,
+/// directory identities, links, unread descriptors never taken for absence, one observation
+/// per path, target let-go, immutable layouts, and linear listing comparisons.
+namespace marrow.ribo_chord
+
+pub const FS_RACY_NS: i64 = 2_000_000_000i64
+
+pub struct FsScanTarget {
+    pub kind: str // "tree" | "directory"
+    pub path: str
+}
+
+pub struct FsStateView {
+    pub kind: str // "file" | "link" | "gone" | "other"
+    pub hash: str
+    pub target: str
+}
+
+pub struct FsLayoutView {
+    pub id: u64,
+    pub names: Vec<(str, Option<Vec<str>>)>,
+    pub links: Vec<(str, str)>,
+}
+
+pub struct FsEntry {
+    pub kind: str // "file" | "link" | "directory" | "unknown"
+    pub len: u64,
+    pub mtime_ns: i64,
+    pub inode: u64,
+    pub content: Option<str>
+    pub racy: bool
+    pub target: Option<str>
+    pub identity: str
+    pub names: Option<Vec<str>>
+}
+
+pub struct FsHeldTarget {
+    pub target: FsScanTarget,
+    pub holds: u64,
+    pub scanned: bool,
+    pub answered: bool,
+}
+
+pub struct FsChangeSet {
+    pub content: Vec<str>,
+    pub entries: Vec<str>,
+}
+
+pub struct FsCommitResult {
+    pub changes: FsChangeSet,
+    pub due: Vec<str>,
+}
+
+pub struct FsScanData {
+    pub updates: Vec<(str, Option<FsEntry>)>,
+    pub unread: Vec<str>,
+    pub targets: Vec<FsScanTarget>,
+    pub answered: Vec<str>,
+}
+
+pub struct FileSnapshotWorld {
+    pub entries: Vec<(str, FsEntry)>,
+    pub layout: FsLayoutView,
+    pub wanted: Vec<(str, u64)>,
+    pub targets: Vec<FsHeldTarget>,
+    pub skipped: Vec<str>,
+    pub opens: u64,
+    pub next_layout_id: u64,
+    // Interruptions for real race / descriptor-exhaustion simulation.
+    pub unavailable: Vec<str>,
+    pub read_unknown: Vec<str>,
+    pub remove_before_stat: Vec<str>,
+    pub remove_before_list: Vec<(str, str)>,
+    pub list_unavailable: Vec<str>,
+    pub list_compare_ops: u64,
+    pub path_lookup_ops: u64,
+    pub release_ops: u64,
+}
+
+pub fn FileSnapshotWorld.new() -> FileSnapshotWorld {
+    FileSnapshotWorld {
+        entries: [], layout: FsLayoutView { id: 0u64, names: [], links: [] },
+        wanted: [], targets: [], skipped: [], opens: 0u64, next_layout_id: 1u64,
+        unavailable: [], read_unknown: [], remove_before_stat: [], remove_before_list: [],
+        list_unavailable: [], list_compare_ops: 0u64, path_lookup_ops: 0u64, release_ops: 0u64,
+    }
+}
+
+pub fn FileSnapshotWorld.tracked(w: FileSnapshotWorld) -> u64 {
+    w.targets.len() + w.wanted.len()
+}
+
+pub fn FileSnapshotWorld.target_key(kind: str, path: str) -> str {
+    "${kind}:$path"
+}
+
+fn fs_has(xs: [str], s: str) -> bool {
+    for i in 0..xs.len() { if xs[i] == s { return true } }
+    false
+}
+
+fn fs_vec_remove_at<T>(mut xs: Vec<T>, idx: u64) -> () {
+    let n = xs.len()
+    if idx >= n { return }
+    let last = match try xs.pop() { .Ok(v) => v, .Err(_) => return }
+    if idx < n - 1u64 {
+        xs[idx] = last
+    }
+}
+
+pub fn FileSnapshotWorld.hold(mut w: FileSnapshotWorld, kind: str, path: str) -> bool {
+    let key = FileSnapshotWorld.target_key(kind, path)
+    for i in 0..w.targets.len() {
+        if FileSnapshotWorld.target_key(w.targets[i].target.kind.clone(), w.targets[i].target.path.clone()) == key {
+            w.targets[i].holds += 1u64
+            return false
+        }
+    }
+    w.targets.push(FsHeldTarget {
+        target: FsScanTarget { kind: kind.clone(), path: path.clone() },
+        holds: 1u64, scanned: false, answered: false,
+    })
+    true
+}
+
+pub fn FileSnapshotWorld.holds(w: FileSnapshotWorld, kind: str, path: str) -> bool {
+    let key = FileSnapshotWorld.target_key(kind, path)
+    for i in 0..w.targets.len() {
+        if FileSnapshotWorld.target_key(w.targets[i].target.kind.clone(), w.targets[i].target.path.clone()) == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FileSnapshotWorld.scanned(w: FileSnapshotWorld, kind: str, path: str) -> bool {
+    let key = FileSnapshotWorld.target_key(kind, path)
+    for i in 0..w.targets.len() {
+        if FileSnapshotWorld.target_key(w.targets[i].target.kind.clone(), w.targets[i].target.path.clone()) == key {
+            return w.targets[i].scanned
+        }
+    }
+    false
+}
+
+pub fn FileSnapshotWorld.targets(w: FileSnapshotWorld) -> Vec<FsScanTarget> {
+    let out: Vec<FsScanTarget> = []
+    for i in 0..w.targets.len() {
+        out.push(FsScanTarget {
+            kind: w.targets[i].target.kind.clone(), path: w.targets[i].target.path.clone(),
+        })
+    }
+    out
+}
+
+fn fs_parent(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound => return "" }
+    if slash == 0u64 { return "/" }
+    "${path[0..slash]}"
+}
+
+fn fs_base(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound => return path.clone() }
+    "${path[(slash + 1u64)..path.len()]}"
+}
+
+fn fs_under(path: str, dir: str) -> bool {
+    if path == dir { return true }
+    let prefix = if dir == "/" { "/" } else { "$dir/" }
+    path.starts_with(prefix)
+}
+
+pub fn fs_join_path(at: str, name: str) -> str {
+    if at == "/" { return "/$name" }
+    if at.ends_with("/") { return "$at$name" }
+    "$at/$name"
+}
+
+pub fn fs_depth(path: str) -> u64 {
+    let n = 0u64
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { n += 1u64 }
+    }
+    n
+}
+
+pub fn FileSnapshotWorld.entry_index(w: FileSnapshotWorld, path: str) -> Option<u64> {
+    for i in 0..w.entries.len() {
+        if w.entries[i].0 == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn FileSnapshotWorld.entry_get(w: FileSnapshotWorld, path: str) -> Option<FsEntry> {
+    match FileSnapshotWorld.entry_index(w, path) {
+        .Some(i) => .Some(fs_clone_entry(w.entries[i].1)),
+        .None => .None
+    }
+}
+
+fn fs_clone_entry(e: FsEntry) -> FsEntry {
+    FsEntry {
+        kind: e.kind.clone(), len: e.len, mtime_ns: e.mtime_ns, inode: e.inode,
+        content: match e.content { .Some(s) => .Some(s.clone()), .None => .None },
+        racy: e.racy,
+        target: match e.target { .Some(s) => .Some(s.clone()), .None => .None },
+        identity: e.identity.clone(),
+        names: match e.names {
+            .Some(ns) => {
+                let out: Vec<str> = []
+                for i in 0..ns.len() { out.push(ns[i].clone()) }
+                .Some(out)
+            }
+            .None => .None
+        },
+    }
+}
+
+pub struct FsPathMap {
+    pub keys: Vec<str>,
+    pub values: Vec<FsEntry>,
+}
+
+fn fs_map_get(m: FsPathMap, path: str) -> Option<FsEntry> {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == path { return .Some(fs_clone_entry(m.values[i])) }
+    }
+    .None
+}
+
+fn fs_map_set(mut m: FsPathMap, path: str, e: Option<FsEntry>) -> () {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == path {
+            match e {
+                .Some(v) => { m.values[i] = fs_clone_entry(v) }
+                .None => {
+                    fs_vec_remove_at(mut m.keys, i)
+                    fs_vec_remove_at(mut m.values, i)
+                }
+            }
+            return
+        }
+    }
+    match e {
+        .Some(v) => {
+            m.keys.push(path.clone())
+            m.values.push(fs_clone_entry(v))
+        }
+        .None => {}
+    }
+}
+
+fn fs_map_remove_prefix(mut m: FsPathMap, dir: str) -> () {
+    let i = 0u64
+    while i < m.keys.len() {
+        if fs_under(m.keys[i], dir) {
+            fs_vec_remove_at(mut m.keys, i)
+            fs_vec_remove_at(mut m.values, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn fs_map_clone_to_vec(m: FsPathMap) -> Vec<(str, FsEntry)> {
+    let out: Vec<(str, FsEntry)> = []
+    for i in 0..m.keys.len() {
+        out.push((m.keys[i].clone(), fs_clone_entry(m.values[i])))
+    }
+    out
+}
+
+fn fs_entries_to_map(w: FileSnapshotWorld) -> FsPathMap {
+    let m = FsPathMap { keys: [], values: [] }
+    for i in 0..w.entries.len() {
+        m.keys.push(w.entries[i].0.clone())
+        m.values.push(fs_clone_entry(w.entries[i].1))
+    }
+    m
+}
+
+// ============================================================================
+// State and layout queries
+// ============================================================================
+
+fn fs_state_of_entry(e: FsEntry) -> Option<FsStateView> {
+    if e.kind == "file" {
+        match e.content {
+            .Some(h) => return .Some(FsStateView { kind: "file", hash: h.clone(), target: "" })
+            .None => return .None
+        }
+    }
+    if e.kind == "link" {
+        match e.target {
+            .Some(t) => return .Some(FsStateView { kind: "link", hash: "", target: t.clone() })
+            .None => return .None
+        }
+    }
+    if e.kind == "unknown" { return .None }
+    .Some(FsStateView { kind: "other", hash: "", target: "" })
+}
+
+fn fs_covered(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.targets.len() {
+        let t = w.targets[i].target
+        if t.kind == "tree" && fs_under(path, t.path) && !fs_skips(w, path) { return true }
+        if t.kind == "directory" && (path == t.path || fs_parent(path) == t.path) { return true }
+    }
+    false
+}
+
+fn fs_scanned_over(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.targets.len() {
+        if !w.targets[i].scanned { continue }
+        let t = w.targets[i].target
+        if t.kind == "tree" && fs_under(path, t.path) && !fs_skips(w, path) { return true }
+        if t.kind == "directory" && (path == t.path || fs_parent(path) == t.path) { return true }
+    }
+    false
+}
+
+fn fs_lists(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.targets.len() {
+        let t = w.targets[i].target
+        if t.kind == "directory" && t.path == path { return true }
+        if t.kind == "tree" && fs_under(path, t.path) && !fs_skips(w, path) { return true }
+    }
+    false
+}
+
+fn fs_skips(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.skipped.len() {
+        if fs_under(path, w.skipped[i]) { return true }
+    }
+    false
+}
+
+fn fs_answered_gone(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.targets.len() {
+        let t = w.targets[i].target
+        if t.path == path && w.targets[i].scanned && w.targets[i].answered { return true }
+    }
+    false
+}
+
+pub fn FileSnapshotWorld.state(w: FileSnapshotWorld, path: str) -> Option<FsStateView> {
+    match fs_map_get(fs_entries_to_map(w), path) {
+        .Some(e) => return fs_state_of_entry(e),
+        .None => {}
+    }
+    if fs_absent(w, path) {
+        return .Some(FsStateView { kind: "gone", hash: "", target: "" })
+    }
+    .None
+}
+
+fn fs_absent(w: FileSnapshotWorld, path: str) -> bool {
+    if !fs_scanned_over(w, path) { return false }
+    let at = path.clone()
+    for _step in 0..10000u64 {
+        if fs_answered_gone(w, at) { return true }
+        if at == "/" || fs_parent(at) == at { return true }
+        let up = fs_parent(at)
+        match fs_map_get(fs_entries_to_map(w), up) {
+            .Some(e) => {
+                if e.kind == "directory" {
+                    match e.names {
+                        .Some(ns) => return !fs_has(ns.view_of(), fs_base(at)),
+                        .None => return false
+                    }
+                } else {
+                    return e.kind != "unknown"
+                }
+            }
+            .None => {}
+        }
+        at = up
+    }
+    false
+}
+
+pub fn FileSnapshotWorld.layout(w: FileSnapshotWorld) -> FsLayoutView {
+    let names: Vec<(str, Option<Vec<str>>)> = []
+    for i in 0..w.layout.names.len() {
+        let ns: Option<Vec<str>> = match w.layout.names[i].1 {
+            .Some(v) => {
+                let out: Vec<str> = []
+                for j in 0..v.len() { out.push(v[j].clone()) }
+                .Some(out)
+            }
+            .None => .None
+        }
+        names.push((w.layout.names[i].0.clone(), ns))
+    }
+    let links: Vec<(str, str)> = []
+    for i in 0..w.layout.links.len() {
+        links.push((w.layout.links[i].0.clone(), w.layout.links[i].1.clone()))
+    }
+    FsLayoutView { id: w.layout.id, names, links }
+}
+
+pub fn fs_layout_names(layout: FsLayoutView, dir: str) -> Option<Vec<str>> {
+    for i in 0..layout.names.len() {
+        if layout.names[i].0 == dir {
+            match layout.names[i].1 {
+                .Some(v) => {
+                    let out: Vec<str> = []
+                    for j in 0..v.len() { out.push(v[j].clone()) }
+                    return .Some(out)
+                }
+                .None => return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn fs_layout_has_names(layout: FsLayoutView, dir: str) -> bool {
+    for i in 0..layout.names.len() {
+        if layout.names[i].0 == dir { return true }
+    }
+    false
+}
+
+pub fn files_in(layout: FsLayoutView, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let stack: Vec<str> = []
+    stack.push(dir.clone())
+    while !stack.is_empty() {
+        let n = stack.len()
+        let at = stack[n - 1u64].clone()
+        fs_vec_remove_at(mut stack, n - 1u64)
+        match fs_layout_names(layout, at) {
+            .Some(names) => {
+                for i in 0..names.len() {
+                    let path = fs_join_path(at, names[i])
+                    if fs_layout_has_names(layout, path) {
+                        stack.push(path)
+                    } else {
+                        out.push(path)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn FileSnapshotWorld.want(mut w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.wanted.len() {
+        if w.wanted[i].0 == path { w.wanted[i].1 += 1u64; return false }
+    }
+    w.wanted.push((path.clone(), 1u64))
+    match FileSnapshotWorld.entry_get(w, path) {
+        .Some(e) => e.kind == "file" && e.content.is_none(),
+        .None => false
+    }
+}
+
+pub fn FileSnapshotWorld.release(mut w: FileSnapshotWorld, path: str) -> () {
+    let found: u64 = u64.MAX
+    for i in 0..w.wanted.len() {
+        if w.wanted[i].0 == path { found = i; break }
+    }
+    if found == u64.MAX { return }
+    if w.wanted[found].1 > 1u64 {
+        w.wanted[found].1 -= 1u64
+        return
+    }
+    fs_vec_remove_at(mut w.wanted, found)
+    match FileSnapshotWorld.entry_index(w, path) {
+        .Some(ei) => {
+            if w.entries[ei].1.kind == "file" && w.entries[ei].1.content.is_some() {
+                w.entries[ei].1.content = .None
+                w.entries[ei].1.racy = false
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn FileSnapshotWorld.unhold(mut w: FileSnapshotWorld, kind: str, path: str) -> bool {
+    let key = FileSnapshotWorld.target_key(kind, path)
+    let ti: u64 = u64.MAX
+    for i in 0..w.targets.len() {
+        if FileSnapshotWorld.target_key(w.targets[i].target.kind.clone(), w.targets[i].target.path.clone()) == key {
+            ti = i
+            break
+        }
+    }
+    if ti == u64.MAX { return false }
+    if w.targets[ti].holds > 1u64 {
+        w.targets[ti].holds -= 1u64
+        return false
+    }
+    let target = FsScanTarget { kind: w.targets[ti].target.kind.clone(), path: w.targets[ti].target.path.clone() }
+    fs_vec_remove_at(mut w.targets, ti)
+    // Forget what only this target covered; leave covered dirs unlisted if no target lists them.
+    let m = fs_entries_to_map(w)
+    let new_entries: Vec<(str, FsEntry)> = []
+    let new_names: Vec<(str, Option<Vec<str>>)> = []
+    let new_links: Vec<(str, str)> = []
+    for i in 0..w.layout.names.len() {
+        let p = w.layout.names[i].0.clone()
+        if fs_covered(w, p) || !fs_under(p, target.path) {
+            new_names.push((p.clone(), r_clone_opt_names(w.layout.names[i].1)))
+        }
+    }
+    // Keep covered entries; reset names None for still-covered dirs no target lists.
+    for i in 0..m.keys.len() {
+        let p = m.keys[i].clone()
+        let e = fs_clone_entry(m.values[i])
+        w.release_ops += 1u64
+        if !fs_covered(w, p) {
+            if fs_under(p, target.path) { continue }
+            // Outside target remains.
+            new_entries.push((p, e))
+            continue
+        }
+        if e.kind == "directory" && e.names.is_some() && !fs_lists(w, p) {
+            let ne = e
+            ne.names = .None
+            new_entries.push((p.clone(), ne))
+        } else {
+            new_entries.push((p, e))
+        }
+    }
+    w.entries = new_entries
+    for i in 0..w.layout.links.len() {
+        let p = w.layout.links[i].0.clone()
+        if fs_covered(w, p) || !fs_under(p, target.path) {
+            new_links.push((p, w.layout.links[i].1.clone()))
+        }
+    }
+    // Rebuild names from entries for consistency plus preserved unlisted dirs.
+    let built_names: Vec<(str, Option<Vec<str>>)> = []
+    for i in 0..new_names.len() {
+        let p = new_names[i].0.clone()
+        match fs_map_get(fs_entries_to_map(w), p) {
+            .Some(e) => {
+                if e.kind == "directory" {
+                    built_names.push((p, e.names))
+                } else {
+                    built_names.push((new_names[i].0.clone(), r_clone_opt_names(new_names[i].1)))
+                }
+            }
+            .None => {}
+        }
+    }
+    w.layout = FsLayoutView { id: w.next_layout_id, names: built_names, links: new_links }
+    w.next_layout_id += 1u64
+    true
+}
+
+// ============================================================================
+// Real filesystem scanning
+// ============================================================================
+
+fn fs_is_unavailable(w: FileSnapshotWorld, path: str) -> bool {
+    fs_has(w.unavailable.view_of(), path)
+}
+
+fn fs_hash_bytes(bytes: [u8]) -> str needs { marrow.sys.PiSysFfi } {
+    match try sha256_hex(bytes) { .Ok(h) => h, .Err(_) => "" }
+}
+
+fn fs_now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+pub struct FsObs {
+    pub path: str,
+    pub kind: str // "file" | "link" | "directory" | "unknown" | "gone" | "dir_unlisted"
+    pub len: u64,
+    pub mtime_ns: i64,
+    pub inode: u64,
+    pub content: Option<str>
+    pub racy: bool
+    pub target: Option<str>,
+}
+
+pub struct FsScanState {
+    pub updates: Vec<(str, Option<FsEntry>)>,
+    pub obs: Vec<FsObs>,
+    pub listed_dirs: Vec<(str, Vec<str>)>,
+    pub unread: Vec<str>,
+    pub answered: Vec<str>,
+    pub visited_dirs: Vec<str>,
+}
+
+fn fs_obs_idx(s: FsScanState, path: str) -> Option<u64> {
+    for i in 0..s.obs.len() {
+        if s.obs[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn fs_scan_stat(
+    mut w: FileSnapshotWorld,
+    mut s: FsScanState,
+    path: str
+) -> FsObs needs { std.sys.Fs } {
+    match fs_obs_idx(s, path) {
+        .Some(i) => return fs_obs_clone(s.obs[i])
+        .None => {}
+    }
+    // remove-before-stat race hook: actually delete a file just before its stat.
+    if fs_has(w.remove_before_stat.view_of(), path) {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+    if fs_is_unavailable(w, path) {
+        s.unread.push(path.clone())
+        let uo = FsObs {
+            path: path.clone(), kind: "unread", len: 0u64, mtime_ns: 0i64, inode: 0u64,
+            content: .None, racy: false, target: .None,
+        }
+        s.obs.push(fs_obs_clone(uo))
+        return uo
+    }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            let k = match st.kind {
+                .File => "file",
+                .Dir => "directory",
+                .Symlink => "link",
+                .Other => "unknown",
+            }
+            let obs = FsObs {
+                path: path.clone(), kind: k.clone(), len: st.len, mtime_ns: st.modified.ns,
+                inode: st.inode, content: .None, racy: false, target: .None,
+            }
+            s.obs.push(fs_obs_clone(obs))
+            fs_obs_clone(obs)
+        }
+        .Err(_) => {
+            let obs = FsObs {
+                path: path.clone(), kind: "gone", len: 0u64, mtime_ns: 0i64, inode: 0u64,
+                content: .None, racy: false, target: .None,
+            }
+            s.obs.push(fs_obs_clone(obs))
+            fs_obs_clone(obs)
+        }
+    }
+}
+
+fn fs_obs_clone(o: FsObs) -> FsObs {
+    FsObs {
+        path: o.path.clone(), kind: o.kind.clone(), len: o.len, mtime_ns: o.mtime_ns, inode: o.inode,
+        content: match o.content { .Some(c) => .Some(c.clone()), .None => .None },
+        racy: o.racy, target: match o.target { .Some(t) => .Some(t.clone()), .None => .None },
+    }
+}
+
+fn fs_scan_list(mut w: FileSnapshotWorld, mut s: FsScanState, dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    // remove-before-list race hook: remove a directory before listing another.
+    for i in 0..w.remove_before_list.len() {
+        if w.remove_before_list[i].0 == dir {
+            let victim = w.remove_before_list[i].1.clone()
+            let _ = (try std.sys.Fs.remove_tree(victim)).ok()
+        }
+    }
+    if fs_has(w.unavailable.view_of(), dir) || fs_has(w.list_unavailable.view_of(), dir) {
+        s.unread.push(dir.clone())
+        return .None
+    }
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            let names: Vec<str> = []
+            for i in 0..entries.len() {
+                let nm = entries[i].name.clone()
+                if nm == "node_modules" || nm == ".git" { continue }
+                names.push(nm)
+            }
+            names.sort()
+            .Some(names)
+        }
+        .Err(_) => {
+            s.unread.push(dir.clone())
+            .None
+        }
+    }
+}
+
+fn r_clone_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+fn fs_scan_needs_read(w: FileSnapshotWorld, path: str, mode: str, reread: [str]) -> bool {
+    if mode == "verify" { return true }
+    if fs_has(reread, path) { return true }
+    match fs_map_get(fs_entries_to_map(w), path) {
+        .None => return true,
+        .Some(prev) => {
+            if prev.kind != "file" || prev.content.is_none() { return true }
+            // Racy file: the stamp may hold across a quick rewrite, read again.
+            if prev.racy { return true }
+            false
+        }
+    }
+}
+
+fn fs_scan_want_file(
+    mut w: FileSnapshotWorld,
+    mut s: FsScanState,
+    path: str,
+    mode: str,
+    reread: [str]
+) -> () needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let oi = match fs_obs_idx(s, path) { .Some(i) => i, .None => return }
+    if s.obs[oi].kind != "file" { return }
+    let o = fs_obs_clone(s.obs[oi])
+    let prev = fs_map_get(fs_entries_to_map(w), path)
+    // Determine if stat matches previous stored stamp and doesn't need read.
+    let stamp_same = match prev {
+        .Some(p) => p.kind == "file" && p.len == o.len && p.mtime_ns == o.mtime_ns && p.inode == o.inode && p.content.is_some(),
+        .None => false
+    }
+    let read_needed = fs_scan_needs_read(w, path, mode, reread) || !stamp_same
+    if !read_needed {
+        // Keep previous content but update racy flag (stays false for old stamps).
+        s.obs[oi].content = prev_content_of(prev)
+        s.obs[oi].racy = false
+        return
+    }
+    if fs_is_unavailable(w, path) || fs_has(w.read_unknown.view_of(), path) {
+        s.unread.push(path.clone())
+        // Keep previous entry (if any); never take unread for absence.
+        match prev {
+            .Some(p) => {
+                if p.content.is_none() { return }
+                // Preserve previous state by leaving no update.
+            }
+            .None => {}
+        }
+        // Mark obs unread so no entry update is produced.
+        let idx = match fs_obs_idx(s, path) { .Some(i) => i, .None => return }
+        s.obs[idx].kind = "unread"
+        return
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let idx = match fs_obs_idx(s, path) { .Some(i) => i, .None => return }
+            s.obs[idx].kind = "unread"
+            s.unread.push(path.clone())
+            return
+        }
+    }
+    w.opens += 1u64
+    let h = fs_hash_bytes(bytes.view_of())
+    let now = fs_now_ns()
+    let racy = now >= o.mtime_ns && now - o.mtime_ns <= FS_RACY_NS
+    let idx = match fs_obs_idx(s, path) { .Some(i) => i, .None => return }
+    s.obs[idx].content = .Some(h)
+    s.obs[idx].racy = racy
+}
+
+fn prev_content_of(p: Option<FsEntry>) -> Option<str> {
+    match p {
+        .Some(e) => e.content,
+        .None => .None
+    }
+}
+
+fn fs_entry_from_obs(o: FsObs, listed_names: Option<Vec<str>>) -> FsEntry {
+    FsEntry {
+        kind: o.kind.clone(), len: o.len, mtime_ns: o.mtime_ns, inode: o.inode,
+        content: match o.content { .Some(c) => .Some(c.clone()), .None => .None },
+        racy: o.racy,
+        target: match o.target { .Some(t) => .Some(t.clone()), .None => .None },
+        identity: if o.kind == "directory" { "${o.inode}" } else { "" },
+        names: match listed_names {
+            .Some(v) => {
+                let out: Vec<str> = []
+                for i in 0..v.len() { out.push(v[i].clone()) }
+                .Some(out)
+            }
+            .None => .None
+        },
+    }
+}
+
+/// Skips the contents of `dirs`: each stays its parent's entry with unknown names, and
+/// nothing beneath it is kept unless a directory target covers it. Returns whether a
+/// previously skipped directory was unskipped (so trees rescan).
+pub fn FileSnapshotWorld.skip(mut w: FileSnapshotWorld, dirs: [str]) -> bool {
+    let returned = false
+    for i in 0..w.skipped.len() {
+        if !fs_has(dirs, w.skipped[i]) { returned = true }
+    }
+    let added: Vec<str> = []
+    for i in 0..dirs.len() {
+        if !fs_has(w.skipped.view_of(), dirs[i]) { added.push(dirs[i].clone()) }
+    }
+    w.skipped.clear()
+    for i in 0..dirs.len() { w.skipped.push(dirs[i].clone()) }
+    // Remove entries and layout names beneath each newly skipped dir (the dir stays its parent's entry).
+    let m = fs_entries_to_map(w)
+    let kept: Vec<(str, FsEntry)> = []
+    for i in 0..m.keys.len() {
+        let p = m.keys[i].clone()
+        let e = fs_clone_entry(m.values[i])
+        let drop_it = false
+        for di in 0..added.len() {
+            let d = added[di]
+            if p != d && fs_under(p, d) {
+                // A directory target at/beneath keeps its own entries.
+                let dir_covers = false
+                for ti in 0..w.targets.len() {
+                    if w.targets[ti].target.kind == "directory" && w.targets[ti].target.path == d { dir_covers = true }
+                }
+                if !dir_covers { drop_it = true }
+            }
+        }
+        if drop_it { continue }
+        let ne = e
+        for di in 0..added.len() {
+            if p == added[di] || (w.targets.len() == 0u64 && false) {
+                if ne.kind == "directory" { ne.names = .None }
+            }
+        }
+        kept.push((p, ne))
+    }
+    w.entries = kept
+    let new_names: Vec<(str, Option<Vec<str>>)> = []
+    for i in 0..w.layout.names.len() {
+        let p = w.layout.names[i].0.clone()
+        let drop_name = false
+        for di in 0..added.len() {
+            let d = added[di]
+            if p != d && fs_under(p, d) {
+                let dir_target = false
+                for ti in 0..w.targets.len() {
+                    if w.targets[ti].target.kind == "directory" && w.targets[ti].target.path == d { dir_target = true }
+                }
+                if !dir_target { drop_name = true }
+            }
+        }
+        if drop_name { continue }
+        if fs_has(added.view_of(), p) {
+            new_names.push((p.clone(), Option.None))
+            // Ensure the directory entry exists with names None.
+            match FileSnapshotWorld.entry_index(w, p) {
+                .Some(ei) => { w.entries[ei].1.names = Option.None }
+                .None => {}
+            }
+        } else {
+            new_names.push((p.clone(), r_clone_opt_names(w.layout.names[i].1)))
+        }
+    }
+    w.layout = FsLayoutView { id: w.next_layout_id, names: new_names, links: r_clone_links(w.layout.links) }
+    w.next_layout_id += 1u64
+    returned
+}
+
+fn r_clone_links(xs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..xs.len() { out.push((xs[i].0.clone(), xs[i].1.clone())) }
+    out
+}
+
+fn fs_clone_target(t: FsScanTarget) -> FsScanTarget {
+    FsScanTarget { kind: t.kind.clone(), path: t.path.clone() }
+}
+
+fn fs_push_existing_removals(mut w: FileSnapshotWorld, mut s: FsScanState, dir: str) -> () {
+    let cur = fs_entries_to_map(w)
+    for i in 0..cur.keys.len() {
+        let p = cur.keys[i].clone()
+        if fs_under(p, dir) {
+            s.updates.push((p, .None))
+        }
+    }
+}
+
+pub fn FileSnapshotWorld.scan(
+    mut w: FileSnapshotWorld,
+    targets: [FsScanTarget],
+    mode: str,
+    reread: [str]
+) -> FsScanData needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let s = FsScanState {
+        updates: [], obs: [], listed_dirs: [], unread: [], answered: [], visited_dirs: [],
+    }
+    // Effective target ordering: deeper directory targets first (child listings finish before parents),
+    // then trees, preserving order among equals.
+    let ordered: Vec<FsScanTarget> = []
+    for pass in 0..3u64 {
+        for i in 0..targets.len() {
+            let t = targets[i]
+            if pass == 0u64 && t.kind == "directory" { ordered.push(FsScanTarget { kind: t.kind.clone(), path: t.path.clone() }) }
+            if pass == 1u64 && t.kind == "tree" { ordered.push(FsScanTarget { kind: t.kind.clone(), path: t.path.clone() }) }
+        }
+    }
+    // Sort directory targets by descending path length for nested-before-parent.
+    let dirs: Vec<FsScanTarget> = []
+    let trees: Vec<FsScanTarget> = []
+    for i in 0..targets.len() {
+        if targets[i].kind == "directory" { dirs.push(FsScanTarget { kind: targets[i].kind.clone(), path: targets[i].path.clone() }) }
+        else { trees.push(FsScanTarget { kind: targets[i].kind.clone(), path: targets[i].path.clone() }) }
+    }
+    // insertion sort dirs by desc path len
+    for i in 1..dirs.len() {
+        let cur = fs_clone_target(dirs[i])
+        let j = i
+        while j > 0u64 && dirs[j - 1u64].path.len() < cur.path.len() {
+            dirs[j] = fs_clone_target(dirs[j - 1u64])
+            j -= 1u64
+        }
+        dirs[j] = cur
+    }
+    let eff: Vec<FsScanTarget> = []
+    for i in 0..dirs.len() { eff.push(FsScanTarget { kind: dirs[i].kind.clone(), path: dirs[i].path.clone() }) }
+    for i in 0..trees.len() { eff.push(FsScanTarget { kind: trees[i].kind.clone(), path: trees[i].path.clone() }) }
+
+    for ti in 0..eff.len() {
+        let t = eff[ti]
+        if t.kind == "directory" {
+            let names_opt = fs_scan_list(mut w, mut s, t.path.clone())
+            // own entry answered (exists or gone)
+            let obs = fs_scan_stat(mut w, mut s, t.path.clone())
+            if obs.kind == "directory" || obs.kind == "unread" {
+                s.answered.push(t.path.clone())
+                if obs.kind == "directory" {
+                    match names_opt {
+                        .Some(names) => {
+                            // stat each direct entry (excluding .git/node_modules already)
+                            let child_names: Vec<str> = []
+                            let tpath = t.path.clone()
+                            for ni in 0..names.len() {
+                                let p = fs_join_path(tpath, names[ni])
+                                let e = fs_scan_stat(mut w, mut s, p.clone())
+                                if e.kind != "gone" { child_names.push(names[ni].clone()) }
+                            }
+                            s.listed_dirs.push((t.path.clone(), child_names))
+                            // record listing
+                            s.obs.push(FsObs {
+                                path: t.path.clone(), kind: "dir_listed", len: obs.len, mtime_ns: obs.mtime_ns,
+                                inode: obs.inode, content: .None, racy: false, target: .None,
+                            })
+                        }
+                        .None => {
+                            // listed names unknown; ensure directory entry with names None
+                            s.obs.push(FsObs {
+                                path: t.path.clone(), kind: "dir_unlisted", len: obs.len, mtime_ns: obs.mtime_ns,
+                                inode: obs.inode, content: .None, racy: false, target: .None,
+                            })
+                        }
+                    }
+                }
+            } else {
+                // own entry missing or unread
+                if obs.kind == "gone" {
+                    s.answered.push(t.path.clone())
+                    fs_push_existing_removals(mut w, mut s, t.path.clone())
+                }
+            }
+        } else {
+            // tree: recursive scan
+            fs_scan_tree(mut w, mut s, t.path.clone())
+            s.answered.push(t.path.clone())
+        }
+    }
+    // Wanted files may live outside any target; stat them directly.
+    let want_paths: Vec<str> = []
+    for i in 0..w.wanted.len() { want_paths.push(w.wanted[i].0.clone()) }
+    for i in 0..want_paths.len() {
+        let path = want_paths[i]
+        if fs_obs_idx(s, path).is_none() {
+            let _obs = fs_scan_stat(mut w, mut s, path.clone())
+        }
+    }
+    // Read wanted files / links.
+    for i in 0..want_paths.len() {
+        let path = want_paths[i]
+        let oi = match fs_obs_idx(s, path) { .Some(i) => i, .None => continue }
+        let k = s.obs[oi].kind.clone()
+        if k == "file" {
+            fs_scan_want_file(mut w, mut s, path.clone(), mode, reread)
+        } else if k == "link" {
+            // Read link target.
+            match try std.sys.Fs.read_link(path) {
+                .Ok(tgt) => {
+                    let idx = match fs_obs_idx(s, path) { .Some(j) => j, .None => continue }
+                    s.obs[idx].target = .Some(tgt)
+                }
+                .Err(_) => {
+                    let idx = match fs_obs_idx(s, path) { .Some(j) => j, .None => continue }
+                    s.obs[idx].kind = "unread"
+                    s.unread.push(path.clone())
+                }
+            }
+        }
+    }
+    // Build updates from observations, with stale-entry removals under listed dirs.
+    // Helper lookup listed names for directory path.
+    let dir_names_of = r_clone_pairs(s.listed_dirs)
+    // First add explicit removals for entries under listed directories not in current names.
+    let current_entries = fs_entries_to_map(w)
+    for i in 0..current_entries.keys.len() {
+        let p = current_entries.keys[i].clone()
+        let parent = fs_parent(p)
+        match dir_names_of.get(parent) {
+            .Some(names) => {
+                if !fs_has(names.view_of(), fs_base(p)) {
+                    // Entry gone at parent's listing.
+                    s.updates.push((p.clone(), .None))
+                    // Also drop descendants of a gone directory and remove existing entries.
+                    if current_entries.values[i].kind == "directory" {
+                        fs_drop_updates_under(mut s, p.clone())
+                        fs_push_existing_removals(mut w, mut s, p.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // Build updates for each observation.
+    for oi in 0..s.obs.len() {
+        let o = fs_obs_clone(s.obs[oi])
+        if o.kind == "unread" || o.kind == "gone" {
+            if o.kind == "gone" {
+                // Only explicit wanted missing path gets a gone state; listed missing files use removal above.
+                if fs_has_key_in_wanted(w, o.path) {
+                    // No entry -> absent inferred by parent names / answered gone; for wanted outside target
+                    // mark update None and record answered? state via scanned_over absent true if target answered.
+                    // For wanted path never existing under tree: parent names lacks it -> absent -> gone.
+                    s.updates.push((o.path.clone(), .None))
+                }
+            }
+            continue
+        }
+        if o.kind == "file" {
+            // Non-wanted files get entry with content None; wanted get content from obs.
+            let e = fs_entry_from_obs(o, .None)
+            s.updates.push((o.path.clone(), .Some(e)))
+        } else if o.kind == "link" {
+            let e = fs_entry_from_obs(o, .None)
+            s.updates.push((o.path.clone(), .Some(e)))
+        } else if o.kind == "directory" || o.kind == "dir_listed" || o.kind == "dir_unlisted" {
+            let names: Option<Vec<str>> = if o.kind == "dir_listed" { dir_names_of.get(o.path) } else { Option.None }
+            let eo = FsObs {
+                path: o.path.clone(), kind: "directory", len: o.len, mtime_ns: o.mtime_ns, inode: o.inode,
+                content: .None, racy: false, target: .None,
+            }
+            let e = fs_entry_from_obs(eo, names)
+            s.updates.push((o.path.clone(), .Some(e)))
+        }
+    }
+    // Remove stale entries under directories whose listing no longer contains them, recursively.
+    // Parent listing absent directory overrides child target visits within this scan.
+    for i in 0..s.listed_dirs.len() {
+        let dir = s.listed_dirs[i].0.clone()
+        let names = r_clone_vec(s.listed_dirs[i].1.view_of())
+        let cur = fs_entries_to_map(w)
+        for j in 0..cur.keys.len() {
+            let p = cur.keys[j].clone()
+            if fs_parent(p) == dir && !fs_has(names.view_of(), fs_base(p)) {
+                s.updates.push((p.clone(), .None))
+                fs_drop_updates_under(mut s, p.clone())
+                fs_push_existing_removals(mut w, mut s, p.clone())
+            }
+        }
+        // Drop updates for observed entries directly beneath dir not in names.
+        // (A gone file removed between listing and stat is omitted.)
+    }
+    // Drop updates under any directory update whose names are Some and omit a child dir path that was observed.
+    for ui in 0..s.updates.len() {
+        let (upath, ueopt) = r_clone_update(s.updates[ui])
+        match ueopt {
+            .Some(ue) => {
+                if ue.kind == "directory" {
+                    match ue.names {
+                        .Some(names) => {
+                            // For each update path under upath deeper than one level, its first child must be in names
+                            // only when that child was previously known / observed; otherwise drop.
+                            let drop_paths: Vec<str> = []
+                            let upath_copy = upath.clone()
+                            for uj in 0..s.updates.len() {
+                                let p2 = s.updates[uj].0.clone()
+                                if p2 != upath && fs_under(p2, upath) {
+                                    let child = fs_first_child(upath_copy, p2)
+                                    if !fs_has(names.view_of(), fs_base(child)) {
+                                        drop_paths.push(p2)
+                                    }
+                                }
+                            }
+                            for di in 0..drop_paths.len() {
+                                // Replace child dir update with None (gone) if it was a child dir
+                                for uj in 0..s.updates.len() {
+                                    if s.updates[uj].0 == drop_paths[di] {
+                                        let (pp, _) = r_clone_update(s.updates[uj])
+                                        s.updates[uj] = (pp, .None)
+                                    }
+                                }
+                                let child_p = drop_paths[di].clone()
+                                fs_push_existing_removals(mut w, mut s, child_p)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    // Ensure all previously known entries beneath a directory that disappeared get removals.
+    // Coalesce multiple updates for the same path, keeping the last observation.
+    let final_updates: Vec<(str, Option<FsEntry>)> = []
+    for i in 0..s.updates.len() {
+        let upath = s.updates[i].0.clone()
+        let (_, ue) = r_clone_update(s.updates[i])
+        let found_pos: u64 = u64.MAX
+        for j in 0..final_updates.len() {
+            if final_updates[j].0 == upath {
+                found_pos = j
+                break
+            }
+        }
+        if found_pos == u64.MAX {
+            final_updates.push((upath, ue))
+        } else {
+            final_updates[found_pos] = (upath, ue)
+        }
+    }
+    // Extract targets list.
+    let ts: Vec<FsScanTarget> = []
+    for i in 0..targets.len() { ts.push(FsScanTarget { kind: targets[i].kind.clone(), path: targets[i].path.clone() }) }
+    FsScanData { updates: final_updates, unread: s.unread, targets: ts, answered: s.answered }
+}
+
+fn fs_has_key_in_wanted(w: FileSnapshotWorld, path: str) -> bool {
+    for i in 0..w.wanted.len() {
+        if w.wanted[i].0 == path { return true }
+    }
+    false
+}
+
+fn r_clone_pairs(xs: Vec<(str, Vec<str>)>) -> FsDirNames {
+    let dirs: Vec<(str, Vec<str>)> = []
+    for i in 0..xs.len() {
+        dirs.push((xs[i].0.clone(), r_clone_vec(xs[i].1.view_of())))
+    }
+    FsDirNames { dirs }
+}
+
+struct FsDirNames {
+    dirs: Vec<(str, Vec<str>)>,
+}
+
+fn FsDirNames.get(d: FsDirNames, dir: str) -> Option<Vec<str>> {
+    let res: Option<Vec<str>> = .None
+    for i in 0..d.dirs.len() {
+        if d.dirs[i].0 == dir { res = .Some(r_clone_vec(d.dirs[i].1.view_of())) }
+    }
+    res
+}
+
+fn r_clone_update(u: (str, Option<FsEntry>)) -> (str, Option<FsEntry>) {
+    match u.1 {
+        .Some(e) => (u.0.clone(), .Some(fs_clone_entry(e))),
+        .None => (u.0.clone(), .None),
+    }
+}
+
+fn fs_first_child(parent: str, path: str) -> str {
+    let prefix = if parent.ends_with("/") { parent.clone() } else { "$parent/".clone() }
+    if !path.starts_with(prefix) { return path.clone() }
+    let rest = "${path[prefix.len()..path.len()]}"
+    let slash = rest.find("/") catch { NotFound => return path.clone() }
+    "${prefix}${rest[0..slash]}"
+}
+
+fn fs_drop_updates_under(mut s: FsScanState, dir: str) -> () {
+    let kept: Vec<(str, Option<FsEntry>)> = []
+    for i in 0..s.updates.len() {
+        if !fs_under(s.updates[i].0, dir) {
+            kept.push(r_clone_update(s.updates[i]))
+        }
+    }
+    s.updates = kept
+}
+
+fn fs_scan_tree(mut w: FileSnapshotWorld, mut s: FsScanState, dir: str) -> () needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let names_opt = fs_scan_list(mut w, mut s, dir.clone())
+    let obs = fs_scan_stat(mut w, mut s, dir.clone())
+    if obs.kind == "unread" { return }
+    if obs.kind == "gone" {
+        fs_push_existing_removals(mut w, mut s, dir.clone())
+        return
+    }
+    if obs.kind != "directory" { return }
+    if fs_has(s.visited_dirs.view_of(), dir) { return }
+    s.visited_dirs.push(dir.clone())
+    // Apply remove_before_list effects happened before list above.
+    match names_opt {
+        .Some(names) => {
+            // stat each child; recurse dirs.
+            let child_names: Vec<str> = []
+            let dir_join = dir.clone()
+            for i in 0..names.len() {
+                let p = fs_join_path(dir_join, names[i])
+                let co = fs_scan_stat(mut w, mut s, p.clone())
+                if co.kind == "gone" {
+                    // gone between listing and stat: leave out of names
+                    continue
+                }
+                child_names.push(names[i].clone())
+                if co.kind == "directory" {
+                    if !fs_skips(w, p) {
+                        fs_scan_tree(mut w, mut s, p)
+                    }
+                }
+            }
+            s.listed_dirs.push((dir.clone(), child_names))
+            s.obs.push(FsObs {
+                path: dir.clone(), kind: "dir_listed", len: obs.len, mtime_ns: obs.mtime_ns,
+                inode: obs.inode, content: .None, racy: false, target: .None,
+            })
+        }
+        .None => {
+            s.obs.push(FsObs {
+                path: dir.clone(), kind: "dir_unlisted", len: obs.len, mtime_ns: obs.mtime_ns,
+                inode: obs.inode, content: .None, racy: false, target: .None,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Commit
+// ============================================================================
+
+fn fs_changed_entry(old: Option<FsEntry>, next: Option<FsEntry>) -> bool {
+    match (old, next) {
+        (.None, .None) => false,
+        (.None, .Some(_)) => true,
+        (.Some(_), .None) => true,
+        (.Some(o), .Some(n)) => {
+            if o.kind != n.kind { return true }
+            if o.kind == "directory" {
+                if o.identity != n.identity { return true }
+                match (o.names, n.names) {
+                    (.None, .Some(_)) => return true,
+                    (.Some(_), .None) => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn FileSnapshotWorld.commit(mut w: FileSnapshotWorld, scan: FsScanData) -> FsCommitResult {
+    // Before states of wanted paths.
+    let wanted_paths: Vec<str> = []
+    for i in 0..w.wanted.len() { wanted_paths.push(w.wanted[i].0.clone()) }
+    let before_states: Vec<Option<FsStateView>> = []
+    for i in 0..wanted_paths.len() { before_states.push(FileSnapshotWorld.state(w, wanted_paths[i].clone())) }
+
+    // Apply updates for covered paths.
+    let entries_changed: Vec<str> = []
+    let layout_touched = false
+    let changed_paths: Vec<str> = []
+    for ui in 0..scan.updates.len() {
+        let (path, up) = r_clone_update(scan.updates[ui])
+        if !fs_covered(w, path) { continue }
+        let old = FileSnapshotWorld.entry_get(w, path)
+        // Settle file content against current wanted status.
+        let next: Option<FsEntry> = match up {
+            .None => .None,
+            .Some(e) => {
+                if e.kind == "file" && e.content.is_some() && !fs_has_key_in_wanted(w, path) {
+                    let ne = e
+                    ne.content = .None
+                    ne.racy = false
+                    .Some(ne)
+                } else if e.kind == "directory" && e.names.is_some() && !fs_lists(w, path) {
+                    let ne = e
+                    ne.names = .None
+                    .Some(ne)
+                } else {
+                    .Some(e)
+                }
+            }
+        }
+        // Mutate entries map (set or delete).
+        let m = fs_entries_to_map(w)
+        fs_map_set(mut m, path.clone(), next)
+        w.entries = fs_map_clone_to_vec(m)
+        // Track entry changes when scanned over before.
+        if fs_changed_entry(old, match next { .Some(e) => .Some(fs_clone_entry(e)), .None => .None }) && fs_scanned_over(w, path) {
+            entries_changed.push(path.clone())
+        }
+        changed_paths.push(path.clone())
+        // Track layout updates: names for directories changed; links target changed.
+        let old_names: Option<Vec<str>> = match old {
+            .Some(o) => if o.kind == "directory" { o.names } else { .None },
+            .None => .None
+        }
+        let old_is_dir = match old { .Some(o) => o.kind == "directory", .None => false }
+        let next_is_dir = match next { .Some(e) => e.kind == "directory", .None => false }
+        let next_names: Option<Vec<str>> = match next {
+            .Some(e) => if e.kind == "directory" { e.names } else { .None },
+            .None => .None
+        }
+        if old_is_dir != next_is_dir || (old_is_dir && next_is_dir && !fs_names_equal(old_names, next_names)) || layout_touched {
+            // update layout names entry
+            let found = false
+            for li in 0..w.layout.names.len() {
+                if w.layout.names[li].0 == path {
+                    found = true
+                    if next_is_dir {
+                        w.layout.names[li].1 = r_clone_opt_names(next_names)
+                    } else {
+                        fs_vec_remove_at(mut w.layout.names, li)
+                    }
+                    break
+                }
+            }
+            if !found && next_is_dir {
+                w.layout.names.push((path.clone(), r_clone_opt_names(next_names)))
+            }
+            // bump layout id
+            w.layout.id = w.next_layout_id
+            w.next_layout_id += 1u64
+        }
+        let old_target: Option<str> = match old {
+            .Some(o) => match o.target { .Some(t) => if o.kind == "link" { .Some(t.clone()) } else { .None }, .None => .None },
+            .None => .None
+        }
+        let next_target: Option<str> = match next {
+            .Some(e) => match e.target { .Some(t) => if e.kind == "link" { .Some(t.clone()) } else { .None }, .None => .None },
+            .None => .None
+        }
+        if old_target != next_target {
+            let found = false
+            for li in 0..w.layout.links.len() {
+                if w.layout.links[li].0 == path {
+                    found = true
+                    match next_target {
+                        .Some(t) => { w.layout.links[li].1 = t.clone() }
+                        .None => { fs_vec_remove_at(mut w.layout.links, li) }
+                    }
+                    break
+                }
+            }
+            if !found {
+                match next_target {
+                    .Some(t) => w.layout.links.push((path.clone(), t.clone())),
+                    .None => {}
+                }
+            }
+            w.layout.id = w.next_layout_id
+            w.next_layout_id += 1u64
+        }
+    }
+    // Mark targets scanned/answered.
+    for ti in 0..scan.targets.len() {
+        let t = scan.targets[ti]
+        let key = FileSnapshotWorld.target_key(t.kind.clone(), t.path.clone())
+        for hi in 0..w.targets.len() {
+            if FileSnapshotWorld.target_key(w.targets[hi].target.kind.clone(), w.targets[hi].target.path.clone()) == key {
+                w.targets[hi].scanned = true
+                let ans = false
+                for ai in 0..scan.answered.len() { if scan.answered[ai] == t.path { ans = true } }
+                w.targets[hi].answered = ans
+            }
+        }
+    }
+    // Content changes: wanted paths whose state changed.
+    let content: Vec<str> = []
+    for i in 0..wanted_paths.len() {
+        let after = FileSnapshotWorld.state(w, wanted_paths[i].clone())
+        if !fs_same_state(before_states[i], after) {
+            content.push(wanted_paths[i].clone())
+        }
+    }
+    entries_changed.sort()
+    let ec_dedup: Vec<str> = []
+    for i in 0..entries_changed.len() {
+        if i == 0u64 || entries_changed[i] != entries_changed[i - 1u64] {
+            ec_dedup.push(entries_changed[i].clone())
+        }
+    }
+    // Due: wanted files observed as file without content, not unread.
+    let due: Vec<str> = []
+    for ui in 0..scan.updates.len() {
+        let (path, up) = r_clone_update(scan.updates[ui])
+        match up {
+            .Some(e) => {
+                if e.kind == "file" && e.content.is_none() && !fs_has(scan.unread.view_of(), path) && fs_has_key_in_wanted(w, path) {
+                    match FileSnapshotWorld.entry_get(w, path) {
+                        .Some(cur) => if cur.kind == "file" && cur.content.is_none() { due.push(path.clone()) }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    FsCommitResult { changes: FsChangeSet { content, entries: ec_dedup }, due }
+}
+
+fn r_clone_opt_names(n: Option<Vec<str>>) -> Option<Vec<str>> {
+    match n {
+        .Some(v) => .Some(r_clone_vec(v.view_of())),
+        .None => .None
+    }
+}
+
+fn fs_names_equal(a: Option<Vec<str>>, b: Option<Vec<str>>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+fn fs_same_state(a: Option<FsStateView>, b: Option<FsStateView>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.kind == y.kind && x.hash == y.hash && x.target == y.target,
+        _ => false
+    }
+}
+
+/// Convenience: scan all held targets then commit.
+pub fn FileSnapshotWorld.scan_and_commit(mut w: FileSnapshotWorld, mode: str) -> FsChangeSet needs { std.sys.Fs, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let ts = FileSnapshotWorld.targets(w)
+    let scan = FileSnapshotWorld.scan(mut w, ts.view_of(), mode, [])
+    let res = FileSnapshotWorld.commit(mut w, scan)
+    FsChangeSet {
+        content: r_clone_vec(res.changes.content.view_of()),
+        entries: r_clone_vec(res.changes.entries.view_of()),
+    }
+}
