@@ -61,6 +61,10 @@ uint32_t bp_roam_net_geteuid(void) {
     return (uint32_t)geteuid();
 }
 
+uint32_t bp_roam_net_getegid(void) {
+    return (uint32_t)getegid();
+}
+
 int64_t bp_roam_net_wall_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
@@ -610,6 +614,28 @@ int32_t bp_roam_net_file_mode(const uint8_t *path, uint64_t path_len, uint32_t *
     if (rc < 0) return rc;
     struct stat st;
     if (lstat(cpath, &st) != 0) return -errno;
+    *out_mode = (uint32_t)(st.st_mode & 07777u);
+    return 0;
+}
+
+int32_t bp_roam_net_stat_meta(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint32_t *out_uid,
+    uint32_t *out_gid,
+    uint32_t *out_mode
+) {
+    if (out_uid) *out_uid = 0u;
+    if (out_gid) *out_gid = 0u;
+    if (out_mode) *out_mode = 0u;
+    if (!out_uid || !out_gid || !out_mode) return -EINVAL;
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    struct stat st;
+    if (stat(cpath, &st) != 0) return -errno;
+    *out_uid = (uint32_t)st.st_uid;
+    *out_gid = (uint32_t)st.st_gid;
     *out_mode = (uint32_t)(st.st_mode & 07777u);
     return 0;
 }
