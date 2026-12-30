@@ -9,6 +9,17 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
 - Full 29-package sweep: `./scripts/ci.sh --all --parity`.
 - Encode behavioral contracts, regressions, and architecture invariants as Blood tests first (see `marrow-testing`), not prose or Python regexes.
 
+## Continuous Subagents & Single Integrator Workflow
+
+- **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` (especially for `gemini-helium`, so workers get full T3 worktree/runtime access without sandbox cancellations).
+- **Continuous rolling pool (no wave barriers):** Keep **~8–10 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). When any builder finishes, immediately dispatch an auditor and backfill the freed slot rather than waiting on sibling tasks.
+- **Single integrator:** Only the coordinator merges/cherry-picks audited commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and updates parity tracking. Workers commit locally on their worktree branch and never push.
+- **Model rotation across the pool:** Distribute concurrent work across:
+  - `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`)
+  - `opencode` / `opencode-go/deepseek-v4.1-flash` (`options: { variant: "high" }`)
+  - `codex` / `gpt-6.3-astra` (`options: { reasoningEffort: "high" }`)
+  - `codex` / `gpt-6.2-sol` (`options: { reasoningEffort: "high" }`)
+
 ## Repo-local skills (read on demand)
 
 - [.agents/skills/marrow-architecture/SKILL.md](.agents/skills/marrow-architecture/SKILL.md) — 29-package boundaries, capability rules, Option B Vulkan/WPE seams, and upstream parity contracts.
