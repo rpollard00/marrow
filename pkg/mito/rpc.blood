@@ -618,6 +618,43 @@ priv fn is_registered_rpc_extension_command(cmds: Vec<ExtensionCommand>, raw_mes
     false
 }
 
+/// Encodes an `entry_appended` JSONL event for a custom extension entry whose `data` is raw JSON.
+pub fn encode_entry_appended_custom_raw(custom_type: str, data_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "entry_appended")
+        w.field_object("entry") { mut w =>
+            w.field_str("type", "custom")
+            w.field_str("customType", custom_type)
+            let t = data_json.trim()
+            let raw = if t.is_empty() { "null" } else { t }
+            if (try w.field_raw("data", raw)).is_err() {
+                let _ = (try w.field_raw("data", "null")).ok()
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Appends extension custom entries to `store` and returns their `entry_appended` JSONL lines.
+pub fn append_and_encode_custom_entries(
+    mut store: marrow.mito_core.SessionStore,
+    entries: Vec<marrow.mito_extensions.ExtCustomEntry>,
+    timestamp: str,
+) -> Vec<str>
+    needs { std.sys.Fs }
+{
+    let lines: Vec<str> = []
+    for ce in entries {
+        let _ = (try store.append(timestamp, .Custom {
+            custom_type: ce.custom_type.clone(),
+            data_json: ce.data_json.clone(),
+        })).ok()
+        lines.push(encode_entry_appended_custom_raw(ce.custom_type, ce.data_json))
+    }
+    lines
+}
+
 priv fn encode_entry_appended_custom(custom_type: str, data: str) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -629,6 +666,31 @@ priv fn encode_entry_appended_custom(custom_type: str, data: str) -> str {
         }
     }
     w.finish()
+}
+
+/// Wait service gating RPC stdin reads so idle asynchronous `ctx.shutdown()` requests can wake
+/// `run_rpc_stdio_async` without waiting for another stdin command.
+/// Production uses `LiveRpcStdinReady` (`std.sys.Poll` on fd 0 with bounded timeout).
+pub shareable service RpcStdinReady default LiveRpcStdinReady {
+    fn wait_ready(timeout_ns: u64) -> bool
+}
+
+/// Real OS `std.sys.Poll` readiness check on stdin (fd 0).
+pub layer LiveRpcStdinReady: RpcStdinReady needs { std.sys.Poll } {
+    fn wait_ready(timeout_ns: u64) -> bool {
+        let .Ok(poller) = try std.sys.Poll.open() else {
+            return true
+        }
+        let p = poller
+        if (try std.sys.Poll.register(mut p, 0i32, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_err() {
+            let _ = (try std.sys.Poll.close(mut p)).ok()
+            return true
+        }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let ready = ((try std.sys.Poll.wait(mut p, mut evs, .Some(timeout_ns))).ok() ?? 0u64) > 0u64
+        let _ = (try std.sys.Poll.close(mut p)).ok()
+        ready
+    }
 }
 
 /// Emits `session_start` exactly once for `reason` (`"startup"`, `"new"`, `"resume"`, `"fork"`).
@@ -2665,11 +2727,24 @@ priv fn handle_rpc_async_line(
         // N05: Execute registered Bun extension slash commands locally without hitting HTTP!
         if try_exec_rpc_extension_command(raw_message, ext_host, cwd) is .Some(ext_res) {
             return match ext_res {
-                .Ok(res) => match res.error {
-                    .Some(err_msg) if !err_msg.is_empty() => {
-                        write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, err_msg)])
+                .Ok(res) => {
+                    if !res.custom_entries.is_empty() {
+                        let ce_lines = sess_box.with_mutex { mut s =>
+                            append_and_encode_custom_entries(mut s.engine.store, res.custom_entries, ts)
+                        }
+                        if !ce_lines.is_empty() {
+                            if !write_jsonl_lines_locked(stdout_lock, ce_lines) {
+                                return false
+                            }
+                        }
                     }
-                    _ => write_jsonl_lines_locked(stdout_lock, [encode_rpc_ok_disposition(req_id_raw, cmd, "handled")])
+                    // Write the command response BEFORE any pending ctx.shutdown() is processed.
+                    match res.error {
+                        .Some(err_msg) if !err_msg.is_empty() => {
+                            write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, err_msg)])
+                        }
+                        _ => write_jsonl_lines_locked(stdout_lock, [encode_rpc_ok_disposition(req_id_raw, cmd, "handled")])
+                    }
                 }
                 .Err(err_msg) => write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, err_msg)])
             }
@@ -2804,7 +2879,8 @@ pub fn run_rpc_stdio_async(
         marrow.sys.OpenSslTlsFfi,
         marrow.mito_tools.ToolExecutor,
         ExtendedToolDispatch,
-        DurableSink
+        DurableSink,
+        RpcStdinReady
     }
 {
     let sess_box = std.sync.Shared.new_mutex(move init_sess)
@@ -2847,6 +2923,21 @@ pub fn run_rpc_stdio_async(
     }
     if !startup_lines.is_empty() {
         let _ = write_jsonl_lines_locked(stdout_lock, startup_lines)
+    }
+    let start_opts = marrow.mito_extensions.ExtCallOptions {
+        cwd: cwd.clone(),
+        has_ui: false,
+        mode: "rpc",
+    }
+    if ext_host_emit_event(ext_host, "session_start", "{\"type\":\"session_start\",\"reason\":\"startup\"}", start_opts) is .Some(start_res) {
+        if !start_res.custom_entries.is_empty() {
+            let ext_start_lines = sess_box.with_mutex { mut s =>
+                append_and_encode_custom_entries(mut s.engine.store, start_res.custom_entries, startup_ts)
+            }
+            if !ext_start_lines.is_empty() {
+                let _ = write_jsonl_lines_locked(stdout_lock, ext_start_lines)
+            }
+        }
     }
 
     let job_ch = std.sync.Channel.new<RpcPromptJob>(16u64)
@@ -3108,8 +3199,22 @@ pub fn run_rpc_stdio_async(
         let read_chunk = std.bytes.Bytes.with_capacity(4096u64)
         let pending = std.bytes.Bytes.with_capacity(4096u64)
         let keep_reading = true
+        let shutdown_by_ext = false
 
         while keep_reading {
+            // Check stdin readiness before idle shutdown so a command that arrives before the
+            // idle shutdown check runs is always processed and responded to first.
+            let ready = RpcStdinReady.wait_ready(20_000_000u64)
+            if !ready {
+                if !(streaming_flag.with { a => a.load(.SeqCst) })
+                    && ext_host_poll_shutdown_requested(ext_host)
+                {
+                    shutdown_by_ext = true
+                    keep_reading = false
+                    break
+                }
+                continue
+            }
             read_chunk.clear()
             let got_res = try std.sys.Stdio.read_in(mut read_chunk)
             let .Ok(n) = got_res else { break }
@@ -3181,6 +3286,14 @@ pub fn run_rpc_stdio_async(
         std.sync.Sink.close(bash_sink)
         std.sync.Sink.release(move bash_sink)
         std.tasks.Task.join_ok(move bash_worker)
+        if shutdown_by_ext || ext_host_is_shutdown_requested(ext_host) {
+            let shut_opts = marrow.mito_extensions.ExtCallOptions {
+                cwd: cwd.clone(),
+                has_ui: false,
+                mode: "rpc",
+            }
+            let _ = ext_host_emit_event(ext_host, "session_shutdown", "{\"reason\":\"quit\"}", shut_opts)
+        }
         0u8
     }
 
