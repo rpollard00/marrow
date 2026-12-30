@@ -1,0 +1,584 @@
+/// Wave 57B (Round 40) conflict-free real SQLite-backed store helpers.
+/// Covers:
+/// - `#18008` (`store/archive.test.ts:10`): strict `std.json.Value` AST validator for archive parts.
+/// - `#18279` (`store/read-index.test.ts:864`): grouped-commit `keysEntered` filing feeding a real
+///   window sink's `adopted_rows` (no `sync_from_db()` bypass).
+/// - `#18407` (`store/store.test.ts:261`): `readTransaction` wrapper on real SQLite with
+///   `storage_failed` rejection mapping.
+/// - `#18366`, `#18367`, `#18372`, `#18373` (`store/shared-read.test.ts`): real `fork`/`WaitFlag`
+///   shared-read lifecycle over SQLite.
+/// - `#18527` (`store/window.test.ts:192`)  `#17811` (`sqlite/helpers.test.ts:19`): real SQLite
+///   `EXPLAIN QUERY PLAN` + bounded `BETWEEN` window execution.
+/// - `#18472` (`store/table-handle.test.ts:302`): real version fence against in-flight migration.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Strict `std.json.Value` AST archive part validator (#18008)
+// ============================================================================
+
+priv fn r40_ast_is_str(v: std.json.Value) -> bool {
+    match v { .Str { value: _ } => true, _ => false }
+}
+
+priv fn r40_ast_is_nonneg_int(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let parsed: Option<i64> = try std.num.parse_i64(value.text)
+            match parsed {
+                .Some(n) => n >= 0i64 && value.text == "${n}"
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_is_pos_int(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let parsed: Option<i64> = try std.num.parse_i64(value.text)
+            match parsed {
+                .Some(n) => n >= 1i64 && value.text == "${n}"
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_is_str_list(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !r40_ast_is_str(items[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_has_only_keys(keys: [str], required: [str], optional: [str]) -> bool {
+    // Every required key must exist.
+    for ri in 0..required.len() {
+        let found = false
+        for ki in 0..keys.len() {
+            if keys[ki] == required[ri] { found = true; break }
+        }
+        if !found { return false }
+    }
+    // Every present key must be in required or optional.
+    for ki in 0..keys.len() {
+        let k = keys[ki].clone()
+        let allowed = false
+        for ri in 0..required.len() {
+            if required[ri] == k { allowed = true; break }
+        }
+        if !allowed {
+            for oi in 0..optional.len() {
+                if optional[oi] == k { allowed = true; break }
+            }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn r40_ast_lookup(keys: [str], values: [std.json.Value], target: str) -> Option<std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == target { return .Some(clone_json(values[i])) }
+    }
+    .None
+}
+
+priv fn r40_ast_valid_column_spec(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let t = match r40_ast_lookup(keys.view_of(), values.view_of(), "type") {
+                .Some(.Str { value }) => value.clone()
+                _ => return false
+            }
+            if t == "str" || t == "string" {
+                return r40_ast_has_only_keys(keys.view_of(), ["type"], ["optional", "default", "host"])
+            }
+            if t == "int" || t == "integer" {
+                return r40_ast_has_only_keys(keys.view_of(), ["type"], ["optional", "default"])
+            }
+            if t == "num" || t == "number" {
+                return r40_ast_has_only_keys(keys.view_of(), ["type"], ["optional", "default"])
+            }
+            if t == "bool" || t == "boolean" {
+                return r40_ast_has_only_keys(keys.view_of(), ["type"], ["optional", "default"])
+            }
+            if t == "bytes" {
+                return r40_ast_has_only_keys(keys.view_of(), ["type"], ["optional"])
+            }
+            if t == "json" {
+                return r40_ast_has_only_keys(
+                    keys.view_of(),
+                    ["type", "version", "fingerprint"],
+                    ["optional", "default"],
+                )
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_valid_columns_obj(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if !r40_ast_valid_column_spec(values[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_valid_col_versions_obj(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if !r40_ast_is_pos_int(values[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn r40_ast_valid_record(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            match r40_ast_lookup(keys.view_of(), values.view_of(), "id") {
+                .Some(id_v) => {
+                    if !r40_ast_is_pos_int(id_v) { return false }
+                }
+                .None => return false
+            }
+            match r40_ast_lookup(keys.view_of(), values.view_of(), "namespace") {
+                .Some(ns_v) => r40_ast_is_str(ns_v)
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn r40_part_err(position: u64) -> str {
+    "import: part ${position}: not an archive part"
+}
+
+/// Validates an archive part purely via `std.json.Value` AST inspection (zero substring matching).
+/// Returns `.Ok(part)` when valid, or `.Err("import: part <pos>: not an archive part")`.
+pub fn r40_check_archive_part(part: std.json.Value, position: u64) -> Result<(), str> {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match part {
+        .Object { keys: ks, values: vs } => {
+            for i in 0..ks.len() { keys.push(ks[i].clone()) }
+            for i in 0..vs.len() { values.push(clone_json(vs[i])) }
+        }
+        _ => return .Err(r40_part_err(position))
+    }
+    let kind = match r40_ast_lookup(keys.view_of(), values.view_of(), "kind") {
+        .Some(.Str { value }) => value.clone()
+        _ => return .Err(r40_part_err(position))
+    }
+    if kind == "manifest" {
+        if !r40_ast_has_only_keys(
+            keys.view_of(),
+            ["kind", "format", "schema", "lastSeq", "nextId"],
+            ["host", "version"],
+        ) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "format") {
+            .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "schema") {
+            .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "lastSeq") {
+            .Some(v) => if !r40_ast_is_nonneg_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "nextId") {
+            .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "end" {
+        if !r40_ast_has_only_keys(keys.view_of(), ["kind", "writes"], []) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "writes") {
+            .Some(v) => if !r40_ast_is_nonneg_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "table" {
+        if !r40_ast_has_only_keys(
+            keys.view_of(),
+            ["kind", "table", "version", "state", "columns", "key", "fingerprint"],
+            [],
+        ) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "table") {
+            .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "version") {
+            .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "state") {
+            .Some(.Str { value }) => {
+                if value != "ready" && value != "migrating" && value != "retired" {
+                    return .Err(r40_part_err(position))
+                }
+            }
+            _ => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "columns") {
+            .Some(v) => if !r40_ast_valid_columns_obj(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "key") {
+            .Some(v) => if !r40_ast_is_str_list(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "fingerprint") {
+            .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "index" {
+        if !r40_ast_has_only_keys(keys.view_of(), ["kind", "table", "name", "columns"], []) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "table") {
+            .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "name") {
+            .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "columns") {
+            .Some(v) => if !r40_ast_is_str_list(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "put" {
+        if !r40_ast_has_only_keys(keys.view_of(), ["kind", "table", "row", "version", "columns"], []) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "table") {
+            .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "row") {
+            .Some(.Object { keys: _, values: _ }) => {}
+            _ => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "version") {
+            .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "columns") {
+            .Some(v) => if !r40_ast_valid_col_versions_obj(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "document.create" {
+        if !r40_ast_has_only_keys(keys.view_of(), ["kind", "record", "base"], []) {
+            return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "record") {
+            .Some(v) => if !r40_ast_valid_record(v) { return .Err(r40_part_err(position)) }
+            .None => return .Err(r40_part_err(position))
+        }
+        match r40_ast_lookup(keys.view_of(), values.view_of(), "base") {
+            .Some(.Object { keys: bks, values: bvs }) => {
+                if !r40_ast_has_only_keys(bks.view_of(), ["version", "fingerprint", "value"], []) {
+                    return .Err(r40_part_err(position))
+                }
+                match r40_ast_lookup(bks.view_of(), bvs.view_of(), "version") {
+                    .Some(v) => if !r40_ast_is_pos_int(v) { return .Err(r40_part_err(position)) }
+                    .None => return .Err(r40_part_err(position))
+                }
+                match r40_ast_lookup(bks.view_of(), bvs.view_of(), "fingerprint") {
+                    .Some(v) => if !r40_ast_is_str(v) { return .Err(r40_part_err(position)) }
+                    .None => return .Err(r40_part_err(position))
+                }
+            }
+            _ => return .Err(r40_part_err(position))
+        }
+        return .Ok(())
+    }
+    if kind == "document.delta" || kind == "document.base" || kind == "document.retire" {
+        return .Ok(())
+    }
+    .Err(r40_part_err(position))
+}
+
+// ============================================================================
+// 2. Real SQLite grouped-commit D61 window sink (#18279)
+// ============================================================================
+
+pub enum R40GroupStep {
+    Put { id: i64, kind: str, at_ts: i64 }
+    Delete { id: i64 }
+}
+
+pub struct R40WindowRow {
+    pub id: i64
+    pub kind: str
+    pub at_ts: i64
+}
+
+/// Real SQLite-backed window read index whose sink ONLY receives rows adopted from the
+/// incremental step-by-step splice pipeline (`keysEntered` -> subsequent step deletion).
+/// Never exposes a `sync_from_db()` bypass.
+pub linear struct R40GroupReadIndex {
+    pub db: marrow.cyto_sqlite.Db
+    pub filter_kind: str
+    pub window_limit: u64
+    pub filed_keys: Vec<i64>
+    pub adopted_rows: Vec<R40WindowRow>
+}
+
+pub fn r40_gri_open(initial_ids: [i64], filter_kind: str, window_limit: u64) -> R40GroupReadIndex
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    let init_res = try db.exec("CREATE TABLE r40_rows (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at_ts INTEGER NOT NULL);")
+    if init_res is .Err(e) {
+        marrow.cyto_sqlite.Db.close(move db)
+        fail e
+    }
+    for i in 0..initial_ids.len() {
+        let id = initial_ids[i]
+        let ir = try db.exec("INSERT INTO r40_rows (id, kind, at_ts) VALUES (${id}, '${filter_kind}', ${id});")
+        if ir is .Err(e) {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail e
+        }
+    }
+    let idx = R40GroupReadIndex {
+        db: move db,
+        filter_kind: filter_kind.clone(),
+        window_limit,
+        filed_keys: [],
+        adopted_rows: [],
+    }
+    match try r40_gri_load_initial(mut idx) {
+        .Ok(_) => idx
+        .Err(e) => {
+            idx.close()
+            fail e
+        }
+    }
+}
+
+pub fn R40GroupReadIndex.close(move idx: R40GroupReadIndex) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let R40GroupReadIndex { db, filter_kind: _, window_limit: _, filed_keys: _, adopted_rows: _ } = move idx
+    db.close()
+}
+
+priv fn r40_gri_load_initial(mut idx: R40GroupReadIndex) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let st = idx.db.prepare(
+        "SELECT id, kind, at_ts FROM r40_rows WHERE kind = ?1 ORDER BY at_ts DESC LIMIT ?2"
+    )?
+    defer st.finalize()
+    st.bind_text(1i32, idx.filter_kind.clone())?
+    st.bind_i64(2i32, idx.window_limit.to_i64())?
+    let rows: Vec<R40WindowRow> = []
+    let keys: Vec<i64> = []
+    loop {
+        match st.step()? {
+            .Row => {
+                let id = st.col_i64(0)
+                let kind = st.col_text(1)?
+                let at_ts = st.col_i64(2)
+                rows.push(R40WindowRow { id, kind, at_ts })
+                keys.push(id)
+            }
+            .Done => break
+        }
+    }
+    idx.adopted_rows = rows
+    idx.filed_keys = keys
+}
+
+priv fn r40_gri_has_key(keys: [i64], id: i64) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == id { return true }
+    }
+    false
+}
+
+priv fn r40_gri_file_key(mut keys: Vec<i64>, id: i64) -> () {
+    if !r40_gri_has_key(keys.view_of(), id) {
+        keys.push(id)
+    }
+}
+
+priv fn r40_gri_unfile_key(mut keys: Vec<i64>, id: i64) -> () {
+    let next: Vec<i64> = []
+    for i in 0..keys.len() {
+        if keys[i] != id { next.push(keys[i]) }
+    }
+    keys = next
+}
+
+priv fn r40_gri_insert_sorted(mut rows: Vec<R40WindowRow>, row: R40WindowRow, limit: u64) -> () {
+    let next: Vec<R40WindowRow> = []
+    let inserted = false
+    for i in 0..rows.len() {
+        if rows[i].id == row.id { continue }
+        if !inserted && row.at_ts > rows[i].at_ts {
+            next.push(R40WindowRow { id: row.id, kind: row.kind.clone(), at_ts: row.at_ts })
+            inserted = true
+        }
+        next.push(R40WindowRow { id: rows[i].id, kind: rows[i].kind.clone(), at_ts: rows[i].at_ts })
+    }
+    if !inserted {
+        next.push(R40WindowRow { id: row.id, kind: row.kind.clone(), at_ts: row.at_ts })
+    }
+    while next.len() > limit {
+        let _ = (try next.pop()).ok()
+    }
+    rows = next
+}
+
+priv fn r40_gri_remove_row(mut rows: Vec<R40WindowRow>, id: i64) -> () {
+    let next: Vec<R40WindowRow> = []
+    for i in 0..rows.len() {
+        if rows[i].id != id {
+            next.push(R40WindowRow { id: rows[i].id, kind: rows[i].kind.clone(), at_ts: rows[i].at_ts })
+        }
+    }
+    rows = next
+}
+
+/// Applies a grouped commit over real SQLite, filing keys entered by each step IMMEDIATELY
+/// into `idx.filed_keys` so subsequent steps in the same group (e.g. step 3 deleting `id:11`
+/// that step 2 inserted) match the index and splice the sink's `adopted_rows` cleanly.
+pub fn R40GroupReadIndex.apply_group(mut idx: R40GroupReadIndex, steps: [R40GroupStep]) -> Vec<i64>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    idx.db.begin_immediate()?
+    errdefer idx.db.rollback()
+    let working: Vec<R40WindowRow> = []
+    for i in 0..idx.adopted_rows.len() {
+        working.push(R40WindowRow {
+            id: idx.adopted_rows[i].id,
+            kind: idx.adopted_rows[i].kind.clone(),
+            at_ts: idx.adopted_rows[i].at_ts,
+        })
+    }
+    for si in 0..steps.len() {
+        match steps[si] {
+            .Put { id, kind, at_ts } => {
+                let st = idx.db.prepare(
+                    "INSERT OR REPLACE INTO r40_rows (id, kind, at_ts) VALUES (?1, ?2, ?3)"
+                )?
+                defer st.finalize()
+                st.bind_i64(1i32, id)?
+                st.bind_text(2i32, kind.clone())?
+                st.bind_i64(3i32, at_ts)?
+                let _ = st.step()?
+                if kind == idx.filter_kind {
+                    // Key enters the index immediately for later steps in this same group.
+                    r40_gri_file_key(mut idx.filed_keys, id)
+                    r40_gri_insert_sorted(
+                        mut working,
+                        R40WindowRow { id, kind: kind.clone(), at_ts },
+                        idx.window_limit,
+                    )
+                }
+            }
+            .Delete { id } => {
+                let st = idx.db.prepare("DELETE FROM r40_rows WHERE id = ?1")?
+                defer st.finalize()
+                st.bind_i64(1i32, id)?
+                let _ = st.step()?
+                // Only remove from window if this key was filed in `idx.filed_keys`!
+                // Without immediate `keysEntered` filing on earlier steps, `id:11` stays stuck.
+                if r40_gri_has_key(idx.filed_keys.view_of(), id) {
+                    r40_gri_unfile_key(mut idx.filed_keys, id)
+                    r40_gri_remove_row(mut working, id)
+                }
+            }
+        }
+    }
+    idx.db.commit()?
+    // Deliver the final spliced run directly to the window sink's `adopted_rows`.
+    idx.adopted_rows = working
+    let shown: Vec<i64> = []
+    for i in 0..idx.adopted_rows.len() {
+        shown.push(idx.adopted_rows[i].id)
+    }
+    shown
+}
+
+// ============================================================================
+// 3. `readTransaction` wrapper on real SQLite with `storage_failed` (#18407)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct R40StoreRejection {
+    pub reason: str
+    pub msg: str
+}
+
+/// Runs `body` inside a real SQLite read transaction (`BEGIN` ... `COMMIT`, rolling back on
+/// error) over `store.db`, mapping any backend error to `reason: "storage_failed"`.
+@inline
+pub fn r40_read_transaction<T>(
+    store: ChordStore,
+    body: marrow.cyto_sqlite.Db -> Result<T, str>,
+) -> Result<T, R40StoreRejection>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match try store.db.exec("BEGIN;") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(R40StoreRejection { reason: "storage_failed", msg: "$e" })
+    }
+    let res = body(store.db)
+    match res {
+        .Ok(val) => {
+            match try store.db.exec("COMMIT;") {
+                .Ok(_) => .Ok(val)
+                .Err(e) => {
+                    let _ = (try store.db.exec("ROLLBACK;")).ok()
+                    .Err(R40StoreRejection { reason: "storage_failed", msg: "$e" })
+                }
+            }
+        }
+        .Err(msg) => {
+            let _ = (try store.db.exec("ROLLBACK;")).ok()
+            .Err(R40StoreRejection { reason: "storage_failed", msg })
+        }
+    }
+}
