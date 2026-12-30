@@ -605,6 +605,33 @@ pub shareable service EngineHooks default NoopEngineHooks {
     fn on_session_compact(event: SessionCompactEvent) -> () {
         let _ = event
     }
+    fn on_extension_message_event(kind: str, role: str, message: marrow.mito_ai.Message) -> () {
+        let _ = kind
+        let _ = role
+        let _ = message
+    }
+    fn on_message_end_replace(message: marrow.mito_ai.Message) -> Option<marrow.mito_ai.Message> {
+        let _ = message
+        .None
+    }
+    fn drain_settled_triggers() -> Vec<(str, str, bool)> {
+        []
+    }
+    fn on_abort_retry_check() -> bool {
+        false
+    }
+    fn on_admit_prompt(
+        text: str,
+        streaming_behavior: Option<StreamingBehavior>
+    ) -> Option<std.Result<PreflightVerdict, PromptError>> {
+        let _ = text
+        let _ = streaming_behavior
+        .None
+    }
+    fn on_drain_admitted_follow_ups() -> Vec<str> {
+        []
+    }
+    fn on_release_prompt_admission() -> () {}
     fn begin_tool_update(
         tool_call_id: str,
         tool_name: str,
@@ -1064,6 +1091,37 @@ pub fn format_engine_error(err: EngineError) -> str {
     }
 }
 
+@derive(Eq, Show)
+pub struct CompactionModelOverride {
+    pub provider_model: str
+    pub reserve_tokens: Option<u64> = .None
+    pub keep_recent_tokens: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct SessionStats {
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cache_read_tokens: u64 = 0u64
+    pub cache_write_tokens: u64 = 0u64
+    pub total_tokens: u64 = 0u64
+    pub cost: f64 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct UsageCostBreakdownEntry {
+    pub key: str
+    pub cost: f64 = 0.0
+    pub tokens: u64 = 0u64
+}
+
+pub struct PromptAdmissionState {
+    pub active: bool = false
+    pub queued_follow_ups: Vec<str> = []
+    pub queued_steers: Vec<str> = []
+    pub verdicts: Vec<str> = []
+}
+
 pub struct EngineConfig {
     pub model: marrow.mito_ai.Model
     pub system: marrow.mito_ai.SystemMessage = marrow.mito_ai.SystemMessage {}
@@ -1078,6 +1136,9 @@ pub struct EngineConfig {
     pub require_auth: bool = false
     pub keep_recent_tokens: u64 = 20_000u64
     pub reserve_tokens: u64 = 16_384u64
+    pub compaction_model_overrides: Vec<CompactionModelOverride> = []
+    pub default_model_id: Option<str> = .None
+    pub default_thinking: Option<marrow.mito_ai.ThinkingLevel> = .None
     pub retry_enabled: bool = false
     pub max_retries: u32 = 0u32
     pub retry_base_delay_ms: u64 = 1u64
@@ -1095,6 +1156,8 @@ pub struct SessionEngine {
     pub system_emitted: bool = false
     pub is_streaming: bool = false
     pub is_compacting: bool = false
+    pub is_retrying: bool = false
+    pub retry_attempt: u32 = 0u32
     pub active_bash_ids: Vec<str> = []
     pub aborted_bash_ids: Vec<str> = []
     pub pending_bash_messages: Vec<PendingBashMessage> = []
@@ -1121,6 +1184,220 @@ pub fn SessionEngine.request_abort(mut eng: SessionEngine) -> () {
 
 pub fn SessionEngine.clear_abort(mut eng: SessionEngine) -> () {
     eng.aborted = false
+}
+
+pub fn SessionEngine.abort_retry(mut eng: SessionEngine) -> () {
+    eng.aborted = true
+    eng.is_retrying = false
+}
+
+priv fn is_retry_abort_requested(eng: SessionEngine) -> bool
+    needs { EngineHooks, marrow.mito_ai.AbortSignal }
+{
+    eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() || EngineHooks.on_abort_retry_check()
+}
+
+/// Resolves compaction `reserveTokens` for `eng.config.model`, checking `compaction_model_overrides`
+/// without mutating ordinary `eng.config.reserve_tokens` (#21380).
+pub fn SessionEngine.effective_compaction_reserve_tokens(eng: SessionEngine) -> u64 {
+    let key = "${eng.config.model.provider}/${eng.config.model.id}"
+    for ov in eng.config.compaction_model_overrides {
+        if ov.provider_model == key {
+            if ov.reserve_tokens is .Some(rt) { return rt }
+        }
+    }
+    eng.config.reserve_tokens
+}
+
+/// Resolves compaction `keepRecentTokens` for `eng.config.model`, checking `compaction_model_overrides`
+/// without mutating ordinary `eng.config.keep_recent_tokens` (#21380).
+pub fn SessionEngine.effective_compaction_keep_recent_tokens(eng: SessionEngine) -> u64 {
+    let key = "${eng.config.model.provider}/${eng.config.model.id}"
+    for ov in eng.config.compaction_model_overrides {
+        if ov.provider_model == key {
+            if ov.keep_recent_tokens is .Some(kr) { return kr }
+        }
+    }
+    eng.config.keep_recent_tokens
+}
+
+/// Appends an extension usage entry of ANY `kind` to the session store (#21409).
+pub fn SessionEngine.append_usage(
+    mut eng: SessionEngine,
+    kind: str,
+    provider: str,
+    model: str,
+    usage: marrow.mito_ai.Usage,
+    timestamp: str,
+    note: Option<str> = .None
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    eng.store.append(timestamp, .Usage {
+        kind: kind.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        usage,
+        note: note.clone(),
+    })?
+}
+
+/// Computes cumulative session token and cost totals across ALL assistant messages and ALL
+/// `Usage` entries regardless of `kind` (#21409).
+pub fn SessionEngine.get_session_stats(eng: SessionEngine) -> SessionStats {
+    let st = SessionStats {}
+    for e in eng.store.entries {
+        match e.payload {
+            .Message { message: .Assistant { msg } } => {
+                st.input_tokens = st.input_tokens + msg.usage.input
+                st.output_tokens = st.output_tokens + msg.usage.output
+                st.cache_read_tokens = st.cache_read_tokens + msg.usage.cache_read
+                st.cache_write_tokens = st.cache_write_tokens + msg.usage.cache_write
+                st.total_tokens = st.total_tokens + msg.usage.total_tokens
+                st.cost = st.cost + msg.usage.cost.total
+            }
+            .Usage { usage, .. } => {
+                st.input_tokens = st.input_tokens + usage.input
+                st.output_tokens = st.output_tokens + usage.output
+                st.cache_read_tokens = st.cache_read_tokens + usage.cache_read
+                st.cache_write_tokens = st.cache_write_tokens + usage.cache_write
+                st.total_tokens = st.total_tokens + usage.total_tokens
+                st.cost = st.cost + usage.cost.total
+            }
+            _ => ()
+        }
+    }
+    st
+}
+
+/// Aggregates per-`provider/model` cost and token breakdown across ALL assistant messages and ALL
+/// `Usage` entries regardless of `kind` (upstream `getUsageCostBreakdown`, #21409).
+pub fn get_usage_cost_breakdown(entries: Vec<SessionEntry>) -> Vec<UsageCostBreakdownEntry> {
+    let out: Vec<UsageCostBreakdownEntry> = []
+    for e in entries {
+        let row: Option<(str, f64, u64)> = match e.payload {
+            .Message { message: .Assistant { msg } } => {
+                let k = "${msg.provider}/${msg.model}"
+                let toks = msg.usage.total_tokens
+                .Some((k, msg.usage.cost.total, toks))
+            }
+            .Usage { provider, model, usage, .. } => {
+                let k = "$provider/$model"
+                let toks = usage.total_tokens
+                .Some((k, usage.cost.total, toks))
+            }
+            _ => .None
+        }
+        if row is .Some((key, cost, tokens)) {
+            let found = false
+            for i in 0..out.len() {
+                if out[i].key == key {
+                    out[i].cost = out[i].cost + cost
+                    out[i].tokens = out[i].tokens + tokens
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                out.push(UsageCostBreakdownEntry { key, cost, tokens })
+            }
+        }
+    }
+    out
+}
+
+/// Cycles the active session model through `models`; session-only unless `persist == true` (#21475).
+pub fn SessionEngine.cycle_model(
+    mut eng: SessionEngine,
+    models: Vec<marrow.mito_ai.Model>,
+    persist: bool = false
+) -> Option<marrow.mito_ai.Model> {
+    if models.is_empty() { return .None }
+    let cur_idx: u64 = 0u64
+    let found = false
+    for i in 0..models.len() {
+        if models[i].provider == eng.config.model.provider && models[i].id == eng.config.model.id {
+            cur_idx = i
+            found = true
+            break
+        }
+    }
+    let next_idx = if found { (cur_idx + 1u64) % models.len() } else { 0u64 }
+    let next_model = models[next_idx].clone()
+    eng.config.model = next_model.clone()
+    if persist {
+        eng.config.default_model_id = .Some(next_model.id.clone())
+    }
+    .Some(next_model)
+}
+
+/// Cycles the active session thinking level; session-only unless `persist == true` (#21475).
+pub fn SessionEngine.cycle_thinking_level(
+    mut eng: SessionEngine,
+    persist: bool = false
+) -> marrow.mito_ai.ThinkingLevel {
+    let next: marrow.mito_ai.ThinkingLevel = match eng.config.thinking {
+        .Off => .Minimal
+        .Minimal => .Low
+        .Low => .Medium
+        .Medium => .High
+        .High => .XHigh
+        .XHigh => .Off
+        .Max => .Off
+    }
+    eng.config.thinking = next
+    if persist {
+        eng.config.default_thinking = .Some(next)
+    }
+    next
+}
+
+/// Shared atomic admission helper used by `EngineHooks.on_admit_prompt` layers (#21505..#21507).
+pub fn admit_prompt_state(
+    state: std.sync.Shared<std.sync.Mutex<PromptAdmissionState>>,
+    text: str,
+    streaming_behavior: Option<StreamingBehavior>
+) -> std.Result<PreflightVerdict, PromptError> {
+    state.with_mutex { mut st =>
+        if !st.active {
+            st.active = true
+            st.verdicts.push("started")
+            std.Result<PreflightVerdict, PromptError>.Ok(.Started)
+        } else {
+            match streaming_behavior {
+                .Some(.Steer) => {
+                    st.queued_steers.push(text.clone())
+                    st.verdicts.push("queued")
+                    std.Result<PreflightVerdict, PromptError>.Ok(.Queued)
+                }
+                .Some(.FollowUp) => {
+                    st.queued_follow_ups.push(text.clone())
+                    st.verdicts.push("queued")
+                    std.Result<PreflightVerdict, PromptError>.Ok(.Queued)
+                }
+                .None => {
+                    std.Result<PreflightVerdict, PromptError>.Err(.AlreadyProcessing {
+                        detail: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn replace_stored_entry_message(
+    mut store: SessionStore,
+    entry_id: str,
+    new_message: marrow.mito_ai.Message
+) -> () needs { std.sys.Fs } {
+    if entry_id.is_empty() { return }
+    for i in 0..store.entries.len() {
+        if store.entries[i].id == entry_id {
+            store.entries[i].payload = .Message { message: new_message.clone() }
+            if store.file_path is .Some(fp) {
+                let _ = (try write_full_store_to_file(store, fp)).ok()
+            }
+            return
+        }
+    }
 }
 
 priv fn is_tool_allowed(tools: Vec<marrow.mito_ai.ToolDef>, name: str) -> bool {
@@ -1917,6 +2194,12 @@ priv fn SessionEngine.run_turn_loop(
             .Err(err) => fail .Ai { err }
         }
 
+        // If abort was requested while streaming `MessageUpdate` events (#21545), persist as `.Aborted`.
+        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()) && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending) {
+            assistant.stop_reason = .Aborted
+            assistant.error_message = .Some("Operation aborted")
+        }
+
         // Auto-compaction recovery on context overflow (LLM-backed with extractive fallback)
         if eng.config.auto_compaction
             && !compacted_once
@@ -2535,7 +2818,8 @@ priv fn attempt_recovery_compaction(
     mut events: Vec<SessionEvent>
 ) -> bool needs { std.sys.Fs, marrow.mito_ai.LlmTransport, EngineHooks, SessionObserver } {
     let branch = eng.store.branch_entries(.None)
-    let .Some(prep) = prepare_compaction(branch, eng.config.keep_recent_tokens) else {
+    let eff_keep_recent = eng.effective_compaction_keep_recent_tokens()
+    let .Some(prep) = prepare_compaction(branch, eff_keep_recent) else {
         return false
     }
     if EngineHooks.on_compaction_override(prep, reason) is .Some((cancelled, summary, first_kept)) {
@@ -2593,7 +2877,7 @@ pub fn SessionEngine.should_trigger_projected_threshold(eng: SessionEngine) -> b
     if est.usage_tokens == 0u64 && est.tokens == 0u64 {
         return false
     }
-    should_compact(est.tokens, eng.config.model.context_window, true, eng.config.reserve_tokens)
+    should_compact(est.tokens, eng.config.model.context_window, true, eng.effective_compaction_reserve_tokens())
 }
 
 /// Checks prompt preconditions (compaction, model, auth, streaming/concurrency) before starting a run.
@@ -2652,6 +2936,7 @@ pub fn SessionEngine.prompt_with_options(
 ) -> Result<(PreflightVerdict, Option<marrow.mito_ai.AssistantMessage>), PromptError>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -2660,23 +2945,36 @@ pub fn SessionEngine.prompt_with_options(
         SessionObserver
     }
 {
-    let verdict = match eng.check_prompt_preflight(opts.streaming_behavior) {
-        .Ok(v) => v
-        .Err(e) => return .Err(e)
-    }
-
     let reported_behavior: Option<StreamingBehavior> = if eng.is_streaming {
         opts.streaming_behavior
     } else {
         .None
     }
-    EngineHooks.on_input(prompt_text, reported_behavior)
+
+    let hook_admit = EngineHooks.on_admit_prompt(prompt_text, opts.streaming_behavior)
+    let verdict = match hook_admit {
+        .Some(.Ok(v)) => {
+            EngineHooks.on_input(prompt_text, reported_behavior)
+            if v == .Started { eng.is_streaming = true }
+            v
+        }
+        .Some(.Err(e)) => return .Err(e.clone())
+        .None => match eng.check_prompt_preflight(opts.streaming_behavior) {
+            .Ok(v) => {
+                EngineHooks.on_input(prompt_text, reported_behavior)
+                v
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
 
     if verdict == .Queued {
-        match opts.streaming_behavior {
-            .Some(.Steer) => eng.steer(prompt_text)
-            .Some(.FollowUp) => eng.follow_up(prompt_text)
-            .None => ()
+        if hook_admit.is_none() {
+            match opts.streaming_behavior {
+                .Some(.Steer) => eng.steer(prompt_text)
+                .Some(.FollowUp) => eng.follow_up(prompt_text)
+                .None => ()
+            }
         }
         return .Ok((.Queued, .None))
     }
@@ -2760,6 +3058,7 @@ pub fn SessionEngine.prompt_with_options(
         mut events
     )
     eng.is_streaming = false
+    EngineHooks.on_release_prompt_admission()
     eng.flush_pending_bash_messages(timestamp)
     match res {
         .Ok(last) => .Ok((.Started, last))
@@ -2781,6 +3080,7 @@ pub fn SessionEngine.send_user_message(
 ) -> Result<(PreflightVerdict, Option<marrow.mito_ai.AssistantMessage>), PromptError>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -2816,6 +3116,7 @@ pub fn SessionEngine.send_custom_message(
 ) -> Result<Option<marrow.mito_ai.AssistantMessage>, PromptError>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -2890,6 +3191,7 @@ priv fn SessionEngine.run_actionable_run(
 ) -> Option<marrow.mito_ai.AssistantMessage>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -2967,14 +3269,19 @@ priv fn SessionEngine.run_actionable_run(
     if !rendered_recorded_sys.is_empty() && !eng.system_emitted && !store_has_any_message(eng.store) {
         if !store_has_system_message(eng.store) {
             let _ = (try eng.store.append(timestamp, .SystemMessage {
-                content: rendered_recorded_sys,
+                content: rendered_recorded_sys.clone(),
                 timestamp_ms: ts_ms,
             })).ok()
         }
+        let sys_ev_msg = marrow.mito_ai.Message.User {
+            msg: marrow.mito_ai.UserMessage { content: [.Text { text: rendered_recorded_sys.clone() }], timestamp_ms: ts_ms },
+        }
+        EngineHooks.on_extension_message_event("message_start", "system", sys_ev_msg.clone())
         emit_session_event_live(mut events, .SystemMessageStart {
             system: recorded_sys_msg.clone(),
             timestamp_ms: ts_ms,
         })
+        EngineHooks.on_extension_message_event("message_end", "system", sys_ev_msg)
         emit_session_event_live(mut events, .SystemMessageEnd {
             system: recorded_sys_msg.clone(),
             timestamp_ms: ts_ms,
@@ -2985,8 +3292,10 @@ priv fn SessionEngine.run_actionable_run(
     }
 
     if initial_user_msg is .Some(um) {
+        EngineHooks.on_extension_message_event("message_start", "user", um.clone())
         emit_session_event_live(mut events, .MessageStart { message: um.clone() })
         let _ = (try eng.store.append(timestamp, .Message { message: um.clone() })).ok()
+        EngineHooks.on_extension_message_event("message_end", "user", um.clone())
         emit_session_event_live(mut events, .MessageEnd { message: um.clone() })
         run_messages.push(um.clone())
     }
@@ -2998,8 +3307,10 @@ priv fn SessionEngine.run_actionable_run(
                 timestamp_ms: ts_ms,
             },
         }
+        EngineHooks.on_extension_message_event("message_start", "user", im.clone())
         emit_session_event_live(mut events, .MessageStart { message: im.clone() })
         let _ = (try eng.store.append(timestamp, .Message { message: im.clone() })).ok()
+        EngineHooks.on_extension_message_event("message_end", "user", im.clone())
         emit_session_event_live(mut events, .MessageEnd { message: im.clone() })
         run_messages.push(im)
     }
@@ -3124,6 +3435,18 @@ priv fn SessionEngine.run_actionable_run(
             thinking: marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking),
         }
 
+        let asst_start_msg = marrow.mito_ai.Message.Assistant {
+            msg: marrow.mito_ai.AssistantMessage {
+                api: eff_model.api,
+                provider: eff_model.provider.clone(),
+                model: eff_model.id.clone(),
+                stop_reason: .Pending,
+                timestamp_ms: turn_ts_ms,
+            },
+        }
+        EngineHooks.on_extension_message_event("message_start", "assistant", asst_start_msg.clone())
+        emit_session_event_live(mut events, .MessageStart { message: asst_start_msg })
+
         let ai_ch = std.sync.Channel.new<marrow.mito_ai.AiEvent>(256u64)
         let ai_sink = ai_ch.sink()
         let stream_res = try marrow.mito_ai.LlmTransport.stream(req, ai_sink)
@@ -3150,13 +3473,30 @@ priv fn SessionEngine.run_actionable_run(
             .Err(err) => fail .Ai { err }
         }
 
+        // If abort was requested while streaming `MessageUpdate` events (#21545), persist as `.Aborted`.
+        if (eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()) && (assistant.stop_reason == .Stop || assistant.stop_reason == .Pending) {
+            assistant.stop_reason = .Aborted
+            assistant.error_message = .Some("Operation aborted")
+        }
+
         add_usage(mut eng.total_usage, assistant.usage)
         let asst_entry_msg = marrow.mito_ai.Message.Assistant { msg: assistant.clone() }
         let asst_entry_id = (try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() })).ok() ?? ""
+        EngineHooks.on_extension_message_event("message_end", "assistant", asst_entry_msg.clone())
+        // Allow extension `message_end` handler to replace persisted assistant message (#21546).
+        if EngineHooks.on_message_end_replace(asst_entry_msg.clone()) is .Some(replaced_msg) {
+            if replaced_msg is .Assistant { msg: r_am } {
+                assistant = r_am.clone()
+                asst_entry_msg = replaced_msg.clone()
+                replace_stored_entry_message(mut eng.store, asst_entry_id, replaced_msg)
+            }
+        }
         emit_session_event_live(mut events, .MessageEnd { message: asst_entry_msg.clone() })
         run_messages.push(asst_entry_msg)
         last_assistant = .Some(assistant.clone())
 
+        // Re-check abort signal after `MessageEnd` so aborts requested by `message_end` subscribers
+        // (regression #9340 / #21533) finalize retry state immediately instead of retrying again.
         let is_aborted_turn = assistant.stop_reason == .Aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()
         let is_error_turn = assistant.stop_reason == .Error
         let has_tool_calls = false
@@ -3206,7 +3546,11 @@ priv fn SessionEngine.run_actionable_run(
                         timestamp_ms: resolve_epoch_ms(timestamp),
                     },
                 }
+                EngineHooks.on_extension_message_event("message_start", "toolResult", tr_msg.clone())
+                emit_session_event_live(mut events, .MessageStart { message: tr_msg.clone() })
                 let tr_id = (try eng.store.append(timestamp, .Message { message: tr_msg.clone() })).ok() ?? ""
+                EngineHooks.on_extension_message_event("message_end", "toolResult", tr_msg.clone())
+                emit_session_event_live(mut events, .MessageEnd { message: tr_msg.clone() })
                 tr_entry_ids.push(tr_id)
                 turn_tool_results.push(tr_msg.clone())
                 run_messages.push(tr_msg)
@@ -3240,6 +3584,18 @@ priv fn SessionEngine.run_actionable_run(
 
         if is_aborted_turn {
             run_aborted = true
+            // Regression #9340 (#21533): finalize retry state when abort is requested after a retry attempt fails.
+            if retry_in_flight {
+                let prev_attempt = retry_attempt
+                retry_attempt = 0u32
+                eng.retry_attempt = 0u32
+                eng.is_retrying = false
+                retry_in_flight = false
+                EngineHooks.on_agent_end_hook(run_messages, false)
+                EngineHooks.on_auto_retry_end(false, prev_attempt, .Some("Retry cancelled"))
+            } else {
+                EngineHooks.on_agent_end_hook(run_messages, false)
+            }
             break
         }
 
@@ -3250,9 +3606,12 @@ priv fn SessionEngine.run_actionable_run(
         if assistant.stop_reason == .Stop || assistant.stop_reason == .ToolUse {
             eng.length_recovery_used = false
             if retry_in_flight {
-                EngineHooks.on_auto_retry_end(true, retry_attempt, .None)
+                let prev_attempt = retry_attempt
                 retry_in_flight = false
                 retry_attempt = 0u32
+                eng.retry_attempt = 0u32
+                eng.is_retrying = false
+                EngineHooks.on_auto_retry_end(true, prev_attempt, .None)
             }
         }
 
@@ -3296,14 +3655,46 @@ priv fn SessionEngine.run_actionable_run(
             let err_txt = assistant.error_message.clone() ?? ""
             if eng.config.retry_enabled && is_retryable_error_message(err_txt) && retry_attempt < eng.config.max_retries {
                 retry_attempt = retry_attempt + 1u32
+                eng.retry_attempt = retry_attempt
+                eng.is_retrying = true
                 retry_in_flight = true
                 EngineHooks.on_agent_end_hook(run_messages, true)
                 EngineHooks.on_auto_retry_start(retry_attempt, err_txt)
+                // Interruptible retry delay (#21538): abort_retry cancels sleep without hanging.
+                let rem_ms = eng.config.retry_base_delay_ms
+                let cancelled_sleep = false
+                while rem_ms > 0u64 {
+                    if is_retry_abort_requested(eng) {
+                        cancelled_sleep = true
+                        break
+                    }
+                    let step_ms = if rem_ms < 5u64 { rem_ms } else { 5u64 }
+                    std.time.sleep(std.time.millis(step_ms.to_i64()))
+                    rem_ms = rem_ms - step_ms
+                }
+                if !cancelled_sleep && is_retry_abort_requested(eng) {
+                    cancelled_sleep = true
+                }
+                if cancelled_sleep {
+                    let prev_attempt = retry_attempt
+                    retry_attempt = 0u32
+                    eng.retry_attempt = 0u32
+                    eng.is_retrying = false
+                    retry_in_flight = false
+                    EngineHooks.on_agent_end_hook(run_messages, false)
+                    EngineHooks.on_auto_retry_end(false, prev_attempt, .Some("Retry cancelled"))
+                    run_aborted = true
+                    break
+                }
                 continue
             }
             if retry_in_flight {
-                EngineHooks.on_auto_retry_end(false, retry_attempt, assistant.error_message.clone())
+                let prev_attempt = retry_attempt
+                retry_attempt = 0u32
+                eng.retry_attempt = 0u32
+                eng.is_retrying = false
                 retry_in_flight = false
+                EngineHooks.on_auto_retry_end(false, prev_attempt, assistant.error_message.clone())
             }
             EngineHooks.on_agent_end_hook(run_messages, false)
             break
@@ -3392,6 +3783,10 @@ priv fn SessionEngine.run_actionable_run(
         }
 
         let follow_ups = drain_live_follow_up(mut eng)
+        let adm_follow_ups = EngineHooks.on_drain_admitted_follow_ups()
+        for af in adm_follow_ups {
+            follow_ups.push(af.clone())
+        }
         if !follow_ups.is_empty() {
             eng.length_recovery_used = false
             pending_user_msgs = follow_ups
@@ -3411,6 +3806,34 @@ priv fn SessionEngine.run_actionable_run(
     })
     eng.is_streaming = false
     EngineHooks.on_agent_settled(run_aborted)
+
+    // #21330: runs triggered by agent_settled handlers are deferred until every settled handler completes.
+    let deferred_triggers = EngineHooks.drain_settled_triggers()
+    if !deferred_triggers.is_empty() {
+        for dt in deferred_triggers {
+            let _ = (try eng.store.append(timestamp, .CustomMessage {
+                custom_type: dt.0.clone(),
+                content: dt.1.clone(),
+                display: dt.2,
+            })).ok()
+        }
+        eng.is_streaming = true
+        let deferred_res = try eng.run_actionable_run(
+            timestamp,
+            ts_ms,
+            effective_system,
+            .None,
+            [],
+            [],
+            false,
+            "",
+            mut events
+        )
+        if deferred_res is .Ok(next_last) {
+            last_assistant = next_last
+        }
+        eng.is_streaming = false
+    }
     last_assistant
 }
 
@@ -4070,7 +4493,7 @@ pub fn SessionEngine.compact_with_retry(
         .Some(cr) => (cr.summary, cr.first_kept_entry_id, cr.tokens_before, true)
         .None => {
             eng.routing_seq = eng.routing_seq + 1u64
-            let res = compact_preparation(prep, eng.config.model, opts, mut eng.routing_seq)?
+            let res = compact_preparation(prep, eng.config.model.clone(), opts, mut eng.routing_seq)?
             add_usage(mut eng.total_usage, res.usage)
             (res.text, prep.first_kept_entry_id.clone(), eng.total_usage.total_tokens, false)
         }

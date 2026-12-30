@@ -1,0 +1,393 @@
+/// Session runtime orchestrating `new_session`, `switch_session`, and `fork` with
+/// lifecycle hooks (`session_before_switch`, `session_shutdown`, `session_start`,
+/// `session_before_fork`), cancellation, custom session directory persistence, cwd override
+/// cloning, destination model/thinking restoration, and safe detached settlement during
+/// active tool turns (upstream `AgentSessionRuntime` & regression #8724).
+namespace marrow.mito_core
+
+@derive(Eq, Show)
+pub enum SwitchReason {
+    New
+    Resume
+}
+
+@derive(Eq, Show)
+pub enum ShutdownReason {
+    New
+    Resume
+    Fork
+}
+
+@derive(Eq, Show)
+pub enum StartReason {
+    Startup
+    New
+    Resume
+    Fork
+}
+
+@derive(Eq, Show)
+pub enum ForkPosition {
+    Before
+    At
+}
+
+@derive(Eq, Show)
+pub struct SessionRuntimeResult {
+    pub cancelled: bool = false
+    pub selected_text: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum SessionRuntimeError {
+    InvalidForkEntry { entry_id: str, detail: str }
+    UnflushedSession { detail: str }
+    Store { err: StoreError }
+}
+
+pub fn format_session_runtime_error(err: SessionRuntimeError) -> str {
+    match err {
+        .InvalidForkEntry { detail, .. } => detail.clone()
+        .UnflushedSession { detail } => detail.clone()
+        .Store { err: se } => match se {
+            .Io { detail } => "session io error: $detail"
+            .Malformed { line, detail } => "malformed session line $line: $detail"
+            .NotFound { id } => "session entry not found: $id"
+        }
+    }
+}
+
+/// Lifecycle hooks invoked by `SessionRuntime` around new/resume/fork transitions.
+pub service SessionRuntimeHooks {
+    fn on_before_switch(reason: SwitchReason, target_session_file: Option<str>) -> bool
+    fn on_before_fork(entry_id: str, position: ForkPosition) -> bool
+    fn on_shutdown(reason: ShutdownReason, target_session_file: Option<str>) -> ()
+    fn on_start(reason: StartReason, previous_session_file: Option<str>) -> ()
+    fn settle_outgoing_session() -> ()
+}
+
+pub layer NoopSessionRuntimeHooks: SessionRuntimeHooks {
+    fn on_before_switch(reason: SwitchReason, target_session_file: Option<str>) -> bool {
+        let _ = reason
+        let _ = target_session_file
+        false
+    }
+    fn on_before_fork(entry_id: str, position: ForkPosition) -> bool {
+        let _ = entry_id
+        let _ = position
+        false
+    }
+    fn on_shutdown(reason: ShutdownReason, target_session_file: Option<str>) -> () {
+        let _ = reason
+        let _ = target_session_file
+    }
+    fn on_start(reason: StartReason, previous_session_file: Option<str>) -> () {
+        let _ = reason
+        let _ = previous_session_file
+    }
+    fn settle_outgoing_session() -> () {}
+}
+
+/// Coordinates session lifecycle replacement over a real `SessionEngine` + `SessionStore`.
+pub struct SessionRuntime {
+    pub session: SessionEngine
+    pub cwd: str
+    pub custom_session_dir: Option<str> = .None
+    pub next_seq: u64 = 1u64
+}
+
+pub fn SessionRuntime.new(
+    session: SessionEngine,
+    cwd: str,
+    custom_session_dir: Option<str> = .None
+) -> SessionRuntime {
+    SessionRuntime {
+        session: session.clone(),
+        cwd: cwd.clone(),
+        custom_session_dir: custom_session_dir.clone(),
+    }
+}
+
+pub fn SessionRuntime.session_file(rt: SessionRuntime) -> Option<str> {
+    rt.session.store.file_path.clone()
+}
+
+pub fn SessionRuntime.session_id(rt: SessionRuntime) -> str {
+    rt.session.store.header.id.clone()
+}
+
+pub fn SessionRuntime.get_user_messages_for_forking(rt: SessionRuntime) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in rt.session.store.branch_entries(.None) {
+        if e.payload is .Message { message: .User { msg } } {
+            let parts: Vec<str> = []
+            for b in msg.content {
+                if b is .Text { text, .. } { parts.push(text.clone()) }
+            }
+            out.push((e.id.clone(), marrow.mito_ai.join_strs(parts, "")))
+        }
+    }
+    out
+}
+
+priv fn rt_next_id(mut rt: SessionRuntime, prefix: str) -> str {
+    let seq = rt.next_seq
+    rt.next_seq = seq + 1u64
+    "$prefix-$seq"
+}
+
+priv fn rt_target_dir(rt: SessionRuntime) -> Option<str> {
+    if rt.custom_session_dir is .Some(d) && !d.trim().is_empty() {
+        return .Some(d.clone())
+    }
+    if rt.session.store.file_path is .Some(fp) {
+        if (try fp.rfind("/")) is .Ok(idx) && idx > 0u64 {
+            return .Some(fp[0u64..idx].clone())
+        }
+    }
+    .None
+}
+
+priv fn rt_restore_model_and_thinking(
+    mut next_eng: SessionEngine,
+    available_models: Vec<marrow.mito_ai.Model>
+) -> () {
+    if next_eng.store.last_model_change() is .Some((prov, mid)) {
+        for m in available_models {
+            if m.provider == prov && m.id == mid {
+                next_eng.config.model = m.clone()
+                break
+            }
+        }
+    }
+    if next_eng.store.last_thinking_level() is .Some(tl) {
+        next_eng.config.thinking = tl
+    }
+}
+
+priv fn rt_fresh_engine_for_store(
+    prev: SessionEngine,
+    store: SessionStore,
+    available_models: Vec<marrow.mito_ai.Model>,
+    restore_state: bool
+) -> SessionEngine {
+    let next_cfg = prev.config.clone()
+    let next_eng = SessionEngine.new(next_cfg, store)
+    if restore_state {
+        rt_restore_model_and_thinking(mut next_eng, available_models)
+    }
+    next_eng
+}
+
+priv fn rt_dir_of_file(path: str) -> str {
+    if (try path.rfind("/")) is .Ok(idx) && idx > 0u64 {
+        return path[0u64..idx].clone()
+    }
+    "."
+}
+
+priv fn rt_ensure_dir(dir_path: str) -> () needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.make_dir_all(dir_path)).ok()
+}
+
+/// Starts a new session in `custom_session_dir` (when configured) or in-memory.
+pub fn SessionRuntime.new_session(
+    mut rt: SessionRuntime,
+    timestamp: str,
+    available_models: Vec<marrow.mito_ai.Model> = []
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+{
+    let cancel = SessionRuntimeHooks.on_before_switch(.New, .None)
+    if cancel {
+        return SessionRuntimeResult { cancelled: true }
+    }
+    let prev_file = rt.session.store.file_path.clone()
+    rt.session.request_abort()
+    SessionRuntimeHooks.settle_outgoing_session()
+
+    let new_id = rt_next_id(mut rt, "sess")
+    let new_store = match rt.custom_session_dir {
+        .Some(dir) if !dir.trim().is_empty() => {
+            rt_ensure_dir(dir)
+            let path = new_persisted_session_path(dir, timestamp, new_id)
+            SessionStore.with_file(path, new_id, rt.cwd, timestamp)
+        }
+        _ => match prev_file {
+            .Some(pf) => {
+                let dir = rt_dir_of_file(pf)
+                let path = new_persisted_session_path(dir, timestamp, new_id)
+                SessionStore.with_file(path, new_id, rt.cwd, timestamp)
+            }
+            .None => SessionStore.in_memory(new_id, rt.cwd, timestamp)
+        }
+    }
+    let target_file = new_store.file_path.clone()
+    SessionRuntimeHooks.on_shutdown(.New, target_file)
+    rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, false)
+    SessionRuntimeHooks.on_start(.New, prev_file)
+    SessionRuntimeResult { cancelled: false }
+}
+
+/// Switches to an existing session JSONL file, settling the outgoing run before replacement,
+/// preserving `custom_session_dir`, honoring `cwd_override`, and restoring model/thinking state.
+pub fn SessionRuntime.switch_session(
+    mut rt: SessionRuntime,
+    target_session_file: str,
+    cwd_override: Option<str>,
+    available_models: Vec<marrow.mito_ai.Model> = []
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+    fails { SessionRuntimeError }
+{
+    let cancel = SessionRuntimeHooks.on_before_switch(.Resume, .Some(target_session_file.clone()))
+    if cancel {
+        return SessionRuntimeResult { cancelled: true }
+    }
+    let prev_file = rt.session.store.file_path.clone()
+    rt.session.request_abort()
+    SessionRuntimeHooks.settle_outgoing_session()
+
+    let opened = match try SessionStore.open_file(target_session_file) {
+        .Ok(s) => s
+        .Err(err) => fail .Store { err }
+    }
+    let eff_cwd = match cwd_override {
+        .Some(ov) if !ov.trim().is_empty() => ov.clone()
+        _ => opened.header.cwd.clone()
+    }
+    opened.header.cwd = eff_cwd.clone()
+    rt.cwd = eff_cwd
+
+    SessionRuntimeHooks.on_shutdown(.Resume, .Some(target_session_file.clone()))
+    rt.session = rt_fresh_engine_for_store(rt.session, opened, available_models, true)
+    SessionRuntimeHooks.on_start(.Resume, prev_file)
+    SessionRuntimeResult { cancelled: false }
+}
+
+/// Forks the active session either before a user message (`.Before`) or at an entry (`.At`).
+/// - Fires `on_before_fork` first and honors cancellation even when `entry_id` is missing (#21554).
+/// - Validates `entry_id` (`"Invalid entry ID for forking"`, #21558).
+/// - Uses a fresh store/engine for the replacement session so any still-unwinding aborted turn
+///   on an outgoing session never appends to the replacement session (#21780 / regression #8724).
+/// - Preserves `custom_session_dir` for persisted sessions (#21548), clones into `rt.cwd` (#21549),
+///   and stays in-memory (`file_path == .None`) for in-memory sessions (#21557).
+pub fn SessionRuntime.fork(
+    mut rt: SessionRuntime,
+    entry_id: str,
+    position: ForkPosition,
+    timestamp: str,
+    available_models: Vec<marrow.mito_ai.Model> = []
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+    fails { SessionRuntimeError }
+{
+    let cancel = SessionRuntimeHooks.on_before_fork(entry_id.clone(), position)
+    if cancel {
+        return SessionRuntimeResult { cancelled: true }
+    }
+
+    // Snapshot outgoing store BEFORE aborting/settling so an active aborted turn cannot pollute
+    // the forked replacement session (#21780 / regression #8724).
+    let source_store = rt.session.store.clone()
+    let prev_file = source_store.file_path.clone()
+    let found = false
+    for e in source_store.entries {
+        if e.id == entry_id {
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail .InvalidForkEntry {
+            entry_id: entry_id.clone(),
+            detail: "Invalid entry ID for forking",
+        }
+    }
+
+    let is_in_memory = prev_file.is_none()
+    let new_id = rt_next_id(mut rt, "fork")
+    let (new_store, selected_text): (SessionStore, Option<str>) = if is_in_memory {
+        let mem = source_store.clone()
+        mem.header.id = new_id.clone()
+        mem.header.timestamp = timestamp.clone()
+        mem.header.cwd = rt.cwd.clone()
+        mem.file_path = .None
+        mem.flushed = false
+        let sel: Option<str> = .None
+        if position == .Before {
+            let target_parent: Option<str> = .None
+            for e in mem.entries {
+                if e.id == entry_id {
+                    target_parent = e.parent_id.clone()
+                    if e.payload is .Message { message: .User { msg } } {
+                        let parts: Vec<str> = []
+                        for b in msg.content {
+                            if b is .Text { text, .. } { parts.push(text.clone()) }
+                        }
+                        sel = .Some(marrow.mito_ai.join_strs(parts, ""))
+                    }
+                    break
+                }
+            }
+            match target_parent {
+                .Some(pid) => {
+                    match try mem.fork_in_memory(pid) {
+                        .Ok(()) => ()
+                        .Err(err) => fail .Store { err }
+                    }
+                }
+                .None => {
+                    mem.entries = []
+                    mem.leaf_id = .None
+                }
+            }
+        } else {
+            match try mem.fork_in_memory(entry_id) {
+                .Ok(()) => ()
+                .Err(err) => fail .Store { err }
+            }
+        }
+        (mem, sel)
+    } else {
+        if !source_store.flushed && source_store.entries.is_empty() {
+            fail .UnflushedSession {
+                detail: "This session has not been saved yet. Send a message before cloning or forking it.",
+            }
+        }
+        let dir = rt_target_dir(rt) ?? "."
+        rt_ensure_dir(dir)
+        let new_path = new_persisted_session_path(dir, timestamp, new_id)
+        let cwd_store = source_store.clone()
+        cwd_store.header.cwd = rt.cwd.clone()
+        if position == .Before {
+            match try fork_session_to_file(cwd_store, entry_id, new_path, new_id, timestamp) {
+                .Ok(pair) => pair
+                .Err(err) => fail .Store { err }
+            }
+        } else {
+            let leaf_store = cwd_store.clone()
+            let .Ok(()) = try leaf_store.set_leaf(entry_id) else {
+                fail .InvalidForkEntry {
+                    entry_id: entry_id.clone(),
+                    detail: "Invalid entry ID for forking",
+                }
+            }
+            match try clone_session_to_file(leaf_store, new_path, new_id, timestamp) {
+                .Ok(cs) => (cs, .None)
+                .Err(err) => fail .Store { err }
+            }
+        }
+    }
+
+    // Abort and settle outgoing session AFTER snapshotting the replacement store so the outgoing
+    // aborted turn stays isolated in the outgoing session.
+    rt.session.request_abort()
+    SessionRuntimeHooks.settle_outgoing_session()
+
+    let target_file = new_store.file_path.clone()
+    SessionRuntimeHooks.on_shutdown(.Fork, target_file)
+    rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, true)
+    SessionRuntimeHooks.on_start(.Fork, prev_file)
+    SessionRuntimeResult { cancelled: false, selected_text }
+}
