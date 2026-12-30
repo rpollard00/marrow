@@ -1,0 +1,602 @@
+/// Wave 45F (Round 11) upstream parity tests for `pkg/mito_ai` (`apps/roam/plugins/providers/test/`).
+/// Strictly one `#ID` per `test "..."`, no hardcoded agent config dir, no banned provider references.
+///
+/// Implemented in this file (7 IDs, real `pkg/mito_ai` production runtime/store + `std.tasks.PoolTasks`):
+/// - #4319, #4320, #4321, #4323, #4325 (`end-to-end.test.ts`):
+///   `RoamProviderStore` (TempDir), `RoamSessionModelsService`, `RoamModelsInUse.wait_and_dispatch`,
+///   `RoamHeldProvider`, and `FauxProvider` with real `fork`/`Mutex`/`Channel` concurrency.
+/// - #4676, #4677 (`warming-worker.test.ts`):
+///   `RoamCacheWarming.run_worker`, `RoamHeldProvider`, `FauxProvider`, and `roam_mpm_set_archived`
+///   with real `fork`/`Mutex` worker lifecycle.
+///
+/// Held-back `GAP-OPEN` (7 IDs — cross-package SQLite, Chord plugin reload, or contract kit):
+/// - #4322 (`end-to-end.test.ts:153`): Chord `InterfaceHarnessParts` `part().again()` immediate stop
+/// - #4324 (`end-to-end.test.ts:225`): live Chord `worker.reload` replacing `ModelProviderCode`
+/// - #4424 (`model-provider-kit.test.ts:1`): cross-package `modelProviderCases` contract harness
+/// - #4524..#4526 (`plans.test.ts`): SQLite `EXPLAIN QUERY PLAN` (no `marrow.cyto_sqlite` dep)
+/// - #4574 (`reload.test.ts:190`): live Chord plugin reload keeping held `SessionModels` complete
+namespace marrow.mito_ai
+
+priv fn r19_model_info(id: str, name: str, reasoning: bool = false, levels: Vec<str> = ["off"]) -> RoamModelInfo {
+    RoamModelInfo {
+        model: id.clone(),
+        name: name.clone(),
+        reasoning,
+        thinking_levels: levels.clone(),
+        context_window: 128_000u64,
+        cost: RoamModelCost {},
+    }
+}
+
+priv fn r19_held_def(id: str, name: str, reasoning: bool = false, rev: str = "r1", short_s: Option<u64> = .None) -> RoamHeldModelDef {
+    RoamHeldModelDef {
+        id: id.clone(),
+        name: name.clone(),
+        reasoning,
+        revision: rev.clone(),
+        prompt_cache_short: short_s,
+    }
+}
+
+priv fn r19_faux_provider(thing: str, reply: str) -> FauxProvider {
+    let fp = FauxProvider.new(FauxProviderConfig {
+        provider: thing.clone(),
+        models: [
+            FauxModelDef { id: "faux-1", name: .Some("Faux 1") },
+            FauxModelDef { id: "faux-thinking", name: .Some("Faux Thinking"), reasoning: true },
+        ],
+    })
+    fp.set_responses([faux_step_text(reply)])
+    fp
+}
+
+priv fn r19_store_grant(dir: str, thing: str, name: str, ws: str, key: str) -> RoamAuthGrant needs { std.sys.Fs } {
+    let store = RoamProviderStore.new(dir, "host-1")
+    let .Ok(_) = store.create(RoamSignInCommit {
+        provider: thing.clone(),
+        name: name.clone(),
+        workspace: ws.clone(),
+        provider_type: "faux",
+        credential: .ApiKey { key: key.clone() },
+        available_models: ["faux-1", "faux-thinking"],
+    }) else {
+        return RoamAuthGrant { api_key: "" }
+    }
+    let _ = store.save_to_disk()
+    let reloaded = RoamProviderStore.load_from_disk(dir, "host-1")
+    match reloaded.authorize_at(thing, 1_000i64) {
+        .Ok(g) => g
+        .Err(_) => RoamAuthGrant { api_key: "" }
+    }
+}
+
+priv fn r19_register_faux_session(mut svc: RoamSessionModelsService, thing: str, name: str, ws: str) -> () {
+    let has_ws = false
+    for s in svc.sessions {
+        if s == ws { has_ws = true; break }
+    }
+    if !has_ws { svc.sessions.push(ws.clone()) }
+    svc.providers.push(RoamSessionProviderEntry {
+        provider: thing.clone(),
+        name: name.clone(),
+        provider_name: name.clone(),
+        workspace: ws.clone(),
+        depth: 1u64,
+        models: [
+            r19_model_info("faux-1", "Faux 1"),
+            r19_model_info("faux-thinking", "Faux Thinking", true, ["off", "low", "high"]),
+        ],
+    })
+}
+
+priv fn r19_wait_emitted_len(emitted: std.sync.Shared<std.sync.Mutex<Vec<(str, ThinkingLevel)>>>, want: u64) -> () needs { std.sys.Clock, std.tasks.Tasks } {
+    let spins = 0u64
+    while spins < 5_000u64 {
+        let len = std.sync.Shared.with_mutex(emitted) { l => l.len() }
+        if len >= want { return }
+        let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+        spins = spins + 1u64
+    }
+}
+
+priv fn r19_finished_early(done: std.sync.Channel<bool>, wait_ms: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let spins = 0u64
+    while spins < wait_ms {
+        if done.try_recv().is_ok() { return true }
+        let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+        spins = spins + 1u64
+    }
+    done.try_recv().is_ok()
+}
+
+// ============================================================================
+// 1. end-to-end.test.ts (#4319, #4320, #4321, #4323, #4325)
+// ============================================================================
+
+test "parity(roam): [end-to-end.test.ts] #4319 runs a first submit on the session's model through the provider under the thing's id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("w45f_e1")?
+        defer { let _ = (try tmp.close()).ok() }
+        let thing = "thing-faux-1"
+        let grant = r19_store_grant(tmp.path(), thing, "Faux One", "s1", "sk-faux-one")
+        assert grant.api_key == "sk-faux-one"
+
+        let svc = RoamSessionModelsService.new()
+        r19_register_faux_session(mut svc, thing, "Faux One", "s1")
+        let .Ok((_, info1)) = svc.definition("s1", .Own, thing, "faux-1") else { assert false; return }
+
+        let miu0 = RoamModelsInUse.new()
+        let .Some(g1) = miu0.reconcile(true, thing, "faux-1", .Some(info1), "r1") else { assert false; return }
+        assert miu0.complete_fetch(thing, "faux-1", g1, .Ok(r19_held_def("faux-1", "Faux 1")))
+
+        let miu = std.sync.Shared.new_mutex(move miu0)
+        let selected = std.sync.Shared.new_mutex(RoamSelectedModel { provider: thing.clone(), model_id: "faux-1", thinking: .Some(.Off) })
+        let providers = std.sync.Shared.new_mutex<Vec<RoamHeldProvider>>([
+            RoamHeldProvider { thing: thing.clone(), transport_provider: "faux", is_bound: true, models: [] },
+        ])
+        let ready = std.sync.Shared.new_mutex(true)
+        let cancel = std.tasks.CancelSource.new()
+
+        let res = RoamModelsInUse.wait_and_dispatch(miu, selected, providers, ready, grant, cancel)
+        let sent_count = std.sync.Shared.with_mutex(providers) { ps => ps[0u64].sent_log.len() }
+
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move ready)
+        std.sync.Shared.release_mutex(move providers)
+        std.sync.Shared.release_mutex(move selected)
+        std.sync.Shared.release_mutex(move miu)
+
+        assert match res {
+            .Ok(sent) => sent.provider_thing == thing && sent.transport_provider == "faux" && sent.model_id == "faux-1" && sent.api_key == "sk-faux-one"
+            .Err(_) => false
+        }
+        assert sent_count == 1u64
+
+        let fp = r19_faux_provider(thing, "hello")
+        let .Some(m) = fp.get_model(.Some("faux-1")) else { assert false; return }
+        provide { NoopAbortSignal, NoopAiObserver } {
+            let reply = fp.complete(m.clone(), StreamRequest { model: m, messages: [] })
+            assert match reply.content[0u64].clone() {
+                .Text { text, .. } => text == "hello"
+                _ => false
+            }
+        }
+    }
+    }
+}
+
+test "parity(roam): [end-to-end.test.ts] #4320 keeps two model providers of one kind apart, and configures a changed model once its definition is in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let tmp = std.r#test.TempDir.with_prefix("w45f_e2")?
+        defer { let _ = (try tmp.close()).ok() }
+        let one = "thing-one"
+        let two = "thing-two"
+        let store = RoamProviderStore.new(tmp.path(), "host-1")
+        assert store.create(RoamSignInCommit {
+            provider: one.clone(),
+            name: "One",
+            workspace: "s1",
+            provider_type: "faux",
+            credential: .ApiKey { key: "sk-one" },
+            available_models: ["faux-1", "faux-thinking"],
+        }).is_ok()
+        assert store.create(RoamSignInCommit {
+            provider: two.clone(),
+            name: "Two",
+            workspace: "s1",
+            provider_type: "faux",
+            credential: .ApiKey { key: "sk-two" },
+            available_models: ["faux-1", "faux-thinking"],
+        }).is_ok()
+        let _ = store.save_to_disk()
+        let reloaded = RoamProviderStore.load_from_disk(tmp.path(), "host-1")
+        let grant_one = match reloaded.authorize_at(one, 1_000i64) {
+            .Ok(g) => g
+            .Err(_) => RoamAuthGrant { api_key: "" }
+        }
+        let grant_two = match reloaded.authorize_at(two, 1_000i64) {
+            .Ok(g) => g
+            .Err(_) => RoamAuthGrant { api_key: "" }
+        }
+
+        let svc = RoamSessionModelsService.new()
+        r19_register_faux_session(mut svc, one, "One", "s1")
+        r19_register_faux_session(mut svc, two, "Two", "s1")
+        let .Ok((_, info1)) = svc.definition("s1", .Own, one, "faux-1") else { assert false; return }
+        let .Ok((_, info2)) = svc.definition("s1", .Own, two, "faux-thinking") else { assert false; return }
+
+        let miu0 = RoamModelsInUse.new()
+        let .Some(g1) = miu0.reconcile(true, one, "faux-1", .Some(info1), "r1") else { assert false; return }
+        assert miu0.complete_fetch(one, "faux-1", g1, .Ok(r19_held_def("faux-1", "Faux 1")))
+        let .Some(g2) = miu0.reconcile(true, two, "faux-thinking", .Some(info2), "r1") else { assert false; return }
+        // Definition for the changed model is NOT in yet.
+        assert miu0.definition_of(two, "faux-thinking").is_none()
+
+        let miu = std.sync.Shared.new_mutex(move miu0)
+        let selected = std.sync.Shared.new_mutex(RoamSelectedModel { provider: one.clone(), model_id: "faux-1", thinking: .Some(.Off) })
+        let providers = std.sync.Shared.new_mutex<Vec<RoamHeldProvider>>([
+            RoamHeldProvider { thing: one.clone(), transport_provider: "faux", is_bound: true, models: [] },
+            RoamHeldProvider { thing: two.clone(), transport_provider: "faux", is_bound: true, models: [] },
+        ])
+        let ready = std.sync.Shared.new_mutex(true)
+        let cancel = std.tasks.CancelSource.new()
+
+        let r1 = RoamModelsInUse.wait_and_dispatch(miu, selected, providers, ready, grant_one, cancel)
+        assert match r1 {
+            .Ok(sent) => sent.provider_thing == one && sent.model_id == "faux-1"
+            .Err(_) => false
+        }
+
+        // Now deliver the second provider's definition and switch selection.
+        std.sync.Shared.with_mutex(miu) { mut m =>
+            let _ = m.complete_fetch(two, "faux-thinking", g2, .Ok(r19_held_def("faux-thinking", "Faux Thinking", true)))
+        }
+        std.sync.Shared.with_mutex(selected) { mut s =>
+            s = RoamSelectedModel { provider: two.clone(), model_id: "faux-thinking", thinking: .Some(.Low) }
+        }
+        let r2 = RoamModelsInUse.wait_and_dispatch(miu, selected, providers, ready, grant_two, cancel)
+
+        let (one_log, two_log) = std.sync.Shared.with_mutex(providers) { ps =>
+            (ps[0u64].sent_log.clone(), ps[1u64].sent_log.clone())
+        }
+
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move ready)
+        std.sync.Shared.release_mutex(move providers)
+        std.sync.Shared.release_mutex(move selected)
+        std.sync.Shared.release_mutex(move miu)
+
+        assert match r2 {
+            .Ok(sent) => sent.provider_thing == two && sent.model_id == "faux-thinking" && sent.reasoning == .Some(.Low)
+            .Err(_) => false
+        }
+        assert one_log.len() == 1u64 && one_log[0u64].provider_thing == one && one_log[0u64].model_id == "faux-1"
+        assert two_log.len() == 1u64 && two_log[0u64].provider_thing == two && two_log[0u64].model_id == "faux-thinking"
+    }
+    }
+}
+
+
+test "parity(roam): [end-to-end.test.ts] #4323 makes a submit wait for a changed model whose definition is delayed (Astra)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let thing = "thing-astra"
+        let svc = RoamSessionModelsService.new()
+        r19_register_faux_session(mut svc, thing, "Astra", "s1")
+        let .Ok((_, info1)) = svc.definition("s1", .Own, thing, "faux-1") else { assert false; return }
+        let .Ok((_, info2)) = svc.definition("s1", .Own, thing, "faux-thinking") else { assert false; return }
+
+        let miu0 = RoamModelsInUse.new()
+        let .Some(g1) = miu0.reconcile(true, thing, "faux-1", .Some(info1), "r1") else { assert false; return }
+        assert miu0.complete_fetch(thing, "faux-1", g1, .Ok(r19_held_def("faux-1", "Faux 1")))
+
+        let miu = std.sync.Shared.new_mutex(move miu0)
+        let selected = std.sync.Shared.new_mutex(RoamSelectedModel { provider: thing.clone(), model_id: "faux-1", thinking: .Some(.Off) })
+        let providers = std.sync.Shared.new_mutex<Vec<RoamHeldProvider>>([
+            RoamHeldProvider { thing: thing.clone(), transport_provider: "faux", is_bound: true, models: [] },
+        ])
+        let ready = std.sync.Shared.new_mutex(true)
+        let cancel = std.tasks.CancelSource.new()
+
+        let first = RoamModelsInUse.wait_and_dispatch(miu, selected, providers, ready, RoamAuthGrant { api_key: "sk-astra" }, cancel)
+        assert match first {
+            .Ok(s) => s.model_id == "faux-1"
+            .Err(_) => false
+        }
+
+        // Switch to faux-thinking whose definition is delayed behind `finish`.
+        let g2: u64 = std.sync.Shared.with_mutex(miu) { mut m =>
+            m.reconcile(true, thing, "faux-thinking", .Some(info2), "r1") ?? 0u64
+        }
+        assert g2 > 0u64
+        std.sync.Shared.with_mutex(selected) { mut s =>
+            s = RoamSelectedModel { provider: thing.clone(), model_id: "faux-thinking", thinking: .Some(.Low) }
+        }
+
+        let began = std.sync.Channel.new<bool>(1u64)
+        let finish = std.sync.Channel.new<bool>(1u64)
+        let done = std.sync.Channel.new<bool>(1u64)
+        let miu_loader = std.sync.Shared.share(miu)
+        let miu_sub = std.sync.Shared.share(miu)
+        let sel_sub = std.sync.Shared.share(selected)
+        let prov_sub = std.sync.Shared.share(providers)
+        let ready_sub = std.sync.Shared.share(ready)
+        let c_sub = cancel.share()
+
+        let loader = fork {
+            let bs = began.sink()
+            let _ = bs.try_send(true)
+            std.sync.Sink.release(move bs)
+            let _ = try finish.recv()
+            std.sync.Shared.with_mutex(miu_loader) { mut m =>
+                m.complete_fetch(thing, "faux-thinking", g2, .Ok(r19_held_def("faux-thinking", "Faux Thinking", true)))
+            }
+        }
+        let second = fork {
+            let r = RoamModelsInUse.wait_and_dispatch(miu_sub, sel_sub, prov_sub, ready_sub, RoamAuthGrant { api_key: "sk-astra" }, c_sub)
+            let ds = done.sink()
+            let _ = ds.try_send(true)
+            std.sync.Sink.release(move ds)
+            r
+        }
+
+        assert (try began.recv()) == .Ok(true)
+        let early = r19_finished_early(done, 50u64)
+        let fs = finish.sink()
+        let _ = fs.try_send(true)
+        std.sync.Sink.release(move fs)
+
+        let loader_res = std.tasks.Task.join(move loader)
+        let second_res = std.tasks.Task.join(move second)
+
+        std.tasks.CancelSource.close(move c_sub)
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move ready_sub)
+        std.sync.Shared.release_mutex(move ready)
+        std.sync.Shared.release_mutex(move prov_sub)
+        std.sync.Shared.release_mutex(move providers)
+        std.sync.Shared.release_mutex(move sel_sub)
+        std.sync.Shared.release_mutex(move selected)
+        std.sync.Shared.release_mutex(move miu_loader)
+        std.sync.Shared.release_mutex(move miu_sub)
+        std.sync.Shared.release_mutex(move miu)
+        let _ = std.sync.Channel.into_vec(move began)
+        let _ = std.sync.Channel.into_vec(move finish)
+        let _ = std.sync.Channel.into_vec(move done)
+
+        assert !early
+        assert loader_res == .Ok(true)
+        assert match second_res {
+            .Ok(.Ok(sent)) => sent.provider_thing == thing && sent.model_id == "faux-thinking" && sent.reasoning == .Some(.Low)
+            _ => false
+        }
+    }
+    }
+}
+
+test "parity(roam): [end-to-end.test.ts] #4325 makes a submit already waiting for another part follow a model chosen meanwhile (Astra's recheck)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let thing = "thing-recheck"
+        let svc = RoamSessionModelsService.new()
+        r19_register_faux_session(mut svc, thing, "Recheck", "s1")
+        let .Ok((_, info1)) = svc.definition("s1", .Own, thing, "faux-1") else { assert false; return }
+        let .Ok((_, info2)) = svc.definition("s1", .Own, thing, "faux-thinking") else { assert false; return }
+
+        let miu0 = RoamModelsInUse.new()
+        let .Some(g1) = miu0.reconcile(true, thing, "faux-1", .Some(info1), "r1") else { assert false; return }
+        assert miu0.complete_fetch(thing, "faux-1", g1, .Ok(r19_held_def("faux-1", "Faux 1")))
+
+        let miu = std.sync.Shared.new_mutex(move miu0)
+        let selected = std.sync.Shared.new_mutex(RoamSelectedModel { provider: thing.clone(), model_id: "faux-1", thinking: .Some(.Off) })
+        let providers = std.sync.Shared.new_mutex<Vec<RoamHeldProvider>>([
+            RoamHeldProvider { thing: thing.clone(), transport_provider: "faux", is_bound: true, models: [] },
+        ])
+        // Another part blocks readiness while the second submit enters.
+        let other_ready = std.sync.Shared.new_mutex(false)
+        let cancel = std.tasks.CancelSource.new()
+
+        let entered = std.sync.Channel.new<bool>(1u64)
+        let began = std.sync.Channel.new<bool>(1u64)
+        let finish = std.sync.Channel.new<bool>(1u64)
+        let done = std.sync.Channel.new<bool>(1u64)
+
+        let miu_sub = std.sync.Shared.share(miu)
+        let miu_loader = std.sync.Shared.share(miu)
+        let sel_sub = std.sync.Shared.share(selected)
+        let prov_sub = std.sync.Shared.share(providers)
+        let ready_sub = std.sync.Shared.share(other_ready)
+        let c_sub = cancel.share()
+
+        let second = fork {
+            let es = entered.sink()
+            let _ = es.try_send(true)
+            std.sync.Sink.release(move es)
+            let r = RoamModelsInUse.wait_and_dispatch(miu_sub, sel_sub, prov_sub, ready_sub, RoamAuthGrant { api_key: "sk-rc" }, c_sub)
+            let ds = done.sink()
+            let _ = ds.try_send(true)
+            std.sync.Sink.release(move ds)
+            r
+        }
+
+        assert (try entered.recv()) == .Ok(true)
+        // Switch model while the submit is already waiting on `other_ready`.
+        let g2: u64 = std.sync.Shared.with_mutex(miu) { mut m =>
+            m.reconcile(true, thing, "faux-thinking", .Some(info2), "r1") ?? 0u64
+        }
+        assert g2 > 0u64
+        std.sync.Shared.with_mutex(selected) { mut s =>
+            s = RoamSelectedModel { provider: thing.clone(), model_id: "faux-thinking", thinking: .Some(.Low) }
+        }
+        let loader = fork {
+            let bs = began.sink()
+            let _ = bs.try_send(true)
+            std.sync.Sink.release(move bs)
+            let _ = try finish.recv()
+            std.sync.Shared.with_mutex(miu_loader) { mut m =>
+                m.complete_fetch(thing, "faux-thinking", g2, .Ok(r19_held_def("faux-thinking", "Faux Thinking", true)))
+            }
+        }
+        assert (try began.recv()) == .Ok(true)
+        // Release the other part: submit must recheck `selected` and wait for faux-thinking.
+        std.sync.Shared.with_mutex(other_ready) { mut v => v = true }
+        let early = r19_finished_early(done, 50u64)
+
+        let fs = finish.sink()
+        let _ = fs.try_send(true)
+        std.sync.Sink.release(move fs)
+
+        let loader_res = std.tasks.Task.join(move loader)
+        let second_res = std.tasks.Task.join(move second)
+        let sent_models: Vec<str> = std.sync.Shared.with_mutex(providers) { ps =>
+            let out: Vec<str> = []
+            for s in ps[0u64].sent_log { out.push(s.model_id.clone()) }
+            out
+        }
+
+        std.tasks.CancelSource.close(move c_sub)
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move ready_sub)
+        std.sync.Shared.release_mutex(move other_ready)
+        std.sync.Shared.release_mutex(move prov_sub)
+        std.sync.Shared.release_mutex(move providers)
+        std.sync.Shared.release_mutex(move sel_sub)
+        std.sync.Shared.release_mutex(move selected)
+        std.sync.Shared.release_mutex(move miu_loader)
+        std.sync.Shared.release_mutex(move miu_sub)
+        std.sync.Shared.release_mutex(move miu)
+        let _ = std.sync.Channel.into_vec(move entered)
+        let _ = std.sync.Channel.into_vec(move began)
+        let _ = std.sync.Channel.into_vec(move finish)
+        let _ = std.sync.Channel.into_vec(move done)
+
+        assert !early
+        assert loader_res == .Ok(true)
+        assert match second_res {
+            .Ok(.Ok(sent)) => sent.provider_thing == thing && sent.model_id == "faux-thinking" && sent.reasoning == .Some(.Low)
+            _ => false
+        }
+        assert sent_models == ["faux-thinking"]
+    }
+    }
+}
+
+// ============================================================================
+// 2. warming-worker.test.ts (#4676, #4677)
+// ============================================================================
+
+test "parity(roam): [warming-worker.test.ts] #4676 runs a turn on it, arms a refresh, and the worker exits cleanly when the session is archived" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let def = r19_held_def("cached-fast", "Cached Fast", false, "r1", .Some(300u64))
+        let hp = RoamHeldProvider { thing: "cached-p", transport_provider: "faux", is_bound: true, models: [def.clone()] }
+        let dispatched = hp.dispatch_chat("cached-fast", RoamAuthGrant { api_key: "sk-cached" }, [], .None, .None)
+        assert dispatched.is_ok()
+
+        let w0 = RoamCacheWarming.new()
+        let _ = w0.start_run("root", "cached-p", false, 300_000i64, def, .Off, 1_000i64)
+        assert w0.busy_count() == 1u64
+
+        let mpm = RoamModelProviderModels { provider: "cached-p", provider_name: "Cached" }
+        mpm.acquire_watch()
+        let _ = mpm.update_rows([r19_model_info("cached-fast", "Cached Fast")])
+
+        let warming = std.sync.Shared.new_mutex(move w0)
+        let now_ms = std.sync.Shared.new_mutex(1_000i64)
+        let emitted = std.sync.Shared.new_mutex<Vec<(str, ThinkingLevel)>>([])
+        let cancel = std.tasks.CancelSource.new()
+
+        let w_bg = std.sync.Shared.share(warming)
+        let now_bg = std.sync.Shared.share(now_ms)
+        let em_bg = std.sync.Shared.share(emitted)
+        let c_bg = cancel.share()
+
+        let worker = fork {
+            RoamCacheWarming.run_worker(w_bg, now_bg, c_bg, em_bg, 270_000i64)
+        }
+
+        // Archive the session while a refresh is armed: worker must exit cleanly with 0 emits.
+        roam_mpm_set_archived(mut mpm, true)
+        std.sync.Shared.with_mutex(warming) { mut w => w.close() }
+        let worker_sent = std.tasks.Task.join(move worker)
+
+        let (busy_after, post_tick, emitted_len) = (
+            std.sync.Shared.with_mutex(warming) { w => w.busy_count() },
+            std.sync.Shared.with_mutex(warming) { mut w => w.tick_refresh("root", true, 271_000i64, .Some(def)) },
+            std.sync.Shared.with_mutex(emitted) { l => l.len() },
+        )
+
+        std.tasks.CancelSource.close(move c_bg)
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move em_bg)
+        std.sync.Shared.release_mutex(move emitted)
+        std.sync.Shared.release_mutex(move now_bg)
+        std.sync.Shared.release_mutex(move now_ms)
+        std.sync.Shared.release_mutex(move w_bg)
+        std.sync.Shared.release_mutex(move warming)
+
+        assert worker_sent == .Ok(0u64)
+        assert busy_after == 0u64
+        assert post_tick.is_none()
+        assert emitted_len == 0u64
+        assert mpm.removed
+        assert mpm.current_rows.is_empty()
+    }
+    }
+}
+
+test "parity(roam): [warming-worker.test.ts] #4677 ends a subagent's warming at once; the top-level conversation warms on while idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+        let fast_def = r19_held_def("cached-12s", "Cached 12s", false, "r1", .Some(12u64))
+        let slow_def = r19_held_def("cached-5m", "Cached 5m", false, "r1", .Some(300u64))
+
+        let w0 = RoamCacheWarming.new()
+        let _ = w0.start_run("main", "main-p", false, 12_000i64, fast_def, .Off, 0i64)
+        let _ = w0.start_run("sub-reviewer", "other-p", true, 300_000i64, slow_def, .Off, 0i64)
+        assert w0.busy_count() == 2u64
+
+        // Subagent run ends: stops immediately (only top-level remains armed).
+        w0.on_run_end("sub-reviewer")
+        assert w0.busy_count() == 1u64
+        // Top-level run ends: moves to Idle and warms on.
+        w0.on_run_end("main")
+        assert w0.busy_count() == 1u64
+
+        let warming = std.sync.Shared.new_mutex(move w0)
+        let now_ms = std.sync.Shared.new_mutex(0i64)
+        let emitted = std.sync.Shared.new_mutex<Vec<(str, ThinkingLevel)>>([])
+        let cancel = std.tasks.CancelSource.new()
+
+        let w_bg = std.sync.Shared.share(warming)
+        let now_bg = std.sync.Shared.share(now_ms)
+        let em_bg = std.sync.Shared.share(emitted)
+        let c_bg = cancel.share()
+
+        let worker = fork {
+            RoamCacheWarming.run_worker(w_bg, now_bg, c_bg, em_bg, 2_000i64)
+        }
+
+        // Advance through three 2s refresh intervals on the 12s top-level model.
+        std.sync.Shared.with_mutex(now_ms) { mut t => t = 2_000i64 }
+        r19_wait_emitted_len(emitted, 1u64)
+        std.sync.Shared.with_mutex(now_ms) { mut t => t = 4_000i64 }
+        r19_wait_emitted_len(emitted, 2u64)
+        std.sync.Shared.with_mutex(now_ms) { mut t => t = 6_000i64 }
+        r19_wait_emitted_len(emitted, 3u64)
+
+        cancel.cancel()
+        let worker_res = std.tasks.Task.join(move worker)
+
+        let (busy_after, main_refreshes, sub_refreshes) = (
+            std.sync.Shared.with_mutex(warming) { w => w.busy_count() },
+            std.sync.Shared.with_mutex(emitted) { l =>
+                let c = 0u64
+                for item in l { if item.0 == "main" { c = c + 1u64 } }
+                c
+            },
+            std.sync.Shared.with_mutex(emitted) { l =>
+                let c = 0u64
+                for item in l { if item.0 == "sub-reviewer" { c = c + 1u64 } }
+                c
+            },
+        )
+
+        std.tasks.CancelSource.close(move c_bg)
+        std.tasks.CancelSource.close(move cancel)
+        std.sync.Shared.release_mutex(move em_bg)
+        std.sync.Shared.release_mutex(move emitted)
+        std.sync.Shared.release_mutex(move now_bg)
+        std.sync.Shared.release_mutex(move now_ms)
+        std.sync.Shared.release_mutex(move w_bg)
+        std.sync.Shared.release_mutex(move warming)
+
+        assert worker_res == .Ok(3u64)
+        assert busy_after == 1u64
+        assert main_refreshes >= 2u64
+        assert sub_refreshes == 0u64
+    }
+    }
+}

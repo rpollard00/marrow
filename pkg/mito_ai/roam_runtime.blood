@@ -549,6 +549,100 @@ pub fn RoamModelsInUse.definition_of(miu: RoamModelsInUse, provider: str, model_
     miu.entries[idx].definition.clone()
 }
 
+/// Active model selection held by a session worker conversation.
+@derive(Eq, Show)
+pub struct RoamSelectedModel {
+    pub provider: str
+    pub model_id: str
+    pub thinking: Option<ThinkingLevel> = .None
+}
+
+/// Waits for `other_ready` and then for `selected`'s current `(provider, model_id)`
+/// definition to arrive in `miu`, re-reading `selected` on every wait cycle so a model
+/// chosen while waiting is followed instead of dispatching the earlier one. Dispatches
+/// strictly through the held provider matching `selected.provider`.
+pub fn RoamModelsInUse.wait_and_dispatch(
+    miu: std.sync.Shared<std.sync.Mutex<RoamModelsInUse>>,
+    selected: std.sync.Shared<std.sync.Mutex<RoamSelectedModel>>,
+    providers: std.sync.Shared<std.sync.Mutex<Vec<RoamHeldProvider>>>,
+    other_ready: std.sync.Shared<std.sync.Mutex<bool>>,
+    auth_grant: RoamAuthGrant,
+    cancel: std.tasks.CancelSource
+) -> std.Result<RoamSentRequest, RoamStoreError>
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let guard = 0u64
+    while guard < 10_000u64 {
+        guard = guard + 1u64
+        if cancel.is_cancelled() {
+            return .Err(RoamStoreError { code: "abort", message: "cancelled while waiting for model provider" })
+        }
+        let ready = std.sync.Shared.with_mutex(other_ready) { v => v }
+        if !ready {
+            let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+            continue
+        }
+        let sel = std.sync.Shared.with_mutex(selected) { s => s.clone() }
+        // 0 = pending, 1 = ready(def), 2 = refused
+        let state: (u8, Option<RoamHeldModelDef>) = std.sync.Shared.with_mutex(miu) { m =>
+            match rrt_find_in_use(m, sel.provider, sel.model_id) {
+                .None => (0u8, .None)
+                .Some(idx) => {
+                    let entry = m.entries[idx].clone()
+                    if entry.definition is .Some(def) {
+                        (1u8, .Some(def))
+                    } else if entry.refused {
+                        (2u8, .None)
+                    } else {
+                        (0u8, .None)
+                    }
+                }
+            }
+        }
+        if state.0 == 0u8 {
+            let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+            continue
+        }
+        if state.0 == 2u8 {
+            return .Err(RoamStoreError {
+                code: ROAM_ERR_NOT_OFFERED,
+                message: "providers: ${sel.provider} offers no model ${sel.model_id}",
+            })
+        }
+        let .Some(def) = state.1 else { continue }
+        let dispatched: std.Result<RoamSentRequest, RoamStoreError> =
+            std.sync.Shared.with_mutex(providers) { mut list =>
+                let hp_idx: Option<u64> = .None
+                for i in 0..list.len() {
+                    if list[i].thing == sel.provider {
+                        hp_idx = .Some(i)
+                        break
+                    }
+                }
+                let .Some(i) = hp_idx else {
+                    return .Err(RoamStoreError {
+                        code: ROAM_ERR_NOT_OFFERED,
+                        message: "providers: ${sel.provider} is not held",
+                    })
+                }
+                let seen_def = for j in 0..list[i].models.len() {
+                    if list[i].models[j].id == def.id {
+                        list[i].models[j] = def.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen_def {
+                    list[i].models.push(def.clone())
+                }
+                list[i].dispatch_chat(def.id, auth_grant.clone(), [], .None, sel.thinking, .None, .None)
+            }
+        return dispatched
+    }
+    .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "timed out waiting for model definition" })
+}
+
 /// Executes a real shell key command (`!cmd`) and records/clears problems on `store`.
 /// Aborts without executing if `cancelled` is true (e.g. route changed, model removed, or Use revoked).
 pub fn roam_resolve_key_command(
@@ -811,6 +905,59 @@ pub fn RoamCacheWarming.saved_thinking_of(w: RoamCacheWarming, conv_id: str) -> 
 pub fn RoamCacheWarming.close(mut w: RoamCacheWarming) -> () {
     w.closed = true
     w.runs = []
+}
+
+/// Runs a session's warming worker loop until `cancel` is triggered or `warming.close()` runs.
+/// Fires `tick_refresh` when an active conversation's entry age reaches `refresh_interval_ms`
+/// (or expires it at `ttl_ms`), recording each `(conversation_id, clamped_level)` sent.
+/// Exits cleanly with no further emits once closed (for example, when the session is archived).
+pub fn RoamCacheWarming.run_worker(
+    warming: std.sync.Shared<std.sync.Mutex<RoamCacheWarming>>,
+    now_ms_state: std.sync.Shared<std.sync.Mutex<i64>>,
+    cancel: std.tasks.CancelSource,
+    emitted: std.sync.Shared<std.sync.Mutex<Vec<(str, ThinkingLevel)>>>,
+    refresh_interval_ms: i64 = 2_000i64
+) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let sent: u64 = 0u64
+    let interval = if refresh_interval_ms > 0i64 { refresh_interval_ms } else { 1i64 }
+    while !cancel.is_cancelled() {
+        let now_ms = std.sync.Shared.with_mutex(now_ms_state) { t => t }
+        let (is_closed, batch): (bool, Vec<(str, ThinkingLevel)>) =
+            std.sync.Shared.with_mutex(warming) { mut w =>
+                if w.closed {
+                    return (true, [])
+                }
+                let ids: Vec<str> = []
+                let defs: Vec<RoamHeldModelDef> = []
+                for r in w.runs {
+                    let elapsed = now_ms - r.entry_at_ms
+                    if elapsed >= interval || elapsed >= r.ttl_ms {
+                        ids.push(r.conversation_id.clone())
+                        defs.push(r.model_def.clone())
+                    }
+                }
+                let out: Vec<(str, ThinkingLevel)> = []
+                for i in 0..ids.len() {
+                    if w.tick_refresh(ids[i], true, now_ms, .Some(defs[i].clone())) is .Some(lvl) {
+                        out.push((ids[i].clone(), lvl))
+                    }
+                }
+                (false, out)
+            }
+        if is_closed {
+            return sent
+        }
+        if !batch.is_empty() {
+            std.sync.Shared.with_mutex(emitted) { mut log =>
+                for item in batch {
+                    log.push(item.clone())
+                    sent = sent + 1u64
+                }
+            }
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+    }
+    sent
 }
 
 // ============================================================================
