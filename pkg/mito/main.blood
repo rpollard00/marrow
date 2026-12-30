@@ -79,13 +79,150 @@ pub layer CodemodeGuardedToolRunnerAdapter(
     }
 }
 
-/// Writes all queued stdout bytes via `std.sys.Stdio.write_out_or_broken_pipe`.
-/// Returns `true` when all bytes were written or stdout was cleanly closed (EPIPE).
+/// Default upper bound (ms) for flushing queued stdout writes before process exit (#19704).
+pub const STDOUT_FLUSH_TIMEOUT_MS: u64 = 1000u64
+
+/// Writes all queued stdout bytes via `std.sys.Stdio.write_out_no_sigpipe`, suppressing `SIGPIPE`
+/// on Linux via `pthread_sigmask` + `sigtimedwait` and treating `BrokenPipe` as a clean exit (#19705, #19706).
 pub fn flush_stdout_bytes(data: [u8]) -> bool needs { std.sys.Stdio } {
     if data.is_empty() { return true }
-    match try std.sys.Stdio.write_out_or_broken_pipe(data) {
-        .Ok(_) => true
-        .Err(_) => false
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(data)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .BrokenPipe
+    }
+}
+
+/// Waits for a queued stdout write signaled on `done_ch` to complete, returning `true` if it
+/// completed before `timeout_ms` elapsed and `false` if the timeout fired first (#19703, #19704).
+pub fn flush_stdout_pending_with_timeout(
+    done_ch: std.sync.Channel<bool>,
+    timeout_ms: u64
+) -> bool needs { std.sys.Clock } {
+    let waited_ms: u64 = 0u64
+    let step_ms: u64 = 1u64
+    loop {
+        match done_ch.try_recv() {
+            .Ok(_) => return true
+            _ => ()
+        }
+        if waited_ms >= timeout_ms {
+            return false
+        }
+        let rem = timeout_ms - waited_ms
+        let nap = if rem < step_ms { rem } else { step_ms }
+        std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+        waited_ms += nap
+    }
+}
+
+/// Real POSIX signal shutdown handler registry backed by `std.sys.SignalWatcher`
+/// (Linux `sigprocmask(SIG_BLOCK)` + `signalfd`, `#20648`, `#20895`, `#20896`, `#20898`, `#21668`, `#21685`).
+pub linear struct SignalShutdownRegistry {
+    pub watcher: Option<std.sys.SignalWatcher>
+}
+
+pub fn SignalShutdownRegistry.register(signals: Vec<std.sys.Signal>) -> SignalShutdownRegistry
+    needs { std.sys.Signals }
+{
+    match try std.sys.Signals.open(signals) {
+        .Ok(w) => SignalShutdownRegistry { watcher: .Some(move w) }
+        .Err(_) => SignalShutdownRegistry { watcher: .None }
+    }
+}
+
+pub fn SignalShutdownRegistry.try_recv(reg: SignalShutdownRegistry) -> Option<std.sys.Signal>
+    needs { std.sys.Signals }
+{
+    match reg.watcher {
+        .Some(w) => (try std.sys.Signals.try_recv(w)).ok() ?? .None
+        .None => .None
+    }
+}
+
+pub fn SignalShutdownRegistry.unregister(move reg: SignalShutdownRegistry) -> ()
+    needs { std.sys.Signals }
+{
+    let SignalShutdownRegistry { watcher } = move reg
+    match move watcher {
+        .Some(w) => {
+            let _ = (try std.sys.Signals.close(move w)).ok()
+        }
+        .None => ()
+    }
+}
+
+/// Keeps signal handlers registered while signal-triggered cleanup (`dispose`, `drainInput`,
+/// `stop`) is pending, only unregistering after cleanup finishes (#5724 / #21685).
+pub fn run_signal_triggered_shutdown(
+    move reg: SignalShutdownRegistry,
+    dispose_done_ch: std.sync.Channel<bool>,
+    on_step: (str, bool) -> (),
+    on_exit: (u8) -> (),
+    from_signal: bool
+) -> u8
+    needs { std.sys.Signals, std.sys.Clock }
+{
+    let saw_signal = from_signal
+    let exit_code = if from_signal { 143u8 } else { 0u8 }
+    loop {
+        if dispose_done_ch.try_recv() is .Ok(_) {
+            break
+        }
+        if reg.try_recv() is .Some(sig) {
+            if saw_signal {
+                exit_code = 128u8 + std.sys.Signal.number(sig).to_u8()
+                on_exit(exit_code)
+                break
+            }
+            saw_signal = true
+            exit_code = 128u8 + std.sys.Signal.number(sig).to_u8()
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    on_step("drainInput", reg.watcher.is_some())
+    on_step("stop", reg.watcher.is_some())
+    SignalShutdownRegistry.unregister(move reg)
+    on_step("unregister", false)
+    exit_code
+}
+
+/// Waits for final print-mode disposal while handling real POSIX `SIGTERM`:
+/// the 1st `SIGTERM` waits for disposal to complete; a repeated `SIGTERM` immediately
+/// invokes `on_force_exit(143u8)`; always unregisters the watcher before returning (#20648).
+pub fn await_print_mode_disposal_with_signals(
+    move reg: SignalShutdownRegistry,
+    dispose_done_ch: std.sync.Channel<bool>,
+    on_signal: (u64) -> (),
+    on_force_exit: (u8) -> (),
+    normal_exit_code: u8
+) -> u8
+    needs { std.sys.Signals, std.sys.Clock }
+{
+    let sigterm_count: u64 = 0u64
+    let forced = false
+    loop {
+        if dispose_done_ch.try_recv() is .Ok(_) {
+            break
+        }
+        if reg.try_recv() is .Some(sig) {
+            sigterm_count += 1u64
+            on_signal(sigterm_count)
+            if sigterm_count >= 2u64 && !forced {
+                forced = true
+                on_force_exit(128u8 + std.sys.Signal.number(sig).to_u8())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    SignalShutdownRegistry.unregister(move reg)
+    if forced {
+        143u8
+    } else if sigterm_count == 1u64 {
+        143u8
+    } else {
+        normal_exit_code
     }
 }
 
@@ -813,6 +950,57 @@ pub fn finalize_print_mode_exit(
     report.exit_code
 }
 
+/// Emits `session_shutdown` on `ext_host`, reports assistant errors or length truncation
+/// to stderr, waits for disposal while handling real POSIX `SIGTERM`, and returns
+/// the exact print/JSON mode exit code (`0`, `1`, or `143` on repeated `SIGTERM`, `#20648`).
+pub fn finalize_print_mode_exit_with_signals(
+    last_opt: Option<marrow.mito_ai.AssistantMessage>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    cwd: str,
+) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+{
+    let reg = SignalShutdownRegistry.register([.Term])
+    let dispose_done = std.sync.Channel.new<bool>(1u64)
+    defer std.sync.Channel.release(move dispose_done)
+    let opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: false }
+    let report = evaluate_print_mode_exit(last_opt)
+    for line in report.stderr_lines {
+        std.sys.Stdio.eprintln(line)
+    }
+    let code = scope {
+        let w = fork {
+            let _ = ext_host_emit_event(ext_host, "session_shutdown", "{\"reason\":\"quit\"}", opts)
+            let _ = dispose_done.try_send(true)
+        }
+        let c = await_print_mode_disposal_with_signals(
+            move reg,
+            dispose_done,
+            { _n => () },
+            { _fc => () },
+            report.exit_code
+        )
+        std.tasks.Task.join(move w)
+        c
+    }
+    let flush_ch = std.sync.Channel.new<bool>(1u64)
+    defer std.sync.Channel.release(move flush_ch)
+    let _ = scope {
+        let fw = fork {
+            let _ = flush_stdout_bytes([])
+            let _ = flush_ch.try_send(true)
+        }
+        let flushed = flush_stdout_pending_with_timeout(flush_ch, STDOUT_FLUSH_TIMEOUT_MS)
+        if flushed {
+            std.tasks.Task.join(move fw)
+        } else {
+            std.tasks.Task.cancel(move fw)
+        }
+        flushed
+    }
+    code
+}
+
 priv fn run_mode_dispatch(
     ctx: StartupContext,
     mut eng: marrow.mito_core.SessionEngine,
@@ -831,6 +1019,7 @@ priv fn run_mode_dispatch(
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi,
@@ -972,7 +1161,7 @@ priv fn run_mode_dispatch(
                             }
                             let ab_str = if was_aborted { "true" } else { "false" }
                             write_stdout_line("{\"type\":\"agent_settled\",\"aborted\":$ab_str}")
-                            finalize_print_mode_exit(last_opt, ext_host, ctx.cwd)
+                            finalize_print_mode_exit_with_signals(last_opt, ext_host, ctx.cwd)
                         }
                         .Err(err) => {
                             let opts = marrow.mito_extensions.ExtCallOptions { cwd: ctx.cwd.clone(), has_ui: false }
@@ -1014,7 +1203,7 @@ priv fn run_mode_dispatch(
                                     }
                                 }
                             }
-                            finalize_print_mode_exit(last_opt, ext_host, ctx.cwd)
+                            finalize_print_mode_exit_with_signals(last_opt, ext_host, ctx.cwd)
                         }
                         .Err(err) => {
                             let opts = marrow.mito_extensions.ExtCallOptions { cwd: ctx.cwd.clone(), has_ui: false }
@@ -1049,6 +1238,7 @@ priv fn run_with_durable_store(
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi,
@@ -1339,6 +1529,7 @@ pub fn run_cli(args: CliArgs) -> u8
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi,
@@ -1878,7 +2069,7 @@ pub fn main() -> u8 {
         marrow.cyto_sqlite.SqlSys
     } {
         let raw_args = std.os.args()
-        match try parse_cli_args(raw_args) {
+        let exit_code = match try parse_cli_args(raw_args) {
             .Ok(parsed) => run_cli(parsed)
             .Err(err) => {
                 std.sys.Stdio.eprintln("pi: ${err.format()}")
@@ -1886,5 +2077,6 @@ pub fn main() -> u8 {
                 2u8
             }
         }
+        exit_code
     }
 }
