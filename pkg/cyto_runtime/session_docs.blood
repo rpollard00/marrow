@@ -1,0 +1,2127 @@
+/// Real SQLite-backed session document engine (`marrow.cyto_runtime`):
+/// - Document definitions with strict positive-integer version validation
+/// - Structured replayable `DocOp`s (`Set`, `Delete`, `Append`, `Splice`, `ReplaceRoot`)
+/// - Checkpoint predicate (`checkpoint_when`) with exact `deltas_since_base`, rollback, and no-op handling
+/// - Read-only cold-load migrations, required migration bases on first write/retire, historical `as_of`
+///   snapshots across fork ancestry and incarnations, and tracker cache across definition versions
+/// - Deferred commits (`PersistenceMode.Deferred`) with coalesced ops, overflow base (`MAX_PENDING_OPS`),
+///   deadline scheduling, retention pinning, unload/reload/retire/close flushes, and separate
+///   memory vs stored publications
+/// - Policy-aware atomic conversation forks (`AsOf`, `Current`, `Initial`), ancestor selection,
+///   raw stored-version copy, migration+override coalescing, duplicate/source-write rejection, rollback,
+///   and multi-page family member copy.
+namespace marrow.cyto_runtime
+
+pub const DEFAULT_DOC_RETENTION_MS: i64 = 600_000i64
+pub const DEFAULT_DEFER_WITHIN_MS: i64 = 1_000i64
+pub const MAX_PENDING_DOC_OPS: u64 = 10_000u64
+pub const DOC_META_NAMESPACE: str = "cyto.docmeta"
+
+@derive(Copy, Eq, Show)
+pub enum DocHistoryMode {
+    Latest
+    Rewindable
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocSemanticForkMode {
+    AsOf
+    Current
+    Initial
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocScopeKind {
+    Session
+    Conversation
+    Task
+}
+
+@derive(Copy, Eq, Show)
+pub enum PersistenceMode {
+    Immediate
+    Deferred { within_ms: i64 }
+    DeferredInfinite
+}
+
+/// Validates a `withinMs` value passed for deferred commits (`session-deferred-commits.test.ts` #23626).
+/// Rejects negative numbers and NaN; maps `+Infinity` to `DeferredInfinite`.
+pub fn validate_persistence_mode(is_deferred: bool, raw_ms: f64, is_nan: bool, is_pos_inf: bool) -> Result<PersistenceMode, str> {
+    if !is_deferred {
+        return .Ok(.Immediate)
+    }
+    if is_nan {
+        return .Err("TypeError: withinMs must be a non-negative number of milliseconds")
+    }
+    if is_pos_inf {
+        return .Ok(.DeferredInfinite)
+    }
+    if raw_ms < 0.0 {
+        return .Err("TypeError: withinMs must be a non-negative number of milliseconds")
+    }
+    .Ok(.Deferred { within_ms: raw_ms.to_i64() })
+}
+
+/// Resolves a retention window (`session-document-retention.test.ts` #23666).
+/// NaN or negative falls back to `DEFAULT_DOC_RETENTION_MS` (600_000 ms);
+/// `+Infinity` maps to `None` (never evict).
+pub fn normalize_retention_ms(raw_ms: f64, is_nan: bool, is_pos_inf: bool) -> Option<i64> {
+    if is_pos_inf {
+        return .None
+    }
+    if is_nan || raw_ms < 0.0 {
+        return .Some(DEFAULT_DOC_RETENTION_MS)
+    }
+    .Some(raw_ms.to_i64())
+}
+
+@derive(Eq, Show)
+pub struct DocDefinition {
+    pub kind: str
+    pub version: u32
+    pub scope_kind: DocScopeKind
+    pub family: bool
+    pub history: DocHistoryMode
+    pub fork: DocSemanticForkMode
+    pub initial_json: str
+    pub has_migrate: bool
+}
+
+/// Validates document definition version semantics (`session-definitions.test.ts` #23648).
+/// Version must be a positive integer (>= 1); empty `kind` is explicitly allowed.
+pub fn define_doc_checked(
+    kind: str,
+    raw_version: f64,
+    is_nan: bool,
+    scope_kind: DocScopeKind,
+    family: bool,
+    history: DocHistoryMode,
+    fork: DocSemanticForkMode,
+    initial_json: str,
+    has_migrate: bool
+) -> Result<DocDefinition, str> {
+    if is_nan || raw_version < 1.0 {
+        return .Err("Document version must be a positive integer")
+    }
+    let truncated = raw_version.to_i64()
+    if truncated.to_f64() != raw_version {
+        return .Err("Document version must be a positive integer")
+    }
+    .Ok(DocDefinition {
+        kind: kind.clone()
+        version: truncated.to_u32()
+        scope_kind
+        family
+        history
+        fork
+        initial_json: initial_json.clone()
+        has_migrate
+    })
+}
+
+pub fn DocDefinition.matches_semantics(def: DocDefinition, meta: DocMeta) -> bool {
+    meta_matches_def(meta, def)
+}
+
+/// Structured replayable document/view operation mirroring upstream chord delta ops.
+@derive(Eq, Show, std.Json)
+pub enum DocOp {
+    Set { path: Vec<str>, value_json: str }
+    Delete { path: Vec<str> }
+    Append { path: Vec<str>, text: str }
+    Splice { path: Vec<str>, index: u64, remove_count: u64, insert_json: Vec<str> }
+    ReplaceRoot { value_json: str }
+    TrimStart { path: Vec<str>, drop_chars: u64 }
+}
+
+pub fn DocOp.op_code(op: DocOp) -> str {
+    match op {
+        .Set { .. } => "s"
+        .Delete { .. } => "d"
+        .Append { .. } => "a"
+        .Splice { .. } => "p"
+        .ReplaceRoot { .. } => "r"
+        .TrimStart { .. } => "t"
+    }
+}
+
+priv fn doc_op_str_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn doc_op_unquote(raw: str) -> Option<str> {
+    (try std.json.decode<str>(raw)).ok()
+}
+
+priv fn doc_json_ws(bytes: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn doc_json_scan_value(bytes: [u8], start: u64) -> Result<u64, str> {
+    let i = doc_json_ws(bytes, start)
+    if i >= bytes.len() { return .Err("unexpected EOF") }
+    let b = bytes[i]
+    if b == 34u8 {
+        i += 1u64
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == 92u8 {
+                i += 2u64
+            } else if c == 34u8 {
+                return .Ok(i + 1u64)
+            } else {
+                i += 1u64
+            }
+        }
+        return .Err("unterminated string")
+    }
+    if b == 123u8 || b == 91u8 {
+        let close_b: u8 = if b == 123u8 { 125u8 } else { 93u8 }
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < bytes.len() && depth > 0u64 {
+            let c = bytes[i]
+            if c == 34u8 {
+                i = doc_json_scan_value(bytes, i)?
+            } else if c == b {
+                depth += 1u64
+                i += 1u64
+            } else if c == close_b {
+                depth -= 1u64
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        if depth != 0u64 { return .Err("unterminated container") }
+        return .Ok(i)
+    }
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    .Ok(i)
+}
+
+priv fn doc_json_slice(bytes: [u8], start: u64, end_pos: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end_pos - start)
+    for i in start..end_pos {
+        out.push_byte(bytes[i])
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn parse_json_object_fields(raw: str) -> Result<Vec<(str, str)>, str> {
+    let buf = std.bytes.of_str(raw)
+    let bytes = buf.view_of()
+    let i = doc_json_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 {
+        return .Err("expected JSON object")
+    }
+    i = doc_json_ws(bytes, i + 1u64)
+    let fields: Vec<(str, str)> = []
+    if i < bytes.len() && bytes[i] == 125u8 {
+        return .Ok(fields)
+    }
+    while i < bytes.len() {
+        i = doc_json_ws(bytes, i)
+        let kend = doc_json_scan_value(bytes, i)?
+        let k_raw = doc_json_slice(bytes, i, kend)
+        let .Some(key) = doc_op_unquote(k_raw) else { return .Err("invalid object key") }
+        i = doc_json_ws(bytes, kend)
+        if i >= bytes.len() || bytes[i] != 58u8 { return .Err("expected ':'") }
+        i = doc_json_ws(bytes, i + 1u64)
+        let vend = doc_json_scan_value(bytes, i)?
+        let val = doc_json_slice(bytes, i, vend)
+        fields.push((key, val))
+        i = doc_json_ws(bytes, vend)
+        if i >= bytes.len() { break }
+        if bytes[i] == 44u8 {
+            i += 1u64
+        } else if bytes[i] == 125u8 {
+            break
+        } else {
+            return .Err("expected ',' or '}'")
+        }
+    }
+    .Ok(fields)
+}
+
+priv fn encode_json_object_fields(fields: Vec<(str, str)>) -> str {
+    let out = "{"
+    for i in 0..fields.len() {
+        if i > 0u64 { out = "${out}," }
+        let (k, v) = fields[i].clone()
+        out = "${out}${doc_op_str_escape(k)}:$v"
+    }
+    "${out}}"
+}
+
+priv fn parse_json_array_items(raw: str) -> Result<Vec<str>, str> {
+    let buf = std.bytes.of_str(raw)
+    let bytes = buf.view_of()
+    let i = doc_json_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 91u8 {
+        return .Err("expected JSON array")
+    }
+    i = doc_json_ws(bytes, i + 1u64)
+    let items: Vec<str> = []
+    if i < bytes.len() && bytes[i] == 93u8 {
+        return .Ok(items)
+    }
+    while i < bytes.len() {
+        i = doc_json_ws(bytes, i)
+        let vend = doc_json_scan_value(bytes, i)?
+        items.push(doc_json_slice(bytes, i, vend))
+        i = doc_json_ws(bytes, vend)
+        if i >= bytes.len() { break }
+        if bytes[i] == 44u8 {
+            i += 1u64
+        } else if bytes[i] == 93u8 {
+            break
+        } else {
+            return .Err("expected ',' or ']'")
+        }
+    }
+    .Ok(items)
+}
+
+priv fn encode_json_array_items(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out = "${out}," }
+        out = "${out}${items[i]}"
+    }
+    "${out}]"
+}
+
+priv fn json_field_get(obj_json: str, key: str) -> Option<str> {
+    let .Ok(fields) = parse_json_object_fields(obj_json) else { return .None }
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        if k == key { return .Some(v) }
+    }
+    .None
+}
+
+priv fn json_set_at_path(doc_json: str, path: Vec<str>, idx: u64, value_json: str) -> Result<str, str> {
+    if idx >= path.len() {
+        return .Ok(value_json.clone())
+    }
+    let seg = path[idx].clone()
+    let trimmed = doc_json.trim()
+    if trimmed.starts_with("[") {
+        let items = parse_json_array_items(trimmed)?
+        let ai_opt: Option<u64> = try seg.parse_u64()
+        let .Some(ai) = ai_opt else { return .Err("invalid array index: $seg") }
+        let updated = if ai < items.len() {
+            json_set_at_path(items[ai].clone(), path, idx + 1u64, value_json)?
+        } else {
+            json_set_at_path("{}", path, idx + 1u64, value_json)?
+        }
+        if ai < items.len() {
+            items[ai] = updated
+        } else {
+            while items.len() < ai { items.push("null") }
+            items.push(updated)
+        }
+        return .Ok(encode_json_array_items(items))
+    }
+    let fields = if trimmed.starts_with("{") { parse_json_object_fields(trimmed)? } else { [] }
+    let found = false
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        if k == seg {
+            let updated = json_set_at_path(v, path, idx + 1u64, value_json)?
+            fields[i] = (k, updated)
+            found = true
+            break
+        }
+    }
+    if !found {
+        let updated = json_set_at_path("{}", path, idx + 1u64, value_json)?
+        fields.push((seg, updated))
+    }
+    .Ok(encode_json_object_fields(fields))
+}
+
+priv fn json_delete_at_path(doc_json: str, path: Vec<str>, idx: u64) -> Result<str, str> {
+    if idx >= path.len() { return .Ok(doc_json.clone()) }
+    let seg = path[idx].clone()
+    let fields = parse_json_object_fields(doc_json)?
+    if idx + 1u64 == path.len() {
+        let out: Vec<(str, str)> = []
+        for i in 0..fields.len() {
+            let (k, v) = fields[i].clone()
+            if k != seg { out.push((k, v)) }
+        }
+        return .Ok(encode_json_object_fields(out))
+    }
+    for i in 0..fields.len() {
+        let (k, v) = fields[i].clone()
+        if k == seg {
+            fields[i] = (k, json_delete_at_path(v, path, idx + 1u64)?)
+            break
+        }
+    }
+    .Ok(encode_json_object_fields(fields))
+}
+
+priv fn json_get_at_path(doc_json: str, path: Vec<str>) -> Option<str> {
+    let cur = doc_json.clone()
+    for idx in 0..path.len() {
+        let seg = path[idx].clone()
+        let trimmed = cur.trim()
+        if trimmed.starts_with("[") {
+            let .Ok(items) = parse_json_array_items(trimmed) else { return .None }
+            let ai_opt: Option<u64> = try seg.parse_u64()
+            let .Some(ai) = ai_opt else { return .None }
+            if ai >= items.len() { return .None }
+            cur = items[ai].clone()
+        } else {
+            let .Some(next) = json_field_get(trimmed, seg) else { return .None }
+            cur = next
+        }
+    }
+    .Some(cur)
+}
+
+priv fn drop_prefix_chars(s: str, drop_n: u64) -> str {
+    let raw = std.bytes.of_str(s)
+    let skipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() && skipped < drop_n {
+        let b = raw[i]
+        i += 1u64
+        if b < 128u8 || b >= 192u8 {
+            skipped += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - i)
+    while i < raw.len() {
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Applies one structured `DocOp` immutably to a JSON document string.
+pub fn apply_doc_op(base_json: str, op: DocOp) -> Result<str, str> {
+    match op {
+        .ReplaceRoot { value_json } => {
+            strict_compact_json(value_json)
+        }
+        .Set { path, value_json } => {
+            let clean = strict_compact_json(value_json)?
+            json_set_at_path(base_json, path, 0u64, clean)
+        }
+        .Delete { path } => {
+            json_delete_at_path(base_json, path, 0u64)
+        }
+        .Append { path, text } => {
+            let prev_raw = json_get_at_path(base_json, path) ?? "\"\""
+            let prev = doc_op_unquote(prev_raw) ?? ""
+            let next = doc_op_str_escape("${prev}$text")
+            json_set_at_path(base_json, path, 0u64, next)
+        }
+        .TrimStart { path, drop_chars } => {
+            let prev_raw = json_get_at_path(base_json, path) ?? "\"\""
+            let prev = doc_op_unquote(prev_raw) ?? ""
+            let next = doc_op_str_escape(drop_prefix_chars(prev, drop_chars))
+            json_set_at_path(base_json, path, 0u64, next)
+        }
+        .Splice { path, index, remove_count, insert_json } => {
+            let arr_raw = json_get_at_path(base_json, path) ?? "[]"
+            let items = parse_json_array_items(arr_raw)?
+            let out: Vec<str> = []
+            let start = if index > items.len() { items.len() } else { index }
+            for i in 0..start {
+                out.push(items[i].clone())
+            }
+            for i in 0..insert_json.len() {
+                out.push(strict_compact_json(insert_json[i].clone())?)
+            }
+            let resume = if start + remove_count > items.len() { items.len() } else { start + remove_count }
+            for i in resume..items.len() {
+                out.push(items[i].clone())
+            }
+            json_set_at_path(base_json, path, 0u64, encode_json_array_items(out))
+        }
+    }
+}
+
+/// Applies a sequence of `DocOp`s immutably to a JSON document string.
+pub fn apply_doc_ops(base_json: str, ops: Vec<DocOp>) -> Result<str, str> {
+    let cur = base_json.clone()
+    for i in 0..ops.len() {
+        cur = apply_doc_op(cur, ops[i].clone())?
+    }
+    .Ok(cur)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DocRevisionSnap {
+    pub commit_seq: u64
+    pub version: u32
+    pub is_delta: bool
+    pub value_json: str
+    pub ops_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DocMeta {
+    pub version: u32
+    pub family: bool
+    pub history_rewindable: bool
+    pub fork_mode: str
+    pub deltas_since_base: u64
+    pub revisions: Vec<DocRevisionSnap>
+}
+
+priv fn doc_fork_mode_str(m: DocSemanticForkMode) -> str {
+    match m {
+        .AsOf => "asOf"
+        .Current => "current"
+        .Initial => "initial"
+    }
+}
+
+priv fn parse_doc_fork_mode(s: str) -> DocSemanticForkMode {
+    if s == "asOf" { return .AsOf }
+    if s == "current" { return .Current }
+    .Initial
+}
+
+priv fn doc_meta_ns() -> Option<marrow.cyto_core.MemoNamespace> {
+    (try marrow.cyto_core.MemoNamespace.parse(DOC_META_NAMESPACE)).ok()
+}
+
+priv fn doc_meta_key(doc_id: marrow.cyto_core.DocumentId) -> str {
+    "doc_${doc_id.raw}"
+}
+
+priv fn load_doc_meta(snap: marrow.cyto_core.SnapshotView, doc: marrow.cyto_core.DocumentRecord) -> DocMeta {
+    if doc_meta_ns() is .Some(ns) {
+        let full = ns.key(doc_meta_key(doc.id))
+        if snap.memos.get_cloned_str(full) is .Some(raw) {
+            if (try std.json.decode<DocMeta>(raw)) is .Ok(m) {
+                return m
+            }
+        }
+    }
+    DocMeta {
+        version: doc.version
+        family: doc.family
+        history_rewindable: false
+        fork_mode: "initial"
+        deltas_since_base: 0u64
+        revisions: [DocRevisionSnap {
+            commit_seq: doc.created_at.raw
+            version: doc.version
+            is_delta: false
+            value_json: doc.value_json.clone()
+            ops_json: "[]"
+        }]
+    }
+}
+
+priv fn meta_matches_def(meta: DocMeta, def: DocDefinition) -> bool {
+    let h_match = meta.history_rewindable == (def.history == .Rewindable)
+    let f_match = meta.fork_mode == doc_fork_mode_str(def.fork)
+    h_match && f_match && meta.family == def.family
+}
+
+@derive(Eq, Show)
+pub enum DocWriteKind {
+    Create
+    Change { is_delta: bool }
+    Retire
+    Copy { source_doc_id: marrow.cyto_core.DocumentId }
+}
+
+@derive(Eq, Show)
+pub struct DocWriteRecord {
+    pub doc_id: marrow.cyto_core.DocumentId
+    pub kind: str
+    pub write_kind: DocWriteKind
+    pub version: u32
+    pub ops: Vec<DocOp>
+    pub value_json: str
+}
+
+@derive(Eq, Show)
+pub struct DocObserverEvent {
+    pub value_json: str
+    pub ops: Vec<DocOp>
+    pub retired: bool
+    pub version: u32
+    pub commit_seq: u64
+    pub is_memory: bool
+    pub ended: Option<str>
+    pub close_token: u64
+}
+
+priv struct RegisteredDocObserver {
+    id: u64
+    kind: str
+    scope: marrow.cyto_core.DocumentScope
+    key: str
+    expected_version: u32
+    active: bool
+    events: Vec<DocObserverEvent>
+    throw_on_next: Option<str>
+}
+
+priv struct HeldDeferredEntry {
+    doc_id: marrow.cyto_core.DocumentId
+    kind: str
+    scope: marrow.cyto_core.DocumentScope
+    key: str
+    version: u32
+    ops: Vec<DocOp>
+    base_selected: bool
+    overflowed: bool
+    current_value_json: str
+    deadline_ms: Option<i64>
+    deltas_since_base: u64
+    created_at_seq: u64
+    family: bool
+}
+
+priv struct CachedVersionedDoc {
+    doc_id: marrow.cyto_core.DocumentId
+    kind: str
+    scope: marrow.cyto_core.DocumentScope
+    key: str
+    stored_version: u32
+    cached_version: u32
+    value_json: str
+    in_memory_migrated: bool
+    last_access_ms: i64
+    deltas_since_base: u64
+    created_at_seq: u64
+    family: bool
+    history_rewindable: bool
+    fork_mode: str
+}
+
+@derive(Eq, Show)
+pub struct DocCacheSizes {
+    pub cached: u64
+    pub held: u64
+    pub attached: u64
+    pub sweeps: u64
+}
+
+@derive(Eq, Show)
+pub struct DocCommitOutcome {
+    pub commit_seq: u64
+    pub stored_to_db: bool
+    pub held_in_memory: bool
+    pub writes: Vec<DocWriteRecord>
+    pub published_ops: Vec<DocOp>
+}
+
+@derive(Eq, Show)
+pub struct DocTxMutation {
+    pub def: DocDefinition
+    pub scope: marrow.cyto_core.DocumentScope
+    pub key: str
+    pub ops: Vec<DocOp>
+    pub retire: bool
+    pub recreate_after_retire: bool
+}
+
+/// Real SQLite-backed document transaction, checkpoint, migration, deferred-commit,
+/// retention, and observer engine layered over `DurableSession`.
+pub struct SessionDocEngine {
+    pub retention_ms: Option<i64>
+    pub default_defer_within_ms: i64
+    pub next_deferred_deadline_ms: Option<i64>
+    pub sweep_count: u64
+    pub migration_count: u64
+    pub checkpoint_calls: u64
+    pub close_token: u64
+    pub storage_commits: Vec<Vec<DocWriteRecord>>
+    pub host_publications: Vec<(u64, Vec<DocWriteRecord>)>
+    pub observer_publications: Vec<(bool, Vec<DocOp>)>
+    pub reports: Vec<str>
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub document_reads: u64
+    priv cache: Map<marrow.cyto_core.DocumentId, CachedVersionedDoc>
+    priv held: Map<marrow.cyto_core.DocumentId, HeldDeferredEntry>
+    priv observers: Vec<RegisteredDocObserver>
+    priv next_obs_id: u64
+}
+
+pub fn SessionDocEngine.new() -> SessionDocEngine {
+    SessionDocEngine {
+        retention_ms: .Some(DEFAULT_DOC_RETENTION_MS)
+        default_defer_within_ms: DEFAULT_DEFER_WITHIN_MS
+        next_deferred_deadline_ms: .None
+        sweep_count: 0u64
+        migration_count: 0u64
+        checkpoint_calls: 0u64
+        close_token: 0u64
+        storage_commits: []
+        host_publications: []
+        observer_publications: []
+        reports: []
+        cache_hits: 0u64
+        cache_misses: 0u64
+        document_reads: 0u64
+        cache: Map.new()
+        held: Map.new()
+        observers: []
+        next_obs_id: 1u64
+    }
+}
+
+pub fn SessionDocEngine.sizes(eng: SessionDocEngine) -> DocCacheSizes {
+    let attached: u64 = 0u64
+    for i in 0..eng.observers.len() {
+        if eng.observers[i].active {
+            attached += 1u64
+        }
+    }
+    DocCacheSizes {
+        cached: eng.cache.len()
+        held: eng.held.len()
+        attached
+        sweeps: eng.sweep_count
+    }
+}
+
+priv fn doc_engine_is_pinned(eng: SessionDocEngine, doc: CachedVersionedDoc) -> bool {
+    if eng.held.contains(doc.doc_id) {
+        return true
+    }
+    for i in 0..eng.observers.len() {
+        let obs = eng.observers[i]
+        if obs.active && obs.kind == doc.kind && obs.scope == doc.scope && obs.key == doc.key {
+            return true
+        }
+    }
+    false
+}
+
+/// Evicts unpinned cached documents whose retention window expired (one coalesced sweep per call).
+pub fn SessionDocEngine.sweep(mut eng: SessionDocEngine, now_ms: i64) -> u64 {
+    eng.sweep_count += 1u64
+    let .Some(ttl) = eng.retention_ms else {
+        return 0u64
+    }
+    let drop_ids: Vec<marrow.cyto_core.DocumentId> = []
+    eng.cache.for_each { did, c =>
+        if !doc_engine_is_pinned(eng, c) {
+            let age = now_ms - c.last_access_ms
+            if ttl <= 0i64 || age >= ttl {
+                drop_ids.push(did)
+            }
+        }
+    }
+    for i in 0..drop_ids.len() {
+        let _ = eng.cache.remove(drop_ids[i])
+    }
+    drop_ids.len()
+}
+
+/// Runs a sweep using a fallible clock callback without altering commit outcome (`#23659`).
+pub fn SessionDocEngine.sweep_with_clock(mut eng: SessionDocEngine, clock_fn: () -> Result<i64, str>) -> u64 {
+    match clock_fn() {
+        .Ok(now_ms) => eng.sweep(now_ms)
+        .Err(msg) => {
+            eng.reports.push("clock_error:$msg")
+            0u64
+        }
+    }
+}
+
+priv fn recompute_defer_deadline(mut eng: SessionDocEngine) -> () {
+    let earliest: Option<i64> = .None
+    eng.held.for_each { _, h =>
+        if h.deadline_ms is .Some(dl) {
+            match earliest {
+                .None => { earliest = .Some(dl) }
+                .Some(prev) => { if dl < prev { earliest = .Some(dl) } }
+            }
+        }
+    }
+    eng.next_deferred_deadline_ms = earliest
+}
+
+priv fn find_active_doc_in_snap(
+    snap: marrow.cyto_core.SnapshotView,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str
+) -> Option<marrow.cyto_core.DocumentRecord> {
+    let found: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, d =>
+        if d.retired_at is .None && d.kind == kind && d.scope == scope && d.key == key {
+            found = .Some(d.clone())
+        }
+    }
+    found
+}
+
+priv fn find_cached_by_addr(
+    eng: SessionDocEngine,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str
+) -> Option<CachedVersionedDoc> {
+    let found: Option<CachedVersionedDoc> = .None
+    eng.cache.for_each { _, c =>
+        if c.kind == kind && c.scope == scope && c.key == key {
+            found = .Some(c.clone())
+        }
+    }
+    found
+}
+
+/// Attaches a synchronous document observer at `(def.kind, scope, key)`.
+/// Returns `None` if no active incarnation exists at that address (`#23747`).
+pub fn SessionDocEngine.observe_doc(
+    mut eng: SessionDocEngine,
+    sess: DurableSession,
+    def: DocDefinition,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    now_ms: i64
+) -> Option<(u64, str)>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    let existing = find_cached_by_addr(eng, def.kind, scope, key)
+    let val_opt: Option<(marrow.cyto_core.DocumentId, str)> = match existing {
+        .Some(c) => .Some((c.doc_id, c.value_json.clone()))
+        .None => {
+            eng.document_reads += 1u64
+            let snap = session_snapshot()?
+            match find_active_doc_in_snap(snap, def.kind, scope, key) {
+                .Some(doc) => {
+                    let meta = load_doc_meta(snap, doc)
+                    eng.cache.insert(doc.id, CachedVersionedDoc {
+                        doc_id: doc.id
+                        kind: doc.kind.clone()
+                        scope: doc.scope
+                        key: doc.key.clone()
+                        stored_version: doc.version
+                        cached_version: doc.version
+                        value_json: doc.value_json.clone()
+                        in_memory_migrated: false
+                        last_access_ms: now_ms
+                        deltas_since_base: meta.deltas_since_base
+                        created_at_seq: doc.created_at.raw
+                        family: meta.family
+                        history_rewindable: meta.history_rewindable
+                        fork_mode: meta.fork_mode
+                    })
+                    .Some((doc.id, doc.value_json.clone()))
+                }
+                .None => .None
+            }
+        }
+    }
+    let .Some((_, val_json)) = val_opt else { return .None }
+    let oid = eng.next_obs_id
+    eng.next_obs_id += 1u64
+    eng.observers.push(RegisteredDocObserver {
+        id: oid
+        kind: def.kind.clone()
+        scope
+        key: key.clone()
+        expected_version: def.version
+        active: true
+        events: []
+        throw_on_next: .None
+    })
+    .Some((oid, val_json))
+}
+
+/// Configures an observer to throw on its next delivery (tests observer error isolation `#23755`).
+pub fn SessionDocEngine.set_observer_error(mut eng: SessionDocEngine, obs_id: u64, message: str) -> () {
+    for i in 0..eng.observers.len() {
+        if eng.observers[i].id == obs_id {
+            eng.observers[i].throw_on_next = .Some(message.clone())
+        }
+    }
+}
+
+pub fn SessionDocEngine.detach_observer(mut eng: SessionDocEngine, obs_id: u64) -> bool {
+    for i in 0..eng.observers.len() {
+        if eng.observers[i].id == obs_id {
+            let was = eng.observers[i].active
+            eng.observers[i].active = false
+            return was
+        }
+    }
+    false
+}
+
+pub fn SessionDocEngine.observer_events(eng: SessionDocEngine, obs_id: u64) -> Vec<DocObserverEvent> {
+    for i in 0..eng.observers.len() {
+        if eng.observers[i].id == obs_id {
+            return eng.observers[i].events.clone()
+        }
+    }
+    []
+}
+
+priv fn notify_doc_observers(
+    mut eng: SessionDocEngine,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    new_version: u32,
+    value_json: str,
+    ops: Vec<DocOp>,
+    retired: bool,
+    commit_seq: u64,
+    is_memory: bool
+) -> () {
+    for i in 0..eng.observers.len() {
+        if !eng.observers[i].active { continue }
+        if eng.observers[i].kind != kind || eng.observers[i].scope != scope || eng.observers[i].key != key {
+            continue
+        }
+        let err_opt = eng.observers[i].throw_on_next.clone()
+        if err_opt is .Some(err_msg) {
+            eng.observers[i].throw_on_next = .None
+            eng.observers[i].active = false
+            eng.reports.push("listener_error:$err_msg")
+            eng.observers[i].events.push(DocObserverEvent {
+                value_json: value_json.clone()
+                ops: []
+                retired
+                version: new_version
+                commit_seq
+                is_memory
+                ended: .Some(err_msg)
+                close_token: 0u64
+            })
+            continue
+        }
+        let delivered_ops: Vec<DocOp> = if eng.observers[i].expected_version != new_version && !retired {
+            [DocOp.ReplaceRoot { value_json: value_json.clone() }]
+        } else {
+            ops.clone()
+        }
+        if eng.observers[i].expected_version != new_version && !retired {
+            eng.observers[i].expected_version = new_version
+        }
+        eng.observers[i].events.push(DocObserverEvent {
+            value_json: value_json.clone()
+            ops: delivered_ops
+            retired
+            version: new_version
+            commit_seq
+            is_memory
+            ended: .None
+            close_token: 0u64
+        })
+    }
+}
+
+/// Flushes all held deferred document changes to SQLite in one atomic commit.
+pub fn SessionDocEngine.flush_held_documents(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    now_ms: i64
+) -> Result<Option<u64>, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if eng.held.is_empty() {
+        eng.next_deferred_deadline_ms = .None
+        return .Ok(.None)
+    }
+    match try ensure_session_writable(sess) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let entries: Vec<HeldDeferredEntry> = []
+    eng.held.for_each { _, h =>
+        entries.push(h.clone())
+    }
+    let writes: Vec<DocWriteRecord> = []
+    let metas: Vec<(str, str)> = []
+    let ns_opt = doc_meta_ns()
+    let doc_puts: Vec<(marrow.cyto_core.DocumentRecord, bool, str)> = []
+
+    for i in 0..entries.len() {
+        let h = entries[i].clone()
+        let is_base = h.base_selected || h.overflowed || h.ops.len() > MAX_PENDING_DOC_OPS
+        let is_delta = !is_base
+        let next_deltas = if is_base { 0u64 } else { h.deltas_since_base + 1u64 }
+        let out_ops: Vec<DocOp> = if is_base {
+            [DocOp.ReplaceRoot { value_json: h.current_value_json.clone() }]
+        } else {
+            h.ops.clone()
+        }
+        let doc_rec = marrow.cyto_core.DocumentRecord {
+            id: h.doc_id
+            kind: h.kind.clone()
+            family: h.family
+            key: h.key.clone()
+            scope: h.scope
+            version: h.version
+            created_at: marrow.cyto_core.CommitSeq.new(h.created_at_seq)
+            retired_at: .None
+            value_json: h.current_value_json.clone()
+        }
+        let content_json = if is_base {
+            h.current_value_json.clone()
+        } else {
+            std.json.encode(out_ops)
+        }
+        doc_puts.push((doc_rec, is_delta, content_json))
+        let prev_meta = match snap.documents.lookup(h.doc_id) {
+            .Some(existing) => load_doc_meta(snap, existing)
+            .None => DocMeta {
+                version: h.version, family: h.family, history_rewindable: false,
+                fork_mode: "initial", deltas_since_base: 0u64, revisions: []
+            }
+        }
+        let next_meta = DocMeta {
+            version: h.version
+            family: prev_meta.family
+            history_rewindable: prev_meta.history_rewindable
+            fork_mode: prev_meta.fork_mode.clone()
+            deltas_since_base: next_deltas
+            revisions: prev_meta.revisions.clone()
+        }
+        metas.push((doc_meta_key(h.doc_id), std.json.encode(next_meta)))
+        writes.push(DocWriteRecord {
+            doc_id: h.doc_id
+            kind: h.kind.clone()
+            write_kind: .Change { is_delta }
+            version: h.version
+            ops: out_ops
+            value_json: h.current_value_json.clone()
+        })
+    }
+
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..doc_puts.len() {
+            let (d, is_d, cj) = doc_puts[i].clone()
+            wtx.put_document(d, is_d, cj)
+        }
+        if ns_opt is .Some(ns) {
+            for i in 0..metas.len() {
+                let (mk, mv) = metas[i].clone()
+                wtx.put_memo(ns, mk, mv)
+            }
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+
+    let res_opt = match try sess.coord.commit_one(plan, now_ms) {
+        .Ok(r) => r
+        .Err(e) => {
+            sess.close("failed: $e")
+            return .Err(e)
+        }
+    }
+    let seq = match res_opt {
+        .Some(r) => r.new_seq.raw
+        .None => sess.coord.last_seq.raw
+    }
+    for i in 0..entries.len() {
+        let h = entries[i].clone()
+        let is_base = h.base_selected || h.overflowed || h.ops.len() > MAX_PENDING_DOC_OPS
+        let next_deltas = if is_base { 0u64 } else { h.deltas_since_base + 1u64 }
+        if eng.cache.lookup(h.doc_id) is .Some(c) {
+            let uc = c.clone()
+            uc.deltas_since_base = next_deltas
+            uc.stored_version = h.version
+            uc.last_access_ms = now_ms
+            eng.cache.insert(h.doc_id, uc)
+        }
+    }
+    eng.held = Map.new()
+    eng.next_deferred_deadline_ms = .None
+    eng.storage_commits.push(writes.clone())
+    eng.host_publications.push((seq, writes.clone()))
+    let all_ops: Vec<DocOp> = []
+    for i in 0..writes.len() {
+        for j in 0..writes[i].ops.len() {
+            all_ops.push(writes[i].ops[j].clone())
+        }
+    }
+    eng.observer_publications.push((false, all_ops))
+    let _ = eng.sweep(now_ms)
+    .Ok(.Some(seq))
+}
+
+/// Flushes held changes and drops unpinned cached document trackers (`unloadDocuments()`).
+pub fn SessionDocEngine.unload_documents(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    now_ms: i64
+) -> Result<(), RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = eng.flush_held_documents(mut sess, now_ms)?
+    let drop_ids: Vec<marrow.cyto_core.DocumentId> = []
+    eng.cache.for_each { did, c =>
+        if !doc_engine_is_pinned(eng, c) {
+            drop_ids.push(did)
+        }
+    }
+    for i in 0..drop_ids.len() {
+        let _ = eng.cache.remove(drop_ids[i])
+    }
+    .Ok(())
+}
+
+/// Closes the document engine: flushes held deferred changes (when not already failed),
+/// emits `ended` with a unique per-close `close_token` to every active observer.
+pub fn SessionDocEngine.close_engine(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    reason: str,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    eng.close_token += 1u64
+    let tok = eng.close_token
+    if !sess.closed && !eng.held.is_empty() {
+        let _ = eng.flush_held_documents(mut sess, now_ms)?
+    }
+    for i in 0..eng.observers.len() {
+        if eng.observers[i].active {
+            eng.observers[i].active = false
+            eng.observers[i].events.push(DocObserverEvent {
+                value_json: ""
+                ops: []
+                retired: false
+                version: 0u32
+                commit_seq: 0u64
+                is_memory: false
+                ended: .Some(reason.clone())
+                close_token: tok
+            })
+        }
+    }
+    sess.close(reason)
+    .Ok(tok)
+}
+
+/// Reads a document snapshot read-only. If stored version is older than `def.version`,
+/// invokes `migrate_fn(stored_json, from_version)` once per cold load, strict-JSON validates
+/// the result, caches a copy in memory, and writes NOTHING to SQLite.
+/// If a held deferred commit exists for this doc and a newer version requests it, held changes
+/// are flushed to SQLite first before migrating (`#23637`).
+pub fn SessionDocEngine.snapshot_doc(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    def: DocDefinition,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    now_ms: i64,
+    migrate_fn: (str, u32) -> Result<str, str>
+) -> Result<Option<str>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    // Check cached entry first.
+    if find_cached_by_addr(eng, def.kind, scope, key) is .Some(cached) {
+        if cached.cached_version == def.version && !cached.in_memory_migrated {
+            let h_match = cached.history_rewindable == (def.history == .Rewindable)
+            let f_match = cached.fork_mode == doc_fork_mode_str(def.fork)
+            if !h_match || !f_match {
+                return .Err("Document ${def.kind} does not match the supplied definition semantics")
+            }
+            eng.cache_hits += 1u64
+            let uc = cached.clone()
+            uc.last_access_ms = now_ms
+            eng.cache.insert(uc.doc_id, uc)
+            let _ = eng.sweep(now_ms)
+            return .Ok(.Some(cached.value_json.clone()))
+        }
+        if cached.cached_version == def.version && cached.in_memory_migrated {
+            eng.cache_hits += 1u64
+            let uc = cached.clone()
+            uc.last_access_ms = now_ms
+            eng.cache.insert(uc.doc_id, uc)
+            return .Ok(.Some(cached.value_json.clone()))
+        }
+        if cached.stored_version > def.version {
+            return .Err("Document ${def.kind} has newer version ${cached.stored_version} than ${def.version}")
+        }
+        if cached.cached_version > def.version && cached.in_memory_migrated && cached.stored_version <= def.version {
+            // Older token reads from SQLite after newer token migrated ONLY in memory (`#23616`).
+            eng.document_reads += 1u64
+            let snap = session_snapshot()?
+            let .Some(doc) = find_active_doc_in_snap(snap, def.kind, scope, key) else { return .Ok(.None) }
+            if doc.version == def.version {
+                return .Ok(.Some(doc.value_json.clone()))
+            }
+            return .Err("Document ${def.kind} has newer version ${doc.version} than ${def.version}")
+        }
+        if cached.stored_version < def.version {
+            // Flush held deferred changes before reloading under newer version (`#23637`).
+            if eng.held.contains(cached.doc_id) {
+                match eng.flush_held_documents(mut sess, now_ms) {
+                    .Ok(_) => ()
+                    .Err(e) => fail e
+                }
+            }
+            if !def.has_migrate {
+                return .Err("Document ${def.kind} requires migration from version ${cached.stored_version}")
+            }
+            let migrated_raw = migrate_fn(cached.value_json.clone(), cached.stored_version)?
+            let migrated = strict_compact_json(migrated_raw).map_err { move e => "strict JSON required: $e" }?
+            eng.migration_count += 1u64
+            let uc = cached.clone()
+            uc.cached_version = def.version
+            uc.value_json = migrated.clone()
+            uc.in_memory_migrated = true
+            uc.last_access_ms = now_ms
+            eng.cache.insert(uc.doc_id, uc)
+            return .Ok(.Some(migrated))
+        }
+    }
+
+    // Cold load from SQLite.
+    eng.cache_misses += 1u64
+    eng.document_reads += 1u64
+    let snap = session_snapshot()?
+    let .Some(doc) = find_active_doc_in_snap(snap, def.kind, scope, key) else {
+        return .Ok(.None)
+    }
+    let meta = load_doc_meta(snap, doc)
+    if !meta_matches_def(meta, def) {
+        return .Err("Document ${def.kind} does not match the supplied definition semantics")
+    }
+    if doc.version > def.version {
+        return .Err("Document ${def.kind} has newer version ${doc.version} than ${def.version}")
+    }
+    if doc.version < def.version {
+        if !def.has_migrate {
+            return .Err("Document ${def.kind} requires migration from version ${doc.version}")
+        }
+        let migrated_raw = migrate_fn(doc.value_json.clone(), doc.version)?
+        let migrated = strict_compact_json(migrated_raw).map_err { move e => "strict JSON required: $e" }?
+        eng.migration_count += 1u64
+        eng.cache.insert(doc.id, CachedVersionedDoc {
+            doc_id: doc.id
+            kind: doc.kind.clone()
+            scope: doc.scope
+            key: doc.key.clone()
+            stored_version: doc.version
+            cached_version: def.version
+            value_json: migrated.clone()
+            in_memory_migrated: true
+            last_access_ms: now_ms
+            deltas_since_base: meta.deltas_since_base
+            created_at_seq: doc.created_at.raw
+            family: meta.family
+            history_rewindable: meta.history_rewindable
+            fork_mode: meta.fork_mode
+        })
+        let _ = eng.sweep(now_ms)
+        return .Ok(.Some(migrated))
+    }
+
+    eng.cache.insert(doc.id, CachedVersionedDoc {
+        doc_id: doc.id
+        kind: doc.kind.clone()
+        scope: doc.scope
+        key: doc.key.clone()
+        stored_version: doc.version
+        cached_version: doc.version
+        value_json: doc.value_json.clone()
+        in_memory_migrated: false
+        last_access_ms: now_ms
+        deltas_since_base: meta.deltas_since_base
+        created_at_seq: doc.created_at.raw
+        family: meta.family
+        history_rewindable: meta.history_rewindable
+        fork_mode: meta.fork_mode
+    })
+    let _ = eng.sweep(now_ms)
+    .Ok(.Some(doc.value_json.clone()))
+}
+
+priv fn entry_visible_at_conv(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId,
+    entry_id: marrow.cyto_core.RecordId
+) -> Option<(marrow.cyto_core.ConversationId, u64)> {
+    let cur_conv: Option<marrow.cyto_core.ConversationId> = .Some(conv_id)
+    while cur_conv is .Some(cid) {
+        if snap.entries.lookup(entry_id) is .Some(e) {
+            if e.conversation_id == cid {
+                return .Some((cid, e.commit_seq.raw))
+            }
+        }
+        let .Some(crec) = snap.conversations.lookup(cid) else { break }
+        cur_conv = crec.owner_conversation_id
+        // If this conversation is a fork, stop at its fork_point_entry / seq if encoded in meta.
+        if cur_conv is .Some(_) {
+            if json_field_get(crec.meta_json, "fork_point_seq") is .Some(fps) {
+                let fp_opt: Option<u64> = try fps.parse_u64()
+                if fp_opt is .Some(fp_seq) {
+                    if snap.entries.lookup(entry_id) is .Some(e) {
+                        if e.commit_seq.raw > fp_seq {
+                            return .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Historical rewindable document snapshot as of `entry_id` (`#23612`, `#23613`).
+/// Follows fork ancestry, selects the incarnation alive at `entry_id`'s commit seq,
+/// and migrates independently without writing to SQLite.
+pub fn SessionDocEngine.snapshot_doc_as_of(
+    mut eng: SessionDocEngine,
+    sess: DurableSession,
+    def: DocDefinition,
+    conv_id: marrow.cyto_core.ConversationId,
+    key: str,
+    entry_id: marrow.cyto_core.RecordId,
+    migrate_fn: (str, u32) -> Result<str, str>
+) -> Result<Option<str>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    if def.history != .Rewindable {
+        return .Err("Document ${def.kind} is not rewindable")
+    }
+    let snap = session_snapshot()?
+    let .Some((owner_conv, target_seq)) = entry_visible_at_conv(snap, conv_id, entry_id) else {
+        return .Err("Entry ${entry_id.raw} is not visible in conversation ${conv_id.raw}")
+    }
+    let chosen: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, d =>
+        if d.kind == def.kind && d.key == key {
+            if d.scope is .Conversation { conversation_id: dcid } {
+                if dcid == owner_conv {
+                    let alive = d.created_at.raw <= target_seq && match d.retired_at {
+                        .None => true
+                        .Some(rseq) => rseq.raw > target_seq
+                    }
+                    if alive {
+                        chosen = .Some(d.clone())
+                    }
+                }
+            }
+        }
+    }
+    let .Some(doc) = chosen else { return .Ok(.None) }
+    let meta = load_doc_meta(snap, doc)
+    let chosen_val = doc.value_json.clone()
+    let chosen_ver = doc.version
+    for i in 0..meta.revisions.len() {
+        let rev = meta.revisions[i].clone()
+        if rev.commit_seq <= target_seq {
+            chosen_val = rev.value_json.clone()
+            chosen_ver = rev.version
+        }
+    }
+    if chosen_ver > def.version {
+        return .Err("Document ${def.kind} has newer version ${chosen_ver} than ${def.version}")
+    }
+    if chosen_ver < def.version {
+        if !def.has_migrate {
+            return .Err("Document ${def.kind} requires migration from version ${chosen_ver}")
+        }
+        let migrated_raw = migrate_fn(chosen_val, chosen_ver)?
+        let migrated = strict_compact_json(migrated_raw).map_err { move e => "strict JSON required: $e" }?
+        eng.migration_count += 1u64
+        return .Ok(.Some(migrated))
+    }
+    .Ok(.Some(chosen_val))
+}
+
+/// Applies one atomic document transaction against real SQLite (`DurableStore`), enforcing:
+/// - Read-only rejection (including deferred commits)
+/// - Strict JSON validation of initializers, migrations, and op payloads
+/// - Semantic & version compatibility checks (rejects newer stored, missing migration)
+/// - Exact `checkpoint_when(def, prepared_json, ops, deltas_since_base)` invocation & rollback
+/// - Required migration base write (without consulting `checkpoint_when`)
+/// - Deferred hold eligibility (only conversation + latest + initial + no other write/migration/retire)
+/// - Flushing held changes when writing/reading/retiring the same document
+/// - Publishing memory ops immediately to observers and stored writes to `host_publications`.
+pub fn SessionDocEngine.commit_doc_mutations(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    mutations: Vec<DocTxMutation>,
+    extra_entries: Vec<(marrow.cyto_core.ConversationId, str, str)>,
+    persistence: PersistenceMode,
+    now_ms: i64,
+    migrate_fn: (DocDefinition, str, u32) -> Result<str, str>,
+    checkpoint_when: (DocDefinition, str, Vec<DocOp>, u64) -> Result<bool, str>
+) -> Result<DocCommitOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if sess.closed {
+        let reason = sess.close_reason.clone() ?? "session closed"
+        return .Err("session is closed: $reason")
+    }
+    if sess.coord.read_only && (!mutations.is_empty() || !extra_entries.is_empty()) {
+        return .Err("ReadOnlySession")
+    }
+    if mutations.is_empty() && extra_entries.is_empty() {
+        return .Ok(DocCommitOutcome {
+            commit_seq: sess.coord.last_seq.raw
+            stored_to_db: false
+            held_in_memory: false
+            writes: []
+            published_ops: []
+        })
+    }
+
+    let snap = session_snapshot()?
+    let is_deferred_req = !(persistence is .Immediate)
+    let can_hold = is_deferred_req && extra_entries.is_empty() && mutations.len() == 1u64
+
+    // Pre-check & prepare every mutation before touching SQLite or cache!
+    let staged_puts: Vec<(marrow.cyto_core.DocumentRecord, bool, str, DocMeta, DocWriteRecord, bool, Vec<DocOp>)> = []
+    let staged_retires: Vec<(marrow.cyto_core.DocumentRecord, DocWriteRecord)> = []
+    let held_update_opt: Option<(HeldDeferredEntry, Vec<DocOp>, str)> = .None
+
+    for mi in 0..mutations.len() {
+        let mut_spec = mutations[mi].clone()
+        let def = mut_spec.def.clone()
+        let existing_opt = find_active_doc_in_snap(snap, def.kind, mut_spec.scope, mut_spec.key)
+        let cached_opt = find_cached_by_addr(eng, def.kind, mut_spec.scope, mut_spec.key)
+        let held_opt: Option<HeldDeferredEntry> = match existing_opt {
+            .Some(d) => eng.held.lookup(d.id)
+            .None => .None
+        }
+
+        // Pure retire without acquisition (`#23693`); if stored version < def.version, persist required
+        // migration base before retiring without consulting checkpoint_when (`#23610`).
+        let needs_mig_before_retire = match existing_opt.clone() {
+            .Some(d) => d.version < def.version
+            .None => false
+        }
+        if mut_spec.retire && mut_spec.ops.is_empty() && !mut_spec.recreate_after_retire && !needs_mig_before_retire {
+            if existing_opt is .Some(existing) {
+                if held_opt is .Some(h) {
+                    // Flush held changes before retiring in the retiring commit (`#23638`).
+                    let hmeta = load_doc_meta(snap, existing)
+                    let flushed_rec = marrow.cyto_core.DocumentRecord {
+                        id: existing.id, kind: existing.kind.clone(), family: h.family,
+                        key: existing.key.clone(), scope: existing.scope, version: h.version,
+                        created_at: existing.created_at, retired_at: .None,
+                        value_json: h.current_value_json.clone()
+                    }
+                    let flush_is_base = h.base_selected || h.overflowed || h.ops.len() > MAX_PENDING_DOC_OPS
+                    let flush_ops: Vec<DocOp> = if flush_is_base {
+                        [DocOp.ReplaceRoot { value_json: h.current_value_json.clone() }]
+                    } else {
+                        h.ops.clone()
+                    }
+                    let flush_content = if flush_is_base { h.current_value_json.clone() } else { std.json.encode(flush_ops) }
+                    staged_puts.push((
+                        flushed_rec, !flush_is_base, flush_content, hmeta,
+                        DocWriteRecord {
+                            doc_id: existing.id, kind: existing.kind.clone(),
+                            write_kind: .Change { is_delta: !flush_is_base },
+                            version: h.version, ops: flush_ops.clone(),
+                            value_json: h.current_value_json.clone()
+                        },
+                        false, flush_ops
+                    ))
+                }
+                staged_retires.push((
+                    existing.clone(),
+                    DocWriteRecord {
+                        doc_id: existing.id, kind: existing.kind.clone(), write_kind: .Retire,
+                        version: existing.version, ops: [], value_json: existing.value_json.clone()
+                    }
+                ))
+            }
+            continue
+        }
+
+        // Creation or recreation.
+        let must_create = existing_opt is .None || mut_spec.recreate_after_retire
+        if must_create {
+            if mut_spec.recreate_after_retire && existing_opt is .Some(old_doc) {
+                staged_retires.push((
+                    old_doc.clone(),
+                    DocWriteRecord {
+                        doc_id: old_doc.id, kind: old_doc.kind.clone(), write_kind: .Retire,
+                        version: old_doc.version, ops: [], value_json: old_doc.value_json.clone()
+                    }
+                ))
+            }
+            let init_clean = strict_compact_json(def.initial_json.clone())
+                .map_err { move e => "strict JSON required: $e" }?
+            let final_val = apply_doc_ops(init_clean, mut_spec.ops.clone())?
+            let new_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            let next_seq = snap.seq.raw + 1u64
+            let new_doc = marrow.cyto_core.DocumentRecord {
+                id: new_id, kind: def.kind.clone(), family: def.family,
+                key: mut_spec.key.clone(), scope: mut_spec.scope, version: def.version,
+                created_at: marrow.cyto_core.CommitSeq.new(next_seq), retired_at: .None,
+                value_json: final_val.clone()
+            }
+            let meta = DocMeta {
+                version: def.version
+                family: def.family
+                history_rewindable: def.history == .Rewindable
+                fork_mode: doc_fork_mode_str(def.fork)
+                deltas_since_base: 0u64
+                revisions: [DocRevisionSnap {
+                    commit_seq: next_seq, version: def.version, is_delta: false,
+                    value_json: final_val.clone(), ops_json: "[]"
+                }]
+            }
+            staged_puts.push((
+                new_doc, false, final_val.clone(), meta,
+                DocWriteRecord {
+                    doc_id: new_id, kind: def.kind.clone(), write_kind: .Create,
+                    version: def.version, ops: mut_spec.ops.clone(), value_json: final_val
+                },
+                false, mut_spec.ops.clone()
+            ))
+            continue
+        }
+
+        // Ordinary update (possibly migrating older stored version, possibly retiring after write).
+        let .Some(existing) = existing_opt else { continue }
+        let meta = load_doc_meta(snap, existing)
+        if !meta_matches_def(meta, def) {
+            return .Err("Document ${def.kind} does not match the supplied definition semantics")
+        }
+        if existing.version > def.version {
+            return .Err("Document ${def.kind} has newer version ${existing.version} than ${def.version}")
+        }
+
+        let requires_migration = existing.version < def.version
+        if requires_migration {
+            if !def.has_migrate {
+                return .Err("Document ${def.kind} requires migration from version ${existing.version}")
+            }
+            // If held deferred changes exist on older version, fold them BEFORE migrating (`#23637`).
+            let pre_mig_val = match held_opt.clone() {
+                .Some(h) => h.current_value_json.clone()
+                .None => existing.value_json.clone()
+            }
+            let base_val = match cached_opt.clone() {
+                .Some(c) => {
+                    if c.in_memory_migrated && c.cached_version == def.version {
+                        c.value_json.clone()
+                    } else {
+                        let mr = migrate_fn(def.clone(), pre_mig_val, existing.version)?
+                        let mc = strict_compact_json(mr).map_err { move e => "strict JSON required: $e" }?
+                        eng.migration_count += 1u64
+                        mc
+                    }
+                }
+                .None => {
+                    let mr = migrate_fn(def.clone(), pre_mig_val, existing.version)?
+                    let mc = strict_compact_json(mr).map_err { move e => "strict JSON required: $e" }?
+                    eng.migration_count += 1u64
+                    mc
+                }
+            }
+            let final_val = apply_doc_ops(base_val, mut_spec.ops.clone())?
+            let next_seq = snap.seq.raw + 1u64
+            let updated_doc = marrow.cyto_core.DocumentRecord {
+                id: existing.id, kind: existing.kind.clone(), family: def.family,
+                key: existing.key.clone(), scope: existing.scope, version: def.version,
+                created_at: existing.created_at, retired_at: .None,
+                value_json: final_val.clone()
+            }
+            let next_revs = meta.revisions.clone()
+            if meta.history_rewindable {
+                next_revs.push(DocRevisionSnap {
+                    commit_seq: next_seq, version: def.version, is_delta: false,
+                    value_json: final_val.clone(), ops_json: std.json.encode(mut_spec.ops)
+                })
+            }
+            let next_meta = DocMeta {
+                version: def.version, family: def.family,
+                history_rewindable: meta.history_rewindable,
+                fork_mode: meta.fork_mode.clone(),
+                deltas_since_base: 0u64,
+                revisions: next_revs
+            }
+            // Required migration base skips checkpoint_when (`#23606`, `#23610`).
+            staged_puts.push((
+                updated_doc, false, final_val.clone(), next_meta,
+                DocWriteRecord {
+                    doc_id: existing.id, kind: existing.kind.clone(),
+                    write_kind: .Change { is_delta: false },
+                    version: def.version, ops: mut_spec.ops.clone(), value_json: final_val.clone()
+                },
+                true, mut_spec.ops.clone()
+            ))
+            if mut_spec.retire {
+                staged_retires.push((
+                    existing.clone(),
+                    DocWriteRecord {
+                        doc_id: existing.id, kind: existing.kind.clone(), write_kind: .Retire,
+                        version: def.version, ops: [], value_json: final_val
+                    }
+                ))
+            }
+            continue
+        }
+
+        // Empty batch without retirement: skip checkpoint_when and suppress write (`#23600`, `#23629`).
+        if mut_spec.ops.is_empty() && !mut_spec.retire {
+            if held_opt is .Some(h) && !is_deferred_req && extra_entries.is_empty() {
+                // Touch-only commit leaves held changes held (`#23629`).
+                continue
+            }
+            if held_opt is .Some(h) && !extra_entries.is_empty() {
+                // Commit reads held doc AND writes something else: flush held changes (`#23628`).
+                let flush_base = h.base_selected || h.overflowed || h.ops.len() > MAX_PENDING_DOC_OPS
+                let flush_ops: Vec<DocOp> = if flush_base {
+                    [DocOp.ReplaceRoot { value_json: h.current_value_json.clone() }]
+                } else {
+                    h.ops.clone()
+                }
+                let next_deltas = if flush_base { 0u64 } else { h.deltas_since_base + 1u64 }
+                let updated_doc = marrow.cyto_core.DocumentRecord {
+                    id: existing.id, kind: existing.kind.clone(), family: def.family,
+                    key: existing.key.clone(), scope: existing.scope, version: def.version,
+                    created_at: existing.created_at, retired_at: .None,
+                    value_json: h.current_value_json.clone()
+                }
+                let next_meta = DocMeta {
+                    version: def.version, family: def.family,
+                    history_rewindable: meta.history_rewindable,
+                    fork_mode: meta.fork_mode.clone(),
+                    deltas_since_base: next_deltas,
+                    revisions: meta.revisions.clone()
+                }
+                let cj = if flush_base { h.current_value_json.clone() } else { std.json.encode(flush_ops) }
+                staged_puts.push((
+                    updated_doc, !flush_base, cj, next_meta,
+                    DocWriteRecord {
+                        doc_id: existing.id, kind: existing.kind.clone(),
+                        write_kind: .Change { is_delta: !flush_base },
+                        version: def.version, ops: flush_ops.clone(), value_json: h.current_value_json.clone()
+                    },
+                    false, []
+                ))
+            }
+            continue
+        }
+
+        // Nonempty ordinary update.
+        let base_val = match held_opt.clone() {
+            .Some(h) => h.current_value_json.clone()
+            .None => existing.value_json.clone()
+        }
+        let prepared_val = apply_doc_ops(base_val, mut_spec.ops.clone())?
+        let deltas_now = match cached_opt.clone() {
+            .Some(c) => c.deltas_since_base
+            .None => meta.deltas_since_base
+        }
+        eng.checkpoint_calls += 1u64
+        let pick_base = checkpoint_when(def.clone(), prepared_val.clone(), mut_spec.ops.clone(), deltas_now)?
+
+        // Check deferred hold eligibility (`#23623`):
+        // conversation scope + latest history + initial fork + no retire + no other writes + no migration.
+        let eligible_to_hold = can_hold
+            && !mut_spec.retire
+            && def.scope_kind == .Conversation
+            && def.history == .Latest
+            && def.fork == .Initial
+        if eligible_to_hold {
+            let dl_opt: Option<i64> = match persistence {
+                .Deferred { within_ms } => .Some(now_ms + within_ms)
+                .DeferredInfinite => .None
+                .Immediate => .None
+            }
+            let prev_ops: Vec<DocOp> = match held_opt.clone() {
+                .Some(h) => h.ops.clone()
+                .None => []
+            }
+            let prev_base = match held_opt.clone() {
+                .Some(h) => h.base_selected
+                .None => false
+            }
+            let prev_overflow = match held_opt.clone() {
+                .Some(h) => h.overflowed
+                .None => false
+            }
+            let merged_ops = prev_ops
+            for oi in 0..mut_spec.ops.len() {
+                merged_ops.push(mut_spec.ops[oi].clone())
+            }
+            let overflowed = prev_overflow || merged_ops.len() > MAX_PENDING_DOC_OPS
+            let effective_dl: Option<i64> = match held_opt.clone() {
+                .Some(h) => {
+                    match (h.deadline_ms, dl_opt) {
+                        (.Some(a), .Some(b)) => .Some(if b < a { b } else { a })
+                        (.Some(a), .None) => .Some(a)
+                        (.None, b) => b
+                    }
+                }
+                .None => dl_opt
+            }
+            held_update_opt = .Some((
+                HeldDeferredEntry {
+                    doc_id: existing.id
+                    kind: existing.kind.clone()
+                    scope: existing.scope
+                    key: existing.key.clone()
+                    version: def.version
+                    ops: merged_ops
+                    base_selected: prev_base || pick_base
+                    overflowed
+                    current_value_json: prepared_val.clone()
+                    deadline_ms: effective_dl
+                    deltas_since_base: deltas_now
+                    created_at_seq: existing.created_at.raw
+                    family: def.family
+                },
+                mut_spec.ops.clone(),
+                prepared_val.clone()
+            ))
+            continue
+        }
+
+        // Fold any previously held ops into this immediate write (`#23627`, `#23641`).
+        let folded_ops: Vec<DocOp> = []
+        let force_base = pick_base
+        if held_opt is .Some(h) {
+            if h.overflowed || h.base_selected {
+                force_base = true
+            }
+            for oi in 0..h.ops.len() {
+                folded_ops.push(h.ops[oi].clone())
+            }
+        }
+        for oi in 0..mut_spec.ops.len() {
+            folded_ops.push(mut_spec.ops[oi].clone())
+        }
+        if folded_ops.len() > MAX_PENDING_DOC_OPS {
+            force_base = true
+        }
+        let is_delta = !force_base
+        let next_deltas = if force_base { 0u64 } else { deltas_now + 1u64 }
+        let next_seq = snap.seq.raw + 1u64
+        let updated_doc = marrow.cyto_core.DocumentRecord {
+            id: existing.id, kind: existing.kind.clone(), family: def.family,
+            key: existing.key.clone(), scope: existing.scope, version: def.version,
+            created_at: existing.created_at, retired_at: .None,
+            value_json: prepared_val.clone()
+        }
+        let next_revs = meta.revisions.clone()
+        if meta.history_rewindable {
+            next_revs.push(DocRevisionSnap {
+                commit_seq: next_seq, version: def.version, is_delta,
+                value_json: prepared_val.clone(), ops_json: std.json.encode(folded_ops)
+            })
+        }
+        let next_meta = DocMeta {
+            version: def.version, family: def.family,
+            history_rewindable: meta.history_rewindable,
+            fork_mode: meta.fork_mode.clone(),
+            deltas_since_base: next_deltas,
+            revisions: next_revs
+        }
+        let content_json = if is_delta {
+            std.json.encode(folded_ops)
+        } else {
+            prepared_val.clone()
+        }
+        staged_puts.push((
+            updated_doc, is_delta, content_json, next_meta,
+            DocWriteRecord {
+                doc_id: existing.id, kind: existing.kind.clone(),
+                write_kind: .Change { is_delta },
+                version: def.version, ops: folded_ops, value_json: prepared_val.clone()
+            },
+            false, mut_spec.ops.clone()
+        ))
+        if mut_spec.retire {
+            staged_retires.push((
+                existing.clone(),
+                DocWriteRecord {
+                    doc_id: existing.id, kind: existing.kind.clone(), write_kind: .Retire,
+                    version: def.version, ops: [], value_json: prepared_val
+                }
+            ))
+        }
+    }
+
+    // Handle pure held deferred commit (no SQLite write!).
+    if held_update_opt is .Some((h, own_ops, new_val)) && staged_puts.is_empty() && staged_retires.is_empty() && extra_entries.is_empty() {
+        eng.held.insert(h.doc_id, h.clone())
+        recompute_defer_deadline(mut eng)
+        eng.cache.insert(h.doc_id, CachedVersionedDoc {
+            doc_id: h.doc_id, kind: h.kind.clone(), scope: h.scope, key: h.key.clone(),
+            stored_version: h.version, cached_version: h.version, value_json: new_val.clone(),
+            in_memory_migrated: false, last_access_ms: now_ms,
+            deltas_since_base: h.deltas_since_base, created_at_seq: h.created_at_seq,
+            family: h.family, history_rewindable: false, fork_mode: "initial"
+        })
+        eng.observer_publications.push((true, own_ops.clone()))
+        notify_doc_observers(
+            mut eng, h.kind, h.scope, h.key, h.version,
+            new_val, own_ops.clone(), false, sess.coord.last_seq.raw, true
+        )
+        return .Ok(DocCommitOutcome {
+            commit_seq: sess.coord.last_seq.raw
+            stored_to_db: false
+            held_in_memory: true
+            writes: []
+            published_ops: own_ops
+        })
+    }
+
+    if staged_puts.is_empty() && staged_retires.is_empty() && extra_entries.is_empty() {
+        return .Ok(DocCommitOutcome {
+            commit_seq: sess.coord.last_seq.raw
+            stored_to_db: false
+            held_in_memory: false
+            writes: []
+            published_ops: []
+        })
+    }
+
+    // Allocate extra entry IDs & assemble ONE atomic SQLite CommitPlan!
+    let entry_drafts: Vec<marrow.cyto_core.EntryDraft> = []
+    for ei in 0..extra_entries.len() {
+        let (ecid, ekind, epayload) = extra_entries[ei].clone()
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        entry_drafts.push(marrow.cyto_core.EntryDraft {
+            id: eid, conversation_id: ecid, parent_id: .None, is_head: true,
+            kind: ekind, payload_json: epayload
+        })
+    }
+    let ns_opt = doc_meta_ns()
+    let puts_for_plan = staged_puts.clone()
+    let retires_for_plan = staged_retires.clone()
+    let entries_for_plan = entry_drafts.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..entries_for_plan.len() {
+            wtx.append_entry(entries_for_plan[i].clone())
+        }
+        for i in 0..puts_for_plan.len() {
+            let (d, is_d, cj, dm, _, _, _) = puts_for_plan[i].clone()
+            wtx.put_document(d.clone(), is_d, cj)
+            if ns_opt is .Some(ns) {
+                wtx.put_memo(ns, doc_meta_key(d.id), std.json.encode(dm))
+            }
+        }
+        for i in 0..retires_for_plan.len() {
+            let (d, _) = retires_for_plan[i].clone()
+            wtx.retire_document(d.id)
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+
+    let res_opt = match try sess.coord.commit_one(plan, now_ms) {
+        .Ok(r) => r
+        .Err(e) => {
+            sess.close("failed: $e")
+            fail e
+        }
+    }
+    let seq = match res_opt {
+        .Some(r) => r.new_seq.raw
+        .None => sess.coord.last_seq.raw
+    }
+
+    let writes: Vec<DocWriteRecord> = []
+    let all_obs_ops: Vec<DocOp> = []
+    for i in 0..staged_retires.len() {
+        let (d, wrec) = staged_retires[i].clone()
+        if mut_retire_before_create(staged_puts.clone(), d.kind.clone(), d.scope, d.key.clone()) {
+            let _ = eng.held.remove(d.id)
+            let _ = eng.cache.remove(d.id)
+            writes.push(wrec)
+            notify_doc_observers(
+                mut eng, d.kind, d.scope, d.key, d.version,
+                d.value_json, [], true, seq, false
+            )
+        }
+    }
+    for i in 0..staged_puts.len() {
+        let (d, _, _, dm, wrec, _, obs_ops) = staged_puts[i].clone()
+        let _ = eng.held.remove(d.id)
+        eng.cache.insert(d.id, CachedVersionedDoc {
+            doc_id: d.id, kind: d.kind.clone(), scope: d.scope, key: d.key.clone(),
+            stored_version: d.version, cached_version: d.version, value_json: d.value_json.clone(),
+            in_memory_migrated: false, last_access_ms: now_ms,
+            deltas_since_base: dm.deltas_since_base, created_at_seq: d.created_at.raw,
+            family: dm.family, history_rewindable: dm.history_rewindable, fork_mode: dm.fork_mode
+        })
+        writes.push(wrec)
+        for oi in 0..obs_ops.len() { all_obs_ops.push(obs_ops[oi].clone()) }
+        notify_doc_observers(
+            mut eng, d.kind, d.scope, d.key, d.version,
+            d.value_json, obs_ops, false, seq, false
+        )
+    }
+    for i in 0..staged_retires.len() {
+        let (d, wrec) = staged_retires[i].clone()
+        if !mut_retire_before_create(staged_puts.clone(), d.kind.clone(), d.scope, d.key.clone()) {
+            let _ = eng.held.remove(d.id)
+            let _ = eng.cache.remove(d.id)
+            writes.push(wrec)
+            notify_doc_observers(
+                mut eng, d.kind, d.scope, d.key, d.version,
+                d.value_json, [], true, seq, false
+            )
+        }
+    }
+    recompute_defer_deadline(mut eng)
+    eng.storage_commits.push(writes.clone())
+    eng.host_publications.push((seq, writes.clone()))
+    eng.observer_publications.push((false, all_obs_ops.clone()))
+    let _ = eng.sweep(now_ms)
+    .Ok(DocCommitOutcome {
+        commit_seq: seq
+        stored_to_db: true
+        held_in_memory: false
+        writes
+        published_ops: all_obs_ops
+    })
+}
+
+priv fn mut_retire_before_create(
+    puts: Vec<(marrow.cyto_core.DocumentRecord, bool, str, DocMeta, DocWriteRecord, bool, Vec<DocOp>)>,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str
+) -> bool {
+    for i in 0..puts.len() {
+        let (d, _, _, _, wrec, _, _) = puts[i].clone()
+        if wrec.write_kind is .Create && d.kind == kind && d.scope == scope && d.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Policy-aware atomic conversation fork (`session-forks.test.ts` #23699–#23712):
+/// - Copies `asOf` docs from the entry-owning ancestor as of `fork_at_entry_id`
+/// - Copies `current` docs from the immediate parent without consulting migrations
+/// - Leaves `initial` docs absent
+/// - Rejects duplicate selections for one child address and same-tx source writes before admission
+/// - Coalesces optional child override into the creation base when provided
+/// - Copies 260+ family members cleanly across scan pages.
+pub fn SessionDocEngine.fork_with_policies(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    source_conv_id: marrow.cyto_core.ConversationId,
+    fork_at_entry_id: marrow.cyto_core.RecordId,
+    kind_policies: Vec<(str, DocSemanticForkMode)>,
+    source_written_kinds: Vec<str>,
+    child_overrides: Vec<(str, str, u32, str)>,
+    now_ms: i64
+) -> Result<(ForkResult, Vec<DocWriteRecord>), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    match try ensure_session_writable(sess) {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+    let .Some((entry_owner_conv, fork_seq)) = entry_visible_at_conv(snap, source_conv_id, fork_at_entry_id) else {
+        return .Err("Entry ${fork_at_entry_id.raw} is not visible")
+    }
+
+    // Reject same-transaction writes to current or asOf source documents (`#23707`).
+    for wi in 0..source_written_kinds.len() {
+        let wk = source_written_kinds[wi].clone()
+        for pi in 0..kind_policies.len() {
+            let (pk, pm) = kind_policies[pi].clone()
+            if pk == wk && !(pm is .Initial) {
+                return .Err("Cannot change fork source document $wk")
+            }
+        }
+    }
+
+    let selected: Vec<(marrow.cyto_core.DocumentRecord, DocMeta, str)> = []
+    let seen_addrs: Vec<str> = []
+    let dup_err: Option<str> = .None
+
+    snap.documents.for_each { _, d =>
+        if dup_err is .Some(_) { return }
+        if !(d.scope is .Conversation) { return }
+        let .Conversation { conversation_id: dcid } = d.scope else { return }
+        let matched_policies: Vec<DocSemanticForkMode> = []
+        for pi in 0..kind_policies.len() {
+            let (pk, pm) = kind_policies[pi].clone()
+            if pk == d.kind {
+                matched_policies.push(pm)
+            }
+        }
+        if matched_policies.is_empty() { return }
+        for mp_idx in 0..matched_policies.len() {
+            let policy = matched_policies[mp_idx]
+            let match_doc = match policy {
+                .Initial => false
+                .Current => dcid == source_conv_id && d.retired_at is .None
+                .AsOf => {
+                    dcid == entry_owner_conv && d.created_at.raw <= fork_seq && match d.retired_at {
+                        .None => true
+                        .Some(rseq) => rseq.raw > fork_seq
+                    }
+                }
+            }
+            if !match_doc { continue }
+            let addr_key = "${d.kind}\u{0}${d.key}"
+            for si in 0..seen_addrs.len() {
+                if seen_addrs[si] == addr_key {
+                    dup_err = .Some("Fork selects multiple source documents for ${d.kind}:${d.key}")
+                    return
+                }
+            }
+            seen_addrs.push(addr_key)
+            let meta = load_doc_meta(snap, d)
+            let val = d.value_json.clone()
+            if policy == .AsOf {
+                for ri in 0..meta.revisions.len() {
+                    let rv = meta.revisions[ri].clone()
+                    if rv.commit_seq <= fork_seq {
+                        val = rv.value_json.clone()
+                    }
+                }
+            }
+            selected.push((d.clone(), meta, val))
+        }
+    }
+    if dup_err is .Some(msg) {
+        return .Err(msg)
+    }
+
+    // Allocate fork conversation + entries visible up to fork_at_entry_id.
+    let fork_conv_id = marrow.cyto_core.ConversationId.new(session_alloc_id("conversation")?)
+    let next_seq = snap.seq.raw + 1u64
+    let fork_meta_json = "{\"forked_from\":${source_conv_id.raw},\"fork_point_entry\":${fork_at_entry_id.raw},\"fork_point_seq\":$fork_seq}"
+    let fork_conv = marrow.cyto_core.ConversationRecord {
+        id: fork_conv_id
+        owner_conversation_id: .Some(source_conv_id)
+        owner_task_id: .None
+        run_epoch: marrow.cyto_core.RunEpoch.zero()
+        active_submission: .None
+        budget: marrow.cyto_core.TurnBudget.default()
+        usage: marrow.cyto_core.TurnUsage.zero()
+        meta_json: fork_meta_json
+    }
+
+    let doc_puts: Vec<(marrow.cyto_core.DocumentRecord, DocMeta)> = []
+    let writes: Vec<DocWriteRecord> = []
+    for i in 0..selected.len() {
+        let (src_d, src_m, src_val) = selected[i].clone()
+        let new_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        let final_val = src_val
+        let final_ver = src_d.version
+        let is_override = false
+        for oi in 0..child_overrides.len() {
+            let (okind, okey, over, oval) = child_overrides[oi].clone()
+            if okind == src_d.kind && okey == src_d.key {
+                final_val = strict_compact_json(oval).map_err { move e => "strict JSON required: $e" }?
+                final_ver = over
+                is_override = true
+                break
+            }
+        }
+        let child_doc = marrow.cyto_core.DocumentRecord {
+            id: new_id, kind: src_d.kind.clone(), family: src_d.family,
+            key: src_d.key.clone(), scope: .Conversation { conversation_id: fork_conv_id },
+            version: final_ver, created_at: marrow.cyto_core.CommitSeq.new(next_seq),
+            retired_at: .None, value_json: final_val.clone()
+        }
+        let child_meta = DocMeta {
+            version: final_ver, family: src_m.family,
+            history_rewindable: src_m.history_rewindable,
+            fork_mode: src_m.fork_mode.clone(),
+            deltas_since_base: 0u64,
+            revisions: [DocRevisionSnap {
+                commit_seq: next_seq, version: final_ver, is_delta: false,
+                value_json: final_val.clone(), ops_json: "[]"
+            }]
+        }
+        let wkind: DocWriteKind = if is_override {
+            .Create
+        } else {
+            .Copy { source_doc_id: src_d.id }
+        }
+        writes.push(DocWriteRecord {
+            doc_id: new_id, kind: src_d.kind.clone(), write_kind: wkind,
+            version: final_ver, ops: [], value_json: final_val
+        })
+        doc_puts.push((child_doc, child_meta))
+    }
+
+    let ns_opt = doc_meta_ns()
+    let puts_for_plan = doc_puts.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_conversation(fork_conv.clone())
+        for i in 0..puts_for_plan.len() {
+            let (d, dm) = puts_for_plan[i].clone()
+            wtx.put_document(d.clone(), false, d.value_json.clone())
+            if ns_opt is .Some(ns) {
+                wtx.put_memo(ns, doc_meta_key(d.id), std.json.encode(dm))
+            }
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+
+    let res_opt = match try sess.coord.commit_one(plan, now_ms) {
+        .Ok(r) => r
+        .Err(e) => {
+            sess.close("failed: $e")
+            fail e
+        }
+    }
+    let seq = match res_opt {
+        .Some(r) => r.new_seq
+        .None => sess.coord.last_seq
+    }
+    eng.storage_commits.push(writes.clone())
+    eng.host_publications.push((seq.raw, writes.clone()))
+    .Ok((
+        ForkResult {
+            fork_conversation_id: fork_conv_id
+            source_conversation_id: source_conv_id
+            fork_point_entry_id: .Some(fork_at_entry_id)
+            fork_point_seq: marrow.cyto_core.CommitSeq.new(fork_seq)
+            copied_entries: 0u64
+            copied_documents: doc_puts.len()
+            entry_id_map: Map.new()
+        },
+        writes
+    ))
+}

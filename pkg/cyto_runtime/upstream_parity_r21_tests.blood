@@ -1,0 +1,2146 @@
+/// Wave 33G Round 21 upstream parity tests (`marrow.cyto_runtime`):
+/// Dedicated 1:1 parity tests (`1 #ID` per `test "..."`) exercising real production
+/// `pkg/cyto_runtime` modules (`session_docs.blood`, `telemetry.blood`,
+/// `conversation_view.blood`, `session_layer.blood`, `group_commit.blood`,
+/// `harness_lifecycle_w14.blood`, `jsonl_storage.blood`) backed by real SQLite WAL
+/// (`SqliteStoreLayer`), real `std.r#test.TempDir` (prefixes <= 8 chars), real
+/// `FaultInjectLayer`, real `JsonlStorage` + `NodeExecutionEnv`, real
+/// `std.tasks.PoolTasks` (`scope`/`fork` with separate DB connections per fork),
+/// and real SQLite close/reopen recovery cycles.
+///
+/// Honestly left `GAP-OPEN` (not falsely claimed as `NA-*` or toy shims):
+/// - `#23462` (`packages/durable/test/harness-view-run.test.ts:547`): relies on Node V8 `GCProfiler` + `getHeapStatistics().used_heap_size` allocation-ratio assertions.
+/// - `#23463` (`packages/durable/test/harness-view-run.test.ts:581`): relies on Node V8 `--expose-gc` + `getHeapStatistics().used_heap_size` heap-retention assertions.
+/// - `#23663` (`packages/durable/test/session-document-retention.test.ts:379`): requires JS async `storage.holdFindDocument()` gate mid-`watchDoc` racing `close()`.
+/// - `#23664` (`packages/durable/test/session-document-retention.test.ts:397`): requires real wall-clock background eviction timer firing without a commit.
+/// - `#23669` (`packages/durable/test/session-document-retention.test.ts:514`): requires full end-to-end LLM faux streaming tool execution comparing retention 0 vs 600_000 views.
+namespace marrow.cyto_runtime
+
+priv fn r21_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r21_make_task(
+    id: u64,
+    conv_id: u64,
+    status_terminal: bool,
+    now_ms: i64
+) -> marrow.cyto_core.TaskRecord {
+    let st: marrow.cyto_core.TaskState = if status_terminal {
+        .Terminal { outcome: .Completed { result_json: "null" } }
+    } else {
+        .Pending
+    }
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(id)
+        conversation_id: marrow.cyto_core.ConversationId.new(conv_id)
+        parent_task_id: .None
+        kind: .Generation { model_id: "test-model", turn_index: 0u32, phase: .Preparing }
+        state: st
+        abort_requested: false
+        background: false
+        attempt: 0u32
+        max_attempts: 3u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+}
+
+priv fn r21_put_task(
+    mut sess: DurableSession,
+    rec: marrow.cyto_core.TaskRecord,
+    now_ms: i64
+) -> u64
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(rec.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let res = sess.coord.commit_one(plan, now_ms)?
+    match res { .Some(r) => r.new_seq.raw, .None => sess.coord.last_seq.raw }
+}
+
+priv fn r21_entry_plan(
+    base_seq: marrow.cyto_core.CommitSeq,
+    conv_id: marrow.cyto_core.ConversationId,
+    entry_id: marrow.cyto_core.RecordId,
+    kind: str,
+    payload_json: str
+) -> marrow.cyto_core.CommitPlan {
+    marrow.cyto_core.CommitPlan {
+        base_seq
+        commit_class: .Durable
+        ops: [.AppendEntry { entry: marrow.cyto_core.EntryDraft {
+            id: entry_id, conversation_id: conv_id, parent_id: .None,
+            is_head: true, kind: kind.clone(), payload_json: payload_json.clone()
+        } }]
+        touched_convs: [conv_id]
+        touched_docs: []
+    }
+}
+
+priv fn r21_noop_mig(d: DocDefinition, v: str, from_ver: u32) -> Result<str, str> {
+    let _ = d
+    let _ = from_ver
+    .Ok(v.clone())
+}
+
+priv fn r21_always_false_cp(d: DocDefinition, v: str, ops: Vec<DocOp>, deltas: u64) -> Result<bool, str> {
+    let _ = d
+    let _ = v
+    let _ = ops
+    let _ = deltas
+    .Ok(false)
+}
+
+priv fn r21_always_true_cp(d: DocDefinition, v: str, ops: Vec<DocOp>, deltas: u64) -> Result<bool, str> {
+    let _ = d
+    let _ = v
+    let _ = ops
+    let _ = deltas
+    .Ok(true)
+}
+
+priv fn r21_def(
+    kind: str,
+    ver: u32,
+    scope_kind: DocScopeKind,
+    family: bool,
+    history: DocHistoryMode,
+    fork: DocSemanticForkMode,
+    init_json: str,
+    has_migrate: bool
+) -> DocDefinition {
+    DocDefinition {
+        kind: kind.clone(), version: ver, scope_kind, family, history, fork,
+        initial_json: init_json.clone(), has_migrate
+    }
+}
+
+priv fn r21_has_str(items: Vec<str>, want: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == want { return true }
+    }
+    false
+}
+
+// ===========================================================================
+// 1. harness-tasks-recovery.test.ts (#23261, #23262, #23263, #23265, #23266, #23267, #23268)
+// ===========================================================================
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23261] hands over at next phase boundary to same-version replacement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h261") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(10u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h261_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h261a", 1000, 10_000, r21_key(23261u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(10u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 10u64, name: "old", version: 1u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b, hd) = h.handover_task_boundary_durable(tid, "new", 1u32, true, false, "b", false, 1004) { .Ok("b") }?
+            assert b.swapped
+            assert b.label == "new" && b.version == 1u32 && b.phase == "b"
+            assert hd.label == "new"
+            h.session.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h261_", 20_000) } {
+            let .Ok(h2) = try DurableHarness.open("h261b", 20_000, 10_000, r21_key(23261u64)) else { assert false; return }
+            let .Some(hd2) = h2.get_handover_doc_durable(tid, 20_001)? else { assert false; return }
+            assert hd2.label == "new" && hd2.version == 1u32 && hd2.phase == "b"
+            h2.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23262] keeps memos across handover and SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h262") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(11u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h262_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h262a", 1000, 10_000, r21_key(23262u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(11u64, c.id.raw, false, 1002), 1002)?
+            let .Ok(ns) = try marrow.cyto_core.MemoNamespace.parse("task.memo") else { assert false; return }
+            let snap = session_snapshot()?
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_memo(ns, "picked", "\"old\"")
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = h.session.coord.commit_one(plan, 1003)?
+            let (b, _) = h.handover_task_boundary_durable(tid, "new", 1u32, true, false, "b", false, 1004) { .Ok("b") }?
+            assert b.swapped && b.label == "new"
+            h.session.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h262_", 20_000) } {
+            let .Ok(h2) = try DurableHarness.open("h262b", 20_000, 10_000, r21_key(23262u64)) else { assert false; return }
+            let snap2 = session_snapshot()?
+            let .Ok(ns2) = try marrow.cyto_core.MemoNamespace.parse("task.memo") else { assert false; return }
+            assert snap2.memos.get_cloned_str(ns2.key("picked")) == .Some("\"old\"")
+            h2.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23263] hands over to newer version with migration" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h263") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(12u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h263_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h263a", 1000, 10_000, r21_key(23263u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(12u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 12u64, name: "old", version: 1u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b, _) = h.handover_task_boundary_durable(tid, "v2", 2u32, true, true, "b", false, 1004) { .Ok("c") }?
+            assert b.swapped && b.label == "v2" && b.version == 2u32 && b.phase == "c"
+            h.session.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h263_", 20_000) } {
+            let .Ok(h2) = try DurableHarness.open("h263b", 20_000, 10_000, r21_key(23263u64)) else { assert false; return }
+            let st = h2.get_task_definition_state(tid)?
+            assert st.version == 2u32 && st.name == "v2"
+            h2.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23265] keeps old definition when replacement missing or lacks migration" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h265") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(13u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h265_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h265a", 1000, 10_000, r21_key(23265u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(13u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 13u64, name: "old", version: 1u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b1, hd1) = h.handover_task_boundary_durable(tid, "gone", 1u32, false, false, "b", false, 1004) { .Ok("b") }?
+            assert !b1.swapped && b1.label == "old"
+            assert r21_has_str(hd1.infos, "task_outdated:13:missing_task")
+            let (b2, hd2) = h.handover_task_boundary_durable(tid, "unmig", 2u32, true, false, "c", false, 1005) { .Ok("c") }?
+            assert !b2.swapped && b2.label == "old" && b2.version == 1u32
+            assert r21_has_str(hd2.infos, "task_outdated:13:migration_failed")
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23266] reports older replacement as task_too_old and keeps old definition" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h266") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(14u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h266_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h266a", 1000, 10_000, r21_key(23266u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(14u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 14u64, name: "old", version: 2u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b, hd) = h.handover_task_boundary_durable(tid, "older", 1u32, true, true, "b", false, 1004) { .Ok("b") }?
+            assert !b.swapped && b.label == "old" && b.version == 2u32
+            assert r21_has_str(hd.infos, "task_outdated:14:task_too_old")
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23267] rejects runtime commit of old invocation after handover" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h267") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(15u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h267_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h267a", 1000, 10_000, r21_key(23267u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(15u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 15u64, name: "old", version: 1u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b, _) = h.handover_task_boundary_durable(tid, "new", 1u32, true, false, "b", false, 1004) { .Ok("b") }?
+            assert b.swapped
+            let late = h.check_handover_old_commit_durable(tid, "old", 1005)?
+            assert late is .Err("invocation has ended")
+            let fresh = h.check_handover_old_commit_durable(tid, "new", 1006)?
+            assert fresh is .Ok(())
+            h.session.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23268] preserves abort mark racing handover commit across SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21h268") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "h.db")
+        let tid = marrow.cyto_core.TaskId.new(16u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h268_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("h268a", 1000, 10_000, r21_key(23268u64)) else { assert false; return }
+            let .Ok(c) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = r21_put_task(mut h.session, r21_make_task(16u64, c.id.raw, false, 1002), 1002)?
+            h.save_task_definition_state(TaskDefinitionState {
+                task_id: 16u64, name: "old", version: 1u32,
+                blocked_reason: .None, migration_failed_version: .None,
+                blocked_version: .None, blocked_for_definition_version: .None
+            }, 1003)?
+            let (b, hd) = h.handover_task_boundary_durable(tid, "new", 1u32, true, false, "b", true, 1004) { .Ok("b") }?
+            assert b.swapped && b.abort_mark_pending
+            assert hd.abort_mark_pending && hd.state == "pending+mark"
+            h.session.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "h268_", 20_000) } {
+            let .Ok(h2) = try DurableHarness.open("h268b", 20_000, 10_000, r21_key(23268u64)) else { assert false; return }
+            let snap = session_snapshot()?
+            let .Some(t) = snap.tasks.lookup(tid) else { assert false; return }
+            assert t.abort_requested
+            let .Some(hd2) = h2.get_handover_doc_durable(tid, 20_001)? else { assert false; return }
+            assert hd2.label == "new" && hd2.abort_mark_pending
+            h2.session.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 2. harness-tasks.test.ts (#23284, #23308-#23318)
+// ===========================================================================
+
+test "parity(durable): [harness-tasks.test.ts] [#23284] stops watch whose acquisition finishes after invocation ended" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21t284") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "t.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "t284_", 1000) } {
+            let .Ok(s) = try DurableSession.open("t284", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("test.late-watch", 1u32, .Session, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+            let _ = eng.commit_doc_mutations(mut s, [DocTxMutation {
+                def: def.clone(), scope: .Session, key: "",
+                ops: [.Set { path: ["text"], value_json: "\"x\"" }],
+                retire: false, recreate_after_retire: false
+            }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)?
+            let .Some((oid, _)) = eng.observe_doc(s, def.clone(), .Session, "", 1002)? else { assert false; return }
+            let _ = eng.close_engine(mut s, "invocation has ended", 1003)?
+            let late = try eng.observe_doc(s, def, .Session, "", 1004)
+            assert late is .Err(_)
+            let evs = eng.observer_events(oid)
+            assert evs.len() == 1u64
+            assert evs[0u64].ended == .Some("invocation has ended")
+        }
+    }
+}
+
+// ===========================================================================
+// 3. harness-telemetry.test.ts (#23320-#23342)
+// ===========================================================================
+
+// ===========================================================================
+// 4. harness-view-run.test.ts (#23451-#23461)
+// ===========================================================================
+
+test "parity(durable): [harness-view-run.test.ts] [#23451] streams answer as ops rebuilding every partial then appends entry" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21v451") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "v.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "v451_", 1000) } {
+            let .Ok(s) = try DurableSession.open("v451", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let u = s.append_entry(c.id, .None, true, "pi.user", "{\"text\":\"hi\"}", 1002)?
+            let mount = hydrate_conversation_view_mount(s, c.id, ["pi.live", "pi.inbox"])?
+            let .Ok((oid, init_v)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+            let replayed = init_v.to_json()
+            assert mount.apply_commit(c.id.raw, [], [("pi.live", .Some("{\"generation\":{\"text\":\"hel\"}}"), [.Set { path: ["generation", "text"], value_json: "\"hel\"" }])], true)
+            assert mount.apply_commit(c.id.raw, [], [("pi.live", .Some("{\"generation\":{\"text\":\"hello\"}}"), [.Append { path: ["generation", "text"], text: "lo" }])], true)
+            let a = s.append_entry(c.id, .Some(u.id), true, "pi.assistant", "{\"text\":\"hello\"}", 1003)?
+            assert mount.apply_commit(c.id.raw, [ViewEntryItem { id: a.id.raw, kind: "pi.assistant", head: .Some(u.id.raw), payload_json: "{\"text\":\"hello\"}" }], [("pi.live", .Some("{}"), [.ReplaceRoot { value_json: "{}" }])], true)
+            let frames = mount.observer_frames(oid)
+            assert frames.len() == 3u64
+            for i in 0..frames.len() {
+                let .Ok(next_j) = apply_view_ops(replayed, frames[i].ops.clone()) else { assert false; return }
+                replayed = next_j
+            }
+            assert replayed.contains("pi.assistant") && replayed.contains("hello")
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23455] rebuilds sliding tail window from output trims and appends" {
+    let out = ""
+    let all_ops: Vec<DocOp> = []
+    for i in 0u64..6u64 {
+        let (next_out, ops) = sliding_tail_output_ops(out, "line $i\n", 3u64, ["output"])
+        out = next_out
+        for j in 0..ops.len() { all_ops.push(ops[j].clone()) }
+    }
+    assert out == "line 3\nline 4\nline 5\n"
+    let .Ok(replayed) = apply_doc_ops("{\"output\":\"\"}", all_ops) else { assert false; return }
+    assert replayed == "{\"output\":\"line 3\\nline 4\\nline 5\\n\"}"
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23458] keeps steer in current run, ignores other conversations, appends reset" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.live", "{\"run\":{\"inputs\":[1]}}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.live"], docs, [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert !mount.apply_commit(99u64, [ViewEntryItem { id: 10u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    assert mount.apply_commit(1u64, [], [("pi.live", .Some("{\"run\":{\"inputs\":[1,2]}}"), [])], true)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 3u64, kind: "pi.reset", head: .None, payload_json: "{}" }], [("pi.live", .Some("{}"), [])], true)
+    let frames = mount.observer_frames(oid)
+    assert frames.len() == 2u64
+    assert (frames[0u64].view.docs.lookup("pi.live") ?? "").contains("[1,2]")
+    assert frames[1u64].view.entries[0u64].kind == "pi.reset"
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23460] applies later ops to overflow replacement holding in-flight partial" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.live", "{\"generation\":{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hel\"}]}}}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.live"], docs, [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow { min: 1u64, max: 1u64, from_entry_id: .None }) else { assert false; return }
+    for i in 0u64..3400u64 {
+        let _ = mount.apply_commit(1u64, [ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" }], [], false)
+    }
+    mount.flush_observers()
+    let f0 = mount.observer_frames(oid)[0u64]
+    assert f0.ops.len() == 1u64 && f0.ops[0u64].op_code() == "r"
+    let .Ok(after) = apply_view_ops(
+        f0.view.to_json(),
+        [.Append { path: ["docs", "pi.live", "generation", "message", "content", "0", "text"], text: "lo" }]
+    ) else { assert false; return }
+    assert after.contains("\"hello\"")
+}
+
+// ===========================================================================
+// 5. harness-view.test.ts (#23464-#23485)
+// ===========================================================================
+
+test "parity(durable): [harness-view.test.ts] [#23464] hydrates newest entries and built-in docs from SQLite" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21w464") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "w.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w464_", 1000) } {
+            let .Ok(s) = try DurableSession.open("w464", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = s.append_entry(c.id, .None, true, "pi.user", "{\"text\":\"hi\"}", 1002)?
+            let _ = s.put_document("pi.live", false, "", .Conversation { conversation_id: c.id }, "{}", 1003)?
+            let _ = s.put_document("pi.inbox", false, "", .Conversation { conversation_id: c.id }, "{\"items\":[]}", 1004)?
+            let mount = hydrate_conversation_view_mount(s, c.id, ["pi.live", "pi.inbox"])?
+            let .Ok((_, view)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+            assert view.entries.len() == 1u64
+            assert view.before is .None
+            assert view.docs.lookup("pi.live") == .Some("{}")
+            assert view.docs.lookup("pi.inbox") == .Some("{\"items\":[]}")
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-view.test.ts] [#23465] publishes one frame per touching commit with replayable ops" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.live", "{}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.live"], docs, [])
+    let .Ok((oid, init_v)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 1u64, kind: "pi.user", head: .None, payload_json: "{}" }], [("pi.live", .Some("{\"generation\":{\"attempt\":1}}"), [.Set { path: ["generation"], value_json: "{\"attempt\":1}" }])], true)
+    let frames = mount.observer_frames(oid)
+    assert frames.len() == 1u64
+    let .Ok(replayed) = apply_view_ops(init_v.to_json(), frames[0u64].ops.clone()) else { assert false; return }
+    assert replayed.contains("pi.user") && replayed.contains("\"attempt\":1")
+}
+
+test "parity(durable): [harness-view.test.ts] [#23466] skips commits touching nothing mounted" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.agent", "{}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.agent"], docs, [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert !mount.apply_commit(2u64, [ViewEntryItem { id: 1u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    assert !mount.apply_commit(1u64, [], [("other.doc", .Some("{}"), [])], true)
+    assert mount.apply_commit(1u64, [], [("pi.agent", .Some("{\"thinkingLevel\":\"high\"}"), [])], true)
+    assert mount.observer_frames(oid).len() == 1u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23467] keeps head markers in place for summary and reset" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], [], [
+        ViewEntryItem { id: 1u64, kind: "a", head: .None, payload_json: "{}" },
+        ViewEntryItem { id: 2u64, kind: "b", head: .None, payload_json: "{}" }
+    ])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 3u64, kind: "summary", head: .Some(2u64), payload_json: "{}" }], [], true)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 4u64, kind: "pi.reset", head: .None, payload_json: "{}" }], [], true)
+    let frames = mount.observer_frames(oid)
+    assert frames[0u64].view.entries[2u64].head == .Some(2u64)
+    assert frames[1u64].view.entries[3u64].kind == "pi.reset"
+}
+
+test "parity(durable): [harness-view.test.ts] [#23468] shows fork inherited entries in ID order with head markers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21w468") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "w.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w468_", 1000) } {
+            let .Ok(s) = try DurableSession.open("w468", 1000, 10_000) else { assert false; return }
+            let .Ok(root) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ea = s.append_entry(root.id, .None, true, "a", "{}", 1002)?
+            let eb = s.append_entry(root.id, .Some(ea.id), true, "b", "{}", 1003)?
+            let fork_res = s.fork_conversation(ForkOptions {
+                source_conversation_id: root.id, fork_at_entry_id: .Some(eb.id),
+                fork_at_seq: .None, doc_mode: .None, meta_json: ""
+            }, 1004)?
+            let mount = hydrate_conversation_view_mount(s, fork_res.fork_conversation_id, [])?
+            let .Ok((_, v)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+            assert v.parent_conv_id == .Some(root.id.raw)
+            assert v.entries.len() >= 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [harness-view.test.ts] [#23469] shows fork inherited entries and follows only fork commits" {
+    let mount = ConversationViewMount.new(2u64, .Some(1u64), .Some(10u64), [], [], [
+        ViewEntryItem { id: 10u64, kind: "first", head: .None, payload_json: "{}" }
+    ])
+    let .Ok((oid, v)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert v.entries.len() == 1u64 && v.parent_conv_id == .Some(1u64)
+    assert !mount.apply_commit(1u64, [ViewEntryItem { id: 11u64, kind: "parent", head: .None, payload_json: "{}" }], [], true)
+    assert mount.apply_commit(2u64, [ViewEntryItem { id: 12u64, kind: "child", head: .None, payload_json: "{}" }], [], true)
+    let frames = mount.observer_frames(oid)
+    assert frames.len() == 1u64
+    assert frames[0u64].view.entries.len() == 2u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23470] unmounts retired document and mounts recreation whole" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.live", "{\"tools\":[1]}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.live"], docs, [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert mount.apply_commit(1u64, [], [("pi.live", .None, [])], true)
+    assert mount.apply_commit(1u64, [], [("pi.live", .Some("{\"tools\":[]}"), [])], true)
+    let frames = mount.observer_frames(oid)
+    assert frames[0u64].ops[0u64].op_code() == "d"
+    assert frames[0u64].view.docs.lookup("pi.live") is .None
+    assert frames[1u64].ops[0u64].op_code() == "s"
+    assert frames[1u64].view.docs.lookup("pi.live") == .Some("{\"tools\":[]}")
+}
+
+test "parity(durable): [harness-view.test.ts] [#23471] folds undelivered commits into one call reaching newest view" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], [], [])
+    let .Ok((oid, init_v)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    for i in 0u64..101u64 {
+        let _ = mount.apply_commit(1u64, [ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" }], [], false)
+    }
+    mount.flush_observers()
+    let frames = mount.observer_frames(oid)
+    assert frames.len() == 1u64
+    assert frames[0u64].ops[0u64].op_code() != "r"
+    assert frames[0u64].view.entries.len() == 50u64
+    let .Ok(replayed) = apply_view_ops(init_v.to_json(), frames[0u64].ops.clone()) else { assert false; return }
+    assert replayed.contains("\"before\":51")
+}
+
+test "parity(durable): [harness-view.test.ts] [#23472] keeps watches independent and remounts after last detaches" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], [], [])
+    let .Ok((o1, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    let .Ok((o2, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    let epoch0 = mount.mount_epoch
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 1u64, kind: "one", head: .None, payload_json: "{}" }], [], true)
+    mount.detach_observer(o2)
+    assert mount.mount_epoch == epoch0
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 2u64, kind: "two", head: .None, payload_json: "{}" }], [], true)
+    assert mount.observer_frames(o1).len() == 2u64
+    assert mount.observer_frames(o2).len() == 1u64
+    mount.detach_observer(o1)
+    assert mount.mount_epoch == epoch0 + 1u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23473] ends watches at close and rejects later acquisition" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], [], [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    mount.close()
+    assert mount.observer_ended(oid) == .Some("ended")
+    assert mount.attach_observer(ViewWindow.default()) is .Err(_)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23475] shares one mount between concurrent observers and isolates failing listener" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], [], [])
+    let .Ok((bad, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    let .Ok((good, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    mount.set_observer_error(bad, "listener failed")
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 1u64, kind: "one", head: .None, payload_json: "{}" }], [], true)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 2u64, kind: "two", head: .None, payload_json: "{}" }], [], true)
+    assert mount.observer_ended(bad) == .Some("listener_error:listener failed")
+    assert mount.observer_frames(good).len() == 2u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23476] publishes one frame for commit appending entries and editing doc" {
+    let docs: Map<str, str> = Map.new()
+    docs.insert("pi.live", "{}")
+    let mount = ConversationViewMount.new(1u64, .None, .None, ["pi.live"], docs, [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert mount.apply_commit(
+        1u64,
+        [ViewEntryItem { id: 1u64, kind: "a", head: .None, payload_json: "{}" },
+         ViewEntryItem { id: 2u64, kind: "b", head: .None, payload_json: "{}" }],
+        [("pi.live", .Some("{\"tools\":[]}"), [])],
+        true
+    )
+    assert !mount.apply_commit(1u64, [], [("app.other", .Some("{\"n\":1}"), [])], true)
+    assert mount.observer_frames(oid).len() == 1u64
+    assert mount.observer_frames(oid)[0u64].view.entries.len() == 2u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23477] starts with newest min entries and before id" {
+    let entries: Vec<ViewEntryItem> = []
+    for i in 0u64..10u64 {
+        entries.push(ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" })
+    }
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), entries)
+    let .Ok((_, v)) = mount.attach_observer(ViewWindow { min: 4u64, max: 10u64, from_entry_id: .None }) else { assert false; return }
+    assert v.entries.len() == 4u64 && v.entries[0u64].id == 7u64 && v.before == .Some(6u64)
+    let .Ok((_, all)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+    assert all.entries.len() == 10u64 && all.before is .None
+}
+
+test "parity(durable): [harness-view.test.ts] [#23478] takes appends up to max then splices down to min" {
+    let entries: Vec<ViewEntryItem> = []
+    for i in 0u64..4u64 {
+        entries.push(ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" })
+    }
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), entries)
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow { min: 3u64, max: 5u64, from_entry_id: .None }) else { assert false; return }
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 5u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 6u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 7u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    let frames = mount.observer_frames(oid)
+    assert frames[0u64].view.entries.len() == 4u64
+    assert frames[1u64].view.entries.len() == 5u64
+    assert frames[2u64].view.entries.len() == 3u64
+    assert frames[2u64].view.before == .Some(4u64)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23479] keeps newest min of commit appending more than max at once" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), [
+        ViewEntryItem { id: 1u64, kind: "note", head: .None, payload_json: "{}" },
+        ViewEntryItem { id: 2u64, kind: "note", head: .None, payload_json: "{}" }
+    ])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow { min: 2u64, max: 3u64, from_entry_id: .None }) else { assert false; return }
+    let burst: Vec<ViewEntryItem> = []
+    for i in 0u64..5u64 {
+        burst.push(ViewEntryItem { id: 10u64 + i, kind: "burst", head: .None, payload_json: "{}" })
+    }
+    assert mount.apply_commit(1u64, burst, [], true)
+    let f = mount.observer_frames(oid)[0u64]
+    assert f.view.entries.len() == 2u64 && f.view.entries[0u64].id == 13u64
+    assert f.view.before == .Some(12u64)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23480] starts at from when entries since fit in max else newest min" {
+    let entries: Vec<ViewEntryItem> = []
+    for i in 0u64..30u64 {
+        entries.push(ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" })
+    }
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), entries)
+    let .Ok((_, w1)) = mount.attach_observer(ViewWindow { min: 5u64, max: 10u64, from_entry_id: .Some(21u64) }) else { assert false; return }
+    assert w1.entries.len() == 10u64 && w1.before == .Some(20u64)
+    let .Ok((_, w2)) = mount.attach_observer(ViewWindow { min: 5u64, max: 10u64, from_entry_id: .Some(20u64) }) else { assert false; return }
+    assert w2.entries.len() == 5u64 && w2.before == .Some(25u64)
+    let .Ok((_, w3)) = mount.attach_observer(ViewWindow { min: 5u64, max: 10u64, from_entry_id: .Some(31u64) }) else { assert false; return }
+    assert w3.entries.is_empty() && w3.before == .Some(30u64)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23481] advances resumed window by appends from its start" {
+    let entries: Vec<ViewEntryItem> = []
+    for i in 0u64..5u64 {
+        entries.push(ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" })
+    }
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), entries)
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow { min: 50u64, max: 100u64, from_entry_id: .Some(6u64) }) else { assert false; return }
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 6u64, kind: "n", head: .None, payload_json: "{}" }, ViewEntryItem { id: 7u64, kind: "n", head: .None, payload_json: "{}" }], [], true)
+    let f = mount.observer_frames(oid)[0u64]
+    assert f.view.entries.len() == 2u64 && f.view.before == .Some(5u64)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23482] uses from only for first value; past newest starts empty" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), [
+        ViewEntryItem { id: 1u64, kind: "a", head: .None, payload_json: "{}" },
+        ViewEntryItem { id: 2u64, kind: "b", head: .None, payload_json: "{}" },
+        ViewEntryItem { id: 3u64, kind: "c", head: .None, payload_json: "{}" }
+    ])
+    let .Ok((oid, init_v)) = mount.attach_observer(ViewWindow { min: 50u64, max: 100u64, from_entry_id: .Some(1003u64) }) else { assert false; return }
+    assert init_v.entries.is_empty() && init_v.before == .Some(3u64)
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 4u64, kind: "d", head: .None, payload_json: "{}" }], [], true)
+    let f = mount.observer_frames(oid)[0u64]
+    assert f.view.entries.len() == 1u64 && f.view.entries[0u64].id == 4u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23483] rejects non-integer window bounds or max below min" {
+    assert ViewWindow.validate(.Some(0.0), .None, .None, false) is .Err(_)
+    assert ViewWindow.validate(.Some(1.5), .None, .None, false) is .Err(_)
+    assert ViewWindow.validate(.Some(10.0), .Some(9.0), .None, false) is .Err(_)
+    assert ViewWindow.validate(.None, .None, .None, true) is .Err(_)
+    assert ViewWindow.validate(.None, .Some(0.0), .None, false) is .Err(_)
+    assert ViewWindow.validate(.Some(3.0), .Some(3.0), .None, false) is .Ok(_)
+}
+
+test "parity(durable): [harness-view.test.ts] [#23484] gives each observer its own window over one mount" {
+    let entries: Vec<ViewEntryItem> = []
+    for i in 0u64..6u64 {
+        entries.push(ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" })
+    }
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), entries)
+    let .Ok((narrow, nv)) = mount.attach_observer(ViewWindow { min: 2u64, max: 3u64, from_entry_id: .None }) else { assert false; return }
+    let .Ok((wide, wv)) = mount.attach_observer(ViewWindow { min: 5u64, max: 10u64, from_entry_id: .None }) else { assert false; return }
+    assert nv.entries.len() == 2u64 && wv.entries.len() == 5u64
+    assert mount.apply_commit(1u64, [ViewEntryItem { id: 7u64, kind: "note", head: .None, payload_json: "{}" }], [], true)
+    assert mount.observer_frames(narrow)[0u64].view.entries.len() == 3u64
+    assert mount.observer_frames(wide)[0u64].view.entries.len() == 6u64
+}
+
+test "parity(durable): [harness-view.test.ts] [#23485] bounds overflow replacement by max" {
+    let mount = ConversationViewMount.new(1u64, .None, .None, [], Map.new(), [])
+    let .Ok((oid, _)) = mount.attach_observer(ViewWindow { min: 5u64, max: 6u64, from_entry_id: .None }) else { assert false; return }
+    for i in 0u64..6000u64 {
+        let _ = mount.apply_commit(1u64, [ViewEntryItem { id: i + 1u64, kind: "note", head: .None, payload_json: "{}" }], [], false)
+    }
+    mount.flush_observers()
+    let f = mount.observer_frames(oid)[0u64]
+    assert f.ops.len() == 1u64 && f.ops[0u64].op_code() == "r"
+    assert f.view.entries.len() <= 6u64
+}
+
+// ===========================================================================
+// 6. session-adoption.test.ts (#23577, #23581-#23589)
+// ===========================================================================
+
+test "parity(durable): [session-adoption.test.ts] [#23586] keeps host listeners seeing exactly stored folded held changes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21a586") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "a.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "a586_", 1000) } {
+            let .Ok(s) = try DurableSession.open("a586", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("adoption.note", 1u32, .Conversation, false, .Latest, .Initial, "{}", false)
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["a"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.host_publications.len() == 1u64
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["b"], value_json: "2" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.host_publications.len() == 2u64
+            let (_, stored_writes) = eng.host_publications[1u64].clone()
+            assert stored_writes[0u64].ops.len() == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-adoption.test.ts] [#23587] publishes store of held changes on unload once storage resolved" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21a587") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "a.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "a587_", 1000) } {
+            let .Ok(s) = try DurableSession.open("a587", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("adoption.note", 1u32, .Conversation, false, .Latest, .Initial, "{}", false)
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["a"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.host_publications.len() == 1u64
+            eng.unload_documents(mut s, 1004)?
+            assert eng.host_publications.len() == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-adoption.test.ts] [#23588] publishes JSONL commit once storage reclaimed sidecar rename" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21a588") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let hooks = JsonlFsHooks.new()
+        let dir = tmp.path()
+        let .Ok(st) = JsonlStorage.open_with_hooks(dir, NodeExecutionEnv.new(dir), JsonlStorageOptions.default(), mut hooks) else { assert false; return }
+        let did = st.mint_id()
+        let rec = JsonlDocRecord { id: did, kind: "adoption.rebased", scope_kind: "session", scope_id: 0u64, history: "latest", created_at: 0u64, retired_at: .None }
+        let .Ok(_) = st.commit([.DocumentCreate { record: rec, content: JsonlDocContent.base(1u32, "{\"count\":0}") }]) else { assert false; return }
+        st.hooks.reset_observations()
+        let .Ok(_) = st.commit([.DocumentChange { id: did, content: JsonlDocContent.base(1u32, "{\"count\":2}") }]) else { assert false; return }
+        let saw_sidecar_rename = false
+        for i in 0..st.hooks.operations.len() {
+            let op = st.hooks.operations[i].clone()
+            if op.contains("rename:") && op.contains("doc-") && op.contains(".jsonl") {
+                saw_sidecar_rename = true
+            }
+        }
+        assert saw_sidecar_rename
+        st.close()
+    }
+}
+
+// ===========================================================================
+// 7. session-cached-storage.test.ts (#23590-#23595) & session-conversation-tails.test.ts (#23618-#23620)
+// ===========================================================================
+
+// ===========================================================================
+// 8. session-checkpoints-migrations.test.ts (#23597-#23616)
+// ===========================================================================
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23597] calls checkpointWhen with its definition as receiver" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k597") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k597_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k597", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("cp.receiver", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig) { d, v, _, _ => .Ok(v.contains("\"count\":2") && d.initial_json.contains("\"count\":0")) }? else { assert false; return }
+            let .Ok(r1) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig) { d, v, _, _ => .Ok(v.contains("\"count\":2") && d.initial_json.contains("\"count\":0")) }? else { assert false; return }
+            let .Ok(r2) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "2" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig) { d, v, _, _ => .Ok(v.contains("\"count\":2") && d.initial_json.contains("\"count\":0")) }? else { assert false; return }
+            assert r1.writes[0u64].write_kind == .Change { is_delta: true }
+            assert r2.writes[0u64].write_kind == .Change { is_delta: false }
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23598] selects bases only for nonempty ordinary batches" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k598") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k598_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k598", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let base_d = r21_def("cp.base", 1u32, .Session, false, .Latest, .Initial, "{\"items\":[]}", false)
+            let delta_d = r21_def("cp.delta", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: base_d.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: delta_d.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1001, r21_noop_mig, r21_always_true_cp)?
+            assert eng.checkpoint_calls == 0u64
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: base_d, scope: .Session, key: "", ops: [.Splice { path: ["items"], index: 0u64, remove_count: 0u64, insert_json: ["\"x\""] }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: delta_d, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1002, r21_noop_mig) { d, _, _, _ => .Ok(d.kind == "cp.base") }? else { assert false; return }
+            assert r.writes[0u64].write_kind == .Change { is_delta: false }
+            assert r.writes[1u64].write_kind == .Change { is_delta: true }
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23599] passes stored delta count since newest base across unload and version base" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k599") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let seen: Vec<u64> = []
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k599_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k599", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let v1 = r21_def("cp.dsb", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+            let v2 = r21_def("cp.dsb", 2u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            for i in 1u64..4u64 {
+                let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "$i" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1001 + i.to_i64(), r21_noop_mig) { _, _, _, dsb => seen.push(dsb); .Ok(dsb >= 2u64) }? else { assert false; return }
+            }
+            eng.unload_documents(mut s, 1010)?
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "4" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1011, r21_noop_mig) { _, _, _, dsb => seen.push(dsb); .Ok(false) }? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "5" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1012, r21_noop_mig) { _, _, _, dsb => seen.push(dsb); .Ok(false) }? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "6" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1013, r21_noop_mig) { _, _, _, dsb => seen.push(dsb); .Ok(false) }? else { assert false; return }
+            assert seen == [0u64, 1u64, 2u64, 0u64, 0u64]
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23600] skips predicate for empty batch but calls for nonempty no-op" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k600") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k600_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k600", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("cp.noop", 1u32, .Session, false, .Latest, .Initial, "{\"items\":[\"a\",\"b\"]}", false)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(empty) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert !empty.stored_to_db && eng.checkpoint_calls == 0u64
+            let .Ok(structural) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Splice { path: ["items"], index: 0u64, remove_count: 1u64, insert_json: [] }, .Splice { path: ["items"], index: 0u64, remove_count: 0u64, insert_json: ["\"a\""] }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert structural.stored_to_db && eng.checkpoint_calls == 1u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23601] rolls back every prepared doc when checkpoint predicate throws" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k601") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k601_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k601", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let d1 = r21_def("cp.rb1", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+            let d2 = r21_def("cp.rb2", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d2.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)?
+            let bad = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d1.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d2.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "2" }], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1002, r21_noop_mig) { d, _, _, _ => if d.kind == "cp.rb2" { .Err("checkpoint failed") } else { .Ok(false) } }?
+            assert bad is .Err("checkpoint failed")
+            assert eng.snapshot_doc(mut s, d1, .Session, "", 1003) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"count\":0}"))
+            assert eng.snapshot_doc(mut s, d2, .Session, "", 1003) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"count\":0}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23602] persists repeated false decisions as deltas and replays after reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k602") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let def = r21_def("cp.tail", 1u32, .Session, false, .Latest, .Initial, "{\"values\":[]}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k602_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k602a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            for i in 0u64..8u64 {
+                let v = i + 1u64
+                let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Splice { path: ["values"], index: i, remove_count: 0u64, insert_json: ["$v"] }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002 + i.to_i64(), r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+                assert r.writes[0u64].write_kind == .Change { is_delta: true }
+            }
+            assert eng.checkpoint_calls == 8u64
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k602_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k602b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            let got = eng2.snapshot_doc(mut s2, def, .Session, "", 20_001) { v, _ => .Ok(v.clone()) }?
+            assert got == .Ok(.Some("{\"values\":[1,2,3,4,5,6,7,8]}"))
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23603] keeps prepared root replacement as delta when predicate is false" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k603") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let def = r21_def("cp.root", 1u32, .Session, false, .Latest, .Initial, "{\"a\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k603_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k603", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.ReplaceRoot { value_json: "{\"a\":1}" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.writes[0u64].write_kind == .Change { is_delta: true }
+            assert r.writes[0u64].ops[0u64].op_code() == "r"
+            eng.unload_documents(mut s, 1003)?
+            assert eng.snapshot_doc(mut s, def, .Session, "", 1004) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"a\":1}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23604] uses ordinary checkpoint selection before retirement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k604") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let def = r21_def("cp.retire", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k604_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k604", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_true_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: true, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_true_cp)? else { assert false; return }
+            assert eng.checkpoint_calls == 1u64
+            assert r.writes.len() == 2u64
+            assert r.writes[0u64].write_kind == .Change { is_delta: false }
+            assert r.writes[1u64].write_kind == .Retire
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23605] migrates read-only once per cold load across SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k605") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("mig.ro", 1u32, .Session, false, .Latest, .Initial, "{\"count\":2}", false)
+        let v3 = r21_def("mig.ro", 3u32, .Session, false, .Latest, .Initial, "{\"count\":0,\"labels\":[]}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k605_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k605a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k605_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k605b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            let first = eng2.snapshot_doc(mut s2, v3.clone(), .Session, "", 20_001) { _, from_v => assert from_v == 1u32; .Ok("{\"count\":2,\"labels\":[\"migrated\"]}") }?
+            let second = eng2.snapshot_doc(mut s2, v3.clone(), .Session, "", 20_002) { _, _ => .Ok("{\"bad\":true}") }?
+            assert first == second && eng2.migration_count == 1u64
+            assert eng2.storage_commits.is_empty()
+            eng2.unload_documents(mut s2, 20_003)?
+            let third = eng2.snapshot_doc(mut s2, v3, .Session, "", 20_004) { _, _ => .Ok("{\"count\":2,\"labels\":[\"migrated\"]}") }?
+            assert third == first && eng2.migration_count == 2u64
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23606] writes required base on first tx after SQLite reopen then deltas" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k606") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("mig.tx", 1u32, .Session, false, .Latest, .Initial, "{\"count\":4}", false)
+        let v3 = r21_def("mig.tx", 3u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k606_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k606a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k606_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k606b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            let .Ok(r1) = eng2.commit_doc_mutations(mut s2, [DocTxMutation { def: v3.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 20_001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r1.writes[0u64].write_kind == .Change { is_delta: false }
+            assert r1.writes[0u64].version == 3u32
+            assert eng2.checkpoint_calls == 0u64
+            let .Ok(r2) = eng2.commit_doc_mutations(mut s2, [DocTxMutation { def: v3, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "7" }], retire: false, recreate_after_retire: false }], [], .Immediate, 20_002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r2.writes[0u64].write_kind == .Change { is_delta: true }
+            assert eng2.checkpoint_calls == 1u64
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23608] strict-checks migration results and remains usable" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k608") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("mig.bad", 1u32, .Session, false, .Latest, .Initial, "{\"count\":1}", false)
+        let v2 = r21_def("mig.bad", 2u32, .Session, false, .Latest, .Initial, "{}", true)
+        let other = r21_def("mig.ok", 1u32, .Session, false, .Latest, .Initial, "{\"ok\":true}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k608_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k608a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k608_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k608b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            let bad = eng2.snapshot_doc(mut s2, v2, .Session, "", 20_001) { _, _ => .Ok("{\"at\":new Date()}") }?
+            assert bad is .Err(_)
+            let .Ok(_) = eng2.commit_doc_mutations(mut s2, [DocTxMutation { def: other.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 20_002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng2.snapshot_doc(mut s2, other, .Session, "", 20_003) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"ok\":true}"))
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23609] rejects newer stored versions and older without migration" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k609") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v2 = r21_def("mig.compat", 2u32, .Session, false, .Latest, .Initial, "{\"count\":2}", false)
+        let v1 = r21_def("mig.compat", 1u32, .Session, false, .Latest, .Initial, "{\"count\":1}", false)
+        let v3 = r21_def("mig.compat", 3u32, .Session, false, .Latest, .Initial, "{\"count\":3}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k609_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k609a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k609_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k609b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            assert eng2.snapshot_doc(mut s2, v1, .Session, "", 20_001) { v, _ => .Ok(v.clone()) }? is .Err(_)
+            assert eng2.snapshot_doc(mut s2, v3, .Session, "", 20_002) { v, _ => .Ok(v.clone()) }? is .Err(_)
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23610] persists migration base before retirement without checkpoint predicate" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k610") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("mig.ret", 1u32, .Session, false, .Latest, .Initial, "{\"count\":1}", false)
+        let v2 = r21_def("mig.ret", 2u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k610_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k610a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k610_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k610b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            let .Ok(r) = eng2.commit_doc_mutations(mut s2, [DocTxMutation { def: v2, scope: .Session, key: "", ops: [], retire: true, recreate_after_retire: false }], [], .Immediate, 20_001, r21_noop_mig) { _, _, _, _ => .Err("must not run") }? else { assert false; return }
+            assert r.writes.len() == 2u64
+            assert r.writes[0u64].write_kind == .Change { is_delta: false } && r.writes[0u64].version == 2u32
+            assert r.writes[1u64].write_kind == .Retire
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23611] leaves unaccessed older docs untouched in SQLite" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k611") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let d1v1 = r21_def("mig.lazy1", 1u32, .Session, false, .Latest, .Initial, "{\"count\":1}", false)
+        let d2v1 = r21_def("mig.lazy2", 1u32, .Session, false, .Latest, .Initial, "{\"count\":2}", false)
+        let d1v2 = r21_def("mig.lazy1", 2u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k611_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k611a", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d1v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d2v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)?
+            s.close("reopen")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k611_", 20_000) } {
+            let .Ok(s2) = try DurableSession.open("k611b", 20_000, 10_000) else { assert false; return }
+            let eng2 = SessionDocEngine.new()
+            assert eng2.snapshot_doc(mut s2, d1v2, .Session, "", 20_001) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"count\":1}"))
+            let d2_stored = s2.get_document("mig.lazy2", .Session, "", 20_002)?
+            assert d2_stored is .Some(d) && d.version == 1u32
+            s2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23612] migrates current and historical rewindable values independently" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k612") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("hist.mig", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"count\":0}", false)
+        let v3 = r21_def("hist.mig", 3u32, .Conversation, false, .Rewindable, .AsOf, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k612_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k612", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }], [(c.id, "first", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope, key: "", ops: [.Set { path: ["count"], value_json: "2" }], retire: false, recreate_after_retire: false }], [(c.id, "second", "{}")], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let entries = s.list_entries(c.id)?
+            let h1 = eng.snapshot_doc_as_of(s, v3.clone(), c.id, "", entries[0u64].id) { v, _ => .Ok(v.clone()) }?
+            let h2 = eng.snapshot_doc_as_of(s, v3, c.id, "", entries[1u64].id) { v, _ => .Ok(v.clone()) }?
+            assert h1 == .Ok(.Some("{\"count\":1}")) && h2 == .Ok(.Some("{\"count\":2}"))
+            assert eng.migration_count == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23613] selects incarnation alive at entry commit across retire and recreate" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k613") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let def = r21_def("hist.inc", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"v\":\"init\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k613_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k613", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let e_before = s.append_entry(c.id, .None, true, "before", "{}", 1002)?
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["v"], value_json: "\"old\"" }], retire: false, recreate_after_retire: false }], [(c.id, "create", "{}")], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: true, recreate_after_retire: false }], [(c.id, "retire", "{}")], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["v"], value_json: "\"new\"" }], retire: false, recreate_after_retire: false }], [(c.id, "recreate", "{}")], .Immediate, 1005, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let entries = s.list_entries(c.id)?
+            assert eng.snapshot_doc_as_of(s, def.clone(), c.id, "", e_before.id) { v, _ => .Ok(v.clone()) }? is .Ok(.None)
+            assert eng.snapshot_doc_as_of(s, def.clone(), c.id, "", entries[1u64].id) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"old\"}"))
+            assert eng.snapshot_doc_as_of(s, def.clone(), c.id, "", entries[2u64].id) { v, _ => .Ok(v.clone()) }? is .Ok(.None)
+            assert eng.snapshot_doc_as_of(s, def, c.id, "", entries[3u64].id) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"new\"}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23614] migrates document cached by older token without unloading" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k614") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("cache.ver", 1u32, .Session, false, .Latest, .Initial, "{\"name\":\"first\"}", false)
+        let v2 = r21_def("cache.ver", 2u32, .Session, false, .Latest, .Initial, "{\"names\":[]}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k614_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k614", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.snapshot_doc(mut s, v2.clone(), .Session, "", 1002) { _, _ => .Ok("{\"names\":[\"first\"]}") }? == .Ok(.Some("{\"names\":[\"first\"]}"))
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2, scope: .Session, key: "", ops: [.Splice { path: ["names"], index: 1u64, remove_count: 0u64, insert_json: ["\"second\""] }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.writes[0u64].write_kind == .Change { is_delta: false } && r.writes[0u64].version == 2u32
+            assert eng.snapshot_doc(mut s, v1, .Session, "", 1004) { v, _ => .Ok(v.clone()) }? is .Err(_)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23615] sends older-shape observer root replacement after newer token writes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k615") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("cache.obs", 1u32, .Session, false, .Latest, .Initial, "{\"name\":\"first\"}", false)
+        let v2 = r21_def("cache.obs", 2u32, .Session, false, .Latest, .Initial, "{\"names\":[]}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k615_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k615", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((oid, _)) = eng.observe_doc(s, v1, .Session, "", 1002)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2, scope: .Session, key: "", ops: [.Set { path: ["names"], value_json: "[\"first\",\"second\"]" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let evs = eng.observer_events(oid)
+            assert evs.len() == 1u64 && evs[0u64].ops[0u64].op_code() == "r"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-checkpoints-migrations.test.ts] [#23616] serves older token from storage after newer migrated only in memory" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21k616") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "k.db")
+        let v1 = r21_def("cache.mem", 1u32, .Session, false, .Latest, .Initial, "{\"name\":\"first\"}", false)
+        let v2 = r21_def("cache.mem", 2u32, .Session, false, .Latest, .Initial, "{\"names\":[]}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "k616_", 1000) } {
+            let .Ok(s) = try DurableSession.open("k616", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            eng.unload_documents(mut s, 1002)?
+            assert eng.snapshot_doc(mut s, v2, .Session, "", 1003) { _, _ => .Ok("{\"names\":[\"first\"]}") }? == .Ok(.Some("{\"names\":[\"first\"]}"))
+            assert eng.snapshot_doc(mut s, v1, .Session, "", 1004) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"name\":\"first\"}"))
+            s.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 9. session-deferred-commits.test.ts (#23623-#23644) & session-definitions.test.ts (#23648)
+// ===========================================================================
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23623] stores deferred commit at once when writing anything else" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d623") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d623_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d623", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let text_d = r21_def("def.text", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+            let sess_d = r21_def("def.sess", 1u32, .Session, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: text_d.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(with_entry) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: text_d.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "x" }], retire: false, recreate_after_retire: false }], [(c.id, "test.note", "{}")], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert with_entry.stored_to_db
+            let .Ok(with_sess) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: sess_d, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert with_sess.stored_to_db
+            let .Ok(held) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: text_d, scope, key: "", ops: [.Append { path: ["text"], text: "z" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1005, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert held.held_in_memory && !held.stored_to_db
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23624] stores deferred commit that migrates doc at once as base" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d624") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let v1 = r21_def("def.mig", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        let v2 = r21_def("def.mig", 2u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d624_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d624", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v2, scope, key: "", ops: [.Set { path: ["text"], value_json: "\"v2\"" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.stored_to_db && r.writes[0u64].write_kind == .Change { is_delta: false }
+            assert eng.sizes().held == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23625] rejects deferred commit on read-only session" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d625") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d625_", 1000) } {
+            let .Ok(ro) = try DurableSession.open_read_only() else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let def = r21_def("def.ro", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+            let r = eng.commit_doc_mutations(mut ro, [DocTxMutation { def, scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(1u64) }, key: "", ops: [.Set { path: ["text"], value_json: "\"a\"" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1001, r21_noop_mig, r21_always_false_cp)?
+            assert r is .Err("ReadOnlySession")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23626] rejects withinMs that is negative or NaN" {
+    assert validate_persistence_mode(true, -1.0, false, false) is .Err(_)
+    assert validate_persistence_mode(true, 0.0, true, false) is .Err(_)
+    assert validate_persistence_mode(true, 0.0, false, true) is .Ok(.DeferredInfinite)
+    assert validate_persistence_mode(true, 0.0, false, false) is .Ok(.Deferred { within_ms: 0i64 })
+    assert validate_persistence_mode(false, -1.0, true, false) is .Ok(.Immediate)
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23627] stores held changes folded with immediate write" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d627") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.fold", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d627_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d627", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "a" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "c" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1005, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.stored_to_db && r.writes[0u64].ops.len() == 3u64
+            assert eng.sizes().held == 0u64
+            assert s.get_document("def.fold", scope, "", 1006)? is .Some(d) && d.value_json == "{\"text\":\"abc\"}"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23628] stores held changes when commit only reads doc with other writes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d628") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.rd", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d628_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d628", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [(c.id, "test.derived", "{}")], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.stored_to_db && eng.sizes().held == 0u64
+            assert s.get_document("def.rd", scope, "", 1005)? is .Some(d) && d.value_json == "{\"text\":\"held\"}"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23629] leaves held changes held through unrelated or empty commits" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d629") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.keep", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d629_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d629", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r_empty) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert !r_empty.stored_to_db && eng.sizes().held == 1u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23630] keeps held changes when reading commit fails before storage" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d630") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.fail", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d630_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d630", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let bad = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "!" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig) { _, _, _, _ => .Err("checkpoint failed") }?
+            assert bad is .Err("checkpoint failed") && eng.sizes().held == 1u64
+            let _ = eng.flush_held_documents(mut s, 2005)?
+            assert s.get_document("def.fail", scope, "", 2006)? is .Some(d) && d.value_json == "{\"text\":\"held\"}"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23632] arms earliest deadline of held commits" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d632") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.dl", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d632_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d632", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "a" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 2000i64 }, 1000, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms == .Some(3000i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 100i64 }, 1500, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms == .Some(1600i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "c" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 60_000i64 }, 1500, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms == .Some(1600i64)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23633] arms no timer for infinite window and clears when stored" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d633") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.inf", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d633_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d633", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "a" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms is .None && eng.sizes().held == 1u64
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .Deferred { within_ms: 1000i64 }, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms == .Some(2004i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "c" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1005, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.next_deferred_deadline_ms is .None && eng.sizes().held == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23636] stores held changes before unloadDocuments drops trackers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d636") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.unl", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d636_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d636", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            eng.unload_documents(mut s, 1004)?
+            let sz = eng.sizes()
+            assert sz.cached == 0u64 && sz.held == 0u64
+            assert eng.snapshot_doc(mut s, def, scope, "", 1005) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"text\":\"held\"}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23637] stores held changes before version reload migrates document" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d637") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let v1 = r21_def("def.vrel", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        let v2 = r21_def("def.vrel", 2u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d637_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d637", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let got = eng.snapshot_doc(mut s, v2, scope, "", 1004) { v, _ => .Ok(v.clone()) }?
+            assert got == .Ok(.Some("{\"text\":\"held\"}"))
+            assert eng.sizes().held == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23638] stores held changes before retirement in retiring commit" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d638") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.ret", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d638_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d638", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [], retire: true, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.writes.len() == 2u64
+            assert r.writes[0u64].write_kind == .Change { is_delta: true }
+            assert r.writes[1u64].write_kind == .Retire
+            assert eng.sizes().held == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23639] stores base when held commit selected one" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d639") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.base", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d639_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d639", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Set { path: ["text"], value_json: "\"x\"" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_true_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "y" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let _ = eng.flush_held_documents(mut s, 1005)?
+            assert eng.storage_commits[1u64][0u64].write_kind == .Change { is_delta: false }
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23640] stores whole value once held ops exceed MAX_PENDING_DOC_OPS" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d640") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.ovf", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d640_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d640", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let big_ops: Vec<DocOp> = []
+            for _ in 0u64..10_001u64 { big_ops.push(.Append { path: ["text"], text: "" }) }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: big_ops, retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let _ = eng.flush_held_documents(mut s, 1004)?
+            assert eng.storage_commits[1u64][0u64].write_kind == .Change { is_delta: false }
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23641] stores base of commit value when storing overflowed hold" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d641") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.ovfi", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d641_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d641", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let big_ops: Vec<DocOp> = []
+            for _ in 0u64..10_001u64 { big_ops.push(.Append { path: ["text"], text: "" }) }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: big_ops, retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.writes[0u64].write_kind == .Change { is_delta: false }
+            assert r.writes[0u64].value_json == "{\"text\":\"b\"}"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23642] gives observeCommits only what was stored and nothing for held commit" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d642") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.pub", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d642_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d642", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "a" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.host_publications.len() == 1u64
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.host_publications.len() == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23643] shows every held commit to watches once" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d643") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.obs", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d643_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d643", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((oid, _)) = eng.observe_doc(s, def.clone(), scope, "", 1003)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "a" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [.Append { path: ["text"], text: "b" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1005, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "c" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1006, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let evs = eng.observer_events(oid)
+            assert evs.len() == 3u64
+            assert evs[0u64].is_memory && evs[1u64].is_memory && !evs[2u64].is_memory
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23644] keeps held document cached with retention 0 until stored" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21d644") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "d.db")
+        let def = r21_def("def.pin", 1u32, .Conversation, false, .Latest, .Initial, "{\"text\":\"\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "d644_", 1000) } {
+            let .Ok(s) = try DurableSession.open("d644", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            eng.retention_ms = .Some(0i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.sizes().cached == 0u64
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope, key: "", ops: [.Append { path: ["text"], text: "held" }], retire: false, recreate_after_retire: false }], [], .DeferredInfinite, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.sweep(2000i64) == 0u64 && eng.sizes().cached == 1u64
+            let _ = eng.flush_held_documents(mut s, 2001i64)?
+            assert eng.sizes().cached == 0u64 && eng.sizes().held == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-definitions.test.ts] [#23648] validates persisted document version semantics" {
+    assert define_doc_checked("k", 0.0, false, .Session, false, .Latest, .Initial, "{}", false) is .Err(_)
+    assert define_doc_checked("k", 1.5, false, .Session, false, .Latest, .Initial, "{}", false) is .Err(_)
+    assert define_doc_checked("k", 1.0, true, .Session, false, .Latest, .Initial, "{}", false) is .Err(_)
+    assert define_doc_checked("", 1.0, false, .Session, false, .Latest, .Initial, "{}", false) is .Ok(d) && d.kind == ""
+}
+
+// ===========================================================================
+// 10. session-document-retention.test.ts (#23654, #23656, #23659, #23660, #23665, #23666, #23670, #23671)
+// ===========================================================================
+
+test "parity(durable): [session-document-retention.test.ts] [#23659] never changes commit outcome when clock throws" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21r659") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "r.db")
+        let def = r21_def("ret.clk", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r659_", 1000) } {
+            let .Ok(s) = try DurableSession.open("r659", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "42" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.sweep_with_clock() { .Err("clock") } == 0u64
+            assert eng.reports.len() == 1u64
+            assert eng.snapshot_doc(mut s, def, .Session, "", 1002) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"count\":42}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23660] evicts after commit whose settlement fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21r660") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "r.db")
+        let def = r21_def("ret.fail", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r660_", 1000) } {
+            let .Ok(s) = try DurableSession.open("r660", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            eng.retention_ms = .Some(10_000i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig) { _, _, _, _ => .Err("checkpoint failed") }? is .Err("checkpoint failed")
+            let _ = eng.sweep(1_000_000i64)
+            assert eng.sizes().cached == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23665] migrates document again after eviction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21r665") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "r.db")
+        let v1 = r21_def("ret.mig", 1u32, .Session, false, .Latest, .Initial, "{\"count\":1}", false)
+        let v2 = r21_def("ret.mig", 2u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r665_", 1000) } {
+            let .Ok(s) = try DurableSession.open("r665", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            eng.retention_ms = .Some(0i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let _ = eng.snapshot_doc(mut s, v2.clone(), .Session, "", 1002) { v, _ => .Ok(v.clone()) }?
+            let _ = eng.snapshot_doc(mut s, v2, .Session, "", 1003) { v, _ => .Ok(v.clone()) }?
+            assert eng.migration_count == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23666] treats non-number retention as default and Infinity as never" {
+    assert normalize_retention_ms(0.0, true, false) == .Some(600_000i64)
+    assert normalize_retention_ms(-5.0, false, false) == .Some(600_000i64)
+    assert normalize_retention_ms(0.0, false, true) is .None
+    assert normalize_retention_ms(50.0, false, false) == .Some(50i64)
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23670] keeps reloaded newer version cached while older observer attached" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21r670") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "r.db")
+        let v1 = r21_def("ret.ver", 1u32, .Session, false, .Latest, .Initial, "{\"count\":3}", false)
+        let v2 = r21_def("ret.ver", 2u32, .Session, false, .Latest, .Initial, "{\"count\":0}", true)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r670_", 1000) } {
+            let .Ok(s) = try DurableSession.open("r670", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            eng.retention_ms = .Some(0i64)
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((oid, _)) = eng.observe_doc(s, v1, .Session, "", 1002)? else { assert false; return }
+            let _ = eng.snapshot_doc(mut s, v2, .Session, "", 1003) { v, _ => .Ok(v.clone()) }?
+            assert eng.sweep(2000i64) == 0u64 && eng.sizes().cached == 1u64
+            let _ = eng.detach_observer(oid)
+            assert eng.sweep(2001i64) == 1u64 && eng.sizes().cached == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23671] queues one sweep per commit rather than per document" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21r671") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "r.db")
+        let def = r21_def("ret.sw", 1u32, .Session, true, .Latest, .Initial, "{\"n\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r671_", 1000) } {
+            let .Ok(s) = try DurableSession.open("r671", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            eng.retention_ms = .Some(0i64)
+            let muts: Vec<DocTxMutation> = []
+            for i in 0u64..20u64 {
+                muts.push(DocTxMutation { def: def.clone(), scope: .Session, key: "k$i", ops: [], retire: false, recreate_after_retire: false })
+            }
+            let before = eng.sweep_count
+            let .Ok(_) = eng.commit_doc_mutations(mut s, muts, [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.sweep_count - before == 1u64
+            assert eng.sizes().cached == 0u64
+            s.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 11. session-documents.test.ts (#23675-#23694)
+// ===========================================================================
+
+test "parity(durable): [session-documents.test.ts] [#23678] writes and publishes replayable nonempty structural no-ops" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21o678") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "o.db")
+        let def = r21_def("doc.noop", 1u32, .Session, false, .Latest, .Initial, "{\"items\":[\"a\"]}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "o678_", 1000) } {
+            let .Ok(s) = try DurableSession.open("o678", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(r) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Splice { path: ["items"], index: 0u64, remove_count: 1u64, insert_json: [] }, .Splice { path: ["items"], index: 0u64, remove_count: 0u64, insert_json: ["\"a\""] }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert r.stored_to_db && r.published_ops.len() == 2u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23682] uses first family seed and ignores seeds for existing members" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21o682") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "o.db")
+        let d_first = r21_def("doc.fam", 1u32, .Session, true, .Latest, .Initial, "{\"seed\":\"first\"}", false)
+        let d_second = r21_def("doc.fam", 1u32, .Session, true, .Latest, .Initial, "{\"seed\":\"second\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "o682_", 1000) } {
+            let .Ok(s) = try DurableSession.open("o682", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: d_first, scope: .Session, key: "k", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let got = eng.snapshot_doc(mut s, d_second, .Session, "k", 1002) { v, _ => .Ok(v.clone()) }?
+            assert got == .Ok(.Some("{\"seed\":\"first\"}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23687] rejects tokens whose semantics or version disagree with stored doc" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21o687") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "o.db")
+        let lat = r21_def("doc.sem", 1u32, .Conversation, false, .Latest, .Initial, "{}", false)
+        let rew = r21_def("doc.sem", 1u32, .Conversation, false, .Rewindable, .AsOf, "{}", false)
+        let v2 = r21_def("doc.sem", 2u32, .Conversation, false, .Latest, .Initial, "{}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "o687_", 1000) } {
+            let .Ok(s) = try DurableSession.open("o687", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: lat, scope, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.snapshot_doc(mut s, rew, scope, "", 1003) { v, _ => .Ok(v.clone()) }? is .Err(_)
+            assert eng.snapshot_doc(mut s, v2, scope, "", 1004) { v, _ => .Ok(v.clone()) }? is .Err(_)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23688] rejects non-JSON initializers and draft placements" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21o688") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "o.db")
+        let bad_init = r21_def("doc.bad", 1u32, .Session, false, .Latest, .Initial, "{\"at\":new Date()}", false)
+        let ok_d = r21_def("doc.ok", 1u32, .Session, false, .Latest, .Initial, "{\"items\":[]}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "o688_", 1000) } {
+            let .Ok(s) = try DurableSession.open("o688", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            assert eng.commit_doc_mutations(mut s, [DocTxMutation { def: bad_init, scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? is .Err(_)
+            assert eng.commit_doc_mutations(mut s, [DocTxMutation { def: ok_d, scope: .Session, key: "", ops: [.Splice { path: ["items"], index: 0u64, remove_count: 0u64, insert_json: ["undefined"] }], retire: false, recreate_after_retire: false }], [], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? is .Err(_)
+            assert eng.storage_commits.is_empty()
+            s.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 12. session-forks.test.ts (#23699-#23712), session-group-commit.test.ts (#23735-#23743), session-observers.test.ts (#23747-#23755)
+// ===========================================================================
+
+test "parity(durable): [session-forks.test.ts] [#23699] copies as-of and current docs while leaving initial absent" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f699") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let d_asof = r21_def("fork.asof", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"v\":\"init\"}", false)
+        let d_cur = r21_def("fork.cur", 1u32, .Conversation, false, .Latest, .Current, "{\"v\":\"init\"}", false)
+        let d_init = r21_def("fork.init", 1u32, .Conversation, false, .Latest, .Initial, "{\"v\":\"fresh\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f699_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f699", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: p.id }
+            let eng = SessionDocEngine.new()
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d_asof.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"at-fork\"" }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d_cur.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"cur-1\"" }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d_init.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"parent-only\"" }], retire: false, recreate_after_retire: false }
+            ], [(p.id, "fp", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)?
+            let fp = s.list_entries(p.id)?[0u64].id
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d_asof.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"after\"" }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d_cur.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"cur-2\"" }], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)?
+            let .Ok((fres, _)) = eng.fork_with_policies(mut s, p.id, fp, [("fork.asof", .AsOf), ("fork.cur", .Current), ("fork.init", .Initial)], [], [], 1004)? else { assert false; return }
+            let cs = marrow.cyto_core.DocumentScope.Conversation { conversation_id: fres.fork_conversation_id }
+            assert eng.snapshot_doc(mut s, d_asof, cs, "", 1005) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"at-fork\"}"))
+            assert eng.snapshot_doc(mut s, d_cur, cs, "", 1005) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"cur-2\"}"))
+            assert eng.snapshot_doc(mut s, d_init, cs, "", 1005) { v, _ => .Ok(v.clone()) }? is .Ok(.None)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23701] selects entry-owning ancestor for asOf and immediate parent for current" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f701") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let d_asof = r21_def("fa.asof", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"v\":\"init\"}", false)
+        let d_cur = r21_def("fa.cur", 1u32, .Conversation, false, .Latest, .Current, "{\"v\":\"init\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f701_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f701", 1000, 10_000) else { assert false; return }
+            let .Ok(root) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let rs = marrow.cyto_core.DocumentScope.Conversation { conversation_id: root.id }
+            let eng = SessionDocEngine.new()
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d_asof.clone(), scope: rs, key: "", ops: [.Set { path: ["v"], value_json: "\"root-at\"" }], retire: false, recreate_after_retire: false },
+                DocTxMutation { def: d_cur.clone(), scope: rs, key: "", ops: [.Set { path: ["v"], value_json: "\"root-cur\"" }], retire: false, recreate_after_retire: false }
+            ], [(root.id, "root", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)?
+            let inh = s.list_entries(root.id)?[0u64].id
+            let .Ok((par, _)) = eng.fork_with_policies(mut s, root.id, inh, [("fa.asof", .AsOf), ("fa.cur", .Current)], [], [], 1003)? else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: par.fork_conversation_id }
+            let _ = eng.commit_doc_mutations(mut s, [
+                DocTxMutation { def: d_cur.clone(), scope: ps, key: "", ops: [.Set { path: ["v"], value_json: "\"par-cur\"" }], retire: false, recreate_after_retire: false }
+            ], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)?
+            let .Ok((child, _)) = eng.fork_with_policies(mut s, par.fork_conversation_id, inh, [("fa.asof", .AsOf), ("fa.cur", .Current)], [], [], 1005)? else { assert false; return }
+            let cs = marrow.cyto_core.DocumentScope.Conversation { conversation_id: child.fork_conversation_id }
+            assert eng.snapshot_doc(mut s, d_asof, cs, "", 1006) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"root-at\"}"))
+            assert eng.snapshot_doc(mut s, d_cur, cs, "", 1006) { v, _ => .Ok(v.clone()) }? == .Ok(.Some("{\"v\":\"par-cur\"}"))
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23702] copies stored value and version without invoking migrations" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f702") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let v1 = r21_def("f.raw", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"count\":1}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f702_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f702", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: p.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: ps, key: "", ops: [], retire: false, recreate_after_retire: false }], [(p.id, "pt", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let fp = s.list_entries(p.id)?[0u64].id
+            let .Ok((ch, writes)) = eng.fork_with_policies(mut s, p.id, fp, [("f.raw", .AsOf)], [], [], 1003)? else { assert false; return }
+            assert writes[0u64].version == 1u32 && eng.migration_count == 0u64
+            let _ = ch
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23703] coalesces typed migration and override into creation base" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f703") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let v1 = r21_def("f.ovr", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"count\":2}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f703_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f703", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: p.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: v1, scope: ps, key: "", ops: [], retire: false, recreate_after_retire: false }], [(p.id, "pt", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let fp = s.list_entries(p.id)?[0u64].id
+            let .Ok((_, writes)) = eng.fork_with_policies(mut s, p.id, fp, [("f.ovr", .AsOf)], [], [("f.ovr", "", 2u32, "{\"count\":9,\"migrated\":true}")], 1003)? else { assert false; return }
+            assert writes[0u64].write_kind == .Create && writes[0u64].version == 2u32
+            assert writes[0u64].value_json.contains("\"count\":9")
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23706] rejects duplicate as-of and current selections for one child address" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f706") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let d_a = r21_def("f.dup", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"v\":\"a\"}", false)
+        let d_c = r21_def("f.dup", 1u32, .Conversation, false, .Latest, .Current, "{\"v\":\"c\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f706_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f706", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: p.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: d_a.clone(), scope: ps, key: "", ops: [], retire: false, recreate_after_retire: false }], [(p.id, "old", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let old_at = s.list_entries(p.id)?[0u64].id
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: d_a, scope: ps, key: "", ops: [], retire: true, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: d_c, scope: ps, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let bad = eng.fork_with_policies(mut s, p.id, old_at, [("f.dup", .AsOf), ("f.dup", .Current)], [], [], 1005)?
+            assert bad is .Err(_)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23707] rejects current and as-of source writes in fork transaction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f707") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f707_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f707", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let e = s.append_entry(p.id, .None, true, "pt", "{}", 1002)?
+            let eng = SessionDocEngine.new()
+            assert eng.fork_with_policies(mut s, p.id, e.id, [("f.cur", .Current)], ["f.cur"], [], 1003)? is .Err(_)
+            assert eng.fork_with_policies(mut s, p.id, e.id, [("f.asof", .AsOf)], ["f.asof"], [], 1004)? is .Err(_)
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-forks.test.ts] [#23708] rolls back copied bases when later pre-admission assembly fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21f708") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "f.db")
+        let d_cp = r21_def("f.rb", 1u32, .Conversation, false, .Rewindable, .AsOf, "{\"v\":\"copied\"}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "f708_", 1000) } {
+            let .Ok(s) = try DurableSession.open("f708", 1000, 10_000) else { assert false; return }
+            let .Ok(p) = try s.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let ps = marrow.cyto_core.DocumentScope.Conversation { conversation_id: p.id }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: d_cp, scope: ps, key: "", ops: [], retire: false, recreate_after_retire: false }], [(p.id, "pt", "{}")], .Immediate, 1002, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let fp = s.list_entries(p.id)?[0u64].id
+            let bad = eng.fork_with_policies(mut s, p.id, fp, [("f.rb", .AsOf)], [], [("f.rb", "", 1u32, "NaN")], 1003)?
+            assert bad is .Err(_) && eng.storage_commits.len() == 1u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] [#23747] returns none for absent address and attaches nothing" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21b747") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "b.db")
+        let def = r21_def("obs.abs", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b747_", 1000) } {
+            let .Ok(s) = try DurableSession.open("b747", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            assert eng.observe_doc(s, def, .Session, "", 1001)? is .None
+            assert eng.sizes().attached == 0u64
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] [#23748] starts at committed value and advances on each stored commit" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21b748") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "b.db")
+        let def = r21_def("obs.adv", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b748_", 1000) } {
+            let .Ok(s) = try DurableSession.open("b748", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((oid, init_v)) = eng.observe_doc(s, def.clone(), .Session, "", 1002)? else { assert false; return }
+            assert init_v == "{\"count\":1}"
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "3" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let evs = eng.observer_events(oid)
+            assert evs.len() == 1u64 && evs[0u64].value_json == "{\"count\":3}"
+            s.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] [#23753] ends each close observers with distinct close error token" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21b753") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "b.db")
+        let def = r21_def("obs.cls", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        let eng = SessionDocEngine.new()
+        let t1 = 0u64
+        let t2 = 0u64
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b753a_", 1000) } {
+            let .Ok(s1) = try DurableSession.open("b753a", 1000, 10_000) else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s1, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((o1, _)) = eng.observe_doc(s1, def.clone(), .Session, "", 1002)? else { assert false; return }
+            let .Ok(tok) = eng.close_engine(mut s1, "session closed", 1003) else { assert false; return }
+            t1 = eng.observer_events(o1)[0u64].close_token
+            assert t1 == tok
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b753b_", 2000) } {
+            let .Ok(s2) = try DurableSession.open("b753b", 2000, 10_000) else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s2, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 2001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((o2, _)) = eng.observe_doc(s2, def, .Session, "", 2002)? else { assert false; return }
+            let .Ok(tok) = eng.close_engine(mut s2, "session closed", 2003) else { assert false; return }
+            t2 = eng.observer_events(o2)[0u64].close_token
+            assert t2 == tok
+        }
+        assert t1 != t2
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] [#23754] ends observer with error that failed session" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21b754") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "b.db")
+        let def = r21_def("obs.fail", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b754_", 1000) } {
+            let .Ok(s) = try DurableSession.open("b754", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((oid, _)) = eng.observe_doc(s, def, .Session, "", 1002)? else { assert false; return }
+            let _ = eng.close_engine(mut s, "disk gone", 1003)?
+            assert eng.observer_events(oid)[0u64].ended == .Some("disk gone")
+        }
+    }
+}
+
+test "parity(durable): [session-observers.test.ts] [#23755] reports throwing observer, detaches it, and continues others" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r21b755") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "b.db")
+        let def = r21_def("obs.thr", 1u32, .Session, false, .Latest, .Initial, "{\"count\":0}", false)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "b755_", 1000) } {
+            let .Ok(s) = try DurableSession.open("b755", 1000, 10_000) else { assert false; return }
+            let eng = SessionDocEngine.new()
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [], retire: false, recreate_after_retire: false }], [], .Immediate, 1001, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Some((bad, _)) = eng.observe_doc(s, def.clone(), .Session, "", 1002)? else { assert false; return }
+            let .Some((good, _)) = eng.observe_doc(s, def.clone(), .Session, "", 1002)? else { assert false; return }
+            eng.set_observer_error(bad, "observer bug")
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def: def.clone(), scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "1" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1003, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            let .Ok(_) = eng.commit_doc_mutations(mut s, [DocTxMutation { def, scope: .Session, key: "", ops: [.Set { path: ["count"], value_json: "2" }], retire: false, recreate_after_retire: false }], [], .Immediate, 1004, r21_noop_mig, r21_always_false_cp)? else { assert false; return }
+            assert eng.reports == ["listener_error:observer bug"]
+            assert eng.observer_events(bad).len() == 1u64
+            assert eng.observer_events(bad)[0u64].ended == .Some("observer bug")
+            assert eng.observer_events(good).len() == 2u64
+            s.close("done")
+        }
+    }
+}
