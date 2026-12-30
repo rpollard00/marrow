@@ -13,6 +13,7 @@
  *     SSE completions and OAuth device-code / token endpoints.
  */
 
+import { Database } from "bun:sqlite";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -2019,6 +2020,145 @@ async function main() {
       workspaceHoldA = (await client.hold("pi.things.workspace", { workspace: sessionA })).holdId;
     });
 
+    // Inspect only the temporary daemon WAL, read-only. The public Wire view
+    // alone cannot distinguish a recovered task from a duplicate submission.
+    function durable(session: string) {
+      const db = new Database(join(dataDir, "server", "store.sqlite"), { readonly: true });
+      try {
+        const { cid } = db.query<{ cid: number }, [string]>("SELECT cid FROM web_conversations WHERE session=?").get(session)!;
+        const tasks = db.query<{ id: number; parent_task_id: number | null; kind: string; status: string; record: string; abort_requested: number }, [number]>(
+          "SELECT * FROM tasks WHERE conversation_id=? ORDER BY id",
+        ).all(cid);
+        const docs = db.query<{ id: number; kind: string; retired_at: number | null; record: string }, [number]>(
+          "SELECT * FROM documents WHERE scope_kind='conversation' AND owner_id=? ORDER BY id",
+        ).all(cid);
+        const submissions = db.query<{ id: number; status: string; run_epoch: number }, [number]>(
+          "SELECT * FROM submissions WHERE conversation_id=? ORDER BY id",
+        ).all(cid);
+        const entries = db.query<{ record: string; commit_seq: number }, [number]>(
+          "SELECT * FROM entries WHERE conversation_id=? ORDER BY id",
+        ).all(cid);
+        const outbox = db.query("SELECT id FROM durable_outbox WHERE conversation_id=?").all(cid);
+        return { tasks, docs, submissions, entries, outbox };
+      } finally {
+        db.close();
+      }
+    }
+
+    interface ChatView {
+      docs: { "pi.live"?: { run: { taskId: number }; generation: { attempt: number } }; "pi.user"?: { text: string }; "pi.assistant"?: { text: string } };
+      entries: unknown[];
+    }
+
+    async function killAndResume() {
+      client!.close();
+      client = null;
+      daemon!.proc.kill("SIGKILL");
+      await waitForExit(daemon!.proc, 4000);
+      assert(daemon!.proc.signalCode === "SIGKILL", "daemon did not exit by SIGKILL");
+      daemon = await startDaemonWithReadyFd(bin, ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir], baseEnv);
+      client = await ChordWsClient.connect(daemon.port, ownerToken);
+      await client.hello();
+      homeHold = (await client.hold("pi.things.workspace", { workspace: "home" })).holdId;
+      workspaceHoldA = (await client.hold("pi.things.workspace", { workspace: sessionA })).holdId;
+      convHoldA = (await client.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" })).holdId;
+    }
+
+    await run("39a. Multi-round tools persist child outcomes and one run end per submission", () => {
+      const { tasks, submissions, outbox } = durable(sessionA);
+      const children = tasks.filter(t => t.kind === "tool_call");
+      assert(children.length >= 4, "expected durable coding tool calls");
+      for (const child of children) {
+        const parent = tasks.find(t => t.id === child.parent_task_id);
+        assert(parent?.kind === "generation" && parent.status === "terminal", "tool missing terminal parent");
+        assert(child.status === "terminal" && child.record.includes("AfterTool"), "tool result not committed");
+      }
+      assert(submissions.length === tasks.length - children.length && outbox.length === submissions.length, "submission/run-end count mismatch");
+    });
+
+    await run("39b. Aborted submission stays unanswered across restart and follow-up", () => {
+      const { tasks, docs, submissions } = durable(sessionA);
+      const cancelled = tasks.filter(t => t.abort_requested === 1);
+      assert(cancelled.length === 1 && cancelled[0].record.includes("Aborted"), "missing durable abort");
+      assert(submissions.at(-2)?.status === "unanswered" && submissions.at(-1)?.status === "done", "incorrect abort settlement");
+      assert(docs.every(d => d.kind !== "pi.live" || d.retired_at !== null), "live doc survived abort");
+    });
+
+    await run("39c. Fork owns independent user and assistant documents after restart", async () => {
+      const fork = await client!.hold("pi.sessions.agent-conversation", { session: forkedSession, conversation: "1" });
+      const { docs } = JSON.parse(fork.members.get(1)!) as ChatView;
+      assert(docs["pi.user"]?.text === "Forked orchard question", "wrong fork user");
+      assert(docs["pi.assistant"]?.text === "Forked branch answer." && !docs["pi.live"], "wrong fork assistant");
+      const source = durable(sessionA);
+      const branch = durable(forkedSession);
+      assert(branch.submissions.length === 1 && branch.submissions[0].status === "done", "fork copied submissions");
+      assert(branch.docs.every(d => !source.docs.some(s => s.id === d.id)), "fork aliased source documents");
+    });
+
+    await run("39d. SIGKILL mid-stream retires the checkpoint and retries the original task once", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const prompt = "Resume this interrupted question";
+      const before = llm.requests.length;
+      llm.enqueue({ textChunks: ["discard-partial", "unreachable"], holdAfterChunk: 0, gate }, { text: "Recovered generation." });
+      try {
+        await client!.call(convHoldA, 2, { parts: [prompt], to: "agent" });
+        const streaming = await client!.waitForMember<ChatView>(convHoldA, 1, v => JSON.stringify(v.docs["pi.live"] ?? {}).includes("discard-partial"), 8000, "held stream");
+        const pending = durable(sessionA);
+        const task = pending.tasks.at(-1)!;
+        const live = pending.docs.find(d => d.kind === "pi.live" && d.retired_at === null);
+        assert(live && live.record.includes("discard-partial"), "stream did not checkpoint before kill");
+        assert(task.status === "running" && streaming.docs["pi.live"]?.run.taskId === task.id, "live task identity mismatch");
+        assert(streaming.docs["pi.user"]?.text === prompt && pending.submissions.at(-1)?.status === "placed", "missing committed prompt");
+        await killAndResume();
+        const recovered = await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Recovered generation." && !v.docs["pi.live"], 12000, "resumed generation");
+        const done = durable(sessionA);
+        const same = done.tasks.at(-1)!;
+        assert(same.id === task.id && same.status === "terminal" && JSON.parse(same.record).attempt === JSON.parse(task.record).attempt + 1, "generation was not reclaimed");
+        assert(done.submissions.at(-1)?.id === pending.submissions.at(-1)?.id && done.submissions.at(-1)?.status === "done", "retry created another submission");
+        assert(done.docs.find(d => d.id === live.id)?.retired_at != null, "old live doc not retired");
+        assert(done.entries.filter(e => e.record.includes(prompt)).length === 1 && !JSON.stringify(recovered).includes("discard-partial"), "duplicate or partial transcript");
+        assert(llm.requests.length === before + 2, "unexpected provider retry count");
+      } finally {
+        release();
+      }
+    });
+
+    await run("39e. Follow-up after recovery settles answer and live retirement in one commit", async () => {
+      llm.enqueue({ text: "Clean follow-up." });
+      await client!.call(convHoldA, 2, { parts: ["After recovery"], to: "agent" });
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Clean follow-up." && !v.docs["pi.live"], 10000, "post-crash prompt");
+      const { tasks, entries, docs, submissions } = durable(sessionA);
+      assert(tasks.every(t => t.status === "terminal") && submissions.at(-1)?.status === "done", "orphan task after recovery");
+      assert(docs.filter(d => d.kind === "pi.live").at(-1)?.retired_at === entries.at(-1)?.commit_seq, "answer and retirement split");
+      assert(docs.filter(d => d.kind === "pi.assistant" && d.retired_at === null).length === 1, "duplicate assistant doc");
+    });
+
+    await run("39f. SIGKILL during bash preserves one side effect and returns an interrupted result", async () => {
+      const marker = join(customWs, "intent-count");
+      const id = "call_interrupt_once";
+      const before = llm.requests.length;
+      llm.enqueue(
+        { toolCalls: [{ id, name: "bash", args: { command: "echo once >> intent-count; sleep 4" } }] },
+        { text: "Tool interruption acknowledged." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Run the side effect once"], to: "agent" });
+      const deadline = Date.now() + 8000;
+      while (!existsSync(marker) && Date.now() < deadline) await sleep(10);
+      assert(existsSync(marker), "bash did not start");
+      const pending = durable(sessionA).tasks.at(-1)!;
+      assert(pending.status === "running" && pending.record.includes("IntentCommitted"), "missing pre-effect intent");
+      await killAndResume();
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Tool interruption acknowledged." && !v.docs["pi.live"], 12000, "tool recovery");
+      const after = durable(sessionA);
+      const tool = after.tasks.find(t => t.id === pending.id);
+      assert(tool?.status === "terminal" && tool.record.includes("Interrupted"), "unsafe tool was not interrupted");
+      const results = llm.requests[before + 1].messages.filter(m => m.role === "tool" && m.tool_call_id === id);
+      assert(results.length === 1 && JSON.stringify(results).includes("not replayed"), "provider missing interrupted result");
+      assert(readFileSync(marker, "utf8") === "once\n", "replayed unsafe command");
+      assert(after.tasks.every(t => t.status === "terminal"), "unfinished task after tool crash");
+    });
+
     // ========================================================================
     // 5. Providers, Custom Endpoints & Loopback OAuth
     // ========================================================================
@@ -2548,6 +2688,8 @@ async function main() {
         5000,
         "busy before delete guard",
       );
+      // Wait for the provider to consume this mock response before cancelling.
+      await client!.waitForMember<ChatView>(ch.holdId, 1, v => JSON.stringify(v.docs["pi.live"] ?? {}).includes("chunk-0"), 8000, "delete guard stream");
       await client!.callExpectError(projH, 4, { workspace: made.workspace });
       await client!.call(ch.holdId, 0, {});
       await client!.waitForMember<{ rows: Array<{ run: { kind: string } }> }>(

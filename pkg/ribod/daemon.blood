@@ -69,8 +69,7 @@ pub linear struct RoamDaemon {
     pub chord_store: marrow.ribo_chord.ChordStore
     pub durable_store: marrow.cyto_store.SqliteDurableStore
     pub thread_orch: marrow.mito_threads.ThreadOrchestrator
-    pub coordinator: marrow.cyto_runtime.CommitCoordinator
-    pub wake_daemon: marrow.cyto_runtime.WakeDaemon
+    pub harness: marrow.cyto_runtime.DurableHarness
     pub last_recovery: marrow.cyto_runtime.RecoveryReport
     pub admission: marrow.ribo_things.RoamAdmission
     pub plugins: Vec<marrow.ribo_plugins.PluginMeta>
@@ -96,7 +95,7 @@ pub linear struct RoamDaemon {
     priv radius_in_ch: std.sync.Channel<RadiusInboundEvent>
     priv radius_out_ch: std.sync.Channel<marrow.ribo_radius.TunnelFrame>
     priv radius_state: RadiusTunnelState
-    priv dispatched_recovery_tasks: Set<u64>
+    priv pending_recovery_tasks: Set<u64>
     priv last_recovery_poll_ms: i64
     priv last_remote_sync_ms: i64
     priv next_link_id: u64
@@ -210,8 +209,8 @@ priv fn run_startup_recovery(
     pid: i32,
     now_ms: i64,
     sip_key: std.crypto.SipKey
-) -> Result<(marrow.cyto_runtime.CommitCoordinator, marrow.cyto_runtime.RecoveryReport, marrow.cyto_runtime.WakeDaemon), DaemonError>
-    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+) -> Result<(marrow.cyto_runtime.DurableHarness, marrow.cyto_runtime.RecoveryReport, Set<u64>), DaemonError>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.sys.Random }
     fails { marrow.cyto_store.StoreError }
 {
     provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
@@ -231,20 +230,27 @@ priv fn run_startup_recovery(
                 }
             }
         }
-        let coord = match try marrow.cyto_runtime.CommitCoordinator.open(owner_id, acquire_ms, 30_000) {
+        let harness = match try marrow.cyto_runtime.DurableHarness.open(owner_id, acquire_ms, 30_000, sip_key) {
             .Ok(c) => c
             .Err(e) => return .Err(.Runtime { err: e })
         }
         if acquire_ms != now_ms {
-            let _ = (try marrow.cyto_store.DurableStore.heartbeat_lease(coord.fence_token, owner_id, now_ms, 30_000)).ok()
+            let _ = marrow.cyto_store.DurableStore.heartbeat_lease(harness.session.coord.fence_token, owner_id, now_ms, 30_000)?
         }
-        let report = match try marrow.cyto_runtime.recover_on_startup_live(mut coord, now_ms) {
+        let report = match try harness.recover_stale_running_tasks(now_ms, sip_key) {
             .Ok(r) => r
             .Err(e) => return .Err(.Runtime { err: e })
         }
         let post_snap = marrow.cyto_store.DurableStore.snapshot()?
-        let wdaemon = marrow.cyto_runtime.WakeDaemon.from_snapshot(post_snap, sip_key)
-        .Ok((coord, report, wdaemon))
+        // Only startup work belongs to the retry pump. New submissions also
+        // pass through Pending while their worker claims them.
+        let pending = Set.new<u64>()
+        post_snap.tasks.for_each { _, task =>
+            if task.state == .Pending && task.kind is .Generation { .. } {
+                let _ = pending.insert(task.id.raw)
+            }
+        }
+        .Ok((harness, report, pending))
     }
 }
 
@@ -284,6 +290,7 @@ priv fn discover_roam_web(explicit: Option<str>) -> Option<str> needs { std.sys.
 /// Starts a live single-process `RoamDaemon` instance.
 pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     needs {
+        std.sys.Random,
         std.sys.Fs,
         marrow.cyto_sqlite.SqlSys,
         marrow.sys.PiSysFfi,
@@ -441,11 +448,11 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     //     acquires monotonic writer lease, reconciles interrupted tasks, discards partial
     //     `pi.live` docs, cleans up orphaned `/proc` processes via `marrow.sys`, and
     //     hydrates `WakeDaemon` from the reconciled snapshot.
-    let recovery_res: Result<(marrow.cyto_runtime.CommitCoordinator, marrow.cyto_runtime.RecoveryReport, marrow.cyto_runtime.WakeDaemon), DaemonError> = match try run_startup_recovery(db_path, pid, now_ms, sip_key) {
+    let recovery_res: Result<(marrow.cyto_runtime.DurableHarness, marrow.cyto_runtime.RecoveryReport, Set<u64>), DaemonError> = match try run_startup_recovery(db_path, pid, now_ms, sip_key) {
         .Ok(inner) => inner
         .Err(se) => .Err(.Durable { err: se })
     }
-    let (coordinator, last_recovery, wake_daemon) = match move recovery_res {
+    let (harness, last_recovery, pending_recovery_tasks) = match move recovery_res {
         .Ok(triple) => triple
         .Err(e) => {
             marrow.cyto_store.SqliteDurableStore.close(move durable_store)
@@ -572,8 +579,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         chord_store: move chord_store,
         durable_store: move durable_store,
         thread_orch: move thread_orch,
-        coordinator,
-        wake_daemon,
+        harness,
         last_recovery,
         admission,
         plugins: builtin_plugin_metas(),
@@ -597,7 +603,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         radius_in_ch: move radius_in_ch,
         radius_out_ch: move radius_out_ch,
         radius_state: move radius_state,
-        dispatched_recovery_tasks: Set.new<u64>(),
+        pending_recovery_tasks,
         last_recovery_poll_ms: 0,
         last_remote_sync_ms: 0,
         next_link_id: 1u64,
@@ -1353,7 +1359,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
             eff_cfg,
             cwd,
             d.db_path,
-            d.coordinator,
+            d.harness.session.coord,
             now_ms,
             d.wake_write_fd
         ) {
@@ -1539,20 +1545,16 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
             match job.event_ch.try_recv() {
                 .Ok(ev) => {
                     match ev {
-                        .Delta { event } => {
+                        .Document { change } => {
+                            if change is .DocumentChanged { seq, .. } {
+                                if seq.raw > d.harness.session.coord.last_seq.raw { d.harness.session.coord.last_seq = seq }
+                                if job.req.web_session { d.web_dirty = true }
+                            }
+                        }
+                        .Delta { event, live_json: frame } => {
                             if !job.aborted_notified {
                                 if job.req.web_session {
-                                    let parts = ""
-                                    if !event.accumulated_thinking.is_empty() {
-                                        let th = std.json.encode(event.accumulated_thinking)
-                                        parts.push("{\"type\":\"thinking\",\"thinking\":$th}")
-                                    }
-                                    if !event.accumulated_text.is_empty() {
-                                        if !parts.is_empty() { parts.push(",") }
-                                        let text = std.json.encode(event.accumulated_text)
-                                        parts.push("{\"type\":\"text\",\"text\":$text}")
-                                    }
-                                    let docs = "{\"pi.live\":{\"run\":{\"taskId\":${job.call_id},\"inputs\":[],\"turns\":0},\"generation\":{\"attempt\":1,\"message\":{\"role\":\"assistant\",\"timestamp\":$now_ms,\"content\":[$parts]}}}}"
+                                    let docs = "{\"pi.live\":$frame}"
                                     let _ = try web_turn(d.chord_store.db, job.req.place_id, "{\"kind\":\"busy\"}", docs)
                                     d.web_dirty = true
                                     continue()
@@ -1964,11 +1966,12 @@ priv fn extract_meta_str_field(meta_json: str, field: str) -> Option<str> {
 /// background chat worker pool so interrupted turns retry and complete after `roamd` restart.
 priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
     needs {
-        RoamNetFfi,
+        RoamNetFfi, std.sys.Fs,
         marrow.cyto_sqlite.SqlSys,
         marrow.sys.PiSysFfi
     }
 {
+    if d.pending_recovery_tasks.is_empty() { return }
     if d.last_recovery_poll_ms > 0 && now_ms - d.last_recovery_poll_ms < 300 {
         return
     }
@@ -1983,7 +1986,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
     let .Ok(snap) = snap_res else { return }
 
     snap.tasks.for_each { _, t =>
-        if t.state == .Pending && !d.dispatched_recovery_tasks.contains(t.id.raw) {
+        if t.state == .Pending && d.pending_recovery_tasks.contains(t.id.raw) {
             if t.kind is .Generation { model_id, .. } {
                 let place_id = marrow.ribo_things.DEFAULT_HOME_PLACE_ID
                 let thing_id = "conv-${t.conversation_id.raw}"
@@ -2015,12 +2018,12 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                     ChatSendRequest {
                         conversation_id: .Some(t.conversation_id.raw),
                         thing_id: safe_tid,
-                        place_id,
+                        place_id: place_id.clone(),
                         prompt: last_prompt,
                         model: model_opt,
                         principal: "owner",
                         resume_task_id: .Some(t.id.raw),
-                        resume_attempt: t.attempt,
+                        web_session: web_lookup(d.chord_store.db, "SELECT session FROM web_conversations WHERE session=?1 AND cid=${t.conversation_id.raw}", place_id).is_some(),
                     }
                 ))
             }
@@ -2031,6 +2034,12 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
         let (task_raw, req) = pending_reqs[i].clone()
         let cwd = resolve_chat_cwd(d.chord_store, req.place_id)
         let eff_cfg = d.agent_config.clone()
+        if req.web_session {
+            let model = web_lookup(d.chord_store.db, "SELECT model_json FROM rs_agents WHERE session_id=?1", req.place_id) ?? ""
+            let .Some(account) = web_account(eff_cfg, json_opt_str_field(model, "provider") ?? "") else { continue }
+            eff_cfg = web_config(eff_cfg, account)
+            web_prepare_tools(mut eff_cfg, d.chord_store.db, cwd, d.home_dir)
+        }
         if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
             eff_cfg.mcp_servers = d.mcp_servers.clone()
         }
@@ -2045,12 +2054,16 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
             eff_cfg,
             cwd,
             d.db_path,
-            d.coordinator,
+            d.harness.session.coord,
             now_ms,
             d.wake_write_fd,
             -1
         )) is .Ok(job) {
-            let _ = d.dispatched_recovery_tasks.insert(task_raw)
+            if req.web_session {
+                let _ = try web_turn(d.chord_store.db, req.place_id, "{\"kind\":\"busy\"}", "{}")
+                d.web_dirty = true
+            }
+            let _ = d.pending_recovery_tasks.remove(task_raw)
             d.active_chats.push_linear(move job)
         }
     }
@@ -2130,8 +2143,8 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
                                 d.incarnation,
                                 mut d.chord_store,
                                 d.db_path,
-                                mut d.coordinator,
-                                mut d.wake_daemon,
+                                mut d.harness.session.coord,
+                                mut d.harness.wakes,
                                 mut d.thread_orch,
                                 d.home_dir,
                                 d.data_dir,
@@ -2230,8 +2243,8 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     }
 
     let now_tick = RoamNetFfi.wall_ms()
-    if d.wake_daemon.next_wake_ms() is .Some(next_ms) && next_ms <= now_tick {
-        let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.wake_daemon, mut d.coordinator, now_tick)).ok()
+    if d.harness.wakes.next_wake_ms() is .Some(next_ms) && next_ms <= now_tick {
+        let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.harness.wakes, mut d.harness.session.coord, now_tick)).ok()
     }
 
     // Drain any already-queued background chat/thread/radius events, launch pending thread
@@ -2323,7 +2336,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                             line,
                             mut d.chord_store,
                             d.db_path,
-                            mut d.coordinator,
+                            mut d.harness.session.coord,
                             mut d.thread_orch,
                             d.home_dir,
                             d.data_dir,
@@ -2352,7 +2365,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                                 eff_cfg,
                                 cwd,
                                 d.db_path,
-                                d.coordinator,
+                                d.harness.session.coord,
                                 now_ms,
                                 d.wake_write_fd,
                                 cfd
@@ -2434,8 +2447,8 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     mut d.next_link_id,
                     mut d.chord_store,
                     d.db_path,
-                    mut d.coordinator,
-                    mut d.wake_daemon,
+                    mut d.harness.session.coord,
+                    mut d.harness.wakes,
                     mut d.thread_orch,
                     d.home_dir,
                     d.data_dir,
@@ -2478,8 +2491,8 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     d.incarnation,
                     mut d.chord_store,
                     d.db_path,
-                    mut d.coordinator,
-                    mut d.wake_daemon,
+                    mut d.harness.session.coord,
+                    mut d.harness.wakes,
                     mut d.thread_orch,
                     d.home_dir,
                     d.data_dir,
@@ -2623,8 +2636,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         chord_store,
         durable_store,
         thread_orch,
-        coordinator: _,
-        wake_daemon: _,
+        harness: _,
         last_recovery: _,
         admission: _,
         plugins: _,
@@ -2650,7 +2662,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         radius_in_ch,
         radius_out_ch,
         radius_state,
-        dispatched_recovery_tasks: _,
+        pending_recovery_tasks: _,
         last_recovery_poll_ms: _,
         last_remote_sync_ms: _,
         next_link_id: _,

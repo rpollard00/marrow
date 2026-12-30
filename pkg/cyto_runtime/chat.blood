@@ -1,0 +1,248 @@
+namespace marrow.cyto_runtime
+
+/// Rebuild the wake index only after the fenced recovery transaction has landed.
+pub fn DurableHarness.recover_stale_running_tasks(
+    mut h: DurableHarness, now_ms: i64, key: std.crypto.SipKey
+) -> RecoveryReport
+    needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi }
+    fails { RuntimeError }
+{
+    h.resume_checked()?
+    let report = recover_on_startup_live(mut h.session.coord, now_ms)?
+    h.wakes = WakeDaemon.from_snapshot(session_snapshot()?, key)
+    report
+}
+
+priv fn chat_document(
+    snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId, kind: str, value: str
+) -> marrow.cyto_core.DocumentRecord
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+    let existing: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.kind == kind && doc.scope == scope && doc.key.is_empty() && doc.retired_at.is_none() {
+            existing = .Some(doc.clone())
+        }
+    }
+    if existing is .Some(prev) {
+        let doc = prev.clone()
+        doc.version += 1u32
+        doc.value_json = value.clone()
+        return doc
+    }
+    make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), kind, scope, snap.seq.next(), value)
+}
+
+priv fn document_change(doc: marrow.cyto_core.DocumentRecord, seq: marrow.cyto_core.CommitSeq) -> SessionEvent {
+    .DocumentChanged {
+        doc_id: doc.id, kind: doc.kind.clone(), scope: doc.scope, key: doc.key.clone(),
+        version: doc.version, retired: doc.retired_at.is_some(), value_json: doc.value_json.clone(), seq
+    }
+}
+
+/// A new turn places its submission, private fork prefix, user document and pending
+/// generation together. Recovery only claims the existing task, preserving its epoch.
+pub fn DurableHarness.start_generation(
+    mut h: DurableHarness, cid: marrow.cyto_core.ConversationId, meta_json: str,
+    model: str, prefix: Vec<marrow.cyto_core.EntryRecord>, prompt: str, user_json: str,
+    resume: Option<marrow.cyto_core.TaskId>, now_ms: i64
+) -> marrow.cyto_core.TaskRecord
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    h.resume_checked()?
+    let tx = SessionTableTx.open(h.session)?
+    let task = match resume {
+        .Some(id) => {
+            let .Some(previous) = tx.snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
+            if previous.conversation_id != cid || !(previous.kind is .Generation { .. }) || previous.state != .Pending || previous.abort_requested {
+                fail .InvalidState { msg: "generation is not available for retry" }
+            }
+            previous
+        }
+        .None => {
+            if !tx.snap.conversations.contains(cid) {
+                tx.staged_convs.push(marrow.cyto_core.ConversationRecord {
+                    id: cid, owner_conversation_id: .None, owner_task_id: .None,
+                    run_epoch: marrow.cyto_core.RunEpoch.new(0u64), active_submission: .None,
+                    budget: marrow.cyto_core.TurnBudget.default(), usage: marrow.cyto_core.TurnUsage.zero(),
+                    meta_json: meta_json.clone()
+                })
+            }
+            let parent = latest_head_entry_id(tx.snap, cid)
+            for row in prefix {
+                let id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                tx.staged_entries.push(marrow.cyto_core.EntryDraft {
+                    id, conversation_id: cid, parent_id: parent, is_head: false,
+                    kind: row.kind.clone(), payload_json: row.payload_json.clone()
+                })
+                parent = .Some(id)
+            }
+            let input = InputEntrySpec.new("user_message", .None)
+            let placed = match tx.submit_in_commit(mut h, cid, .UserMessage, prompt, .Some(input), .None, false, now_ms, .Some(user_json.clone()))? {
+                .Ok(sub) => sub
+                .Err(msg) => fail .InvalidState { msg }
+            }
+            if !placed.started_run { fail .InvalidState { msg: "conversation is busy" } }
+            let last = tx.staged_entries.len() - 1u64
+            tx.staged_entries[last].parent_id = parent
+            let user = chat_document(tx.snap, cid, "pi.user", user_json)?
+            tx.staged_docs.push((user, false, user_json.clone()))
+            let pending = marrow.cyto_core.TaskRecord {
+                id: marrow.cyto_core.TaskId.new(session_alloc_id("task")?), conversation_id: cid,
+                parent_task_id: .None, kind: .Generation { model_id: model.clone(), turn_index: 0u32, phase: .Streaming },
+                state: .Pending, abort_requested: false, background: false, attempt: 1u32,
+                max_attempts: 3u32, created_at_ms: now_ms, updated_at_ms: now_ms
+            }
+            tx.staged_tasks.push(pending.clone())
+            pending
+        }
+    }
+    let live_json = "{\"run\":{\"taskId\":${task.id.raw},\"inputs\":[],\"turns\":0},\"generation\":{\"attempt\":${task.attempt}}}"
+    let live = chat_document(tx.snap, cid, "pi.live", live_json)?
+    tx.staged_docs.push((live, false, live_json))
+    if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
+    match h.task_reserve_run(task.id, task.max_attempts, now_ms)? {
+        .AlreadyTerminal => fail .InvalidState { msg: "generation already settled" }
+        .Faulted { message } => fail .InvalidState { msg: message }
+        .Running => task.state = .Running
+    }
+    task
+}
+
+priv fn assistant_draft(
+    snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId, payload: str
+) -> marrow.cyto_core.EntryDraft needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    marrow.cyto_core.EntryDraft {
+        id: marrow.cyto_core.RecordId.new(session_alloc_id("entry")?), conversation_id: cid,
+        parent_id: latest_head_entry_id(snap, cid), is_head: true,
+        kind: "assistant_message", payload_json: payload.clone()
+    }
+}
+
+/// Commit the provider's tool requests before allowing any external side effect.
+pub fn DurableHarness.append_tool_requests(
+    mut h: DurableHarness, cid: marrow.cyto_core.ConversationId, payload: str, now_ms: i64
+) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let tx = SessionTableTx.open(h.session)?
+    tx.staged_entries.push(assistant_draft(tx.snap, cid, payload)?)
+    let doc = chat_document(tx.snap, cid, "pi.assistant", payload)?
+    tx.staged_docs.push((doc, false, payload.clone()))
+    if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
+}
+
+/// The final answer, task outcome, submission settlement, live retirement and
+/// outbox receipt must survive or roll back together, including during SIGKILL.
+pub fn DurableHarness.finish_generation(
+    mut h: DurableHarness, id: marrow.cyto_core.TaskId, turns: u32,
+    outcome: marrow.cyto_core.TaskOutcome, now_ms: i64
+) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    h.resume_checked()?
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
+    let .Generation { model_id, .. } = task.kind else { fail .InvalidState { msg: "expected generation" } }
+    if task.state != .Running { fail .InvalidState { msg: "generation is not running" } }
+    let cid = task.conversation_id
+    let .Some(conv) = snap.conversations.lookup(cid) else { fail .InvalidState { msg: "missing conversation" } }
+    let sub: Option<marrow.cyto_core.SubmissionRecord> = match conv.active_submission { .Some(sid) => snap.submissions.lookup(sid), .None => .None }
+    conv.active_submission = .None
+    task.kind = .Generation { model_id, turn_index: turns, phase: .Finalizing }
+    task.state = .Terminal { outcome: outcome.clone() }
+    task.abort_requested = outcome is .Aborted { .. }
+    task.updated_at_ms = now_ms
+    let assistant: Option<(marrow.cyto_core.EntryDraft, marrow.cyto_core.DocumentRecord)> = match outcome {
+        .Completed { result_json } => .Some((assistant_draft(snap, cid, result_json)?, chat_document(snap, cid, "pi.assistant", result_json)?))
+        _ => .None
+    }
+    let live: Vec<marrow.cyto_core.DocumentRecord> = []
+    snap.documents.for_each { _, doc =>
+        if doc.kind == "pi.live" && doc.retired_at.is_none() && doc.scope == (.Conversation { conversation_id: cid }) {
+            live.push(doc.clone())
+        }
+    }
+    let event = marrow.cyto_core.OutboxEvent {
+        id: marrow.cyto_core.OutboxId.new(session_alloc_id("outbox")?), kind: .RunEnded, conversation_id: cid,
+        payload_json: match outcome {
+            .Completed { result_json } => result_json.clone()
+            .Aborted { .. } => "{\"ok\":false,\"aborted\":true}"
+            _ => "{\"ok\":false,\"error\":${std.json.encode(outcome)}}"
+        },
+        created_at_ms: now_ms, delivered_at_ms: .None
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        wtx.put_conversation(conv.clone())
+        if sub is .Some(active) {
+            let s = active.clone()
+            s.status = if outcome is .Completed { .. } { .Done } else { .Unanswered }
+            wtx.put_submission(s)
+        }
+        if assistant is .Some(pair) {
+            wtx.append_entry(pair.0.clone())
+            wtx.put_document(pair.1.clone(), false, pair.1.value_json.clone())
+        }
+        for d in live { wtx.retire_document(d.id) }
+        wtx.enqueue_outbox(event.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let line = GroupCommitLine.new()
+    let gate = GateKey.Conversation { conversation_id: cid }
+    let kinds: Vec<str> = if assistant.is_some() { ["assistant_message"] } else { [] }
+    if line.admit(.DurableCommit, plan, [gate.clone()], [gate], kinds, 0u64, .None) is .Err(e) {
+        fail .InvalidState { msg: "generation admission: $e" }
+    }
+    let receipts = h.session.drain_group_commit_batch(mut line, now_ms)
+    let .Stored { seq } = receipts[0].1 else { fail .InvalidState { msg: "generation commit: ${receipts[0].1}" } }
+    let events: Vec<SessionEvent> = [.ConversationUpdated { conversation_id: cid, seq }]
+    if assistant is .Some(pair) {
+        h.session.evict_document_cache(pair.1.id)
+        events.push(.EntryAppended { conversation_id: cid, entry_id: pair.0.id, kind: pair.0.kind.clone(), seq })
+        events.push(document_change(pair.1, seq))
+    }
+    for d in live {
+        let retired = d.clone()
+        retired.retired_at = .Some(seq)
+        h.session.evict_document_cache(d.id)
+        events.push(document_change(retired, seq))
+    }
+    publish_events(mut h.session, events)
+    seq.raw
+}
+
+/// Checkpoint a streamed frame against the current live incarnation. Return
+/// the adopted watch value so the transport can publish exactly what was stored.
+pub fn SessionDocEngine.checkpoint_generation(
+    mut engine: SessionDocEngine, mut session: DurableSession, mut watch: Option<u64>,
+    cid: marrow.cyto_core.ConversationId, frame: str, now_ms: i64
+) -> str needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+    let def = DocDefinition {
+        kind: "pi.live", version: 1u32, scope_kind: .Conversation, family: false,
+        history: .Latest, fork: .Initial, initial_json: "{}", has_migrate: false
+    }
+    let id = match watch {
+        .Some(active) => active
+        .None => {
+            let acquired = engine.watch_doc(mut session, def, scope, "", now_ms, { raw, _ => .Ok(raw.clone()) })?
+            let .Ok(.Some(active)) = acquired else { fail .InvalidState { msg: "missing live generation" } }
+            if engine.start_watch(active) is .Err(msg) { fail .InvalidState { msg } }
+            watch = .Some(active)
+            active
+        }
+    }
+    let update = DocTxMutation {
+        def, scope, key: "", ops: [.ReplaceRoot { value_json: frame.clone() }],
+        retire: false, recreate_after_retire: false
+    }
+    let committed = engine.commit_doc_mutations(mut session, [update], [], .Immediate, now_ms,
+        { _, raw, _ => .Ok(raw.clone()) }, { _, _, _, _ => .Ok(true) })?
+    if committed is .Err(msg) { fail .InvalidState { msg } }
+    let .Some(delivery) = engine.begin_watch_delivery(id) else {
+        fail .InvalidState { msg: "lost live generation watch" }
+    }
+    let adopted = delivery.value_json.clone()
+    DocWatchDelivery.release(move delivery)
+    engine.finish_watch_delivery(id)
+    adopted
+}
