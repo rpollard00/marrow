@@ -1,0 +1,919 @@
+/// Round 23 upstream parity (`packages/chord/test/output.test.ts` and `output-skip.test.ts`):
+/// `sanitizeOutput`, `boundOutput`, `OutputBuffer` (head/tail windows, UTF-8 streaming decode and
+/// skips with exact byte/line totals), and the adaptive `Progress` commit state machine.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// Output limits and result types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OutputRetain {
+    Head
+    Tail
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutputLimits {
+    pub max_bytes: u64,
+    pub max_lines: u64,
+    pub retain: OutputRetain
+}
+
+pub fn OutputLimits.head(max_lines: u64, max_bytes: u64) -> OutputLimits {
+    OutputLimits { max_bytes, max_lines, retain: .Head }
+}
+
+pub fn OutputLimits.tail(max_lines: u64, max_bytes: u64) -> OutputLimits {
+    OutputLimits { max_bytes, max_lines, retain: .Tail }
+}
+
+@derive(Eq, Show)
+pub struct BoundedOutput {
+    pub text: str,
+    pub dropped_bytes: u64,
+    pub dropped_lines: u64
+}
+
+@derive(Eq, Show)
+pub struct OutputSlice {
+    pub text: str,
+    pub bytes: u64,
+    pub dropped_bytes: u64,
+    pub dropped_lines: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutputSkip {
+    pub bytes: u64,
+    pub newlines: u64,
+    pub ends_with_newline: bool
+}
+
+pub fn OutputSkip.make(bytes: u64, newlines: u64, ends_with_newline: bool) -> OutputSkip {
+    OutputSkip { bytes, newlines, ends_with_newline }
+}
+
+// ============================================================================
+// UTF-8 byte helpers
+// ============================================================================
+
+fn out_push_replacement(mut b: std.bytes.Bytes) -> () {
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBFu8)
+    b.push_byte(0xBDu8)
+}
+
+/// UTF-8 byte length of a string (Blood `str` is valid UTF-8).
+pub fn utf8_byte_length(text: str) -> u64 {
+    std.bytes.of_str(text).len()
+}
+
+pub fn count_newlines_str(text: str) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let n: u64 = 0u64
+    for i in 0..bs.len() {
+        if bs[i] == 0x0Au8 { n += 1u64 }
+    }
+    n
+}
+
+fn out_count_newlines_bytes(bs: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..bs.len() {
+        if bs[i] == 0x0Au8 { n += 1u64 }
+    }
+    n
+}
+
+fn out_line_count_bytes(bs: [u8]) -> u64 {
+    if bs.len() == 0u64 { return 0u64 }
+    let n = out_count_newlines_bytes(bs)
+    if bs[bs.len() - 1u64] == 0x0Au8 { n } else { n + 1u64 }
+}
+
+fn out_bytes_to_str(bs: [u8]) -> str {
+    match try std.text.from_utf8_slice(bs) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+// ============================================================================
+// sanitizeOutput
+// ============================================================================
+
+fn out_is_c1_or_invalid(cp: u32) -> bool {
+    // INVALID_OUTPUT = /[\x00-\x08\x0b-\x1f\ufff9-\ufffb]/g
+    if cp <= 0x08u32 { return true }
+    if cp >= 0x0Bu32 && cp <= 0x1Fu32 { return true }
+    if cp >= 0xFFF9u32 && cp <= 0xFFFBu32 { return true }
+    false
+}
+
+/// Remove whole ANSI escape sequences and invalid control/format characters; keep tabs, newlines,
+/// carriage returns converted to newlines? Upstream keeps CR because INVALID range excludes 0x0A/0x0D?
+/// Wait: `\x0b-\x1f` excludes 0x0a and 0x0d? It includes 0x0d! Test expects `"a\re"` -> `"ae"`? Actually
+/// test expects "ab\tc\ndefgh😀" from "a\0b\tc\nd\re\u0007f\ufff9g\ufffbh😀": CR removed, LF kept.
+pub fn sanitize_output(text: str) -> str {
+    let bs = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        // Whole ESC sequences.
+        if b == 0x1Bu8 {
+            // String sequence: ESC ] P X ^ _
+            if i + 1u64 < bs.len() {
+                let k = bs[i + 1u64]
+                if k == 0x5Du8 || k == 0x50u8 || k == 0x58u8 || k == 0x5Eu8 || k == 0x5Fu8 {
+                    let j = i + 2u64
+                    let consumed = false
+                    while j < bs.len() {
+                        if bs[j] == 0x07u8 {
+                            j += 1u64
+                            consumed = true
+                            break
+                        }
+                        if bs[j] == 0x1Bu8 && j + 1u64 < bs.len() && bs[j + 1u64] == 0x5Cu8 {
+                            j += 2u64
+                            consumed = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if consumed { i = j; continue }
+                }
+                // CSI: ESC [ params(0x30-0x3f)* intermediates(0x20-0x2f)* final(0x40-0x7e)
+                if k == 0x5Bu8 {
+                    let j = i + 2u64
+                    while j < bs.len() && bs[j] >= 0x30u8 && bs[j] <= 0x3Fu8 { j += 1u64 }
+                    while j < bs.len() && bs[j] >= 0x20u8 && bs[j] <= 0x2Fu8 { j += 1u64 }
+                    if j < bs.len() && bs[j] >= 0x40u8 && bs[j] <= 0x7Eu8 {
+                        i = j + 1u64
+                        continue
+                    }
+                }
+                // Short ESC x forms: ESC intermediates(0x20-0x2f)* final(0x30-0x7e)
+                let j = i + 1u64
+                while j < bs.len() && bs[j] >= 0x20u8 && bs[j] <= 0x2Fu8 { j += 1u64 }
+                if j < bs.len() && bs[j] >= 0x30u8 && bs[j] <= 0x7Eu8 {
+                    i = j + 1u64
+                    continue
+                }
+            }
+            // A bare ESC is dropped as an invalid control below via cp? ESC (0x1b) is in invalid range.
+            i += 1u64
+            continue
+        }
+        // Decode UTF-8 code point for invalid char ranges.
+        if b < 0x80u8 {
+            let cp = b.to_u32()
+            if !out_is_c1_or_invalid(cp) { out.push_byte(b) }
+            i += 1u64
+        } else {
+            let need: u64 = if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else if b >= 0xC0u8 { 2u64 } else { 1u64 }
+            if need > 1u64 && i + need <= bs.len() {
+                let cp: u32 = if need == 2u64 {
+                    ((b & 0x1Fu8).to_u32() << 6u32) | (bs[i + 1u64] & 0x3Fu8).to_u32()
+                } else if need == 3u64 {
+                    ((b & 0x0Fu8).to_u32() << 12u32)
+                        | ((bs[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                        | (bs[i + 2u64] & 0x3Fu8).to_u32()
+                } else {
+                    ((b & 0x07u8).to_u32() << 18u32)
+                        | ((bs[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                        | ((bs[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                        | (bs[i + 3u64] & 0x3Fu8).to_u32()
+                }
+                if !out_is_c1_or_invalid(cp) {
+                    for k in 0..need { out.push_byte(bs[i + k]) }
+                }
+                i += need
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+// ============================================================================
+// boundOutput
+// ============================================================================
+
+fn out_character_end(bs: [u8], index: u64) -> u64 {
+    let end = index
+    while end > 0u64 && (bs[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+    end
+}
+
+fn out_character_start(bs: [u8], index: u64) -> u64 {
+    let start = index
+    while start < bs.len() && (bs[start] & 0xC0u8) == 0x80u8 { start += 1u64 }
+    start
+}
+
+fn out_head_range(bs: [u8], limits: OutputLimits) -> (u64, u64) {
+    if limits.max_lines == 0u64 || limits.max_bytes == 0u64 { return (0u64, 0u64) }
+    let end = bs.len()
+    let lines: u64 = 0u64
+    for i in 0..bs.len() {
+        if bs[i] == 0x0Au8 {
+            lines += 1u64
+            if lines == limits.max_lines {
+                end = i + 1u64
+                break
+            }
+        }
+    }
+    if end > limits.max_bytes {
+        // bytes.lastIndexOf(NEWLINE, limits.maxBytes - 1)
+        let newline: Option<u64> = .None
+        if limits.max_bytes > 0u64 {
+            let last_idx = limits.max_bytes - 1u64
+            if last_idx < bs.len() {
+                let k = last_idx + 1u64
+                while k > 0u64 {
+                    k -= 1u64
+                    if bs[k] == 0x0Au8 { newline = .Some(k); break }
+                }
+            }
+        }
+        match newline {
+            .Some(n) => end = n + 1u64
+            .None => end = out_character_end(bs, limits.max_bytes)
+        }
+    }
+    (0u64, end)
+}
+
+fn out_tail_range(bs: [u8], limits: OutputLimits) -> (u64, u64) {
+    if limits.max_lines == 0u64 || limits.max_bytes == 0u64 { return (bs.len(), bs.len()) }
+    let start: u64 = 0u64
+    // last = bs[len-1] === NEWLINE ? len-2 : len-1
+    let last_is_nl = bs.len() > 0u64 && bs[bs.len() - 1u64] == 0x0Au8
+    let lines: u64 = 1u64
+    // find newlines backwards starting at last
+    let search_from: Option<u64> = .None
+    if bs.len() > 0u64 {
+        if last_is_nl {
+            if bs.len() >= 2u64 { search_from = .Some(bs.len() - 2u64) }
+        } else {
+            search_from = .Some(bs.len() - 1u64)
+        }
+    }
+    match search_from {
+        .None => {}
+        .Some(last_idx) => {
+            let idx_opt: Option<u64> = .None
+            let k = last_idx + 1u64
+            while k > 0u64 {
+                k -= 1u64
+                if bs[k] == 0x0Au8 { idx_opt = .Some(k); break }
+            }
+            let index = idx_opt
+            while index is .Some {
+                let idx = match index { .Some(v) => v, .None => 0u64 }
+                if lines == limits.max_lines {
+                    start = idx + 1u64
+                    break
+                }
+                lines += 1u64
+                if idx == 0u64 {
+                    index = .None
+                } else {
+                    let next: Option<u64> = .None
+                    let k2 = idx
+                    while k2 > 0u64 {
+                        k2 -= 1u64
+                        if bs[k2] == 0x0Au8 { next = .Some(k2); break }
+                    }
+                    index = next
+                }
+            }
+        }
+    }
+    if bs.len() - start > limits.max_bytes {
+        let from = bs.len() - limits.max_bytes
+        // bytes.indexOf(NEWLINE, from - 1)
+        let newline: Option<u64> = .None
+        let k = from
+        while k < bs.len() {
+            if bs[k] == 0x0Au8 { newline = .Some(k); break }
+            k += 1u64
+        }
+        // Note: from - 1 when from > 0; JS indexOf(clamp from-1) actually starts at from-1; a newline at
+        // from-1 would yield an empty kept line and JS requires newline+1 < len, guarded below.
+        if from > 0u64 && bs[from - 1u64] == 0x0Au8 {
+            if newline is .None {
+                newline = .Some(from - 1u64)
+            } else if from - 1u64 < from {
+                // JS indexOf starts at from-1, so prefer that position.
+                newline = .Some(from - 1u64)
+            }
+        }
+        match newline {
+            .Some(n) => {
+                if n + 1u64 < bs.len() { start = n + 1u64 }
+                else { start = out_character_start(bs, from) }
+            }
+            .None => start = out_character_start(bs, from)
+        }
+    }
+    (start, bs.len())
+}
+
+pub fn bound_output(text: str, limits: OutputLimits) -> OutputSlice {
+    let bytes = std.bytes.of_str(text)
+    let (from, to) = match limits.retain {
+        .Head => out_head_range(bytes.view_of(), limits)
+        .Tail => out_tail_range(bytes.view_of(), limits)
+    }
+    let kept_len = to - from
+    let kept = if kept_len == bytes.len() {
+        text.clone()
+    } else {
+        let slice = bytes.view_of()[from..to]
+        out_bytes_to_str(slice)
+    }
+    let kept_bytes = kept_len
+    OutputSlice {
+        text: kept,
+        bytes: kept_bytes,
+        dropped_bytes: bytes.len() - kept_bytes,
+        dropped_lines: out_line_count_bytes(bytes.view_of()) - out_line_count_bytes(bytes.view_of()[from..to]),
+    }
+}
+
+// ============================================================================
+// Streaming UTF-8 decoder (TextDecoder-compatible enough for chunk/split tests)
+// ============================================================================
+
+pub struct OutUtf8Decoder {
+    pub pending: Vec<u8>
+}
+
+pub fn OutUtf8Decoder.new() -> OutUtf8Decoder {
+    OutUtf8Decoder { pending: [] }
+}
+
+fn out_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+fn out_expected_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 }
+    else if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 }
+    else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 }
+    else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 }
+    else { 1u64 }
+}
+
+fn out_valid_seq(bs: [u8], start: u64, len: u64) -> bool {
+    if len == 1u64 { return bs[start] < 0x80u8 }
+    if start + len > bs.len() { return false }
+    let b0 = bs[start]
+    if len == 2u64 {
+        return b0 >= 0xC2u8 && b0 <= 0xDFu8 && out_is_cont(bs[start + 1u64])
+    }
+    if len == 3u64 {
+        if !out_is_cont(bs[start + 1u64]) || !out_is_cont(bs[start + 2u64]) { return false }
+        if b0 == 0xE0u8 && bs[start + 1u64] < 0xA0u8 { return false }
+        if b0 == 0xEDu8 && bs[start + 1u64] > 0x9Fu8 { return false }
+        return b0 >= 0xE0u8 && b0 <= 0xEFu8
+    }
+    if !out_is_cont(bs[start + 1u64]) || !out_is_cont(bs[start + 2u64]) || !out_is_cont(bs[start + 3u64]) { return false }
+    if b0 == 0xF0u8 && bs[start + 1u64] < 0x90u8 { return false }
+    if b0 == 0xF4u8 && bs[start + 1u64] > 0x8Fu8 { return false }
+    b0 >= 0xF0u8 && b0 <= 0xF4u8
+}
+
+/// Decode a byte chunk; incomplete trailing bytes stay pending unless `final` flushes them as U+FFFD.
+pub fn OutUtf8Decoder.push_bytes(mut d: OutUtf8Decoder, chunk: [u8], final: bool) -> str {
+    let combined = std.bytes.Bytes.with_capacity(d.pending.len() + chunk.len())
+    for i in 0..d.pending.len() { combined.push_byte(d.pending[i]) }
+    for i in 0..chunk.len() { combined.push_byte(chunk[i]) }
+    let all = combined.view_of()
+    let out = std.bytes.Bytes.with_capacity(all.len() + 8u64)
+    let pending: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < all.len() {
+        let b = all[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let need = out_expected_len(b)
+        if need == 1u64 {
+            out_push_replacement(mut out)
+            i += 1u64
+            continue
+        }
+        if i + need > all.len() {
+            let avail = all.len() - i
+            let plausible = true
+            if avail >= 2u64 {
+                if need == 3u64 && b == 0xE0u8 && all[i + 1u64] < 0xA0u8 { plausible = false }
+                if need == 3u64 && b == 0xEDu8 && all[i + 1u64] > 0x9Fu8 { plausible = false }
+                if need == 4u64 && b == 0xF0u8 && all[i + 1u64] < 0x90u8 { plausible = false }
+                if need == 4u64 && b == 0xF4u8 && all[i + 1u64] > 0x8Fu8 { plausible = false }
+                for k in 1..avail {
+                    if !out_is_cont(all[i + k]) { plausible = false }
+                }
+            }
+            if plausible && !final {
+                for k in i..all.len() { pending.push(all[k]) }
+            } else {
+                out_push_replacement(mut out)
+            }
+            i = all.len()
+            break
+        }
+        if out_valid_seq(all, i, need) {
+            for k in 0..need { out.push_byte(all[i + k]) }
+            i += need
+        } else {
+            out_push_replacement(mut out)
+            i += 1u64
+        }
+    }
+    d.pending = move pending
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn OutUtf8Decoder.flush(mut d: OutUtf8Decoder) -> str {
+    let empty: [u8] = []
+    d.push_bytes(empty, true)
+}
+
+// ============================================================================
+// OutputBuffer
+// ============================================================================
+
+pub struct OutChunk {
+    pub text: str,
+    pub bytes: u64,
+    pub newlines: u64
+}
+
+pub struct OutputBuffer {
+    pub limits: OutputLimits,
+    pub decoder: OutUtf8Decoder,
+    pub started: bool,
+    pub chunks: Vec<OutChunk>,
+    pub stored_bytes: u64,
+    pub stored_newlines: u64,
+    pub full: bool,
+    pub total_bytes: u64,
+    pub total_newlines: u64,
+    pub ends_with_newline: bool
+}
+
+pub fn OutputBuffer.new(limits: OutputLimits) -> OutputBuffer {
+    OutputBuffer {
+        limits,
+        decoder: OutUtf8Decoder.new(),
+        started: false,
+        chunks: [],
+        stored_bytes: 0u64,
+        stored_newlines: 0u64,
+        full: false,
+        total_bytes: 0u64,
+        total_newlines: 0u64,
+        ends_with_newline: true,
+    }
+}
+
+fn out_buffer_skip(mut b: OutputBuffer, skipped: OutputSkip) -> () {
+    if skipped.bytes == 0u64 { return }
+    b.total_bytes += skipped.bytes
+    b.total_newlines += skipped.newlines
+    b.ends_with_newline = skipped.ends_with_newline
+    b.chunks.clear()
+    b.stored_bytes = 0u64
+    b.stored_newlines = 0u64
+}
+
+fn out_buffer_accept(mut b: OutputBuffer, text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let bytes = utf8_byte_length(text)
+    let newlines = count_newlines_str(text)
+    b.total_bytes += bytes
+    b.total_newlines += newlines
+    b.ends_with_newline = text.ends_with("\n")
+    if b.full { return true }
+    b.chunks.push(OutChunk { text: text.clone(), bytes, newlines })
+    b.stored_bytes += bytes
+    b.stored_newlines += newlines
+    if b.limits.retain is .Head {
+        b.full = b.stored_bytes > b.limits.max_bytes || b.stored_newlines >= b.limits.max_lines
+        return true
+    }
+    while b.chunks.len() > 1u64 {
+        let first_bytes = b.chunks[0u64].bytes
+        let first_newlines = b.chunks[0u64].newlines
+        let bytes_after = b.stored_bytes - first_bytes
+        let newlines_after = b.stored_newlines - first_newlines
+        if bytes_after <= b.limits.max_bytes + 1u64 && newlines_after <= b.limits.max_lines + 1u64 { break }
+        let old = std.mem.replace(mut b.chunks, [])
+        let kept: Vec<OutChunk> = []
+        for i in 1u64..old.len() {
+            kept.push(OutChunk { text: old[i].text.clone(), bytes: old[i].bytes, newlines: old[i].newlines })
+        }
+        b.chunks = move kept
+        b.stored_bytes = bytes_after
+        b.stored_newlines = newlines_after
+    }
+    true
+}
+
+/// Push a string chunk (optionally preceded by skipped output).
+pub fn OutputBuffer.push_str(mut b: OutputBuffer, chunk: str, skipped: Option<OutputSkip>) -> Result<bool, str> {
+    let pending = b.decoder.flush()
+    let first = !b.started && pending == "" && skipped is .None
+    let _ = first
+    let text = chunk.clone()
+    if skipped is .Some(_) || pending != "" || text != "" { b.started = true }
+    if pending != "" { let _ = out_buffer_accept(mut b, pending) }
+    match skipped {
+        .Some(sk) => {
+            if b.limits.retain is .Head {
+                return .Err("Skipped output requires tail retention")
+            }
+            out_buffer_skip(mut b, sk)
+        }
+        .None => {}
+    }
+    if chunk.len() > 0u64 { let _ = out_buffer_accept(mut b, text) }
+    .Ok(true)
+}
+
+/// Push a byte chunk; decodes UTF-8 across chunk boundaries and drops a BOM only at the very start.
+pub fn OutputBuffer.push_bytes(mut b: OutputBuffer, chunk: [u8], skipped: Option<OutputSkip>) -> Result<bool, str> {
+    if skipped is .Some(_) && b.limits.retain is .Head {
+        return .Err("Skipped output requires tail retention")
+    }
+    let pending = match skipped {
+        .Some(_) => b.decoder.flush()
+        .None => ""
+    }
+    let first = !b.started && pending == "" && skipped is .None
+    let text = b.decoder.push_bytes(chunk, false)
+    if pending != "" || text != "" || skipped is .Some(_) { b.started = true }
+    if first && text.starts_with("\u{FEFF}") {
+        let fb = std.bytes.of_str(text)
+        text = out_bytes_to_str(fb.view_of()[3..fb.len()])
+    }
+    if pending != "" { let _ = out_buffer_accept(mut b, pending) }
+    match skipped {
+        .Some(sk) => {
+            if b.limits.retain is .Head {
+                return .Err("Skipped output requires tail retention")
+            }
+            out_buffer_skip(mut b, sk)
+        }
+        .None => {}
+    }
+    if text.len() > 0u64 { let _ = out_buffer_accept(mut b, text) }
+    .Ok(true)
+}
+
+/// Flush an incomplete trailing character as U+FFFD.
+pub fn OutputBuffer.end(mut b: OutputBuffer) -> () {
+    let tail = b.decoder.flush()
+    if tail.len() > 0u64 { let _ = out_buffer_accept(mut b, tail) }
+}
+
+fn out_join_chunks(b: OutputBuffer) -> str {
+    if b.chunks.len() == 1u64 { return b.chunks[0u64].text.clone() }
+    let sb = std.bytes.Bytes.with_capacity(b.stored_bytes + 8u64)
+    for i in 0..b.chunks.len() { sb.push_str(b.chunks[i].text) }
+    match try sb.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+fn out_tail_margin(text: str, limits: OutputLimits) -> str {
+    let bytes = std.bytes.of_str(text)
+    let bs = bytes.view_of()
+    let byte_start: u64 = 0u64
+    if bs.len() > limits.max_bytes {
+        byte_start = out_character_end(bs, bs.len() - limits.max_bytes - 1u64)
+    }
+    let line_start: u64 = 0u64
+    let newlines: u64 = 0u64
+    // iterate newlines backwards from end
+    let k = bs.len()
+    while k > 0u64 {
+        k -= 1u64
+        if bs[k] == 0x0Au8 {
+            newlines += 1u64
+            if newlines > limits.max_lines {
+                line_start = k
+                break
+            }
+            if k == 0u64 { break }
+        } else if k == 0u64 {
+            break
+        }
+    }
+    let start = if byte_start > line_start { byte_start } else { line_start }
+    if start == 0u64 { return text.clone() }
+    out_bytes_to_str(bs[start..bs.len()])
+}
+
+fn out_lines(newlines: u64, terminated: bool) -> u64 {
+    if terminated { newlines } else { newlines + 1u64 }
+}
+
+pub fn OutputBuffer.snapshot(mut b: OutputBuffer) -> BoundedOutput {
+    let stored = out_join_chunks(b)
+    let kept = bound_output(stored, b.limits)
+    let stored_lines = out_lines(b.stored_newlines, stored == "" || stored.ends_with("\n"))
+    let kept_lines = stored_lines - kept.dropped_lines
+    if b.limits.retain is .Tail || b.chunks.len() > 1u64 {
+        let text = match b.limits.retain {
+            .Tail => out_tail_margin(stored, b.limits)
+            .Head => stored.clone()
+        }
+        let bytes = match b.limits.retain {
+            .Tail => utf8_byte_length(text)
+            .Head => b.stored_bytes
+        }
+        if text == "" {
+            b.chunks = []
+        } else {
+            let nl = count_newlines_str(text)
+            b.chunks = [OutChunk { text: text.clone(), bytes, newlines: nl }]
+        }
+        b.stored_bytes = bytes
+        b.stored_newlines = if b.chunks.len() > 0u64 { b.chunks[0u64].newlines } else { 0u64 }
+    }
+    BoundedOutput {
+        text: sanitize_output(kept.text),
+        dropped_bytes: b.total_bytes - kept.bytes,
+        dropped_lines: out_lines(b.total_newlines, b.ends_with_newline) - kept_lines,
+    }
+}
+
+// ============================================================================
+// Progress pacing state machine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ProgressWaiter {
+    pub id: u64,
+    pub settled: bool,
+    pub failed: bool,
+    pub handed_back: bool
+}
+
+pub struct ProgressTimer {
+    pub id: u64,
+    pub delay_ms: u64,
+    pub callback_id: u64,
+    pub disarmed: bool
+}
+
+/// Deterministic state machine of upstream `Progress`: first change commits at once; each commit buys
+/// a pause of max(minIntervalMs, bytes*1000 / 100 KiB/s); timers re-check the clock when early.
+/// Commits without a queued synchronous outcome stay in flight until `complete_write`/`fail_write`.
+pub struct Progress {
+    pub min_interval_ms: u64,
+    pub now_ms: u64,
+    pub next_at_ms: u64,
+    pub dirty: bool,
+    pub stopped: bool,
+    pub in_flight: bool,
+    pub in_flight_started_ms: u64,
+    pub in_flight_waiter_ids: Vec<u64>,
+    pub waiters: Vec<ProgressWaiter>,
+    pub next_waiter_id: u64,
+    pub timers: Vec<ProgressTimer>,
+    pub next_timer_id: u64,
+    pub next_callback_id: u64,
+    pub commits: Vec<u64>,
+    pub errors: Vec<str>,
+    pub write_sizes: Vec<u64>,
+    pub write_errors: Vec<str>
+}
+
+pub fn Progress.new(min_interval_ms: u64, now_ms: u64) -> Progress {
+    Progress {
+        min_interval_ms,
+        now_ms,
+        next_at_ms: 0u64,
+        dirty: false,
+        stopped: false,
+        in_flight: false,
+        in_flight_started_ms: 0u64,
+        in_flight_waiter_ids: [],
+        waiters: [],
+        next_waiter_id: 1u64,
+        timers: [],
+        next_timer_id: 1u64,
+        next_callback_id: 1u64,
+        commits: [],
+        errors: [],
+        write_sizes: [],
+        write_errors: [],
+    }
+}
+
+pub fn Progress.set_now(mut p: Progress, now_ms: u64) -> () {
+    p.now_ms = now_ms
+}
+
+fn prog_live_timer(p: Progress) -> Option<u64> {
+    for i in 0..p.timers.len() {
+        if !p.timers[i].disarmed { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Progress.has_timer(p: Progress) -> bool {
+    prog_live_timer(p).is_some()
+}
+
+pub fn Progress.timer_delay(p: Progress, idx: u64) -> u64 {
+    p.timers[idx].delay_ms
+}
+
+pub fn Progress.timer_disarmed(p: Progress, idx: u64) -> bool {
+    p.timers[idx].disarmed
+}
+
+pub fn Progress.timer_count(p: Progress) -> u64 {
+    p.timers.len()
+}
+
+fn prog_collect_inflight_waiters(mut p: Progress) -> () {
+    let ids: Vec<u64> = []
+    for i in 0..p.waiters.len() {
+        if !p.waiters[i].settled && !p.waiters[i].handed_back { ids.push(p.waiters[i].id) }
+    }
+    p.in_flight_waiter_ids = move ids
+}
+
+fn prog_settle_inflight(mut p: Progress, failed: bool) -> () {
+    for id in p.in_flight_waiter_ids.clone() {
+        for i in 0..p.waiters.len() {
+            if p.waiters[i].id == id {
+                p.waiters[i].settled = true
+                p.waiters[i].failed = failed
+            }
+        }
+    }
+    p.in_flight_waiter_ids.clear()
+}
+
+fn prog_start_write(mut p: Progress) -> () {
+    p.commits.push(p.now_ms)
+    p.in_flight = true
+    p.in_flight_started_ms = p.now_ms
+    prog_collect_inflight_waiters(mut p)
+    if p.write_errors.len() > 0u64 {
+        let err = p.write_errors[0u64].clone()
+        let left: Vec<str> = []
+        for i in 1u64..p.write_errors.len() { left.push(p.write_errors[i].clone()) }
+        p.write_errors = move left
+        prog_finish_commit(mut p, 0u64, true, err)
+    }
+}
+
+fn prog_finish_commit(mut p: Progress, bytes: u64, failed: bool, err_msg: str) -> () {
+    if !p.in_flight { return }
+    if failed {
+        p.in_flight = false
+        p.next_at_ms = p.in_flight_started_ms + p.min_interval_ms
+        prog_settle_inflight(mut p, true)
+        p.errors.push(err_msg.clone())
+    } else {
+        let size_wait: u64 = (bytes * 1000u64) / (100u64 * 1024u64)
+        let wait = if p.min_interval_ms > size_wait { p.min_interval_ms } else { size_wait }
+        p.next_at_ms = p.in_flight_started_ms + wait
+        p.in_flight = false
+        prog_settle_inflight(mut p, false)
+    }
+    if p.dirty && !p.stopped { prog_schedule(mut p) }
+}
+
+fn prog_schedule(mut p: Progress) -> () {
+    if p.stopped || prog_live_timer(p).is_some() || p.in_flight { return }
+    let wait: i64 = p.next_at_ms.to_i64() - p.now_ms.to_i64()
+    if wait <= 0 {
+        prog_flush(mut p)
+    } else {
+        let tid = p.next_timer_id
+        p.next_timer_id += 1u64
+        let cid = p.next_callback_id
+        p.next_callback_id += 1u64
+        p.timers.push(ProgressTimer { id: tid, delay_ms: wait.to_u64(), callback_id: cid, disarmed: false })
+    }
+}
+
+fn prog_flush(mut p: Progress) -> () {
+    if p.stopped || !p.dirty || p.in_flight { return }
+    p.dirty = false
+    prog_start_write(mut p)
+    if p.in_flight && p.write_sizes.len() > 0u64 {
+        let bytes = p.write_sizes[0u64]
+        let left: Vec<u64> = []
+        for i in 1u64..p.write_sizes.len() { left.push(p.write_sizes[i]) }
+        p.write_sizes = move left
+        prog_finish_commit(mut p, bytes, false, "")
+    }
+}
+
+pub fn Progress.mark(mut p: Progress) -> () {
+    p.dirty = true
+    prog_schedule(mut p)
+}
+
+pub fn Progress.mark_and_wait(mut p: Progress) -> u64 {
+    let id = p.next_waiter_id
+    p.next_waiter_id += 1u64
+    p.waiters.push(ProgressWaiter { id, settled: false, failed: false, handed_back: false })
+    p.dirty = true
+    prog_schedule(mut p)
+    id
+}
+
+pub fn Progress.waiter_settled(p: Progress, id: u64) -> bool {
+    for i in 0..p.waiters.len() {
+        if p.waiters[i].id == id { return p.waiters[i].settled }
+    }
+    false
+}
+
+pub fn Progress.waiter_failed(p: Progress, id: u64) -> bool {
+    for i in 0..p.waiters.len() {
+        if p.waiters[i].id == id { return p.waiters[i].failed }
+    }
+    false
+}
+
+/// Fire the live timer callback at the current clock, re-checking whether it is early.
+pub fn Progress.fire_timer(mut p: Progress) -> () {
+    match prog_live_timer(p) {
+        .Some(idx) => {
+            p.timers[idx].disarmed = true
+            prog_schedule(mut p)
+        }
+        .None => {}
+    }
+}
+
+/// Complete the commit in flight with the number of bytes it wrote.
+pub fn Progress.complete_write(mut p: Progress, bytes: u64) -> () {
+    prog_finish_commit(mut p, bytes, false, "")
+}
+
+/// Fail the commit in flight.
+pub fn Progress.fail_write(mut p: Progress, err_msg: str) -> () {
+    prog_finish_commit(mut p, 0u64, true, err_msg)
+}
+
+/// Stop committing, disarm timers, and hand back waiters no commit covered yet.
+pub fn Progress.stop(mut p: Progress) -> Vec<u64> {
+    p.stopped = true
+    for i in 0..p.timers.len() { p.timers[i].disarmed = true }
+    let pending: Vec<u64> = []
+    for i in 0..p.waiters.len() {
+        if !p.waiters[i].settled && !p.waiters[i].handed_back {
+            let in_flight = p.in_flight_waiter_ids.contains(p.waiters[i].id)
+            if !in_flight {
+                p.waiters[i].handed_back = true
+                pending.push(p.waiters[i].id)
+            }
+        }
+    }
+    pending
+}
+
+/// Resolve a waiter handed back by `stop` (the caller of upstream's pending[0].resolve()).
+pub fn Progress.resolve_handed_back(mut p: Progress, id: u64) -> () {
+    for i in 0..p.waiters.len() {
+        if p.waiters[i].id == id && p.waiters[i].handed_back {
+            p.waiters[i].settled = true
+        }
+    }
+}
+
+pub fn Progress.queue_write_size(mut p: Progress, bytes: u64) -> () {
+    p.write_sizes.push(bytes)
+}
+
+pub fn Progress.queue_write_error(mut p: Progress, message: str) -> () {
+    p.write_errors.push(message.clone())
+}
