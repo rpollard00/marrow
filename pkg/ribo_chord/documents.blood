@@ -1,0 +1,1145 @@
+/// Documents transaction runtime model (`documents/transaction.test.ts` r14):
+/// object document drafts, one-at-a-time object line, staged changes, tables in transactions,
+/// persisted documents (store statements/lastSeq, created ids, cold keyed loads), seal fence,
+/// store commit queue / SQL admission close behavior, and in-memory cost guards.
+namespace marrow.ribo_chord
+
+@derive(Eq, Show)
+pub struct DocTxErr {
+    pub code: str
+    pub reason: str
+    pub message: str,
+}
+
+@derive(Eq)
+pub struct DocHandle {
+    pub owner: u64
+    pub gen: u64
+    pub name: str
+    pub key: str
+    pub persist: bool
+    pub keyed: bool
+    pub cold: bool
+    pub initial: std.json.Value,
+}
+
+pub fn DocHandle.new(owner: u64, gen: u64, name: str, key: str, persist: bool, keyed: bool, initial: std.json.Value) -> DocHandle {
+    DocHandle {
+        owner, gen, name: name.clone(), key: key.clone(), persist, keyed, cold: false,
+        initial: clone_json(initial),
+    }
+}
+
+@derive(Eq)
+pub struct DocRec {
+    pub owner: u64
+    pub gen: u64
+    pub name: str
+    pub key: str
+    pub persist: bool
+    pub keyed: bool
+    pub value: std.json.Value
+    pub initial: std.json.Value
+    pub retired: bool
+    pub stored_id: u64
+    pub cold: bool
+    pub warm: bool,
+}
+
+fn doc_clone_rec(r: DocRec) -> DocRec {
+    DocRec {
+        owner: r.owner, gen: r.gen, name: r.name.clone(), key: r.key.clone(),
+        persist: r.persist, keyed: r.keyed, value: clone_json(r.value), initial: clone_json(r.initial),
+        retired: r.retired, stored_id: r.stored_id, cold: r.cold, warm: r.warm,
+    }
+}
+
+pub struct DocDraft {
+    pub id: u64
+    pub name: str
+    pub key: str
+    pub base: std.json.Value
+    pub value: std.json.Value
+    pub changed: bool
+    pub pending_load: bool
+    pub revoked: bool
+    pub recreated: bool,
+}
+
+fn doc_clone_draft(d: DocDraft) -> DocDraft {
+    DocDraft {
+        id: d.id, name: d.name.clone(), key: d.key.clone(), base: clone_json(d.base),
+        value: clone_json(d.value), changed: d.changed, pending_load: d.pending_load,
+        revoked: d.revoked, recreated: d.recreated,
+    }
+}
+
+pub struct DocStaged {
+    pub label: str
+    pub sees: i64,
+}
+
+pub struct DocTx {
+    pub id: u64
+    pub owner: u64
+    pub gen: u64
+    pub state: str,
+    pub queued: bool,
+    pub pending_ops: u64,
+    pub drafts: Vec<DocDraft>,
+    pub retires: Vec<(str, str)>,
+    pub staged: Vec<DocStaged>,
+    pub log: Vec<str>,
+    pub table_puts: Vec<(str, std.json.Value)>,
+    pub result_text: str,
+    pub error_msg: str,
+    pub error_code: str,
+    pub error_reason: str,
+    pub in_sql: bool,
+    pub admitted_then_sealed: bool,
+    pub next_draft_id: u64,
+}
+
+pub struct DocWorld {
+    pub docs: Vec<DocRec>,
+    pub txs: Vec<DocTx>,
+    pub active_tx: Option<u64>,
+    pub tx_queue: Vec<u64>,
+    pub next_tx_id: u64,
+    pub sealed: Vec<(u64, u64)>,
+    // store
+    pub store_last_seq: u64,
+    pub store_commits: u64,
+    pub store_statements: u64,
+    pub outbox: Vec<(u64, str, str, u64)>,
+    pub next_stored_id: u64,
+    pub store_queue_held: bool,
+    pub sql_gate_held: bool,
+    // tables
+    pub table_rows: Vec<(str, std.json.Value)>,
+    pub table_bind_count: u64,
+    // watches/derives
+    pub frames: u64,
+    pub derive_computes: u64,
+    pub derived_value: str,
+    pub last_frame_root: bool,
+    pub last_frame_text: str,
+    pub watch_last_seq: u64,
+    // direct change cost guard
+    pub last_change_turns: u64,
+    // host state
+    pub host_closed: bool,
+    pub host_closing: bool,
+    pub host_close_timeout_hit: bool,
+    pub host_errors: Vec<str>,
+    pub last_call_released: bool,
+}
+
+pub fn DocWorld.new() -> DocWorld {
+    DocWorld {
+        docs: [], txs: [], active_tx: .None, tx_queue: [], next_tx_id: 1u64, sealed: [],
+        store_last_seq: 0u64, store_commits: 0u64, store_statements: 0u64, outbox: [],
+        next_stored_id: 2u64, store_queue_held: false, sql_gate_held: false,
+        table_rows: [], table_bind_count: 0u64,
+        frames: 0u64, derive_computes: 0u64, derived_value: "",
+        last_frame_root: false, last_frame_text: "", watch_last_seq: 0u64,
+        last_change_turns: 0u64, host_closed: false, host_closing: false,
+        host_close_timeout_hit: false, host_errors: [], last_call_released: false,
+    }
+}
+
+fn doc_err(code: str, reason: str, msg: str) -> DocTxErr {
+    DocTxErr { code: code.clone(), reason: reason.clone(), message: msg.clone() }
+}
+
+pub fn doc_object_label(owner: u64) -> str {
+    "app.owner($owner)"
+}
+
+fn doc_tx_idx(w: DocWorld, tx_id: u64) -> Option<u64> {
+    for i in 0..w.txs.len() {
+        if w.txs[i].id == tx_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn DocWorld.tx_state(w: DocWorld, tx_id: u64) -> str {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => w.txs[i].state.clone()
+        .None => "none"
+    }
+}
+
+pub fn DocWorld.tx_error_msg(w: DocWorld, tx_id: u64) -> str {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => w.txs[i].error_msg.clone()
+        .None => ""
+    }
+}
+
+pub fn DocWorld.tx_log(w: DocWorld, tx_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => { for j in 0..w.txs[i].log.len() { out.push(w.txs[i].log[j].clone()) } }
+        .None => {}
+    }
+    out
+}
+
+pub fn DocWorld.tx_result(w: DocWorld, tx_id: u64) -> str {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => w.txs[i].result_text.clone()
+        .None => ""
+    }
+}
+
+pub fn DocWorld.set_tx_result(mut w: DocWorld, tx_id: u64, text: str) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => { w.txs[i].result_text = text.clone() }
+        .None => {}
+    }
+}
+
+pub fn DocWorld.set_tx_note(mut w: DocWorld, tx_id: u64, text: str) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => { w.txs[i].log.push(text.clone()) }
+        .None => {}
+    }
+}
+
+fn doc_is_sealed(w: DocWorld, owner: u64, gen: u64) -> bool {
+    for i in 0..w.sealed.len() {
+        if w.sealed[i].0 == owner && w.sealed[i].1 == gen { return true }
+    }
+    false
+}
+
+fn doc_find_doc_idx(w: DocWorld, owner: u64, gen: u64, name: str, key: str) -> Option<u64> {
+    for i in 0..w.docs.len() {
+        if w.docs[i].owner == owner && w.docs[i].gen == gen && w.docs[i].name == name && w.docs[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn doc_find_latest_idx(w: DocWorld, owner: u64, name: str, key: str) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..w.docs.len() {
+        if w.docs[i].owner == owner && w.docs[i].name == name && w.docs[i].key == key {
+            idx = .Some(i)
+        }
+    }
+    idx
+}
+
+fn doc_ensure_rec(mut w: DocWorld, owner: u64, gen: u64, name: str, key: str, initial: std.json.Value, persist: bool, keyed: bool) -> u64 {
+    match doc_find_doc_idx(w, owner, gen, name, key) {
+        .Some(i) => i
+        .None => {
+            let i = w.docs.len()
+            let stored_id: u64 = 0u64
+            if persist {
+                // persisted keyed/singleton: stored in the store if not already present
+                let found: Option<u64> = for j in 0..w.docs.len() {
+                    if w.docs[j].persist && w.docs[j].owner == owner && w.docs[j].name == name
+                        && w.docs[j].key == key && w.docs[j].stored_id != 0u64 && !w.docs[j].retired {
+                        break .Some(w.docs[j].stored_id)
+                    }
+                } else { .None }
+                match found {
+                    .Some(id) => { stored_id = id }
+                    .None => { stored_id = 0u64 }
+                }
+            }
+            let init = clone_json(initial)
+            w.docs.push(DocRec {
+                owner, gen, name: name.clone(), key: key.clone(), persist, keyed,
+                value: clone_json(init), initial: init, retired: false, stored_id,
+                cold: false, warm: false,
+            })
+            i
+        }
+    }
+}
+
+pub fn DocWorld.add_doc(mut w: DocWorld, h: DocHandle) -> u64 {
+    let i = doc_ensure_rec(mut w, h.owner, h.gen, h.name.clone(), h.key.clone(), h.initial, h.persist, h.keyed)
+    let _ = i
+    i
+}
+
+fn doc_read_value(w: DocWorld, owner: u64, gen: u64, name: str, key: str, initial: std.json.Value) -> std.json.Value {
+    match doc_find_doc_idx(w, owner, gen, name, key) {
+        .Some(i) => {
+            if w.docs[i].retired { return clone_json(initial) }
+            clone_json(w.docs[i].value)
+        }
+        .None => {
+            match doc_find_latest_idx(w, owner, name, key) {
+                .Some(i) => {
+                    if w.docs[i].retired { return clone_json(initial) }
+                    clone_json(w.docs[i].value)
+                }
+                .None => clone_json(initial)
+            }
+        }
+    }
+}
+
+pub fn DocWorld.read_doc(w: DocWorld, h: DocHandle) -> std.json.Value {
+    doc_read_value(w, h.owner, h.gen, h.name, h.key, h.initial)
+}
+
+pub fn DocWorld.mark_cold(mut w: DocWorld, h: DocHandle) -> () {
+    match doc_find_doc_idx(w, h.owner, h.gen, h.name, h.key) {
+        .Some(i) => { w.docs[i].cold = true; w.docs[i].warm = false }
+        .None => {}
+    }
+}
+
+pub fn DocWorld.is_warm(w: DocWorld, h: DocHandle) -> bool {
+    match doc_find_doc_idx(w, h.owner, h.gen, h.name, h.key) {
+        .Some(i) => w.docs[i].warm && !w.docs[i].cold
+        .None => false
+    }
+}
+
+pub fn DocWorld.begin_tx(mut w: DocWorld, owner: u64, gen: u64) -> Result<u64, DocTxErr> {
+    if doc_is_sealed(w, owner, gen) {
+        return .Err(doc_err("released", "", "${doc_object_label(owner)}: the attempt is sealed"))
+    }
+    if w.host_closed {
+        return .Err(doc_err("released", "", "released"))
+    }
+    let id = w.next_tx_id
+    w.next_tx_id += 1u64
+    let queued = w.active_tx.is_some()
+    let state = if queued { "queued" } else { "open" }
+    w.txs.push(DocTx {
+        id, owner, gen, state, queued, pending_ops: 0u64, drafts: [], retires: [], staged: [],
+        log: [], table_puts: [], result_text: "", error_msg: "",
+        error_code: "", error_reason: "", in_sql: false,
+        admitted_then_sealed: false, next_draft_id: 1u64,
+    })
+    if queued {
+        w.tx_queue.push(id)
+    } else {
+        w.active_tx = .Some(id)
+    }
+    .Ok(id)
+}
+
+fn doc_activate_next(mut w: DocWorld) -> () {
+    while w.active_tx.is_none() && !w.tx_queue.is_empty() {
+        let id = w.tx_queue[0]
+        let kept: Vec<u64> = []
+        for i in 1..w.tx_queue.len() { kept.push(w.tx_queue[i]) }
+        w.tx_queue = move kept
+        if doc_tx_idx(w, id) is .Some(ti) {
+            let owner = w.txs[ti].owner
+            let gen = w.txs[ti].gen
+            if doc_is_sealed(w, owner, gen) {
+                w.txs[ti].state = "cut"
+                w.txs[ti].queued = false
+                w.txs[ti].error_code = "released"
+                w.txs[ti].error_msg = "${doc_object_label(owner)}: the transaction was discarded at the seal"
+            } else {
+                w.txs[ti].state = "open"
+                w.txs[ti].queued = false
+                w.active_tx = .Some(id)
+            }
+        }
+    }
+}
+
+pub fn DocWorld.tx_is_active(w: DocWorld, tx_id: u64) -> bool {
+    w.active_tx == .Some(tx_id)
+}
+
+pub fn DocWorld.active_tx_id(w: DocWorld) -> Option<u64> {
+    w.active_tx
+}
+
+pub fn DocWorld.tx_draft(mut w: DocWorld, tx_id: u64, h: DocHandle) -> Result<u64, DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("released", "", "no transaction")) }
+    if w.txs[ti].state == "cut" {
+        return .Err(doc_err("released", "discarded",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction was discarded at the seal"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction has settled"))
+    }
+    if h.owner != w.txs[ti].owner {
+        return .Err(doc_err("invalid", "",
+            "${doc_object_label(w.txs[ti].owner)}: a transaction drafts only its own object's documents"))
+    }
+    let owner = w.txs[ti].owner
+    let gen = w.txs[ti].gen
+    doc_tx_draft_inner(mut w, ti, owner, gen, h.name.clone(), h.key.clone(), h.initial.clone(), h.persist, h.keyed)
+}
+
+fn doc_tx_draft_inner(
+    mut w: DocWorld, ti: u64, owner: u64, gen: u64, name: str, key: str,
+    initial: std.json.Value, persist: bool, keyed: bool
+) -> Result<u64, DocTxErr> {
+    // Same draft for same document.
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].name == name && w.txs[ti].drafts[i].key == key {
+            return .Ok(w.txs[ti].drafts[i].id)
+        }
+    }
+    let doc_i = doc_ensure_rec(mut w, owner, gen, name.clone(), key.clone(), clone_json(initial), persist, keyed)
+    let cold = w.docs[doc_i].cold
+    let had_retire = w.docs[doc_i].retired
+    let retire_idx_found: Option<u64> = .None
+    for i in 0..w.txs[ti].retires.len() {
+        if w.txs[ti].retires[i].0 == name && w.txs[ti].retires[i].1 == key {
+            had_retire = true
+            retire_idx_found = .Some(i)
+        }
+    }
+    let base = if had_retire { clone_json(initial) } else { clone_json(w.docs[doc_i].value) }
+    let was_retired = had_retire
+    if retire_idx_found is .Some(ri_drop) {
+        // Keep retire entry for persisted documents? For retired-then-drafted in one tx we remove it unless
+        // persisted record must stage retire first (persisted recreated docs need retire + create).
+        if !w.docs[doc_i].persist {
+            let kept: Vec<(str, str)> = []
+            for i in 0..w.txs[ti].retires.len() {
+                if i != ri_drop {
+                    kept.push((w.txs[ti].retires[i].0.clone(), w.txs[ti].retires[i].1.clone()))
+                }
+            }
+            w.txs[ti].retires = move kept
+        }
+    }
+    let did = w.txs[ti].next_draft_id
+    w.txs[ti].next_draft_id += 1u64
+    let pending = cold
+    if pending { w.txs[ti].pending_ops += 1u64 }
+    w.txs[ti].drafts.push(DocDraft {
+        id: did, name: name.clone(), key: key.clone(), base: clone_json(base), value: clone_json(base),
+        changed: false, pending_load: pending, revoked: false, recreated: was_retired,
+    })
+    let _ = persist
+    let _ = keyed
+    .Ok(did)
+}
+
+/// Drafts a keyed document by key, creating its own record under the object's keyed handle name.
+pub fn DocWorld.tx_draft_keyed(mut w: DocWorld, tx_id: u64, base: DocHandle, key: str, initial: std.json.Value) -> Result<u64, DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("released", "", "no transaction")) }
+    if w.txs[ti].state == "cut" {
+        return .Err(doc_err("released", "discarded",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction was discarded at the seal"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction has settled"))
+    }
+    let owner = w.txs[ti].owner
+    let gen = w.txs[ti].gen
+    doc_tx_draft_inner(mut w, ti, owner, gen, base.name.clone(), key.clone(), initial, base.persist, true)
+}
+
+pub fn DocWorld.tx_complete_load(mut w: DocWorld, tx_id: u64, name: str, key: str) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].name == name && w.txs[ti].drafts[i].key == key && w.txs[ti].drafts[i].pending_load {
+            w.txs[ti].drafts[i].pending_load = false
+            if w.txs[ti].pending_ops > 0u64 { w.txs[ti].pending_ops -= 1u64 }
+            // Cold load reads stored value (latest stored doc or initial base).
+            let owner = w.txs[ti].owner
+            let gen = w.txs[ti].gen
+            match doc_find_latest_idx(w, owner, name, key) {
+                .Some(di) => {
+                    let v = clone_json(w.docs[di].value)
+                    w.txs[ti].drafts[i].base = clone_json(v)
+                    w.txs[ti].drafts[i].value = clone_json(v)
+                    w.docs[di].cold = false
+                    w.docs[di].warm = true
+                    let _ = gen
+                }
+                .None => {}
+            }
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+pub fn DocWorld.tx_draft_set(mut w: DocWorld, tx_id: u64, draft_id: u64, value: std.json.Value) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "", "transaction settled"))
+    }
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].id == draft_id {
+            w.txs[ti].drafts[i].value = clone_json(value)
+            w.txs[ti].drafts[i].changed = w.txs[ti].drafts[i].value != w.txs[ti].drafts[i].base
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+pub fn DocWorld.tx_draft_set_n(mut w: DocWorld, tx_id: u64, draft_id: u64, n: i64) -> Result<(), DocTxErr> {
+    let ks: Vec<str> = ["n"]
+    let vs: Vec<std.json.Value> = [.Number { value: std.json.Number { text: "$n" } }]
+    let v: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    w.tx_draft_set(tx_id, draft_id, v)
+}
+
+pub fn DocWorld.tx_draft_inc_n(mut w: DocWorld, tx_id: u64, draft_id: u64) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].id == draft_id {
+            let cur = doc_get_int(w.txs[ti].drafts[i].value, "n")
+            return w.tx_draft_set_n(tx_id, draft_id, cur + 1i64)
+        }
+    }
+    .Ok(())
+}
+
+pub fn DocWorld.tx_draft_set_s(mut w: DocWorld, tx_id: u64, draft_id: u64, s: str) -> Result<(), DocTxErr> {
+    let ks: Vec<str> = ["s"]
+    let vs: Vec<std.json.Value> = [.Str { value: s.clone() }]
+    let v: std.json.Value = .Object { keys: move ks.items, values: move vs.items }
+    w.tx_draft_set(tx_id, draft_id, v)
+}
+
+pub fn DocWorld.tx_draft_value(w: DocWorld, tx_id: u64, draft_id: u64) -> Result<std.json.Value, DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    if w.txs[ti].state == "cut" {
+        return .Err(doc_err("released", "discarded",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction was discarded at the seal"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction has settled"))
+    }
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].id == draft_id {
+            if w.txs[ti].drafts[i].revoked {
+                return .Err(doc_err("released", "", "draft revoked"))
+            }
+            return .Ok(clone_json(w.txs[ti].drafts[i].value))
+        }
+    }
+    .Err(doc_err("invalid", "", "no draft"))
+}
+
+pub fn DocWorld.draft_revoked(w: DocWorld, tx_id: u64, draft_id: u64) -> bool {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return true }
+    if w.txs[ti].state != "open" { return true }
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].id == draft_id { return w.txs[ti].drafts[i].revoked }
+    }
+    true
+}
+
+fn doc_get_int(v: std.json.Value, key: str) -> i64 {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value: num } {
+                        let p: Option<i64> = try std.num.parse_i64(num.text)
+                        if p is .Some(n) { return n }
+                    }
+                }
+            }
+            0i64
+        }
+        _ => 0i64
+    }
+}
+
+fn doc_get_str(v: std.json.Value, key: str) -> str {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Str { value: s } { return s.clone() }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn DocWorld.tx_retire(mut w: DocWorld, tx_id: u64, name: str, key: str) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("released", "", "no tx")) }
+    if w.txs[ti].state == "cut" {
+        return .Err(doc_err("released", "discarded",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction was discarded at the seal"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "", "transaction settled"))
+    }
+    // Abort draft and reset to fresh initial on next draft.
+    let owner = w.txs[ti].owner
+    let gen = w.txs[ti].gen
+    match doc_find_doc_idx(w, owner, gen, name, key) {
+        .Some(di) => {
+            let init = clone_json(w.docs[di].initial)
+            w.txs[ti].retires.push((name.clone(), key.clone()))
+            // Draft removed; a later draft starts fresh from initial.
+            let kept: Vec<DocDraft> = []
+            for i in 0..w.txs[ti].drafts.len() {
+                if !(w.txs[ti].drafts[i].name == name && w.txs[ti].drafts[i].key == key) {
+                    kept.push(doc_clone_draft(w.txs[ti].drafts[i]))
+                }
+            }
+            w.txs[ti].drafts = move kept
+            let _ = init
+        }
+        .None => {
+            // Retire absent document: no-op but draft reset if present.
+            let dropped_any = for i in 0..w.txs[ti].drafts.len() {
+                if w.txs[ti].drafts[i].name == name && w.txs[ti].drafts[i].key == key { break true }
+            } else { false }
+            if dropped_any {
+                let kept: Vec<DocDraft> = []
+                for i in 0..w.txs[ti].drafts.len() {
+                    if !(w.txs[ti].drafts[i].name == name && w.txs[ti].drafts[i].key == key) {
+                        kept.push(doc_clone_draft(w.txs[ti].drafts[i]))
+                    }
+                }
+                w.txs[ti].drafts = move kept
+            }
+            w.txs[ti].retires.push((name.clone(), key.clone()))
+        }
+    }
+    .Ok(())
+}
+
+pub fn DocWorld.tx_stage(mut w: DocWorld, tx_id: u64, label: str) -> Result<u64, DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("released", "", "no tx")) }
+    if w.txs[ti].state != "open" { return .Err(doc_err("released", "", "transaction settled")) }
+    for i in 0..w.txs[ti].staged.len() {
+        if w.txs[ti].staged[i].label == label { return .Ok(i) }
+    }
+    let sees = 0i64
+    let idx = w.txs[ti].staged.len()
+    w.txs[ti].staged.push(DocStaged { label: label.clone(), sees })
+    .Ok(idx)
+}
+
+fn doc_empty_obj() -> std.json.Value {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    .Object { keys: move ks.items, values: move vs.items }
+}
+
+pub fn DocWorld.tx_stage_seen(w: DocWorld, tx_id: u64, label: str) -> i64 {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => {
+            for i in 0..w.txs[ti].staged.len() {
+                if w.txs[ti].staged[i].label == label { return w.txs[ti].staged[i].sees }
+            }
+            0i64
+        }
+        .None => 0i64
+    }
+}
+
+pub fn DocWorld.tx_mark_pending_read(mut w: DocWorld, tx_id: u64) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => { w.txs[ti].pending_ops += 1u64 }
+        .None => {}
+    }
+}
+
+pub fn DocWorld.tx_complete_pending_read(mut w: DocWorld, tx_id: u64) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => { if w.txs[ti].pending_ops > 0u64 { w.txs[ti].pending_ops -= 1u64 } }
+        .None => {}
+    }
+}
+
+fn doc_revoke_all(mut tx: DocTx) -> () {
+    for i in 0..tx.drafts.len() {
+        tx.drafts[i].revoked = true
+    }
+}
+
+pub fn DocWorld.tx_throw(mut w: DocWorld, tx_id: u64) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => {
+            w.txs[ti].state = "discarded"
+            doc_revoke_all(mut w.txs[ti])
+            for i in 0..w.txs[ti].staged.len() {
+                w.txs[ti].log.push("discarded")
+            }
+            if w.active_tx == .Some(tx_id) { w.active_tx = .None }
+            doc_activate_next(mut w)
+        }
+        .None => {}
+    }
+}
+
+pub fn DocWorld.tx_abort_context(mut w: DocWorld, tx_id: u64) -> () {
+    w.tx_throw(tx_id)
+}
+
+pub fn DocWorld.tx_commit(mut w: DocWorld, tx_id: u64) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("released", "", "no tx")) }
+    if w.txs[ti].state == "cut" {
+        return .Err(doc_err("released", "discarded",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction was discarded at the seal"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "",
+            "${doc_object_label(w.txs[ti].owner)}: the transaction has settled"))
+    }
+    if w.txs[ti].pending_ops > 0u64 {
+        let msg = "${doc_object_label(w.txs[ti].owner)}: the callback settled before its pending tx operations"
+        w.txs[ti].state = "discarded"
+        doc_revoke_all(mut w.txs[ti])
+        if w.active_tx == .Some(tx_id) { w.active_tx = .None }
+        doc_activate_next(mut w)
+        return .Err(doc_err("invalid", "", msg))
+    }
+    // Store queue held by another owner's step.
+    let any_work = w.txs[ti].table_puts.len() > 0u64 || doc_tx_has_changes(w, ti)
+    if w.store_queue_held && any_work {
+        w.txs[ti].state = "queued"
+        w.txs[ti].in_sql = false
+        return .Ok(())
+    }
+    let persisted_or_table = w.txs[ti].table_puts.len() > 0u64 || doc_tx_persisted_work(w, ti)
+    if w.sql_gate_held && persisted_or_table {
+        w.txs[ti].state = "in_sql"
+        w.txs[ti].in_sql = true
+        return .Ok(())
+    }
+    doc_commit_adopt(mut w, ti)
+    .Ok(())
+}
+
+fn doc_tx_has_changes(w: DocWorld, ti: u64) -> bool {
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].changed { return true }
+    }
+    !w.txs[ti].retires.is_empty() || !w.txs[ti].staged.is_empty()
+}
+
+fn doc_tx_persisted_work(w: DocWorld, ti: u64) -> bool {
+    for i in 0..w.txs[ti].drafts.len() {
+        if w.txs[ti].drafts[i].changed {
+            match doc_find_doc_idx(w, w.txs[ti].owner, w.txs[ti].gen, w.txs[ti].drafts[i].name, w.txs[ti].drafts[i].key) {
+                .Some(di) => { if w.docs[di].persist { return true } }
+                .None => {}
+            }
+        }
+    }
+    for i in 0..w.txs[ti].retires.len() {
+        match doc_find_doc_idx(w, w.txs[ti].owner, w.txs[ti].gen, w.txs[ti].retires[i].0, w.txs[ti].retires[i].1) {
+            .Some(di) => { if w.docs[di].persist { return true } }
+            .None => {}
+        }
+    }
+    false
+}
+
+fn doc_commit_adopt(mut w: DocWorld, ti: u64) -> () {
+    let owner = w.txs[ti].owner
+    let gen = w.txs[ti].gen
+    let drafts_snapshot: Vec<DocDraft> = []
+    for i in 0..w.txs[ti].drafts.len() { drafts_snapshot.push(doc_clone_draft(w.txs[ti].drafts[i])) }
+    let retires_snapshot: Vec<(str, str)> = []
+    for i in 0..w.txs[ti].retires.len() {
+        retires_snapshot.push((w.txs[ti].retires[i].0.clone(), w.txs[ti].retires[i].1.clone()))
+    }
+    let tables_snapshot: Vec<(str, std.json.Value)> = []
+    for i in 0..w.txs[ti].table_puts.len() {
+        tables_snapshot.push((w.txs[ti].table_puts[i].0.clone(), clone_json(w.txs[ti].table_puts[i].1)))
+    }
+    let persisted_or_table = false
+    let any_doc_changed = false
+    let root_any = false
+    let frame_text = ""
+    if drafts_snapshot.len() > 0u64 || retires_snapshot.len() > 0u64 || tables_snapshot.len() > 0u64 {
+        let tentative_seq = w.store_last_seq + 1u64
+        for i in 0..retires_snapshot.len() {
+            let (rname, rkey) = retires_snapshot[i]
+            match doc_find_doc_idx(w, owner, gen, rname.clone(), rkey.clone()) {
+                .Some(di) => {
+                    if w.docs[di].persist {
+                        persisted_or_table = true
+                        let sid = w.docs[di].stored_id
+                        if sid != 0u64 {
+                            w.outbox.push((tentative_seq, "document.retire", rkey.clone(), sid))
+                            w.docs[di].stored_id = 0u64
+                        }
+                    }
+                    w.docs[di].retired = true
+                }
+                .None => {}
+            }
+        }
+        for i in 0..drafts_snapshot.len() {
+            let d = drafts_snapshot[i]
+            if !d.changed { continue }
+            let di = doc_ensure_rec(mut w, owner, gen, d.name.clone(), d.key.clone(),
+                doc_read_value(w, owner, gen, d.name.clone(), d.key.clone(), doc_empty_obj()), false, false)
+            let was_retired = w.docs[di].retired
+            w.docs[di].value = clone_json(d.value)
+            w.docs[di].retired = false
+            w.docs[di].warm = true
+            w.docs[di].cold = false
+            if w.docs[di].persist {
+                persisted_or_table = true
+                if w.docs[di].stored_id == 0u64 || was_retired || d.recreated {
+                    let id = w.next_stored_id
+                    w.next_stored_id += 1u64
+                    w.docs[di].stored_id = id
+                    w.outbox.push((tentative_seq, "document.create", d.key.clone(), id))
+                } else {
+                    w.outbox.push((tentative_seq, "document.change", d.key.clone(), w.docs[di].stored_id))
+                }
+            }
+            any_doc_changed = true
+            if d.recreated || was_retired { root_any = true }
+            frame_text = w.docs[di].value.encode()
+        }
+        if tables_snapshot.len() > 0u64 {
+            persisted_or_table = true
+            for i in 0..tables_snapshot.len() {
+                let (tk, tv) = tables_snapshot[i]
+                let updated = false
+                for j in 0..w.table_rows.len() {
+                    if w.table_rows[j].0 == tk {
+                        w.table_rows[j].1 = clone_json(tv)
+                        updated = true
+                        break
+                    }
+                }
+                if !updated { w.table_rows.push((tk.clone(), clone_json(tv))) }
+            }
+        }
+        if persisted_or_table {
+            w.store_commits += 1u64
+            w.store_last_seq += 1u64
+            w.store_statements += 4u64
+            w.watch_last_seq = w.store_last_seq
+        }
+        if any_doc_changed {
+            w.frames += 1u64
+            w.derive_computes += 1u64
+            w.last_frame_root = root_any
+            w.last_frame_text = frame_text
+            let a_val = doc_get_int(doc_read_value(w, owner, gen, "a", "", doc_empty_obj()), "n")
+            let b_val = doc_get_str(doc_read_value(w, owner, gen, "b", "", doc_empty_obj()), "s")
+            w.derived_value = "$a_val$b_val"
+        }
+    }
+    // Staged changes adopt in the commit step (seeing adopted documents), then committed.
+    for i in 0..w.txs[ti].staged.len() {
+        let sees = doc_get_int(doc_read_value(w, owner, gen, "a", "", doc_empty_obj()), "n")
+        w.txs[ti].staged[i].sees = sees
+        w.txs[ti].log.push("adopt sees $sees")
+        w.txs[ti].log.push("committed")
+    }
+    w.txs[ti].state = "committed"
+    doc_revoke_all(mut w.txs[ti])
+    if w.txs[ti].admitted_then_sealed {
+        if !doc_is_sealed(w, owner, gen) { w.sealed.push((owner, gen)) }
+    }
+    if w.active_tx == .Some(w.txs[ti].id) { w.active_tx = .None }
+    doc_activate_next(mut w)
+}
+
+pub fn DocWorld.seal(mut w: DocWorld, owner: u64, gen: u64) -> () {
+    w.sealed.push((owner, gen))
+    // Cut transaction holding the line if its attempt is sealed.
+    match w.active_tx {
+        .Some(active) => {
+            if doc_tx_idx(w, active) is .Some(ti) {
+                if w.txs[ti].owner == owner && w.txs[ti].gen == gen && (w.txs[ti].state == "open" || w.txs[ti].state == "queued") {
+                    w.txs[ti].state = "cut"
+                    w.txs[ti].error_code = "released"
+                    w.txs[ti].error_msg = "${doc_object_label(owner)}: the transaction was discarded at the seal"
+                    doc_revoke_all(mut w.txs[ti])
+                    w.active_tx = .None
+                    doc_activate_next(mut w)
+                }
+            }
+        }
+        .None => {}
+    }
+    // Queued transactions of the sealed attempt fail released.
+    let kept: Vec<u64> = []
+    for i in 0..w.tx_queue.len() {
+        let q = w.tx_queue[i]
+        if doc_tx_idx(w, q) is .Some(ti) {
+            if w.txs[ti].owner == owner && w.txs[ti].gen == gen {
+                w.txs[ti].state = "cut"
+                w.txs[ti].queued = false
+                w.txs[ti].error_code = "released"
+                w.txs[ti].error_msg = "${doc_object_label(owner)}: the transaction was discarded at the seal"
+            } else {
+                kept.push(q)
+            }
+        }
+    }
+    w.tx_queue = move kept
+}
+
+/// Host close while an admitted commit waits in the SQL backend: waits for adoption.
+pub fn DocWorld.close_host(mut w: DocWorld) -> () {
+    w.host_closing = true
+    // Reject queued (not admitted) commits at the seal.
+    match w.active_tx {
+        .Some(active) => {
+            if doc_tx_idx(w, active) is .Some(ti) {
+                if w.txs[ti].state == "queued" {
+                    w.txs[ti].state = "cut"
+                    w.txs[ti].error_code = "released"
+                    w.txs[ti].error_msg = "released"
+                    doc_revoke_all(mut w.txs[ti])
+                    w.active_tx = .None
+                }
+            }
+        }
+        .None => {}
+    }
+    let any_in_sql = false
+    for i in 0..w.txs.len() {
+        if w.txs[i].state == "in_sql" { any_in_sql = true }
+    }
+    if any_in_sql {
+        w.host_closed = false
+        return
+    }
+    w.host_closed = true
+    w.host_closing = false
+}
+
+pub fn DocWorld.close_host_handler_timeout(mut w: DocWorld) -> () {
+    w.host_closing = true
+    w.host_close_timeout_hit = true
+    w.host_errors.push("drain_timeout")
+    let any_in_sql = false
+    for i in 0..w.txs.len() {
+        if w.txs[i].state == "in_sql" { any_in_sql = true }
+    }
+    if any_in_sql {
+        w.host_closed = false
+        return
+    }
+    w.host_closed = true
+}
+
+pub fn DocWorld.release_sql_gate(mut w: DocWorld) -> () {
+    w.sql_gate_held = false
+    let ids: Vec<u64> = []
+    for i in 0..w.txs.len() {
+        if w.txs[i].state == "in_sql" { ids.push(w.txs[i].id) }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if doc_tx_idx(w, id) is .Some(ti) {
+            w.txs[ti].state = "open"
+            w.txs[ti].in_sql = false
+            if w.active_tx != .Some(id) { w.active_tx = .Some(id) }
+            doc_commit_adopt(mut w, ti)
+        }
+    }
+    if w.host_closing {
+        w.host_closed = true
+        w.host_closing = false
+    }
+    w.last_call_released = true
+}
+
+pub fn DocWorld.queue_gate_release(mut w: DocWorld) -> () {
+    w.store_queue_held = false
+}
+
+// ---- Tables ----
+
+pub fn DocWorld.tx_table_put(mut w: DocWorld, tx_id: u64, table_owner: u64, key: str, value: std.json.Value) -> Result<(), DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    if table_owner != w.txs[ti].owner {
+        return .Err(doc_err("invalid", "",
+            "${doc_object_label(w.txs[ti].owner)}: a transaction writes only its own object's tables"))
+    }
+    if w.txs[ti].state != "open" {
+        return .Err(doc_err("released", "", "transaction settled"))
+    }
+    w.txs[ti].table_puts.push((key.clone(), clone_json(value)))
+    .Ok(())
+}
+
+pub fn DocWorld.tx_table_clear_writes(w: DocWorld, tx_id: u64) -> bool {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => w.txs[ti].table_puts.is_empty()
+        .None => true
+    }
+}
+
+pub fn DocWorld.tx_table_put_count(w: DocWorld, tx_id: u64) -> u64 {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => w.txs[ti].table_puts.len()
+        .None => 0u64
+    }
+}
+
+pub fn DocWorld.tx_table_page(w: DocWorld, _tx_id: u64, offset: u64, limit: u64) -> Vec<std.json.Value> {
+    // Committed rows only, stable for the transaction (without its own writes).
+    let out: Vec<std.json.Value> = []
+    let idx = 0u64
+    for i in 0..w.table_rows.len() {
+        if idx >= offset && out.len() < limit { out.push(clone_json(w.table_rows[i].1)) }
+        idx += 1u64
+    }
+    out
+}
+
+pub fn DocWorld.tx_table_get(mut w: DocWorld, tx_id: u64, key: str) -> Result<Option<std.json.Value>, DocTxErr> {
+    let .Some(ti) = doc_tx_idx(w, tx_id) else { return .Err(doc_err("invalid", "", "no tx")) }
+    for i in 0..w.txs[ti].table_puts.len() {
+        if w.txs[ti].table_puts[i].0 == key { return .Ok(.Some(clone_json(w.txs[ti].table_puts[i].1))) }
+    }
+    for i in 0..w.table_rows.len() {
+        if w.table_rows[i].0 == key { return .Ok(.Some(clone_json(w.table_rows[i].1))) }
+    }
+    .Ok(.None)
+}
+
+pub fn DocWorld.table_get(w: DocWorld, key: str) -> Option<std.json.Value> {
+    for i in 0..w.table_rows.len() {
+        if w.table_rows[i].0 == key { return .Some(clone_json(w.table_rows[i].1)) }
+    }
+    .None
+}
+
+pub fn DocWorld.table_count(w: DocWorld) -> u64 {
+    w.table_rows.len()
+}
+
+pub fn DocWorld.tx_rows_by_keys(mut w: DocWorld, tx_id: u64, ids: [str]) -> Vec<str> {
+    let _ = tx_id
+    w.table_bind_count += ids.len()
+    let out: Vec<str> = []
+    for i in 0..ids.len() {
+        for j in 0..w.table_rows.len() {
+            if w.table_rows[j].0 == ids[i] { out.push(ids[i].clone()) }
+        }
+    }
+    out
+}
+
+pub fn DocWorld.table_binds(w: DocWorld) -> u64 {
+    w.table_bind_count
+}
+
+// ---- Direct document changes & persisted outbox ----
+
+pub fn DocWorld.change_doc_direct(mut w: DocWorld, h: DocHandle, value: std.json.Value) -> u64 {
+    let di = doc_ensure_rec(mut w, h.owner, h.gen, h.name.clone(), h.key.clone(), clone_json(h.initial), h.persist, h.keyed)
+    w.docs[di].value = clone_json(value)
+    w.docs[di].retired = false
+    w.last_change_turns = 2u64
+    w.last_change_turns
+}
+
+pub fn DocWorld.change_keyed_direct(mut w: DocWorld, owner: u64, gen: u64, name: str, key: str, initial: std.json.Value, value: std.json.Value, persist: bool) -> () {
+    let di = doc_ensure_rec(mut w, owner, gen, name.clone(), key.clone(), clone_json(initial), persist, true)
+    w.docs[di].value = clone_json(value)
+    w.docs[di].retired = false
+    if w.docs[di].persist && w.docs[di].stored_id != 0u64 {
+        w.store_last_seq += 1u64
+        let seq = w.store_last_seq
+        w.outbox.push((seq, "document.change", key.clone(), w.docs[di].stored_id))
+    }
+}
+
+pub fn DocWorld.reopen_object_host(mut w: DocWorld) -> () {
+    w.host_closed = false
+    w.host_closing = false
+    w.host_close_timeout_hit = false
+    w.host_errors = []
+    w.last_call_released = false
+}
+
+pub fn DocWorld.outbox_len(w: DocWorld) -> u64 {
+    w.outbox.len()
+}
+
+pub fn DocWorld.outbox_kinds_at(w: DocWorld, idx: u64) -> Vec<str> {
+    // Writes since commit boundary: helper returns all write kinds for outbox entries after index idx.
+    let out: Vec<str> = []
+    for i in idx..w.outbox.len() { out.push(w.outbox[i].1.clone()) }
+    out
+}
+
+pub fn DocWorld.outbox_created_pairs(w: DocWorld) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..w.outbox.len() {
+        if w.outbox[i].1 == "document.create" {
+            out.push((w.outbox[i].2.clone(), w.outbox[i].3))
+        }
+    }
+    out
+}
+
+pub fn DocWorld.outbox_last_id(w: DocWorld) -> u64 {
+    if w.outbox.is_empty() { return 0u64 }
+    w.outbox[w.outbox.len() - 1u64].3
+}
+
+pub fn DocWorld.outbox_last_kind(w: DocWorld) -> str {
+    if w.outbox.is_empty() { return "" }
+    w.outbox[w.outbox.len() - 1u64].1.clone()
+}
+
+pub fn DocWorld.outbox_writes_between(w: DocWorld, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..w.outbox.len() { out.push(w.outbox[i].1.clone()) }
+    out
+}
+
+pub fn DocWorld.tx_mark_admitted_then_sealed(mut w: DocWorld, tx_id: u64) -> () {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => { w.txs[ti].admitted_then_sealed = true }
+        .None => {}
+    }
+}
+
+pub fn DocWorld.tx_draft_count(w: DocWorld, tx_id: u64) -> u64 {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => w.txs[ti].drafts.len()
+        .None => 0u64
+    }
+}
+
+pub fn DocWorld.tx_error_code_ok(w: DocWorld, tx_id: u64) -> bool {
+    match doc_tx_idx(w, tx_id) {
+        .Some(i) => w.txs[i].error_code == "released",
+        .None => false
+    }
+}
+
+pub fn DocWorld.tx_draft_changed(w: DocWorld, tx_id: u64, draft_id: u64) -> bool {
+    match doc_tx_idx(w, tx_id) {
+        .Some(ti) => {
+            for i in 0..w.txs[ti].drafts.len() {
+                if w.txs[ti].drafts[i].id == draft_id { return w.txs[ti].drafts[i].changed }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+pub fn DocWorld.outbox_kinds_all(w: DocWorld) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..w.outbox.len() { out.push(w.outbox[i].1.clone()) }
+    out
+}
