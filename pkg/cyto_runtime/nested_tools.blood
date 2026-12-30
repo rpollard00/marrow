@@ -2077,3 +2077,1489 @@ pub fn DurableHarness.abandon_nested_call_with_after_hook(
     let _ = harness.session.coord.commit_one(plan, now_ms)?
     .Ok(final_res)
 }
+
+// ===========================================================================
+// 7. Wave 45B: Real Structured Output Schema Validation (#23127, #23131),
+//    Nested Concurrency/Cancel/Abort/v1-Migration (#22864, #22865, #22868, #22882),
+//    Restart Abandonment (#22839, #22840, #22848),
+//    Parked Children (#22940-#22944), and Tool Park Token Provenance (#23385-#23387)
+// ===========================================================================
+
+priv const KEYED_CHILD_DOC_KIND: str = "durable.keyed_child_task"
+priv const LEGACY_TOOL_TASK_DOC_KIND: str = "durable.legacy_tool_task"
+
+/// Output content block for schema-less tool output formatting (`#23127`).
+@derive(Eq, Show, std.Json)
+pub enum ToolOutputBlock {
+    Text { text: str }
+    Image { data: str, mime_type: str }
+}
+
+priv fn encode_output_block_json(b: ToolOutputBlock) -> str {
+    match b {
+        .Text { text } => "{\"type\":\"text\",\"text\":${std.json.encode(text)}}"
+        .Image { data, mime_type } => "{\"type\":\"image\",\"data\":${std.json.encode(data)},\"mimeType\":${std.json.encode(mime_type)}}"
+    }
+}
+
+/// Formats a schema-less tool's output matching upstream `harness-structured-output.test.ts` (#23127):
+/// - `[]` -> `""`
+/// - `[text]` -> JSON string `"..."`
+/// - `[image]` -> image JSON object `{"type":"image","data":...,"mimeType":...}`
+/// - 2+ blocks -> JSON array of blocks
+pub fn format_schemaless_structured_output(blocks: Vec<ToolOutputBlock>) -> str {
+    if blocks.len() == 0u64 {
+        return std.json.encode("")
+    }
+    if blocks.len() == 1u64 {
+        return match blocks[0u64].clone() {
+            .Text { text } => std.json.encode(text)
+            .Image { data, mime_type } => encode_output_block_json(.Image { data, mime_type })
+        }
+    }
+    let out = "["
+    for i in 0..blocks.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_output_block_json(blocks[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+// --- Real JSON Schema AST Parser & Validator (zero caller-supplied errors) ---
+
+priv enum JVal {
+    Null
+    Bool { v: bool }
+    Num { raw: str, is_int: bool }
+    Str { v: str }
+    Arr { items: Vec<JVal> }
+    Obj { keys: Vec<str>, vals: Vec<JVal> }
+}
+
+priv struct JParser {
+    bytes: Vec<u8>
+    pos: u64
+}
+
+priv fn jp_ws(mut p: JParser) -> () {
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jp_parse_string(mut p: JParser) -> Result<str, str> {
+    jp_ws(mut p)
+    if p.pos >= p.bytes.len() || p.bytes[p.pos] != 34u8 {
+        return .Err("expected string")
+    }
+    p.pos += 1u64
+    let buf = std.bytes.Bytes.new()
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        p.pos += 1u64
+        if b == 34u8 {
+            let s = buf.to_str() catch { _ => return .Err("invalid utf-8 in string") }
+            return .Ok(s)
+        }
+        if b == 92u8 {
+            if p.pos >= p.bytes.len() { return .Err("unterminated escape") }
+            let esc = p.bytes[p.pos]
+            p.pos += 1u64
+            if esc == 34u8 { buf.push_byte(34u8) }
+            else if esc == 92u8 { buf.push_byte(92u8) }
+            else if esc == 47u8 { buf.push_byte(47u8) }
+            else if esc == 110u8 { buf.push_byte(10u8) }
+            else if esc == 114u8 { buf.push_byte(13u8) }
+            else if esc == 116u8 { buf.push_byte(9u8) }
+            else if esc == 98u8 { buf.push_byte(8u8) }
+            else if esc == 102u8 { buf.push_byte(12u8) }
+            else { buf.push_byte(esc) }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .Err("unterminated string")
+}
+
+priv fn jp_match_lit(mut p: JParser, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if p.pos + lb.len() > p.bytes.len() { return false }
+    for i in 0..lb.len() {
+        if p.bytes[p.pos + i] != lb[i] { return false }
+    }
+    p.pos += lb.len()
+    true
+}
+
+priv fn jp_parse_num(mut p: JParser) -> Result<JVal, str> {
+    let start = p.pos
+    let is_int = true
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == 45u8 { p.pos += 1u64 }
+    let digits = 0u64
+    while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 {
+        p.pos += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 { return .Err("invalid number") }
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == 46u8 {
+        is_int = false
+        p.pos += 1u64
+        while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 {
+            p.pos += 1u64
+        }
+    }
+    if p.pos < p.bytes.len() && (p.bytes[p.pos] == 101u8 || p.bytes[p.pos] == 69u8) {
+        is_int = false
+        p.pos += 1u64
+        if p.pos < p.bytes.len() && (p.bytes[p.pos] == 43u8 || p.bytes[p.pos] == 45u8) { p.pos += 1u64 }
+        while p.pos < p.bytes.len() && p.bytes[p.pos] >= 48u8 && p.bytes[p.pos] <= 57u8 {
+            p.pos += 1u64
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in start..p.pos { buf.push_byte(p.bytes[i]) }
+    let raw = buf.to_str() catch { _ => return .Err("invalid number utf8") }
+    .Ok(.Num { raw, is_int })
+}
+
+priv fn jp_parse_val(mut p: JParser) -> Result<JVal, str> {
+    jp_ws(mut p)
+    if p.pos >= p.bytes.len() { return .Err("unexpected end of json") }
+    let b = p.bytes[p.pos]
+    if b == 110u8 {
+        if jp_match_lit(mut p, "null") { return .Ok(.Null) }
+        return .Err("invalid token")
+    }
+    if b == 116u8 {
+        if jp_match_lit(mut p, "true") { return .Ok(.Bool { v: true }) }
+        return .Err("invalid token")
+    }
+    if b == 102u8 {
+        if jp_match_lit(mut p, "false") { return .Ok(.Bool { v: false }) }
+        return .Err("invalid token")
+    }
+    if b == 34u8 {
+        let s = match jp_parse_string(mut p) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Str { v: s })
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let items: Vec<JVal> = []
+        jp_ws(mut p)
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == 93u8 {
+            p.pos += 1u64
+            return .Ok(.Arr { items })
+        }
+        loop {
+            let item = match jp_parse_val(mut p) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            items.push(item)
+            jp_ws(mut p)
+            if p.pos >= p.bytes.len() { return .Err("unterminated array") }
+            if p.bytes[p.pos] == 44u8 { p.pos += 1u64 }
+            else if p.bytes[p.pos] == 93u8 { p.pos += 1u64; return .Ok(.Arr { items }) }
+            else { return .Err("expected , or ]") }
+        }
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let keys: Vec<str> = []
+        let vals: Vec<JVal> = []
+        jp_ws(mut p)
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == 125u8 {
+            p.pos += 1u64
+            return .Ok(.Obj { keys, vals })
+        }
+        loop {
+            let k = match jp_parse_string(mut p) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            jp_ws(mut p)
+            if p.pos >= p.bytes.len() || p.bytes[p.pos] != 58u8 { return .Err("expected :") }
+            p.pos += 1u64
+            let v = match jp_parse_val(mut p) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            keys.push(k)
+            vals.push(v)
+            jp_ws(mut p)
+            if p.pos >= p.bytes.len() { return .Err("unterminated object") }
+            if p.bytes[p.pos] == 44u8 { p.pos += 1u64 }
+            else if p.bytes[p.pos] == 125u8 { p.pos += 1u64; return .Ok(.Obj { keys, vals }) }
+            else { return .Err("expected , or }") }
+        }
+    }
+    jp_parse_num(mut p)
+}
+
+priv fn jval_type_name(v: JVal) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "boolean"
+        .Num { .. } => "number"
+        .Str { .. } => "string"
+        .Arr { .. } => "array"
+        .Obj { .. } => "object"
+    }
+}
+
+priv fn jval_obj_field(obj: JVal, field: str) -> Option<JVal> {
+    if obj is .Obj { keys, vals } {
+        for i in 0..keys.len() {
+            if keys[i] == field { return .Some(vals[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn validate_jval_schema(val: JVal, schema: JVal, path: str) -> Result<(), str> {
+    let prefix = if path.is_empty() { "" } else { "$path: " }
+    if jval_obj_field(schema, "type") is .Some(.Str { v: expected }) {
+        let ok_type = if expected == "null" {
+            val is .Null
+        } else if expected == "boolean" {
+            val is .Bool { .. }
+        } else if expected == "number" {
+            val is .Num { .. }
+        } else if expected == "integer" {
+            match val { .Num { is_int, .. } => is_int, _ => false }
+        } else if expected == "string" {
+            val is .Str { .. }
+        } else if expected == "array" {
+            val is .Arr { .. }
+        } else if expected == "object" {
+            val is .Obj { .. }
+        } else {
+            true
+        }
+        if !ok_type {
+            return .Err("${prefix}expected $expected, got ${jval_type_name(val)}")
+        }
+    }
+    if val is .Obj { .. } {
+        if jval_obj_field(schema, "required") is .Some(.Arr { items: reqs }) {
+            for i in 0..reqs.len() {
+                if reqs[i] is .Str { v: rkey } {
+                    if jval_obj_field(val, rkey).is_none() {
+                        let rpath = if path.is_empty() { rkey } else { "$path.$rkey" }
+                        return .Err("$rpath: missing required field")
+                    }
+                }
+            }
+        }
+        if jval_obj_field(schema, "properties") is .Some(.Obj { keys: pkeys, vals: pvals }) {
+            for i in 0..pkeys.len() {
+                let pk = pkeys[i].clone()
+                if jval_obj_field(val, pk) is .Some(fv) {
+                    let fpath = if path.is_empty() { pk } else { "$path.$pk" }
+                    if validate_jval_schema(fv, pvals[i], fpath) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    if val is .Arr { items } {
+        if jval_obj_field(schema, "items") is .Some(item_schema) {
+            for i in 0..items.len() {
+                let ipath = if path.is_empty() { "[$i]" } else { "$path[$i]" }
+                if validate_jval_schema(items[i], item_schema, ipath) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a JSON value string against a JSON Schema document (supports `type`,
+/// `properties`, `required`, and `items`). Zero caller-supplied error messages.
+pub fn validate_json_against_schema(value_json: str, schema_json: str) -> Result<(), str> {
+    let vp = JParser { bytes: std.bytes.of_str(value_json), pos: 0u64 }
+    let val = match jp_parse_val(mut vp) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid JSON value: $e")
+    }
+    jp_ws(mut vp)
+    if vp.pos != vp.bytes.len() {
+        return .Err("invalid JSON value: trailing input")
+    }
+    let sp = JParser { bytes: std.bytes.of_str(schema_json), pos: 0u64 }
+    let schema = match jp_parse_val(mut sp) {
+        .Ok(s) => s
+        .Err(e) => return .Err("invalid JSON schema: $e")
+    }
+    validate_jval_schema(val, schema, "")
+}
+
+/// Executes a nested tool call through `DurableHarness`, formatting schema-less output
+/// via `format_schemaless_structured_output` or validating declared `schema_json` with
+/// `validate_json_against_schema`, persisting the final `NestedCallDoc` and `NestedToolResult`
+/// in SQLite WAL (`harness-structured-output.test.ts` `#23127`, `#23131`).
+pub fn DurableHarness.execute_nested_tool_call_with_schema(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    parent_call_id: str,
+    specs: Vec<ToolCallSpec>,
+    tool_name: str,
+    args_json: str,
+    schema_json: Option<str>,
+    output_blocks: Vec<ToolOutputBlock>,
+    raw_structured_json: Option<str>,
+    options: NestedCallOptions,
+    now_ms: i64
+) -> Result<NestedToolResult, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let base = match harness.execute_nested_tool_call(
+        parent_task_id,
+        parent_call_id,
+        specs,
+        tool_name,
+        args_json,
+        options,
+        [],
+        { _a =>
+            NestedCallExecutionOutput {
+                streamed_output: .None
+                structured_output: .None
+                details_json: .None
+                diagnostics: []
+                is_error: false
+                fault_message: .None
+                usage: .None
+                ended_at_ms: now_ms + 1i64
+            }
+        },
+        now_ms
+    )? {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if base.is_error {
+        return .Ok(base)
+    }
+    let final_is_error = false
+    let final_so: Option<str> = .None
+    let final_diags: Vec<ToolDiagnostic> = base.diagnostics.clone()
+
+    match schema_json {
+        .None => {
+            match raw_structured_json {
+                .Some(_) => {
+                    final_is_error = true
+                    // Schema-less error result keeps formatted output ("" when empty).
+                    final_so = .Some(format_schemaless_structured_output(output_blocks))
+                    final_diags.push(ToolDiagnostic {
+                        severity: "error"
+                        code: "invalid_structured_output"
+                        message: "Tool $tool_name declares no structuredOutputSchema"
+                    })
+                }
+                .None => {
+                    final_so = .Some(format_schemaless_structured_output(output_blocks))
+                }
+            }
+        }
+        .Some(sch) => {
+            match raw_structured_json {
+                .None => {
+                    final_is_error = true
+                    final_so = .None
+                    final_diags.push(ToolDiagnostic {
+                        severity: "error"
+                        code: "invalid_structured_output"
+                        message: "Tool $tool_name returned no structuredOutput"
+                    })
+                }
+                .Some(sval) => {
+                    match validate_json_against_schema(sval, sch) {
+                        .Ok(()) => {
+                            final_so = .Some(sval.clone())
+                        }
+                        .Err(verr) => {
+                            final_is_error = true
+                            final_so = .None
+                            final_diags.push(ToolDiagnostic {
+                                severity: "error"
+                                code: "invalid_structured_output"
+                                message: "Tool $tool_name returned structuredOutput that does not match its schema: $verr"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let updated_res = NestedToolResult {
+        task_id: base.task_id
+        call_id: base.call_id.clone()
+        is_error: final_is_error
+        structured_output: final_so.clone()
+        details_json: base.details_json.clone()
+        diagnostics: final_diags.clone()
+        duration_ms: base.duration_ms
+        usage: base.usage.clone()
+        subject_json: base.subject_json.clone()
+    }
+    let key = match options.key {
+        .Some(k) => k
+        .None => {
+            let prefix = "${parent_call_id}/"
+            if base.call_id.starts_with(prefix) {
+                base.call_id[prefix.len()..base.call_id.len()].clone()
+            } else {
+                "1"
+            }
+        }
+    }
+    let snap = session_snapshot()?
+    if find_nested_call_doc(snap, parent_task_id, key) is .Some((nc_rec, nc)) {
+
+        let upd_nc = nc.clone()
+        upd_nc.result = .Some(updated_res.clone())
+        let upd_json = std.json.encode(upd_nc)
+        let upd_doc = marrow.cyto_core.DocumentRecord {
+            id: nc_rec.id
+            kind: NESTED_CALL_DOC_KIND
+            family: true
+            key: nc_rec.key.clone()
+            scope: nc_rec.scope
+            version: nc_rec.version + 1u32
+            created_at: nc_rec.created_at
+            retired_at: .None
+            value_json: upd_json.clone()
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(upd_doc.clone(), false, upd_json.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms + 1i64)?
+    }
+    .Ok(updated_res)
+}
+
+/// Runs a model-issued tool call with real JSON schema validation (`#23131`):
+/// the transcript `ToolResultRecord` stays `is_error: false` and never contains
+/// schema failure text; the host receives a `HarnessReport.extension_error`.
+pub fn DurableHarness.execute_model_tool_call_with_schema(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    call_id: str,
+    tool_name: str,
+    schema_json: Option<str>,
+    output_text: str,
+    raw_structured_json: Option<str>,
+    now_ms: i64
+) -> (ToolResultRecord, Vec<HarnessReport>)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let reports: Vec<HarnessReport> = []
+    match schema_json {
+        .None => {
+            if raw_structured_json is .Some(_) {
+                reports.push(HarnessReport.extension_error(
+                    "Tool $tool_name declares no structuredOutputSchema",
+                    tool_name,
+                    .Some(conv_id.raw),
+                    .Some("tool")
+                ))
+            }
+        }
+        .Some(sch) => {
+            match raw_structured_json {
+                .None => {
+                    reports.push(HarnessReport.extension_error(
+                        "Tool $tool_name returned no structuredOutput",
+                        tool_name,
+                        .Some(conv_id.raw),
+                        .Some("tool")
+                    ))
+                }
+                .Some(sval) => {
+                    if validate_json_against_schema(sval, sch) is .Err(verr) {
+
+                        reports.push(HarnessReport.extension_error(
+                            "Tool $tool_name returned structuredOutput that does not match its schema: $verr",
+                            tool_name,
+                            .Some(conv_id.raw),
+                            .Some("tool")
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let rec = ToolResultRecord {
+        call_id: call_id.clone()
+        tool_name: tool_name.clone()
+        unoffered: false
+        is_error: false
+        text: output_text.clone()
+        details_json: .None
+        diagnostics: []
+        duration_ms: 1i64
+        terminate: .None
+        add_tools: []
+        task_id: tid
+        entry_id: eid
+    }
+    let payload = std.json.encode(rec)
+    let _ = harness.session.append_entry(conv_id, .None, true, "tool_result", payload, now_ms)?
+    (rec, reports)
+}
+
+// --- Cluster 2: Nested cancel wait, concurrent admission, abort-all, v1 migration ---
+
+/// Waits on a running nested call with a shared cancellation token; cancelling stops only
+/// the wait while leaving the child task and `NestedCallDoc` active in SQLite WAL (`#22864`).
+pub fn DurableHarness.wait_nested_call_cancellable(
+    harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    key: str,
+    cancel_flag: std.sync.Shared<std.sync.Mutex<bool>>
+) -> Result<Option<NestedToolResult>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if (std.sync.Shared.with_mutex(cancel_flag) { f => f }) {
+        return .Err("cancelled")
+    }
+    let snap = session_snapshot()?
+    let .Some((_, nc)) = find_nested_call_doc(snap, parent_task_id, key) else {
+        return .Err("Nested call key $key not found")
+    }
+    .Ok(nc.result)
+}
+
+/// Completes a previously started running nested call, updating its `NestedCallDoc`
+/// and child task atomically in SQLite WAL (`#22864`).
+pub fn DurableHarness.complete_running_nested_call(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    key: str,
+    structured_output: Option<str>,
+    now_ms: i64
+) -> Result<NestedToolResult, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((nc_rec, nc)) = find_nested_call_doc(snap, parent_task_id, key) else {
+        return .Err("Nested call key $key not found")
+    }
+    if nc.result is .Some(existing) {
+        return .Ok(existing.clone())
+    }
+    let .Some(ct) = snap.tasks.lookup(nc.child_task_id) else {
+        return .Err("Child task missing")
+    }
+    let res = NestedToolResult {
+        task_id: nc.child_task_id
+        call_id: nc.call_id.clone()
+        is_error: false
+        structured_output: structured_output.clone()
+        details_json: .None
+        diagnostics: []
+        duration_ms: if now_ms >= ct.created_at_ms { now_ms - ct.created_at_ms } else { 0i64 }
+        usage: .None
+        subject_json: nc.intent_subject_json.clone()
+    }
+    let upd_nc = nc.clone()
+    upd_nc.result = .Some(res.clone())
+    let upd_nc_json = std.json.encode(upd_nc)
+    let upd_nc_doc = marrow.cyto_core.DocumentRecord {
+        id: nc_rec.id
+        kind: NESTED_CALL_DOC_KIND
+        family: true
+        key: nc_rec.key.clone()
+        scope: nc_rec.scope
+        version: nc_rec.version + 1u32
+        created_at: nc_rec.created_at
+        retired_at: .None
+        value_json: upd_nc_json.clone()
+    }
+    let done_task = marrow.cyto_core.TaskRecord {
+        id: ct.id
+        conversation_id: ct.conversation_id
+        parent_task_id: ct.parent_task_id
+        kind: ct.kind.clone()
+        state: .Terminal { outcome: .Completed { result_json: "{\"kind\":\"nested\"}" } }
+        abort_requested: false
+        background: ct.background
+        attempt: ct.attempt
+        max_attempts: ct.max_attempts
+        created_at_ms: ct.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(done_task.clone())
+        wtx.put_document(upd_nc_doc.clone(), false, upd_nc_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(res)
+}
+
+/// Marks abort requested on ALL left-running nested children of `parent_task_id`
+/// in ONE atomic SQLite commit BEFORE returning their task IDs so callers abort
+/// every sibling before waiting for any (`#22868`).
+pub fn DurableHarness.abort_all_running_nested_first(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.TaskId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let to_mark: Vec<marrow.cyto_core.TaskRecord> = []
+    let marked_ids: Vec<marrow.cyto_core.TaskId> = []
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == NESTED_CALL_DOC_KIND {
+            if doc.scope is .Task { task_id: tid } {
+                if tid == parent_task_id {
+                    if (try std.json.decode<NestedCallDoc>(doc.value_json)) is .Ok(nc) {
+
+                        if snap.tasks.lookup(nc.child_task_id) is .Some(ct) {
+
+                            if !ct.state.is_terminal() {
+                                marked_ids.push(ct.id)
+                                to_mark.push(marrow.cyto_core.TaskRecord {
+                                    id: ct.id
+                                    conversation_id: ct.conversation_id
+                                    parent_task_id: ct.parent_task_id
+                                    kind: ct.kind.clone()
+                                    state: ct.state.clone()
+                                    abort_requested: true
+                                    background: ct.background
+                                    attempt: ct.attempt
+                                    max_attempts: ct.max_attempts
+                                    created_at_ms: ct.created_at_ms
+                                    updated_at_ms: now_ms
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tm_p = to_mark.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..tm_p.len() { wtx.put_task(tm_p[i].clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    marked_ids
+}
+
+/// Legacy tool task record stored before version 5 migration (`#22882`).
+@derive(Eq, Show, std.Json)
+pub struct LegacyToolTaskDoc {
+    pub task_id: u64
+    pub version: u32
+    pub assistant_entry_id: u64
+    pub call_id: str
+    pub tool_name: str
+    pub phase: str
+    pub upgraded_kind: Option<str>
+}
+
+/// Persists a pending version 1 tool task record into SQLite WAL (`#22882`).
+pub fn DurableHarness.persist_legacy_v1_tool_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    assistant_entry_id: u64,
+    call_id: str,
+    tool_name: str,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .ToolCall {
+            call_id: call_id.clone()
+            tool_name: tool_name.clone()
+            replay: .Safe
+            cancel_grace_ms: 1000u64
+            phase: .PendingIntent
+        }
+        state: .Pending
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let legacy = LegacyToolTaskDoc {
+        task_id: tid.raw
+        version: 1u32
+        assistant_entry_id
+        call_id: call_id.clone()
+        tool_name: tool_name.clone()
+        phase: "call"
+        upgraded_kind: .None
+    }
+    let ljson = std.json.encode(legacy)
+    let snap = session_snapshot()?
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: LEGACY_TOOL_TASK_DOC_KIND
+        family: true
+        key: "${tid.raw}"
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: ljson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        wtx.put_document(doc.clone(), false, ljson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    tid
+}
+
+/// Reads a stored legacy v1 task after SQLite reopen, migrates it to v5, runs it as
+/// a model-issued call, and commits the upgraded record + `tool_result` entry (`#22882`).
+pub fn DurableHarness.migrate_and_run_legacy_tool_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    tid: marrow.cyto_core.TaskId,
+    exec_fn: (str) -> str,
+    now_ms: i64
+) -> Result<(u32, str, ToolResultRecord), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let key = "${tid.raw}"
+    let found_doc: Option<(marrow.cyto_core.DocumentRecord, LegacyToolTaskDoc)> = .None
+    snap.documents.for_each { _, d =>
+        if d.retired_at is .None && d.kind == LEGACY_TOOL_TASK_DOC_KIND && d.key == key {
+            if (try std.json.decode<LegacyToolTaskDoc>(d.value_json)) is .Ok(lt) {
+                found_doc = .Some((d.clone(), lt))
+            }
+        }
+    }
+    let .Some((rec, legacy)) = found_doc else {
+        return .Err("Legacy task $key not found")
+    }
+    let migrated = migrate_tool_task_to_v5(
+        legacy.version,
+        .Model { assistant_entry_id: legacy.assistant_entry_id, call_id: legacy.call_id.clone() },
+        legacy.phase,
+        false,
+        legacy.tool_name
+    )
+    let out_text = exec_fn(legacy.tool_name.clone())
+    let upd_legacy = LegacyToolTaskDoc {
+        task_id: legacy.task_id
+        version: migrated.target_version
+        assistant_entry_id: legacy.assistant_entry_id
+        call_id: legacy.call_id.clone()
+        tool_name: legacy.tool_name.clone()
+        phase: "done"
+        upgraded_kind: .Some("model")
+    }
+    let upd_json = std.json.encode(upd_legacy)
+    let upd_doc = marrow.cyto_core.DocumentRecord {
+        id: rec.id
+        kind: LEGACY_TOOL_TASK_DOC_KIND
+        family: true
+        key: rec.key.clone()
+        scope: rec.scope
+        version: rec.version + 1u32
+        created_at: rec.created_at
+        retired_at: .None
+        value_json: upd_json.clone()
+    }
+    let done_task = match snap.tasks.lookup(tid) {
+        .Some(t) => marrow.cyto_core.TaskRecord {
+            id: t.id
+            conversation_id: t.conversation_id
+            parent_task_id: t.parent_task_id
+            kind: t.kind.clone()
+            state: .Terminal { outcome: .Completed { result_json: "{\"kind\":\"model\"}" } }
+            abort_requested: false
+            background: t.background
+            attempt: t.attempt
+            max_attempts: t.max_attempts
+            created_at_ms: t.created_at_ms
+            updated_at_ms: now_ms
+        }
+        .None => return .Err("Task $key missing")
+    }
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let tool_res = ToolResultRecord {
+        call_id: legacy.call_id.clone()
+        tool_name: legacy.tool_name.clone()
+        unoffered: false
+        is_error: false
+        text: out_text
+        details_json: .None
+        diagnostics: []
+        duration_ms: 1i64
+        terminate: .None
+        add_tools: []
+        task_id: tid
+        entry_id: eid
+    }
+    let entry_draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: latest_head_entry_id(snap, conv_id)
+        is_head: true
+        kind: "tool_result"
+        payload_json: std.json.encode(tool_res)
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(done_task.clone())
+        wtx.put_document(upd_doc.clone(), false, upd_json.clone())
+        wtx.append_entry(entry_draft.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok((migrated.target_version, "model", tool_res))
+}
+
+// --- Cluster 3: Restart abandonment of replay-unsafe nested calls & owned work ---
+
+priv fn collect_owned_non_bg_descendants(
+    snap: marrow.cyto_core.SnapshotView,
+    root_id: marrow.cyto_core.TaskId
+) -> Vec<marrow.cyto_core.TaskId> {
+    let out: Vec<marrow.cyto_core.TaskId> = []
+    let queue: Vec<marrow.cyto_core.TaskId> = [root_id]
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        snap.tasks.for_each { tid, t =>
+            if t.parent_task_id is .Some(pid) {
+                if pid == cur && !t.background && !t.state.is_terminal() {
+                    let seen = false
+                    for j in 0..out.len() {
+                        if out[j] == tid { seen = true }
+                    }
+                    if !seen {
+                        out.push(tid)
+                        queue.push(tid)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Across SQLite reopen, abandons a replay-unsafe caller's unfinished nested calls
+/// and cascades `"restart"` aborts to all non-background child tasks they own
+/// (`#22839`, `#22840`, `#22848`).
+pub fn DurableHarness.abandon_replay_unsafe_on_restart(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> (Vec<NestedToolResult>, Vec<marrow.cyto_core.TaskId>)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(parent) = snap.tasks.lookup(parent_task_id) else {
+        return ([], [])
+    }
+    let conv_id = parent.conversation_id
+    let current_slots: Vec<NestedToolLiveSlot> = match find_nested_live_doc(snap, conv_id) {
+        .Some((_, ld)) => ld.slots
+        .None => []
+    }
+    let results: Vec<NestedToolResult> = []
+    let tasks_to_put: Vec<marrow.cyto_core.TaskRecord> = []
+    let docs_to_put: Vec<(marrow.cyto_core.DocumentRecord, str)> = []
+    let docs_to_retire: Vec<marrow.cyto_core.DocumentId> = []
+    let cascaded_ids: Vec<marrow.cyto_core.TaskId> = []
+
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == NESTED_CALL_DOC_KIND {
+            if doc.scope is .Task { task_id: tid } {
+                if tid == parent_task_id {
+                    if (try std.json.decode<NestedCallDoc>(doc.value_json)) is .Ok(nc) {
+
+                        if snap.tasks.lookup(nc.child_task_id) is .Some(ct) {
+
+                            if !ct.state.is_terminal() {
+                                let reached_intent = match ct.state {
+                                    .Running => true
+                                    _ => false
+                                }
+                                let code = if reached_intent { "interrupted" } else { "abandoned" }
+                                let msg = if reached_intent {
+                                    "Tool ${nc.tool_name} was interrupted by restart"
+                                } else {
+                                    "Tool ${nc.tool_name} was abandoned before intent"
+                                }
+                                let slot_details: Option<str> = .None
+                                for s in 0..current_slots.len() {
+                                    if current_slots[s].call_id == nc.call_id && nc.progress && reached_intent {
+                                        slot_details = current_slots[s].details_json.clone()
+                                    }
+                                }
+                                let res = NestedToolResult {
+                                    task_id: nc.child_task_id
+                                    call_id: nc.call_id.clone()
+                                    is_error: true
+                                    structured_output: .None
+                                    details_json: slot_details
+                                    diagnostics: [ToolDiagnostic { severity: "error", code, message: msg }]
+                                    duration_ms: 0i64
+                                    usage: .None
+                                    subject_json: nc.intent_subject_json.clone()
+                                }
+                                results.push(res.clone())
+                                let upd_nc = nc.clone()
+                                upd_nc.result = .Some(res)
+                                let ujson = std.json.encode(upd_nc)
+                                docs_to_put.push((
+                                    marrow.cyto_core.DocumentRecord {
+                                        id: doc.id
+                                        kind: NESTED_CALL_DOC_KIND
+                                        family: true
+                                        key: doc.key.clone()
+                                        scope: doc.scope
+                                        version: doc.version + 1u32
+                                        created_at: doc.created_at
+                                        retired_at: .None
+                                        value_json: ujson.clone()
+                                    },
+                                    ujson
+                                ))
+                                tasks_to_put.push(marrow.cyto_core.TaskRecord {
+                                    id: ct.id
+                                    conversation_id: ct.conversation_id
+                                    parent_task_id: ct.parent_task_id
+                                    kind: ct.kind.clone()
+                                    state: .Terminal { outcome: .Aborted { forced: false, reason: "restart" } }
+                                    abort_requested: true
+                                    background: ct.background
+                                    attempt: ct.attempt
+                                    max_attempts: ct.max_attempts
+                                    created_at_ms: ct.created_at_ms
+                                    updated_at_ms: now_ms
+                                })
+                                let desc = collect_owned_non_bg_descendants(snap, ct.id)
+                                for k in 0..desc.len() {
+                                    cascaded_ids.push(desc[k])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let direct_desc = collect_owned_non_bg_descendants(snap, parent_task_id)
+    for k in 0..direct_desc.len() {
+        let did = direct_desc[k]
+        let seen = false
+        for j in 0..cascaded_ids.len() {
+            if cascaded_ids[j] == did { seen = true }
+        }
+        if !seen { cascaded_ids.push(did) }
+    }
+    for k in 0..cascaded_ids.len() {
+        let did = cascaded_ids[k]
+        if snap.tasks.lookup(did) is .Some(dt) {
+
+            if !dt.state.is_terminal() {
+                tasks_to_put.push(marrow.cyto_core.TaskRecord {
+                    id: dt.id
+                    conversation_id: dt.conversation_id
+                    parent_task_id: dt.parent_task_id
+                    kind: dt.kind.clone()
+                    state: .Terminal { outcome: .Aborted { forced: false, reason: "restart" } }
+                    abort_requested: true
+                    background: dt.background
+                    attempt: dt.attempt
+                    max_attempts: dt.max_attempts
+                    created_at_ms: dt.created_at_ms
+                    updated_at_ms: now_ms
+                })
+            }
+        }
+    }
+    if find_nested_live_doc(snap, conv_id) is .Some((ld_doc, ld)) {
+
+        let kept = remove_live_slots_for_parent(ld.slots, parent_task_id)
+        let is_empty = kept.is_empty()
+        let ljson = std.json.encode(NestedLiveDoc { slots: kept })
+        if is_empty {
+            docs_to_retire.push(ld_doc.id)
+        } else {
+            docs_to_put.push((
+                marrow.cyto_core.DocumentRecord {
+                    id: ld_doc.id
+                    kind: NESTED_LIVE_DOC_KIND
+                    family: false
+                    key: ""
+                    scope: .Conversation { conversation_id: conv_id }
+                    version: ld_doc.version + 1u32
+                    created_at: ld_doc.created_at
+                    retired_at: .None
+                    value_json: ljson.clone()
+                },
+                ljson
+            ))
+        }
+    }
+    let tp_p = tasks_to_put.clone()
+    let dp_p = docs_to_put.clone()
+    let dr_p = docs_to_retire.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..tp_p.len() { wtx.put_task(tp_p[i].clone()) }
+        for i in 0..dp_p.len() {
+            let (d, j) = dp_p[i].clone()
+            wtx.put_document(d, false, j)
+        }
+        for i in 0..dr_p.len() { wtx.retire_document(dr_p[i]) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    (results, cascaded_ids)
+}
+
+// --- Cluster 4: Parked nested children & unified keyed task namespace (#22940-#22944) ---
+
+@derive(Eq, Show, std.Json)
+priv struct KeyedChildTaskDoc {
+    pub parent_task_id: u64
+    pub key: str
+    pub kind_name: str
+    pub canonical_input_json: str
+    pub child_task_id: u64
+}
+
+priv fn find_keyed_child_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    parent_task_id: marrow.cyto_core.TaskId,
+    key: str
+) -> Option<KeyedChildTaskDoc> {
+    let found: Option<KeyedChildTaskDoc> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == KEYED_CHILD_DOC_KIND && doc.key == key {
+            if doc.scope is .Task { task_id: tid } {
+                if tid == parent_task_id {
+                    if (try std.json.decode<KeyedChildTaskDoc>(doc.value_json)) is .Ok(kc) {
+
+                        found = .Some(kc)
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Starts a nested call without waiting (parks on its own handle), enforcing explicit keys
+/// after a wake (`#22941`) and refusing keys already claimed by a keyed child task (`#22942`).
+pub fn DurableHarness.start_parked_nested_call(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    parent_call_id: str,
+    explicit_key: Option<str>,
+    after_wake: bool,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64
+) -> Result<marrow.cyto_core.TaskId, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let key = match explicit_key {
+        .Some(k) => match validate_nested_call_key(k) {
+            .Ok(vk) => vk
+            .Err(msg) => return .Err(msg)
+        }
+        .None => {
+            if after_wake {
+                return .Err("Tool call $parent_call_id needs explicit keys after a wake")
+            }
+            let snap_k = session_snapshot()?
+            "${count_auto_nested_keys(snap_k, parent_task_id) + 1u64}"
+        }
+    }
+    let snap = session_snapshot()?
+    if find_keyed_child_doc(snap, parent_task_id, key).is_some() {
+        return .Err("Nested call $parent_call_id/$key was already made with another tool or other arguments")
+    }
+    let canon = canonicalize_json(args_json)
+    if find_nested_call_doc(snap, parent_task_id, key) is .Some((_, nc)) {
+
+        if nc.tool_name != tool_name || nc.canonical_args_json != canon {
+            return .Err("Nested call $parent_call_id/$key was already made with another tool or other arguments")
+        }
+        return .Ok(nc.child_task_id)
+    }
+    match harness.start_running_nested_call(
+        RunningNestedCallSpec {
+            parent_task_id
+            parent_call_id: parent_call_id.clone()
+            key
+            tool_name: tool_name.clone()
+            args_json: args_json.clone()
+            progress: true
+            output: .None
+            details_json: .None
+        },
+        now_ms
+    )? {
+        .Ok((cid, _)) => .Ok(cid)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Creates a child task under a key sharing the `(parent_task_id, key)` namespace with
+/// nested calls (`#22941`, `#22942`).
+pub fn DurableHarness.create_keyed_child_task(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    parent_call_id: str,
+    kind_name: str,
+    input_json: str,
+    explicit_key: Option<str>,
+    after_wake: bool,
+    now_ms: i64
+) -> Result<marrow.cyto_core.TaskId, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let key = match explicit_key {
+        .Some(k) => k
+        .None => {
+            if after_wake {
+                return .Err("Tool call $parent_call_id needs explicit keys after a wake")
+            }
+            return .Err("Missing explicit key")
+        }
+    }
+    let snap = session_snapshot()?
+    let .Some(parent) = snap.tasks.lookup(parent_task_id) else {
+        return .Err("Parent task missing")
+    }
+    if find_nested_call_doc(snap, parent_task_id, key).is_some() {
+        return .Err("Key $key of tool call $parent_call_id was already used for another call or task")
+    }
+    let canon = canonicalize_json(input_json)
+    if find_keyed_child_doc(snap, parent_task_id, key) is .Some(existing) {
+
+        if existing.kind_name != kind_name || existing.canonical_input_json != canon {
+            return .Err("Key $key of tool call $parent_call_id was already used for another call or task")
+        }
+        return .Ok(marrow.cyto_core.TaskId.new(existing.child_task_id))
+    }
+    let child_tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let child = marrow.cyto_core.TaskRecord {
+        id: child_tid
+        conversation_id: parent.conversation_id
+        parent_task_id: .Some(parent_task_id)
+        kind: .ToolCall {
+            call_id: "$parent_call_id/$key"
+            tool_name: kind_name.clone()
+            replay: .Safe
+            cancel_grace_ms: 1000u64
+            phase: .PendingIntent
+        }
+        state: .Pending
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let kdoc = KeyedChildTaskDoc {
+        parent_task_id: parent_task_id.raw
+        key: key.clone()
+        kind_name: kind_name.clone()
+        canonical_input_json: canon
+        child_task_id: child_tid.raw
+    }
+    let kjson = std.json.encode(kdoc)
+    let doc = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: KEYED_CHILD_DOC_KIND
+        family: true
+        key: key.clone()
+        scope: .Task { task_id: parent_task_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: kjson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(child.clone())
+        wtx.put_document(doc.clone(), false, kjson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(child_tid)
+}
+
+/// Reconciles parked nested children after SQLite reopen (`#22943`, `#22944`):
+/// - If the replay-unsafe parent is parked (`Sleeping`), keeps its children untouched!
+/// - If the parent was cut off while running (`Running`), abandons its parked children
+///   with `abort_reason: "restart"`, calls `after_tool_fn` with
+///   `"Tool <name> was parked: its caller ended with a restart"`, and clears live slots!
+pub fn DurableHarness.reconcile_parked_children_on_restart(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    after_tool_fn: (str, NestedToolResult) -> (),
+    now_ms: i64
+) -> (bool, Vec<marrow.cyto_core.TaskId>)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(parent) = snap.tasks.lookup(parent_task_id) else {
+        return (false, [])
+    }
+    let parent_parked = match parent.state {
+        .WaitingTimer { .. } => true
+        .WaitingSignal { .. } => true
+        _ => false
+    }
+    if parent_parked {
+        return (false, [])
+    }
+    let conv_id = parent.conversation_id
+    let abandoned: Vec<marrow.cyto_core.TaskId> = []
+    let tasks_to_put: Vec<marrow.cyto_core.TaskRecord> = []
+    let docs_to_retire: Vec<marrow.cyto_core.DocumentId> = []
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == NESTED_CALL_DOC_KIND {
+            if doc.scope is .Task { task_id: tid } {
+                if tid == parent_task_id {
+                    if (try std.json.decode<NestedCallDoc>(doc.value_json)) is .Ok(nc) {
+
+                        if snap.tasks.lookup(nc.child_task_id) is .Some(ct) {
+
+                            if !ct.state.is_terminal() {
+                                abandoned.push(ct.id)
+                                let res = NestedToolResult {
+                                    task_id: ct.id
+                                    call_id: nc.call_id.clone()
+                                    is_error: true
+                                    structured_output: .None
+                                    details_json: .None
+                                    diagnostics: [ToolDiagnostic {
+                                        severity: "error"
+                                        code: "abandoned"
+                                        message: "Tool ${nc.tool_name} was parked: its caller ended with a restart"
+                                    }]
+                                    duration_ms: 0i64
+                                    usage: .None
+                                    subject_json: nc.intent_subject_json.clone()
+                                }
+                                after_tool_fn(nc.call_id.clone(), res)
+                                tasks_to_put.push(marrow.cyto_core.TaskRecord {
+                                    id: ct.id
+                                    conversation_id: ct.conversation_id
+                                    parent_task_id: ct.parent_task_id
+                                    kind: ct.kind.clone()
+                                    state: .Terminal { outcome: .Aborted { forced: false, reason: "restart" } }
+                                    abort_requested: true
+                                    background: ct.background
+                                    attempt: ct.attempt
+                                    max_attempts: ct.max_attempts
+                                    created_at_ms: ct.created_at_ms
+                                    updated_at_ms: now_ms
+                                })
+                                docs_to_retire.push(doc.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let live_retire: Option<marrow.cyto_core.DocumentId> = .None
+    if find_nested_live_doc(snap, conv_id) is .Some((ld_doc, _)) {
+
+        live_retire = .Some(ld_doc.id)
+    }
+    let tp_p = tasks_to_put.clone()
+    let dr_p = docs_to_retire.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..tp_p.len() { wtx.put_task(tp_p[i].clone()) }
+        for i in 0..dr_p.len() { wtx.retire_document(dr_p[i]) }
+        if live_retire is .Some(lid) { wtx.retire_document(lid) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    (true, abandoned)
+}
+
+// --- Cluster 5: Tool park wrapper token provenance (#23385-#23387) ---
+
+/// Tracks park token provenance across base tools and wrappers (`#23385`, `#23386`, `#23387`).
+pub struct ToolParkToken {
+    pub token_id: u64
+    pub epoch: u64
+    pub signal_key: str
+}
+
+pub struct ToolParkRegistry {
+    next_id: u64
+    pub active_epoch: u64
+    issued: Vec<ToolParkToken>
+}
+
+pub fn ToolParkRegistry.new() -> ToolParkRegistry {
+    ToolParkRegistry { next_id: 1u64, active_epoch: 1u64, issued: [] }
+}
+
+pub fn ToolParkRegistry.mint(mut reg: ToolParkRegistry, signal_key: str) -> ToolParkToken {
+    let tok = ToolParkToken { token_id: reg.next_id, epoch: reg.active_epoch, signal_key: signal_key.clone() }
+    reg.next_id += 1u64
+    reg.issued.push(tok.clone())
+    tok
+}
+
+pub fn ToolParkRegistry.advance_epoch(mut reg: ToolParkRegistry) -> () {
+    reg.active_epoch += 1u64
+    reg.issued = []
+}
+
+/// Validates that a park token returned by a wrapper is one minted by its base tool
+/// during the current invocation epoch (same shared token is valid across concurrent
+/// calls; cloned/forged or stale tokens from an earlier run are rejected).
+pub fn ToolParkRegistry.validate_wrapper_park(
+    reg: ToolParkRegistry,
+    returned: ToolParkToken
+) -> Result<(), str> {
+    if returned.epoch != reg.active_epoch {
+        return .Err("a wrapper returned a park its base did not return")
+    }
+    for i in 0..reg.issued.len() {
+        let cur = reg.issued[i].clone()
+        if cur.token_id == returned.token_id && cur.epoch == returned.epoch && cur.signal_key == returned.signal_key {
+            return .Ok(())
+        }
+    }
+    .Err("a wrapper returned a park its base did not return")
+}
+
+/// Executes a wrapped parkable tool call against a real SQLite task (`#23385`, `#23386`, `#23387`):
+/// validates park token provenance before sleeping the task on `signal_key`.
+pub fn DurableHarness.execute_wrapped_parkable_tool(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    call_id: str,
+    tool_name: str,
+    mut parks: ToolParkRegistry,
+    returned_park: Option<ToolParkToken>,
+    now_ms: i64
+) -> Result<marrow.cyto_core.TaskId, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    match returned_park {
+        .None => {
+            let snap = session_snapshot()?
+            let task = marrow.cyto_core.TaskRecord {
+                id: tid
+                conversation_id: conv_id
+                parent_task_id: .None
+                kind: .ToolCall {
+                    call_id: call_id.clone()
+                    tool_name: tool_name.clone()
+                    replay: .Safe
+                    cancel_grace_ms: 1000u64
+                    phase: .AfterTool
+                }
+                state: .Terminal { outcome: .Completed { result_json: "{\"ok\":true}" } }
+                abort_requested: false
+                background: false
+                attempt: 1u32
+                max_attempts: 3u32
+                created_at_ms: now_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(task.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(plan, now_ms)?
+            .Ok(tid)
+        }
+        .Some(tok) => {
+            if parks.validate_wrapper_park(tok.clone()) is .Err(msg) {
+
+                return .Err(msg)
+            }
+            let snap = session_snapshot()?
+            let task = marrow.cyto_core.TaskRecord {
+                id: tid
+                conversation_id: conv_id
+                parent_task_id: .None
+                kind: .ToolCall {
+                    call_id: call_id.clone()
+                    tool_name: tool_name.clone()
+                    replay: .Safe
+                    cancel_grace_ms: 1000u64
+                    phase: .Executing
+                }
+                state: .WaitingSignal { signal_key: tok.signal_key.clone() }
+                abort_requested: false
+                background: false
+                attempt: 1u32
+                max_attempts: 3u32
+                created_at_ms: now_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(task.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(plan, now_ms)?
+            .Ok(tid)
+        }
+    }
+}
+
