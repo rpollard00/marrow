@@ -31,10 +31,12 @@
 #define BP_QJS_REQ_DESCRIBE_NS   3
 #define BP_QJS_REQ_SEARCH_TOOLS  4
 #define BP_QJS_REQ_DESCRIBE_TOOL 5
+#define BP_QJS_REQ_GLOBAL_CALL   6
 
 #define BP_QJS_SETTLE_JSON       0u
 #define BP_QJS_SETTLE_RAW_STRING 1u
 #define BP_QJS_SETTLE_UNDEFINED  2u
+#define BP_QJS_SETTLE_ERR_PROPS  3u
 
 typedef struct BpBuf {
     char *data;
@@ -60,7 +62,10 @@ typedef struct BpQjsSession {
     JSValue prelude_run;
     JSValue prelude_settle;
     JSValue prelude_configure;
+    JSValue prelude_configure_sandbox;
 
+    size_t max_mem_bytes;
+    size_t max_stack_bytes;
     bool deterministic;
     uint32_t seed;
     uint32_t prng_state;
@@ -132,6 +137,15 @@ static int64_t now_realtime_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static uint32_t bp_fnv1a_utf8(const char *s) {
+    uint32_t hash = 0x811c9dc5u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        hash ^= (uint32_t)*p;
+        hash *= 0x01000193u;
+    }
+    return hash;
 }
 
 static uint32_t mulberry32_next(uint32_t *state) {
@@ -443,11 +457,16 @@ static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc
         JS_FreeCString(ctx, ns);
         return JS_EXCEPTION;
     }
-    const char *args = JS_ToCStringLen(ctx, &args_len, argv[4]);
-    if (!args) {
-        JS_FreeCString(ctx, ns);
-        JS_FreeCString(ctx, fn);
-        return JS_EXCEPTION;
+    const char *args = "";
+    bool free_args = false;
+    if (!JS_IsUndefined(argv[4]) && !JS_IsNull(argv[4])) {
+        args = JS_ToCStringLen(ctx, &args_len, argv[4]);
+        if (!args) {
+            JS_FreeCString(ctx, ns);
+            JS_FreeCString(ctx, fn);
+            return JS_EXCEPTION;
+        }
+        free_args = true;
     }
 
     uint64_t call_id = (uint64_t)call_id_i64;
@@ -455,7 +474,7 @@ static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc
     bool ok = bp_req_push(s, kind, call_id, ns, ns_len, fn, fn_len, args, args_len);
     JS_FreeCString(ctx, ns);
     JS_FreeCString(ctx, fn);
-    JS_FreeCString(ctx, args);
+    if (free_args) JS_FreeCString(ctx, args);
     if (!ok) return JS_ThrowRangeError(ctx, "too many pending host calls");
     return JS_UNDEFINED;
 }
@@ -575,12 +594,27 @@ static const char *PRELUDE_JS =
 "    writable: false, enumerable: true, configurable: false\n"
 "  });\n"
 "\n"
+"  function messageOf(error) {\n"
+"    const m = (error.message !== undefined && error.message !== null) ? String(error.message) : '';\n"
+"    const match = error.name === 'ReferenceError' ? /^(\\S+) is not initialized$/.exec(m) : null;\n"
+"    const name = match ? match[1] : undefined;\n"
+"    return name !== undefined && name in globalThis\n"
+"      ? m + ': the script declares its own ' + name + ', which hides the global ' + name + '; name the variable differently'\n"
+"      : m;\n"
+"  }\n"
+"\n"
+"  function errorText(error) {\n"
+"    const m = messageOf(error);\n"
+"    const head = m ? (String(error.name) + ': ' + m) : String(error.name);\n"
+"    const frames = typeof error.stack === 'string'\n"
+"      ? error.stack.split('\\n').filter((line) => line.trim() && !line.includes('codemode-prelude.js'))\n"
+"      : [];\n"
+"    return [head, ...frames].join('\\n');\n"
+"  }\n"
+"\n"
 "  function formatValue(v) {\n"
 "    if (typeof v === 'string') return v;\n"
-"    if (v instanceof ErrorCtor) {\n"
-"      const m = (v.message !== undefined && v.message !== null) ? String(v.message) : '';\n"
-"      return m ? (String(v.name) + ': ' + m) : String(v.name);\n"
-"    }\n"
+"    if (v instanceof ErrorCtor) return errorText(v);\n"
 "    if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) return String(v);\n"
 "    try {\n"
 "      const j = stringify(v);\n"
@@ -844,12 +878,14 @@ static const char *PRELUDE_JS =
 "    getPrototypeOf: readOnlyProto\n"
 "  });\n"
 "\n"
+"  let activeToolsProxy = toolsProxy;\n"
+"  let activeApi = api;\n"
 "  Object.defineProperty(globalThis, 'hostCall', { value: hostCall, writable: false, enumerable: true, configurable: false });\n"
-"  Object.defineProperty(globalThis, 'api', { value: api, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'api', { get: function () { return activeApi; }, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'describeNamespace', { value: describeNamespace, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'searchTools', { value: searchTools, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'describeTool', { value: describeTool, writable: false, enumerable: true, configurable: false });\n"
-"  Object.defineProperty(globalThis, 'tools', { value: toolsProxy, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'tools', { get: function () { return activeToolsProxy; }, enumerable: true, configurable: false });\n"
 "\n"
 "  // Lockdown built-in intrinsics with override-mistake-safe accessors.\n"
 "  (function lockdown() {\n"
@@ -920,10 +956,10 @@ static const char *PRELUDE_JS =
 "    try {\n"
 "      if (err instanceof ErrorCtor) {\n"
 "        const name = String(err.name);\n"
-"        const m = (err.message !== undefined && err.message !== null) ? String(err.message) : '';\n"
+"        const m = messageOf(err);\n"
 "        if (name === 'InternalError' && m.includes('out of memory')) isOom = true;\n"
 "        msg = m ? (name + ': ' + m) : name;\n"
-"        stack = stripPreludeFrames(err.stack);\n"
+"        stack = errorText(err);\n"
 "      } else {\n"
 "        msg = formatValue(err);\n"
 "      }\n"
@@ -983,6 +1019,169 @@ static const char *PRELUDE_JS =
 "        } catch {}\n"
 "      }\n"
 "    },\n"
+"    configureSandbox(toolsJson, globalsJson, pendingJson, storeJson) {\n"
+"      storeState.clear();\n"
+"      storeSet.clear();\n"
+"      storeDel.clear();\n"
+"      storedChars = 0;\n"
+"      if (typeof storeJson === 'string' && storeJson !== '') {\n"
+"        try {\n"
+"          const obj = parse(storeJson);\n"
+"          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {\n"
+"            for (const k of Object.keys(obj)) {\n"
+"              const s = stringify(obj[k]);\n"
+"              if (s !== undefined) {\n"
+"                storeState.set(k, s);\n"
+"                storedChars += k.length + s.length;\n"
+"              }\n"
+"            }\n"
+"          }\n"
+"        } catch {}\n"
+"      }\n"
+"      const toIdent = (name) => {\n"
+"        let id = '';\n"
+"        for (const ch of name) {\n"
+"          const ok = id === '' ? /^[A-Za-z_$]$/.test(ch) : /^[A-Za-z0-9_$]$/.test(ch);\n"
+"          id += ok ? ch : '_';\n"
+"        }\n"
+"        return id === '' ? '_' : id;\n"
+"      };\n"
+"      const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, '');\n"
+"      const segmentsOf = (name) => name.split('__').map(comparable);\n"
+"      const startsWith = (segs, start) => start.every((seg, i) => segs[i] === seg);\n"
+"      const caller = (kindNum, name, spread) => function (...args) {\n"
+"        return new Promise((resolve, reject) => {\n"
+"          let json;\n"
+"          try {\n"
+"            const payload = spread ? args : args[0];\n"
+"            json = payload === undefined ? undefined : stringify(payload);\n"
+"          } catch (e) {\n"
+"            reject(e);\n"
+"            return;\n"
+"          }\n"
+"          const id = nextCallId++;\n"
+"          pending.set(id, { resolve, reject, parseJsonResult: true });\n"
+"          bridge.request(kindNum, id, '', name, json);\n"
+"        });\n"
+"      };\n"
+"      function guard(target, label, names, hint, fallback, apply) {\n"
+"        return new Proxy(target, {\n"
+"          apply,\n"
+"          get(object, property, receiver) {\n"
+"            if (typeof property !== 'string' || property in object || property in Object.prototype || property === 'then' || property === 'toJSON') {\n"
+"              return Reflect.get(object, property, receiver);\n"
+"            }\n"
+"            const wanted = comparable(property);\n"
+"            const exact = names.filter((n) => comparable(n) === wanted);\n"
+"            if (exact.length === 1) return Reflect.get(object, exact[0], receiver);\n"
+"            const found = fallback ? fallback(property) : undefined;\n"
+"            if (found !== undefined) return found;\n"
+"            const close = exact.length > 0 ? exact : names.filter((n) => wanted && (comparable(n).includes(wanted) || wanted.includes(comparable(n))));\n"
+"            let message = label + '.' + property + ' does not exist.';\n"
+"            if (close.length > 0) message += ' Did you mean ' + close.slice(0, 5).map((n) => label + '.' + n).join(', ') + '?';\n"
+"            else if (names.length <= 20) message += ' Available: ' + names.join(', ') + '.';\n"
+"            if (hint) message += ' ' + hint(property);\n"
+"            message += ' Check for a member with \"' + property + '\" in ' + label + '.';\n"
+"            throw new TypeErrorCtor(message);\n"
+"          }\n"
+"        });\n"
+"      }\n"
+"      const parsedTools = (typeof toolsJson === 'string' && toolsJson !== '') ? parse(toolsJson) : [];\n"
+"      const parsedGlobals = (typeof globalsJson === 'string' && globalsJson !== '') ? parse(globalsJson) : [];\n"
+"      const parsedPending = (typeof pendingJson === 'string' && pendingJson !== '') ? parse(pendingJson) : [];\n"
+"      const strictTools = Object.create(null);\n"
+"      const nextAll = [];\n"
+"      for (const entry of parsedTools) {\n"
+"        const name = entry.name;\n"
+"        const jsName = (typeof entry.jsName === 'string' && entry.jsName !== '') ? entry.jsName : toIdent(name);\n"
+"        const description = typeof entry.description === 'string' ? entry.description : '';\n"
+"        const fn = caller(1, name, false);\n"
+"        if (!(jsName in strictTools)) {\n"
+"          strictTools[jsName] = fn;\n"
+"          nextAll.push(Object.freeze({ name: jsName, description }));\n"
+"        }\n"
+"        if (!(name in strictTools)) strictTools[name] = fn;\n"
+"      }\n"
+"      Object.freeze(strictTools);\n"
+"      allToolsArr = Object.freeze(nextAll);\n"
+"      const hasApi = parsedGlobals.some((g) => g.name === 'api');\n"
+"      const toolNames = nextAll.map((t) => t.name);\n"
+"      const toolSegments = toolNames.map(segmentsOf);\n"
+"      const toolsHint = (prefix) => (property) =>\n"
+"        hasApi ? 'await api(\"' + prefix + property + '\") shows the APIs it may mean.' : 'ALL_TOOLS lists every tool.';\n"
+"      const pendingNamespaces = parsedPending.map((name) => ({ name, segments: segmentsOf(name) }));\n"
+"      const namespaces = new Map();\n"
+"      function pendingOf(prefix) {\n"
+"        const segments = segmentsOf(prefix);\n"
+"        let under;\n"
+"        for (const ns of pendingNamespaces) {\n"
+"          const below = segments.length > ns.segments.length && startsWith(segments, ns.segments);\n"
+"          if (below && (under === undefined || ns.segments.length > under.segments.length)) under = ns;\n"
+"        }\n"
+"        if (under === undefined && !pendingNamespaces.some((ns) => startsWith(ns.segments, segments))) return undefined;\n"
+"        const label = 'tools.' + prefix;\n"
+"        const target = under === undefined\n"
+"          ? function () {}\n"
+"          : caller(1, [under.name, ...prefix.split('__').slice(under.segments.length)].join('__'), false);\n"
+"        return new Proxy(target, {\n"
+"          get(object, property, receiver) {\n"
+"            if (typeof property !== 'string' || property === 'then' || property === 'toJSON') return undefined;\n"
+"            if (under !== undefined && property in object) return Reflect.get(object, property, receiver);\n"
+"            const found = namespaceOf(prefix + '__' + property);\n"
+"            if (found === undefined) throw new TypeErrorCtor(label + '.' + property + ' does not exist.');\n"
+"            return found;\n"
+"          },\n"
+"          apply(object, self, args) {\n"
+"            if (under !== undefined) return Reflect.apply(object, self, args);\n"
+"            throw new TypeErrorCtor(label + ' is a namespace, not a tool: call one of its tools, ' + label + '.<tool>(args).');\n"
+"          }\n"
+"        });\n"
+"      }\n"
+"      function namespaceOf(prefix) {\n"
+"        if (namespaces.has(prefix)) return namespaces.get(prefix);\n"
+"        const members = function () {};\n"
+"        const keys = [];\n"
+"        const segments = segmentsOf(prefix);\n"
+"        toolNames.forEach((name, idx) => {\n"
+"          if (toolSegments[idx].length <= segments.length || !startsWith(toolSegments[idx], segments)) return;\n"
+"          const key = name.split('__').slice(segments.length).join('__');\n"
+"          if (keys.includes(key)) return;\n"
+"          keys.push(key);\n"
+"          Object.defineProperty(members, key, { value: strictTools[name], enumerable: true });\n"
+"        });\n"
+"        const label = 'tools.' + prefix;\n"
+"        const called = () => {\n"
+"          throw new TypeErrorCtor(\n"
+"            label + ' is a namespace, not a tool: call one of its tools, ' + label + '.' + keys[0] + '(args). ' +\n"
+"              (hasApi ? 'await api(\"' + prefix + '\") shows them.' : 'ALL_TOOLS lists every tool.')\n"
+"          );\n"
+"        };\n"
+"        const value = keys.length === 0\n"
+"          ? pendingOf(prefix)\n"
+"          : guard(Object.freeze(members), label, keys, toolsHint(prefix + '__'), (p) => namespaceOf(prefix + '__' + p), called);\n"
+"        namespaces.set(prefix, value);\n"
+"        return value;\n"
+"      }\n"
+"      activeToolsProxy = guard(strictTools, 'tools', toolNames, toolsHint(''), namespaceOf);\n"
+"      const globalNamespaces = new Map();\n"
+"      for (const g of parsedGlobals) {\n"
+"        const fn = caller(6, g.name, g.spread === true);\n"
+"        const dot = g.name.indexOf('.');\n"
+"        if (dot === -1) {\n"
+"          if (g.name === 'api') { activeApi = fn; continue; }\n"
+"          Object.defineProperty(globalThis, g.name, { value: fn, writable: false, enumerable: true, configurable: false });\n"
+"          continue;\n"
+"        }\n"
+"        const ns = g.name.slice(0, dot);\n"
+"        if (!globalNamespaces.has(ns)) globalNamespaces.set(ns, Object.create(null));\n"
+"        globalNamespaces.get(ns)[g.name.slice(dot + 1)] = fn;\n"
+"      }\n"
+"      for (const [ns, members] of globalNamespaces) {\n"
+"        Object.freeze(members);\n"
+"        const val = guard(members, ns, Object.keys(members));\n"
+"        Object.defineProperty(globalThis, ns, { value: val, writable: false, enumerable: true, configurable: false });\n"
+"      }\n"
+"    },\n"
 "    run(fn) {\n"
 "      let p;\n"
 "      try {\n"
@@ -1000,7 +1199,15 @@ static const char *PRELUDE_JS =
 "      if (!ok) {\n"
 "        const err = new ErrorCtor(payload || 'Host call failed');\n"
 "        if (typeof errStruct === 'string' && errStruct !== '') {\n"
-"          try { err.structuredOutput = parse(errStruct); } catch { err.structuredOutput = errStruct; }\n"
+"          if (mode === 3) {\n"
+"            const props = parse(errStruct);\n"
+"            for (const key of Object.keys(props)) {\n"
+"              if (key === 'name' || key === 'message' || key === 'stack') continue;\n"
+"              Object.defineProperty(err, key, { value: props[key], writable: true, enumerable: true, configurable: true });\n"
+"            }\n"
+"          } else {\n"
+"            try { err.structuredOutput = parse(errStruct); } catch { err.structuredOutput = errStruct; }\n"
+"          }\n"
 "        }\n"
 "        entry.reject(err);\n"
 "        return;\n"
@@ -1160,6 +1367,7 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
 static void bp_session_free_internal(BpQjsSession *s) {
     if (!s) return;
     if (s->ctx) {
+        if (!JS_IsUndefined(s->prelude_configure_sandbox)) JS_FreeValue(s->ctx, s->prelude_configure_sandbox);
         if (!JS_IsUndefined(s->prelude_configure)) JS_FreeValue(s->ctx, s->prelude_configure);
         if (!JS_IsUndefined(s->prelude_run)) JS_FreeValue(s->ctx, s->prelude_run);
         if (!JS_IsUndefined(s->prelude_settle)) JS_FreeValue(s->ctx, s->prelude_settle);
@@ -1195,6 +1403,7 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     s->prelude_run = JS_UNDEFINED;
     s->prelude_settle = JS_UNDEFINED;
     s->prelude_configure = JS_UNDEFINED;
+    s->prelude_configure_sandbox = JS_UNDEFINED;
     s->deterministic = (deterministic != 0u);
     s->seed = seed;
     s->prng_state = seed ^ 0x9E3779B9u;
@@ -1224,6 +1433,8 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
 
     size_t mem_limit = (max_mem_bytes == 0) ? (size_t)BP_QJS_DEFAULT_MEM_BYTES : (size_t)max_mem_bytes;
     size_t stack_limit = (max_stack_bytes == 0) ? (size_t)BP_QJS_DEFAULT_STACK : (size_t)max_stack_bytes;
+    s->max_mem_bytes = mem_limit;
+    s->max_stack_bytes = stack_limit;
     JS_SetMemoryLimit(s->rt, mem_limit);
     JS_SetMaxStackSize(s->rt, stack_limit);
     JS_SetInterruptHandler(s->rt, bp_qjs_interrupt_cb, s);
@@ -1293,9 +1504,11 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     s->prelude_run = JS_GetPropertyStr(s->ctx, api, "run");
     s->prelude_settle = JS_GetPropertyStr(s->ctx, api, "settle");
     s->prelude_configure = JS_GetPropertyStr(s->ctx, api, "configure");
+    s->prelude_configure_sandbox = JS_GetPropertyStr(s->ctx, api, "configureSandbox");
     if (!JS_IsFunction(s->ctx, s->prelude_run) ||
         !JS_IsFunction(s->ctx, s->prelude_settle) ||
-        !JS_IsFunction(s->ctx, s->prelude_configure)) {
+        !JS_IsFunction(s->ctx, s->prelude_configure) ||
+        !JS_IsFunction(s->ctx, s->prelude_configure_sandbox)) {
         bp_session_free_internal(s);
         return 0;
     }
@@ -1435,6 +1648,43 @@ int32_t bp_qjs_configure_durable(uint64_t h,
         return bp_classify_exception(s);
     }
     JS_FreeValue(s->ctx, ret);
+    return BP_QJS_STATUS_OK;
+}
+
+int32_t bp_qjs_configure_sandbox(uint64_t h,
+                                 const uint8_t *tools_json, uint64_t tools_len,
+                                 const uint8_t *globals_json, uint64_t globals_len,
+                                 const uint8_t *pending_json, uint64_t pending_len,
+                                 const uint8_t *store_json, uint64_t store_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    JSValue args[4];
+    args[0] = JS_NewStringLen(s->ctx, tools_json ? (const char *)tools_json : "[]", (size_t)tools_len);
+    args[1] = JS_NewStringLen(s->ctx, globals_json ? (const char *)globals_json : "[]", (size_t)globals_len);
+    args[2] = JS_NewStringLen(s->ctx, pending_json ? (const char *)pending_json : "[]", (size_t)pending_len);
+    args[3] = JS_NewStringLen(s->ctx, store_json ? (const char *)store_json : "{}", (size_t)store_len);
+    JSValue ret = JS_Call(s->ctx, s->prelude_configure_sandbox, s->prelude_api, 4, args);
+    for (int i = 0; i < 4; i++) JS_FreeValue(s->ctx, args[i]);
+    if (JS_IsException(ret)) {
+        return bp_classify_exception(s);
+    }
+    JS_FreeValue(s->ctx, ret);
+    return BP_QJS_STATUS_OK;
+}
+
+int32_t bp_qjs_get_fingerprint(uint64_t h, uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    char buf[256];
+    uint32_t hash = bp_fnv1a_utf8(PRELUDE_JS);
+    int n = snprintf(buf, sizeof(buf),
+                     "quickjs-ng %s, prelude %08x, deterministic 1, stack %zu, heap %zu, budget none",
+                     JS_GetVersion(), hash, s->max_stack_bytes, s->max_mem_bytes);
+    if (n < 0) n = 0;
+    uint64_t len = (uint64_t)n;
+    if (out_len) *out_len = len;
+    if (!out || len > cap) return BP_QJS_STATUS_ERR_TOOBIG;
+    memcpy(out, buf, (size_t)len);
     return BP_QJS_STATUS_OK;
 }
 
