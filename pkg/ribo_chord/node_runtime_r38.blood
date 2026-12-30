@@ -1,0 +1,216 @@
+/// Wave 56B (Round 38) real OS/process/flock/HTTP-admission parity helpers for `node/*`.
+/// Uses real `ProcessLockHost` (`flock`), real `std.sys.spawn_io` + `bun` child processes,
+/// real POSIX signals (`SIGKILL`/`SIGTERM`/`SIGSTOP`/`SIGCONT`) via `marrow.sys.kill_process_group`,
+/// and real `http_admit` / `HttpWorld` from `node_http_r21.blood` & `node_http.blood`.
+/// Zero edits to existing files; all public symbols use the `R38` / `r38_` prefix.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. Real subprocess `runCommand` with abort before/during & spawn error (#16666, #16667)
+// ============================================================================
+
+/// Runs a real subprocess command with pre-abort and live-abort cancellation.
+/// Pre-aborted returns `Err(cancel_reason)` without spawning.
+/// Live abort kills the process group and returns `Err(cancel_reason)`.
+pub fn r38_run_command(
+    program: str,
+    args: [str],
+    cancel_flag: std.sync.Atomic<bool>,
+    cancel_reason: str,
+    wait_marker: Option<str>,
+) -> Result<i32, str>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    if cancel_flag.load(.Acquire) {
+        return .Err(cancel_reason.clone())
+    }
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if cancel_flag.load(.Acquire) {
+                return .Err(cancel_reason.clone())
+            }
+            return .Err("$e")
+        }
+    }
+    let pid = child.pid()
+    // If a marker file was supplied, poll until it appears or cancellation fires.
+    match wait_marker {
+        .Some(marker) => {
+            for _ in 0..200u64 {
+                if cancel_flag.load(.Acquire) {
+                    let _ = (try marrow.sys.kill_process_group(pid, 9i32)).ok()
+                    child.abort()
+                    return .Err(cancel_reason.clone())
+                }
+                let exists = (try std.sys.Fs.exists(marker)).ok() ?? false
+                if exists { break }
+                let _ = (try std.tasks.sleep(std.time.millis(10i64))).ok()
+            }
+        }
+        .None => {}
+    }
+    loop {
+        if cancel_flag.load(.Acquire) {
+            let _ = (try marrow.sys.kill_process_group(pid, 9i32)).ok()
+            child.abort()
+            return .Err(cancel_reason.clone())
+        }
+        match try child.try_wait() {
+            .Ok(.Some(status)) => {
+                let code = match status {
+                    .Code { code } => code.to_i32(),
+                    _ => 1i32,
+                }
+                child.abort()
+                return .Ok(code)
+            }
+            .Ok(.None) => {
+                let _ = (try std.tasks.sleep(std.time.millis(10i64))).ok()
+            }
+            .Err(e) => {
+                child.abort()
+                return .Err("$e")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Real Bun base-process IPC helper (#17116, #17117, #17118, #17119)
+// ============================================================================
+
+/// Resolves the Bun binary path, honoring `PI_BUN_BIN` first (upstream Pi convention).
+pub fn r38_resolve_bun_bin() -> str
+    needs { std.sys.Env, std.sys.Fs }
+{
+    match std.sys.Env.var("PI_BUN_BIN") {
+        .Some(p) if p.len() > 0u64 => return p,
+        _ => {}
+    }
+    if (try std.sys.Fs.exists("/home/linuxbrew/.linuxbrew/bin/bun")).ok() ?? false {
+        return "/home/linuxbrew/.linuxbrew/bin/bun"
+    }
+    "bun"
+}
+
+
+// ============================================================================
+// 3. Real Bun process-lock holder helper for SIGKILL / SIGTERM / SIGSTOP / race
+//    (#17257, #17260, #17261, #17263, #17264, #17265, #17266, #17267, #17269)
+// ============================================================================
+
+/// Probes a real OS `flock` lock file using non-blocking exclusive lock acquisition.
+/// Returns `"free"` when acquirable immediately (and immediately releases), `"held"` when blocked.
+pub fn r38_probe_flock_state(host: ProcessLockHost, name: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    match host.try_lock(name) {
+        .Ok(.Some(lock)) => {
+            lock.release()
+            lock.dispose()
+            .Ok("free")
+        }
+        .Ok(.None) => .Ok("held"),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Checks whether a PID is still alive by inspecting `/proc/<pid>`.
+pub fn r38_pid_alive(pid: u32) -> bool
+    needs { std.sys.Fs }
+{
+    (try std.sys.Fs.exists("/proc/$pid")).ok() ?? false
+}
+
+/// Waits until `marker_path` exists on disk (up to `max_iters * 10ms`).
+pub fn r38_wait_for_file(marker_path: str, max_iters: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    for _ in 0..max_iters {
+        if (try std.sys.Fs.exists(marker_path)).ok() ?? false {
+            return true
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(10i64))).ok()
+    }
+    false
+}
+
+/// Writes a Bun script that acquires a real exclusive OS `flock` via `python3 -c` helper or
+/// `flock` CLI and reports ready. Uses `flock -x -n <lock_path>` so the OS kernel owns the lock
+/// and frees it atomically on SIGKILL/SIGTERM while never inheriting it across `O_CLOEXEC`.
+pub fn r38_spawn_flock_holder(
+    lock_path: str,
+    ready_path: str,
+    mode: str,
+) -> Result<std.sys.IoChild, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let bun_bin = r38_resolve_bun_bin()
+    let script = if mode == "stay" {
+        "exec 9>\"$lock_path\"; flock -x -n 9 || exit 2; echo ready > \"$ready_path\"; exec sleep 60"
+    } else if mode == "block" {
+        "exec 9>\"$lock_path\"; flock -x -n 9 || exit 2; echo ready > \"$ready_path\"; \"$bun_bin\" -e 'const end = Date.now() + 10000; while (Date.now() < end) {}'"
+    } else {
+        // Spawn a grandchild with fd 9 closed (9>&-) so killing the holder frees the flock immediately!
+        // Publish PID atomically via temp file + mv so readers never see an empty file.
+        "exec 9>\"$lock_path\"; flock -x -n 9 || exit 2; \"$bun_bin\" -e 'const c = Bun.spawn([\"sleep\",\"60\"], { stdin: \"ignore\", stdout: \"ignore\", stderr: \"ignore\" }); c.unref(); console.log(c.pid);' 9>&- > \"$ready_path.tmp\" && mv \"$ready_path.tmp\" \"$ready_path\"; exec sleep 60"
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+/// Spawns a racing process that cycles acquire/verify-exclusive/release `iters` times on `lock_path`.
+pub fn r38_spawn_flock_racer(
+    lock_path: str,
+    marker_path: str,
+    iters: u64,
+) -> Result<std.sys.IoChild, str>
+    needs { std.sys.Process }
+{
+    let script = "i=0; while [ $$i -lt $iters ]; do flock -x \"$lock_path\" sh -c 'if [ -e \"$$0\" ]; then exit 99; fi; echo $$$$ > \"$$0\"; rm -f \"$$0\"' \"$marker_path\" || exit $$?; i=$$((i+1)); done"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+/// Sends a real POSIX signal (`SIGKILL=9`, `SIGTERM=15`, `SIGSTOP=19`, `SIGCONT=18`) to `pid`.
+pub fn r38_kill_pid(pid: u32, sig: i32) -> Result<(), str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-$sig")
+    std.sys.arg(mut cmd, "$pid")
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+/// Real `http_admit` helper wiring relay verification for `#16486` (`node/http/admission.test.ts`).
+/// Calls the production `http_admit` function from `node_http_r21.blood` directly.
+pub fn r38_admit_relayed_request(
+    headers: [(str, str)],
+    relays: [HttpRelaySpec],
+) -> HttpAdmitted {
+    http_admit(headers, HttpConnection.loopback_8788(), [], relays)
+}

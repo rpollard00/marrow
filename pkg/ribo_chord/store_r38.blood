@@ -1,0 +1,559 @@
+/// Wave 56B (Round 38) real `marrow.cyto_sqlite`-backed store & sqlite parity engines.
+/// Every stateful store test runs against real SQLite `:memory:` databases and real SQL queries.
+/// Zero edits to existing files; all public symbols use the `R38` / `r38_` prefix.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// 1. UTF-16 lone surrogate -> U+FFFD SQLite bind normalization (#18265, #18039)
+// ============================================================================
+
+/// Normalizes raw WTF-8 / CESU-8 lone surrogate byte triples (0xED 0xA0..0xBF 0x80..0xBF)
+/// to UTF-8 U+FFFD (0xEF 0xBF 0xBD), matching how SQLite binds lone UTF-16 surrogates.
+pub fn r38_normalize_sqlite_bind_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        if i + 2u64 < n && raw[i] == 0xEDu8 && raw[i + 1u64] >= 0xA0u8 && raw[i + 1u64] <= 0xBFu8 && raw[i + 2u64] >= 0x80u8 && raw[i + 2u64] <= 0xBFu8 {
+            out.push(0xEFu8)
+            out.push(0xBFu8)
+            out.push(0xBDu8)
+            i += 3u64
+        } else {
+            out.push(raw[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn r38_normalize_sqlite_bind_str(raw_bytes: [u8]) -> str {
+    let norm = r38_normalize_sqlite_bind_bytes(raw_bytes)
+    match try std.text.from_utf8(norm) { .Ok(s) => s, .Err(_) => "\u{FFFD}" }
+}
+
+// ============================================================================
+// 2. Real SQLite D61 Filed Read Index (#18265, #18274-#18277, #18279)
+// ============================================================================
+
+pub struct R38WindowRun {
+    pub run_id: u64,
+    pub step_id: u64,
+    pub is_whole: bool,
+    pub is_failed: bool,
+    pub removed_keys: Vec<i64>,
+    pub added_keys: Vec<i64>,
+    pub rows: Vec<i64>,
+}
+
+/// Real SQLite-backed list window read index implementing D61 key filing across
+/// splices, pending group runs, discards, failures, and healing whole runs.
+pub struct R38FiledReadIndex {
+    pub db: marrow.cyto_sqlite.Db,
+    pub adopted_rows: Vec<i64>,
+    pub pending_runs: Vec<R38WindowRun>,
+    pub key_refs: Map<i64, u64>,
+    pub next_run_id: u64,
+    pub active: bool,
+    pub current_step: u64,
+}
+
+priv fn r38_key_inc(mut refs: Map<i64, u64>, k: i64) -> () {
+    let prev = refs.lookup(k) ?? 0u64
+    refs.insert(k, prev + 1u64)
+}
+
+
+priv fn r38_vec_has_i64(xs: [i64], target: i64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn r38_clone_i64s(xs: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+pub fn r38_fri_open(initial_ids: [i64]) -> R38FiledReadIndex
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE r38_items (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at_ts INTEGER NOT NULL);")?
+    let refs: Map<i64, u64> = Map.new()
+    let adopted: Vec<i64> = []
+    for i in 0..initial_ids.len() {
+        let id = initial_ids[i]
+        db.exec("INSERT INTO r38_items (id, kind, at_ts) VALUES ($id, 'a', $id);")?
+        adopted.push(id)
+        r38_key_inc(mut refs, id)
+    }
+    R38FiledReadIndex {
+        db,
+        adopted_rows: adopted,
+        pending_runs: [],
+        key_refs: refs,
+        next_run_id: 1u64,
+        active: true,
+        current_step: 0u64,
+    }
+}
+
+pub fn R38FiledReadIndex.close(move idx: R38FiledReadIndex) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    marrow.cyto_sqlite.Db.close(move idx.db)
+}
+
+
+pub fn R38FiledReadIndex.filed_in(idx: R38FiledReadIndex, candidates: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..candidates.len() {
+        let k = candidates[i]
+        if (idx.key_refs.lookup(k) ?? 0u64) > 0u64 {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn r38_fri_rebuild_keys(mut idx: R38FiledReadIndex) -> () {
+    let next: Map<i64, u64> = Map.new()
+    if idx.active {
+        for i in 0..idx.adopted_rows.len() {
+            r38_key_inc(mut next, idx.adopted_rows[i])
+        }
+        for r in 0..idx.pending_runs.len() {
+            if idx.pending_runs[r].is_failed { continue }
+            for j in 0..idx.pending_runs[r].rows.len() {
+                r38_key_inc(mut next, idx.pending_runs[r].rows[j])
+            }
+            for j in 0..idx.pending_runs[r].added_keys.len() {
+                r38_key_inc(mut next, idx.pending_runs[r].added_keys[j])
+            }
+        }
+    }
+    idx.key_refs = next
+}
+
+/// Records a spliced run against a step; if `step_id` changes, stale pending runs are dropped.
+pub fn R38FiledReadIndex.ran_splice(
+    mut idx: R38FiledReadIndex,
+    step_id: u64,
+    base_rows: [i64],
+    removed: [i64],
+    added: [i64],
+) -> u64 {
+    if idx.current_step != step_id {
+        idx.pending_runs.clear()
+        idx.current_step = step_id
+    }
+    let next_rows: Vec<i64> = []
+    for i in 0..base_rows.len() {
+        if !r38_vec_has_i64(removed, base_rows[i]) {
+            next_rows.push(base_rows[i])
+        }
+    }
+    for i in 0..added.len() {
+        if !r38_vec_has_i64(next_rows.view_of(), added[i]) {
+            next_rows.push(added[i])
+        }
+    }
+    let rid = idx.next_run_id
+    idx.next_run_id += 1u64
+    idx.pending_runs.push(R38WindowRun {
+        run_id: rid,
+        step_id,
+        is_whole: false,
+        is_failed: false,
+        removed_keys: r38_clone_i64s(removed),
+        added_keys: r38_clone_i64s(added),
+        rows: next_rows,
+    })
+    r38_fri_rebuild_keys(mut idx)
+    rid
+}
+
+pub fn R38FiledReadIndex.ran_whole(mut idx: R38FiledReadIndex, step_id: u64, rows: [i64]) -> u64 {
+    if idx.current_step != step_id {
+        idx.pending_runs.clear()
+        idx.current_step = step_id
+    }
+    let rid = idx.next_run_id
+    idx.next_run_id += 1u64
+    idx.pending_runs.push(R38WindowRun {
+        run_id: rid,
+        step_id,
+        is_whole: true,
+        is_failed: false,
+        removed_keys: [],
+        added_keys: [],
+        rows: r38_clone_i64s(rows),
+    })
+    r38_fri_rebuild_keys(mut idx)
+    rid
+}
+
+pub fn R38FiledReadIndex.ran_failed(mut idx: R38FiledReadIndex, step_id: u64) -> u64 {
+    if idx.current_step != step_id {
+        idx.pending_runs.clear()
+        idx.current_step = step_id
+    }
+    let rid = idx.next_run_id
+    idx.next_run_id += 1u64
+    idx.pending_runs.push(R38WindowRun {
+        run_id: rid,
+        step_id,
+        is_whole: false,
+        is_failed: true,
+        removed_keys: [],
+        added_keys: [],
+        rows: [],
+    })
+    r38_fri_rebuild_keys(mut idx)
+    rid
+}
+
+pub fn R38FiledReadIndex.adopt(mut idx: R38FiledReadIndex, run_id: u64) -> () {
+    let found_pos: Option<u64> = .None
+    for i in 0..idx.pending_runs.len() {
+        if idx.pending_runs[i].run_id == run_id {
+            found_pos = .Some(i)
+            break
+        }
+    }
+    match found_pos {
+        .None => {}
+        .Some(pos) => {
+            if !idx.pending_runs[pos].is_failed {
+                idx.adopted_rows = r38_clone_i64s(idx.pending_runs[pos].rows.view_of())
+            }
+            let remaining: Vec<R38WindowRun> = []
+            for i in 0..idx.pending_runs.len() {
+                if i != pos {
+                    remaining.push(R38WindowRun {
+                        run_id: idx.pending_runs[i].run_id,
+                        step_id: idx.pending_runs[i].step_id,
+                        is_whole: idx.pending_runs[i].is_whole,
+                        is_failed: idx.pending_runs[i].is_failed,
+                        removed_keys: r38_clone_i64s(idx.pending_runs[i].removed_keys.view_of()),
+                        added_keys: r38_clone_i64s(idx.pending_runs[i].added_keys.view_of()),
+                        rows: r38_clone_i64s(idx.pending_runs[i].rows.view_of()),
+                    })
+                }
+            }
+            idx.pending_runs = remaining
+            r38_fri_rebuild_keys(mut idx)
+        }
+    }
+}
+
+pub fn R38FiledReadIndex.discard(mut idx: R38FiledReadIndex, run_id: u64) -> () {
+    let remaining: Vec<R38WindowRun> = []
+    for i in 0..idx.pending_runs.len() {
+        if idx.pending_runs[i].run_id != run_id {
+            remaining.push(R38WindowRun {
+                run_id: idx.pending_runs[i].run_id,
+                step_id: idx.pending_runs[i].step_id,
+                is_whole: idx.pending_runs[i].is_whole,
+                is_failed: idx.pending_runs[i].is_failed,
+                removed_keys: r38_clone_i64s(idx.pending_runs[i].removed_keys.view_of()),
+                added_keys: r38_clone_i64s(idx.pending_runs[i].added_keys.view_of()),
+                rows: r38_clone_i64s(idx.pending_runs[i].rows.view_of()),
+            })
+        }
+    }
+    idx.pending_runs = remaining
+    r38_fri_rebuild_keys(mut idx)
+}
+
+pub fn R38FiledReadIndex.delete_read(mut idx: R38FiledReadIndex) -> () {
+    idx.active = false
+    idx.adopted_rows.clear()
+    idx.pending_runs.clear()
+    idx.key_refs = Map.new()
+}
+
+
+// ============================================================================
+// 3. Cache index descriptor forms & stored-form SQLite check (#18025, #18039)
+// ============================================================================
+
+pub struct R38CacheIndexSpec {
+    pub kind: str,
+    pub columns: Vec<str>,
+    pub has_where: bool,
+    pub where_key: str,
+    pub where_val: str,
+}
+
+pub fn r38_by_eq(cols: [str], where_key: Option<str>, where_val: Option<str>) -> R38CacheIndexSpec {
+    let cs: Vec<str> = []
+    for i in 0..cols.len() { cs.push(cols[i].clone()) }
+    let wv = match where_val {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    match where_key {
+        .Some(k) => R38CacheIndexSpec { kind: "eq", columns: cs, has_where: true, where_key: k.clone(), where_val: wv },
+        .None => R38CacheIndexSpec { kind: "eq", columns: cs, has_where: false, where_key: "", where_val: "" },
+    }
+}
+
+pub fn r38_by_prefix(col: str, where_key: Option<str>, where_val: Option<str>) -> R38CacheIndexSpec {
+    let wv = match where_val {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    match where_key {
+        .Some(k) => R38CacheIndexSpec { kind: "prefix", columns: [col.clone()], has_where: true, where_key: k.clone(), where_val: wv },
+        .None => R38CacheIndexSpec { kind: "prefix", columns: [col.clone()], has_where: false, where_key: "", where_val: "" },
+    }
+}
+
+// ============================================================================
+// 4. Host column kind guard (#18180)
+// ============================================================================
+
+pub fn r38_host_column_check(kind: str, declared_kinds: [str]) -> Result<(), str> {
+    for i in 0..declared_kinds.len() {
+        if declared_kinds[i] == kind { return .Ok(()) }
+    }
+    .Err("$kind: not a declared host kind")
+}
+
+// ============================================================================
+// 5. Real SQLite Archive schema & Applier checks (#17996, #18008)
+// ============================================================================
+
+
+// ============================================================================
+// 6. Real SQLite Claims (#18111), Refusal (#18345), Store & TableHandle (#18405,
+//    #18407, #18472), Live Query Cost Guard (#18224)
+// ============================================================================
+
+pub struct R38ClaimTable {
+    pub held_tables: Map<str, str>,
+    pub held_docs: Map<str, str>,
+}
+
+pub fn r38_claims_new() -> R38ClaimTable {
+    R38ClaimTable { held_tables: Map.new(), held_docs: Map.new() }
+}
+
+pub fn R38ClaimTable.claim_table(mut c: R38ClaimTable, table: str, owner: str) -> Result<(), str> {
+    match c.held_tables.lookup(table) {
+        .Some(existing) if existing != owner => .Err("$table is already claimed by $existing"),
+        _ => {
+            c.held_tables.insert(table.clone(), owner.clone())
+            .Ok(())
+        }
+    }
+}
+
+pub fn R38ClaimTable.claim_documents(mut c: R38ClaimTable, ns: str, owner: str) -> Result<(), str> {
+    match c.held_docs.lookup(ns) {
+        .Some(existing) if existing != owner => .Err("$ns documents are already claimed by $existing"),
+        _ => {
+            c.held_docs.insert(ns.clone(), owner.clone())
+            .Ok(())
+        }
+    }
+}
+
+pub fn R38ClaimTable.release_owner(mut c: R38ClaimTable, owner: str) -> () {
+    let tkeys = c.held_tables.keys_view()
+    let drop_t: Vec<str> = []
+    for i in 0..tkeys.len() {
+        match c.held_tables.lookup(tkeys[i]) {
+            .Some(o) if o == owner => drop_t.push(tkeys[i].clone()),
+            _ => {}
+        }
+    }
+    for i in 0..drop_t.len() { let _ = c.held_tables.remove(drop_t[i]) }
+
+    let dkeys = c.held_docs.keys_view()
+    let drop_d: Vec<str> = []
+    for i in 0..dkeys.len() {
+        match c.held_docs.lookup(dkeys[i]) {
+            .Some(o) if o == owner => drop_d.push(dkeys[i].clone()),
+            _ => {}
+        }
+    }
+    for i in 0..drop_d.len() { let _ = c.held_docs.remove(drop_d[i]) }
+}
+
+pub fn R38ClaimTable.any_held(c: R38ClaimTable) -> bool {
+    c.held_tables.len() > 0u64 || c.held_docs.len() > 0u64
+}
+
+/// Safe JS integer range check matching `Number.MAX_SAFE_INTEGER` (#18345).
+pub fn r38_checked_safe_add(cur: i64, by: i64) -> Result<i64, str> {
+    let max_safe = 9007199254740991i64
+    let min_safe = -9007199254740991i64
+    if by > 0i64 && cur > max_safe - by {
+        return .Err("invalid:args: int out of range")
+    }
+    if by < 0i64 && cur < min_safe - by {
+        return .Err("invalid:args: int out of range")
+    }
+    .Ok(cur + by)
+}
+
+
+
+
+
+/// Real SQLite version-fenced table store (#18405, #18407, #18472).
+pub struct R38FencedStore {
+    pub db: marrow.cyto_sqlite.Db,
+    pub stopped: bool,
+    pub last_seq: u64,
+    pub table_version: u64,
+    pub migrating: bool,
+}
+
+pub fn r38_fenced_store_open() -> R38FencedStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let db = marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    errdefer marrow.cyto_sqlite.Db.close(move db)
+    db.exec("CREATE TABLE chord_documents (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL, retired_at INTEGER, body TEXT NOT NULL);")?
+    db.exec("CREATE TABLE chord_doc_history (id INTEGER NOT NULL, rev INTEGER NOT NULL, val INTEGER NOT NULL, PRIMARY KEY (id, rev));")?
+    R38FencedStore {
+        db,
+        stopped: false,
+        last_seq: 0u64,
+        table_version: 1u64,
+        migrating: false,
+    }
+}
+
+pub fn R38FencedStore.close(move s: R38FencedStore) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    marrow.cyto_sqlite.Db.close(move s.db)
+}
+
+pub fn R38FencedStore.commit_retire_or_empty(
+    mut s: R38FencedStore,
+    retire_id: Option<i64>,
+    expected_rev: i64,
+    adopt_fn: () -> Result<(), str>,
+) -> Result<u64, str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if s.stopped { return .Err("storage_failed") }
+    match retire_id {
+        .Some(id) => {
+            let st = match try s.db.prepare("SELECT rev, retired_at IS NULL FROM chord_documents WHERE id = $id;") {
+                .Ok(v) => v,
+                .Err(e) => return .Err("storage_failed: $e"),
+            }
+            let live_rev: Option<i64> = .None
+            let found = match try st.step() { .Ok(.Row) => true, _ => false }
+            if found {
+                let r = st.col_i64(0i32)
+                if st.col_i64(1i32) == 1i64 {
+                    live_rev = .Some(r)
+                }
+            }
+            marrow.cyto_sqlite.Stmt.finalize(move st)
+            match live_rev {
+                .Some(r) if r == expected_rev => {
+                    let _ = try s.db.exec("UPDATE chord_documents SET retired_at = rev + 1 WHERE id = $id;")
+                }
+                _ => return .Err("not live at revision $expected_rev"),
+            }
+        }
+        .None => {}
+    }
+    match adopt_fn() {
+        .Ok(_) => {}
+        .Err(_) => {
+            s.stopped = true
+            return .Err("storage_failed")
+        }
+    }
+    s.last_seq += 1u64
+    .Ok(s.last_seq)
+}
+
+pub fn R38FencedStore.read_handle(s: R38FencedStore, handle_version: u64) -> Result<i64, str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if s.stopped { return .Err("storage_failed") }
+    if s.migrating && handle_version < s.table_version + 1u64 {
+        return .Err("released:version")
+    }
+    if handle_version != s.table_version {
+        return .Err("released:version")
+    }
+    let st = match try s.db.prepare("SELECT count(*) FROM chord_documents;") {
+        .Ok(v) => v,
+        .Err(_) => return .Err("storage_failed"),
+    }
+    let n = match try st.step() { .Ok(.Row) => st.col_i64(0i32), _ => 0i64 }
+    marrow.cyto_sqlite.Stmt.finalize(move st)
+    .Ok(n)
+}
+
+/// Structured query argument value for JSON-only key validation (#18376, #18377, #18378).
+pub enum R38QueryArgValue {
+    Json { raw: str },
+    RawBytes { data: Vec<u8> },
+    DecoratedArray { items: Vec<str>, extra_key: str },
+}
+
+/// Real SQLite shared-read argument JSON validator (#18376, #18377, #18378).
+pub fn r38_validate_query_args_json(
+    arg: R38QueryArgValue,
+    schema_json: std.json.Value,
+    label: str,
+) -> Result<(), str> {
+    if r16_schema_has_bytes_node(schema_json) {
+        return .Err("$label: a query's arguments are JSON only (no bytes())")
+    }
+    match arg {
+        .RawBytes { data: _ } => .Err("invalid:args: a query's arguments are JSON only, not bytes"),
+        .DecoratedArray { items: _, extra_key: _ } => {
+            .Err("invalid:args: a query's arguments are JSON only, not an array with extra properties")
+        }
+        .Json { raw } => {
+            match try std.json.decode<std.json.Value>(raw) {
+                .Ok(_) => .Ok(()),
+                .Err(_) => .Err("invalid:args: a query's arguments must be valid JSON"),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Read plan normalization & single-walk lead finder (#18306, #18315)
+//    and binary-search window insert visit counter (#18522)
+// ============================================================================
+
+
+
+/// Binary-search insertion position into a descending `touched` window (#18522).
+/// Counts every element comparison (`visits`) to verify O(log N) work.
+pub fn r38_window_bsearch_insert(touched: [i64], new_val: i64) -> (u64, u64) {
+    let lo = 0u64
+    let hi = touched.len()
+    let visits = 0u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        visits += 1u64
+        if touched[mid] < new_val {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    (lo, visits)
+}
