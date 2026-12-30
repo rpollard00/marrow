@@ -1067,6 +1067,34 @@ pub fn SessionDocEngine.observe_doc(
     .Some((oid, val_json))
 }
 
+/// Attaches a synchronous document observer with cancellation check (`#23757`):
+/// if `abort_flag` is already tripped, rejects immediately without pinning or attaching.
+pub fn SessionDocEngine.observe_doc_with_cancel(
+    mut eng: SessionDocEngine,
+    sess: DurableSession,
+    def: DocDefinition,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    now_ms: i64,
+    abort_flag: std.sync.Atomic<bool>
+) -> Result<Option<(u64, str)>, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(sess)?
+    if abort_flag.load(.Acquire) {
+        return .Err("cancelled")
+    }
+    let res = eng.observe_doc(sess, def, scope, key, now_ms)?
+    if abort_flag.load(.Acquire) {
+        if res is .Some((oid, _)) {
+            let _ = eng.detach_observer(oid)
+        }
+        return .Err("cancelled")
+    }
+    .Ok(res)
+}
+
 /// Acquires a buffered document watch (`session.watchDoc`) with optional read-only migration
 /// hydration (never writes to SQLite) and optional atomic cancellation flag.
 pub fn SessionDocEngine.watch_doc_with_cancel(
@@ -1195,6 +1223,53 @@ pub fn SessionDocEngine.watch_doc_cancellable_with_gate(
         pending_context_values: []
     })
     .Ok(.Some(oid))
+}
+
+
+/// Dispatches queued plain-observer events in round-robin emission order (so every observer
+/// sees retirement before any observer sees recreation). A handler returning `.Ok(detach_ids)`
+/// detaches each listed observer ID immediately, preventing further deliveries from the same
+/// commit; returning `.Err(msg)` reports `listener_error`, detaches the throwing observer,
+/// and records `WatchEndKind.ListenerError`.
+pub fn SessionDocEngine.dispatch_plain_observers(
+    mut eng: SessionDocEngine,
+    handler: (u64, DocObserverEvent) -> Result<Vec<u64>, str>
+) -> u64 {
+    let max_len: u64 = 0u64
+    for i in 0..eng.observers.len() {
+        if !eng.observers[i].is_watch && eng.observers[i].events.len() > max_len {
+            max_len = eng.observers[i].events.len()
+        }
+    }
+    let delivered: u64 = 0u64
+    for round in 0..max_len {
+        for i in 0..eng.observers.len() {
+            if eng.observers[i].is_watch || !eng.observers[i].active { continue }
+            if round >= eng.observers[i].events.len() { continue }
+            let oid = eng.observers[i].id
+            let ev = eng.observers[i].events[round].clone()
+            delivered += 1u64
+            match handler(oid, ev) {
+                .Ok(detach_ids) => {
+                    for di in 0..detach_ids.len() {
+                        let target = detach_ids[di]
+                        for k in 0..eng.observers.len() {
+                            if eng.observers[k].id == target {
+                                eng.observers[k].active = false
+                                eng.observers[k].events = []
+                            }
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    eng.observers[i].active = false
+                    eng.observers[i].closed_end = .Some(.ListenerError { message: msg.clone() })
+                    eng.reports.push("listener_error:$msg")
+                }
+            }
+        }
+    }
+    delivered
 }
 
 /// Returns the watch's current delivered value (acquisition revision until delivery begins).
@@ -1405,7 +1480,7 @@ pub fn SessionDocEngine.observer_events(eng: SessionDocEngine, obs_id: u64) -> V
     []
 }
 
-priv fn notify_doc_observers_full(
+priv fn notify_doc_observers_mode(
     mut eng: SessionDocEngine,
     kind: str,
     scope: marrow.cyto_core.DocumentScope,
@@ -1417,10 +1492,14 @@ priv fn notify_doc_observers_full(
     recreated: bool,
     commit_seq: u64,
     is_memory: bool,
-    ctx_values: Vec<(str, str)>
+    ctx_values: Vec<(str, str)>,
+    include_plain: bool,
+    include_watch: bool
 ) -> () {
     for i in 0..eng.observers.len() {
         if !eng.observers[i].active { continue }
+        if eng.observers[i].is_watch && !include_watch { continue }
+        if !eng.observers[i].is_watch && !include_plain { continue }
         if eng.observers[i].kind != kind || eng.observers[i].scope != scope || eng.observers[i].key != key {
             continue
         }
@@ -1515,6 +1594,26 @@ priv fn notify_doc_observers_full(
             close_token: 0u64
         })
     }
+}
+
+priv fn notify_doc_observers_full(
+    mut eng: SessionDocEngine,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    new_version: u32,
+    value_json: str,
+    ops: Vec<DocOp>,
+    retired: bool,
+    recreated: bool,
+    commit_seq: u64,
+    is_memory: bool,
+    ctx_values: Vec<(str, str)>
+) -> () {
+    notify_doc_observers_mode(
+        mut eng, kind, scope, key, new_version, value_json, ops, retired, recreated,
+        commit_seq, is_memory, ctx_values, true, true
+    )
 }
 
 priv fn notify_doc_observers(
@@ -2497,10 +2596,30 @@ pub fn SessionDocEngine.commit_doc_mutations_with_ctx(
             continue
         }
         if recreated_same_addr {
-            notify_doc_observers_full(
+            let old_val = d.value_json.clone()
+            for ri in 0..staged_retires.len() {
+                let (rd, _) = staged_retires[ri].clone()
+                if rd.kind == d.kind && rd.scope == d.scope && rd.key == d.key {
+                    old_val = prev_values.lookup(rd.id) ?? rd.value_json.clone()
+                    break
+                }
+            }
+            // Watches receive one folded `{ retired: true, value: new_val, ops: [ReplaceRoot] }` frame.
+            // Plain `observeDoc` observers receive retirement first (so throw/detach stops recreation
+            // and leaves nothing pinned), then the recreation delivery if still active.
+            notify_doc_observers_mode(
+                mut eng, d.kind.clone(), d.scope, d.key.clone(), d.version,
+                d.value_json.clone(), [DocOp.ReplaceRoot { value_json: d.value_json.clone() }],
+                true, true, seq, false, ctx_vals, false, true
+            )
+            notify_doc_observers_mode(
+                mut eng, d.kind.clone(), d.scope, d.key.clone(), d.version,
+                old_val, [], true, false, seq, false, ctx_vals, true, false
+            )
+            notify_doc_observers_mode(
                 mut eng, d.kind, d.scope, d.key, d.version,
                 d.value_json, [DocOp.ReplaceRoot { value_json: d.value_json.clone() }],
-                true, true, seq, false, ctx_vals
+                false, false, seq, false, ctx_vals, true, false
             )
             continue
         }
