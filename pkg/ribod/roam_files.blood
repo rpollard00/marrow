@@ -725,3 +725,561 @@ pub fn resolve_written_file_path(
     }
     .Several { paths: matches_full, shown: matches_shown, partial: partial_search }
 }
+
+// ===========================================================================
+// Pi directory layout, privacy checks, port persistence, private store,
+// atomic private write, and staged restore swaps (`apps/roam/src/files.ts`).
+// ===========================================================================
+
+pub const MAX_SOCKET_PATH_BYTES: u64 = 108u64
+pub const SUPERVISOR_SOCK_SUFFIX_BYTES: u64 = 16u64
+
+@derive(Eq, Show)
+pub struct PosixOwnerRules {
+    pub owners: Vec<u32> = []
+    pub groups: Vec<u32> = []
+}
+
+@derive(Eq, Show)
+pub struct UndeclaredPort {
+    pub port: u16
+    pub picked: bool
+}
+
+/// Computes `PiDirs` for `platform` (`"linux"` / `"darwin"`), honoring XDG vars on Linux only.
+pub fn pi_dirs_on(platform: str, env: Map<str, str>, home: str, name: str) -> PiDirs {
+    let base = std.path.normalize(home)
+    let use_xdg = platform != "darwin"
+    let cfg_root = if use_xdg {
+        match env.get_cloned("XDG_CONFIG_HOME") {
+            .Some(v) if !v.is_empty() => std.path.normalize(v)
+            _ => std.path.join(base, ".config")
+        }
+    } else {
+        std.path.join(base, "Library/Application Support")
+    }
+    let data_root = if use_xdg {
+        match env.get_cloned("XDG_DATA_HOME") {
+            .Some(v) if !v.is_empty() => std.path.normalize(v)
+            _ => std.path.join(base, ".local/share")
+        }
+    } else {
+        std.path.join(base, "Library/Application Support")
+    }
+    let state_root = if use_xdg {
+        match env.get_cloned("XDG_STATE_HOME") {
+            .Some(v) if !v.is_empty() => std.path.normalize(v)
+            _ => std.path.join(base, ".local/state")
+        }
+    } else {
+        std.path.join(base, "Library/Application Support")
+    }
+    let cache_root = if use_xdg {
+        match env.get_cloned("XDG_CACHE_HOME") {
+            .Some(v) if !v.is_empty() => std.path.normalize(v)
+            _ => std.path.join(base, ".cache")
+        }
+    } else {
+        std.path.join(base, "Library/Caches")
+    }
+    let config = std.path.join(cfg_root, "pi/pis/$name")
+    let data = std.path.join(data_root, "pi/pis/$name")
+    let state = std.path.join(state_root, "pi/pis/$name")
+    let cache = std.path.join(cache_root, "pi/pis/$name")
+    let plugins: Vec<str> = [
+        std.path.join(data, "plugins"),
+        std.path.join(data_root, "pi/plugins"),
+    ]
+    PiDirs {
+        config,
+        plugins,
+        data: data.clone(),
+        state: state.clone(),
+        cache,
+        log: std.path.join(state, "logs/server.log"),
+        sources: std.path.join(data, "plugin-sources"),
+        copies: std.path.join(data, "plugin-copies"),
+    }
+}
+
+/// Computes `PiDirs` for `--dir <dir>` resolving relative paths against `cwd`.
+pub fn pi_dirs_for_dir_in(cwd: str, dir: str) -> PiDirs {
+    let abs = if dir.starts_with("/") {
+        std.path.normalize(dir)
+    } else {
+        std.path.normalize(std.path.join(cwd, dir))
+    }
+    pi_dirs_for_dir(abs)
+}
+
+priv fn u32_in(xs: [u32], needle: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn check_trusted_read_run_dir(path: str, rules: PosixOwnerRules) -> Option<str> needs { std.sys.Fs, RoamNetFfi } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return .None
+    }
+    let (uid, gid, mode) = match try file_owner_meta(path) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    let my_uid = RoamNetFfi.geteuid()
+    if !rules.owners.is_empty() {
+        if !u32_in(rules.owners.view_of(), uid) {
+            return .Some("$path holds what Pi Roam reads and runs: owned by uid $uid, mode ${format_octal_mode(mode)}: not owned by uid $my_uid")
+        }
+    } else if uid != my_uid && uid != 0u32 {
+        return .Some("$path holds what Pi Roam reads and runs: owned by uid $uid, mode ${format_octal_mode(mode)}: not owned by uid $my_uid")
+    }
+    if (mode & 0o002u32) != 0u32 {
+        return .Some("$path holds what Pi Roam reads and runs: owned by uid $uid, mode ${format_octal_mode(mode)}: others may write it; chmod o-w it")
+    }
+    if (mode & 0o020u32) != 0u32 {
+        let allowed_group = if !rules.groups.is_empty() {
+            u32_in(rules.groups.view_of(), gid)
+        } else {
+            gid == RoamNetFfi.getegid()
+        }
+        if !allowed_group {
+            return .Some("$path holds what Pi Roam reads and runs: owned by uid $uid, mode ${format_octal_mode(mode)}: group $gid may write it; chmod g-w it")
+        }
+    }
+    .None
+}
+
+priv fn check_parent_not_world_writable_unsticky(path: str) -> Option<str> needs { std.sys.Fs, RoamNetFfi } {
+    let parent = match (try std.path.parent(std.path.normalize(path))) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    if !((try std.sys.Fs.exists(parent)).ok() ?? false) {
+        return .None
+    }
+    let (_, _, mode) = match try file_owner_meta(parent) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    if (mode & 0o002u32) != 0u32 && (mode & 0o1000u32) == 0u32 {
+        return .Some("$parent is a parent directory which other users may change (mode ${format_octal_mode(mode)})")
+    }
+    .None
+}
+
+priv fn make_dir_all_private(path: str) -> () needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    let norm = std.path.normalize(path)
+    if !((try std.sys.Fs.exists(norm)).ok() ?? false) {
+        if (try std.path.parent(norm)) is .Ok(par) {
+            if par != norm && !((try std.sys.Fs.exists(par)).ok() ?? false) {
+                make_dir_all_private(par)?
+            }
+        }
+        if (try std.sys.Fs.create_dir_mode(norm, 0o700u32)) is .Err(e) {
+            if !((try std.sys.Fs.exists(norm)).ok() ?? false) {
+                fail .Runtime { msg: "cannot create directory $norm: $e" }
+            }
+        }
+    }
+    let rc = RoamNetFfi.chmod(std.bytes.of_str(norm).view_of(), 0o700u32)
+    if rc < 0 {
+        fail .Runtime { msg: "cannot chmod $norm (errno ${net_errno(rc)})" }
+    }
+}
+
+priv fn check_socket_path_len(data_dir: str) -> Option<str> {
+    if data_dir.len() + SUPERVISOR_SOCK_SUFFIX_BYTES > MAX_SOCKET_PATH_BYTES {
+        return .Some("data directory path '$data_dir' is longer than the $MAX_SOCKET_PATH_BYTES this system allows for its sockets")
+    }
+    .None
+}
+
+/// Opens and validates a Pi's directories:
+/// - Validates family folder, config, and plugin roots BEFORE creating/modifying data/state/cache.
+/// - Leaves `config` mode untouched and keeps logical path (even when symlinked), never creating it.
+/// - Refuses linked cache pointing to a world-writable target (leaving target untouched).
+/// - Cleans only Pi Roam's own entries (`workers`, `v8`) from a world-writable non-symlink cache.
+/// - Checks socket path length on `data` only (not `config`/`state`/`cache`).
+/// - Creates/tightens `data`, `state`, and `cache` to `0o700` and returns their real paths.
+pub fn open_pi_dirs(
+    dirs: PiDirs,
+    plugin_roots: [str],
+    owner_rules: PosixOwnerRules
+) -> PiDirs needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    // 1. Validate family folder + plugin roots + config BEFORE touching data/state/cache.
+    if dirs.plugins.len() >= 2u64 {
+        if (try std.path.parent(dirs.plugins[1])) is .Ok(family) {
+            if check_trusted_read_run_dir(family, owner_rules) is .Some(msg) {
+                fail .Runtime { msg }
+            }
+        }
+    }
+    if check_trusted_read_run_dir(dirs.config, owner_rules) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+    let cfg_plugins = std.path.join(dirs.config, "plugins")
+    if check_trusted_read_run_dir(cfg_plugins, owner_rules) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+    for i in 0..plugin_roots.len() {
+        if check_trusted_read_run_dir(plugin_roots[i], owner_rules) is .Some(msg) {
+            fail .Runtime { msg }
+        }
+    }
+
+    // 2. Validate cache symlink target BEFORE cleaning or changing cache mode.
+    if (try file_lstat_meta(dirs.cache)) is .Ok((_, _, _, is_sym)) && is_sym {
+        let resolved_cache = (try std.sys.Fs.resolve(dirs.cache)).ok() ?? dirs.cache.clone()
+        if (try file_owner_meta(resolved_cache)) is .Ok((_, _, tmode)) {
+            if (tmode & 0o002u32) != 0u32 {
+                fail .Runtime { msg: "${dirs.cache} is a link to $resolved_cache, which others may write to" }
+            }
+        }
+    }
+
+    // 3. Validate parents of state/cache (sticky bit required if world-writable).
+    if check_parent_not_world_writable_unsticky(dirs.state) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+    if check_parent_not_world_writable_unsticky(dirs.cache) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+
+    // 4. Validate socket path length on data dir ONLY.
+    if check_socket_path_len(dirs.data) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+
+    // 5. If cache existed world-writable (not symlink), remove only Pi Roam's own entries.
+    if (try file_lstat_meta(dirs.cache)) is .Ok((_, _, cmode, is_sym)) && !is_sym && (cmode & 0o002u32) != 0u32 {
+        let own_entries: Vec<str> = ["workers", "v8"]
+        for i in 0..own_entries.len() {
+            let p = std.path.join(dirs.cache, own_entries[i])
+            if (try std.sys.Fs.exists(p)).ok() ?? false {
+                let _ = (try std.sys.Fs.remove_tree(p)).ok()
+            }
+        }
+    }
+
+    // 6. Create/tighten data, state, cache to 0o700 (never create or chmod config).
+    //    Use `create_dir_mode` recursively so a permissive process umask (e.g. 000) never
+    //    creates world-writable intermediate parents that later fail privacy checks.
+    let priv_dirs: Vec<str> = [dirs.data.clone(), dirs.state.clone(), dirs.cache.clone()]
+    for i in 0..priv_dirs.len() {
+        let d = priv_dirs[i]
+        make_dir_all_private(d)?
+    }
+
+    let real_data = (try std.sys.Fs.resolve(dirs.data)).ok() ?? dirs.data.clone()
+    let real_state = (try std.sys.Fs.resolve(dirs.state)).ok() ?? dirs.state.clone()
+    let real_cache = (try std.sys.Fs.resolve(dirs.cache)).ok() ?? dirs.cache.clone()
+    PiDirs {
+        config: dirs.config.clone(),
+        plugins: dirs.plugins.clone(),
+        data: real_data.clone(),
+        state: real_state.clone(),
+        cache: real_cache,
+        log: std.path.join(real_state, "logs/server.log"),
+        sources: std.path.join(real_data, "plugin-sources"),
+        copies: std.path.join(real_data, "plugin-copies"),
+    }
+}
+
+/// Validates a data directory before opening or inspecting its sockets.
+priv fn validate_data_dir_common(path: str, home: str, require_private: bool) -> str
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { RoamCliError }
+{
+    let norm = std.path.normalize(path)
+    let real = (try std.sys.Fs.resolve(norm)).ok() ?? norm.clone()
+    let real_home = (try std.sys.Fs.resolve(std.path.normalize(home))).ok() ?? std.path.normalize(home)
+    if real == "/" || real == real_home {
+        fail .Runtime { msg: "$real must be a directory of Pi Roam's own" }
+    }
+    if check_socket_path_len(real) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+    if check_parent_not_world_writable_unsticky(norm) is .Some(msg) {
+        fail .Runtime { msg }
+    }
+    if (try file_owner_meta(real)) is .Ok((uid, _, mode)) {
+        let my_uid = RoamNetFfi.geteuid()
+        if my_uid != 0u32 && uid != my_uid {
+            fail .Runtime { msg: "the data directory $real belongs to another user (uid $uid)" }
+        }
+        if require_private && !is_private_mode(mode) {
+            fail .Runtime { msg: "the data directory $real is not private (mode ${format_octal_mode(mode)})" }
+        }
+    }
+    real
+}
+
+/// Opens a data directory, refusing root/home/other-user/unsticky-parent/too-long paths,
+/// and creates/tightens it to mode `0o700`.
+pub fn open_data_dir(path: str, home: str) -> str needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    let real = validate_data_dir_common(path, home, false)?
+    if !((try std.sys.Fs.exists(real)).ok() ?? false) {
+        if (try std.sys.Fs.make_dir_all(real)) is .Err(e) {
+            fail .Runtime { msg: "cannot create data directory $real: $e" }
+        }
+    }
+    let rc = RoamNetFfi.chmod(std.bytes.of_str(real).view_of(), 0o700u32)
+    if rc < 0 {
+        fail .Runtime { msg: "cannot chmod data directory $real (errno ${net_errno(rc)})" }
+    }
+    real
+}
+
+/// Validates an existing data directory without creating or modifying it.
+/// Returns `None` if it does not exist.
+pub fn existing_data_dir(path: str, home: str) -> Option<str> needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return .None
+    }
+    let real = validate_data_dir_common(path, home, true)?
+    .Some(real)
+}
+
+/// Lists valid Pi-named subdirectories under `pis_root` (ignoring files and invalid names like dotfiles).
+pub fn list_pis_dirs(pis_root: str, home: str) -> Vec<(str, PiDirs)> needs { std.sys.Fs } {
+    let out: Vec<(str, PiDirs)> = []
+    if (try std.sys.Fs.list(pis_root)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if marrow.ribo_core.is_pi_name(nm) {
+                let full = std.path.join(pis_root, nm)
+                if (try std.sys.Fs.stat(full)) is .Ok(st) && st.kind == .Dir {
+                    names.push(nm.clone())
+                }
+            }
+        }
+        names.sort()
+        for i in 0..names.len() {
+            let nm = names[i]
+            out.push((nm.clone(), pi_dirs_in(home, nm)))
+        }
+    }
+    out
+}
+
+/// Reads `port.json` from `data_dir`, validating `"port"` is an integer in `1..=65535`.
+pub fn picked_port(data_dir: str) -> Option<u16> needs { std.sys.Fs } fails { RoamCliError } {
+    let path = std.path.join(data_dir, "port.json")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    match try std.json.decode<std.json.Value>(raw.trim()) {
+        .Ok(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                if keys[i] == "port" {
+                    if values[i] is .Number { value: num } {
+                        if num.text.contains(".") || num.text.contains("e") || num.text.contains("E") {
+                            fail .Runtime { msg: "\"port\" must be a port number" }
+                        }
+                        let pv_opt: Option<u64> = try std.num.parse_u64(num.text)
+                        if pv_opt is .Some(pv) && pv >= 1u64 && pv <= 65_535u64 {
+                            return .Some(pv.to_u16())
+                        }
+                    }
+                    fail .Runtime { msg: "\"port\" must be a port number" }
+                }
+            }
+            fail .Runtime { msg: "\"port\" must be a port number" }
+        }
+        _ => fail .Runtime { msg: "\"port\" must be a port number" }
+    }
+}
+
+/// Persists a picked port to `<data_dir>/port.json` with mode `0o600` (file + dir fsynced).
+pub fn keep_picked_port(data_dir: str, port: u16) -> () needs { RoamNetFfi } fails { RoamCliError } {
+    if port == 0u16 {
+        fail .Runtime { msg: "\"port\" must be a port number" }
+    }
+    let body = "{\"port\":$port}"
+    match try write_file_atomic(data_dir, "port.json", body, 0o600u32) {
+        .Ok(()) => ()
+        .Err(e) => fail .Runtime { msg: "cannot write port.json: $e" }
+    }
+}
+
+/// Resolves the port for a Pi when `pi.json` does not declare one.
+/// Uses real paths so a symlinked `HOME` still recognizes the default Pi (8799).
+pub fn undeclared_port(data_dir: str, default_data_dir: str) -> UndeclaredPort
+    needs { std.sys.Fs }
+    fails { RoamCliError }
+{
+    if picked_port(data_dir)? is .Some(p) {
+        return UndeclaredPort { port: p, picked: true }
+    }
+    let rd = (try std.sys.Fs.resolve(data_dir)).ok() ?? std.path.normalize(data_dir)
+    let rdd = (try std.sys.Fs.resolve(default_data_dir)).ok() ?? std.path.normalize(default_data_dir)
+    if rd == rdd {
+        return UndeclaredPort { port: ROAM_DEFAULT_PORT, picked: false }
+    }
+    UndeclaredPort { port: 0u16, picked: false }
+}
+
+priv fn norm_win_parts(raw: str) -> Vec<str> {
+    let lower = raw.lower()
+    let norm = lower.replace("\\", "/")
+    let parts = norm.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if out.len() > 1u64 {
+                let _ = (try out.pop()).ok()
+            }
+            continue
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Case-insensitive Windows strict-descendant check (matching `insideFolder` in `files.ts`).
+pub fn inside_windows_folder(child: str, parent: str) -> bool {
+    let cp = norm_win_parts(child)
+    let pp = norm_win_parts(parent)
+    if pp.is_empty() || cp.len() <= pp.len() {
+        return false
+    }
+    for i in 0..pp.len() {
+        if cp[i] != pp[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Atomically writes `data` to `path` with mode `0o600`, fsyncing the file and then its directory.
+pub fn write_private(path: str, data: str) -> () needs { RoamNetFfi } fails { RoamCliError } {
+    let norm = std.path.normalize(path)
+    let parent = match (try std.path.parent(norm)) {
+        .Ok(p) => p
+        .Err(_) => "."
+    }
+    let name = basename_of(norm)
+    match try write_file_atomic(parent, name, data, 0o600u32) {
+        .Ok(()) => ()
+        .Err(e) => fail .Runtime { msg: "write_private $norm failed: $e" }
+    }
+}
+
+/// Atomically writes `data` to `path` with mode `0o600`, recording `"file"` then `"directory"`
+/// sync steps after real `fsync` calls (`#8276` / `#12683`).
+pub fn write_private_traced(path: str, data: str, mut sync_log: Vec<str>) -> () needs { RoamNetFfi } fails { RoamCliError } {
+    let norm = std.path.normalize(path)
+    let parent = match (try std.path.parent(norm)) {
+        .Ok(p) => p
+        .Err(_) => "."
+    }
+    let name = basename_of(norm)
+    match try write_file_atomic(parent, name, data, 0o600u32) {
+        .Ok(()) => {
+            sync_log.push("file")
+            if (try fsync_directory(parent)).is_ok() {
+                sync_log.push("directory")
+            }
+        }
+        .Err(e) => fail .Runtime { msg: "write_private $norm failed: $e" }
+    }
+}
+
+/// Opens a SQLite store and enforces mode `0o600` on the database file and its `-wal`/`-shm` journals.
+pub fn open_private_store(store_path: str) -> marrow.cyto_sqlite.Db
+    needs { std.sys.Fs, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+    fails { RoamCliError }
+{
+    let db = match try marrow.cyto_sqlite.Db.open(store_path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail .Runtime { msg: "cannot open private store $store_path: $e" }
+    }
+    let _ = RoamNetFfi.chmod(std.bytes.of_str(store_path).view_of(), 0o600u32)
+    let wal = "$store_path-wal"
+    if (try std.sys.Fs.exists(wal)).ok() ?? false {
+        let _ = RoamNetFfi.chmod(std.bytes.of_str(wal).view_of(), 0o600u32)
+    }
+    let shm = "$store_path-shm"
+    if (try std.sys.Fs.exists(shm)).ok() ?? false {
+        let _ = RoamNetFfi.chmod(std.bytes.of_str(shm).view_of(), 0o600u32)
+    }
+    db
+}
+
+/// Path to the staging folder used to replace a Pi's data directory atomically across restarts.
+pub fn staged_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "staged")
+}
+
+/// Marks `<data_dir>/staged` as complete durably (file + dir fsynced).
+pub fn complete_staged(data_dir: str) -> () needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    let dir = staged_dir(data_dir)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail .Runtime { msg: "cannot create staged dir $dir: $e" }
+    }
+    match try write_file_atomic(dir, ".complete", "1", 0o600u32) {
+        .Ok(()) => ()
+        .Err(e) => fail .Runtime { msg: "cannot mark staged complete: $e" }
+    }
+}
+
+/// Removes `.complete` from `<data_dir>/staged` and fsyncs the staging folder durably.
+/// Idempotent: returns `false` when already unmarked, `true` when it removed and flushed `.complete`.
+pub fn unmark_staged(data_dir: str) -> bool needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    let dir = staged_dir(data_dir)
+    let mark = std.path.join(dir, ".complete")
+    if !((try std.sys.Fs.exists(mark)).ok() ?? false) {
+        return false
+    }
+    if (try std.sys.Fs.remove(mark)) is .Err(e) {
+        fail .Runtime { msg: "cannot remove staged mark $mark: $e" }
+    }
+    if (try fsync_directory(dir)) is .Err(e) {
+        fail .Runtime { msg: "cannot flush staged dir $dir: $e" }
+    }
+    true
+}
+
+/// Applies `<data_dir>/staged` on startup:
+/// - No staged dir: no-op.
+/// - Incomplete staged dir (no `.complete`): drops `staged`, leaving `data_dir` untouched.
+/// - Complete staged dir: replaces each named entry in `data_dir`, keeps unstaged entries, removes `staged`.
+/// - Crash-interrupted swap (already-moved entry absent from `staged`): moves remaining entries and finishes.
+pub fn take_staged(data_dir: str) -> () needs { std.sys.Fs, RoamNetFfi } fails { RoamCliError } {
+    let dir = staged_dir(data_dir)
+    if !((try std.sys.Fs.exists(dir)).ok() ?? false) {
+        return ()
+    }
+    let mark = std.path.join(dir, ".complete")
+    if !((try std.sys.Fs.exists(mark)).ok() ?? false) {
+        let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+        let _ = (try fsync_directory(data_dir)).ok()
+        return ()
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es
+        .Err(e) => fail .Runtime { msg: "cannot list staged dir $dir: $e" }
+    }
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm == ".complete" { continue }
+        let src = std.path.join(dir, nm)
+        let dst = std.path.join(data_dir, nm)
+        if (try std.sys.Fs.exists(dst)).ok() ?? false {
+            if (try std.sys.Fs.remove_tree(dst)) is .Err(e) {
+                fail .Runtime { msg: "cannot replace $dst from staged: $e" }
+            }
+        }
+        if (try std.sys.Fs.rename(src, dst)) is .Err(e) {
+            fail .Runtime { msg: "cannot move staged entry $src -> $dst: $e" }
+        }
+    }
+    let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+    let _ = (try fsync_directory(data_dir)).ok()
+}

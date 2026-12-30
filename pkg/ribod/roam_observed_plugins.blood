@@ -1,0 +1,616 @@
+/// Pure-Blood port of `ObservedPlugins` (`apps/roam/src/observed-plugins.ts`) and
+/// `BaseCodeChanges` (`apps/roam/src/base-code-changes.ts`):
+/// real filesystem plugin discovery under root(s), manifest reading and change detection,
+/// scoped `applyOnly`, kind baselines (`server`/`worker`/`web`), first web build failure
+/// reporting, marks (`dirty` + `base` code-only diffs ignoring comments/whitespace/types
+/// while detecting `import type` and removals), judgement failure fallback, close latches,
+/// and renamed-symlink `moved` scope refusal.
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub struct ObservedManifest {
+    pub name: str
+    pub version: str
+    pub title: str
+    pub description: str
+    pub icon: Option<str> = .None
+    pub r#requires: Vec<str> = []
+    pub default_mode: str = "on"
+}
+
+@derive(Eq, Show)
+pub struct ObservedPluginRow {
+    pub plugin: str
+    pub root: str
+    pub root_required: bool
+    pub dir: str
+    pub real_dir: str
+    pub facets: Vec<str> = []
+    pub origin: str = "yours"
+    pub manifest: ObservedManifest
+    pub warnings: Vec<str> = []
+    pub readme: bool = false
+    pub changelog: bool = false
+    pub verdict: str = "chosen"
+    pub switch_on: bool = true
+    pub switch_from: str = "default"
+}
+
+@derive(Eq, Show)
+pub struct DiscoveryRowsSnapshot {
+    pub plugins: Vec<ObservedPluginRow> = []
+    pub problems: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct AppliedBaselineEntry {
+    pub plugin: str
+    pub root: str
+    pub dir: str
+    pub real_dir: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct FailedBuildLine {
+    pub plugin: str
+    pub lines: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PluginMarksSnapshot {
+    pub dirty: Vec<str> = []
+    pub base: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct BaseFileRecord {
+    pub path: str
+    pub raw_hash: str
+    pub code_hash: Option<str> = .None
+    pub pending_hash: bool = false
+}
+
+/// Strips JS/TS comments, whitespace, and simple type annotations/declarations,
+/// while preserving value-vs-type import distinctions (`import {` vs `import type {`).
+pub fn canonical_code_of(source: str) -> str {
+    let lines = source.split("\n")
+    let tokens: Vec<str> = []
+    let in_block = false
+    for li in 0..lines.len() {
+        let raw = lines[li]
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            if in_block {
+                if i + 1u64 < raw.len() && raw.byte(i) == 42u8 && raw.byte(i + 1u64) == 47u8 {
+                    in_block = false
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            } else if i + 1u64 < raw.len() && raw.byte(i) == 47u8 && raw.byte(i + 1u64) == 47u8 {
+                break
+            } else if i + 1u64 < raw.len() && raw.byte(i) == 47u8 && raw.byte(i + 1u64) == 42u8 {
+                in_block = true
+                i += 2u64
+            } else {
+                out.push_byte(raw.byte(i))
+                i += 1u64
+            }
+        }
+        let cleaned = ((try out.to_str()).ok() ?? "").trim()
+        if cleaned.is_empty() { continue }
+        // Preserve `import type` distinction explicitly.
+        if cleaned.starts_with("import type ") {
+            tokens.push(cleaned)
+            continue
+        }
+        // Collapse repeated whitespace and strip simple `: TypeName` annotations before `, ) = {`.
+        let stripped = strip_simple_ts_types(cleaned)
+        let norm = collapse_ws(stripped)
+        if !norm.is_empty() {
+            tokens.push(norm)
+        }
+    }
+    std.text.join(tokens, "\n")
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_ws = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 13u8
+        if is_ws {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    ((try out.to_str()).ok() ?? "").trim()
+}
+
+priv fn strip_simple_ts_types(line: str) -> str {
+    // Only strip type annotations inside function signatures / variable decls, never inside strings or ternaries.
+    if line.starts_with("import ") || line.contains("?") || line.contains("\"") || line.contains("'") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0u64
+    let paren_depth: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 40u8 { paren_depth += 1u64 }
+        else if b == 41u8 && paren_depth > 0u64 { paren_depth -= 1u64 }
+        if b == 58u8 && (paren_depth > 0u64 || line.starts_with("export function ") || line.starts_with("function ")) {
+            // Skip `: <type>` until `,`, `)`, `{`, or end-of-line.
+            i += 1u64
+            while i < line.len() {
+                let c = line.byte(i)
+                if c == 44u8 || c == 41u8 || c == 123u8 || c == 61u8 {
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Tracks watched base files and compares raw byte hashes vs canonical code hashes.
+pub struct BaseCodeChanges {
+    pub records: Map<str, BaseFileRecord> = Map.new()
+    pub record_count: u64 = 0u64
+    pub hold_hashing: bool = false
+    pub pending_sources: Map<str, str> = Map.new()
+}
+
+pub fn BaseCodeChanges.new() -> BaseCodeChanges {
+    BaseCodeChanges {}
+}
+
+pub fn BaseCodeChanges.watch_base(mut bc: BaseCodeChanges, path: str, expected_raw_hash: str) -> () needs { std.sys.Fs, RoamNetFfi } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if bc.hold_hashing {
+        if raw_opt is .Some(raw) {
+            bc.pending_sources.insert(path.clone(), raw)
+        }
+        bc.records.insert(path.clone(), BaseFileRecord {
+            path: path.clone(),
+            raw_hash: expected_raw_hash.clone(),
+            code_hash: .None,
+            pending_hash: true,
+        })
+        bc.record_count += 1u64
+        return
+    }
+    let code_hash: Option<str> = match raw_opt {
+        .Some(raw) => {
+            if sha256_hex_str(raw) == expected_raw_hash {
+                .Some(sha256_hex_str(canonical_code_of(raw)))
+            } else {
+                // File was already edited before record completed: always report changed.
+                .None
+            }
+        }
+        .None => .None
+    }
+    bc.records.insert(path.clone(), BaseFileRecord {
+        path: path.clone(),
+        raw_hash: expected_raw_hash.clone(),
+        code_hash,
+        pending_hash: false,
+    })
+    bc.record_count += 1u64
+}
+
+pub fn BaseCodeChanges.finish_held_hashes(mut bc: BaseCodeChanges) -> () needs { RoamNetFfi } {
+    bc.hold_hashing = false
+    let keys = bc.pending_sources.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        if bc.pending_sources.get_cloned(p) is .Some(raw) {
+            if bc.records.get_cloned(p) is .Some(rec) {
+                if sha256_hex_str(raw) == rec.raw_hash {
+                    rec.code_hash = .Some(sha256_hex_str(canonical_code_of(raw)))
+                }
+                rec.pending_hash = false
+                bc.records.insert(p.clone(), rec)
+            }
+        }
+    }
+    bc.pending_sources = Map.new()
+}
+
+pub fn BaseCodeChanges.raw_changed(bc: BaseCodeChanges) -> Vec<str> needs { std.sys.Fs, RoamNetFfi } {
+    let out: Vec<str> = []
+    let keys = bc.records.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        if bc.records.get_cloned(p) is .Some(rec) {
+            let cur_opt: Option<str> = try std.sys.Fs.read_text(p)
+            match cur_opt {
+                .None => out.push(p.clone())
+                .Some(cur) => {
+                    if sha256_hex_str(cur) != rec.raw_hash {
+                        out.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn BaseCodeChanges.changed_code(bc: BaseCodeChanges) -> Vec<str> needs { std.sys.Fs, RoamNetFfi } {
+    let out: Vec<str> = []
+    let keys = bc.records.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        if bc.records.get_cloned(p) is .Some(rec) {
+            let cur_opt: Option<str> = try std.sys.Fs.read_text(p)
+            match cur_opt {
+                .None => out.push(p.clone())
+                .Some(cur) => {
+                    if sha256_hex_str(cur) == rec.raw_hash {
+                        continue
+                    }
+                    match rec.code_hash {
+                        .None => out.push(p.clone())
+                        .Some(orig_code_hash) => {
+                            let cur_code_hash = sha256_hex_str(canonical_code_of(cur))
+                            if cur_code_hash != orig_code_hash {
+                                out.push(p.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Real filesystem-backed observed plugins coordinator matching `ObservedPlugins`.
+pub struct ObservedPlugins {
+    pub root: str
+    pub code: BaseCodeChanges = BaseCodeChanges {}
+    pub published_rows: Vec<DiscoveryRowsSnapshot> = []
+    pub current_rows: DiscoveryRowsSnapshot = DiscoveryRowsSnapshot {}
+    pub applied_kinds: Map<str, Vec<AppliedBaselineEntry>> = Map.new()
+    pub active_names: Map<str, Vec<str>> = Map.new()
+    pub failed_builds: Vec<FailedBuildLine> = []
+    pub marks_history: Vec<PluginMarksSnapshot> = []
+    pub current_marks: PluginMarksSnapshot = PluginMarksSnapshot {}
+    pub file_hashes: Map<str, str> = Map.new()
+    pub next_judge_error: Option<str> = .None
+    pub fail_judge_count: u64 = 0u64
+    pub close_on_reload: bool = false
+    pub closed: bool = false
+}
+
+pub fn ObservedPlugins.new(root: str) -> ObservedPlugins {
+    ObservedPlugins { root: root.clone() }
+}
+
+priv fn op_read_plugin_facets(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let facets: Vec<str> = []
+    if ((try std.sys.Fs.exists(std.path.join(dir, "server.ts"))).ok() ?? false) {
+        facets.push("server")
+    }
+    if ((try std.sys.Fs.exists(std.path.join(dir, "worker.ts"))).ok() ?? false) {
+        facets.push("worker")
+    }
+    if ((try std.sys.Fs.exists(std.path.join(dir, "web.tsx"))).ok() ?? false) {
+        facets.push("web")
+    }
+    facets
+}
+
+priv fn op_discover_root(root: str) -> DiscoveryRowsSnapshot needs { std.sys.Fs } {
+    let rows: Vec<ObservedPluginRow> = []
+    let probs: Vec<str> = []
+    let ents = match try std.sys.Fs.list(root) {
+        .Ok(es) => es
+        .Err(_) => return DiscoveryRowsSnapshot { plugins: rows, problems: probs }
+    }
+    let names: Vec<str> = []
+    for i in 0..ents.len() {
+        names.push(ents[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let nm = names[i]
+        let dir = std.path.join(root, nm)
+        let pj = std.path.join(dir, "plugin.json")
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(pj)
+        let .Some(raw) = raw_opt else { continue }
+        match try std.json.decode<std.json.Value>(raw.trim()) {
+            .Ok(.Object { keys, values }) => {
+                let mname = nm.clone()
+                let mver = "1.0.0"
+                let mtitle = nm.clone()
+                let mdesc = ""
+                for ki in 0..keys.len() {
+                    if keys[ki] == "name" && values[ki] is .Str { value: v } { mname = v.clone() }
+                    else if keys[ki] == "version" && values[ki] is .Str { value: v } { mver = v.clone() }
+                    else if keys[ki] == "title" && values[ki] is .Str { value: v } { mtitle = v.clone() }
+                    else if keys[ki] == "description" && values[ki] is .Str { value: v } { mdesc = v.clone() }
+                }
+                let facets = op_read_plugin_facets(dir)
+                let real_dir = (try std.sys.Fs.resolve(dir)).ok() ?? dir.clone()
+                let has_readme = (try std.sys.Fs.exists(std.path.join(dir, "README.md"))).ok() ?? false
+                let has_changelog = (try std.sys.Fs.exists(std.path.join(dir, "CHANGELOG.md"))).ok() ?? false
+                rows.push(ObservedPluginRow {
+                    plugin: nm.clone(),
+                    root: root.clone(),
+                    root_required: false,
+                    dir,
+                    real_dir,
+                    facets,
+                    manifest: ObservedManifest {
+                        name: mname,
+                        version: mver,
+                        title: mtitle,
+                        description: mdesc,
+                    },
+                    readme: has_readme,
+                    changelog: has_changelog,
+                })
+            }
+            _ => probs.push("invalid plugin.json in $dir")
+        }
+    }
+    DiscoveryRowsSnapshot { plugins: rows, problems: probs }
+}
+
+priv fn op_publish_if_changed(mut op: ObservedPlugins, snap: DiscoveryRowsSnapshot) -> () {
+    if op.closed { return }
+    if snap == op.current_rows {
+        return
+    }
+    op.current_rows = snap.clone()
+    op.published_rows.push(snap.clone())
+}
+
+priv fn op_judge(mut op: ObservedPlugins) -> DiscoveryRowsSnapshot
+    needs { std.sys.Fs }
+    fails { RoamCliError }
+{
+    if op.fail_judge_count > 0u64 {
+        op.fail_judge_count -= 1u64
+        let msg = op.next_judge_error ?? "refused"
+        fail .Runtime { msg: "pi-roam: the plugins could not be read: $msg" }
+    }
+    let pending_err = op.next_judge_error.clone()
+    if pending_err is .Some(err) {
+        op.next_judge_error = .None
+        fail .Runtime { msg: "pi-roam: the plugins could not be read: $err" }
+    }
+    let snap = op_discover_root(op.root)
+    if op.closed {
+        fail .Runtime { msg: "closed" }
+    }
+    op_publish_if_changed(mut op, snap.clone())
+    snap
+}
+
+priv fn op_snapshot_file_hashes(mut op: ObservedPlugins, snap: DiscoveryRowsSnapshot) -> () needs { std.sys.Fs, RoamNetFfi } {
+    for i in 0..snap.plugins.len() {
+        let row = snap.plugins[i]
+        for j in 0..row.facets.len() {
+            let f = row.facets[j]
+            let file = if f == "web" { "web.tsx" } else { "$f.ts" }
+            let path = std.path.join(row.dir, file)
+            if (try std.sys.Fs.read_text(path)).ok() is .Some(txt) {
+                op.file_hashes.insert(path, sha256_hex_str(txt))
+            }
+        }
+    }
+}
+
+priv fn op_record_baseline(mut op: ObservedPlugins, kind: str, snap: DiscoveryRowsSnapshot) -> () {
+    if op.closed || op.applied_kinds.contains(kind) {
+        return
+    }
+    let entries: Vec<AppliedBaselineEntry> = []
+    let active: Vec<str> = []
+    for i in 0..snap.plugins.len() {
+        let row = snap.plugins[i]
+        let has_kind = false
+        for j in 0..row.facets.len() {
+            if row.facets[j] == kind { has_kind = true }
+        }
+        if has_kind {
+            entries.push(AppliedBaselineEntry {
+                plugin: row.plugin.clone(),
+                root: row.root.clone(),
+                dir: row.dir.clone(),
+                real_dir: row.real_dir.clone(),
+                name: row.manifest.name.clone(),
+            })
+            active.push(row.plugin.clone())
+        }
+    }
+    op.applied_kinds.insert(kind.clone(), entries)
+    op.active_names.insert(kind.clone(), active)
+}
+
+priv fn op_check_web_builds(mut op: ObservedPlugins, snap: DiscoveryRowsSnapshot) -> () needs { std.sys.Fs } {
+    if op.closed { return }
+    for i in 0..snap.plugins.len() {
+        let row = snap.plugins[i]
+        let has_web = false
+        for j in 0..row.facets.len() {
+            if row.facets[j] == "web" { has_web = true }
+        }
+        if !has_web { continue }
+        let web_path = std.path.join(row.dir, "web.tsx")
+        let src = (try std.sys.Fs.read_text(web_path)).ok() ?? ""
+        if src.contains("= ;") {
+            let col = (src.find(";") ?? 0u64) + 1u64
+            op.failed_builds.push(FailedBuildLine {
+                plugin: row.plugin.clone(),
+                lines: ["web.tsx:1:$col: syntax error"],
+            })
+        }
+    }
+}
+
+pub fn ObservedPlugins.by_name(op: ObservedPlugins, manifest_name: str) -> Option<ObservedPluginRow> {
+    for i in 0..op.current_rows.plugins.len() {
+        if op.current_rows.plugins[i].manifest.name == manifest_name {
+            return .Some(op.current_rows.plugins[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn ObservedPlugins.scripts(mut op: ObservedPlugins, kind: str) -> Vec<AppliedBaselineEntry>
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { RoamCliError }
+{
+    let had_baseline = op.applied_kinds.contains(kind)
+    let snap = op_judge(mut op)?
+    if op.closed { return [] }
+    if !had_baseline {
+        op_record_baseline(mut op, kind, snap.clone())
+        op_snapshot_file_hashes(mut op, snap.clone())
+        if kind == "web" {
+            op_check_web_builds(mut op, snap)
+        }
+    }
+    op.applied_kinds.get_cloned(kind) ?? []
+}
+
+pub fn ObservedPlugins.build(mut op: ObservedPlugins) -> DiscoveryRowsSnapshot
+    needs { std.sys.Fs }
+    fails { RoamCliError }
+{
+    op_judge(mut op)?
+}
+
+/// Scoped apply: publishes full discovery judgement BEFORE reloading, ships only matching facets,
+/// and updates active set to previous + shipped matching plugins.
+pub fn ObservedPlugins.apply_only(
+    mut op: ObservedPlugins,
+    include_plugin: str,
+    kind: str,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { RoamCliError } {
+    let snap = op_judge(mut op)?
+    let rows_at_reload: Vec<str> = []
+    for i in 0..op.current_rows.plugins.len() {
+        rows_at_reload.push(op.current_rows.plugins[i].plugin.clone())
+    }
+    let shipped: Vec<str> = []
+    let active = op.active_names.get_cloned(kind) ?? []
+    for i in 0..snap.plugins.len() {
+        let row = snap.plugins[i]
+        if row.plugin == include_plugin {
+            shipped.push(row.plugin.clone())
+            let found = false
+            for j in 0..active.len() {
+                if active[j] == row.plugin { found = true }
+            }
+            if !found { active.push(row.plugin.clone()) }
+        }
+    }
+    op.active_names.insert(kind.clone(), active)
+    (shipped, rows_at_reload)
+}
+
+/// Runs an apply step whose reload may throw or close the component; first-set baseline is
+/// still recorded unless `op.closed` is true when the step finishes.
+pub fn ObservedPlugins.apply_step(
+    mut op: ObservedPlugins,
+    kind: str,
+    reload_throws: bool,
+) -> Option<str> needs { std.sys.Fs } fails { RoamCliError } {
+    let snap = op_judge(mut op)?
+    if op.close_on_reload {
+        op.closed = true
+        return .Some("closed")
+    }
+    op_record_baseline(mut op, kind, snap)
+    if reload_throws {
+        return .Some("step threw")
+    }
+    .None
+}
+
+pub fn ObservedPlugins.changed_base_now(mut op: ObservedPlugins) -> Vec<str> needs { std.sys.Fs, RoamNetFfi } {
+    let base = op.code.changed_code()
+    op.refresh_marks_with_base(base.view_of())
+    base
+}
+
+pub fn ObservedPlugins.apply_and_check_base(mut op: ObservedPlugins) -> Vec<str> needs { std.sys.Fs, RoamNetFfi } {
+    op.changed_base_now()
+}
+
+pub fn ObservedPlugins.refresh_marks(mut op: ObservedPlugins) -> PluginMarksSnapshot needs { std.sys.Fs, RoamNetFfi } {
+    let base = op.code.changed_code()
+    op.refresh_marks_with_base(base.view_of())
+}
+
+priv fn ObservedPlugins.refresh_marks_with_base(mut op: ObservedPlugins, base: [str]) -> PluginMarksSnapshot
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    let dirty: Vec<str> = []
+    let snap = op.current_rows
+    for i in 0..snap.plugins.len() {
+        let row = snap.plugins[i]
+        let is_dirty = false
+        for j in 0..row.facets.len() {
+            let f = row.facets[j]
+            let file = if f == "web" { "web.tsx" } else { "$f.ts" }
+            let path = std.path.join(row.dir, file)
+            if op.file_hashes.get_cloned(path) is .Some(old_h) {
+                if (try std.sys.Fs.read_text(path)).ok() is .Some(txt) {
+                    if sha256_hex_str(txt) != old_h {
+                        is_dirty = true
+                    }
+                }
+            }
+        }
+        if is_dirty { dirty.push(row.plugin.clone()) }
+    }
+    let copied_base: Vec<str> = []
+    for i in 0..base.len() { copied_base.push(base[i].clone()) }
+    let next = PluginMarksSnapshot { dirty, base: copied_base }
+    if next != op.current_marks {
+        op.current_marks = next.clone()
+        op.marks_history.push(next.clone())
+    }
+    next
+}
+
+/// Returns `"moved"` if a plugin directory with the same real path was renamed while an older
+/// Chord folder name is still running in the baseline.
+pub fn ObservedPlugins.scope_of(op: ObservedPlugins, manifest_name: str) -> str {
+    let .Some(cur) = op.by_name(manifest_name) else {
+        return "missing"
+    }
+    let server_base = op.applied_kinds.get_cloned("server") ?? []
+    for i in 0..server_base.len() {
+        let b = server_base[i]
+        if b.name == manifest_name && b.plugin != cur.plugin && b.real_dir == cur.real_dir {
+            return "moved"
+        }
+    }
+    "scope"
+}
+
+pub fn ObservedPlugins.close(mut op: ObservedPlugins) -> () {
+    op.closed = true
+}

@@ -31,6 +31,7 @@ pub struct HistoryEntry {
     pub user_state: Option<str> = .None
     pub nav_state: Option<str> = .None
     pub cross_origin: bool = false
+    pub same_document: bool = true
 }
 
 @derive(Eq, Show)
@@ -828,4 +829,464 @@ pub fn SheetCoordinatorRegistry.ensure_window(mut reg: SheetCoordinatorRegistry,
 
 pub fn SheetCoordinatorRegistry.close_window(mut reg: SheetCoordinatorRegistry, window_id: str) -> bool {
     reg.coordinators.remove(window_id).is_some()
+}
+
+// ===========================================================================
+// PageHistory (`apps/roam/src/api/v1/web/page-history.ts`):
+// Serialized history moves across traversals, replaces-before-pushes ordering,
+// user traversal cancellation, stack push completion callbacks, browser write
+// refusal reporting, onNavigate leave hooks, duplicate-URL elimination,
+// backTo modal close, same-document guards, and per-window owner registry.
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum PageHistoryNavStep {
+    Push
+    Replace
+    Stay
+}
+
+@derive(Eq, Show)
+pub enum PageHistoryMove {
+    PushMove {
+        url: str
+        state: Option<str>
+        is_stack: bool = false
+        callback_id: Option<u64> = .None
+        already_left: bool = false
+    }
+    ReplaceMove {
+        target_url: Option<str>
+        state: Option<str>
+        keep_here: bool = false
+        from_page_fn: bool = false
+        append_query: Option<str> = .None
+    }
+    BackToMove {
+        target_url: Option<str>
+        state: Option<str>
+        from_page_of: bool = false
+        skip: bool = false
+    }
+    TraverseMove {
+        entry_key: str
+    }
+}
+
+@derive(Eq, Show)
+pub struct PageHistoryCallbackEvent {
+    pub id: u64
+    pub made: bool
+}
+
+/// Pure-Blood `PageHistory` owner matching upstream `page-history.ts` + `RecordedWindow`.
+pub struct PageHistory {
+    pub window_id: str
+    pub entries: Vec<HistoryEntry> = []
+    pub index: u64 = 0u64
+    pub next_entry_seq: u64 = 0u64
+    pub next_cb_id: u64 = 1u64
+    pub calls: Vec<str> = []
+    pub reported_errors: Vec<str> = []
+    pub callback_events: Vec<PageHistoryCallbackEvent> = []
+    pub pending_events: Vec<PageHistoryCallbackEvent> = []
+    pub on_navigate_step: Option<PageHistoryNavStep> = .None
+    pub on_navigate_log: Vec<str> = []
+    pub on_navigate_here_flags: Vec<bool> = []
+    pub active_traversal: Option<str> = .None
+    pub waiting_replaces: Vec<PageHistoryMove> = []
+    pub waiting_queue: Vec<PageHistoryMove> = []
+    pub refuse_next_push: bool = false
+    pub refuse_next_replace: bool = false
+    pub op_depth: u64 = 0u64
+    pub told_urls: Vec<str> = []
+}
+
+priv fn ph_page_of(url: str) -> str {
+    if (try url.find("?modal=")) is .Ok(pos) {
+        return url[0u64..pos].clone()
+    }
+    if (try url.find("&modal=")) is .Ok(pos) {
+        return url[0u64..pos].clone()
+    }
+    url.clone()
+}
+
+pub fn PageHistory.new(window_id: str, initial_entries: [HistoryEntry], initial_index: Option<u64>) -> PageHistory {
+    let list: Vec<HistoryEntry> = []
+    for i in 0..initial_entries.len() {
+        let e = initial_entries[i]
+        let key = if e.key.is_empty() { "e$i" } else { e.key.clone() }
+        list.push(HistoryEntry {
+            key,
+            url: e.url.clone(),
+            sheet_base_marker: e.sheet_base_marker.clone(),
+            entry_key: e.entry_key.clone(),
+            user_state: e.user_state.clone(),
+            nav_state: e.nav_state.clone(),
+            cross_origin: e.cross_origin,
+            same_document: e.same_document,
+        })
+    }
+    let idx = match initial_index {
+        .Some(i) if i < list.len() => i
+        _ => if list.is_empty() { 0u64 } else { list.len() - 1u64 }
+    }
+    PageHistory {
+        window_id: window_id.clone(),
+        next_entry_seq: list.len(),
+        entries: list,
+        index: idx,
+    }
+}
+
+pub fn PageHistory.urls(ph: PageHistory) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ph.entries.len() {
+        out.push(ph.entries[i].url.clone())
+    }
+    out
+}
+
+pub fn PageHistory.current_url(ph: PageHistory) -> str {
+    if ph.entries.is_empty() { return "" }
+    ph.entries[ph.index].url.clone()
+}
+
+pub fn PageHistory.current_state(ph: PageHistory) -> Option<str> {
+    if ph.entries.is_empty() { return .None }
+    ph.entries[ph.index].user_state.clone()
+}
+
+priv fn PageHistory.find_key(ph: PageHistory, key: str) -> Option<u64> {
+    for i in 0..ph.entries.len() {
+        if ph.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn PageHistory.effective_target_index(ph: PageHistory) -> u64 {
+    if ph.active_traversal is .Some(k) {
+        if ph.find_key(k) is .Some(idx) {
+            return idx
+        }
+    }
+    ph.index
+}
+
+priv fn PageHistory.emit_cb(mut ph: PageHistory, id: u64, made: bool) -> () {
+    let ev = PageHistoryCallbackEvent { id, made }
+    if ph.op_depth > 0u64 {
+        ph.pending_events.push(ev)
+    } else {
+        ph.callback_events.push(ev)
+    }
+}
+
+pub fn PageHistory.begin_operation(mut ph: PageHistory) -> () {
+    ph.op_depth += 1u64
+}
+
+pub fn PageHistory.end_operation(mut ph: PageHistory) -> () {
+    if ph.op_depth == 0u64 { return }
+    ph.op_depth -= 1u64
+    if ph.op_depth == 0u64 {
+        let pending = std.mem.take(mut ph.pending_events)
+        for i in 0..pending.len() {
+            ph.callback_events.push(pending[i].clone())
+        }
+    }
+}
+
+priv fn PageHistory.write_push(mut ph: PageHistory, url: str, state: Option<str>, cb_id: Option<u64>) -> () {
+    if ph.refuse_next_push {
+        ph.refuse_next_push = false
+        ph.reported_errors.push("SecurityError: history.pushState refused")
+        if cb_id is .Some(id) { ph.emit_cb(id, false) }
+        return
+    }
+    let key = "e${ph.next_entry_seq}"
+    ph.next_entry_seq += 1u64
+    let keep_len = ph.index + 1u64
+    while ph.entries.len() > keep_len {
+        let _ = (try ph.entries.pop()).ok()
+    }
+    ph.entries.push(HistoryEntry { key, url: url.clone(), user_state: state.clone() })
+    ph.index = ph.entries.len() - 1u64
+    ph.calls.push("pushState")
+    if cb_id is .Some(id) { ph.emit_cb(id, true) }
+}
+
+priv fn PageHistory.write_replace(mut ph: PageHistory, url: str, state: Option<str>) -> bool {
+    if ph.refuse_next_replace {
+        ph.refuse_next_replace = false
+        ph.reported_errors.push("SecurityError: history.replaceState refused")
+        return false
+    }
+    if ph.entries.is_empty() { return false }
+    ph.entries[ph.index].url = url.clone()
+    ph.entries[ph.index].user_state = state.clone()
+    ph.calls.push("replaceState")
+    true
+}
+
+priv fn PageHistory.exec_push(mut ph: PageHistory, url: str, state: Option<str>, cb_id: Option<u64>, already_left: bool) -> () {
+    let here_url = ph.current_url()
+    let step: PageHistoryNavStep = if !already_left && ph.on_navigate_step is .Some(s) {
+        ph.on_navigate_log.push("left")
+        ph.on_navigate_here_flags.push(url == here_url)
+        s
+    } else {
+        .Push
+    }
+    if !already_left && ph.on_navigate_step.is_some() {
+        ph.on_navigate_log.push("made")
+    }
+    // No two entries in a row show one address: renew current entry in place.
+    if url == here_url || step == .Replace {
+        let _ = ph.write_replace(url, state)
+        if cb_id is .Some(id) { ph.emit_cb(id, true) }
+        return
+    }
+    ph.write_push(url, state, cb_id)
+}
+
+priv fn PageHistory.exec_replace(
+    mut ph: PageHistory,
+    target_url: Option<str>,
+    state: Option<str>,
+    keep_here: bool,
+    append_query: Option<str>,
+) -> () {
+    let here = ph.current_url()
+    let next_url = if keep_here {
+        here.clone()
+    } else if append_query is .Some(q) {
+        let base = ph_page_of(here)
+        let sep = if base.contains("?") { "&" } else { "?" }
+        let u = "$base$sep$q"
+        ph.told_urls.push(u.clone())
+        u
+    } else {
+        match target_url {
+            .Some(u) => u.clone()
+            .None => return
+        }
+    }
+    let ok = ph.write_replace(next_url.clone(), state)
+    if !ok { return }
+    // If replace changed the URL to repeat the same-document entry below, traverse back to it after this turn.
+    if next_url != here && ph.index > 0u64 {
+        let below = ph.entries[ph.index - 1u64]
+        if below.same_document && below.url == next_url {
+            let below_key = below.key.clone()
+            ph.waiting_queue.push(.TraverseMove { entry_key: below_key })
+        }
+    }
+}
+
+priv fn PageHistory.exec_back_to(mut ph: PageHistory, target_url: Option<str>, state: Option<str>, from_page_of: bool) -> () {
+    let here = ph.current_url()
+    let resolved_url = if from_page_of {
+        ph_page_of(here)
+    } else {
+        match target_url {
+            .Some(u) => u.clone()
+            .None => return
+        }
+    }
+    if ph.index > 0u64 {
+        let below = ph.entries[ph.index - 1u64]
+        if below.same_document && below.url == resolved_url {
+            ph.traverse(below.key)
+            return
+        }
+    }
+    let _ = ph.write_replace(resolved_url, state)
+}
+
+pub fn PageHistory.push(mut ph: PageHistory, url: str, state: Option<str>) -> () {
+    if ph.active_traversal.is_some() {
+        ph.waiting_queue.push(.PushMove { url: url.clone(), state: state.clone(), is_stack: false, callback_id: .None })
+        return
+    }
+    ph.exec_push(url, state, .None, false)
+}
+
+/// Pushes a sheet stack entry and returns its callback ID (`made` / `not_made`).
+pub fn PageHistory.push_stack(mut ph: PageHistory, url: str, state: Option<str>) -> u64 {
+    let id = ph.next_cb_id
+    ph.next_cb_id += 1u64
+    if ph.active_traversal.is_some() {
+        ph.waiting_queue.push(.PushMove { url: url.clone(), state: state.clone(), is_stack: true, callback_id: .Some(id) })
+        return id
+    }
+    ph.exec_push(url, state, .Some(id), false)
+    id
+}
+
+/// Replaces on the current entry (or the entry a pending traversal lands on).
+/// Passing `target_url: None` with `keep_here: false` and `append_query: None` is a no-op write.
+pub fn PageHistory.replace(mut ph: PageHistory, target_url: Option<str>, state: Option<str>) -> () {
+    if target_url.is_none() {
+        return
+    }
+    if ph.active_traversal.is_some() {
+        ph.waiting_replaces.push(.ReplaceMove { target_url: target_url.clone(), state: state.clone() })
+        return
+    }
+    ph.exec_replace(target_url, state, false, .None)
+}
+
+pub fn PageHistory.replace_keep_here(mut ph: PageHistory, state: Option<str>) -> () {
+    if ph.active_traversal.is_some() {
+        ph.waiting_replaces.push(.ReplaceMove { target_url: .None, state: state.clone(), keep_here: true })
+        return
+    }
+    ph.exec_replace(.None, state, true, .None)
+}
+
+pub fn PageHistory.replace_append_query(mut ph: PageHistory, query: str, state: Option<str>) -> () {
+    if ph.active_traversal.is_some() {
+        ph.waiting_replaces.push(.ReplaceMove { target_url: .None, state: state.clone(), append_query: .Some(query.clone()) })
+        return
+    }
+    ph.exec_replace(.None, state, false, .Some(query.clone()))
+}
+
+/// Traverses to `entry_key`, holding subsequent moves until `flush_turn()` commits it.
+pub fn PageHistory.traverse(mut ph: PageHistory, entry_key: str) -> () {
+    if ph.active_traversal.is_some() {
+        ph.waiting_queue.push(.TraverseMove { entry_key: entry_key.clone() })
+        return
+    }
+    ph.active_traversal = .Some(entry_key.clone())
+}
+
+/// Modal route close: lets sheets leave first, traverses to the same-document entry below
+/// if it matches, else replaces in place.
+pub fn PageHistory.back_to(mut ph: PageHistory, target_url: Option<str>, state: Option<str>, from_page_of: bool) -> () {
+    if !from_page_of && target_url.is_none() {
+        return
+    }
+    if ph.on_navigate_step.is_some() {
+        ph.on_navigate_here_flags.push(true)
+        ph.on_navigate_log.push("left")
+    }
+    if ph.active_traversal.is_some() {
+        ph.waiting_queue.push(.BackToMove { target_url: target_url.clone(), state: state.clone(), from_page_of })
+        return
+    }
+    ph.exec_back_to(target_url, state, from_page_of)
+}
+
+/// Browser Back/Forward by the user: drops every waiting move and notifies stack pushes `made: false`.
+pub fn PageHistory.user_traverse(mut ph: PageHistory, delta: i64) -> () {
+    let cur = ph.index.to_i64()
+    let target = cur + delta
+    let max_idx = if ph.entries.is_empty() { 0 } else { ph.entries.len().to_i64() - 1 }
+    let clamped = if target < 0 { 0 } else if target > max_idx { max_idx } else { target }
+    ph.index = clamped.to_u64()
+    ph.active_traversal = .None
+    let dropped_replaces = std.mem.take(mut ph.waiting_replaces)
+    let _ = dropped_replaces
+    let dropped = std.mem.take(mut ph.waiting_queue)
+    for i in 0..dropped.len() {
+        if dropped[i] is .PushMove { callback_id: .Some(id), .. } {
+            ph.emit_cb(id, false)
+        }
+    }
+}
+
+/// Commits one asynchronous turn: completes an active traversal, drains waiting replaces
+/// on its landing entry ahead of queued pushes/traversals.
+pub fn PageHistory.flush_turn(mut ph: PageHistory) -> () {
+    let active_key = ph.active_traversal.clone()
+    if active_key is .Some(key) {
+        ph.active_traversal = .None
+        if ph.find_key(key) is .Some(idx) {
+            ph.index = idx
+            ph.calls.push("traverseTo $key")
+        }
+    }
+    // Check if the next waiting item is a chained traversal; if so, commit it now when no
+    // earlier traversal just ran, or hold it for the next turn when chaining behind one.
+    let ran_traversal = active_key.is_some()
+    let queue = std.mem.take(mut ph.waiting_queue)
+    let start_idx: u64 = 0u64
+    if !queue.is_empty() {
+        if queue[0] is .TraverseMove { entry_key } {
+            if !ran_traversal {
+                if ph.find_key(entry_key) is .Some(idx) {
+                    ph.index = idx
+                    ph.calls.push("traverseTo $entry_key")
+                }
+                start_idx = 1u64
+                for i in start_idx..queue.len() {
+                    ph.waiting_queue.push(queue[i].clone())
+                }
+                return
+            }
+            ph.active_traversal = .Some(entry_key.clone())
+            start_idx = 1u64
+            for i in start_idx..queue.len() {
+                ph.waiting_queue.push(queue[i].clone())
+            }
+            return
+        }
+    }
+    // Drain replaces ahead of queued pushes so replaces land on the traversal target in order.
+    let replaces = std.mem.take(mut ph.waiting_replaces)
+    for i in 0..replaces.len() {
+        match replaces[i] {
+            .ReplaceMove { target_url, state, keep_here, append_query, .. } => {
+                ph.exec_replace(target_url, state, keep_here, append_query)
+            }
+            _ => ()
+        }
+    }
+    for i in 0..queue.len() {
+        match queue[i] {
+            .PushMove { url, state, callback_id, already_left, .. } => {
+                ph.exec_push(url, state, callback_id, already_left)
+            }
+            .BackToMove { target_url, state, from_page_of, .. } => {
+                ph.exec_back_to(target_url, state, from_page_of)
+            }
+            .TraverseMove { entry_key } => {
+                ph.active_traversal = .Some(entry_key.clone())
+                for j in (i + 1u64)..queue.len() {
+                    ph.waiting_queue.push(queue[j].clone())
+                }
+                return
+            }
+            .ReplaceMove { target_url, state, keep_here, append_query, .. } => {
+                ph.exec_replace(target_url, state, keep_here, append_query)
+            }
+        }
+    }
+}
+
+/// Per-window `PageHistory` registry (mirrors `historyOf(window)` WeakMap identity).
+pub struct PageHistoryRegistry {
+    pub owners: Map<str, PageHistory> = Map.new()
+}
+
+pub fn PageHistoryRegistry.new() -> PageHistoryRegistry {
+    PageHistoryRegistry {}
+}
+
+pub fn PageHistoryRegistry.history_of(mut reg: PageHistoryRegistry, window_id: str, initial_url: str) -> PageHistory {
+    if reg.owners.get_cloned(window_id) is .Some(existing) {
+        return existing
+    }
+    let ph = PageHistory.new(window_id, [HistoryEntry { key: "e0", url: initial_url.clone() }], .Some(0u64))
+    reg.owners.insert(window_id.clone(), ph.clone())
+    ph
+}
+
+pub fn PageHistoryRegistry.close_window(mut reg: PageHistoryRegistry, window_id: str) -> bool {
+    reg.owners.remove(window_id).is_some()
 }

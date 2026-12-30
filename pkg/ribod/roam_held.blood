@@ -1,0 +1,555 @@
+/// Pure-Blood port of `HeldStore` (`apps/roam/src/api/v1/web/held-store.ts`):
+/// shared reference deduplication, linger timers and FIFO cap enforced once per turn,
+/// `keep()`/`unkeep()` call pinning across linger/cap/drain/reload, refused-hold episode
+/// sharing (no negative cache), `follow` union leasing and wire message tracking,
+/// re-entrant drain safety, and plugin reload lifecycle transitions.
+namespace marrow.ribod
+
+pub const HELD_LINGER_CAP: u64 = 16u64
+
+@derive(Eq, Show)
+pub struct HeldReloadState {
+    pub revision: u64 = 0u64
+    pub applying: bool = false
+}
+
+@derive(Eq, Show)
+pub enum HeldRefLifecycle {
+    Live
+    Ended
+}
+
+@derive(Eq, Show)
+pub struct HeldTakeToken {
+    pub key: str
+    pub ref_id: u64
+    pub take_id: u64
+    pub is_refusal: bool
+    pub refusal_error: Option<str> = .None
+    pub fresh: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HeldKeepToken {
+    pub ref_id: u64
+    pub keep_id: u64
+    pub active: bool = true
+}
+
+@derive(Eq, Show)
+pub struct HeldRefEntry {
+    pub ref_id: u64
+    pub key: str
+    pub contract_name: str
+    pub params_key: str
+    pub object_id: u64
+    pub state: HeldRefLifecycle = .Live
+    pub readers: u64 = 0u64
+    pub active_takes: Vec<u64> = []
+    pub active_keeps: Vec<u64> = []
+    pub lingering: bool = false
+    pub linger_deadline_ms: u64 = 0u64
+    pub taken_revision: u64 = 0u64
+    pub followed_members: Vec<str> = []
+    pub ephemeral_watches: Vec<str> = []
+    pub member_values: Map<str, i64> = Map.new()
+    pub label: str = ""
+    pub release_on_turn_end: bool = false
+    pub watch_started: bool = false
+}
+
+@derive(Eq, Show)
+pub struct HeldRefusalEpisode {
+    pub key: str
+    pub error: str
+    pub active_takes: Vec<u64> = []
+}
+
+/// Manages held remote object references for a host/store instance.
+pub struct HeldStore {
+    pub store_id: u64
+    pub linger_ms: u64 = 500u64
+    pub cap: u64 = HELD_LINGER_CAP
+    pub now_ms: u64 = 0u64
+    pub reload: HeldReloadState = HeldReloadState {}
+    pub next_ref_id: u64 = 1u64
+    pub next_object_id: u64 = 1u64
+    pub next_take_id: u64 = 1u64
+    pub next_keep_id: u64 = 1u64
+    pub made_count: u64 = 0u64
+    pub hold_attempts: u64 = 0u64
+    pub entries: Map<str, HeldRefEntry> = Map.new()
+    pub ref_id_to_key: Map<u64, str> = Map.new()
+    pub linger_order: Vec<u64> = []
+    pub refusals: Map<str, HeldRefusalEpisode> = Map.new()
+    pub sent_messages: Vec<str> = []
+    pub pending_cap_trim: bool = false
+    pub pending_turn_releases: Vec<u64> = []
+    pub valid_follow_members: Vec<str> = []
+    pub server_values: Map<str, i64> = Map.new()
+    pub closed: bool = false
+    pub on_release_retake_key: Option<(str, str, str)> = .None
+    pub last_retaken: Option<HeldTakeToken> = .None
+}
+
+pub fn HeldStore.new(store_id: u64, linger_ms: u64, cap: u64) -> HeldStore {
+    HeldStore {
+        store_id,
+        linger_ms,
+        cap,
+    }
+}
+
+priv fn hs_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn hs_remove_u64(mut xs: Vec<u64>, target: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            let _ = (try xs.remove(i)).ok()
+            return true
+        }
+    }
+    false
+}
+
+priv fn hs_entry_key(contract_name: str, params_key: str) -> str {
+    "$contract_name\0$params_key"
+}
+
+pub fn HeldStore.lingering_count(hs: HeldStore) -> u64 {
+    hs.linger_order.len()
+}
+
+pub fn HeldStore.peek(hs: HeldStore, contract_name: str, params_key: str) -> Option<u64> {
+    let k = hs_entry_key(contract_name, params_key)
+    if hs.entries.get_cloned(k) is .Some(e) && e.state == .Live {
+        return .Some(e.ref_id)
+    }
+    .None
+}
+
+pub fn HeldStore.ref_state(hs: HeldStore, ref_id: u64) -> HeldRefLifecycle {
+    if hs.ref_id_to_key.get_cloned(ref_id) is .Some(k) {
+        if hs.entries.get_cloned(k) is .Some(e) {
+            return e.state
+        }
+    }
+    .Ended
+}
+
+pub fn HeldStore.read_followed(hs: HeldStore, ref_id: u64, member: str) -> Option<i64> {
+    if hs.ref_id_to_key.get_cloned(ref_id) is .Some(k) {
+        if hs.entries.get_cloned(k) is .Some(e) && e.state == .Live {
+            if hs_contains_str(e.followed_members.view_of(), member) || hs_contains_str(e.ephemeral_watches.view_of(), member) {
+                return e.member_values.get_cloned(member)
+            }
+        }
+    }
+    .None
+}
+
+pub fn HeldStore.read_label(hs: HeldStore, ref_id: u64) -> Option<str> {
+    if hs.ref_id_to_key.get_cloned(ref_id) is .Some(k) {
+        if hs.entries.get_cloned(k) is .Some(e) && e.state == .Live {
+            return .Some(e.label.clone())
+        }
+    }
+    .None
+}
+
+/// Server-side write to a followed member; propagates to any live/lingering ref following it.
+pub fn HeldStore.server_set_member(mut hs: HeldStore, params_key: str, member: str, value: i64) -> () {
+    hs.server_values.insert("$params_key\0$member", value)
+    let raw_keys = hs.entries.keys_view()
+    let keys: Vec<str> = []
+    for i in 0..raw_keys.len() { keys.push(raw_keys[i].clone()) }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if hs.entries.get_cloned(k) is .Some(e) && e.state == .Live && e.params_key == params_key {
+            if hs_contains_str(e.followed_members.view_of(), member) || hs_contains_str(e.ephemeral_watches.view_of(), member) {
+                e.member_values.insert(member.clone(), value)
+                hs.entries.insert(k.clone(), e)
+            }
+        }
+    }
+}
+
+/// Validates follow member names against `valid_follow_members` (when configured).
+priv fn hs_validate_follow(hs: HeldStore, follow: [str]) -> Option<str> {
+    if hs.valid_follow_members.is_empty() {
+        return .None
+    }
+    for i in 0..follow.len() {
+        if !hs_contains_str(hs.valid_follow_members.view_of(), follow[i]) {
+            return .Some("member '${follow[i]}' is not a followed member")
+        }
+    }
+    .None
+}
+
+priv fn hs_populate_member(hs: HeldStore, move e: HeldRefEntry, member: str) -> HeldRefEntry {
+    let vk = "${e.params_key}\0$member"
+    let val = hs.server_values.get_cloned(vk) ?? 0
+    e.member_values.insert(member.clone(), val)
+    e
+}
+
+/// Takes a reference to `(contract_name, params_key)` with optional `follow` members.
+/// Set `fail_error` to simulate a host hold refusal.
+pub fn HeldStore.take(
+    mut hs: HeldStore,
+    contract_name: str,
+    params_key: str,
+    follow: [str],
+    fail_error: Option<str> = .None,
+) -> HeldTakeToken {
+    let k = hs_entry_key(contract_name, params_key)
+    let tid = hs.next_take_id
+    hs.next_take_id += 1u64
+
+    // Validate follow set first: a bad member refuses its taker alone without filing or sharing.
+    if !follow.is_empty() {
+        if hs_validate_follow(hs, follow) is .Some(err) {
+            return HeldTakeToken {
+                key: k,
+                ref_id: 0u64,
+                take_id: tid,
+                is_refusal: true,
+                refusal_error: .Some(err),
+                fresh: true,
+            }
+        }
+    }
+
+    // If a live entry already exists, share it and union any new follow members.
+    if hs.entries.get_cloned(k) is .Some(e) && e.state == .Live {
+        e.active_takes.push(tid)
+        e.readers = e.active_takes.len()
+        e.taken_revision = hs.reload.revision
+        e.release_on_turn_end = false
+        if e.lingering {
+            e.lingering = false
+            let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+        }
+        let added_any = false
+        for i in 0..follow.len() {
+            if !hs_contains_str(e.followed_members.view_of(), follow[i]) {
+                e.followed_members.push(follow[i].clone())
+                e = hs_populate_member(hs, move e, follow[i])
+                added_any = true
+            }
+        }
+        if added_any {
+            hs.sent_messages.push("follow")
+        }
+        let rid = e.ref_id
+        hs.entries.insert(k.clone(), e)
+        return HeldTakeToken { key: k, ref_id: rid, take_id: tid, is_refusal: false }
+    }
+
+    // Check active refusal episode sharing.
+    if fail_error is .Some(err) {
+        if hs.refusals.get_cloned(k) is .Some(ep) {
+            ep.active_takes.push(tid)
+            let ep_err = ep.error.clone()
+            hs.refusals.insert(k.clone(), ep)
+            return HeldTakeToken {
+                key: k,
+                ref_id: 0u64,
+                take_id: tid,
+                is_refusal: true,
+                refusal_error: .Some(ep_err),
+                fresh: false,
+            }
+        }
+        hs.hold_attempts += 1u64
+        let ep = HeldRefusalEpisode {
+            key: k.clone(),
+            error: err.clone(),
+            active_takes: [tid],
+        }
+        hs.refusals.insert(k.clone(), ep)
+        return HeldTakeToken {
+            key: k,
+            ref_id: 0u64,
+            take_id: tid,
+            is_refusal: true,
+            refusal_error: .Some(err.clone()),
+            fresh: true,
+        }
+    }
+
+    // Fresh hold.
+    hs.hold_attempts += 1u64
+    hs.made_count += 1u64
+    let rid = hs.next_ref_id
+    hs.next_ref_id += 1u64
+    let oid = hs.next_object_id
+    hs.next_object_id += 1u64
+    let e = HeldRefEntry {
+        ref_id: rid,
+        key: k.clone(),
+        contract_name: contract_name.clone(),
+        params_key: params_key.clone(),
+        object_id: oid,
+        readers: 1u64,
+        active_takes: [tid],
+        taken_revision: hs.reload.revision,
+        label: params_key.clone(),
+    }
+    for i in 0..follow.len() {
+        if !hs_contains_str(e.followed_members.view_of(), follow[i]) {
+            e.followed_members.push(follow[i].clone())
+            e = hs_populate_member(hs, move e, follow[i])
+        }
+    }
+    hs.sent_messages.push("hold")
+    hs.entries.insert(k.clone(), e)
+    hs.ref_id_to_key.insert(rid, k.clone())
+    HeldTakeToken { key: k, ref_id: rid, take_id: tid, is_refusal: false }
+}
+
+priv fn HeldStore.release_entry_now(mut hs: HeldStore, ref_id: u64) -> () {
+    let .Some(k) = hs.ref_id_to_key.get_cloned(ref_id) else {
+        return
+    }
+    let .Some(e) = hs.entries.get_cloned(k) else {
+        let _ = hs.ref_id_to_key.remove(ref_id)
+        return
+    }
+    if e.state == .Ended { return }
+    let params = e.params_key.clone()
+    e.state = .Ended
+    e.lingering = false
+    e.followed_members = []
+    e.ephemeral_watches = []
+    let _ = hs_remove_u64(mut hs.linger_order, ref_id)
+    hs.entries.remove(k)
+    hs.ref_id_to_key.remove(ref_id)
+    hs.sent_messages.push("release")
+    // Re-entrant retake simulation for `#8368`: abort handler retakes `b` while `a` releases.
+    if hs.on_release_retake_key is .Some((trigger_p, retake_c, retake_p)) {
+        if params == trigger_p {
+            let retaken = hs.take(retake_c, retake_p, [])
+            hs.last_retaken = .Some(retaken)
+        }
+    }
+}
+
+/// Gives back a `take()` token (idempotent).
+pub fn HeldStore.give(mut hs: HeldStore, token: HeldTakeToken) -> () {
+    if token.is_refusal {
+        if hs.refusals.get_cloned(token.key) is .Some(ep) {
+            if hs_remove_u64(mut ep.active_takes, token.take_id) {
+                if ep.active_takes.is_empty() {
+                    let _ = hs.refusals.remove(token.key)
+                } else {
+                    hs.refusals.insert(token.key.clone(), ep)
+                }
+            }
+        }
+        return
+    }
+    let .Some(k) = hs.ref_id_to_key.get_cloned(token.ref_id) else {
+        return
+    }
+    let .Some(e) = hs.entries.get_cloned(k) else {
+        return
+    }
+    if !hs_remove_u64(mut e.active_takes, token.take_id) {
+        return
+    }
+    e.readers = e.active_takes.len()
+    if !e.active_takes.is_empty() || !e.active_keeps.is_empty() {
+        hs.entries.insert(k.clone(), e)
+        return
+    }
+    // Last user gave back: if taken before current reload revision, release at turn end instead of lingering.
+    if e.taken_revision < hs.reload.revision || e.release_on_turn_end {
+        e.release_on_turn_end = true
+        e.lingering = false
+        let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+        hs.pending_turn_releases.push(e.ref_id)
+        hs.entries.insert(k.clone(), e)
+        return
+    }
+    // Begin lingering.
+    e.lingering = true
+    e.linger_deadline_ms = hs.now_ms + hs.linger_ms
+    let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+    hs.linger_order.push(e.ref_id)
+    hs.pending_cap_trim = true
+    hs.entries.insert(k.clone(), e)
+}
+
+/// Pins a live reference while an out-of-band call is in flight.
+/// Returns a token whose `unkeep()` releases the pin once (no-op for released or foreign refs).
+pub fn HeldStore.keep(mut hs: HeldStore, ref_id: u64) -> HeldKeepToken {
+    let kid = hs.next_keep_id
+    hs.next_keep_id += 1u64
+    let .Some(k) = hs.ref_id_to_key.get_cloned(ref_id) else {
+        return HeldKeepToken { ref_id, keep_id: kid, active: false }
+    }
+    let .Some(e) = hs.entries.get_cloned(k) else {
+        return HeldKeepToken { ref_id, keep_id: kid, active: false }
+    }
+    if e.state != .Live {
+        return HeldKeepToken { ref_id, keep_id: kid, active: false }
+    }
+    e.active_keeps.push(kid)
+    if e.lingering {
+        e.lingering = false
+        let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+    }
+    hs.entries.insert(k.clone(), e)
+    HeldKeepToken { ref_id, keep_id: kid, active: true }
+}
+
+pub fn HeldStore.unkeep(mut hs: HeldStore, token: HeldKeepToken) -> () {
+    if !token.active { return }
+    let .Some(k) = hs.ref_id_to_key.get_cloned(token.ref_id) else {
+        return
+    }
+    let .Some(e) = hs.entries.get_cloned(k) else {
+        return
+    }
+    if !hs_remove_u64(mut e.active_keeps, token.keep_id) {
+        return
+    }
+    if !e.active_takes.is_empty() || !e.active_keeps.is_empty() {
+        hs.entries.insert(k.clone(), e)
+        return
+    }
+    if e.taken_revision < hs.reload.revision || e.release_on_turn_end {
+        e.release_on_turn_end = true
+        e.lingering = false
+        let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+        hs.pending_turn_releases.push(e.ref_id)
+        hs.entries.insert(k.clone(), e)
+        return
+    }
+    e.lingering = true
+    e.linger_deadline_ms = hs.now_ms + hs.linger_ms
+    let _ = hs_remove_u64(mut hs.linger_order, e.ref_id)
+    hs.linger_order.push(e.ref_id)
+    hs.pending_cap_trim = true
+    hs.entries.insert(k.clone(), e)
+}
+
+/// Watches a member without adding it to the persistent hold follow set (`#8362`).
+pub fn HeldStore.watch_member(mut hs: HeldStore, ref_id: u64, member: str) -> Option<i64> {
+    let .Some(k) = hs.ref_id_to_key.get_cloned(ref_id) else { return .None }
+    let .Some(e) = hs.entries.get_cloned(k) else { return .None }
+    if !hs_contains_str(e.ephemeral_watches.view_of(), member) {
+        e.ephemeral_watches.push(member.clone())
+        e = hs_populate_member(hs, move e, member)
+    }
+    let val = e.member_values.get_cloned(member)
+    hs.entries.insert(k.clone(), e)
+    val
+}
+
+pub fn HeldStore.stop_watch_member(mut hs: HeldStore, ref_id: u64, member: str) -> () {
+    let .Some(k) = hs.ref_id_to_key.get_cloned(ref_id) else { return }
+    let .Some(e) = hs.entries.get_cloned(k) else { return }
+    let next_ephemeral: Vec<str> = []
+    for i in 0..e.ephemeral_watches.len() {
+        if e.ephemeral_watches[i] != member {
+            next_ephemeral.push(e.ephemeral_watches[i].clone())
+        }
+    }
+    e.ephemeral_watches = next_ephemeral
+    if !hs_contains_str(e.followed_members.view_of(), member) {
+        let _ = e.member_values.remove(member)
+    }
+    hs.entries.insert(k.clone(), e)
+}
+
+/// Explicitly ends a reference immediately (leaving all other references untouched).
+pub fn HeldStore.release_ref(mut hs: HeldStore, ref_id: u64) -> () {
+    hs.release_entry_now(ref_id)
+}
+
+/// Advances store time and releases any lingering references past their deadline.
+pub fn HeldStore.advance_ms(mut hs: HeldStore, delta_ms: u64) -> () {
+    hs.now_ms += delta_ms
+    let expired: Vec<u64> = []
+    for i in 0..hs.linger_order.len() {
+        let rid = hs.linger_order[i]
+        if hs.ref_id_to_key.get_cloned(rid) is .Some(k) {
+            if hs.entries.get_cloned(k) is .Some(e) && e.lingering && hs.now_ms >= e.linger_deadline_ms {
+                expired.push(rid)
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        hs.release_entry_now(expired[i])
+    }
+}
+
+/// Runs end-of-turn cleanup: stale post-reload releases (skipping retaken entries!) and cap trimming.
+pub fn HeldStore.flush_turn(mut hs: HeldStore) -> () {
+    let pending = std.mem.take(mut hs.pending_turn_releases)
+    for i in 0..pending.len() {
+        let rid = pending[i]
+        if hs.ref_id_to_key.get_cloned(rid) is .Some(k) {
+            if hs.entries.get_cloned(k) is .Some(e) {
+                if e.release_on_turn_end && e.active_takes.is_empty() && e.active_keeps.is_empty() {
+                    hs.release_entry_now(rid)
+                }
+            }
+        }
+    }
+    if hs.pending_cap_trim {
+        hs.pending_cap_trim = false
+        while hs.linger_order.len() > hs.cap {
+            let oldest = hs.linger_order[0]
+            hs.release_entry_now(oldest)
+        }
+    }
+}
+
+/// Drains every lingering reference immediately (leaving in-use/kept references).
+/// Safe against re-entrant retake during release callbacks (`#8368`).
+pub fn HeldStore.drain(mut hs: HeldStore) -> () {
+    let snapshot = std.mem.take(mut hs.linger_order)
+    for i in 0..snapshot.len() {
+        let rid = snapshot[i]
+        if hs.ref_id_to_key.get_cloned(rid) is .Some(k) {
+            if hs.entries.get_cloned(k) is .Some(e) && e.lingering && e.active_takes.is_empty() && e.active_keeps.is_empty() {
+                hs.release_entry_now(rid)
+            }
+        }
+    }
+}
+
+/// Moves the host's reload state (called on plugin apply start and end).
+pub fn HeldStore.on_reload_move(mut hs: HeldStore, applying: bool) -> () {
+    hs.reload = HeldReloadState {
+        revision: hs.reload.revision + 1u64,
+        applying,
+    }
+    hs.drain()
+}
+
+/// Closes the host: immediately ends and unfiles all references, even before state watches start.
+pub fn HeldStore.close_host(mut hs: HeldStore) -> () {
+    hs.closed = true
+    let keys = hs.entries.keys_view()
+    let ids: Vec<u64> = []
+    for i in 0..keys.len() {
+        if hs.entries.get_cloned(keys[i]) is .Some(e) {
+            ids.push(e.ref_id)
+        }
+    }
+    for i in 0..ids.len() {
+        hs.release_entry_now(ids[i])
+    }
+    hs.linger_order = []
+    hs.refusals = Map.new()
+}

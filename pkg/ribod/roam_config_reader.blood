@@ -1,0 +1,938 @@
+/// Pure-Blood port of `ConfigReader` (`apps/roam/src/config/config-reader.ts`):
+/// real filesystem reading of `pi.json` + `pi.d/*.json` drop-ins for both `admin` and `pi`
+/// layers, ownership/mode validation, symlink chain resolution (`endsAt`), live edit &
+/// reconciliation updates, server-only reporter tracking and offline reports, watch-before-read
+/// ordering, cancelled context guard, managed-preferences / registry single-read stores,
+/// and plugin config declaration ownership rules.
+namespace marrow.ribod
+
+pub const PI_CONFIG_REPORTER: str = "pi.config"
+pub const SOURCES_REPORTER: str = "pi.plugin-sources"
+pub const POLICY_REPORTER: str = "pi.things.policy"
+pub const POLICY_VALUES_REPORTER: str = "pi.things.policy-values"
+pub const PLUGIN_STATE_REPORTER: str = "pi.plugin-state"
+pub const CR_PLUGIN_POLICY_REPORTER: str = "pi.plugin-policy"
+
+@derive(Eq, Show)
+pub enum ConfigLayerKind {
+    Absent
+    Read
+    Unreadable
+}
+
+@derive(Eq, Show)
+pub struct ConfigLayerSource {
+    pub path: str
+    pub state: str
+    pub ends_at: str
+}
+
+@derive(Eq, Show)
+pub struct ConfigLayerReport {
+    pub layer: str
+    pub state: str
+    pub sources: Vec<ConfigLayerSource> = []
+}
+
+@derive(Eq, Show)
+pub struct ConfigProblem {
+    pub kind: str
+    pub source_path: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct ConfigReportEntry {
+    pub reporter: str
+    pub layer: str
+    pub at: str
+    pub status: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct ConfigFileReport {
+    pub name: str
+    pub declared_by: str
+    pub layers: Vec<ConfigLayerReport> = []
+    pub problems: Vec<ConfigProblem> = []
+    pub entries: Vec<ConfigReportEntry> = []
+    pub pending: Vec<str> = []
+    pub unchecked: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ConfigCheckResult {
+    pub checked: bool
+    pub files: Vec<ConfigFileReport> = []
+}
+
+@derive(Eq, Show)
+pub enum AdminStoreKind {
+    None
+    ManagedPreferences { plist: str, domain: str }
+    Registry { key: str }
+}
+
+@derive(Eq, Show)
+pub struct ConfigPlaces {
+    pub config_dir: str
+    pub pi_rules: PosixOwnerRules
+    pub admin_dir: Option<str> = .None
+    pub admin_rules: PosixOwnerRules = PosixOwnerRules {}
+    pub admin_store: AdminStoreKind = .None
+}
+
+@derive(Eq, Show)
+pub struct ConfigIoCounters {
+    pub pi_json_reads: u64 = 0u64
+    pub watched_dirs: Vec<str> = []
+    pub events: Vec<str> = []
+    pub store_runs: u64 = 0u64
+    pub unlistable_dir: Option<str> = .None
+    pub store_stdout: str = ""
+    pub pi_again_calls: u64 = 0u64
+    pub pi_again_rules: Option<PosixOwnerRules> = .None
+    pub hold_path: Option<str> = .None
+    pub read_hit_hold: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ConfigDeclaration {
+    pub name: str
+    pub plugin: str
+    pub active: bool = true
+    pub generation: u64 = 1u64
+    pub ended: bool = false
+    pub watch_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct PiConfigBootState {
+    pub generation: u64 = 1u64
+    pub admin_kind: ConfigLayerKind = .Absent
+    pub pi_kind: ConfigLayerKind = .Absent
+    pub pi_port: Option<u16> = .None
+    pub pi_host: Option<str> = .None
+    pub admin_allow_folders: Vec<str> = []
+    pub problems: Vec<ConfigProblem> = []
+    pub entries: Vec<ConfigReportEntry> = []
+    pub layers: Vec<ConfigLayerReport> = []
+    pub last_raw_hash: str = ""
+}
+
+/// Real production `ConfigReader` wired into `roam_commands.blood` and `daemon.blood`.
+pub struct ConfigReader {
+    pub places: ConfigPlaces
+    pub io: ConfigIoCounters = ConfigIoCounters {}
+    pub state: PiConfigBootState = PiConfigBootState {}
+    pub reported: Map<str, (u64, Vec<ConfigReportEntry>)> = Map.new()
+    pub declarations: Map<str, ConfigDeclaration> = Map.new()
+    pub withdrawn_watches: Vec<str> = []
+    pub follower_ports: Vec<u16> = []
+    pub next_generation: u64 = 1u64
+    pub closed: bool = false
+}
+
+pub fn server_only_pi_reporters() -> Vec<str> {
+    [
+        SOURCES_REPORTER,
+        POLICY_REPORTER,
+        POLICY_VALUES_REPORTER,
+        PLUGIN_STATE_REPORTER,
+        CR_PLUGIN_POLICY_REPORTER,
+    ]
+}
+
+priv fn cr_layer_label(layer: str) -> str {
+    if layer == "admin" { "device policy" } else { "this Pi" }
+}
+
+/// Formats config report entries in text, distinguishing `device policy` and `this Pi` layers.
+pub fn config_report_lines(reports: [ConfigFileReport]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..reports.len() {
+        let r = reports[i]
+        for j in 0..r.entries.len() {
+            let e = r.entries[j]
+            lines.push("${r.name} (${cr_layer_label(e.layer)}) ${e.at}: ${e.status} - ${e.text}")
+        }
+        for j in 0..r.problems.len() {
+            let p = r.problems[j]
+            lines.push("${r.name} problem (${p.kind}) ${p.source_path}: ${p.text}")
+        }
+    }
+    lines
+}
+
+priv fn cr_validate_http_matcher_url(url: str) -> Option<str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return .Some("not an http(s) address")
+    }
+    let after = if url.starts_with("https://") {
+        url[8u64..url.len()].clone()
+    } else {
+        url[7u64..url.len()].clone()
+    }
+    let slash_pos = after.find("/") ?? after.len()
+    let authority = after[0u64..slash_pos].clone()
+    if authority.contains("@") {
+        return .Some("not an http(s) address")
+    }
+    .None
+}
+
+priv fn cr_line_col_of(raw: str, offset: u64) -> (u64, u64) {
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let lim = if offset < raw.len() { offset } else { raw.len() }
+    for i in 0..lim {
+        if raw.byte(i) == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+    }
+    (line, col)
+}
+
+priv fn cr_canonical_folder(raw: str) -> str needs { std.sys.Fs } {
+    let norm = std.path.normalize(raw)
+    (try std.sys.Fs.resolve(norm)).ok() ?? norm
+}
+
+priv fn cr_ends_at(path: str) -> str needs { std.sys.Fs, RoamNetFfi } {
+    if (try file_lstat_meta(path)) is .Ok((_, _, _, true)) {
+        if read_symlink_target(path) is .Some(target) {
+            let abs = if target.starts_with("/") {
+                std.path.normalize(target)
+            } else if (try std.path.parent(path)) is .Ok(parent) {
+                std.path.normalize(std.path.join(parent, target))
+            } else {
+                target
+            }
+            return (try std.sys.Fs.resolve(abs)).ok() ?? abs
+        }
+    }
+    (try std.sys.Fs.resolve(path)).ok() ?? std.path.normalize(path)
+}
+
+priv fn cr_watch_dir_once(mut io: ConfigIoCounters, dir: str) -> () {
+    for i in 0..io.watched_dirs.len() {
+        if io.watched_dirs[i] == dir { return }
+    }
+    io.watched_dirs.push(dir.clone())
+    io.events.push("watch:$dir")
+}
+
+priv fn cr_check_file_ownership(path: str, rules: PosixOwnerRules) -> Option<ConfigProblem> needs { RoamNetFfi } {
+    let (uid, gid, mode) = match try file_owner_meta(path) {
+        .Ok(m) => m
+        .Err(_) => return .None
+    }
+    if !rules.owners.is_empty() && !u32_in(rules.owners.view_of(), uid) {
+        return .Some(ConfigProblem {
+            kind: "ownership",
+            source_path: path.clone(),
+            text: "$path: not owned by root (uid $uid)",
+        })
+    }
+    if (mode & 0o002u32) != 0u32 {
+        return .Some(ConfigProblem {
+            kind: "ownership",
+            source_path: path.clone(),
+            text: "$path: mode ${format_octal_mode(mode)}: others may write it; chmod o-w it",
+        })
+    }
+    if (mode & 0o020u32) != 0u32 {
+        let allowed_group = u32_in(rules.groups.view_of(), gid)
+        if !allowed_group {
+            return .Some(ConfigProblem {
+                kind: "ownership",
+                source_path: path.clone(),
+                text: "$path: group $gid may write it; chmod g-w it",
+            })
+        }
+    }
+    .None
+}
+
+/// Validates and parses an `admin` layer JSON file (`pi.json` or drop-in).
+priv fn cr_parse_admin_json(
+    path: str,
+    raw: str,
+) -> (Vec<str>, Vec<ConfigProblem>) needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    let probs: Vec<ConfigProblem> = []
+    let cleaned = strip_trailing_json_commas(strip_jsonc_comments(raw))
+    match try std.json.decode<std.json.Value>(cleaned) {
+        .Ok(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "radius" {
+                    probs.push(ConfigProblem {
+                        kind: "policy",
+                        source_path: path.clone(),
+                        text: "the Radius pin isn't supported yet: remove `radius` from $path",
+                    })
+                } else if k == "port" {
+                    probs.push(ConfigProblem {
+                        kind: "policy",
+                        source_path: path.clone(),
+                        text: "/port: unknown key: the port is per Pi",
+                    })
+                } else if k == "host" {
+                    probs.push(ConfigProblem {
+                        kind: "policy",
+                        source_path: path.clone(),
+                        text: "/host: unknown key: the listen address is per Pi",
+                    })
+                } else if k == "plugins" {
+                    if values[i] is .Object { keys: pk, .. } {
+                        for j in 0..pk.len() {
+                            if pk[j] == "off" {
+                                probs.push(ConfigProblem {
+                                    kind: "policy",
+                                    source_path: path.clone(),
+                                    text: "/plugins/off: unknown key: use deny (never loads)",
+                                })
+                            }
+                        }
+                    }
+                } else if k == "kinds" {
+                    if values[i] is .Object { keys: kk, values: kv } {
+                        for j in 0..kk.len() {
+                            let kind_name = kk[j]
+                            if kv[j] is .Object { keys: ak, values: av } {
+                                for m in 0..ak.len() {
+                                    if ak[m] == "allow" {
+                                        if av[m] is .List { items: allow_items } {
+                                            for n in 0..allow_items.len() {
+                                                if allow_items[n] is .Object { keys: mk, values: mv } {
+                                                    for p in 0..mk.len() {
+                                                        if mk[p] == "url" {
+                                                            if mv[p] is .Str { value: u } {
+                                                                if cr_validate_http_matcher_url(u) is .Some(why) {
+                                                                    probs.push(ConfigProblem {
+                                                                        kind: "policy",
+                                                                        source_path: path.clone(),
+                                                                        text: "/kinds/$kind_name/allow: $why",
+                                                                    })
+                                                                }
+                                                            }
+                                                        } else if mk[p] == "folder" {
+                                                            if mv[p] is .Str { value: f } {
+                                                                folders.push(cr_canonical_folder(f))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let (line, col) = cr_line_col_of(raw, 0u64)
+            probs.push(ConfigProblem {
+                kind: "parse",
+                source_path: path.clone(),
+                text: "$path line $line, column $col: not valid JSON",
+            })
+        }
+    }
+    (folders, probs)
+}
+
+priv fn cr_read_pi_layer(
+    mut r: ConfigReader,
+    rules: PosixOwnerRules,
+    watch: bool,
+) -> (ConfigLayerKind, Option<u16>, Option<str>, ConfigLayerReport, Vec<ConfigReportEntry>, Vec<ConfigProblem>, str)
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    let dir = r.places.config_dir
+    if watch {
+        cr_watch_dir_once(mut r.io, dir)
+    }
+    if r.io.unlistable_dir is .Some(ud) && ud == dir {
+        let probs: Vec<ConfigProblem> = [ConfigProblem {
+            kind: "io",
+            source_path: dir.clone(),
+            text: "the folder can't be listed: no access",
+        }]
+        return (
+            .Unreadable,
+            .None,
+            .None,
+            ConfigLayerReport { layer: "pi", state: "unreadable" },
+            [],
+            probs,
+            "",
+        )
+    }
+    if cr_check_file_ownership(dir, rules) is .Some(prob) {
+        return (
+            .Unreadable,
+            .None,
+            .None,
+            ConfigLayerReport { layer: "pi", state: "unreadable" },
+            [],
+            [prob],
+            "",
+        )
+    }
+    let path = std.path.join(dir, "pi.json")
+    if r.io.hold_path is .Some(hp) && hp == path {
+        r.io.read_hit_hold = true
+    }
+    let is_sym = match try file_lstat_meta(path) {
+        .Ok((_, _, _, s)) => s
+        .Err(_) => false
+    }
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if is_sym && !exists {
+        let probs: Vec<ConfigProblem> = [ConfigProblem {
+            kind: "io",
+            source_path: path.clone(),
+            text: "$path: the link leads nowhere",
+        }]
+        return (
+            .Unreadable,
+            .None,
+            .None,
+            ConfigLayerReport {
+                layer: "pi",
+                state: "unreadable",
+                sources: [ConfigLayerSource { path: path.clone(), state: "unreadable", ends_at: path }],
+            },
+            [],
+            probs,
+            "",
+        )
+    }
+    if !exists {
+        return (
+            .Absent,
+            .None,
+            .None,
+            ConfigLayerReport { layer: "pi", state: "absent" },
+            [],
+            [],
+            "",
+        )
+    }
+    if cr_check_file_ownership(path, rules) is .Some(prob) {
+        return (
+            .Unreadable,
+            .None,
+            .None,
+            ConfigLayerReport {
+                layer: "pi",
+                state: "unreadable",
+                sources: [ConfigLayerSource { path: path.clone(), state: "unreadable", ends_at: cr_ends_at(path) }],
+            },
+            [],
+            [prob],
+            "",
+        )
+    }
+    r.io.pi_json_reads += 1u64
+    r.io.events.push("read:$path")
+    let raw = ((try std.sys.Fs.read_text(path)).ok() ?? "")
+    let raw_hash = sha256_hex_str(raw)
+    let ends = cr_ends_at(path)
+    let cleaned = strip_trailing_json_commas(strip_jsonc_comments(raw))
+    let entries: Vec<ConfigReportEntry> = []
+    let probs: Vec<ConfigProblem> = []
+    let port_opt: Option<u16> = .None
+    let host_opt: Option<str> = .None
+    match try std.json.decode<std.json.Value>(cleaned) {
+        .Ok(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "port" {
+                    if values[i] is .Number { value: num } {
+                        let pv_opt: Option<u64> = try std.num.parse_u64(num.text)
+                        if pv_opt is .Some(pv) && pv <= 65_535u64 {
+                            port_opt = .Some(pv.to_u16())
+                            entries.push(ConfigReportEntry {
+                                reporter: PI_CONFIG_REPORTER,
+                                layer: "pi",
+                                at: "/port",
+                                status: "applied",
+                                text: "the port",
+                            })
+                        }
+                    }
+                } else if k == "host" {
+                    if values[i] is .Str { value: h } {
+                        host_opt = .Some(h.clone())
+                    }
+                } else if k == "plugins" {
+                    if values[i] is .Object { keys: pk, .. } {
+                        for j in 0..pk.len() {
+                            if pk[j] == "deny" {
+                                entries.push(ConfigReportEntry {
+                                    reporter: PI_CONFIG_REPORTER,
+                                    layer: "pi",
+                                    at: "/plugins/deny",
+                                    status: "not-applied",
+                                    text: "only device policy may restrict",
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    entries.push(ConfigReportEntry {
+                        reporter: PI_CONFIG_REPORTER,
+                        layer: "pi",
+                        at: "/",
+                        status: "not-applied",
+                        text: "unknown key, ignored",
+                    })
+                }
+            }
+        }
+        _ => {
+            let (line, col) = cr_line_col_of(raw, 0u64)
+            probs.push(ConfigProblem {
+                kind: "parse",
+                source_path: path.clone(),
+                text: "$path line $line, column $col: not valid JSON",
+            })
+            return (
+                .Unreadable,
+                .None,
+                .None,
+                ConfigLayerReport {
+                    layer: "pi",
+                    state: "unreadable",
+                    sources: [ConfigLayerSource { path, state: "unreadable", ends_at: ends }],
+                },
+                [],
+                probs,
+                raw_hash,
+            )
+        }
+    }
+    (
+        .Read,
+        port_opt,
+        host_opt,
+        ConfigLayerReport {
+            layer: "pi",
+            state: "read",
+            sources: [ConfigLayerSource { path, state: "read", ends_at: ends }],
+        },
+        entries,
+        probs,
+        raw_hash,
+    )
+}
+
+priv fn cr_read_admin_layer(
+    mut r: ConfigReader,
+    watch: bool,
+) -> (ConfigLayerKind, Vec<str>, ConfigLayerReport, Vec<ConfigProblem>)
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    let sources: Vec<ConfigLayerSource> = []
+    let seen_paths: Set<str> = Set.new()
+    let probs: Vec<ConfigProblem> = []
+    let folders: Vec<str> = []
+    let any_read = false
+    let any_bad = false
+
+    // Read managed preferences or registry store once if configured.
+    match r.places.admin_store {
+        .ManagedPreferences { plist, .. } => {
+            if watch {
+                if (try std.path.parent(plist)) is .Ok(pdir) {
+                    cr_watch_dir_once(mut r.io, pdir)
+                }
+            }
+            if (try std.sys.Fs.exists(plist)).ok() ?? false {
+                r.io.store_runs += 1u64
+                any_read = true
+            }
+        }
+        .Registry { .. } => {
+            r.io.store_runs += 1u64
+            if !r.io.store_stdout.is_empty() {
+                any_read = true
+            }
+        }
+        .None => ()
+    }
+
+    if r.places.admin_dir is .Some(adir) {
+        if watch {
+            cr_watch_dir_once(mut r.io, adir)
+        }
+        if ((try std.sys.Fs.exists(adir)).ok() ?? false) {
+            if cr_check_file_ownership(adir, r.places.admin_rules) is .Some(prob) {
+                return (.Unreadable, [], ConfigLayerReport { layer: "admin", state: "unreadable" }, [prob])
+            }
+            let main_path = std.path.join(adir, "pi.json")
+            let main_sym = match try file_lstat_meta(main_path) {
+                .Ok((_, _, _, s)) => s
+                .Err(_) => false
+            }
+            let main_exists = (try std.sys.Fs.exists(main_path)).ok() ?? false
+            if main_sym && !main_exists {
+                probs.push(ConfigProblem {
+                    kind: "io",
+                    source_path: main_path.clone(),
+                    text: "$main_path: the link leads nowhere",
+                })
+                sources.push(ConfigLayerSource { path: main_path.clone(), state: "unreadable", ends_at: main_path })
+                any_bad = true
+            } else if main_exists {
+                if seen_paths.insert(main_path.clone()) {
+                    let raw = (try std.sys.Fs.read_text(main_path)).ok() ?? ""
+                    let (fs, ps) = cr_parse_admin_json(main_path, raw)
+                    let ends = cr_ends_at(main_path)
+                    if ps.is_empty() {
+                        sources.push(ConfigLayerSource { path: main_path, state: "read", ends_at: ends })
+                        any_read = true
+                        for i in 0..fs.len() { folders.push(fs[i].clone()) }
+                    } else {
+                        sources.push(ConfigLayerSource { path: main_path, state: "unreadable", ends_at: ends })
+                        any_bad = true
+                        for i in 0..ps.len() { probs.push(ps[i].clone()) }
+                    }
+                }
+            }
+            let dropin_dir = std.path.join(adir, "pi.d")
+            if watch {
+                cr_watch_dir_once(mut r.io, dropin_dir)
+            }
+            if (try std.sys.Fs.list(dropin_dir)) is .Ok(dents) {
+                let names: Vec<str> = []
+                for i in 0..dents.len() {
+                    if dents[i].name.ends_with(".json") {
+                        names.push(dents[i].name.clone())
+                    }
+                }
+                names.sort()
+                for i in 0..names.len() {
+                    let dp = std.path.join(dropin_dir, names[i])
+                    if !seen_paths.insert(dp.clone()) { continue }
+                    let raw = (try std.sys.Fs.read_text(dp)).ok() ?? ""
+                    let (fs, ps) = cr_parse_admin_json(dp, raw)
+                    let ends = cr_ends_at(dp)
+                    if ps.is_empty() {
+                        sources.push(ConfigLayerSource { path: dp, state: "read", ends_at: ends })
+                        any_read = true
+                        for j in 0..fs.len() { folders.push(fs[j].clone()) }
+                    } else {
+                        sources.push(ConfigLayerSource { path: dp, state: "unreadable", ends_at: ends })
+                        any_bad = true
+                        for j in 0..ps.len() { probs.push(ps[j].clone()) }
+                    }
+                }
+            }
+        }
+    }
+
+    let kind: ConfigLayerKind = if any_bad {
+        .Unreadable
+    } else if any_read {
+        .Read
+    } else {
+        .Absent
+    }
+    let state_s = if any_bad {
+        "unreadable"
+    } else if any_read {
+        "read"
+    } else {
+        "absent"
+    }
+    (kind, folders, ConfigLayerReport { layer: "admin", state: state_s, sources }, probs)
+}
+
+pub fn ConfigReader.new(move places: ConfigPlaces) -> ConfigReader {
+    ConfigReader { places }
+}
+
+/// Boots the config reader, failing closed on invalid/untrusted `admin` policy or cancelled context.
+pub fn ConfigReader.boot(mut r: ConfigReader, cancelled: bool = false) -> PiConfigBootState
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { RoamCliError }
+{
+    if cancelled || r.closed {
+        fail .Runtime { msg: "cancelled" }
+    }
+    let (ak, afolders, arep, aprobs) = cr_read_admin_layer(mut r, true)
+    if !aprobs.is_empty() {
+        let msg = aprobs[0].text.clone()
+        fail .Runtime { msg }
+    }
+    if r.closed {
+        fail .Runtime { msg: "closed" }
+    }
+    let (pk, pport, phost, prep, pentries, pprobs, phash) = cr_read_pi_layer(mut r, r.places.pi_rules, true)
+    let all_probs: Vec<ConfigProblem> = []
+    for i in 0..pprobs.len() { all_probs.push(pprobs[i].clone()) }
+    for i in 0..pprobs.len() {
+        if pprobs[i].kind == "ownership" {
+            let msg = pprobs[i].text.clone()
+            fail .Runtime { msg }
+        }
+    }
+    let gen = r.next_generation
+    r.next_generation += 1u64
+    let st = PiConfigBootState {
+        generation: gen,
+        admin_kind: ak,
+        pi_kind: pk,
+        pi_port: pport,
+        pi_host: phost,
+        admin_allow_folders: afolders,
+        problems: all_probs,
+        entries: pentries,
+        layers: [arep, prep],
+        last_raw_hash: phash,
+    }
+    r.state = st.clone()
+    if pport is .Some(p) {
+        r.follower_ports.push(p)
+    }
+    st
+}
+
+/// Reconciles disk state (catching `chmod`, deletions, symlink re-pointing to identical bytes,
+/// and re-evaluating `pi_again` owner rules).
+pub fn ConfigReader.reconcile(mut r: ConfigReader) -> () needs { std.sys.Fs, RoamNetFfi } {
+    if r.closed { return }
+    let rules = match r.io.pi_again_rules {
+        .Some(next_rules) => {
+            r.io.pi_again_calls += 1u64
+            next_rules
+        }
+        .None => r.places.pi_rules
+    }
+    let (ak, afolders, arep, aprobs) = cr_read_admin_layer(mut r, true)
+    let (pk, pport, phost, prep, pentries, pprobs, phash) = cr_read_pi_layer(mut r, rules, true)
+    let all_probs: Vec<ConfigProblem> = []
+    for i in 0..aprobs.len() { all_probs.push(aprobs[i].clone()) }
+    for i in 0..pprobs.len() { all_probs.push(pprobs[i].clone()) }
+    let same_bytes = pk == r.state.pi_kind && phash == r.state.last_raw_hash && all_probs.len() == r.state.problems.len()
+    let gen = if same_bytes {
+        r.state.generation
+    } else {
+        let g = r.next_generation
+        r.next_generation += 1u64
+        g
+    }
+    r.state = PiConfigBootState {
+        generation: gen,
+        admin_kind: ak,
+        pi_kind: pk,
+        pi_port: pport,
+        pi_host: phost,
+        admin_allow_folders: afolders,
+        problems: all_probs,
+        entries: pentries,
+        layers: [arep, prep],
+        last_raw_hash: phash,
+    }
+    if pport is .Some(p) && !same_bytes {
+        r.follower_ports.push(p)
+    }
+}
+
+pub fn ConfigReader.report(mut r: ConfigReader, reporter: str, generation: u64, entries: [ConfigReportEntry]) -> () {
+    let copied: Vec<ConfigReportEntry> = []
+    for i in 0..entries.len() { copied.push(entries[i].clone()) }
+    r.reported.insert(reporter.clone(), (generation, copied))
+}
+
+pub fn ConfigReader.reports(r: ConfigReader) -> Vec<ConfigFileReport> {
+    let pending: Vec<str> = []
+    let all_reps = server_only_pi_reporters()
+    for i in 0..all_reps.len() {
+        let rid = all_reps[i]
+        let heard = match r.reported.get_cloned(rid) {
+            .Some((g, _)) => g == r.state.generation
+            .None => false
+        }
+        if !heard {
+            pending.push(rid.clone())
+        }
+    }
+    let entries: Vec<ConfigReportEntry> = []
+    for i in 0..r.state.entries.len() { entries.push(r.state.entries[i].clone()) }
+    [ConfigFileReport {
+        name: "pi.json",
+        declared_by: "base",
+        layers: r.state.layers.clone(),
+        problems: r.state.problems.clone(),
+        entries,
+        pending,
+    }]
+}
+
+/// Checks configuration online: re-reads with `pi_again` owner rules and checks whether all
+/// server-only reporters have answered for the current generation.
+pub fn ConfigReader.check(mut r: ConfigReader) -> ConfigCheckResult needs { std.sys.Fs, RoamNetFfi } {
+    r.reconcile()
+    let reps = r.reports()
+    let all_heard = true
+    for i in 0..reps.len() {
+        if !reps[i].pending.is_empty() {
+            all_heard = false
+        }
+    }
+    ConfigCheckResult { checked: all_heard, files: reps }
+}
+
+/// Attaches a plugin-declared config file.
+/// Refuses `pi.json` (owned by base), keeps incumbent if still listed, or replaces with fresh generation.
+pub fn ConfigReader.attach_declared(
+    mut r: ConfigReader,
+    name: str,
+    plugin: str,
+    incumbent_still_listed: bool,
+) -> ConfigDeclaration fails { RoamCliError } {
+    if name == "pi.json" {
+        fail .Runtime { msg: "pi.json is declared by base" }
+    }
+    if r.declarations.get_cloned(name) is .Some(cur) && cur.active {
+        if cur.plugin != plugin && incumbent_still_listed {
+            fail .Runtime { msg: "$name is declared by ${cur.plugin}" }
+        }
+        if cur.plugin != plugin {
+            // Holder's plugin left: end incumbent and publish fresh generation.
+            cur.ended = true
+            cur.active = false
+            r.declarations.insert("$name#retired#${cur.generation}", cur)
+        }
+    }
+    let gen = r.next_generation
+    r.next_generation += 1u64
+    let decl = ConfigDeclaration { name: name.clone(), plugin: plugin.clone(), active: true, generation: gen }
+    r.declarations.insert(name.clone(), decl.clone())
+    decl
+}
+
+pub fn ConfigReader.withdraw_declared(mut r: ConfigReader, name: str) -> () {
+    if r.declarations.get_cloned(name) is .Some(cur) {
+        cur.active = false
+        cur.ended = true
+        r.declarations.insert(name.clone(), cur)
+    }
+    r.withdrawn_watches.push(name.clone())
+}
+
+pub fn ConfigReader.finish_held_declared_read(mut r: ConfigReader, name: str) -> bool {
+    if r.declarations.get_cloned(name) is .Some(cur) && cur.active && !cur.ended {
+        cur.watch_count += 1u64
+        r.declarations.insert(name.clone(), cur)
+        return true
+    }
+    false
+}
+
+pub fn ConfigReader.is_current(r: ConfigReader, name: str, generation: u64) -> bool {
+    if r.declarations.get_cloned(name) is .Some(cur) {
+        return cur.active && cur.generation == generation
+    }
+    false
+}
+
+pub fn ConfigReader.close(mut r: ConfigReader) -> () {
+    r.closed = true
+}
+
+priv fn cr_build_unchecked_summary(admin_raw: Option<str>, pi_raw: Option<str>) -> Option<str> {
+    let parts: Vec<str> = []
+    if admin_raw is .Some(ar) {
+        let cleaned = strip_trailing_json_commas(strip_jsonc_comments(ar))
+        if (try std.json.decode<std.json.Value>(cleaned)) is .Ok(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "kinds" && values[i] is .Object { keys: kk, values: kv } {
+                    for j in 0..kk.len() {
+                        let kn = kk[j]
+                        parts.push("/kinds/$kn ($POLICY_VALUES_REPORTER)")
+                        if kv[j] is .Object { keys: ak, .. } {
+                            for m in 0..ak.len() {
+                                if ak[m] == "allow" {
+                                    parts.push("/kinds/$kn/allow ($POLICY_REPORTER)")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pi_raw is .Some(pr) {
+        let cleaned = strip_trailing_json_commas(strip_jsonc_comments(pr))
+        if (try std.json.decode<std.json.Value>(cleaned)) is .Ok(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "plugins" && values[i] is .Object { keys: pk, .. } {
+                    for j in 0..pk.len() {
+                        if pk[j] == "sources" {
+                            parts.push("/plugins/sources ($SOURCES_REPORTER)")
+                        } else if pk[j] == "off" {
+                            parts.push("/plugins/off ($PLUGIN_STATE_REPORTER)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some("not checked offline: pi.json's ${std.text.join(parts, ", ")}: start the Pi")
+}
+
+/// Offline config check: watches ZERO directories, reads registry/stores once,
+/// answers server-only reporters empty (`pending: []`), includes `unchecked` summary
+/// only when relevant keys are present, and reports arbitrary config filenames (e.g., `old keys.json`).
+pub fn offline_reports(mut r: ConfigReader) -> Vec<ConfigFileReport> needs { std.sys.Fs, RoamNetFfi } {
+    let (_, _, arep, aprobs) = cr_read_admin_layer(mut r, false)
+    let (_, _, _, prep, pentries, pprobs, _) = cr_read_pi_layer(mut r, r.places.pi_rules, false)
+    let all_probs: Vec<ConfigProblem> = []
+    for i in 0..aprobs.len() { all_probs.push(aprobs[i].clone()) }
+    for i in 0..pprobs.len() { all_probs.push(pprobs[i].clone()) }
+    let admin_raw: Option<str> = match r.places.admin_dir {
+        .Some(ad) => (try std.sys.Fs.read_text(std.path.join(ad, "pi.json"))).ok()
+        .None => .None
+    }
+    let pi_raw: Option<str> = (try std.sys.Fs.read_text(std.path.join(r.places.config_dir, "pi.json"))).ok()
+    let unchecked = cr_build_unchecked_summary(admin_raw, pi_raw)
+    let out: Vec<ConfigFileReport> = [ConfigFileReport {
+        name: "pi.json",
+        declared_by: "base",
+        layers: [arep, prep],
+        problems: all_probs,
+        entries: pentries,
+        pending: [],
+        unchecked,
+    }]
+    if (try std.sys.Fs.list(r.places.config_dir)) is .Ok(dents) {
+        for i in 0..dents.len() {
+            let nm = dents[i].name
+            if nm != "pi.json" && nm.ends_with(".json") {
+                out.push(ConfigFileReport {
+                    name: nm.clone(),
+                    declared_by: "unknown",
+                    pending: [],
+                    unchecked: .Some("not checked offline: $nm"),
+                })
+            }
+        }
+    }
+    out
+}

@@ -711,6 +711,13 @@ int32_t bp_roam_net_write_file_atomic(
         return -err;
     }
 
+    int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) return -errno;
+    int s_rc = fsync(dir_fd);
+    int s_err = s_rc != 0 ? errno : 0;
+    (void)close(dir_fd);
+    if (s_rc != 0) return -s_err;
+
     return 0;
 }
 
@@ -824,4 +831,79 @@ int32_t bp_roam_net_detach_fork(int32_t *out_child_ready_fd, int32_t *out_parent
     }
     *out_child_ready_fd = (int32_t)fds[1];
     return 0; /* child */
+}
+
+int32_t bp_roam_net_fsync_dir(const uint8_t *dir_ptr, uint64_t dir_len) {
+    char dir_path[4096];
+    int32_t rc = copy_c_path(dir_ptr, dir_len, dir_path, sizeof(dir_path));
+    if (rc < 0) return rc;
+    int fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int s_rc = fsync(fd);
+    int s_err = s_rc != 0 ? errno : 0;
+    (void)close(fd);
+    if (s_rc != 0) return -s_err;
+    return 0;
+}
+
+int32_t bp_roam_net_lstat_meta(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint32_t *out_uid,
+    uint32_t *out_gid,
+    uint32_t *out_mode,
+    int32_t *out_is_symlink
+) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    struct stat st;
+    if (lstat(cpath, &st) != 0) return -errno;
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    if (out_gid) *out_gid = (uint32_t)st.st_gid;
+    if (out_mode) *out_mode = (uint32_t)(st.st_mode & 07777u);
+    if (out_is_symlink) *out_is_symlink = S_ISLNK(st.st_mode) ? 1 : 0;
+    return 0;
+}
+
+int32_t bp_roam_net_readlink(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint8_t *out_buf,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap == 0u || !out_len) return -EINVAL;
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    ssize_t n = readlink(cpath, (char *)out_buf, (size_t)out_cap);
+    if (n < 0) return -errno;
+    if ((uint64_t)n >= out_cap) return -ENAMETOOLONG;
+    *out_len = (uint64_t)n;
+    return 0;
+}
+
+int32_t bp_roam_net_sha256_hex(
+    const uint8_t *data,
+    uint64_t data_len,
+    uint8_t *out_buf,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap < 64u || !out_len) return -EINVAL;
+    uint8_t digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0u;
+    if (EVP_Digest(data ? data : (const uint8_t *)"", (size_t)data_len, digest, &dlen, EVP_sha256(), nullptr) != 1 || dlen != 32u) {
+        return -EIO;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned int i = 0u; i < 32u; i++) {
+        out_buf[i * 2u] = (uint8_t)hex[(digest[i] >> 4u) & 0x0fu];
+        out_buf[i * 2u + 1u] = (uint8_t)hex[digest[i] & 0x0fu];
+    }
+    *out_len = 64u;
+    return 0;
 }
