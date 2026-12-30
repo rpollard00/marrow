@@ -179,6 +179,30 @@ pub fn search_db_init_schema(db: marrow.cyto_sqlite.Db) -> u64
     sdb_next_generation(db)?
 }
 
+priv fn search_db_ensure_schema(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let version: i64 = 0
+    let v_stmt = match try db.prepare("PRAGMA user_version;") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    match try v_stmt.step() {
+        .Ok(.Row) => version = v_stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            v_stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    v_stmt.finalize()
+    if version != SEARCH_SCHEMA_VERSION {
+        return search_db_init_schema(db)?
+    }
+    search_db_default_generation(db)?
+}
+
 /// Opens a real SQLite WAL search index at `path` (enforcing `0600` file permissions).
 /// When `create_if_missing` is false and `path` does not exist, fails with `SEARCH_INDEX_MISSING_MSG`
 /// without creating any file.
@@ -649,7 +673,7 @@ pub fn search_dispatch_json(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SearchDbError }
 {
-    let _ = search_db_init_schema(db)?
+    let _ = search_db_ensure_schema(db)?
     if method == "search.bookmark" {
         let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "search.bookmark requires session" }
         let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
@@ -732,5 +756,195 @@ pub fn search_dispatch_json(
         }
         return w.finish()
     }
+    if method == "search.retry_state" {
+        let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "session required" }
+        let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
+        let now_ms = (sdb_json_opt_u64(args_json, "nowMs") ?? 0u64).to_i64()
+        let info = search_db_retry_state(db, session, conv)?
+        let has_due = search_db_has_due_retry(db, session, now_ms)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("attempts", info.attempts)
+            w.field_i64("retryAtMs", info.retry_at_ms)
+            w.field_bool("retrySpent", info.retry_spent)
+            w.field_bool("pending", info.pending)
+            w.field_bool("hasDueRetry", has_due)
+        }
+        return w.finish()
+    }
+    if method == "search.index_retry" {
+        let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "session required" }
+        let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
+        let gen = sdb_json_opt_u64(args_json, "generation") ?? search_db_default_generation(db)?
+        let after = sdb_json_opt_u64(args_json, "after") ?? 0u64
+        let through = sdb_json_opt_u64(args_json, "through") ?? after
+        let now_ms = (sdb_json_opt_u64(args_json, "nowMs") ?? 0u64).to_i64()
+        let entry = sdb_json_opt_u64(args_json, "entry") ?? through
+        let text = sdb_json_opt_str(args_json, "text") ?? ""
+        let role = sdb_json_opt_str(args_json, "role") ?? "user"
+        let wake = (sdb_json_opt_u64(args_json, "commitWake") ?? 0u64) != 0u64
+        let msgs: Vec<SearchDbMessage> = if through > after {
+            [SearchDbMessage { entry, role, message_at: now_ms, text }]
+        } else {
+            []
+        }
+        let bm = search_db_index_with_retry(
+            db,
+            SearchDbBatch { session, conversation: conv, generation: gen, after, through, messages: msgs },
+            now_ms,
+            wake,
+        )?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match bm {
+                .Some(b) => {
+                    w.field_u64("generation", b.generation)
+                    w.field_u64("through", b.through)
+                }
+                .None => w.field_null("bookmark")
+            }
+        }
+        return w.finish()
+    }
     fail .InvalidArg { message: "unknown search method: $method" }
+}
+
+pub const SEARCH_RETRY_DELAY_MS: i64 = 1000i64
+
+@derive(Eq, Show)
+pub struct SearchRetryState {
+    pub attempts: u64 = 0u64
+    pub retry_at_ms: i64 = 0i64
+    pub retry_spent: bool = false
+    pub pending: bool = false
+}
+
+priv fn search_retry_init(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    match try db.exec(
+        "CREATE TABLE IF NOT EXISTS search_retry_state (
+            session TEXT NOT NULL,
+            conversation INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at_ms INTEGER NOT NULL DEFAULT 0,
+            retry_spent INTEGER NOT NULL DEFAULT 0,
+            pending INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (session, conversation)
+        );"
+    ) {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+}
+
+/// Reads the persisted SQLite retry state for `(session, conversation)`.
+pub fn search_db_retry_state(
+    db: marrow.cyto_sqlite.Db,
+    session: str,
+    conversation: u64,
+) -> SearchRetryState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    search_retry_init(db)?
+    let st = match try db.prepare(
+        "SELECT attempts, retry_at_ms, retry_spent, pending FROM search_retry_state WHERE session = ?1 AND conversation = ?2;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, session)
+    let _ = try st.bind_i64(2, conversation.to_i64())
+    match try st.step() {
+        .Ok(.Row) => SearchRetryState {
+            attempts: st.col_i64(0).to_u64(),
+            retry_at_ms: st.col_i64(1),
+            retry_spent: st.col_i64(2) != 0i64,
+            pending: st.col_i64(3) != 0i64,
+        }
+        _ => SearchRetryState {}
+    }
+}
+
+/// Indexes `batch` with the single delayed-retry budget persisted in SQLite WAL (`#5199`, `#5200`).
+/// Returns `Ok(.Some(bm))` when indexed, `Ok(.None)` when skipped because retry isn't due yet or
+/// the single retry is spent (letting an idle worker stop without a retry loop), or `Err` on DB failure.
+pub fn search_db_index_with_retry(
+    db: marrow.cyto_sqlite.Db,
+    batch: SearchDbBatch,
+    now_ms: i64,
+    from_commit_wake: bool,
+) -> Option<SearchBookmark>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    search_retry_init(db)?
+    let st = search_db_retry_state(db, batch.session, batch.conversation)?
+    if st.pending && !from_commit_wake {
+        if st.retry_spent || now_ms < st.retry_at_ms {
+            return .None
+        }
+    }
+    let attempt_num = st.attempts + 1u64
+    let res = try search_db_index(db, batch.clone())
+    match res {
+        .Ok(bm_opt) => {
+            let clr = match try db.prepare(
+                "DELETE FROM search_retry_state WHERE session = ?1 AND conversation = ?2;"
+            ) {
+                .Ok(s) => s
+                .Err(e) => fail sdb_sql_err(e)
+            }
+            let _ = try clr.bind_text(1, batch.session)
+            let _ = try clr.bind_i64(2, batch.conversation.to_i64())
+            let _ = try clr.step()
+            clr.finalize()
+            bm_opt
+        }
+        .Err(err) => {
+            let spent_i: i64 = if st.pending && !from_commit_wake { 1i64 } else { 0i64 }
+            let next_retry: i64 = if spent_i == 0i64 { now_ms + SEARCH_RETRY_DELAY_MS } else { 0i64 }
+            let up = match try db.prepare(
+                "INSERT INTO search_retry_state(session, conversation, attempts, retry_at_ms, retry_spent, pending)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 1)
+                 ON CONFLICT(session, conversation) DO UPDATE SET
+                   attempts = excluded.attempts,
+                   retry_at_ms = excluded.retry_at_ms,
+                   retry_spent = excluded.retry_spent,
+                   pending = 1;"
+            ) {
+                .Ok(s) => s
+                .Err(e) => fail sdb_sql_err(e)
+            }
+            let _ = try up.bind_text(1, batch.session)
+            let _ = try up.bind_i64(2, batch.conversation.to_i64())
+            let _ = try up.bind_i64(3, attempt_num.to_i64())
+            let _ = try up.bind_i64(4, next_retry)
+            let _ = try up.bind_i64(5, spent_i)
+            let _ = try up.step()
+            up.finalize()
+            fail err
+        }
+    }
+}
+
+/// Reports whether the search indexer has any due retry work remaining (false once single retry is spent, `#5200`).
+pub fn search_db_has_due_retry(db: marrow.cyto_sqlite.Db, session: str, now_ms: i64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    search_retry_init(db)?
+    let st = match try db.prepare(
+        "SELECT 1 FROM search_retry_state WHERE session = ?1 AND pending = 1 AND retry_spent = 0 AND retry_at_ms <= ?2 LIMIT 1;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, session)
+    let _ = try st.bind_i64(2, now_ms)
+    (try st.step()) is .Ok(.Row)
 }
