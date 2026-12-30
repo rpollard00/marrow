@@ -157,6 +157,7 @@ pub struct RoamHeldModelDef {
     pub reasoning: bool = false
     pub max_tokens: u64 = 4_096u64
     pub prompt_cache_short: Option<u64> = .None
+    pub thinking_level_map: Vec<(str, Option<str>)> = []
 }
 
 /// Record of a dispatched request emitted to the `sent` observer.
@@ -588,6 +589,230 @@ pub fn roam_should_send_warming_refresh(
     def.prompt_cache_short is .Some(_)
 }
 
+/// Phase of a conversation's prompt-cache warming run.
+@derive(Eq, Show, Copy)
+pub enum RoamWarmingPhase {
+    Streaming
+    Idle
+}
+
+/// Maximum warming age while streaming (60 minutes) and once idle (30 minutes).
+pub const ROAM_WARMING_MAX_STREAMING_MS: i64 = 3_600_000i64
+pub const ROAM_WARMING_MAX_IDLE_MS: i64 = 1_800_000i64
+
+/// Active prompt-cache warming run tracked for one conversation.
+@derive(Eq, Show)
+pub struct RoamWarmingRun {
+    pub conversation_id: str
+    pub provider: str
+    pub is_subagent: bool
+    pub ttl_ms: i64
+    pub phase: RoamWarmingPhase
+    pub saved_thinking: ThinkingLevel
+    pub model_def: RoamHeldModelDef
+    pub started_at_ms: i64
+    pub entry_at_ms: i64
+}
+
+/// Per-conversation prompt-cache warming state machine matching `cache-warming.ts`:
+/// - `on_run_end` ends a subagent's run at once (even when the next run starts in the same commit)
+///   and moves a top-level conversation to `Idle` (30-minute limit).
+/// - `before_compact` and `before_request` end any active run before the summary/request is sent.
+/// - Turn, refresh, and compaction dispatch levels are clamped via `clamp_thinking_for_model`,
+///   leaving `saved_thinking` intact.
+pub struct RoamCacheWarming {
+    pub runs: Vec<RoamWarmingRun> = []
+    pub saved_levels: Vec<(str, ThinkingLevel)> = []
+    pub refreshes_sent: u64 = 0u64
+    pub closed: bool = false
+}
+
+pub fn RoamCacheWarming.new() -> RoamCacheWarming {
+    RoamCacheWarming {}
+}
+
+priv fn rrt_find_warming_run(w: RoamCacheWarming, conv_id: str) -> Option<u64> {
+    for i in 0..w.runs.len() {
+        if w.runs[i].conversation_id == conv_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rrt_set_saved_level(mut w: RoamCacheWarming, conv_id: str, lvl: ThinkingLevel) -> () {
+    for i in 0..w.saved_levels.len() {
+        if w.saved_levels[i].0 == conv_id {
+            w.saved_levels[i].1 = lvl
+            return
+        }
+    }
+    w.saved_levels.push((conv_id.clone(), lvl))
+}
+
+priv fn rrt_end_warming_run(mut w: RoamCacheWarming, conv_id: str) -> Option<RoamWarmingRun> {
+    let keep: Vec<RoamWarmingRun> = []
+    let removed: Option<RoamWarmingRun> = .None
+    for r in w.runs {
+        if r.conversation_id == conv_id {
+            removed = .Some(r.clone())
+        } else {
+            keep.push(r.clone())
+        }
+    }
+    w.runs = keep
+    removed
+}
+
+priv fn rrt_clamp_def_level(def: RoamHeldModelDef, saved: ThinkingLevel) -> ThinkingLevel {
+    let m = Model {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        api: def.api,
+        provider: "warming",
+        base_url: def.base_url.clone(),
+        reasoning: def.reasoning,
+        thinking_level_map: def.thinking_level_map.clone(),
+        context_window: 128_000u64,
+        max_tokens: def.max_tokens,
+    }
+    let clamped = clamp_thinking_for_model(m.clone(), saved)
+    if clamped == .Off && saved == .Off && m.reasoning && !m.thinking_level_map.is_empty() {
+        let off_disabled = for pair in m.thinking_level_map {
+            if pair.0 == "off" && pair.1 is .None { break true }
+        } else { false }
+        if off_disabled {
+            let offered = supported_thinking_levels(m)
+            if !offered.is_empty() {
+                return offered[0u64]
+            }
+        }
+    }
+    clamped
+}
+
+/// Arms warming after an assistant response and returns the clamped dispatch thinking level.
+pub fn RoamCacheWarming.start_run(
+    mut w: RoamCacheWarming,
+    conv_id: str,
+    provider: str,
+    is_subagent: bool,
+    ttl_ms: i64,
+    model_def: RoamHeldModelDef,
+    saved_thinking: ThinkingLevel,
+    now_ms: i64
+) -> ThinkingLevel {
+    rrt_set_saved_level(mut w, conv_id, saved_thinking)
+    let _ = rrt_end_warming_run(mut w, conv_id)
+    let dispatch = rrt_clamp_def_level(model_def.clone(), saved_thinking)
+    if w.closed || ttl_ms <= 0i64 || !roam_should_send_warming_refresh(true, .Some(model_def.clone())) {
+        return dispatch
+    }
+    w.runs.push(RoamWarmingRun {
+        conversation_id: conv_id.clone(),
+        provider: provider.clone(),
+        is_subagent,
+        ttl_ms,
+        phase: .Streaming,
+        saved_thinking,
+        model_def: model_def.clone(),
+        started_at_ms: now_ms,
+        entry_at_ms: now_ms,
+    })
+    dispatch
+}
+
+/// Ends any active warming run before a new generation request and returns the clamped level.
+pub fn RoamCacheWarming.before_request(
+    mut w: RoamCacheWarming,
+    conv_id: str,
+    model_def: RoamHeldModelDef,
+    saved_thinking: ThinkingLevel
+) -> ThinkingLevel {
+    rrt_set_saved_level(mut w, conv_id, saved_thinking)
+    let _ = rrt_end_warming_run(mut w, conv_id)
+    rrt_clamp_def_level(model_def, saved_thinking)
+}
+
+/// Ends any active warming run before compaction summarizes and returns the clamped level for compaction.
+pub fn RoamCacheWarming.before_compact(
+    mut w: RoamCacheWarming,
+    conv_id: str,
+    fallback_def: Option<RoamHeldModelDef> = .None
+) -> Option<ThinkingLevel> {
+    let ended = rrt_end_warming_run(mut w, conv_id)
+    let saved = w.saved_thinking_of(conv_id)
+    match (ended, fallback_def, saved) {
+        (.Some(run), _, _) => .Some(rrt_clamp_def_level(run.model_def, run.saved_thinking))
+        (.None, .Some(def), .Some(lvl)) => .Some(rrt_clamp_def_level(def, lvl))
+        _ => .None
+    }
+}
+
+/// Handles a conversation's run end (`onRunEnd`):
+/// - Subagent runs stop immediately (never idle), even if a queued follow-up starts in the same commit.
+/// - Top-level runs move to `Idle` and continue warming up to the 30-minute idle limit.
+pub fn RoamCacheWarming.on_run_end(mut w: RoamCacheWarming, conv_id: str) -> () {
+    let .Some(idx) = rrt_find_warming_run(w, conv_id) else { return }
+    if w.runs[idx].is_subagent {
+        let _ = rrt_end_warming_run(mut w, conv_id)
+    } else {
+        w.runs[idx].phase = .Idle
+    }
+}
+
+/// Attempts a scheduled warming refresh at `now_ms`.
+/// Returns `Some(clamped_level)` if sent, or `None` if suppressed/expired (ending the run when expired).
+pub fn RoamCacheWarming.tick_refresh(
+    mut w: RoamCacheWarming,
+    conv_id: str,
+    warm_enabled: bool,
+    now_ms: i64,
+    current_def: Option<RoamHeldModelDef>
+) -> Option<ThinkingLevel> {
+    let .Some(idx) = rrt_find_warming_run(w, conv_id) else { return .None }
+    if w.closed || !roam_should_send_warming_refresh(warm_enabled, current_def.clone()) {
+        let _ = rrt_end_warming_run(mut w, conv_id)
+        return .None
+    }
+    let run = w.runs[idx].clone()
+    let age_ms = now_ms - run.started_at_ms
+    let limit_ms = match run.phase {
+        .Streaming => ROAM_WARMING_MAX_STREAMING_MS
+        .Idle => ROAM_WARMING_MAX_IDLE_MS
+    }
+    let entry_age_ms = now_ms - run.entry_at_ms
+    if age_ms >= limit_ms || entry_age_ms >= run.ttl_ms {
+        let _ = rrt_end_warming_run(mut w, conv_id)
+        return .None
+    }
+    let def = match current_def { .Some(d) => d, .None => run.model_def.clone() }
+    w.runs[idx].entry_at_ms = now_ms
+    w.refreshes_sent = w.refreshes_sent + 1u64
+    .Some(rrt_clamp_def_level(def, run.saved_thinking))
+}
+
+/// Number of conversations currently being warmed (keeps worker busy when > 0).
+pub fn RoamCacheWarming.busy_count(w: RoamCacheWarming) -> u64 {
+    w.runs.len()
+}
+
+/// Returns the saved thinking level for `conv_id` (unchanged by clamping).
+pub fn RoamCacheWarming.saved_thinking_of(w: RoamCacheWarming, conv_id: str) -> Option<ThinkingLevel> {
+    for pair in w.saved_levels {
+        if pair.0 == conv_id {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+/// Stops all active warming runs on worker close/reload.
+pub fn RoamCacheWarming.close(mut w: RoamCacheWarming) -> () {
+    w.closed = true
+    w.runs = []
+}
+
 // ============================================================================
 // Session Models & Lazy Diffed `ModelProviderModels` (`session-models.ts`)
 // ============================================================================
@@ -656,6 +881,55 @@ pub struct RoamModelProviderModels {
     pub current_rows: Vec<RoamModelInfo> = []
     pub removed: bool = false
     pub failures_reported: u64 = 0u64
+    pub attach_count: u64 = 0u64
+    pub pending_waits: u64 = 0u64
+    pub first_failed: bool = false
+    pub place_held: bool = false
+    pub place_answered: bool = false
+    pub running: bool = false
+}
+
+/// Acquires one watch holder on `ModelProviderModels`.
+/// Attaches the source once and holds at most one pending wait while failing before first value.
+pub fn RoamModelProviderModels.acquire_watch(mut mpm: RoamModelProviderModels) -> () {
+    mpm.watch_count = mpm.watch_count + 1u64
+    if !mpm.place_held {
+        mpm.place_held = true
+    }
+    if mpm.attach_count == 0u64 && !mpm.removed {
+        mpm.attach_count = 1u64
+        mpm.running = true
+    }
+    if mpm.first_failed && mpm.pending_waits == 0u64 {
+        mpm.pending_waits = 1u64
+    }
+}
+
+/// Records a failure before the first rows value arrived.
+pub fn RoamModelProviderModels.mark_first_failed(mut mpm: RoamModelProviderModels) -> () {
+    mpm.first_failed = true
+    mpm.failures_reported = mpm.failures_reported + 1u64
+    if mpm.watch_count == 0u64 {
+        mpm.running = false
+        mpm.pending_waits = 0u64
+    } else if mpm.pending_waits == 0u64 {
+        mpm.pending_waits = 1u64
+    }
+}
+
+/// Releases one watch holder. When the last holder goes, stops running work,
+/// drops pending waits, and releases the thing's place if it has not yet answered.
+pub fn RoamModelProviderModels.release_watch(mut mpm: RoamModelProviderModels) -> () {
+    if mpm.watch_count > 0u64 {
+        mpm.watch_count = mpm.watch_count - 1u64
+    }
+    if mpm.watch_count == 0u64 {
+        mpm.running = false
+        mpm.pending_waits = 0u64
+        if !mpm.place_answered {
+            mpm.place_held = false
+        }
+    }
 }
 
 /// Reads rows while watched; refuses when unwatched (nothing computed or sent).
