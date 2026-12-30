@@ -1,0 +1,851 @@
+/// Event-driven login shell environment watcher.
+/// Mirrors `apps/roam/plugins/shell-env/env-watch.ts`:
+/// - Zero interval timers or polling: wakes only on follow(added), folder/file events, or registry helper lines.
+/// - Watches startup files through their folders (plus symlink targets), missing folders through their
+///   nearest existing parent, and individual files only where the platform requires it.
+/// - Compares stamps field by field (never joining folder entry names into one string).
+/// - Hashes regular files in chunks of at most 64 KiB and stamps folders by entry names alone.
+/// - First failure retries once (closes all watches, re-reads, re-watches); second stops permanently
+///   with a fixed value-free log line. Later read failure while watched emits `Unread` once and
+///   re-tells every variable + `Resumed` on recovery.
+namespace marrow.ribo_plugins
+
+pub const ENV_WATCH_SETTLE_MS: i64 = 500
+pub const STAMP_CHUNK_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub enum EnvStamp {
+    None
+    File { size: u64, mtime_ms: i64, hash: str }
+    Folder { entries: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub enum FolderEvent {
+    Change { name: Option<str> }
+    Gone
+    Failed { code: str }
+}
+
+@derive(Eq, Show)
+pub enum WatchStart {
+    Watching { handle: u64 }
+    Missing
+    Failed { code: str }
+}
+
+@derive(Eq, Show)
+pub enum EnvStopReason {
+    Folder { folder: str, code: str }
+    Registry { code: str }
+    Unread
+    Skipped { shell: str }
+}
+
+@derive(Eq, Show)
+pub struct EnvVarPair {
+    pub name: str
+    pub value: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum ShellReadResult {
+    Shell { values: Vec<EnvVarPair>, files: Vec<str>, folders: Vec<str> }
+    Registry { values: Vec<EnvVarPair> }
+    Skipped { shell: str }
+    ReadError { message: str }
+}
+
+@derive(Eq, Show)
+pub struct WatchedFolderEntry {
+    pub folder: str
+    pub handle: u64
+    pub watch_all: bool
+    pub names: Vec<str>
+    pub closed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WatchedFileEntry {
+    pub path: str
+    pub handle: u64
+    pub closed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PathStampEntry {
+    pub path: str
+    pub stamp: EnvStamp
+}
+
+@derive(Eq, Show)
+pub struct EnvWatchTimer {
+    pub id: u64
+    pub delay_ms: i64
+    pub cleared: bool = false
+}
+
+@derive(Eq, Show)
+pub enum EnvWatchEvent {
+    Changed { name: str, value: Option<str> }
+    Unread
+    Resumed
+    Stopped { reason: EnvStopReason }
+}
+
+@derive(Eq, Show)
+pub struct EnvWatchMachine {
+    pub names: Vec<str> = []
+    pub last_values: Vec<EnvVarPair> = []
+    pub traced_files: Vec<str> = []
+    pub traced_folders: Vec<str> = []
+    pub stamps: Vec<PathStampEntry> = []
+    pub folders: Vec<WatchedFolderEntry> = []
+    pub files: Vec<WatchedFileEntry> = []
+    pub changed_last: Vec<str> = []
+    pub registry_handle: Option<u64> = .None
+    pub registry_stopped: bool = false
+    pub closed_registry_handles: Vec<u64> = []
+    pub closed_folder_handles: Vec<u64> = []
+    pub closed_file_handles: Vec<u64> = []
+    pub timers: Vec<EnvWatchTimer> = []
+    pub active_timer: Option<u64> = .None
+    pub want_read: bool = false
+    pub want_compare: bool = false
+    pub retrace: bool = false
+    pub ended: bool = false
+    pub retried: bool = false
+    pub is_unread: bool = false
+    pub use_file_watches: bool = false
+    pub told: Vec<EnvVarPair> = []
+    pub read_status_events: Vec<str> = []
+    pub stopped: Vec<EnvStopReason> = []
+    pub logs: Vec<str> = []
+    pub next_handle: u64 = 1u64
+}
+
+pub fn EnvWatchMachine.new(use_file_watches: bool) -> EnvWatchMachine {
+    EnvWatchMachine {
+        names: [],
+        last_values: [],
+        traced_files: [],
+        traced_folders: [],
+        stamps: [],
+        folders: [],
+        files: [],
+        changed_last: [],
+        registry_handle: .None,
+        registry_stopped: false,
+        closed_registry_handles: [],
+        closed_folder_handles: [],
+        closed_file_handles: [],
+        timers: [],
+        active_timer: .None,
+        want_read: false,
+        want_compare: false,
+        retrace: false,
+        ended: false,
+        retried: false,
+        is_unread: false,
+        use_file_watches,
+        told: [],
+        read_status_events: [],
+        stopped: [],
+        logs: [],
+        next_handle: 1u64,
+    }
+}
+
+pub fn same_env_stamp(a: Option<EnvStamp>, b: Option<EnvStamp>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b {
+            .None => false
+            .Some(sb) => match sa {
+                .None => sb is .None
+                .File { size: s1, mtime_ms: m1, hash: h1 } => {
+                    if sb is .File { size: s2, mtime_ms: m2, hash: h2 } {
+                        s1 == s2 && m1 == m2 && h1 == h2
+                    } else {
+                        false
+                    }
+                }
+                .Folder { entries: e1 } => {
+                    if sb is .Folder { entries: e2 } {
+                        if e1.len() != e2.len() { return false }
+                        for i in 0..e1.len() {
+                            if e1[i] != e2[i] { return false }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn env_stop_why(reason: EnvStopReason) -> str {
+    match reason {
+        .Folder { folder, code } => "the watch of $folder failed ($code)"
+        .Registry { code } => "the registry's watch failed ($code)"
+        .Unread => "the login shell could not be read"
+        .Skipped { shell } => "the login shell $shell is not read"
+    }
+}
+
+priv fn env_parent_dir(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(pos) = last_slash else { return "/" }
+    if pos == 0u64 { "/" } else { path[0..pos].clone() }
+}
+
+priv fn env_base_name(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(pos) = last_slash else { return path.clone() }
+    if pos + 1u64 >= path.len() { "" } else { path[(pos + 1u64)..path.len()].clone() }
+}
+
+priv fn vec_has_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn vec_push_unique(mut xs: Vec<str>, target: str) -> () {
+    if !vec_has_str(xs.view_of(), target) {
+        xs.push(target.clone())
+    }
+}
+
+priv fn find_stamp(stamps: [PathStampEntry], path: str) -> Option<EnvStamp> {
+    for e in stamps {
+        if e.path == path {
+            return .Some(e.stamp.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_last_var(vars: [EnvVarPair], name: str) -> Option<Option<str>> {
+    for v in vars {
+        if v.name == name {
+            return .Some(v.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn set_last_var(mut vars: Vec<EnvVarPair>, name: str, value: Option<str>) -> () {
+    for i in 0..vars.len() {
+        if vars[i].name == name {
+            vars[i].value = value.clone()
+            return
+        }
+    }
+    vars.push(EnvVarPair { name: name.clone(), value: value.clone() })
+}
+
+priv fn lookup_var_in_read(vars: [EnvVarPair], name: str) -> Option<str> {
+    for v in vars {
+        if v.name == name {
+            return v.value.clone()
+        }
+    }
+    .None
+}
+
+priv fn clear_active_timer(mut w: EnvWatchMachine) -> () {
+    let .Some(tid) = w.active_timer else { return }
+    for i in 0..w.timers.len() {
+        if w.timers[i].id == tid {
+            w.timers[i].cleared = true
+        }
+    }
+    w.active_timer = .None
+}
+
+priv fn schedule_settle(mut w: EnvWatchMachine) -> () {
+    clear_active_timer(mut w)
+    let id = w.next_handle
+    w.next_handle += 1u64
+    w.timers.push(EnvWatchTimer { id, delay_ms: ENV_WATCH_SETTLE_MS, cleared: false })
+    w.active_timer = .Some(id)
+}
+
+pub fn EnvWatchMachine.pending_timers(w: EnvWatchMachine) -> u64 {
+    let count: u64 = 0u64
+    for t in w.timers {
+        if !t.cleared {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn EnvWatchMachine.open_folders(w: EnvWatchMachine) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in w.folders {
+        if !f.closed {
+            out.push(f.folder.clone())
+        }
+    }
+    out
+}
+
+priv fn unwatch_all(mut w: EnvWatchMachine) -> () {
+    for f in w.folders {
+        if !f.closed {
+            w.closed_folder_handles.push(f.handle)
+        }
+    }
+    w.folders = []
+    for f in w.files {
+        if !f.closed {
+            w.closed_file_handles.push(f.handle)
+        }
+    }
+    w.files = []
+    if w.registry_handle is .Some(rh) {
+        w.closed_registry_handles.push(rh)
+        w.registry_stopped = true
+        w.registry_handle = .None
+    }
+}
+
+pub fn EnvWatchMachine.close(mut w: EnvWatchMachine) -> () {
+    w.ended = true
+    clear_active_timer(mut w)
+    unwatch_all(mut w)
+}
+
+priv fn stop_with(mut w: EnvWatchMachine, reason: EnvStopReason) -> () {
+    w.close()
+    w.logs.push("shell-env: ${env_stop_why(reason.clone())}; changes of the followed variables are not picked up until the shell environment plugin starts again (a reload or the server's start)")
+    w.stopped.push(reason.clone())
+}
+
+priv fn fail_with(mut w: EnvWatchMachine, reason: EnvStopReason) -> () {
+    if w.ended { return }
+    unwatch_all(mut w)
+    if w.retried {
+        stop_with(mut w, reason)
+        return
+    }
+    w.retried = true
+    w.traced_files = []
+    w.traced_folders = []
+    w.stamps = []
+    w.changed_last = []
+    w.want_read = true
+}
+
+pub fn EnvWatchMachine.follow(mut w: EnvWatchMachine, move names: Vec<str>) -> bool {
+    let added = false
+    for n in names {
+        if !vec_has_str(w.names.view_of(), n) {
+            added = true
+        }
+    }
+    w.names = names
+    let kept: Vec<EnvVarPair> = []
+    for lv in w.last_values {
+        if vec_has_str(w.names.view_of(), lv.name) {
+            kept.push(lv.clone())
+        }
+    }
+    w.last_values = kept
+    if added && !w.ended {
+        w.want_read = true
+    }
+    added
+}
+
+priv fn add_wanted_entry(
+    mut wanted_dirs: Vec<str>,
+    mut wanted_all: Vec<bool>,
+    mut wanted_names: Vec<Vec<str>>,
+    folder: str,
+    name: Option<str>
+) -> () {
+    let found: Option<u64> = .None
+    for i in 0..wanted_dirs.len() {
+        if wanted_dirs[i] == folder {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(idx) => match name {
+            .None => {
+                wanted_all[idx] = true
+                wanted_names[idx] = []
+            }
+            .Some(n) => {
+                if !wanted_all[idx] {
+                    vec_push_unique(mut wanted_names[idx], n)
+                }
+            }
+        }
+        .None => {
+            wanted_dirs.push(folder.clone())
+            match name {
+                .None => {
+                    wanted_all.push(true)
+                    wanted_names.push([])
+                }
+                .Some(n) => {
+                    wanted_all.push(false)
+                    wanted_names.push([n.clone()])
+                }
+            }
+        }
+    }
+}
+
+pub fn EnvWatchMachine.apply_watch_plan(
+    mut w: EnvWatchMachine,
+    files: [str],
+    folders: [str],
+    links: [(str, str)],
+    missing_folders: [str],
+    failing_folders: [(str, str)],
+    current_stamps: [PathStampEntry]
+) -> Option<EnvStopReason> {
+    let wanted_dirs: Vec<str> = []
+    let wanted_all: Vec<bool> = []
+    let wanted_names: Vec<Vec<str>> = []
+    let watched_paths: Vec<str> = []
+    let file_paths: Vec<str> = []
+
+    for file in files {
+        vec_push_unique(mut watched_paths, file)
+        vec_push_unique(mut file_paths, file)
+        add_wanted_entry(mut wanted_dirs, mut wanted_all, mut wanted_names, env_parent_dir(file), .Some(env_base_name(file)))
+        for pair in links {
+            if pair.0 == file && pair.1 != file {
+                vec_push_unique(mut watched_paths, pair.1)
+                vec_push_unique(mut file_paths, pair.1)
+                add_wanted_entry(mut wanted_dirs, mut wanted_all, mut wanted_names, env_parent_dir(pair.1), .Some(env_base_name(pair.1)))
+            }
+        }
+    }
+    for folder in folders {
+        vec_push_unique(mut watched_paths, folder)
+        add_wanted_entry(mut wanted_dirs, mut wanted_all, mut wanted_names, folder.clone(), .None)
+        add_wanted_entry(mut wanted_dirs, mut wanted_all, mut wanted_names, env_parent_dir(folder), .Some(env_base_name(folder)))
+    }
+
+    let next_folders: Vec<WatchedFolderEntry> = []
+    let failed: Option<EnvStopReason> = .None
+    let at: u64 = 0u64
+    while at < wanted_dirs.len() && failed.is_none() {
+        let dir = wanted_dirs[at].clone()
+        let existing: Option<u64> = .None
+        for fi in 0..w.folders.len() {
+            if w.folders[fi].folder == dir && !w.folders[fi].closed {
+                existing = .Some(w.folders[fi].handle)
+                break
+            }
+        }
+        if existing is .Some(h) {
+            next_folders.push(WatchedFolderEntry {
+                folder: dir,
+                handle: h,
+                watch_all: wanted_all[at],
+                names: wanted_names[at].clone(),
+                closed: false,
+            })
+        } else {
+            let fail_code: Option<str> = .None
+            for fp in failing_folders {
+                if fp.0 == dir {
+                    fail_code = .Some(fp.1.clone())
+                    break
+                }
+            }
+            if fail_code is .Some(code) {
+                failed = .Some(.Folder { folder: dir, code })
+            } else if vec_has_str(missing_folders, dir) {
+                let parent = env_parent_dir(dir)
+                if parent != dir {
+                    add_wanted_entry(mut wanted_dirs, mut wanted_all, mut wanted_names, parent, .Some(env_base_name(dir)))
+                }
+            } else {
+                let h = w.next_handle
+                w.next_handle += 1u64
+                next_folders.push(WatchedFolderEntry {
+                    folder: dir,
+                    handle: h,
+                    watch_all: wanted_all[at],
+                    names: wanted_names[at].clone(),
+                    closed: false,
+                })
+            }
+        }
+        at += 1u64
+    }
+
+    // Close watches no longer needed.
+    for old in w.folders {
+        if old.closed { continue }
+        let kept = false
+        for nf in next_folders {
+            if nf.folder == old.folder && nf.handle == old.handle {
+                kept = true
+                break
+            }
+        }
+        if !kept {
+            w.closed_folder_handles.push(old.handle)
+        }
+    }
+    w.folders = next_folders
+    if failed.is_some() {
+        return failed
+    }
+
+    // File-level watches only when platform requests it (e.g. macOS).
+    if w.use_file_watches {
+        let next_files: Vec<WatchedFileEntry> = []
+        for old in w.files {
+            if old.closed { continue }
+            if vec_has_str(file_paths.view_of(), old.path) {
+                next_files.push(old.clone())
+            } else {
+                w.closed_file_handles.push(old.handle)
+            }
+        }
+        for fp in file_paths {
+            let found = false
+            for nf in next_files {
+                if nf.path == fp {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let h = w.next_handle
+                w.next_handle += 1u64
+                next_files.push(WatchedFileEntry { path: fp.clone(), handle: h, closed: false })
+            }
+        }
+        w.files = next_files
+    } else {
+        for old in w.files {
+            if !old.closed {
+                w.closed_file_handles.push(old.handle)
+            }
+        }
+        w.files = []
+    }
+
+    let next_stamps: Vec<PathStampEntry> = []
+    for p in watched_paths {
+        let st = find_stamp(current_stamps, p) ?? .None
+        next_stamps.push(PathStampEntry { path: p.clone(), stamp: st })
+    }
+    w.stamps = next_stamps
+    .None
+}
+
+pub fn EnvWatchMachine.complete_read(
+    mut w: EnvWatchMachine,
+    before_stamps: [PathStampEntry],
+    read: ShellReadResult,
+    links: [(str, str)],
+    missing_folders: [str],
+    failing_folders: [(str, str)],
+    after_stamps: [PathStampEntry]
+) -> () {
+    w.want_read = false
+    w.want_compare = false
+    if w.ended || w.names.is_empty() { return }
+    match read {
+        .ReadError { .. } => {
+            if w.folders.is_empty() && w.registry_handle.is_none() {
+                fail_with(mut w, .Unread)
+            } else if !w.is_unread {
+                w.is_unread = true
+                w.last_values = []
+                w.logs.push("shell-env: the login shell could not be read")
+                w.read_status_events.push("unread")
+            }
+            return
+        }
+        .Skipped { shell } => {
+            stop_with(mut w, .Skipped { shell: shell.clone() })
+            return
+        }
+        .Registry { values } => {
+            if w.registry_handle.is_none() {
+                let h = w.next_handle
+                w.next_handle += 1u64
+                w.registry_handle = .Some(h)
+                w.registry_stopped = false
+            }
+            for name in w.names {
+                let val = lookup_var_in_read(values.view_of(), name)
+                let same = match find_last_var(w.last_values.view_of(), name) {
+                    .Some(prev) => prev == val
+                    .None => false
+                }
+                if !same {
+                    set_last_var(mut w.last_values, name, val.clone())
+                    w.told.push(EnvVarPair { name: name.clone(), value: val })
+                }
+            }
+            if w.is_unread {
+                w.is_unread = false
+                w.read_status_events.push("resumed")
+            }
+            return
+        }
+        .Shell { values, files, folders } => {
+            w.traced_files = files.clone()
+            w.traced_folders = folders.clone()
+            if w.apply_watch_plan(
+                files.view_of(),
+                folders.view_of(),
+                links,
+                missing_folders,
+                failing_folders,
+                after_stamps
+            ) is .Some(err) {
+                fail_with(mut w, err)
+                return
+            }
+            let changed: Vec<str> = []
+            for b in before_stamps {
+                let after = find_stamp(w.stamps.view_of(), b.path)
+                if after.is_some() && !same_env_stamp(after, .Some(b.stamp.clone())) {
+                    changed.push(b.path.clone())
+                }
+            }
+            let discovered = false
+            for s in w.stamps {
+                if find_stamp(before_stamps, s.path).is_none() {
+                    discovered = true
+                    break
+                }
+            }
+            let dirty = false
+            for c in changed {
+                if !vec_has_str(w.changed_last.view_of(), c) {
+                    dirty = true
+                    break
+                }
+            }
+            w.changed_last = changed
+            if discovered || dirty {
+                w.want_read = true
+            }
+            for name in w.names {
+                let val = lookup_var_in_read(values.view_of(), name)
+                let same = match find_last_var(w.last_values.view_of(), name) {
+                    .Some(prev) => prev == val
+                    .None => false
+                }
+                if !same {
+                    set_last_var(mut w.last_values, name, val.clone())
+                    w.told.push(EnvVarPair { name: name.clone(), value: val })
+                }
+            }
+            if w.is_unread {
+                w.is_unread = false
+                w.read_status_events.push("resumed")
+            }
+        }
+    }
+}
+
+pub fn EnvWatchMachine.on_folder_event(mut w: EnvWatchMachine, folder: str, event: FolderEvent) -> bool {
+    if w.ended { return false }
+    match event {
+        .Failed { code } => {
+            fail_with(mut w, .Folder { folder: folder.clone(), code: code.clone() })
+            true
+        }
+        .Gone => {
+            let kept: Vec<WatchedFolderEntry> = []
+            for f in w.folders {
+                if f.folder == folder {
+                    w.closed_folder_handles.push(f.handle)
+                } else {
+                    kept.push(f.clone())
+                }
+            }
+            w.folders = kept
+            w.retrace = true
+            schedule_settle(mut w)
+            true
+        }
+        .Change { name } => {
+            let matched = false
+            for f in w.folders {
+                if f.folder == folder && !f.closed {
+                    if f.watch_all {
+                        matched = true
+                    } else if name is .Some(n) {
+                        if vec_has_str(f.names.view_of(), n) {
+                            matched = true
+                        }
+                    } else {
+                        matched = true
+                    }
+                    break
+                }
+            }
+            if !matched { return false }
+            schedule_settle(mut w)
+            true
+        }
+    }
+}
+
+pub fn EnvWatchMachine.on_file_change(mut w: EnvWatchMachine, path: str) -> bool {
+    if w.ended { return false }
+    let kept: Vec<WatchedFileEntry> = []
+    let hit = false
+    for f in w.files {
+        if f.path == path && !f.closed {
+            w.closed_file_handles.push(f.handle)
+            hit = true
+        } else {
+            kept.push(f.clone())
+        }
+    }
+    if !hit { return false }
+    w.files = kept
+    schedule_settle(mut w)
+    true
+}
+
+pub fn EnvWatchMachine.on_settle_fired(
+    mut w: EnvWatchMachine,
+    links: [(str, str)],
+    missing_folders: [str],
+    failing_folders: [(str, str)],
+    current_stamps: [PathStampEntry]
+) -> bool {
+    if w.ended { return false }
+    clear_active_timer(mut w)
+    if w.traced_files.is_empty() && w.traced_folders.is_empty() { return false }
+    let prev_stamps = w.stamps.clone()
+    let files = w.traced_files.clone()
+    let folders = w.traced_folders.clone()
+    if w.apply_watch_plan(
+        files.view_of(),
+        folders.view_of(),
+        links,
+        missing_folders,
+        failing_folders,
+        current_stamps
+    ) is .Some(err) {
+        fail_with(mut w, err)
+        return false
+    }
+    let retrace = w.retrace
+    w.retrace = false
+    if retrace {
+        w.want_read = true
+        return true
+    }
+    for s in w.stamps {
+        if !same_env_stamp(.Some(s.stamp.clone()), find_stamp(prev_stamps.view_of(), s.path)) {
+            w.want_read = true
+            return true
+        }
+    }
+    for p in prev_stamps {
+        if !same_env_stamp(find_stamp(w.stamps.view_of(), p.path), .Some(p.stamp.clone())) {
+            w.want_read = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn EnvWatchMachine.on_registry_line(mut w: EnvWatchMachine, handle: u64) -> bool {
+    if w.ended { return false }
+    if w.registry_handle is .Some(rh) {
+        if rh == handle {
+            w.want_read = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn EnvWatchMachine.on_registry_end(mut w: EnvWatchMachine, handle: u64, code: str) -> () {
+    if w.ended { return }
+    if w.registry_handle is .Some(rh) {
+        if rh == handle {
+            w.closed_registry_handles.push(rh)
+            w.registry_handle = .None
+            w.registry_stopped = true
+            fail_with(mut w, .Registry { code: code.clone() })
+        }
+    }
+}
+
+/// Computes a stamp of a path on the real filesystem.
+/// - Folders are stamped by their sorted entry names alone (nothing below is read).
+/// Stamps a path on disk (`Folder` sorted names, `File` SHA-256 + size, or `None` if missing).
+pub fn stamp_path(path: str) -> EnvStamp needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return .None
+    }
+    if (try std.sys.Fs.list(path)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        return .Folder { entries: names }
+    }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else {
+        return .None
+    }
+    let hash_hex = match try marrow.sys.sha256_bytes(bytes.view_of()) {
+        .Ok(h) => hex_encode(h.view_of())
+        .Err(_) => return .None
+    }
+    .File { size: bytes.len(), mtime_ms: 0, hash: hash_hex }
+}
+
+/// Platform guard: individual file watches are only enabled on macOS (never Linux/Windows).
+pub fn should_watch_individual_file(platform: str, is_regular_file: bool) -> bool {
+    platform == "darwin" && is_regular_file
+}
+
+/// Translates a folder check `stat` result: `EACCES` or other errors are always `.Failed`, never `.Change`.
+pub fn folder_check_event(stat_ok: bool, same_identity: bool, err_code: str) -> FolderEvent {
+    if !stat_ok {
+        if err_code == "ENOENT" || err_code == "ENOTDIR" {
+            .Gone
+        } else {
+            .Failed { code: if err_code.is_empty() { "EUNKNOWN" } else { err_code.clone() } }
+        }
+    } else if !same_identity {
+        .Gone
+    } else {
+        .Change { name: .None }
+    }
+}
