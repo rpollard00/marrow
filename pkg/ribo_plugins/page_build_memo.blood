@@ -1,0 +1,337 @@
+/// Cross-process disk memo for a test run's page base bundle.
+/// Mirrors upstream `apps/roam/src/api/v1/testing/{page-build,run-cache}.ts`:
+/// - cache key is SHA-256 of platform, prefix, entry, resolution conditions, and tsconfig
+/// - cache entry is written atomically via temp file + rename
+/// - reused only when every recorded input file still exists, resolves canonically,
+///   and matches its recorded SHA-256 digest
+/// - damaged entries are ignored; failed builds are never cached; missing/unwritable
+///   cache directories never fail a build; aborted requests touch neither disk nor cache.
+namespace marrow.ribo_plugins
+
+/// Build resolution options included in the memo cache key.
+@derive(Eq, Show)
+pub struct PageBuildResolution {
+    pub conditions: Vec<str>
+    pub tsconfig: Option<str> = .None
+}
+
+/// Request parameters determining a page base build's identity.
+@derive(Eq, Show)
+pub struct PageBuildRequest {
+    pub entry: str
+    pub platform: str
+    pub prefix: str
+    pub resolution: PageBuildResolution
+}
+
+/// Static asset emitted by a page base build (binary-safe via hex encoding on disk).
+@derive(Eq, Show)
+pub struct BundleFileEntry {
+    pub name: str
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+/// Source file path and its SHA-256 hex digest recorded by a build.
+@derive(Eq, Show)
+pub struct BundleInputEntry {
+    pub path: str
+    pub sha256: str
+}
+
+/// Complete page base bundle persisted in the run cache.
+@derive(Eq, Show)
+pub struct PageBuildBundle {
+    pub hash: str
+    pub script: str
+    pub style: Option<str> = .None
+    pub preload: Vec<str>
+    pub files: Vec<BundleFileEntry>
+    pub inputs: Vec<BundleInputEntry>
+}
+
+/// Memo owning a run directory (or `None` to bypass disk caching).
+@derive(Eq, Show)
+pub struct PageBuildMemo {
+    pub dir: Option<str>
+    pub recorded_inputs: Vec<BundleInputEntry>
+}
+
+pub fn PageBuildMemo.new(dir: Option<str>) -> PageBuildMemo {
+    PageBuildMemo {
+        dir: dir.clone(),
+        recorded_inputs: [],
+    }
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) -> () {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn sha256_bytes_hex(bytes: [u8]) -> str needs { marrow.sys.PiSysFfi } {
+    let digest = (try marrow.sys.sha256_bytes(bytes)).ok() ?? []
+    hex_encode(digest.view_of())
+}
+
+/// Computes the deterministic cache key for `req` (mirroring `page-build.ts`).
+pub fn page_build_key(req: PageBuildRequest) -> str needs { marrow.sys.PiSysFfi } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    push_json_str(mut b, req.entry)
+    b.push_str(",")
+    push_json_str(mut b, req.platform)
+    b.push_str(",")
+    push_json_str(mut b, req.prefix)
+    b.push_str(",[")
+    for i in 0..req.resolution.conditions.len() {
+        if i > 0u64 { b.push_str(",") }
+        push_json_str(mut b, req.resolution.conditions[i])
+    }
+    b.push_str("],")
+    match req.resolution.tsconfig {
+        .Some(tc) => push_json_str(mut b, tc)
+        .None => b.push_str("null")
+    }
+    b.push_str("]")
+    sha256_bytes_hex(b.view_of())
+}
+
+priv fn cache_file_path(dir: str, key: str) -> str {
+    std.path.join_in(.Posix, dir, "page-$key")
+}
+
+priv fn serialize_kept_bundle(key: str, bundle: PageBuildBundle) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"key\":")
+    push_json_str(mut b, key)
+    b.push_str(",\"hash\":")
+    push_json_str(mut b, bundle.hash)
+    b.push_str(",\"script\":")
+    push_json_str(mut b, bundle.script)
+    b.push_str(",\"style\":")
+    match bundle.style {
+        .Some(st) => push_json_str(mut b, st)
+        .None => b.push_str("null")
+    }
+    b.push_str(",\"preload\":[")
+    for i in 0..bundle.preload.len() {
+        if i > 0u64 { b.push_str(",") }
+        push_json_str(mut b, bundle.preload[i])
+    }
+    b.push_str("],\"files\":[")
+    for i in 0..bundle.files.len() {
+        if i > 0u64 { b.push_str(",") }
+        let f = bundle.files[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, f.name)
+        b.push_str(",\"mime\":")
+        push_json_str(mut b, f.mime)
+        b.push_str(",\"hex\":")
+        push_json_str(mut b, hex_encode(f.bytes.view_of()))
+        b.push_str("}")
+    }
+    b.push_str("],\"inputs\":[")
+    for i in 0..bundle.inputs.len() {
+        if i > 0u64 { b.push_str(",") }
+        let inp = bundle.inputs[i]
+        b.push_str("{\"path\":")
+        push_json_str(mut b, inp.path)
+        b.push_str(",\"sha256\":")
+        push_json_str(mut b, inp.sha256)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn parse_kept_bundle(text: str, expected_key: str) -> Option<PageBuildBundle> {
+    let .Ok(root) = try std.json.Value.parse(text) else { return .None }
+    if !root.is_object() { return .None }
+    let .Some(key_v) = root.get_view("key") else { return .None }
+    let .Some(key) = key_v.as_str() else { return .None }
+    if key != expected_key { return .None }
+    let .Some(hash_v) = root.get_view("hash") else { return .None }
+    let .Some(hash) = hash_v.as_str() else { return .None }
+    let .Some(script_v) = root.get_view("script") else { return .None }
+    let .Some(script) = script_v.as_str() else { return .None }
+    let style: Option<str> = match root.get_view("style") {
+        .Some(sv) => sv.as_str()
+        .None => .None
+    }
+    let preload: Vec<str> = []
+    let .Some(p_val) = root.get_view("preload") else { return .None }
+    match p_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(s) = items[i].as_str() else { return .None }
+                preload.push(s)
+            }
+        }
+        _ => return .None
+    }
+    let files: Vec<BundleFileEntry> = []
+    let .Some(f_val) = root.get_view("files") else { return .None }
+    match f_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let elem = items[i]
+                let .Some(nv) = elem.get_view("name") else { return .None }
+                let .Some(name) = nv.as_str() else { return .None }
+                let .Some(mv) = elem.get_view("mime") else { return .None }
+                let .Some(mime) = mv.as_str() else { return .None }
+                let .Some(hv) = elem.get_view("hex") else { return .None }
+                let .Some(hex) = hv.as_str() else { return .None }
+                let .Some(bytes) = hex_decode(hex) else { return .None }
+                files.push(BundleFileEntry { name, mime, bytes })
+            }
+        }
+        _ => return .None
+    }
+    let inputs: Vec<BundleInputEntry> = []
+    let .Some(i_val) = root.get_view("inputs") else { return .None }
+    match i_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let elem = items[i]
+                let .Some(pv) = elem.get_view("path") else { return .None }
+                let .Some(path) = pv.as_str() else { return .None }
+                let .Some(sv) = elem.get_view("sha256") else { return .None }
+                let .Some(sha256) = sv.as_str() else { return .None }
+                inputs.push(BundleInputEntry { path, sha256 })
+            }
+        }
+        _ => return .None
+    }
+    .Some(PageBuildBundle { hash, script, style, preload, files, inputs })
+}
+
+priv fn inputs_current(inputs: [BundleInputEntry]) -> bool needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    for inp in inputs {
+        let real = match try std.sys.Fs.resolve(inp.path) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        if real != inp.path {
+            return false
+        }
+        let st = match try std.sys.Fs.lstat(inp.path) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        if st.kind != .File {
+            return false
+        }
+        let bytes = match try std.sys.Fs.read(inp.path) {
+            .Ok(b) => b
+            .Err(_) => return false
+        }
+        if sha256_bytes_hex(bytes.view_of()) != inp.sha256 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_inputs(mut m: PageBuildMemo, inputs: [BundleInputEntry]) -> () {
+    for inp in inputs {
+        let found = false
+        for i in 0..m.recorded_inputs.len() {
+            if m.recorded_inputs[i].path == inp.path {
+                m.recorded_inputs[i].sha256 = inp.sha256.clone()
+                found = true
+            }
+        }
+        if !found {
+            m.recorded_inputs.push(inp.clone())
+        }
+    }
+}
+
+/// Returns every input file recorded by this memo whose content changed or disappeared.
+pub fn PageBuildMemo.changed_inputs(m: PageBuildMemo) -> Vec<str> needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    let changed: Vec<str> = []
+    for inp in m.recorded_inputs {
+        let real = match try std.sys.Fs.resolve(inp.path) {
+            .Ok(r) => r
+            .Err(_) => {
+                changed.push(inp.path.clone())
+                continue
+            }
+        }
+        if real != inp.path {
+            changed.push(inp.path.clone())
+            continue
+        }
+        let bytes = match try std.sys.Fs.read(inp.path) {
+            .Ok(b) => b
+            .Err(_) => {
+                changed.push(inp.path.clone())
+                continue
+            }
+        }
+        if sha256_bytes_hex(bytes.view_of()) != inp.sha256 {
+            changed.push(inp.path.clone())
+        }
+    }
+    changed
+}
+
+priv fn write_kept_bundle_atomic(dir: str, key: str, bundle: PageBuildBundle, tag: str) -> () needs { std.sys.Fs } {
+    let target = cache_file_path(dir, key)
+    let tmp = "$target.$tag.tmp"
+    let payload = serialize_kept_bundle(key, bundle)
+    if (try std.sys.Fs.write(tmp, std.bytes.of_str(payload))) is .Err(_) {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+        return
+    }
+    if (try std.sys.Fs.rename(tmp, target)) is .Err(_) {
+        let _ = (try std.sys.Fs.remove(tmp)).ok()
+    }
+}
+
+/// Looks up a cached bundle for `req` (returning `.None` on miss, damaged file, or stale inputs).
+/// Fails with the cancellation reason if `cancel` is already aborted before touching disk.
+pub fn PageBuildMemo.try_read(
+    mut m: PageBuildMemo,
+    req: PageBuildRequest,
+    cancel: Option<view CommandCancel>
+) -> Option<PageBuildBundle> needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { CommandError } {
+    if cancel is .Some(c) {
+        if c.reason() is .Some(reason) {
+            fail .Aborted { reason }
+        }
+    }
+    let .Some(dir) = m.dir else { return .None }
+    let key = page_build_key(req)
+    let path = cache_file_path(dir, key)
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return .None }
+    let .Some(bundle) = parse_kept_bundle(text, key) else { return .None }
+    if !inputs_current(bundle.inputs.view_of()) {
+        return .None
+    }
+    record_inputs(mut m, bundle.inputs.view_of())
+    .Some(bundle)
+}
+
+/// Stores a completed bundle in the memo's run directory atomically (best effort).
+/// Never fails if the cache directory is missing or unwritable.
+pub fn PageBuildMemo.keep(
+    mut m: PageBuildMemo,
+    req: PageBuildRequest,
+    bundle: PageBuildBundle,
+    tmp_tag: str
+) -> () needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    record_inputs(mut m, bundle.inputs.view_of())
+    let .Some(dir) = m.dir else { return }
+    let key = page_build_key(req)
+    write_kept_bundle_atomic(dir, key, bundle, tmp_tag)
+}
+
+/// Returns whether a request is eligible to share via the run cache directory.
+pub fn page_build_cacheable(m: PageBuildMemo, req: PageBuildRequest, expected_entry: str) -> bool {
+    m.dir is .Some(_)
+        && req.entry == expected_entry
+        && req.platform == "browser"
+        && req.resolution.tsconfig is .None
+}
