@@ -50,6 +50,10 @@ pub struct SessionRuntimeResult {
 pub enum SessionRuntimeError {
     InvalidForkEntry { entry_id: str, detail: str }
     UnflushedSession { detail: str }
+    MissingSessionCwd { session_file: Option<str>, session_cwd: str, fallback_cwd: str }
+    ReloadBusy { detail: str }
+    ForkTargetExists { session_id: str, existing_path: str }
+    StaleSessionContext { detail: str }
     Store { err: StoreError }
 }
 
@@ -57,12 +61,63 @@ pub fn format_session_runtime_error(err: SessionRuntimeError) -> str {
     match err {
         .InvalidForkEntry { detail, .. } => detail.clone()
         .UnflushedSession { detail } => detail.clone()
+        .MissingSessionCwd { session_cwd, .. } => "Session working directory no longer exists: $session_cwd"
+        .ReloadBusy { detail } => detail.clone()
+        .ForkTargetExists { session_id, .. } => "Fork target session ID already exists: $session_id"
+        .StaleSessionContext { detail } => detail.clone()
         .Store { err: se } => match se {
             .Io { detail } => "session io error: $detail"
             .Malformed { line, detail } => "malformed session line $line: $detail"
             .NotFound { id } => "session entry not found: $id"
         }
     }
+}
+
+/// Handle identifying a specific `SessionRuntime` session generation so stale callbacks
+/// or extension contexts captured before replacement are invalidated (#2860).
+@derive(Eq, Show)
+pub struct SessionContextHandle {
+    pub runtime_gen: u64
+    pub session_id: str
+    pub session_file: Option<str> = .None
+}
+
+/// Shared state tracking active session operations (`streaming`, `compacting`, `navigating_tree`)
+/// across concurrent `fork` tasks so `reload_checked_with_guard` rejects reloads while busy (#9221).
+pub struct SessionOpState {
+    pub is_streaming: bool = false
+    pub is_compacting: bool = false
+    pub is_navigating_tree: bool = false
+}
+
+pub struct SessionOpGuard {
+    pub state: std.sync.Shared<std.sync.Mutex<SessionOpState>>
+}
+
+pub fn SessionOpGuard.new() -> SessionOpGuard {
+    SessionOpGuard {
+        state: std.sync.Shared.new_mutex<SessionOpState>(SessionOpState {}),
+    }
+}
+
+pub fn SessionOpGuard.share(g: SessionOpGuard) -> SessionOpGuard {
+    SessionOpGuard { state: g.state.share() }
+}
+
+pub fn SessionOpGuard.release(move g: SessionOpGuard) -> () {
+    std.sync.Shared.release_mutex(move g.state)
+}
+
+pub fn SessionOpGuard.set_streaming(g: SessionOpGuard, active: bool) -> () {
+    g.state.with_mutex { mut st => st.is_streaming = active }
+}
+
+pub fn SessionOpGuard.set_compacting(g: SessionOpGuard, active: bool) -> () {
+    g.state.with_mutex { mut st => st.is_compacting = active }
+}
+
+pub fn SessionOpGuard.set_navigating_tree(g: SessionOpGuard, active: bool) -> () {
+    g.state.with_mutex { mut st => st.is_navigating_tree = active }
 }
 
 /// Lifecycle hooks invoked by `SessionRuntime` around new/resume/fork/reload transitions.
@@ -79,6 +134,7 @@ pub service SessionRuntimeHooks {
     fn on_apply_runtime_settings() -> () {}
     fn on_render_current_session_state() -> () {}
     fn on_subscribe_agent() -> () {}
+    fn on_update_terminal_title() -> () {}
     fn on_retire_model_runtime() -> () {}
     fn on_wait_in_flight_refreshes() -> () {}
 }
@@ -110,6 +166,7 @@ pub layer NoopSessionRuntimeHooks: SessionRuntimeHooks {
     fn on_apply_runtime_settings() -> () {}
     fn on_render_current_session_state() -> () {}
     fn on_subscribe_agent() -> () {}
+    fn on_update_terminal_title() -> () {}
     fn on_retire_model_runtime() -> () {}
     fn on_wait_in_flight_refreshes() -> () {}
 }
@@ -321,8 +378,73 @@ pub struct SessionRuntime {
     pub cwd: str
     pub custom_session_dir: Option<str> = .None
     pub next_seq: u64 = 1u64
+    pub generation: u64 = 1u64
+    pub runner_id: u64 = 1u64
     pub pending_diagnostics: Vec<RuntimeDiagnostic> = []
     pub reported_diagnostic_keys: Vec<str> = []
+}
+
+/// Validates that a persisted session's stored `cwd` exists BEFORE invoking `create_factory`
+/// (`session-cwd.test.ts` #20977).
+pub fn create_session_runtime_checked(
+    store: SessionStore,
+    fallback_cwd: str,
+    create_factory: () -> SessionRuntime
+) -> SessionRuntime
+    needs { std.sys.Fs }
+    fails { SessionRuntimeError }
+{
+    if get_missing_session_cwd_issue(store, fallback_cwd) is .Some(issue) {
+        fail .MissingSessionCwd {
+            session_file: issue.session_file,
+            session_cwd: issue.session_cwd,
+            fallback_cwd: issue.fallback_cwd,
+        }
+    }
+    create_factory()
+}
+
+/// Rejects an existing fork target session ID in `sessions_dir` (`session-id-readonly.test.ts` #20984).
+pub fn validate_fork_target_session_id(
+    sessions_dir: str,
+    target_session_id: str,
+    cwd: str
+) -> ()
+    needs { std.sys.Fs }
+    fails { SessionRuntimeError }
+{
+    let cwd_opt: Option<str> = if cwd.trim().is_empty() { .None } else { .Some(cwd.trim().clone()) }
+    if find_session_by_id(sessions_dir, target_session_id, cwd_opt) is .Some(existing) {
+        fail .ForkTargetExists {
+            session_id: target_session_id.clone(),
+            existing_path: existing,
+        }
+    }
+}
+
+/// Returns a `SessionContextHandle` bound to the runtime's current session generation (#2860).
+pub fn SessionRuntime.current_context_handle(rt: SessionRuntime) -> SessionContextHandle {
+    SessionContextHandle {
+        runtime_gen: rt.generation,
+        session_id: rt.session.store.header.id.clone(),
+        session_file: rt.session.store.file_path.clone(),
+    }
+}
+
+/// Returns `true` when `handle` still belongs to the runtime's current active session generation.
+pub fn SessionRuntime.is_handle_valid(rt: SessionRuntime, handle: SessionContextHandle) -> bool {
+    handle.runtime_gen == rt.generation
+}
+
+/// Fails with `SessionRuntimeError.StaleSessionContext` if `handle` was invalidated by replacement.
+pub fn SessionRuntime.require_handle(rt: SessionRuntime, handle: SessionContextHandle) -> ()
+    fails { SessionRuntimeError }
+{
+    if !rt.is_handle_valid(handle) {
+        fail .StaleSessionContext {
+            detail: "stale session context (handle gen ${handle.runtime_gen}, active gen ${rt.generation})",
+        }
+    }
 }
 
 priv fn rt_diag_key(d: RuntimeDiagnostic) -> str {
@@ -496,11 +618,29 @@ pub fn SessionRuntime.new_session(
     SessionRuntimeHooks.on_shutdown(.New, target_file)
     SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
+    rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, false)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.New, prev_file)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false }
+}
+
+/// Starts a new session, rebinds, fires `on_start(.New)`, and THEN invokes `with_session`
+/// with the replacement session's `SessionContextHandle` while the prior handle is invalidated (#2860).
+pub fn SessionRuntime.new_session_with_callback(
+    mut rt: SessionRuntime,
+    timestamp: str,
+    available_models: Vec<marrow.mito_ai.Model>,
+    with_session: (SessionContextHandle) -> ()
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+{
+    let res = rt.new_session(timestamp, available_models)
+    if !res.cancelled {
+        with_session(rt.current_context_handle())
+    }
+    res
 }
 
 /// Switches to an existing session JSONL file, settling the outgoing run before replacement,
@@ -536,11 +676,31 @@ pub fn SessionRuntime.switch_session(
     SessionRuntimeHooks.on_shutdown(.Resume, .Some(target_session_file.clone()))
     SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
+    rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, opened, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.Resume, prev_file)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false }
+}
+
+/// Switches session, rebinds, fires `on_start(.Resume)`, and THEN invokes `with_session`
+/// with the replacement session's `SessionContextHandle` (#2860).
+pub fn SessionRuntime.switch_session_with_callback(
+    mut rt: SessionRuntime,
+    target_session_file: str,
+    cwd_override: Option<str>,
+    available_models: Vec<marrow.mito_ai.Model>,
+    with_session: (SessionContextHandle) -> ()
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+    fails { SessionRuntimeError }
+{
+    let res = rt.switch_session(target_session_file, cwd_override, available_models)?
+    if !res.cancelled {
+        with_session(rt.current_context_handle())
+    }
+    res
 }
 
 /// Forks the active session either before a user message (`.Before`) or at an entry (`.At`).
@@ -667,11 +827,32 @@ pub fn SessionRuntime.fork(
     SessionRuntimeHooks.on_shutdown(.Fork, target_file)
     SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
+    rt.generation = rt.generation + 1u64
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(.Fork, prev_file)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
     SessionRuntimeResult { cancelled: false, selected_text }
+}
+
+/// Forks the active session, rebinds, fires `on_start(.Fork)`, and THEN invokes `with_session`
+/// with the replacement session's `SessionContextHandle` (#2860).
+pub fn SessionRuntime.fork_with_callback(
+    mut rt: SessionRuntime,
+    entry_id: str,
+    position: ForkPosition,
+    timestamp: str,
+    available_models: Vec<marrow.mito_ai.Model>,
+    with_session: (SessionContextHandle) -> ()
+) -> SessionRuntimeResult
+    needs { std.sys.Fs, SessionRuntimeHooks }
+    fails { SessionRuntimeError }
+{
+    let res = rt.fork(entry_id, position, timestamp, available_models)?
+    if !res.cancelled {
+        with_session(rt.current_context_handle())
+    }
+    res
 }
 
 /// Reloads the active session lifecycle, emitting `session_shutdown(.Reload)`, invalidation,
@@ -682,12 +863,48 @@ pub fn SessionRuntime.reload(
 ) -> () needs { SessionRuntimeHooks } {
     SessionRuntimeHooks.on_shutdown(.Reload, .None)
     SessionRuntimeHooks.on_before_session_invalidate()
+    rt.runner_id = rt.runner_id + 1u64
     SessionRuntimeHooks.on_rebind_session()
     if before_session_start {
         SessionRuntimeHooks.on_before_reload_session_start()
     }
     SessionRuntimeHooks.on_start(.Reload, .None)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
+}
+
+/// Reloads the active session lifecycle only when no response, compaction, or tree navigation
+/// is currently active (#9221).
+pub fn SessionRuntime.reload_checked(
+    mut rt: SessionRuntime,
+    before_session_start: bool = false
+) -> () needs { SessionRuntimeHooks } fails { SessionRuntimeError } {
+    if rt.session.is_streaming {
+        fail .ReloadBusy { detail: "Wait for the current response to finish before reloading." }
+    }
+    if rt.session.is_compacting || rt.session.is_navigating_tree {
+        fail .ReloadBusy { detail: "Wait for compaction to finish before reloading." }
+    }
+    rt.reload(before_session_start)
+}
+
+/// Thread-safe reload guard inspecting a shared `SessionOpGuard` across concurrent tasks (#9221).
+pub fn SessionRuntime.reload_checked_with_guard(
+    mut rt: SessionRuntime,
+    guard: SessionOpGuard,
+    before_session_start: bool = false
+) -> () needs { SessionRuntimeHooks } fails { SessionRuntimeError } {
+    let busy = guard.state.with_mutex { st =>
+        if st.is_streaming { 1u8 }
+        else if st.is_compacting || st.is_navigating_tree { 2u8 }
+        else { 0u8 }
+    }
+    if busy == 1u8 {
+        fail .ReloadBusy { detail: "Wait for the current response to finish before reloading." }
+    }
+    if busy == 2u8 {
+        fail .ReloadBusy { detail: "Wait for compaction to finish before reloading." }
+    }
+    rt.reload_checked(before_session_start)?
 }
 
 /// Rebinds a replacement session in the canonical order required so `session_start` handlers
@@ -707,6 +924,36 @@ pub fn SessionRuntime.rebind_current_session(
     SessionRuntimeHooks.on_rebind_session()
     SessionRuntimeHooks.on_start(reason, previous_session_file)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
+}
+
+/// Rebinds a replacement session guarded by a shared atomic sequence counter so an overlapping
+/// stale startup rebind that finishes binding after a replacement rebind started does NOT
+/// re-subscribe or update the terminal title (`startup-session-rebind-duplicate-subscription.test.ts`).
+/// Returns `true` when this rebind won and completed subscription, `false` when superseded.
+pub fn SessionRuntime.rebind_current_session_guarded(
+    mut rt: SessionRuntime,
+    rebind_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+    reason: StartReason,
+    previous_session_file: Option<str> = .None,
+    render_before_bind: bool = true,
+    await_bind: () -> ()
+) -> bool needs { SessionRuntimeHooks } {
+    let my_seq = rebind_seq.with { a => a.fetch_add(1u64, .SeqCst) + 1u64 }
+    SessionRuntimeHooks.on_apply_runtime_settings()
+    if render_before_bind {
+        SessionRuntimeHooks.on_render_current_session_state()
+    }
+    await_bind()
+    let latest = rebind_seq.with { a => a.load(.SeqCst) }
+    if latest != my_seq {
+        return false
+    }
+    SessionRuntimeHooks.on_subscribe_agent()
+    SessionRuntimeHooks.on_rebind_session()
+    SessionRuntimeHooks.on_start(reason, previous_session_file)
+    SessionRuntimeHooks.on_update_terminal_title()
+    rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
+    true
 }
 
 /// Disposes the runtime: requests abort on the active session, settles outgoing work,

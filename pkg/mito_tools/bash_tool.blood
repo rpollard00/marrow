@@ -9,6 +9,56 @@ namespace marrow.mito_tools
 priv const TAIL_RING_KEEP_BYTES: u64 = 65_536u64
 priv const TAIL_RING_TRIM_AT: u64 = 81_920u64
 priv const TIMEOUT_GRACE_NS: u64 = 150_000_000u64
+pub const DEFAULT_EXIT_STDIO_GRACE_NS: u64 = 100_000_000u64
+
+@derive(Copy)
+/// Execution options for local bash execution.
+pub struct BashExecOptions {
+    /// Idle grace window after the shell exits while descendants keep stdout/stderr open (#5303).
+    /// Re-armed on every received output chunk so active output is never truncated early.
+    pub exit_stdio_grace_ns: u64 = DEFAULT_EXIT_STDIO_GRACE_NS
+}
+
+@derive(Copy)
+/// Pluggable bash execution operations mirroring upstream `BashOperations`.
+pub struct BashOperations {
+    /// Receives `(command, cwd, gate)`. Returns exit code or error message.
+    pub exec_fn: fn(str, str, move std.sync.Shared<std.sync.Mutex<BashOutputGate>>) -> Result<i64, str>
+}
+
+/// Shared gate ensuring output callbacks fired after `BashOperations.exec_fn` resolves are
+/// ignored (regression #5208).
+pub struct BashOutputGate {
+    pub accepting: bool = true
+    pub buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn BashOutputGate.new() -> BashOutputGate {
+    BashOutputGate { accepting: true, buffer: std.bytes.Bytes.new() }
+}
+
+pub fn BashOutputGate.push(mut gate: BashOutputGate, data: [u8]) -> bool {
+    if !gate.accepting {
+        return false
+    }
+    gate.buffer.push_bytes(data)
+    true
+}
+
+pub fn BashOutputGate.close(mut gate: BashOutputGate) -> () {
+    gate.accepting = false
+}
+
+priv fn format_elapsed_tenths(ns: u64) -> str {
+    let ms = ns / 1_000_000u64
+    let tenths = (ms + 50u64) / 100u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 {
+        return "${whole}"
+    }
+    "${whole}.${frac}"
+}
 
 priv fn parse_bash_timeout_ms(cur: std.json.Cursor, fallback_ms: u64) -> Result<u64, str> {
     let field_res = try cur.get_field("timeout")
@@ -223,7 +273,83 @@ priv fn format_timeout_seconds(ms: u64) -> str {
     "${whole}.${frac}"
 }
 
+pub fn exec_bash_with_ops(
+    args_json: str,
+    cwd: str,
+    ops: BashOperations,
+    move gate: std.sync.Shared<std.sync.Mutex<BashOutputGate>>,
+) -> ToolOutcome
+    needs { marrow.sys.PiSysFfi }
+{
+    let raw_args = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw_args.view_of())
+    let cmd_res = try cur.opt_str("command")
+    let .Ok(cmd_opt) = cmd_res else {
+        std.sync.Shared.release_mutex(move gate)
+        return ToolOutcome.err_text("Invalid JSON arguments for bash tool")
+    }
+    let .Some(command_str) = cmd_opt else {
+        std.sync.Shared.release_mutex(move gate)
+        return ToolOutcome.err_text("Missing required parameter: command")
+    }
+    let exec_res = (ops.exec_fn)(command_str, cwd, gate.share())
+    // Close the gate as soon as `exec_fn` resolves so late output callbacks are ignored (#5208).
+    let captured_bytes: Vec<u8> = gate.with_mutex { mut g =>
+        g.close()
+        let out: Vec<u8> = []
+        let view_b = g.buffer.view_of()
+        for i in 0..view_b.len() {
+            out.push(view_b[i])
+        }
+        out
+    }
+    std.sync.Shared.release_mutex(move gate)
+
+    let exit_code: i64 = match exec_res {
+        .Ok(code) => code
+        .Err(msg) => return ToolOutcome.err_text(msg.clone())
+    }
+    let out_text = decode_utf8_lossy_bytes(captured_bytes.view_of(), false)
+    if out_text.is_empty() {
+        out_text = "(no output)"
+    }
+    if exit_code != 0 {
+        out_text.push("\n\nCommand exited with code ${exit_code}")
+        return ToolOutcome {
+            content: [marrow.mito_ai.ContentBlock.Text { text: out_text }],
+            is_error: true,
+            truncated: false,
+            spill_path: .None,
+        }
+    }
+    ToolOutcome.ok_text(out_text)
+}
+
 pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    exec_bash_with_options(args_json, cwd, timeout_ms, BashExecOptions {})
+}
+
+pub fn exec_bash_with_options(
+    args_json: str,
+    cwd: str,
+    timeout_ms: u64,
+    exec_opts: BashExecOptions,
+) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    exec_bash_with_after_spawn(args_json, cwd, timeout_ms, exec_opts, { _pid => () })
+}
+
+@inline
+pub fn exec_bash_with_after_spawn(
+    args_json: str,
+    cwd: str,
+    timeout_ms: u64,
+    exec_opts: BashExecOptions,
+    after_spawn: (u32) -> (),
+) -> ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
     let raw_args = std.bytes.of_str(args_json)
@@ -270,11 +396,14 @@ pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
     let .Ok(child) = spawn_res else {
         return ToolOutcome.err_text("Failed to spawn shell command")
     }
-    let pgid = child.pid()
-
+    // The shell starts running once spawn_io returns: start the run clock immediately
+    // before any post-spawn setup (#11613).
     let start_ns = std.sys.Clock.now()
+    let pgid = child.pid()
+    after_spawn(pgid)
     let has_timeout = effective_timeout_ms > 0u64
     let deadline_ns = start_ns + effective_timeout_ms * 1_000_000u64
+    let grace_ns = exec_opts.exit_stdio_grace_ns
 
     let tail_ring = std.bytes.Bytes.with_capacity(TAIL_RING_KEEP_BYTES)
     let chunk = std.bytes.Bytes.with_capacity(8192u64)
@@ -286,99 +415,98 @@ pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
     let spill_path_opt: Option<str> = .None
     let spill_fd_opt: Option<std.os.Fd> = .None
     let timed_out = false
+    let shell_exit_opt: Option<std.sys.Exit> = .None
+    let shell_exit_ns: u64 = 0u64
+    let post_exit_deadline_ns: u64 = 0u64
 
     loop {
+        let now = std.sys.Clock.now()
+        if shell_exit_opt.is_none() {
+            if (try child.try_wait()) is .Ok(.Some(ex)) {
+                shell_exit_opt = .Some(ex)
+                shell_exit_ns = now
+                post_exit_deadline_ns = now + grace_ns
+            }
+        }
+        if has_timeout && now >= deadline_ns {
+            timed_out = true
+            break
+        }
+        if shell_exit_opt.is_some() && now >= post_exit_deadline_ns {
+            break
+        }
+
+        let slice_ns: u64 = 25_000_000u64
         if has_timeout {
-            let now = std.sys.Clock.now()
-            if now >= deadline_ns {
-                timed_out = true
-                break
-            }
             let rem = deadline_ns - now
-            let slice_ns = if rem < 50_000_000u64 { rem } else { 50_000_000u64 }
-            chunk.clear()
-            let rd = try child.read_stdout_within(mut chunk, slice_ns)
-            match rd {
-                .Ok(n) => {
-                    if n == 0u64 {
-                        break
-                    }
-                    let view_chunk = chunk.view_of()[0..n]
-                    total_bytes = total_bytes + n
-                    total_newlines = total_newlines + count_newlines_in_slice(view_chunk)
-                    last_byte = view_chunk[n - 1u64]
+            if rem < slice_ns { slice_ns = rem }
+        }
+        if shell_exit_opt.is_some() {
+            let prem = post_exit_deadline_ns - now
+            if prem < slice_ns { slice_ns = prem }
+        }
+        if slice_ns == 0u64 { slice_ns = 1_000_000u64 }
 
-                    if !spilled && (total_bytes > DEFAULT_MAX_BYTES || total_newlines > DEFAULT_MAX_LINES) {
-                        if open_spill_file() is .Some((sp_path, sp_fd)) {
-                            if tail_ring.len() > 0u64 {
-                                let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
-                            }
-                            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                            spilled = true
-                            spill_path_opt = .Some(sp_path)
-                            let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
-                            close_spill_fd(move prev_fd)
-                        }
-                    } else if spilled {
-                        if spill_fd_opt is .Some(sp_fd) {
-                            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                        }
-                    }
+        chunk.clear()
+        let rd = try child.read_stdout_within(mut chunk, slice_ns)
+        match rd {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                let view_chunk = chunk.view_of()[0..n]
+                total_bytes = total_bytes + n
+                total_newlines = total_newlines + count_newlines_in_slice(view_chunk)
+                last_byte = view_chunk[n - 1u64]
 
-                    tail_ring.push_bytes(view_chunk)
-                    if spilled && tail_ring.len() > TAIL_RING_TRIM_AT {
-                        trim_tail_ring(mut tail_ring, TAIL_RING_KEEP_BYTES)
-                        trimmed_front = true
+                // Re-arm the post-exit idle grace on every received chunk (#5303).
+                if shell_exit_opt.is_some() {
+                    post_exit_deadline_ns = std.sys.Clock.now() + grace_ns
+                }
+
+                if !spilled && (total_bytes > DEFAULT_MAX_BYTES || total_newlines > DEFAULT_MAX_LINES) {
+                    if open_spill_file() is .Some((sp_path, sp_fd)) {
+                        if tail_ring.len() > 0u64 {
+                            let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
+                        }
+                        let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
+                        spilled = true
+                        spill_path_opt = .Some(sp_path)
+                        let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
+                        close_spill_fd(move prev_fd)
+                    }
+                } else if spilled {
+                    if spill_fd_opt is .Some(sp_fd) {
+                        let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
                     }
                 }
-                .Err(io_err) => {
-                    if io_err.kind == std.sys.IoKind.TimedOut {
-                        if std.sys.Clock.now() >= deadline_ns {
-                            timed_out = true
-                            break
-                        }
-                    } else {
-                        break
-                    }
+
+                tail_ring.push_bytes(view_chunk)
+                if spilled && tail_ring.len() > TAIL_RING_TRIM_AT {
+                    trim_tail_ring(mut tail_ring, TAIL_RING_KEEP_BYTES)
+                    trimmed_front = true
                 }
             }
-        } else {
-            chunk.clear()
-            let rd = try child.read_stdout_some(mut chunk)
-            match rd {
-                .Ok(n) => {
-                    if n == 0u64 {
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.TimedOut {
+                    let after_now = std.sys.Clock.now()
+                    if shell_exit_opt.is_none() {
+                        if (try child.try_wait()) is .Ok(.Some(ex)) {
+                            shell_exit_opt = .Some(ex)
+                            shell_exit_ns = after_now
+                            post_exit_deadline_ns = after_now + grace_ns
+                        }
+                    }
+                    if has_timeout && after_now >= deadline_ns {
+                        timed_out = true
                         break
                     }
-                    let view_chunk = chunk.view_of()[0..n]
-                    total_bytes = total_bytes + n
-                    total_newlines = total_newlines + count_newlines_in_slice(view_chunk)
-                    last_byte = view_chunk[n - 1u64]
-
-                    if !spilled && (total_bytes > DEFAULT_MAX_BYTES || total_newlines > DEFAULT_MAX_LINES) {
-                        if open_spill_file() is .Some((sp_path, sp_fd)) {
-                            if tail_ring.len() > 0u64 {
-                                let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
-                            }
-                            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                            spilled = true
-                            spill_path_opt = .Some(sp_path)
-                            let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
-                            close_spill_fd(move prev_fd)
-                        }
-                    } else if spilled {
-                        if spill_fd_opt is .Some(sp_fd) {
-                            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                        }
+                    if shell_exit_opt.is_some() && after_now >= post_exit_deadline_ns {
+                        break
                     }
-
-                    tail_ring.push_bytes(view_chunk)
-                    if spilled && tail_ring.len() > TAIL_RING_TRIM_AT {
-                        trim_tail_ring(mut tail_ring, TAIL_RING_KEEP_BYTES)
-                        trimmed_front = true
-                    }
+                } else {
+                    break
                 }
-                .Err(_) => break
             }
         }
     }
@@ -414,6 +542,14 @@ pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
             let _ = (try child.wait_within(TIMEOUT_GRACE_NS)).ok()
             let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
         }
+        let _ = (try child.wait()).ok()
+    } else if shell_exit_opt is .Some(exit_val) {
+        match exit_val {
+            .Code { code } => exit_code = code.to_i64()
+            .Signal { number } => exit_code = 128 + number.to_i64()
+            .Unknown => exit_code = 1
+        }
+        // Kill any remaining descendants? No: upstream resolves while detached quiet descendant exits/closes naturally.
         let _ = (try child.wait()).ok()
     } else {
         match try child.wait() {
@@ -458,10 +594,23 @@ pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
 
     if timed_out {
         let secs = format_timeout_seconds(effective_timeout_ms)
+        let status = match shell_exit_opt {
+            .Some(ex_val) => {
+                let sh_code: i64 = match ex_val {
+                    .Code { code } => code.to_i64()
+                    .Signal { number } => 128 + number.to_i64()
+                    .Unknown => 1
+                }
+                let elapsed_ns = if shell_exit_ns >= start_ns { shell_exit_ns - start_ns } else { 0u64 }
+                let after_secs = format_elapsed_tenths(elapsed_ns)
+                "Command timed out after ${secs} seconds. The shell exited with code ${sh_code} after ${after_secs} seconds, but background processes it started kept writing output until the timeout."
+            }
+            .None => "Command timed out after ${secs} seconds"
+        }
         if out_text.is_empty() {
-            out_text = "Command timed out after ${secs} seconds"
+            out_text = status
         } else {
-            out_text.push("\n\nCommand timed out after ${secs} seconds")
+            out_text.push("\n\n${status}")
         }
         return ToolOutcome {
             content: [marrow.mito_ai.ContentBlock.Text { text: out_text }],
