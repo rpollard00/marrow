@@ -1508,8 +1508,13 @@ pub fn format_limit(max_bytes: u64) -> str {
     "${max_bytes}B"
 }
 
+pub fn read_tool_description_with_images(max_lines: u64, max_bytes: u64, has_image_processor: bool) -> str {
+    let fmts = if has_image_processor { "(jpg, png, gif, webp, bmp)" } else { "(jpg, png, gif, webp)" }
+    "Read the contents of a file. Supports text files and images ${fmts}. Images are sent as attachments. For text files, output is truncated to ${max_lines} lines or ${format_limit(max_bytes)} (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+}
+
 pub fn read_tool_description(max_lines: u64, max_bytes: u64) -> str {
-    "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to ${max_lines} lines or ${format_limit(max_bytes)} (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+    read_tool_description_with_images(max_lines, max_bytes, false)
 }
 
 pub fn bash_tool_description(max_lines: u64, max_bytes: u64) -> str {
@@ -1537,26 +1542,67 @@ pub fn format_tool_path_subject(path: str) -> str {
 }
 
 @derive(Eq, Show)
+pub struct ImageReadOptions {
+    pub limits: ImageLimits
+    pub has_image_processor: bool
+    pub unsupported_model_name: Option<str>
+}
+
+pub fn ImageReadOptions.default() -> ImageReadOptions {
+    ImageReadOptions {
+        limits: default_image_limits()
+        has_image_processor: false
+        unsupported_model_name: .None
+    }
+}
+
+@derive(Eq, Show)
 pub struct ToolReadFileResult {
     pub path: str
     pub text: str
     pub is_image: bool
+    pub is_error: bool
     pub image_data_base64: Option<str>
     pub image_mime: Option<str>
+    pub image_exif_orientation: Option<u32>
     pub diagnostics: Vec<ToolDiagnostic>
     pub details_json: Option<str>
     pub output_limits: ToolOutputLimits
+    pub max_chunk_read: u64
 }
 
-/// Real `read` tool execution with path fallback, snapshot reads, image-by-content,
-/// and text offsets/limits.
-pub fn durable_read_file_tool(
+priv fn image_error_result(
+    spelling: str,
+    message: str,
+    limits: ToolOutputLimits,
+    max_chunk_read: u64
+) -> ToolReadFileResult {
+    ToolReadFileResult {
+        path: spelling.clone()
+        text: ""
+        is_image: false
+        is_error: true
+        image_data_base64: .None
+        image_mime: .None
+        image_exif_orientation: .None
+        diagnostics: [ToolDiagnostic { severity: "error", code: "unsupported_image", message: message.clone() }]
+        details_json: .None
+        output_limits: limits
+        max_chunk_read
+    }
+}
+
+/// Real `read` tool execution with bounded header sniffing (<= 64 KiB), image byte/dimension
+/// limit checks, optional text-only model metadata in `details_json`, and retry-on-change
+/// snapshot reads.
+pub fn durable_read_file_tool_with_image_options(
     env: NodeExecutionEnv,
     path: str,
     offset: Option<u64>,
     limit: Option<u64>,
     max_lines: u64,
     max_bytes: u64,
+    img_opts: ImageReadOptions,
     ctx: EnvContext
 ) -> Result<ToolReadFileResult, FileError>
     needs { std.sys.Env, std.sys.Fs }
@@ -1569,58 +1615,151 @@ pub fn durable_read_file_tool(
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
-    let snap = match read_snapshot_bytes(reader, ctx) {
-        .Ok(s) => s
-        .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
-    }
-    BinaryFileReader.dispose(move reader)
     let limits = ToolOutputLimits { max_lines, max_bytes, retain: .Head }
-    if env_ctx_image_mime(snap.bytes.view_of()) is .Some(mime) {
-        let data = base64_encode(snap.bytes.view_of())
-        let msg = "Read image file ${resolved.spelling} [${mime}]."
-        return .Ok(ToolReadFileResult {
-            path: resolved.spelling
-            text: ""
-            is_image: true
-            image_data_base64: .Some(data)
-            image_mime: .Some(mime)
-            diagnostics: [ToolDiagnostic { severity: "info", code: "image", message: msg }]
-            details_json: .None
-            output_limits: limits
-        })
-    }
-    let dec = StreamDecoder.new()
-    let t1 = dec.push(snap.bytes.view_of())
-    let t2 = dec.finish()
-    let content = "${t1}${t2}"
-    match durable_read_text(resolved.spelling.clone(), content, offset, limit, max_lines, max_bytes) {
-        .Err(msg) => .Err(FileError { code: .Invalid, path: resolved.absolute_path, message: msg })
-        .Ok(r) => {
-            let diags: Vec<ToolDiagnostic> = []
-            if r.diagnostic is .Some(d) {
-                diags.push(ToolDiagnostic {
-                    severity: if r.truncated { "warn" } else { "info" }
-                    code: if r.truncated { "truncated" } else { "truncated" }
-                    message: d
-                })
+    let attempt: u32 = 0u32
+    loop {
+        let (before_size, before_mtime) = match reader.stat_now() {
+            .Ok(s) => s
+            .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
+        }
+        let (mime_opt, largest_sniff) = match detect_image_mime_from_reader(reader, ctx) {
+            .Ok(pair) => pair
+            .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
+        }
+        let read_snap: SnapshotReadAttempt = SnapshotReadAttempt { bytes: [], before_size, before_mtime }
+        let res_out: ToolReadFileResult = match mime_opt {
+            .Some(mime) => {
+                if !is_inline_image_mime(mime) && !img_opts.has_image_processor {
+                    let msg = "${resolved.spelling} is an image (${mime}) that needs converting, and no image processor is configured"
+                    image_error_result(resolved.spelling, msg, limits, largest_sniff)
+                } else if !img_opts.has_image_processor && base64_length(before_size) > img_opts.limits.max_bytes {
+                    let msg = "${resolved.spelling} is an image (${mime}) of ${format_limit(before_size)}, too large to send, and no image processor is configured to shrink it"
+                    image_error_result(resolved.spelling, msg, limits, largest_sniff)
+                } else {
+                    let snap = match reader.read_snapshot_attempt(ctx) {
+                        .Ok(s) => s
+                        .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
+                    }
+                    read_snap = snap.clone()
+                    let full_bytes = snap.bytes
+                    let max_read = if snap.before_size > largest_sniff { snap.before_size } else { largest_sniff }
+                    let dims_opt = image_dimensions(full_bytes.view_of(), mime)
+                    match dims_opt {
+                        .None => {
+                            let msg = "${resolved.spelling} is an image (${mime}) whose size cannot be read"
+                            image_error_result(resolved.spelling, msg, limits, max_read)
+                        }
+                        .Some(dims) => {
+                            if dims.width > img_opts.limits.max_width || dims.height > img_opts.limits.max_height {
+                                let msg = "${resolved.spelling} is an image (${mime}) of ${dims.width}x${dims.height}, larger than ${img_opts.limits.max_width}x${img_opts.limits.max_height}, and no image processor is configured to shrink it"
+                                image_error_result(resolved.spelling, msg, limits, max_read)
+                            } else {
+                                let data = base64_encode(full_bytes.view_of())
+                                let msg = "Read image file ${resolved.spelling} [${mime}]."
+                                let orient: Option<u32> = if mime == "image/jpeg" || mime == "image/webp" {
+                                    .Some(exif_orientation(full_bytes.view_of()))
+                                } else {
+                                    .None
+                                }
+                                let details: Option<str> = match img_opts.unsupported_model_name {
+                                    .Some(model_id) => .Some("{\"imageUnsupportedByModel\":${std.json.encode(model_id)}}")
+                                    .None => .None
+                                }
+                                ToolReadFileResult {
+                                    path: resolved.spelling.clone()
+                                    text: ""
+                                    is_image: true
+                                    is_error: false
+                                    image_data_base64: .Some(data)
+                                    image_mime: .Some(mime.clone())
+                                    image_exif_orientation: orient
+                                    diagnostics: [ToolDiagnostic { severity: "info", code: "image", message: msg }]
+                                    details_json: details
+                                    output_limits: limits
+                                    max_chunk_read: max_read
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let details: Option<str> = if r.truncated {
-                .Some("{\"truncation\":{\"truncated\":true,\"totalLines\":${r.total_lines},\"outputLines\":${r.output_lines},\"outputBytes\":${r.output_bytes},\"firstLineExceedsLimit\":${r.first_line_exceeds_limit}}}")
-            } else {
-                .None
+            .None => {
+                let snap = match reader.read_snapshot_attempt(ctx) {
+                    .Ok(s) => s
+                    .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
+                }
+                read_snap = snap.clone()
+                let full_bytes = snap.bytes
+                let dec = StreamDecoder.new()
+                let t1 = dec.push(full_bytes.view_of())
+                let t2 = dec.finish()
+                let content = "${t1}${t2}"
+                match durable_read_text(resolved.spelling, content, offset, limit, max_lines, max_bytes) {
+                    .Err(msg) => {
+                        BinaryFileReader.dispose(move reader)
+                        return .Err(FileError { code: .Invalid, path: resolved.absolute_path, message: msg })
+                    }
+                    .Ok(r) => {
+                        let diags: Vec<ToolDiagnostic> = []
+                        if r.diagnostic is .Some(d) {
+                            diags.push(ToolDiagnostic {
+                                severity: if r.truncated { "warn" } else { "info" }
+                                code: "truncated"
+                                message: d
+                            })
+                        }
+                        let details: Option<str> = if r.truncated {
+                            .Some("{\"truncation\":{\"truncated\":true,\"totalLines\":${r.total_lines},\"outputLines\":${r.output_lines},\"outputBytes\":${r.output_bytes},\"firstLineExceedsLimit\":${r.first_line_exceeds_limit}}}")
+                        } else {
+                            .None
+                        }
+                        ToolReadFileResult {
+                            path: resolved.spelling.clone()
+                            text: r.text
+                            is_image: false
+                            is_error: false
+                            image_data_base64: .None
+                            image_mime: .None
+                            image_exif_orientation: .None
+                            diagnostics: diags
+                            details_json: details
+                            output_limits: limits
+                            max_chunk_read: snap.before_size
+                        }
+                    }
+                }
             }
-            .Ok(ToolReadFileResult {
-                path: resolved.spelling
-                text: r.text
-                is_image: false
-                image_data_base64: .None
-                image_mime: .None
-                diagnostics: diags
-                details_json: details
-                output_limits: limits
-            })
+        }
+        let is_text = mime_opt is .None
+        match reader.verify_snapshot_attempt(read_snap, attempt, resolved.spelling, is_text) {
+            .Ok(true) => {
+                BinaryFileReader.dispose(move reader)
+                return .Ok(res_out)
+            }
+            .Ok(false) => { attempt += 1u32 }
+            .Err(e) => {
+                let err_out = e.clone()
+                BinaryFileReader.dispose(move reader)
+                return .Err(err_out)
+            }
         }
     }
+}
+
+/// Real `read` tool execution with path fallback, snapshot reads, image-by-content,
+/// bounded header sniffing, image limits, and text offsets/limits.
+pub fn durable_read_file_tool(
+    env: NodeExecutionEnv,
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    max_lines: u64,
+    max_bytes: u64,
+    ctx: EnvContext
+) -> Result<ToolReadFileResult, FileError>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    durable_read_file_tool_with_image_options(env, path, offset, limit, max_lines, max_bytes, ImageReadOptions.default(), ctx)
 }
 
 pub fn env_ctx_image_mime(bytes: [u8]) -> Option<str> {
