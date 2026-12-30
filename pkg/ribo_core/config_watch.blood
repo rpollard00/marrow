@@ -1,0 +1,827 @@
+/// Config symlink-chain walker, observation builder, and watch plan matching
+/// `apps/roam/src/config/{walk,observation,watch-plan}.ts`.
+/// Pure: all filesystem calls are supplied via `ConfigFsSnapshot` / injected callbacks
+/// so `pkg/ribo_core` keeps `caps: []` and zero OS side effects.
+namespace marrow.ribo_core
+
+pub const MAX_WALK_LINKS: u64 = 40u64
+
+@derive(Copy, Eq, Show)
+pub enum FsEntryKind {
+    File
+    Dir
+    Symlink
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileStamp {
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct FsNodeStat {
+    pub kind: FsEntryKind
+    pub dev: u64
+    pub ino: u64
+    pub uid: u32
+    pub gid: u32
+    pub mode: u32
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+}
+
+pub fn FsNodeStat.ownership(s: FsNodeStat) -> Ownership {
+    Ownership { uid: s.uid, gid: s.gid, mode: s.mode }
+}
+
+pub fn FsNodeStat.stamp(s: FsNodeStat) -> FileStamp {
+    FileStamp { size: s.size, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns }
+}
+
+@derive(Eq, Show)
+pub struct FileReadResult {
+    pub before: FsNodeStat
+    pub bytes: Vec<u8>
+    pub after: FsNodeStat
+}
+
+@derive(Eq, Show)
+pub struct WalkElement {
+    pub path: str
+    pub role: TrustRole
+    pub dev: u64
+    pub ino: u64
+    pub uid: u32
+    pub gid: u32
+    pub mode: u32
+    pub target: Option<str> = .None
+    pub stamp: Option<FileStamp> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WalkExpected {
+    File
+    Listing
+}
+
+@derive(Eq, Show)
+pub enum Walked {
+    Found { elements: Vec<WalkElement>, leaf: WalkElement }
+    Missing { elements: Vec<WalkElement>, at: str }
+    Unreadable { elements: Vec<WalkElement>, at: str, text: str, ownership: bool }
+}
+
+@derive(Eq, Show)
+pub enum LeafRead {
+    Bytes { bytes: Vec<u8> }
+    Unstable
+    Unreadable { text: str, ownership: bool }
+}
+
+/// Pure error-code to fixed message mapping (`src/config/walk.ts` `codeText`).
+pub fn fs_code_text(code: str) -> str {
+    match code {
+        "EACCES" | "EPERM" => "no access"
+        "ELOOP" => "too many links on the way (a loop)"
+        "ENOENT" | "ENOTDIR" => "the link leads nowhere"
+        "" => "read failed (unknown error)"
+        _ => "read failed ($code)"
+    }
+}
+
+/// In-memory virtual filesystem snapshot (used by pure tests and callers feeding real FS observations).
+pub struct FsEntry {
+    pub path: str
+    pub stat: FsNodeStat
+    pub link_target: Option<str> = .None
+    pub file_bytes: Vec<u8> = []
+    pub read_after_stat: Option<FsNodeStat> = .None
+    pub dir_entries: Vec<str> = []
+    pub dir_error: Option<str> = .None
+    pub lstat_error: Option<str> = .None
+    pub read_error: Option<str> = .None
+}
+
+pub struct ConfigFsIo {
+    pub entries: Vec<FsEntry> = []
+}
+
+pub fn ConfigFsIo.find(io: ConfigFsIo, path: str) -> Option<u64> {
+    for i in 0..io.entries.len() {
+        if io.entries[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ConfigFsIo.lstat(io: ConfigFsIo, path: str) -> Result<FsNodeStat, str> {
+    let idx = io.find(path) ?? return .Err("ENOENT")
+    if io.entries[idx].lstat_error is .Some(code) {
+        return .Err(code.clone())
+    }
+    .Ok(io.entries[idx].stat)
+}
+
+pub fn ConfigFsIo.readlink(io: ConfigFsIo, path: str) -> Result<str, str> {
+    let idx = io.find(path) ?? return .Err("ENOENT")
+    match io.entries[idx].link_target {
+        .Some(t) => .Ok(t.clone())
+        .None => .Err("EINVAL")
+    }
+}
+
+pub fn ConfigFsIo.readdir(io: ConfigFsIo, path: str) -> Result<Vec<str>, str> {
+    let idx = io.find(path) ?? return .Err("ENOENT")
+    if io.entries[idx].dir_error is .Some(code) {
+        return .Err(code.clone())
+    }
+    if io.entries[idx].stat.kind != .Dir {
+        return .Err("ENOTDIR")
+    }
+    .Ok(io.entries[idx].dir_entries.clone())
+}
+
+pub fn ConfigFsIo.read_file(io: ConfigFsIo, path: str) -> Result<FileReadResult, str> {
+    let idx = io.find(path) ?? return .Err("ENOENT")
+    if io.entries[idx].read_error is .Some(code) {
+        return .Err(code.clone())
+    }
+    let st = io.entries[idx].stat
+    if st.kind == .Symlink {
+        return .Err("ELOOP")
+    }
+    let after = io.entries[idx].read_after_stat ?? st
+    .Ok(FileReadResult {
+        before: st,
+        bytes: io.entries[idx].file_bytes.clone(),
+        after,
+    })
+}
+
+priv fn cw_posix_join(base: str, name: str) -> str {
+    if base.is_empty() { return name.clone() }
+    if base == "/" { return "/$name" }
+    if base.ends_with("/") { return "$base$name" }
+    "$base/$name"
+}
+
+priv fn cw_posix_dirname(path: str) -> str {
+    if path.is_empty() || path == "/" { return "/" }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            return path[0u64..i]
+        }
+    }
+    "."
+}
+
+priv fn cw_split_components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && path.byte(i) == 47u8 {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != 47u8 {
+            i += 1u64
+        }
+        out.push(path[start..i].clone())
+    }
+    out
+}
+
+priv struct WalkComp {
+    name: str
+    from_link: bool
+}
+
+priv fn cw_element_of(path: str, role: TrustRole, st: FsNodeStat) -> WalkElement {
+    WalkElement {
+        path: path.clone(),
+        role,
+        dev: st.dev,
+        ino: st.ino,
+        uid: st.uid,
+        gid: st.gid,
+        mode: st.mode,
+        target: .None,
+        stamp: .None,
+    }
+}
+
+priv fn cw_failed_walk(elements: Vec<WalkElement>, at: str, code: str, from_link: bool) -> Walked {
+    if (code == "ENOENT" || code == "ENOTDIR") && !from_link {
+        return .Missing { elements: elements.clone(), at: at.clone() }
+    }
+    .Unreadable { elements: elements.clone(), at: at.clone(), text: fs_code_text(code), ownership: false }
+}
+
+priv fn cw_start_root(path: str) -> str {
+    if path.starts_with("/") { "/" } else { "." }
+}
+
+/// Walks a POSIX full path component-by-component through symlinks, checking trust rules on every element.
+pub fn walk_config_path(path: str, expected: WalkExpected, rules: Owners, io: ConfigFsIo) -> Walked {
+    let elements: Vec<WalkElement> = []
+    let queue: Vec<WalkComp> = []
+    let path_comps = cw_split_components(path)
+    for name in path_comps {
+        queue.push(WalkComp { name: name.clone(), from_link: false })
+    }
+    let current = cw_start_root(path)
+    let current_stats = match io.lstat(current) {
+        .Ok(s) => s
+        .Err(code) => return cw_failed_walk(elements, current, code, false)
+    }
+    let links: u64 = 0u64
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let comp = queue[head]
+        head += 1u64
+        if comp.name == "." || comp.name.is_empty() { continue }
+        if comp.name == ".." {
+            let parent = cw_posix_dirname(current).clone()
+            current = parent
+            current_stats = match io.lstat(current) {
+                .Ok(s) => s
+                .Err(code) => return cw_failed_walk(elements, current, code, comp.from_link)
+            }
+            continue
+        }
+        let at = cw_posix_join(current, comp.name)
+        let stats = match io.lstat(at) {
+            .Ok(s) => s
+            .Err(code) => return cw_failed_walk(elements, at, code, comp.from_link)
+        }
+        let folder = cw_element_of(current, .Traversed, current_stats)
+        if distrust(.Traversed, current_stats.ownership(), rules, .Some(stats.ownership())) is .Some(why) {
+            return .Unreadable { elements, at: current.clone(), text: why, ownership: true }
+        }
+        elements.push(folder)
+        if stats.kind == .Symlink {
+            let link = cw_element_of(at, .Link, stats)
+            if distrust(.Link, stats.ownership(), rules, .None) is .Some(why) {
+                return .Unreadable { elements, at, text: why, ownership: true }
+            }
+            links += 1u64
+            if links > MAX_WALK_LINKS {
+                return .Unreadable { elements, at, text: "too many links on the way (a loop)", ownership: false }
+            }
+            let target = match io.readlink(at) {
+                .Ok(t) => t
+                .Err(code) => return cw_failed_walk(elements, at, code, comp.from_link)
+            }
+            elements.push(WalkElement {
+                path: link.path,
+                role: link.role,
+                dev: link.dev,
+                ino: link.ino,
+                uid: link.uid,
+                gid: link.gid,
+                mode: link.mode,
+                target: .Some(target.clone()),
+                stamp: .None,
+            })
+            let next_queue: Vec<WalkComp> = []
+            let target_comps = cw_split_components(target)
+            for tname in target_comps {
+                next_queue.push(WalkComp { name: tname.clone(), from_link: true })
+            }
+            for k in head..queue.len() {
+                next_queue.push(queue[k].clone())
+            }
+            queue = next_queue
+            head = 0u64
+            if target.starts_with("/") {
+                current = "/"
+                current_stats = match io.lstat(current) {
+                    .Ok(s) => s
+                    .Err(code) => return cw_failed_walk(elements, current, code, true)
+                }
+            }
+            continue
+        }
+        if head < queue.len() {
+            if stats.kind != .Dir {
+                return .Unreadable { elements, at, text: "not a folder", ownership: false }
+            }
+            current = at
+            current_stats = stats
+            continue
+        }
+        match expected {
+            .File => {
+                if stats.kind != .File {
+                    return .Unreadable { elements, at, text: "not a regular file", ownership: false }
+                }
+            }
+            .Listing => {
+                if stats.kind != .Dir {
+                    return .Unreadable { elements, at, text: "not a folder", ownership: false }
+                }
+            }
+        }
+        let role: TrustRole = match expected {
+            .File => .File
+            .Listing => .Listing
+        }
+        let leaf = WalkElement {
+            path: at.clone(),
+            role,
+            dev: stats.dev,
+            ino: stats.ino,
+            uid: stats.uid,
+            gid: stats.gid,
+            mode: stats.mode,
+            target: .None,
+            stamp: .Some(stats.stamp()),
+        }
+        if distrust(role, stats.ownership(), rules, .None) is .Some(why) {
+            return .Unreadable { elements, at, text: why, ownership: true }
+        }
+        elements.push(leaf.clone())
+        return .Found { elements, leaf }
+    }
+    .Unreadable { elements, at: current.clone(), text: "not a regular file", ownership: false }
+}
+
+/// Reads a walked leaf file without following links, verifying identity (`dev`/`ino`), trust, and stamp stability.
+pub fn read_walked_leaf(leaf: WalkElement, rules: Owners, io: ConfigFsIo) -> LeafRead {
+    let read = match io.read_file(leaf.path) {
+        .Ok(r) => r
+        .Err(code) => {
+            if code == "ELOOP" || code == "ENOENT" || code == "ENOTDIR" || code == "EMLINK" {
+                return .Unstable
+            }
+            return .Unreadable { text: fs_code_text(code), ownership: false }
+        }
+    }
+    if read.before.kind != .File || read.before.dev != leaf.dev || read.before.ino != leaf.ino {
+        return .Unstable
+    }
+    if distrust(.File, read.before.ownership(), rules, .None) is .Some(why) {
+        return .Unreadable { text: why, ownership: true }
+    }
+    let before_s = read.before.stamp()
+    let after_s = read.after.stamp()
+    if before_s != after_s {
+        return .Unstable
+    }
+    if leaf.stamp is .Some(ls) && before_s != ls {
+        return .Unstable
+    }
+    .Bytes { bytes: read.bytes }
+}
+
+/// Whether a fresh walk matches `before` in every element identity, ownership, target, and leaf stamp.
+pub fn walk_unchanged(
+    path: str,
+    expected: WalkExpected,
+    before: Walked,
+    rules: Owners,
+    io: ConfigFsIo,
+) -> bool {
+    let now = walk_config_path(path, expected, rules, io)
+    match (before, now) {
+        (.Missing { elements: b, .. }, .Missing { elements: n, .. }) => b == n
+        (.Unreadable { elements: b, text: bt, .. }, .Unreadable { elements: n, text: nt, .. }) => {
+            bt == nt && b == n
+        }
+        (.Found { elements: b, .. }, .Found { elements: n, .. }) => b == n
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Observation (`src/config/observation.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum SourceOutcome {
+    Good { value: JsonVal, empty: bool }
+    Bad { error: ConfigParseError, text: str }
+    Unreadable { text: str, ownership: bool }
+}
+
+@derive(Eq, Show)
+pub struct SourceSeen {
+    /// Logical key path (preserved across drop-in folder symlink re-points).
+    pub key: str
+    /// Real path where the symlink chain ended, when different from `key`.
+    pub ends_at: Option<str> = .None
+    pub outcome: SourceOutcome
+}
+
+@derive(Eq, Show)
+pub struct ObservedLayer {
+    pub sources: Vec<SourceSeen>
+}
+
+@derive(Eq, Show)
+pub struct Looked {
+    pub folders: Vec<str>
+    pub walks: Vec<Walked>
+}
+
+@derive(Eq, Show)
+pub enum Observation {
+    Unstable { looked: Looked }
+    Stable { admin: ObservedLayer, pi: ObservedLayer, looked: Looked }
+}
+
+priv fn cw_sort_strs(items_in: Vec<str>) -> Vec<str> {
+    let items = items_in.clone()
+    let n = items.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            if items[j] < items[i] {
+                let tmp = items[i].clone()
+                items[i] = items[j].clone()
+                items[j] = tmp
+            }
+        }
+    }
+    items
+}
+
+priv fn cw_stem_of(file_name: str) -> str {
+    if file_name.ends_with(".json") {
+        return file_name[0u64..file_name.len() - 5u64]
+    }
+    file_name.clone()
+}
+
+priv fn cw_check_bytes(format: ConfigFormat, bytes: Vec<u8>) -> SourceOutcome {
+    match parse_config_text(format, bytes) {
+        .Ok { value, empty } => {
+            // Strip `$schema` regardless of URL (current or legacy renamed schemas).
+            let cleaned = value.without_field("$$schema")
+            .Good { value: cleaned, empty }
+        }
+        .Err { error } => {
+            .Bad { error: error.clone(), text: parse_problem_text(error) }
+        }
+    }
+}
+
+priv fn cw_observe_file_source(
+    path: str,
+    format: ConfigFormat,
+    rules: Owners,
+    io: ConfigFsIo,
+    mut walks: Vec<Walked>,
+) -> (Option<SourceSeen>, bool, Walked) {
+    let walked = walk_config_path(path, .File, rules, io)
+    walks.push(walked.clone())
+    match walked {
+        .Missing { .. } => (.None, false, walked)
+        .Unreadable { text, ownership, .. } => {
+            (.Some(SourceSeen {
+                key: path.clone(),
+                ends_at: .None,
+                outcome: .Unreadable { text: text.clone(), ownership },
+            }), false, walked.clone())
+        }
+        .Found { leaf, .. } => {
+            match read_walked_leaf(leaf.clone(), rules, io) {
+                .Unstable => (.None, true, walked.clone())
+                .Unreadable { text, ownership } => {
+                    (.Some(SourceSeen {
+                        key: path.clone(),
+                        ends_at: .None,
+                        outcome: .Unreadable { text: text.clone(), ownership },
+                    }), false, walked.clone())
+                }
+                .Bytes { bytes } => {
+                    let ends_at: Option<str> = if leaf.path == path { .None } else { .Some(leaf.path.clone()) }
+                    (.Some(SourceSeen {
+                        key: path.clone(),
+                        ends_at,
+                        outcome: cw_check_bytes(format, bytes),
+                    }), false, walked.clone())
+                }
+            }
+        }
+    }
+}
+
+priv struct ObsVisit {
+    path: str
+    expected: WalkExpected
+    rules: Owners
+    walked: Walked
+}
+
+priv struct ObsListing {
+    path: str
+    names: Option<Vec<str>>
+    error_code: Option<str>
+}
+
+/// Observes a config file across `config_dir` (Pi layer) and optional `admin_dir` (Admin layer + `<stem>.d/`).
+/// Double-checks every walk and drop-in listing; a listing failing with the same error code twice is stable
+/// with that drop-in folder reported `Unreadable`.
+pub fn observe_config_file(
+    file_name: str,
+    format: ConfigFormat,
+    config_dir: str,
+    pi_rules: Owners,
+    admin_dir: Option<str>,
+    admin_rules: Owners,
+    io: ConfigFsIo,
+) -> Observation {
+    let folders: Vec<str> = [config_dir.clone()]
+    let walks: Vec<Walked> = []
+    let visits: Vec<ObsVisit> = []
+    let listings: Vec<ObsListing> = []
+    let admin_sources: Vec<SourceSeen> = []
+    let pi_sources: Vec<SourceSeen> = []
+    let unstable = false
+
+    if admin_dir is .Some(adir) {
+        let drop_ins = cw_posix_join(adir, "${cw_stem_of(file_name)}.d")
+        folders.push(adir.clone())
+        folders.push(drop_ins.clone())
+        let main_path = cw_posix_join(adir, file_name)
+        let (main_opt, main_unst, main_w) = cw_observe_file_source(main_path, format, admin_rules, io, mut walks)
+        visits.push(ObsVisit { path: main_path, expected: .File, rules: admin_rules.clone(), walked: main_w })
+        if main_unst { unstable = true }
+        if main_opt is .Some(src) { admin_sources.push(src) }
+
+        let list_walk = walk_config_path(drop_ins, .Listing, admin_rules, io)
+        walks.push(list_walk.clone())
+        visits.push(ObsVisit { path: drop_ins.clone(), expected: .Listing, rules: admin_rules.clone(), walked: list_walk.clone() })
+        match list_walk {
+            .Found { leaf, .. } => {
+                match io.readdir(leaf.path) {
+                    .Err(code) => {
+                        listings.push(ObsListing {
+                            path: leaf.path.clone(),
+                            names: .None,
+                            error_code: .Some(code.clone()),
+                        })
+                        admin_sources.push(SourceSeen {
+                            key: drop_ins.clone(),
+                            ends_at: .None,
+                            outcome: .Unreadable { text: fs_code_text(code), ownership: false },
+                        })
+                    }
+                    .Ok(raw_names) => {
+                        let filtered: Vec<str> = []
+                        for n in raw_names {
+                            if n.ends_with(".json") && !n.starts_with(".") {
+                                filtered.push(n.clone())
+                            }
+                        }
+                        let sorted = cw_sort_strs(filtered)
+                        listings.push(ObsListing {
+                            path: leaf.path.clone(),
+                            names: .Some(sorted.clone()),
+                            error_code: .None,
+                        })
+                        for n in sorted {
+                            // Keep logical drop-in path as key; `ends_at` records real leaf target.
+                            let logical = cw_posix_join(drop_ins, n)
+                            let (s_opt, s_unst, s_w) = cw_observe_file_source(logical, format, admin_rules, io, mut walks)
+                            visits.push(ObsVisit { path: logical, expected: .File, rules: admin_rules.clone(), walked: s_w })
+                            if s_unst { unstable = true }
+                            if s_opt is .Some(src) { admin_sources.push(src) }
+                        }
+                    }
+                }
+            }
+            .Unreadable { text, ownership, .. } => {
+                admin_sources.push(SourceSeen {
+                    key: drop_ins.clone(),
+                    ends_at: .None,
+                    outcome: .Unreadable { text, ownership },
+                })
+            }
+            .Missing { .. } => {}
+        }
+    }
+
+    let pi_path = cw_posix_join(config_dir, file_name)
+    let (pi_opt, pi_unst, pi_w) = cw_observe_file_source(pi_path, format, pi_rules, io, mut walks)
+    visits.push(ObsVisit { path: pi_path, expected: .File, rules: pi_rules.clone(), walked: pi_w })
+    if pi_unst { unstable = true }
+    if pi_opt is .Some(src) { pi_sources.push(src) }
+
+    // Recheck walks and listings.
+    if !unstable {
+        for v in visits {
+            if !walk_unchanged(v.path, v.expected, v.walked, v.rules, io) {
+                unstable = true
+                break
+            }
+        }
+    }
+    if !unstable {
+        for l in listings {
+            match io.readdir(l.path) {
+                .Err(code) => {
+                    if l.error_code != .Some(code) {
+                        unstable = true
+                        break
+                    }
+                }
+                .Ok(raw_names) => {
+                    if l.names is .Some(prev) {
+                        let filtered: Vec<str> = []
+                        for n in raw_names {
+                            if n.ends_with(".json") && !n.starts_with(".") {
+                                filtered.push(n.clone())
+                            }
+                        }
+                        if cw_sort_strs(filtered) != prev {
+                            unstable = true
+                            break
+                        }
+                    } else {
+                        unstable = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let looked = Looked { folders, walks }
+    if unstable {
+        return .Unstable { looked }
+    }
+    .Stable {
+        admin: ObservedLayer { sources: admin_sources },
+        pi: ObservedLayer { sources: pi_sources },
+        looked,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watch plan (`src/config/watch-plan.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn cw_is_below_or_equal(ancestor: str, path: str) -> bool {
+    if path == ancestor { return true }
+    if ancestor == "/" { return path.starts_with("/") }
+    path.starts_with("$ancestor/")
+}
+
+priv fn cw_is_immutable_store_entry(elements: Vec<WalkElement>, end: str) -> bool {
+    for e in elements {
+        if e.role == .Link || e.uid != 0u32 || (e.mode & 0o222u32) != 0u32 {
+            continue
+        }
+        let parent = cw_posix_dirname(e.path)
+        for h in elements {
+            if h.path == parent && h.uid == 0u32 && (h.mode & 0o1000u32) != 0u32 {
+                if cw_is_below_or_equal(e.path, end) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cw_add_unique(mut list: Vec<str>, item: str) {
+    for existing in list {
+        if existing == item { return }
+    }
+    list.push(item.clone())
+}
+
+priv struct HeldWatch {
+    owner: str
+    folders: Vec<str>
+    wants: Vec<str>
+}
+
+pub struct WatchPlan {
+    entries: Vec<HeldWatch> = []
+}
+
+pub fn WatchPlan.new() -> WatchPlan {
+    WatchPlan { entries: [] }
+}
+
+/// Computes the folders and file/link wants needed for an observation.
+pub fn watch_needs_of(looked: Looked) -> (Vec<str>, Vec<str>) {
+    let folders: Vec<str> = []
+    let wants: Vec<str> = []
+    for f in looked.folders {
+        cw_add_unique(mut folders, f)
+    }
+    for w in looked.walks {
+        let elements: Vec<WalkElement> = match w {
+            .Found { elements, .. } => elements
+            .Missing { elements, .. } => elements
+            .Unreadable { elements, .. } => elements
+        }
+        for e in elements {
+            if e.role == .Link {
+                cw_add_unique(mut folders, cw_posix_dirname(e.path).clone())
+                cw_add_unique(mut wants, e.path.clone())
+            }
+        }
+        let end = match w {
+            .Found { leaf, .. } => leaf.path.clone()
+            .Missing { at, .. } => at.clone()
+            .Unreadable { at, .. } => at.clone()
+        }
+        if cw_is_immutable_store_entry(elements, end) {
+            continue
+        }
+        cw_add_unique(mut folders, cw_posix_dirname(end).clone())
+        match w {
+            .Found { leaf, .. } => {
+                if leaf.role == .File {
+                    cw_add_unique(mut wants, leaf.path)
+                } else if leaf.role == .Listing {
+                    cw_add_unique(mut folders, leaf.path)
+                }
+            }
+            _ => {}
+        }
+    }
+    (folders, wants)
+}
+
+/// Updates `owner`'s watch set to match `looked`; returns newly added folders.
+pub fn WatchPlan.update(mut plan: WatchPlan, owner: str, looked: Looked) -> Vec<str> {
+    let (new_folders, new_wants) = watch_needs_of(looked)
+    let found_idx: Option<u64> = .None
+    for i in 0..plan.entries.len() {
+        if plan.entries[i].owner == owner {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let added: Vec<str> = []
+    match found_idx {
+        .Some(idx) => {
+            let old = plan.entries[idx].folders
+            for f in new_folders {
+                let had = false
+                for o in old {
+                    if o == f { had = true; break }
+                }
+                if !had { added.push(f.clone()) }
+            }
+            plan.entries[idx] = HeldWatch {
+                owner: owner.clone(),
+                folders: new_folders,
+                wants: new_wants,
+            }
+        }
+        .None => {
+            for f in new_folders {
+                added.push(f.clone())
+            }
+            plan.entries.push(HeldWatch {
+                owner: owner.clone(),
+                folders: new_folders,
+                wants: new_wants,
+            })
+        }
+    }
+    added
+}
+
+pub fn WatchPlan.is_watching(plan: WatchPlan, folder: str) -> bool {
+    for e in plan.entries {
+        for f in e.folders {
+            if f == folder { return true }
+        }
+    }
+    false
+}
+
+/// Returns all owners whose watch plan includes `path` itself or `dirname(path)`.
+pub fn WatchPlan.owners_of(plan: WatchPlan, path: str) -> Vec<str> {
+    let parent = cw_posix_dirname(path)
+    let owners: Vec<str> = []
+    for e in plan.entries {
+        for f in e.folders {
+            if f == path || f == parent {
+                cw_add_unique(mut owners, e.owner.clone())
+                break
+            }
+        }
+    }
+    owners
+}

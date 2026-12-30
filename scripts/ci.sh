@@ -63,6 +63,10 @@ if [ -f "$ROOT/scripts/check-guardrails.py" ]; then
     python3 "$ROOT/scripts/check-guardrails.py" --strict
 fi
 
+if [ -f "$ROOT/scripts/audit-wave-diff.py" ]; then
+    python3 "$ROOT/scripts/audit-wave-diff.py" "$BASE_REF" --strict
+fi
+
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/blood"
 mkdir -p "$CACHE_DIR"
 DB_PATH="${MARROW_CI_DB:-${BLOODPIE_CI_DB:-$CACHE_DIR/marrow-ci.k2}}"

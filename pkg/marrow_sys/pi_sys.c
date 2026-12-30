@@ -25,8 +25,26 @@ int32_t bp_sys_killpg(int32_t pgrp, int32_t sig) {
 
 int32_t bp_sys_pid_alive(int32_t pid) {
     if (pid <= 0) return 0;
-    if (kill((pid_t)pid, 0) == 0) return 1;
-    return (errno == EPERM) ? 1 : 0;
+    if (kill((pid_t)pid, 0) != 0) {
+        return (errno == EPERM) ? 1 : 0;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+        fclose(f);
+        if (n > 0) {
+            buf[n] = '\0';
+            char *rparen = strrchr(buf, ')');
+            if (rparen && rparen[1] == ' ' &&
+                (rparen[2] == 'Z' || rparen[2] == 'X' || rparen[2] == 'x')) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /* Reads Linux /proc/<pid>/stat field 22 (starttime in clock ticks since boot).

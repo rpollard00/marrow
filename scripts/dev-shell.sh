@@ -51,5 +51,15 @@ fi
 if [ "$#" -eq 0 ]; then
     exec docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash
 else
+    # Early agent feedback: when invoking blood check/lint/test outside ci.sh, surface any hard
+    # diff red flags right away (fast, silent when clean, non-blocking during in-progress edits).
+    if [ "${MARROW_SKIP_DIFF_AUDIT:-0}" != "1" ] && [ -f "$ROOT/scripts/audit-wave-diff.py" ]; then
+        case "$*" in
+            *./scripts/ci.sh*|*scripts/ci.sh*) ;;
+            *"blood check"*|*"blood lint"*|*"blood test"*)
+                python3 "$ROOT/scripts/audit-wave-diff.py" HEAD --quiet-if-clean || true
+                ;;
+        esac
+    fi
     exec docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash -lc "$*"
 fi
