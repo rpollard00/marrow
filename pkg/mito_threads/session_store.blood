@@ -252,6 +252,13 @@ pub fn init_session_schema(db: marrow.cyto_sqlite.Db) -> ()
             error_msg TEXT NOT NULL DEFAULT '',
             summary_entry_id INTEGER
         ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS rs_defaults_policy_records (
+            thing_id TEXT NOT NULL,
+            field TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            PRIMARY KEY (thing_id, field)
+        ) STRICT;
     "
     match try db.exec(ddl) {
         .Ok(()) => ()
@@ -1234,7 +1241,10 @@ priv fn resolve_canonical_path(mut s: SessionStore, path: str) -> str
     needs { std.sys.Fs }
 {
     s.canonical_path_calls += 1u64
-    std.path.normalize(path)
+    match try std.sys.Fs.resolve(path) {
+        .Ok(r) => r
+        .Err(_) => std.path.normalize(path)
+    }
 }
 
 priv fn resolve_start_location(
@@ -2730,6 +2740,91 @@ pub fn SessionStore.compact_by_hand(
         "summary"
     } else {
         "summary ($instructions)"
+    }
+    let eid = append_conv_entry(s, session_id, conv_key, COMPACTION_ENTRY_KIND, "", "system", summary_text, "", .None, now_ms)?
+    let st_ok = s_prep(s, "UPDATE rs_compactions SET status = 'completed', summary_entry_id = ?1 WHERE task_id = ?2;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_ok)
+    s_bi(st_ok, 1, eid)?
+    s_bi(st_ok, 2, task_id)?
+    let _ = s_step(st_ok)?
+    eid
+}
+
+pub const DEFAULT_KEEP_RECENT_TOKENS: i64 = 20000
+
+priv fn estimate_entry_tokens(text: str) -> i64 {
+    let bytes = std.bytes.of_str(text).len().to_i64()
+    if bytes <= 0 { return 0 }
+    (bytes + 3) / 4
+}
+
+/// Manual compaction with real `rs_entries` cut-point check and caller-supplied summarizer.
+/// - Refuses with `compactionRunning` when another manual compaction is already running.
+/// - Walks real `rs_entries` since the last `pi.compaction` entry; refuses with `nothingToCompact`
+///   without calling `summarize_fn` when entries do not exceed `keep_recent_tokens`.
+/// - Marks the task `'failed'` with `error_msg` and refuses with `compactionFailed: <err>`
+///   without placing a summary entry when `summarize_fn` returns `.Err(err)`.
+pub fn SessionStore.compact_by_hand_with<C>(
+    s: SessionStore,
+    session_id: str,
+    conv_key: str,
+    instructions: str,
+    now_ms: i64,
+    keep_recent_tokens: i64,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    summarize_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> Result<str, str>
+) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st_chk = s_prep(s, "SELECT 1 FROM rs_compactions WHERE session_id = ?1 AND conversation_key = ?2 AND trigger = 'manual' AND status = 'running' LIMIT 1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_chk)
+    s_bt(st_chk, 1, session_id)?
+    s_bt(st_chk, 2, conv_key)?
+    if s_step(st_chk)? is .Row {
+        fail .InvalidInput { detail: "compactionRunning: sessions: a compaction is already running" }
+    }
+
+    let st_e = s_prep(s, "SELECT kind, text_content FROM rs_entries WHERE session_id = ?1 AND conversation_key = ?2 ORDER BY id DESC;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_e)
+    s_bt(st_e, 1, session_id)?
+    s_bt(st_e, 2, conv_key)?
+    let recent_tokens: i64 = 0
+    let entry_count: u64 = 0u64
+    let has_cut = false
+    loop {
+        match s_step(st_e)? {
+            .Row => {
+                let kind = col_text_req(st_e, 0)?
+                if kind == COMPACTION_ENTRY_KIND {
+                    break
+                }
+                let text = col_text_req(st_e, 1)?
+                if entry_count > 0u64 && recent_tokens >= keep_recent_tokens {
+                    has_cut = true
+                    break
+                }
+                recent_tokens += estimate_entry_tokens(text)
+                entry_count += 1u64
+            }
+            .Done => break
+        }
+    }
+    if !has_cut {
+        fail .InvalidInput { detail: "nothingToCompact: sessions: nothing to compact" }
+    }
+
+    let task_id = s.start_compaction_task(session_id, conv_key, "manual", false, instructions)?
+    let summary_text = match summarize_fn(instructions, ctx) {
+        .Ok(text) => text
+        .Err(err_msg) => {
+            let st_fail = s_prep(s, "UPDATE rs_compactions SET status = 'failed', error_msg = ?1 WHERE task_id = ?2;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st_fail)
+            s_bt(st_fail, 1, err_msg)?
+            s_bi(st_fail, 2, task_id)?
+            let _ = s_step(st_fail)?
+            fail .InvalidInput { detail: "compactionFailed: $err_msg" }
+        }
     }
     let eid = append_conv_entry(s, session_id, conv_key, COMPACTION_ENTRY_KIND, "", "system", summary_text, "", .None, now_ms)?
     let st_ok = s_prep(s, "UPDATE rs_compactions SET status = 'completed', summary_entry_id = ?1 WHERE task_id = ?2;")?
@@ -4434,6 +4529,194 @@ pub fn SessionStore.defaults_convert_policy_location(
         model: .None,
         location: .Some(.Folder { location: SessionLocation { machine: machine_id, folder: placed } }),
     }
+}
+
+@derive(Eq, Show)
+pub struct SessionDefaultsPolicyInput {
+    pub has_shared: bool = false
+    pub shared: bool = true
+    pub has_opens_with: bool = false
+    pub opens_with: Option<str> = .None
+    pub has_model: bool = false
+    pub model: Option<SessionModelChoice> = .None
+    pub has_location: bool = false
+    pub location_is_none: bool = false
+    pub location_machine_ref: str = ""
+    pub location_is_scratch: bool = false
+    pub location_folder: str = ""
+    pub check_dir_exists: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SessionDefaultsPolicyResult {
+    pub pushed_fields: Vec<str>
+    pub skipped_fields: Vec<str>
+    pub left_out: Vec<(str, str)>
+    pub defaults: SessionDefaults
+}
+
+priv fn get_policy_record_raw(s: SessionStore, thing_id: str, field: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st = s_prep(s, "SELECT raw_json FROM rs_defaults_policy_records WHERE thing_id = ?1 AND field = ?2;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, thing_id)?
+    s_bt(st, 2, field)?
+    let .Row = s_step(st)? else { return .None }
+    .Some(col_text_req(st, 0)?)
+}
+
+/// Applies file-policy session defaults (`defaults-policy.ts`), recording each pushed field's
+/// raw file spelling in SQLite `rs_defaults_policy_records` so a person's later change stands
+/// across policy generations and store reopens (including symlinked locations canonicalized once).
+pub fn SessionStore.apply_defaults_policy(
+    mut s: SessionStore,
+    thing_id: str,
+    input: SessionDefaultsPolicyInput
+) -> SessionDefaultsPolicyResult
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ThreadError }
+{
+    let pushed_fields: Vec<str> = []
+    let skipped_fields: Vec<str> = []
+    let left_out: Vec<(str, str)> = []
+    let to_record: Vec<(str, str)> = []
+    let patch = SessionDefaultsPatch {}
+
+    if input.has_shared {
+        let raw = if input.shared { "true" } else { "false" }
+        if get_policy_record_raw(s, thing_id, "shared")? == .Some(raw.clone()) {
+            skipped_fields.push("shared")
+        } else {
+            patch.has_shared = true
+            patch.shared = input.shared
+            pushed_fields.push("shared")
+            to_record.push(("shared", raw))
+        }
+    }
+
+    if input.has_opens_with {
+        let raw = std.json.encode(input.opens_with)
+        if get_policy_record_raw(s, thing_id, "opensWith")? == .Some(raw.clone()) {
+            skipped_fields.push("opensWith")
+        } else {
+            patch.has_opens_with = true
+            patch.opens_with = input.opens_with.clone()
+            pushed_fields.push("opensWith")
+            to_record.push(("opensWith", raw))
+        }
+    }
+
+    if input.has_model {
+        let raw = std.json.encode(input.model)
+        if get_policy_record_raw(s, thing_id, "model")? == .Some(raw.clone()) {
+            skipped_fields.push("model")
+        } else {
+            let bad: Option<str> = match input.model {
+                .Some(m) => check_defaults_model_bounds(m.provider, m.model, m.thinking)
+                .None => .None
+            }
+            match bad {
+                .Some(reason) => left_out.push(("model", reason))
+                .None => {
+                    patch.has_model = true
+                    patch.model = input.model.clone()
+                    pushed_fields.push("model")
+                    to_record.push(("model", raw))
+                }
+            }
+        }
+    }
+
+    if input.has_location {
+        let raw = if input.location_is_none {
+            "null"
+        } else if input.location_is_scratch {
+            "{\"kind\":\"scratch\",\"machine\":${std.json.encode(input.location_machine_ref)}}"
+        } else {
+            "{\"kind\":\"folder\",\"machine\":${std.json.encode(input.location_machine_ref)},\"folder\":${std.json.encode(input.location_folder)}}"
+        }
+        if get_policy_record_raw(s, thing_id, "location")? == .Some(raw.clone()) {
+            skipped_fields.push("location")
+        } else if input.location_is_none {
+            patch.has_location = true
+            patch.location = .None
+            pushed_fields.push("location")
+            to_record.push(("location", raw))
+        } else {
+            let conv = s.defaults_convert_policy_location(
+                input.location_machine_ref,
+                input.location_is_scratch,
+                input.location_folder,
+                input.check_dir_exists,
+            )?
+            if !conv.ok {
+                left_out.push(("location", conv.left_out_reason))
+            } else {
+                patch.has_location = true
+                patch.location = conv.location
+                pushed_fields.push("location")
+                to_record.push(("location", raw))
+            }
+        }
+    }
+
+    if to_record.is_empty() {
+        let cur = s.get_defaults(thing_id)? ?? first_session_defaults()
+        return SessionDefaultsPolicyResult { pushed_fields, skipped_fields, left_out, defaults: cur }
+    }
+
+    s_begin(s)?
+    let cur = s.get_defaults(thing_id)? ?? first_session_defaults()
+    let next = SessionDefaults {
+        model: if patch.has_model { patch.model.clone() } else { cur.model },
+        location: if patch.has_location { patch.location.clone() } else { cur.location },
+        shared: if patch.has_shared { patch.shared } else { cur.shared },
+        opens_with: if patch.has_opens_with { patch.opens_with.clone() } else { cur.opens_with },
+    }
+    s.set_defaults(thing_id, next.clone())?
+    for i in 0..to_record.len() {
+        let (field, raw) = to_record[i]
+        let st_r = s_prep(s, "INSERT INTO rs_defaults_policy_records(thing_id, field, raw_json) VALUES (?1, ?2, ?3) ON CONFLICT(thing_id, field) DO UPDATE SET raw_json = excluded.raw_json;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st_r)
+        s_bt(st_r, 1, thing_id)?
+        s_bt(st_r, 2, field)?
+        s_bt(st_r, 3, raw)?
+        let _ = s_step(st_r)?
+    }
+    s_commit(mut s)?
+    SessionDefaultsPolicyResult { pushed_fields, skipped_fields, left_out, defaults: next }
+}
+
+/// Retires a permanently removed session (`session-removed.ts`):
+/// 1. Refuses to retire a live (non-removed) workspace.
+/// 2. Returns `true` immediately if the agent row is already gone (idempotent).
+/// 3. Removes the worker's kept runner data via `remove_runner_data_fn` first.
+/// 4. Runs `cleanup_fn`; if cleanup fails (`false`), leaves `rs_agents` intact for retry
+///    and returns `false`. On success, deletes the agent row via `remove_agent_row` and returns `true`.
+pub fn SessionStore.retire_removed_session_with<C>(
+    s: SessionStore,
+    session_id: str,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    remove_runner_data_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> (),
+    cleanup_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if s.get_workspace(session_id)? is .Some(ws) && !ws.removed {
+        fail .InvalidInput { detail: "sessions: cannot retire live session $session_id" }
+    }
+    let .Some(ag) = s.get_agent_by_session(session_id)? else {
+        return true
+    }
+    remove_runner_data_fn(session_id.clone(), ctx)
+    if !cleanup_fn(session_id, ctx) {
+        return false
+    }
+    s.remove_agent_row(ag.agent_thing_id)?
+    true
 }
 
 priv fn list_gone_sessions(

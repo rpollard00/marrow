@@ -1,0 +1,478 @@
+/// Wave 32E upstream parity test suite for `pkg/mito_threads` (Roam Sessions plugin r6).
+/// Exercises only real production code in `pkg/mito_threads/session_store.blood` and
+/// `pkg/mito_threads/session_reporter.blood` backed by real SQLite WAL `STRICT` databases
+/// and real filesystem symlinks under `std.r#test.TempDir`.
+///
+/// Production fixes/additions in `pkg/mito_threads/session_store.blood`:
+///   - `resolve_canonical_path`: resolves real symlinks via `std.sys.Fs.resolve(path)` (falling back
+///     to `std.path.normalize(path)` for paths that do not exist yet).
+///   - `DEFAULT_KEEP_RECENT_TOKENS`, `SessionStore.compact_by_hand_with`: checks real `rs_entries`
+///     since the last `pi.compaction` entry against `keep_recent_tokens`, refuses `nothingToCompact`
+///     without invoking `summarize_fn`, and marks `'failed'` with `error_msg` (`compactionFailed`)
+///     without placing a summary entry when `summarize_fn` returns `.Err(...)`.
+///   - `rs_defaults_policy_records`, `SessionDefaultsPolicyInput`, `SessionDefaultsPolicyResult`,
+///     `SessionStore.apply_defaults_policy`: records each pushed defaults field by its raw file
+///     spelling in SQLite WAL so a person's later pick stands across subsequent policy generations
+///     and store reopens (including symlinked folders resolved once to their real path).
+///   - `SessionStore.retire_removed_session_with`: refuses live workspaces, removes runner data
+///     before running cleanup, keeps `rs_agents` intact while cleanup fails, and deletes the agent
+///     row via `remove_agent_row` once a retry succeeds.
+///
+/// Adapted (6 cases — 1 `#ID` per dedicated `test "..."`, tagged `parity(roam): [file] [#ID] ...`):
+///   - `agent-conversation.test.ts` (2): #5357, #5359
+///   - `defaults-policy-reload.test.ts` (1): #5447
+///   - `defaults-policy.test.ts` (1): #5453
+///   - `session-removed.test.ts` (1): #5657
+///   - `worker.test.ts` (1): #5797
+///
+/// Valid NA-* (0 cases):
+///   - `#5472` (`global-defaults.test.ts:16`) checks `navigator.platform` inside a Playwright
+///     `BROWSER_SKIP` test; it is a real cross-platform browser test, so it stays `GAP-OPEN`.
+///
+/// Held back GAP-OPEN (85 cases):
+///   - Browser/Playwright DOM (`BROWSER_SKIP`, `pageWorld`, `codingWorld`):
+///     #5444, #5445, #5446, #5469, #5470, #5471, #5472, #5505, #5506, #5507, #5508, #5519,
+///     #5647, #5648, #5652, #5764, #5765, #5766
+///   - Live Chord reactive runtime, plugin reload, object holding, multi-tab presence, routing:
+///     #5339, #5340, #5373, #5378, #5379, #5382, #5383, #5452, #5473, #5474, #5475, #5477,
+///     #5478, #5513, #5548, #5549, #5550, #5551, #5552, #5561, #5590, #5591, #5592, #5597,
+///     #5695, #5700, #5702, #5703, #5705, #5706
+///   - Live Durable worker harness lifecycle / async Stop cancel / `ready()` wait / full `walk`
+///     plugin / `request-delivery` Question+elevation cards:
+///     #5355, #5584, #5585, #5586, #5587, #5588, #5589, #5632, #5633, #5634, #5763, #5767,
+///     #5768, #5769, #5770, #5771, #5772, #5773, #5774, #5775, #5776, #5777, #5778, #5779,
+///     #5780, #5781, #5782, #5783, #5784, #5794, #5795, #5796, #5798, #5800, #5801, #5802
+///   - Unimplemented i18n message catalog (`messages.ts`): #5509
+namespace marrow.mito_threads
+
+// ============================================================================
+// Local helpers
+// ============================================================================
+
+priv fn open_r6_store(tmp_path: str, file_name: str) -> SessionStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let db_path = std.path.join(tmp_path, file_name)
+    let s = SessionStore.open(db_path)?
+    errdefer SessionStore.close(move s)
+    s.bootstrap_pi("ws_pi", "defs_pi")?
+    s.register_machine("m_local", "This device", "ws_pi", std.path.join(tmp_path, "scratch"), true, true)?
+    s.set_role("ws_pi", .Person { person_id: "p_bob" }, .Editor)?
+    s
+}
+
+priv fn make_r6_session(
+    mut s: SessionStore,
+    parent_id: str,
+    name: str,
+    by: SessionPrincipal
+) -> MadeSession
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ThreadError }
+{
+    s.make_session(MakeSessionInput {
+        parent_id: parent_id.clone(),
+        name: name.clone(),
+        by: by.clone(),
+    })?
+}
+
+priv fn r6_count_compaction_entries(db_path: str, session_id: str, conv_key: str) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let .Ok(db) = try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else {
+        fail .Sql { detail: "could not reopen db for entry check" }
+    }
+    defer marrow.cyto_sqlite.Db.close(move db)
+    let .Ok(st) = try db.prepare("SELECT COUNT(*) FROM rs_entries WHERE session_id = ?1 AND conversation_key = ?2 AND kind = ?3;") else {
+        fail .Sql { detail: "prepare failed" }
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    let .Ok(()) = try st.bind_text(1, session_id) else { fail .Sql { detail: "bind 1" } }
+    let .Ok(()) = try st.bind_text(2, conv_key) else { fail .Sql { detail: "bind 2" } }
+    let .Ok(()) = try st.bind_text(3, COMPACTION_ENTRY_KIND) else { fail .Sql { detail: "bind 3" } }
+    let .Ok(step) = try st.step() else { fail .Sql { detail: "step" } }
+    if step != marrow.cyto_sqlite.StepResult.Row { return 0 }
+    st.col_i64(0)
+}
+
+priv fn r6_compaction_row(db_path: str, session_id: str, conv_key: str) -> Option<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let .Ok(db) = try marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else {
+        fail .Sql { detail: "could not reopen db for compaction check" }
+    }
+    defer marrow.cyto_sqlite.Db.close(move db)
+    let .Ok(st) = try db.prepare("SELECT status, error_msg FROM rs_compactions WHERE session_id = ?1 AND conversation_key = ?2 ORDER BY task_id DESC LIMIT 1;") else {
+        fail .Sql { detail: "prepare failed" }
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    let .Ok(()) = try st.bind_text(1, session_id) else { fail .Sql { detail: "bind 1" } }
+    let .Ok(()) = try st.bind_text(2, conv_key) else { fail .Sql { detail: "bind 2" } }
+    let .Ok(step) = try st.step() else { fail .Sql { detail: "step" } }
+    if step != marrow.cyto_sqlite.StepResult.Row { return .None }
+    let .Ok(status) = try st.col_text(0) else { fail .Sql { detail: "col 0" } }
+    let .Ok(err_msg) = try st.col_text(1) else { fail .Sql { detail: "col 1" } }
+    .Some((status, err_msg))
+}
+
+priv struct R6SumLog {
+    pub calls: u64
+    pub seen_instructions: Vec<str>
+    pub reply: Result<str, str>
+}
+
+priv fn r6_summarize_cb(
+    instructions: str,
+    log: std.sync.Shared<std.sync.Mutex<R6SumLog>>
+) -> Result<str, str> {
+    log.with_mutex { mut lg =>
+        lg.calls += 1u64
+        lg.seen_instructions.push(instructions.clone())
+        lg.reply.clone()
+    }
+}
+
+priv struct R6RetireLog {
+    pub events: Vec<str>
+    pub runner_kept: Vec<str>
+    pub cleanup_received: Vec<str>
+    pub cleanup_ok: bool
+}
+
+priv fn r6_remove_runner_cb(sid: str, log: std.sync.Shared<std.sync.Mutex<R6RetireLog>>) -> () {
+    log.with_mutex { mut lg =>
+        lg.events.push("remove_runner:$sid")
+        let kept: Vec<str> = []
+        for i in 0..lg.runner_kept.len() {
+            if lg.runner_kept[i] != sid {
+                kept.push(lg.runner_kept[i].clone())
+            }
+        }
+        lg.runner_kept = kept
+    }
+}
+
+priv fn r6_cleanup_cb(sid: str, log: std.sync.Shared<std.sync.Mutex<R6RetireLog>>) -> bool {
+    log.with_mutex { mut lg =>
+        lg.events.push("cleanup:$sid")
+        lg.cleanup_received.push(sid.clone())
+        lg.cleanup_ok
+    }
+}
+
+priv fn r6_no_location(_key: str) -> Option<SessionLocation> {
+    .None
+}
+
+// ============================================================================
+// 1. agent-conversation.test.ts (#5357, #5359)
+// ============================================================================
+
+test "parity(roam): [agent-conversation.test.ts] [#5357] manual compaction refused when nothing to summarize without calling model" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_357_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "ac5357.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r6_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let bob = SessionPrincipal.Person { person_id: "p_bob", name: "Bob" }
+        let made = make_r6_session(mut s, "ws_pi", "Robot", bob)?
+
+        // One short turn sits well within DEFAULT_KEEP_RECENT_TOKENS (20,000).
+        let _ = s.append_raw_entry(made.session_id, "1", INPUT_ENTRY_KIND, "user", "short", "", .None, 10)?
+        let _ = s.append_raw_entry(made.session_id, "1", "pi.assistant", "assistant", "one", "stop", .None, 20)?
+
+        let log = std.sync.Shared.new_mutex<R6SumLog>(R6SumLog {
+            calls: 0u64,
+            seen_instructions: [],
+            reply: .Ok("never asked"),
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let res = try s.compact_by_hand_with(
+            made.session_id,
+            "1",
+            "",
+            30,
+            DEFAULT_KEEP_RECENT_TOKENS,
+            log,
+            r6_summarize_cb,
+        )
+        let calls = log.with_mutex { lg => lg.calls }
+
+        assert res is .Err(.InvalidInput { detail }) && detail.contains("nothingToCompact")
+        assert calls == 0u64
+        assert r6_count_compaction_entries(db_path, made.session_id, "1")? == 0
+        assert r6_compaction_row(db_path, made.session_id, "1")?.is_none()
+    }
+}
+
+test "parity(roam): [agent-conversation.test.ts] [#5359] manual compaction refused with error when summary fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_359_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "ac5359.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        let s = open_r6_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+        let bob = SessionPrincipal.Person { person_id: "p_bob", name: "Bob" }
+        let made = make_r6_session(mut s, "ws_pi", "Robot", bob)?
+
+        // Two turns exceed keep_recent_tokens = 1, so compaction invokes the summarizer.
+        let _ = s.append_raw_entry(made.session_id, "1", INPUT_ENTRY_KIND, "user", "first turn prompt", "", .None, 10)?
+        let _ = s.append_raw_entry(made.session_id, "1", "pi.assistant", "assistant", "one", "stop", .None, 20)?
+        let _ = s.append_raw_entry(made.session_id, "1", INPUT_ENTRY_KIND, "user", "second turn prompt", "", .None, 30)?
+        let _ = s.append_raw_entry(made.session_id, "1", "pi.assistant", "assistant", "two", "stop", .None, 40)?
+
+        let log = std.sync.Shared.new_mutex<R6SumLog>(R6SumLog {
+            calls: 0u64,
+            seen_instructions: [],
+            reply: .Err("401 invalid api key"),
+        })
+        defer std.sync.Shared.release_mutex(move log)
+        let res = try s.compact_by_hand_with(
+            made.session_id,
+            "1",
+            "keep details",
+            50,
+            1,
+            log,
+            r6_summarize_cb,
+        )
+        let (calls, seen) = log.with_mutex { lg => (lg.calls, lg.seen_instructions.clone()) }
+
+        assert res is .Err(.InvalidInput { detail })
+            && detail.contains("compactionFailed")
+            && detail.contains("401 invalid api key")
+        assert calls == 1u64
+        assert seen == ["keep details"]
+        assert r6_count_compaction_entries(db_path, made.session_id, "1")? == 0
+        assert r6_compaction_row(db_path, made.session_id, "1")? == .Some(("failed", "401 invalid api key"))
+    }
+}
+
+// ============================================================================
+// 2. defaults-policy-reload.test.ts (#5447) & defaults-policy.test.ts (#5453)
+// ============================================================================
+
+test "parity(roam): [defaults-policy-reload.test.ts] [#5447] policy push record survives store reopen and pushes newly added field" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_447_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "dp5447.sqlite"
+        let db_path = std.path.join(tmp.path(), db_name)
+        {
+            let s = open_r6_store(tmp.path(), db_name)?
+            defer SessionStore.close(move s)
+            let r1 = s.apply_defaults_policy("defs_pi", SessionDefaultsPolicyInput {
+                has_shared: true,
+                shared: false,
+            })?
+            assert r1.pushed_fields == ["shared"]
+            assert !r1.defaults.shared
+
+            // A person turns shared back on.
+            let edited = s.set_defaults_fields("defs_pi", SessionDefaultsPatch {
+                has_shared: true,
+                shared: true,
+            })?
+            assert edited.shared
+        }
+
+        // Reopen the same SQLite WAL store (record must outlast store restart/reload).
+        let s2 = SessionStore.open(db_path)?
+        defer SessionStore.close(move s2)
+        let r2 = s2.apply_defaults_policy("defs_pi", SessionDefaultsPolicyInput {
+            has_shared: true,
+            shared: false,
+            has_location: true,
+            location_machine_ref: THIS_DEVICE_KIND,
+            location_is_scratch: true,
+        })?
+        assert r2.skipped_fields == ["shared"]
+        assert r2.pushed_fields == ["location"]
+        assert r2.left_out.is_empty()
+        assert r2.defaults.shared
+        assert r2.defaults.location == .Some(.Scratch { machine: "m_local" })
+    }
+}
+
+test "parity(roam): [defaults-policy.test.ts] [#5453] symlinked policy location pushed once at real folder and person pick stands" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_453_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_name = "dp5453.sqlite"
+        let s = open_r6_store(tmp.path(), db_name)?
+        defer SessionStore.close(move s)
+
+        let linked_dir = std.path.join(tmp.path(), "linked")
+        std.sys.Fs.make_dir_all(linked_dir)?
+        let real_linked = std.sys.Fs.resolve(linked_dir)?
+        let via_link = std.path.join(tmp.path(), "via-link")
+        std.sys.Fs.symlink(linked_dir, via_link)?
+
+        let r1 = s.apply_defaults_policy("defs_pi", SessionDefaultsPolicyInput {
+            has_shared: true,
+            shared: true,
+            has_location: true,
+            location_machine_ref: THIS_DEVICE_KIND,
+            location_is_scratch: false,
+            location_folder: via_link.clone(),
+            check_dir_exists: true,
+        })?
+        assert r1.left_out.is_empty()
+        assert r1.defaults.location == .Some(.Folder {
+            location: SessionLocation { machine: "m_local", folder: real_linked },
+        })
+
+        // Person picks scratch; subsequent policy generations keeping the same symlink spelling must leave it alone.
+        let picked = SessionLocationChoice.Scratch { machine: "m_local" }
+        let _ = s.set_defaults_fields("defs_pi", SessionDefaultsPatch {
+            has_location: true,
+            location: .Some(picked.clone()),
+        })?
+
+        let r2 = s.apply_defaults_policy("defs_pi", SessionDefaultsPolicyInput {
+            has_shared: true,
+            shared: false,
+            has_location: true,
+            location_machine_ref: THIS_DEVICE_KIND,
+            location_is_scratch: false,
+            location_folder: via_link.clone(),
+            check_dir_exists: true,
+        })?
+        assert r2.skipped_fields == ["location"]
+        assert r2.pushed_fields == ["shared"]
+        assert !r2.defaults.shared
+        assert r2.defaults.location == .Some(picked.clone())
+
+        let r3 = s.apply_defaults_policy("defs_pi", SessionDefaultsPolicyInput {
+            has_shared: true,
+            shared: true,
+            has_location: true,
+            location_machine_ref: THIS_DEVICE_KIND,
+            location_is_scratch: false,
+            location_folder: via_link,
+            check_dir_exists: true,
+        })?
+        assert r3.skipped_fields == ["location"]
+        assert r3.pushed_fields == ["shared"]
+        assert r3.defaults.shared
+        assert r3.defaults.location == .Some(picked)
+    }
+}
+
+// ============================================================================
+// 3. session-removed.test.ts (#5657)
+// ============================================================================
+
+test "parity(roam): [session-removed.test.ts] [#5657] retries failed cleanup before removing agent thing row" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_657_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r6_store(tmp.path(), "sr5657.sqlite")?
+        defer SessionStore.close(move s)
+        let bob = SessionPrincipal.Person { person_id: "p_bob", name: "Bob" }
+        let made = make_r6_session(mut s, "ws_pi", "Robot", bob)?
+
+        let log = std.sync.Shared.new_mutex<R6RetireLog>(R6RetireLog {
+            events: [],
+            runner_kept: [made.session_id.clone()],
+            cleanup_received: [],
+            cleanup_ok: false,
+        })
+        defer std.sync.Shared.release_mutex(move log)
+
+        // Live workspace cannot be retired.
+        assert (try s.retire_removed_session_with(made.session_id, log, r6_remove_runner_cb, r6_cleanup_cb)) is .Err(.InvalidInput { .. })
+        assert s.get_agent_by_session(made.session_id)?.is_some()
+
+        s.set_workspace_archived(made.session_id, true)?
+        s.remove_workspace(made.session_id)?
+
+        // First attempt: runner data removed first, cleanup fails -> agent row kept for retry.
+        let ok1 = s.retire_removed_session_with(made.session_id, log, r6_remove_runner_cb, r6_cleanup_cb)?
+        assert !ok1
+        assert s.get_agent_by_session(made.session_id)?.is_some()
+        let (events1, kept1) = log.with_mutex { lg => (lg.events.clone(), lg.runner_kept.clone()) }
+        assert kept1.is_empty()
+        assert events1 == ["remove_runner:${made.session_id}", "cleanup:${made.session_id}"]
+
+        // Retry with cleanup succeeding -> agent row deleted and every call targeted this session.
+        log.with_mutex { mut lg => lg.cleanup_ok = true }
+        let ok2 = s.retire_removed_session_with(made.session_id, log, r6_remove_runner_cb, r6_cleanup_cb)?
+        assert ok2
+        assert s.get_agent_by_session(made.session_id)?.is_none()
+
+        // Idempotent once the row is gone.
+        let ok3 = s.retire_removed_session_with(made.session_id, log, r6_remove_runner_cb, r6_cleanup_cb)?
+        assert ok3
+        let received = log.with_mutex { lg => lg.cleanup_received.clone() }
+        assert received == [made.session_id.clone(), made.session_id.clone()]
+    }
+}
+
+// ============================================================================
+// 4. worker.test.ts (#5797)
+// ============================================================================
+
+test "parity(roam): [worker.test.ts] [#5797] restarted reporter continues after server seq so armed wake is recorded" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("r6_797_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let s = open_r6_store(tmp.path(), "wk5797.sqlite")?
+        defer SessionStore.close(move s)
+        let bob = SessionPrincipal.Person { person_id: "p_bob", name: "Bob" }
+        let made = make_r6_session(mut s, "ws_pi", "Robot", bob)?
+
+        let far: i64 = 100000
+        let inc = "inc_w5797"
+        s.set_current_incarnation(made.session_id, inc)?
+        let seeded = s.own_agent_report(made.session_id, inc, SessionReport.whole(
+            far,
+            0u64,
+            [],
+            0,
+            0,
+            .None,
+            false,
+        ))?
+        assert seeded == .Applied
+
+        // Fresh reporter after reload starts at seq 0 and arms a sleep deadline.
+        let wake_at: i64 = 1767085000000
+        let r = SessionReporter.new("1")
+        r.attach_harness(true)
+        let _ = r.complete_attach("1", ReporterConvView {
+            conv_id: 1,
+            run: .Idle,
+            top_level: true,
+            spend: SpendViewInput { conversation_id: 1 },
+        })
+        r.set_wake_at(.Some(wake_at))
+
+        let sent_seqs: Vec<i64> = []
+        let rounds: u64 = 0u64
+        while r.dirty && rounds < 5u64 {
+            let .Some(rep) = r.build_next_report(r6_no_location) else { break }
+            rounds += 1u64
+            sent_seqs.push(rep.seq)
+            let ans = s.own_agent_report(made.session_id, inc, rep)?
+            r.record_report_outcome(false, ans)
+        }
+
+        assert rounds == 2u64
+        assert sent_seqs == [1, far + 1]
+        let ag = match s.get_agent_by_session(made.session_id)? {
+            .Some(a) => a
+            .None => { assert false; return }
+        }
+        assert ag.report_seq > far
+        assert ag.report_seq == far + 1
+        assert ag.wake_at == .Some(wake_at)
+    }
+}
