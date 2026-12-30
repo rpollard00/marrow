@@ -176,12 +176,16 @@ function charDisplayWidth(cp: number): number {
   return 1;
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function graphemeWidth(cluster: string): number {
+  if (/\uFE0F|\u20E3/u.test(cluster)) return 2;
+  return Math.max(0, ...Array.from(cluster, (ch) => charDisplayWidth(ch.codePointAt(0)!)));
+}
+
 function strDisplayWidth(s: string): number {
   let w = 0;
-  for (const ch of s) {
-    const cp = ch.codePointAt(0) ?? 0;
-    w += charDisplayWidth(cp);
-  }
+  for (const { segment } of graphemes.segment(s)) w += graphemeWidth(segment);
   return w;
 }
 
@@ -207,6 +211,8 @@ class VirtualTerminal {
   altScreen = false;
   bracketedPaste = false;
   cursorVisible = true;
+  kittyKeyboardDepth = 0;
+  malformedSequences = 0;
   syncFrames = 0;
   postResizeFrames = 0;
   postResizeBytes = 0;
@@ -220,6 +226,7 @@ class VirtualTerminal {
   private curBg = "";
   private state: "ground" | "esc" | "csi" | "osc" | "osc_esc" | "dcs" | "dcs_esc" | "charset" = "ground";
   private csiBuf = "";
+  private lastGlyph?: { x: number; y: number };
   private decoder = new TextDecoder("utf-8", { fatal: false });
 
   constructor(cols: number, rows: number) {
@@ -244,6 +251,7 @@ class VirtualTerminal {
     this.cy = 0;
     this.savedCx = 0;
     this.savedCy = 0;
+    this.lastGlyph = undefined;
     this.postResizeFrames = 0;
     this.postResizeBytes = 0;
   }
@@ -264,6 +272,31 @@ class VirtualTerminal {
 
   private putPrintable(ch: string): void {
     const cp = ch.codePointAt(0) ?? 0;
+    const last = this.lastGlyph;
+    if (last && cp >= 0x80) {
+      const cell = this.grid[last.y][last.x];
+      const joined = cell.ch + ch;
+      const first = graphemes.segment(joined)[Symbol.iterator]().next().value;
+      if (first?.segment === joined) {
+        const width = graphemeWidth(joined);
+        if (last.x + width > this.cols) {
+          this.overflowCount++;
+          this.overflowedCols = true;
+          return;
+        }
+        if (width > cell.width) {
+          const row = this.grid[last.y];
+          if (row[last.x + 1].width === 2 && last.x + 2 < this.cols) {
+            row[last.x + 2] = { ch: " ", width: 1, bold: false, bg: "" };
+          }
+          row[last.x + 1] = { ...cell, ch: "", width: 0 };
+          this.cx += width - cell.width;
+        }
+        cell.ch = joined;
+        cell.width = width;
+        return;
+      }
+    }
     const w = charDisplayWidth(cp);
     if (w === 0) return;
     if (this.cx >= this.cols) {
@@ -287,6 +320,7 @@ class VirtualTerminal {
         this.grid[this.cy][this.cx + 1] = { ch: " ", width: 1, bold: false, bg: "" };
       }
       this.grid[this.cy][this.cx] = { ch, width: w, bold: this.curBold, bg: this.curBg };
+      this.lastGlyph = { x: this.cx, y: this.cy };
       if (w === 2 && this.cx + 1 < this.cols) {
         const nextCell = this.grid[this.cy][this.cx + 1];
         if (nextCell.width === 2 && this.cx + 2 < this.cols) {
@@ -322,6 +356,7 @@ class VirtualTerminal {
   private processChar(ch: string): void {
     const code = ch.charCodeAt(0);
     if (this.state === "ground") {
+      if (code < 0x20 || code === 0x7f) this.lastGlyph = undefined;
       if (code === 0x1b) {
         this.state = "esc";
       } else if (code === 0x0d) {
@@ -379,6 +414,7 @@ class VirtualTerminal {
       return;
     }
     if (this.state === "osc_esc") {
+      if (ch !== "\\") this.malformedSequences++;
       this.state = ch === "\\" ? "ground" : "osc";
       return;
     }
@@ -387,6 +423,7 @@ class VirtualTerminal {
       return;
     }
     if (this.state === "dcs_esc") {
+      if (ch !== "\\") this.malformedSequences++;
       this.state = ch === "\\" ? "ground" : "dcs";
       return;
     }
@@ -395,8 +432,11 @@ class VirtualTerminal {
         this.dispatchCsi(this.csiBuf, ch);
         this.csiBuf = "";
         this.state = "ground";
-      } else {
+      } else if (code >= 0x20 && code <= 0x3f) {
         this.csiBuf += ch;
+      } else {
+        this.malformedSequences++;
+        this.state = code === 0x1b ? "esc" : "ground";
       }
     }
   }
@@ -433,6 +473,8 @@ class VirtualTerminal {
       return;
     }
     if (rawParams.startsWith(">") || rawParams.startsWith("<") || rawParams.startsWith("=")) {
+      if (finalCh === "u" && rawParams.startsWith(">")) this.kittyKeyboardDepth++;
+      if (finalCh === "u" && rawParams.startsWith("<")) this.kittyKeyboardDepth -= Number(rawParams.slice(1)) || 1;
       return;
     }
     const parts = rawParams === "" ? [] : rawParams.split(";").map((p) => (p === "" ? 0 : parseInt(p, 10) || 0));
@@ -567,6 +609,13 @@ class VirtualTerminal {
     return maxW;
   }
 
+  assertCleanFrame(): void {
+    assert(this.overflowCount === 0, `terminal writes wrapped at the right edge ${this.overflowCount} times`);
+    assert(this.maxTrimmedLineWidth() <= this.cols, `visible row exceeds ${this.cols} columns`);
+    assert(this.state === "ground" && this.malformedSequences === 0, "malformed or unfinished ANSI escape sequence");
+    assert(!this.rawLog.includes("\uFFFD"), "invalid UTF-8 in terminal output");
+  }
+
   editorInputRowText(): string {
     const all = this.lines();
     const minRow = Math.max(0, all.length - 8);
@@ -595,6 +644,10 @@ class VirtualTerminal {
     }
     return false;
   }
+
+  cellsHaveBold(y: number, start: number, width: number, bold: boolean): boolean {
+    return this.grid[y].slice(start, start + width).every((cell) => cell.bold === bold);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +665,7 @@ cwd = cfg["cwd"]
 env = cfg["env"]
 
 master_fd, slave_fd = pty.openpty()
+original_termios = termios.tcgetattr(slave_fd)
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 def preexec():
@@ -628,7 +682,6 @@ proc = subprocess.Popen(
     preexec_fn=preexec,
     close_fds=True,
 )
-os.close(slave_fd)
 
 out_lock = threading.Lock()
 def emit(obj):
@@ -681,6 +734,10 @@ def cmd_reader():
                 proc.send_signal(int(msg["sig"]))
             except Exception:
                 pass
+        elif t == "termios":
+            attrs = termios.tcgetattr(slave_fd)
+            mask = termios.ICANON | termios.ECHO | termios.ISIG
+            emit({"type": "termios", "raw": (attrs[3] & mask) == 0})
         elif t == "kill":
             stop_flag = True
             try:
@@ -726,10 +783,6 @@ try:
             break
 finally:
     try:
-        os.close(master_fd)
-    except OSError:
-        pass
-    try:
         rc = proc.wait(timeout=2.0)
     except Exception:
         try:
@@ -737,7 +790,10 @@ finally:
         except Exception:
             pass
         rc = proc.wait()
-    emit({"type": "exit", "code": rc})
+    restored = termios.tcgetattr(slave_fd) == original_termios
+    os.close(slave_fd)
+    os.close(master_fd)
+    emit({"type": "exit", "code": rc, "termiosRestored": restored})
 `;
 
 class PtySession {
@@ -747,6 +803,8 @@ class PtySession {
   readonly exitPromise: Promise<number>;
   private closed = false;
   exitCode: number | null = null;
+  termiosRestored = false;
+  rawMode: boolean | undefined;
   private waiters: Array<() => void> = [];
 
   constructor(
@@ -787,14 +845,20 @@ class PtySession {
           const line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
           if (!line) continue;
-          const msg = JSON.parse(line) as { type: string; b64?: string; code?: number };
+          const msg = JSON.parse(line) as {
+            type: string; b64?: string; code?: number; raw?: boolean; termiosRestored?: boolean;
+          };
           if (msg.type === "out" && msg.b64) {
             const raw = Uint8Array.from(Buffer.from(msg.b64, "base64"));
             this.vt.feedBytes(raw);
             this.wakeWaiters();
           } else if (msg.type === "exit") {
+            this.termiosRestored = msg.termiosRestored === true;
             this.exitCode = typeof msg.code === "number" ? msg.code : -1;
             this.exitResolve(this.exitCode);
+            this.wakeWaiters();
+          } else if (msg.type === "termios") {
+            this.rawMode = msg.raw;
             this.wakeWaiters();
           }
         }
@@ -842,6 +906,13 @@ class PtySession {
     this.proc.stdin.flush();
   }
 
+  async assertRawMode(): Promise<void> {
+    this.proc.stdin.write('{"type":"termios"}\n');
+    this.proc.stdin.flush();
+    await this.waitForPredicate(() => this.rawMode !== undefined, "PTY termios probe");
+    assert(this.rawMode, "expected non-canonical input with echo and signals disabled");
+  }
+
   async waitForText(needle: string, timeoutMs = 6000): Promise<void> {
     const deadline = performance.now() + timeoutMs;
     while (performance.now() < deadline) {
@@ -879,6 +950,14 @@ class PtySession {
       await this.waitTick(Math.min(50, Math.max(5, deadline - performance.now())));
     }
     throw new Error(`Timed out waiting for ${label}.\n--- SCREEN ---\n${this.vt.screenText()}`);
+  }
+
+  async waitForIdlePrompt(): Promise<void> {
+    await this.waitForPredicate(
+      () => this.vt.editorInputRowText().startsWith("Message mito…"),
+      "idle composer after the turn",
+    );
+    await this.waitForStable(80);
   }
 
   async waitForStable(idleMs = 120, timeoutMs = 2000): Promise<void> {
@@ -1172,7 +1251,7 @@ interface IsolatedEnv {
 }
 
 function createIsolatedEnv(baseUrl: string): IsolatedEnv {
-  const root = mkdtempSync(join(tmpdir(), "mito-tui-e2e-"));
+  const root = mkdtempSync(join(tmpdir(), "mito-"));
   const home = join(root, "home");
   const agentDir = join(home, ["agent", "cfg"].join("-"));
   const cwd = join(root, "workspace");
@@ -1268,9 +1347,14 @@ async function launchMito(
     cols,
     rows,
   );
-  await sess.waitForText("local/mock-model", 8000);
-  await sess.waitForStable(80, 1000);
-  return sess;
+  try {
+    await sess.waitForText("local/mock-model", 8000);
+    await sess.waitForStable(80, 1000);
+    return sess;
+  } catch (err) {
+    await sess.killAndClose();
+    throw err;
+  }
 }
 
 // Keystroke constants
@@ -1303,18 +1387,20 @@ const KEY = {
   CTRL_E: "\x05",
   CTRL_J: "\n",
   CTRL_K: "\x0b",
+  CTRL_L: "\x0c",
   CTRL_P: "\x10",
   CTRL_U: "\x15",
   CTRL_W: "\x17",
   CTRL_Y: "\x19",
   CTRL_UNDERSCORE: "\x1f",
   CTRL_MINUS_CSI_U: "\x1b[45;5u",
+  CTRL_SHIFT_MINUS_CSI_U: "\x1b[45;6u",
   PASTE_START: "\x1b[200~",
   PASTE_END: "\x1b[201~",
 };
 
 // ---------------------------------------------------------------------------
-// Main Runner (35 Real Interactive PTY Scenarios)
+// Real Interactive PTY Scenarios
 // ---------------------------------------------------------------------------
 
 async function main() {
@@ -1633,11 +1719,15 @@ async function main() {
         await s.waitForText("R1");
         await s.waitForText("↑55");
 
+        await s.waitForIdlePrompt();
+
         mock.pushTurn({ text: "R2" });
         await s.write("PROMPT_TWO" + KEY.ENTER);
         await mock.waitForRequestCount(2);
         await s.waitForText("R2");
         await s.waitForText("↑110");
+
+        await s.waitForIdlePrompt();
 
         mock.pushTurn({ text: "R3" });
         await s.write("draftX");
@@ -2245,6 +2335,549 @@ async function main() {
       } finally {
         await s.killAndClose();
       }
+    });
+
+    const live = (
+      name: string,
+      exercise: (s: PtySession, env: IsolatedEnv) => Promise<void>,
+      cols = 100,
+      rows = 32,
+      prepare?: (env: IsolatedEnv) => void,
+    ) => runScenario(name, async (env) => {
+      prepare?.(env);
+      const s = await launchMito(bin, env, cols, rows);
+      try {
+        await exercise(s, env);
+        await s.waitForStable(60);
+        s.vt.assertCleanFrame();
+        return `verified live PTY at ${s.vt.cols}×${s.vt.rows}`;
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
+    const draft = (s: PtySession, text: string, cursor?: number) =>
+      s.waitForPredicate(
+        () => {
+          const row = s.vt.editorInputRowText();
+          const matches = text === "" ? row.startsWith("Message mito…") : row === text;
+          return matches && (cursor === undefined || s.vt.cx === cursor);
+        },
+        `draft ${JSON.stringify(text)}${cursor === undefined ? "" : ` at column ${cursor}`}`,
+      );
+
+    const selected = (s: PtySession, label: string) =>
+      s.waitForPredicate(
+        () => s.vt.lines().some((line) => {
+          const content = line.trimStart().replace(/^│ /, "");
+          return label.startsWith("/")
+            ? content.startsWith(label + " ") && s.vt.tokenIsBold(label)
+            : content.startsWith(`→ ${label}`);
+        }),
+        `selection of ${label}`,
+      );
+
+    const exactPrompt = async (s: PtySession, expected: string, index = 1) => {
+      await s.write(KEY.ENTER);
+      const req = await mock.waitForRequestCount(index);
+      assert(req.userText === expected, `expected ${JSON.stringify(expected)} on wire, got ${JSON.stringify(req.userText)}`);
+    };
+
+    const reflow = async (s: PtySession, cols: number, rows: number, text: string) => {
+      await s.waitForStable(80);
+      await s.resize(cols, rows);
+      await s.waitForPredicate(
+        () => s.vt.postResizeFrames > 0 && s.vt.screenText().includes(text),
+        `repaint containing ${text} after resize to ${cols}×${rows}`,
+      );
+      await s.waitForStable(60);
+      s.vt.assertCleanFrame();
+    };
+
+    const assertOverlay = (s: PtySession, title: string, row: RegExp) => {
+      const lines = s.vt.lines();
+      const top = lines.findIndex((line) => line.startsWith(`── ${title} ─`));
+      assert(top >= 0 && strDisplayWidth(lines[top].trimEnd()) === s.vt.cols, `incomplete ${title} header`);
+      const bottom = lines.indexOf("─".repeat(s.vt.cols), top + 1);
+      assert(bottom > top, `missing full-width ${title} bottom border`);
+      const body = lines.slice(top + 1, bottom);
+      assert(body.filter((line) => row.test(line)).length === 1, `expected one ${row} in ${title}:\n${body.join("\n")}`);
+    };
+
+    const quitAndVerify = async (s: PtySession) => {
+      await s.waitForIdlePrompt();
+      assert(s.vt.altScreen && s.vt.bracketedPaste, "expected alternate screen and bracketed paste active");
+      assert(s.vt.kittyKeyboardDepth === 1, "expected one Kitty keyboard push");
+      await s.assertRawMode();
+      await s.write("/quit" + KEY.ENTER);
+      assert(await s.waitForExit() === 0, "/quit must exit successfully");
+      assert(s.termiosRestored, "exit did not restore the initial PTY termios");
+      assert(!s.vt.altScreen && !s.vt.bracketedPaste && s.vt.cursorVisible, "exit did not restore terminal modes");
+      assert(Number(s.vt.kittyKeyboardDepth) === 0, "exit did not balance the Kitty keyboard push");
+      assert(s.vt.enteredAltCount === 1 && s.vt.leftAltCount === 1, "expected one alternate screen entry and exit");
+      const kittyPop = s.vt.rawLog.lastIndexOf("\x1b[<u");
+      assert(kittyPop >= 0 && kittyPop < s.vt.rawLog.lastIndexOf("\x1b[?1049l"), "Kitty mode must pop before leaving the alternate screen");
+    };
+
+    const makePages = (env: IsolatedEnv) => {
+      for (let i = 0; i < 13; i++) {
+        writeFileSync(join(env.cwd, "src", `page-${String(i).padStart(2, "0")}.txt`), "");
+      }
+    };
+
+    await live("deep_completion.force_pages_and_clamps", async (s) => {
+      await s.write("open src/page-" + KEY.TAB);
+      await selected(s, "src/page-00.txt");
+      await s.write(KEY.PGDN);
+      await selected(s, "src/page-05.txt");
+      assert(!s.vt.screenText().includes("src/page-00.txt"), "first completion should scroll out of view");
+      await s.write(KEY.PGDN + KEY.PGDN);
+      await selected(s, "src/page-12.txt");
+      await s.write(KEY.PGUP);
+      await selected(s, "src/page-07.txt");
+      await s.write(KEY.PGUP + KEY.PGUP);
+      await selected(s, "src/page-00.txt");
+      await s.write(KEY.ENTER);
+      await draft(s, "open src/page-00.txt");
+      assert(mock.requests.length === 0, "selecting a file submitted the prompt");
+    }, 80, 26, makePages);
+
+    await live("deep_completion.slash_pages_and_tab", async (s) => {
+      await s.write("/");
+      await selected(s, "/settings");
+      await s.write(KEY.PGDN);
+      await selected(s, "/export");
+      await s.write(KEY.PGDN);
+      await selected(s, "/name");
+      await s.write(KEY.PGUP);
+      await selected(s, "/export");
+      await s.write(KEY.TAB);
+      await draft(s, "/export", 11);
+      await s.waitForNoText("╭─ commands");
+      assert(mock.requests.length === 0, "Tab must leave the completed command in the editor");
+    });
+
+    await live("deep_completion.force_recovers_from_zero", async (s) => {
+      await s.write("open src/ma" + KEY.TAB);
+      await selected(s, "src/main.blood");
+      await s.write("zzz");
+      await draft(s, "open src/mazzz");
+      await s.waitForNoText("╭─ files");
+      await s.write(KEY.BS.repeat(3));
+      await selected(s, "src/main.blood");
+      await s.write(KEY.DOWN + KEY.TAB);
+      await draft(s, "open src/math.blood");
+      assert(mock.requests.length === 0, "Tab must not submit the completion");
+    });
+
+    await live("deep_completion.force_recovers_after_backward_word_delete", async (s) => {
+      await s.write("open src/ma" + KEY.TAB);
+      await selected(s, "src/main.blood");
+      await s.write("zzz");
+      await draft(s, "open src/mazzz");
+      await s.waitForNoText("╭─ files");
+      await s.write(KEY.CTRL_W);
+      await draft(s, "open src/", 12);
+      await selected(s, "src/main.blood");
+      await s.write(KEY.DOWN + KEY.TAB);
+      await draft(s, "open src/math.blood");
+      assert(mock.requests.length === 0, "Tab must not submit the completion");
+    });
+
+    await live("deep_completion.slash_recovers_from_zero", async (s) => {
+      await s.write("/se");
+      await selected(s, "/settings");
+      await s.write("zzz");
+      await draft(s, "/sezzz");
+      await s.waitForNoText("╭─ commands");
+      await s.write(KEY.BS.repeat(3));
+      await selected(s, "/settings");
+      await s.write(KEY.DOWN + KEY.ENTER);
+      await s.waitForText("Session ID:");
+      assert(mock.requests.length === 0, "local session command must not reach the server");
+    });
+
+    await live("deep_completion.force_home_end_and_ctrl_a_e", async (s) => {
+      await s.write("open src/ma" + KEY.TAB);
+      await selected(s, "src/main.blood");
+      for (const [start, end] of [[KEY.HOME, KEY.END], [KEY.CTRL_A, KEY.CTRL_E]]) {
+        await s.write(start);
+        await draft(s, "open src/ma", 3);
+        await s.waitForNoText("╭─ files");
+        await s.write(end);
+        await draft(s, "open src/ma", 14);
+        await selected(s, "src/main.blood");
+      }
+      await s.write(KEY.DOWN + KEY.ENTER);
+      await draft(s, "open src/math.blood");
+    });
+
+    await live("deep_completion.slash_home_end_and_ctrl_a_e", async (s) => {
+      await s.write("/se");
+      await selected(s, "/settings");
+      for (const [start, end] of [[KEY.HOME, KEY.END], [KEY.CTRL_A, KEY.CTRL_E]]) {
+        await s.write(start);
+        await draft(s, "/se", 3);
+        await s.waitForNoText("╭─ commands");
+        await s.write(end);
+        await draft(s, "/se", 6);
+        await selected(s, "/settings");
+      }
+    });
+
+    const makePaths = (env: IsolatedEnv) => {
+      const nested = join(env.cwd, "notes", "deep");
+      mkdirSync(nested);
+      writeFileSync(join(nested, "report final.md"), "space path\n");
+      writeFileSync(join(nested, ".draft.md"), "hidden path\n");
+      writeFileSync(join(nested, "outline.md"), "nested path\n");
+    };
+
+    for (const [name, prefix, completion] of [
+      ["quoted_spaces", 'read "notes/deep/report f', 'read "notes/deep/report final.md"'],
+      ["quote_space_candidate", "read notes/deep/rep", 'read "notes/deep/report final.md"'],
+      ["dotfile", "read notes/deep/.dr", "read notes/deep/.draft.md"],
+      ["dot_slash", "read ./notes/deep/ou", "read ./notes/deep/outline.md"],
+    ]) {
+      await live(`deep_completion.path_${name}`, async (s) => {
+        await s.write(prefix + KEY.TAB);
+        await draft(s, completion, completion.length + 3);
+        await s.waitForNoText("╭─ files");
+        if (name === "dotfile") {
+          const gitPrefix = "read .git/HE";
+          await s.write(KEY.CTRL_C + gitPrefix + KEY.TAB);
+          await draft(s, gitPrefix, gitPrefix.length + 5);
+          await s.waitForNoText("╭─ files");
+        }
+        assert(mock.requests.length === 0, "path completion submitted the draft");
+      }, 80, 26, makePaths);
+    }
+
+    await live("deep_completion.quoted_directory_continues_inside_quote", async (s) => {
+      await s.write('read "notes/re' + KEY.TAB);
+      await draft(s, 'read "notes/reference files/"', 'read "notes/reference files/'.length + 3);
+      await s.write("in" + KEY.TAB);
+      const completed = 'read "notes/reference files/index.md"';
+      await draft(s, completed, completed.length + 3);
+      await exactPrompt(s, completed);
+    }, 80, 26, (env) => {
+      const dir = join(env.cwd, "notes", "reference files");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "index.md"), "directory completion\n");
+    });
+
+    for (const cols of [52, 60, 80, 120, 160]) {
+      const resizedCols = cols === 160 ? 52 : cols + 12;
+
+      await live(`matrix.settings_${cols}`, async (s) => {
+        await s.write("/settings" + KEY.ENTER);
+        await s.waitForText("Search settings...");
+        await s.write("wheel");
+        const label = "Fullscreen wheel scrolling  3";
+        await s.waitForText(label);
+        assertOverlay(s, "Settings", /^  → Fullscreen wheel scrolling {2}3 +$/);
+        await reflow(s, resizedCols, 28, label);
+        assertOverlay(s, "Settings", /^  → Fullscreen wheel scrolling {2}3 +$/);
+        await s.write(KEY.ENTER);
+        await s.waitForText("Fullscreen wheel scrolling  5");
+        assertOverlay(s, "Settings", /^  → Fullscreen wheel scrolling {2}5 +$/);
+        await s.write(KEY.ESC);
+        await s.waitForNoText("── Settings ─");
+        assert(mock.requests.length === 0, "settings reached the model server");
+        await quitAndVerify(s);
+      }, cols);
+
+      await live(`matrix.model_${cols}`, async (s) => {
+        await s.write("/model" + KEY.ENTER);
+        await s.waitForText("── Model Selector ─");
+        await s.write("fast");
+        await s.waitForText("→   mock-fast [local] 64k");
+        assertOverlay(s, "Model Selector", /^  → {3}mock-fast \[local\] 64k +$/);
+        await reflow(s, resizedCols, 25, "→   mock-fast");
+        assertOverlay(s, "Model Selector", /^  → {3}mock-fast \[local\] 64k +$/);
+        await s.write(KEY.ENTER);
+        await s.waitForText("local/mock-fast");
+        mock.pushTurn({ text: "MODEL_MATRIX_ACK" });
+        await s.write("check selected model" + KEY.ENTER);
+        const req = await mock.waitForRequestCount(1);
+        assert(req.model === "mock-fast", "model selection after resize was not used");
+        await s.waitForText("MODEL_MATRIX_ACK");
+        await s.waitForText("↑55");
+        await quitAndVerify(s);
+      }, cols);
+
+      await live(`matrix.tree_${cols}`, async (s) => {
+        mock.pushTurn({ text: "Tree answer 東京 👩‍💻" });
+        await exactPromptAfterTyping(s, "Node question");
+        await s.waitForText("↑55");
+        await s.waitForIdlePrompt();
+        await s.write("/tree");
+        await draft(s, "/tree");
+        await s.write(KEY.ENTER);
+        await s.waitForText("── Session Tree ─");
+        await s.write("Node question");
+        await s.waitForPredicate(
+          () => s.vt.lines().some((line) => line.includes("→") && line.includes("user: Node question")),
+          "selected matching user entry",
+        );
+        assertOverlay(s, "Session Tree", /^  → .*user: Node question +$/);
+        await reflow(s, resizedCols, 27, "user: Node question");
+        assertOverlay(s, "Session Tree", /^  → .*user: Node question +$/);
+        await s.write(KEY.ESC);
+        await s.waitForNoText("── Session Tree ─");
+        await s.waitForText("Tree answer 東京");
+        assert(mock.requests.length === 1, "browsing the tree should preserve the existing turn");
+        await quitAndVerify(s);
+      }, cols);
+
+      await live(`matrix.transcript_${cols}`, async (s) => {
+        const entries = Array.from({ length: 32 }, (_, i) =>
+          `REFLOW_${String(i).padStart(2, "0")} one two three four five six seven eight nine ten.`
+        );
+        mock.pushTurn({ chunks: [entries.slice(0, 16).join("\n"), "\n" + entries.slice(16).join("\n")] });
+        await exactPromptAfterTyping(s, "Resize my transcript");
+        await s.waitForText("REFLOW_31");
+        await s.waitForText("↑55");
+        await s.write(KEY.PGUP + KEY.PGUP);
+        await s.waitForText(" lines");
+        const anchor = s.vt.screenText().match(/REFLOW_\d+/)?.[0];
+        assert(anchor && anchor !== "REFLOW_31", "PageUp did not move away from the live tail");
+        await reflow(s, resizedCols, 27, anchor);
+        await reflow(s, cols, 32, anchor);
+        await s.write(KEY.PGDN.repeat(8));
+        await s.waitForText("REFLOW_31");
+        await s.waitForPredicate(() => !s.vt.lines().some((line) => /↑ \d+ lines/.test(line)), "return to live tail");
+        await quitAndVerify(s);
+      }, cols);
+    }
+
+    async function exactPromptAfterTyping(s: PtySession, text: string) {
+      await s.write(text);
+      await draft(s, text);
+      await exactPrompt(s, text);
+    }
+
+    await live("markdown.split_fence_and_highlight", async (s) => {
+      mock.pushTurn({ chunks: ["Fence before\n\n``", "`js\nconst blockValue = 7;\n", "```\n\nFence after"] });
+      await exactPromptAfterTyping(s, "Render the fenced code");
+      await s.waitForText("Fence after");
+      const lines = s.vt.lines();
+      const code = lines.findIndex((line) => line.includes("const blockValue = 7;"));
+      assert(code > lines.findIndex((line) => line.includes("Fence before")), "code block missing or misplaced");
+      assert(code < lines.findIndex((line) => line.includes("Fence after")), "closing fence consumed the trailing paragraph");
+      assert(lines[code - 1].trim() === "```js" && lines[code + 1].trim() === "```",
+        "expected the language fence and closing fence adjacent to the code");
+      assert(/\x1b\[[0-9;]+mconst\x1b\[[0-9;]+m/.test(s.vt.rawLog), "expected syntax styles around the keyword");
+    }, 52);
+
+    await live("markdown.nested_list_indentation", async (s) => {
+      mock.pushTurn({ chunks: ["- Outer parent\n", "  - Inner child 北京\n", "- Outer sibling\n\nList end"] });
+      await exactPromptAfterTyping(s, "Render the nested list");
+      await s.waitForText("List end");
+      const rows = s.vt.lines();
+      const parent = rows.find((line) => line.includes("Outer parent"));
+      const child = rows.find((line) => line.includes("Inner child 北京"));
+      const sibling = rows.find((line) => line.includes("Outer sibling"));
+      assert(parent && child && sibling, "lost a list label");
+      assert(child.indexOf("Inner") === parent.indexOf("Outer") + 4, "nested item was not indented by one level");
+      assert(sibling.indexOf("Outer") === parent.indexOf("Outer"), "sibling indentation changed");
+    }, 60);
+
+    await live("markdown.table_alignment_with_cjk", async (s) => {
+      mock.pushTurn({ chunks: ["| City | Count |\n| :--- | ---: |\n", "| 東京 | 42 |\n| Oslo | 7 |\n\nTable end"] });
+      await exactPromptAfterTyping(s, "Render the table");
+      await s.waitForText("Table end");
+      const tableRows = s.vt.lines().filter((line) => /│.*(City|東京|Oslo).*│/.test(line));
+      assert(tableRows.length === 3, "expected table header and both data rows with borders");
+      const borders = (line: string) => Array.from(line.matchAll(/│/g), (m) => strDisplayWidth(line.slice(0, m.index)));
+      const layout = JSON.stringify(borders(tableRows[0]));
+      assert(tableRows.every((line) => JSON.stringify(borders(line)) === layout), "table columns did not align across CJK and ASCII rows");
+      assert(tableRows[1].includes("42 │") && tableRows[2].includes(" 7 │"), "numeric cells did not right-align");
+    }, 52);
+
+    await live("markdown.styled_url_wrap_and_reset", async (s) => {
+      const url = "https://example.test/" + "abcdeFGHIJ".repeat(13);
+      const label = "WrappedLabel" + "klmnoPQRST".repeat(8);
+      mock.pushTurn({
+        chunks: ["**" + url.slice(0, 60), url.slice(60) + `**\n\n**[${label}](https://example.test/target)**\n\nPlain tail`],
+      });
+      await exactPromptAfterTyping(s, "Render the long link");
+      await s.waitForText("Plain tail");
+      const rows = s.vt.lines();
+      const first = rows.findIndex((line) => line.includes("https://example.test/"));
+      const labelStart = rows.findIndex((line) => line.includes("WrappedLabel"));
+      const tail = rows.findIndex((line) => line.includes("Plain tail"));
+      assert(first >= 0 && labelStart > first && tail > labelStart, "expected URL, link label, and plain text in order");
+
+      for (const [start, end, expected] of [[first, labelStart, url], [labelStart, tail, label]] as const) {
+        let joined = "";
+        let styledRows = 0;
+        for (let y = start; y < end; y++) {
+          const content = rows[y].trim();
+          const fragment = start === labelStart ? content.slice(0, expected.length - joined.length) : content;
+          if (fragment.length === 0) continue;
+          assert(s.vt.cellsHaveBold(y, rows[y].indexOf(fragment), fragment.length, true), `expected bold on row ${y}: ${fragment}`);
+          joined += fragment;
+          styledRows++;
+        }
+        assert(joined === expected && styledRows > 1, "expected the full link text to wrap across multiple bold rows");
+      }
+      assert(s.vt.cellsHaveBold(tail, rows[tail].indexOf("Plain tail"), "Plain tail".length, false), "bold leaked into plain text");
+    }, 52);
+
+    await live("markdown.raw_ansi_is_sanitized", async (s) => {
+      const modelAnsi = "\x1b[31m";
+      const modelOsc = "\x1b]0;MODEL_TITLE_MARKER\x07";
+      mock.pushTurn({ chunks: ["ANSI before " + modelAnsi, "red literal\x1b[39m" + modelOsc + " after"] });
+      await exactPromptAfterTyping(s, "Render plain response text");
+      await s.waitForText("ANSI before red literal after");
+      assert(!s.vt.rawLog.includes(modelAnsi), "model supplied SGR escaped into the terminal stream");
+      assert(!s.vt.rawLog.includes("MODEL_TITLE_MARKER"), "model supplied OSC escaped into the terminal stream");
+    }, 52);
+
+    await live("markdown.graphemes_at_wrap_boundary", async (s) => {
+      const clusters = ["👩‍💻", "🇯🇵", "👍🏽", "e\u0301", "❤️", "界"];
+      const text = "界".repeat(22) + clusters.join("").repeat(6);
+      mock.pushTurn({ chunks: ["Grapheme start\n\n" + text.slice(0, 22), text.slice(22) + "\n\nGrapheme end"] });
+      await exactPromptAfterTyping(s, "Render grapheme boundaries");
+      await s.waitForText("Grapheme end");
+      const lines = s.vt.lines();
+      const start = lines.findIndex((line) => line.includes("Grapheme start"));
+      const end = lines.findIndex((line) => line.includes("Grapheme end"));
+      const wrapped = lines.slice(start + 1, end).map((line) => line.trim()).filter(Boolean);
+      assert(wrapped.length > 1 && wrapped.join("") === text, `graphemes changed while wrapping: ${JSON.stringify(wrapped)}`);
+      const boundaries = new Set(Array.from(graphemes.segment(text), (part) => part.index));
+      let offset = 0;
+      for (const line of wrapped) {
+        assert(boundaries.has(offset), "wrap split a grapheme across two rows");
+        offset += line.length;
+      }
+      assert(strDisplayWidth(clusters.join("")) === 11, "unexpected display widths for the fixture graphemes");
+    }, 52);
+
+    await live("deep_editor.multiline_paste_insert_and_undo", async (s) => {
+      const paste = KEY.PASTE_START + "one\r\ntwo\rthree" + KEY.PASTE_END;
+      await s.write("before after" + KEY.LEFT.repeat(5) + paste);
+      await s.waitForText("threeafter");
+      assert(s.vt.lines().some((line) => line.includes("> before one")), "paste first line is missing");
+      assert(s.vt.lines().some((line) => /^ {3}two +$/.test(line)), "paste middle line is missing");
+      assert(mock.requests.length === 0, "pasting newlines submitted the prompt");
+      await s.write(KEY.CTRL_UNDERSCORE);
+      await draft(s, "before after", 10);
+      await s.waitForNoText("threeafter");
+      await s.write(paste);
+      await s.waitForText("threeafter");
+      await exactPrompt(s, "before one\ntwo\nthreeafter");
+    });
+
+    await live("deep_editor.paste_closes_completion_before_submit", async (s) => {
+      await s.write("open src/ma" + KEY.TAB);
+      await selected(s, "src/main.blood");
+      await s.write(KEY.PASTE_START + " read-only\nkeep both lines" + KEY.PASTE_END);
+      await s.waitForText("keep both lines");
+      await s.waitForNoText("╭─ files");
+      assert(mock.requests.length === 0, "pasting with completion active submitted the prompt");
+      await exactPrompt(s, "open src/ma read-only\nkeep both lines");
+    });
+
+    await live("deep_editor.redo_multiline_paste", async (s) => {
+      await s.write("redo " + KEY.PASTE_START + "first\nsecond" + KEY.PASTE_END);
+      await s.waitForText("second");
+      await s.write(KEY.CTRL_UNDERSCORE);
+      await draft(s, "redo");
+      await s.waitForNoText("second");
+      await s.write(KEY.CTRL_SHIFT_MINUS_CSI_U);
+      await s.waitForText("second");
+      await exactPrompt(s, "redo first\nsecond");
+    });
+
+    await live("deep_editor.multiline_split_and_join", async (s) => {
+      await s.write("leftright" + KEY.LEFT.repeat(5) + KEY.SHIFT_ENTER + "middle" + KEY.CTRL_J);
+      await s.waitForPredicate(
+        () => s.vt.lines().some((line, i, all) => line.trimEnd() === " > left"
+          && all[i + 1]?.trimEnd() === "   middle" && all[i + 2]?.trimEnd() === "   right"),
+        "three distinct editor rows created by Shift+Enter and Ctrl+J",
+      );
+      assert(mock.requests.length === 0, "editor newline triggered submission");
+      await s.write(KEY.BS);
+      await exactPrompt(s, "left\nmiddleright");
+    });
+
+    await live("deep_editor.delete_and_yank_across_lines", async (s) => {
+      await s.write("first" + KEY.CTRL_J + "second tail" + KEY.HOME + KEY.CTRL_W);
+      await draft(s, "firstsecond tail", 8);
+      await s.write(KEY.CTRL_Y);
+      await s.waitForPredicate(
+        () => s.vt.lines().some((line, i, all) => line.trimEnd() === " > first" && all[i + 1]?.trimEnd() === "   second tail"),
+        "yank restores the newline killed at the start of line two",
+      );
+      await s.write(KEY.CTRL_RIGHT + KEY.ALT_D);
+      await exactPrompt(s, "first\nsecond");
+    });
+
+    await live("deep_editor.model_overlay_preserves_multiline_draft", async (s) => {
+      await s.write("draft first" + KEY.SHIFT_ENTER + "draft second" + KEY.HOME + KEY.CTRL_L);
+      await s.waitForText("── Model Selector ─");
+      await s.write("zzzz");
+      await s.waitForText("No matching models");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Model Selector ─");
+      await s.write("kept ");
+      await s.waitForText("kept draft second");
+      assert(mock.requests.length === 0, "overlay interaction submitted the draft");
+      await exactPrompt(s, "draft first\nkept draft second");
+    });
+
+    await live("deep_editor.history_restores_draft_after_overlay", async (s) => {
+      mock.pushTurn({ text: "HISTORY_READY" });
+      await exactPromptAfterTyping(s, "saved prompt");
+      await s.waitForText("↑55");
+      await s.waitForIdlePrompt();
+      await s.write("new draft" + KEY.CTRL_L);
+      await s.waitForText("── Model Selector ─");
+      await s.write(KEY.ESC);
+      await draft(s, "new draft", 12);
+      await s.write(KEY.UP);
+      await draft(s, "new draft", 3);
+      await s.write(KEY.UP);
+      await draft(s, "saved prompt");
+      await s.write(KEY.DOWN);
+      await draft(s, "new draft", 3);
+      await s.write(KEY.CTRL_C);
+      await draft(s, "", 3);
+      assert(s.exitCode === null && mock.requests.length === 1, "clearing a restored draft submitted or exited");
+      await quitAndVerify(s);
+    });
+
+    await live("deep_editor.settings_theme_preview_cancel_and_commit", async (s) => {
+      await s.write("/settings" + KEY.ENTER);
+      await s.waitForText("Search settings...");
+      await s.write("theme" + KEY.ENTER);
+      await s.waitForText("── Theme Selector ─");
+      await s.write(KEY.DOWN);
+      await s.waitForText("→   light");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Theme Selector ─");
+      await s.waitForText("── Settings ─");
+      await s.waitForPredicate(
+        () => s.vt.lines().some((line) => /^  → Theme +dark ▸ +$/.test(line)),
+        "filtered settings restored, with dark after canceling light preview",
+      );
+      await s.write(KEY.ENTER);
+      await s.waitForText("── Theme Selector ─");
+      await s.write(KEY.DOWN);
+      await s.waitForText("→   light");
+      await s.write(KEY.ENTER);
+      await s.waitForNoText("── Theme Selector ─");
+      await s.waitForText("── Settings ─");
+      await s.waitForPredicate(
+        () => s.vt.lines().some((line) => /^  → Theme +light ▸ +$/.test(line)),
+        "filtered settings restored, with light after committing the preview",
+      );
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Settings ─");
+      await draft(s, "", 3);
+      assert(mock.requests.length === 0, "settings overlays reached the model server");
     });
   } finally {
     mock.stop();
