@@ -1115,6 +1115,86 @@ pub fn SessionStore.set_defaults_fields(
     next
 }
 
+/// Caller cancellation token shared across queued store operations (`defaults-policy.test.ts` #5452).
+pub struct DefaultsCancelToken {
+    pub state: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+pub fn DefaultsCancelToken.new() -> DefaultsCancelToken {
+    DefaultsCancelToken { state: std.sync.Shared.new_mutex<bool>(false) }
+}
+
+pub fn DefaultsCancelToken.cancel(tok: DefaultsCancelToken) -> () {
+    tok.state.with_mutex { mut gone => gone = true }
+}
+
+pub fn DefaultsCancelToken.is_gone(tok: DefaultsCancelToken) -> bool {
+    tok.state.with_mutex { gone => gone }
+}
+
+pub fn DefaultsCancelToken.release(move tok: DefaultsCancelToken) -> () {
+    std.sync.Shared.release_mutex(move tok.state)
+}
+
+/// Serializes queued `rs_defaults` writes behind an export or snapshot barrier.
+pub struct DefaultsCommitGate {
+    pub held: std.sync.Shared<std.sync.Mutex<bool>>
+    pub released: std.sync.Channel<bool>
+}
+
+pub fn DefaultsCommitGate.new(start_held: bool) -> DefaultsCommitGate {
+    DefaultsCommitGate {
+        held: std.sync.Shared.new_mutex<bool>(start_held),
+        released: std.sync.Channel.new<bool>(8u64),
+    }
+}
+
+pub fn DefaultsCommitGate.is_held(g: DefaultsCommitGate) -> bool {
+    g.held.with_mutex { h => h }
+}
+
+pub fn DefaultsCommitGate.release_barrier(g: DefaultsCommitGate) -> () {
+    g.held.with_mutex { mut h => h = false }
+    let _ = g.released.try_send(true)
+}
+
+pub fn DefaultsCommitGate.wait_until_open(g: DefaultsCommitGate) -> () {
+    loop {
+        if !g.is_held() {
+            break
+        }
+        let _ = (try g.released.recv()).ok()
+    }
+}
+
+pub fn DefaultsCommitGate.close(move g: DefaultsCommitGate) -> () {
+    std.sync.Shared.release_mutex(move g.held)
+    let _ = std.sync.Channel.into_vec(move g.released)
+}
+
+/// Queues a partial `rs_defaults` write behind `gate` using a real SQLite WAL connection.
+/// If `token` is cancelled before the barrier opens, the write never commits.
+pub fn SessionStore.set_defaults_fields_queued(
+    db_path: str,
+    thing_id: str,
+    patch: SessionDefaultsPatch,
+    gate: DefaultsCommitGate,
+    token: DefaultsCancelToken,
+    queued_ch: std.sync.Channel<bool>
+) -> SessionDefaults
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let _ = queued_ch.try_send(true)
+    gate.wait_until_open()
+    if token.is_gone() {
+        fail .InvalidInput { detail: "defaults write cancelled before commit" }
+    }
+    let s = SessionStore.open(db_path)?
+    defer SessionStore.close(move s)
+    s.set_defaults_fields(thing_id, patch)?
+}
+
 priv fn defaults_thing_in(s: SessionStore, workspace_id: str) -> Option<str>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
@@ -1621,12 +1701,72 @@ pub fn SessionStore.add_agent_subagent(
     if !(principal is .Worker { .. }) && !(principal is .Server) {
         fail .AccessDenied { detail: "Spawn methods are the session's agents only" }
     }
-    let st = s_prep(s, "INSERT INTO rs_agent_conversations(agent_thing_id, conversation_key, name, registered, archived) VALUES (?1, ?2, ?3, 1, 0) ON CONFLICT(agent_thing_id, conversation_key) DO UPDATE SET name = excluded.name, registered = 1;")?
+    let st = s_prep(s, "INSERT INTO rs_agent_conversations(agent_thing_id, conversation_key, name, registered, archived) VALUES (?1, ?2, ?3, 1, 0) ON CONFLICT(agent_thing_id, conversation_key) DO UPDATE SET name = excluded.name, registered = 1, row_version = row_version + 1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, agent_thing_id)?
     s_bt(st, 2, conv_key)?
     s_bt(st, 3, name)?
     let _ = s_step(st)?
+}
+
+/// Cached subagent name index keyed by the live SQLite registry version of `rs_agent_conversations`
+/// (`worker.test.ts` #6226: a name lookup on unchanged settings walks the registry once).
+pub struct SubagentNameIndex {
+    pub agent_thing_id: str
+    pub has_cached: bool
+    pub cached_count: i64
+    pub cached_version_sum: i64
+    pub by_name: Map<str, str>
+    pub walk_visits: u64
+}
+
+pub fn SubagentNameIndex.new(agent_thing_id: str) -> SubagentNameIndex {
+    SubagentNameIndex {
+        agent_thing_id: agent_thing_id.clone(),
+        has_cached: false,
+        cached_count: 0,
+        cached_version_sum: 0,
+        by_name: Map.new(),
+        walk_visits: 0u64,
+    }
+}
+
+pub fn SessionStore.lookup_subagent_by_name(
+    s: SessionStore,
+    mut index: SubagentNameIndex,
+    name: str
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let st_v = s_prep(s, "SELECT COUNT(*), COALESCE(SUM(row_version), 0) FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND registered = 1 AND archived = 0;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st_v)
+    s_bt(st_v, 1, index.agent_thing_id)?
+    let .Row = s_step(st_v)? else { return .None }
+    let cur_count = st_v.col_i64(0)
+    let cur_vsum = st_v.col_i64(1)
+    if !index.has_cached || index.cached_count != cur_count || index.cached_version_sum != cur_vsum {
+        let next_map: Map<str, str> = Map.new()
+        let st_r = s_prep(s, "SELECT conversation_key, name FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND registered = 1 AND archived = 0;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st_r)
+        s_bt(st_r, 1, index.agent_thing_id)?
+        loop {
+            match s_step(st_r)? {
+                .Row => {
+                    index.walk_visits += 1u64
+                    let ck = col_text_req(st_r, 0)?
+                    let nm = col_text_req(st_r, 1)?
+                    next_map.insert(nm, ck)
+                }
+                .Done => break
+            }
+        }
+        index.by_name = next_map
+        index.has_cached = true
+        index.cached_count = cur_count
+        index.cached_version_sum = cur_vsum
+    }
+    index.by_name.lookup(name)
 }
 
 pub fn SessionStore.set_subagent_tools(
@@ -1678,7 +1818,8 @@ pub fn SessionStore.archive_agent_conversation(
     fails { ThreadError }
 {
     if conv_key == main_key {
-        fail .InvalidInput { detail: "mainNotArchived: main conversation cannot be archived" }
+        let msg = default_session_messages().lookup("mainNotArchived") ?? "main conversation cannot be archived"
+        fail .InvalidInput { detail: "mainNotArchived: $msg" }
     }
     let st = s_prep(s, "UPDATE rs_agent_conversations SET archived = ?1, row_version = row_version + 1 WHERE agent_thing_id = ?2 AND conversation_key = ?3;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
@@ -2782,7 +2923,8 @@ pub fn SessionStore.compact_by_hand_with<C>(
     s_bt(st_chk, 1, session_id)?
     s_bt(st_chk, 2, conv_key)?
     if s_step(st_chk)? is .Row {
-        fail .InvalidInput { detail: "compactionRunning: sessions: a compaction is already running" }
+        let msg = default_session_messages().lookup("compactionRunning") ?? "a compaction is already running"
+        fail .InvalidInput { detail: "compactionRunning: $msg" }
     }
 
     let st_e = s_prep(s, "SELECT kind, text_content FROM rs_entries WHERE session_id = ?1 AND conversation_key = ?2 ORDER BY id DESC;")?
@@ -2811,7 +2953,8 @@ pub fn SessionStore.compact_by_hand_with<C>(
         }
     }
     if !has_cut {
-        fail .InvalidInput { detail: "nothingToCompact: sessions: nothing to compact" }
+        let msg = default_session_messages().lookup("nothingToCompact") ?? "nothing to compact"
+        fail .InvalidInput { detail: "nothingToCompact: $msg" }
     }
 
     let task_id = s.start_compaction_task(session_id, conv_key, "manual", false, instructions)?
@@ -2823,7 +2966,8 @@ pub fn SessionStore.compact_by_hand_with<C>(
             s_bt(st_fail, 1, err_msg)?
             s_bi(st_fail, 2, task_id)?
             let _ = s_step(st_fail)?
-            fail .InvalidInput { detail: "compactionFailed: $err_msg" }
+            let msg = default_session_messages().format_one("compactionFailed", err_msg) ?? "Compact context: $err_msg"
+            fail .InvalidInput { detail: "compactionFailed: $msg" }
         }
     }
     let eid = append_conv_entry(s, session_id, conv_key, COMPACTION_ENTRY_KIND, "", "system", summary_text, "", .None, now_ms)?
@@ -4943,4 +5087,153 @@ pub fn SessionStore.explain_query_plan(s: SessionStore, sql: str) -> Vec<str>
         }
     }
     out
+}
+
+// ============================================================================
+// Start-Pass Coordinator (`start-pass.ts`: retry, wrapped storage, generation, no-runner)
+// ============================================================================
+
+/// Coordinates runner generations and wrap compositions over `SessionStore.run_start_pass_with`.
+pub struct StartPassCoordinator {
+    pub generation: std.sync.Shared<std.sync.Mutex<u64>>
+    pub last_swept_wrap_gen: u64
+    pub retry_attempts: u64
+}
+
+pub fn StartPassCoordinator.new() -> StartPassCoordinator {
+    StartPassCoordinator {
+        generation: std.sync.Shared.new_mutex<u64>(0u64),
+        last_swept_wrap_gen: 0u64,
+        retry_attempts: 0u64,
+    }
+}
+
+pub fn StartPassCoordinator.advance_generation(c: StartPassCoordinator) -> u64 {
+    c.generation.with_mutex { mut g =>
+        g += 1u64
+        g
+    }
+}
+
+pub fn StartPassCoordinator.current_generation(c: StartPassCoordinator) -> u64 {
+    c.generation.with_mutex { g => g }
+}
+
+pub fn StartPassCoordinator.close(move c: StartPassCoordinator) -> () {
+    std.sync.Shared.release_mutex(move c.generation)
+}
+
+/// Runs a start pass only when a runner is contributed (`.Some(stored)`).
+/// While `.None`, starts nothing and returns an empty `StartPassResult` (`start-pass.test.ts` #5706).
+pub fn SessionStore.run_start_pass_if_runner_with<C>(
+    s: SessionStore,
+    runner_stored: Option<Result<Vec<str>, str>>,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    remove_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    max_concurrent: u64 = START_PASS_MAX_CONCURRENT
+) -> StartPassResult
+    needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks }
+    fails { ThreadError }
+{
+    let .Some(stored) = runner_stored else {
+        return StartPassResult { removed: [], failed_removes: [], reports: [], started: [], failed_starts: [] }
+    }
+    s.run_start_pass_with(stored, ctx, remove_fn, start_fn, max_concurrent)?
+}
+
+/// Retries a failing start pass (e.g., runner temporarily unavailable) up to `max_attempts`
+/// with no change of runner (`start-pass.test.ts` #5700).
+pub fn SessionStore.run_start_pass_with_retry<C>(
+    s: SessionStore,
+    mut coord: StartPassCoordinator,
+    max_attempts: u64,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    list_fn: fn(std.sync.Shared<std.sync.Mutex<C>>) -> Result<Vec<str>, str>,
+    remove_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool
+) -> StartPassResult
+    needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks }
+    fails { ThreadError }
+{
+    let limit = if max_attempts == 0u64 { 1u64 } else { max_attempts }
+    let attempt: u64 = 0u64
+    let last_err = ""
+    while attempt < limit {
+        attempt += 1u64
+        coord.retry_attempts += 1u64
+        match list_fn(ctx) {
+            .Ok(stored) => {
+                return s.run_start_pass_with(.Ok(stored), ctx, remove_fn, start_fn)?
+            }
+            .Err(err_msg) => {
+                last_err = err_msg
+            }
+        }
+    }
+    s.run_start_pass_with(.Err(last_err), ctx, remove_fn, start_fn)?
+}
+
+/// Combines local runner stored sessions and a wrap's elsewhere-stored sessions, sweeps gone
+/// entries from both stores, then starts eligible sessions (`start-pass.test.ts` #5702, #5703).
+pub fn SessionStore.run_wrapped_start_pass_with<C>(
+    s: SessionStore,
+    mut coord: StartPassCoordinator,
+    wrap_gen: u64,
+    local_stored: Vec<str>,
+    elsewhere_stored: Vec<str>,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    remove_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool
+) -> StartPassResult
+    needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks }
+    fails { ThreadError }
+{
+    let combined: Vec<str> = []
+    for i in 0..local_stored.len() {
+        combined.push(local_stored[i].clone())
+    }
+    for i in 0..elsewhere_stored.len() {
+        let eid = elsewhere_stored[i]
+        let seen = false
+        for j in 0..combined.len() {
+            if combined[j] == eid {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            combined.push(eid.clone())
+        }
+    }
+    let res = s.run_start_pass_with(.Ok(combined), ctx, remove_fn, start_fn)?
+    coord.last_swept_wrap_gen = wrap_gen
+    res
+}
+
+/// Runs a start pass bound to `expected_gen`; if the coordinator has already advanced past
+/// `expected_gen` when `list_fn` finally answers, abandons the stale pass without sweeping
+/// or starting anything (`start-pass.test.ts` #5705).
+pub fn SessionStore.run_start_pass_for_generation<C>(
+    db_path: str,
+    coord: StartPassCoordinator,
+    expected_gen: u64,
+    ctx: std.sync.Shared<std.sync.Mutex<C>>,
+    list_fn: fn(std.sync.Shared<std.sync.Mutex<C>>) -> Result<Vec<str>, str>,
+    remove_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool,
+    start_fn: fn(str, std.sync.Shared<std.sync.Mutex<C>>) -> bool
+) -> Option<StartPassResult>
+    needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks }
+    fails { ThreadError }
+{
+    let listed = list_fn(ctx)
+    if coord.current_generation() != expected_gen {
+        return .None
+    }
+    let s = SessionStore.open(db_path)?
+    defer SessionStore.close(move s)
+    if coord.current_generation() != expected_gen {
+        return .None
+    }
+    .Some(s.run_start_pass_with(listed, ctx, remove_fn, start_fn)?)
 }

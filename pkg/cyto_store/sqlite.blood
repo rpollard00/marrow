@@ -98,15 +98,25 @@ pub fn SqliteSchema.default() -> SqliteSchema {
     }
 }
 
+@derive(Copy, Eq)
+priv struct CloseGateState {
+    closed: bool
+    admitted_reads: u64
+    drain_sent: bool
+}
+
 priv linear struct SqliteInner {
     db: marrow.cyto_sqlite.Db
     schema: SqliteSchema
     memo_key: std.crypto.SipKey
+    stmt_cache: StmtCache
+    trace: Option<Vec<RecordedStmt>>
 }
 
 /// SQLite WAL durable store with monotonic fencing and prefixable 13-table schema.
 pub linear struct SqliteDurableStore {
     priv inner: std.sync.Mutex<SqliteInner>
+    priv close_gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>
 }
 
 priv fn exec_sql(db: marrow.cyto_sqlite.Db, sql: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
@@ -377,15 +387,224 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
             fail e
         }
     }
-    let inner = SqliteInner { db: move db, schema, memo_key }
-    SqliteDurableStore { inner: std.sync.Mutex.new(move inner) }
+    let inner = SqliteInner {
+        db: move db
+        schema
+        memo_key
+        stmt_cache: StmtCache.new()
+        trace: .None
+    }
+    let gate = std.sync.Shared.new_mutex(CloseGateState {
+        closed: false
+        admitted_reads: 0u64
+        drain_sent: false
+    })
+    SqliteDurableStore {
+        inner: std.sync.Mutex.new(move inner)
+        close_gate: move gate
+    }
 }
 
 pub fn SqliteDurableStore.close(move store: SqliteDurableStore) -> () needs { marrow.cyto_sqlite.SqlSys } {
-    let SqliteDurableStore { inner } = move store
+    let SqliteDurableStore { inner, close_gate } = move store
+    std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _ } = move st
+    StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
+}
+
+/// Returns a cloned shared handle to the close gate for concurrent close coordination.
+pub fn SqliteDurableStore.close_gate_handle(store: SqliteDurableStore) -> std.sync.Shared<std.sync.Mutex<CloseGateState>> {
+    store.close_gate.share()
+}
+
+/// Marks a shared close gate closed and blocks until all admitted reads drain.
+pub fn request_close_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
+    let need_wait = std.sync.Shared.with_mutex(gate) { mut g =>
+        g.closed = true
+        if g.admitted_reads > 0u64 {
+            true
+        } else {
+            g.drain_sent = true
+            false
+        }
+    }
+    if need_wait {
+        loop {
+            let done = std.sync.Shared.with_mutex(gate) { mut g => g.admitted_reads == 0u64 }
+            if done { break }
+            std.tasks.fiber_sleep(1_000_000u64)
+        }
+    }
+}
+
+/// Checks whether `store` has been marked closed by `request_close`.
+pub fn SqliteDurableStore.is_closed(store: SqliteDurableStore) -> bool {
+    std.sync.Shared.with_mutex(store.close_gate) { mut g => g.closed }
+}
+
+priv fn assert_store_open(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () fails { StoreError } {
+    let closed = std.sync.Shared.with_mutex(gate) { mut g => g.closed }
+    if closed {
+        fail .Io { msg: "SqliteStorage is closed" }
+    }
+}
+
+/// Admits a multi-query read so a concurrent `request_close` waits until it finishes.
+pub fn SqliteDurableStore.begin_admitted_read(store: SqliteDurableStore) -> () fails { StoreError } {
+    let ok = std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+        if g.closed {
+            false
+        } else {
+            g.admitted_reads += 1u64
+            true
+        }
+    }
+    if !ok {
+        fail .Io { msg: "SqliteStorage is closed" }
+    }
+}
+
+/// Marks one admitted multi-query read finished; signals `drain_sent` when drained.
+pub fn SqliteDurableStore.end_admitted_read(store: SqliteDurableStore) -> () {
+    std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+        if g.admitted_reads > 0u64 {
+            g.admitted_reads -= 1u64
+        }
+        if g.closed && g.admitted_reads == 0u64 {
+            g.drain_sent = true
+        }
+    }
+}
+
+/// Marks storage closed and blocks until all admitted multi-query reads have finished.
+pub fn SqliteDurableStore.request_close(store: SqliteDurableStore) -> () {
+    request_close_on_gate(store.close_gate)
+}
+
+/// Enables recording of SQL statements executed by `commit_batches`.
+pub fn SqliteDurableStore.enable_stmt_trace(store: SqliteDurableStore) -> () {
+    std.sync.Mutex.with(store.inner) { mut st =>
+        st.trace = .Some([])
+    }
+}
+
+/// Returns and clears the recorded SQL statements executed since `enable_stmt_trace`.
+pub fn SqliteDurableStore.take_stmt_trace(store: SqliteDurableStore) -> Vec<RecordedStmt> {
+    std.sync.Mutex.with(store.inner) { mut st =>
+        match st.trace.clone() {
+            .Some(log) => {
+                st.trace = .Some([])
+                log
+            }
+            .None => []
+        }
+    }
+}
+
+/// Returns any SQL strings that were prepared more than once on this connection.
+pub fn SqliteDurableStore.repeated_prepares(store: SqliteDurableStore) -> Vec<str> {
+    std.sync.Mutex.with(store.inner) { mut st =>
+        st.stmt_cache.repeated_prepares()
+    }
+}
+
+/// Runs a multi-batch checked commit matching upstream `Storage.commit(batches)`.
+pub fn SqliteDurableStore.commit_batches(
+    store: SqliteDurableStore,
+    batches: Vec<Vec<BatchWriteOp>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    assert_store_open(store.close_gate)?
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        sql_commit_batches_inner(db, s, mut st.stmt_cache, mut st.trace, batches, fence, owner_id, now_ms, ttl_ms)?
+    }
+}
+
+/// Materializes a document at `at_seq` (`None` = current) by replaying stored delta revisions.
+pub fn SqliteDurableStore.materialize_document(
+    store: SqliteDurableStore,
+    id: marrow.cyto_core.DocumentId,
+    at_seq: Option<marrow.cyto_core.CommitSeq>
+) -> Option<MaterializedDocument> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    assert_store_open(store.close_gate)?
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        materialize_document_inner(db, s, mut st.stmt_cache, id, at_seq)?
+    }
+}
+
+/// Runs `EXPLAIN QUERY PLAN` against `sql` with bound text parameters and returns detail strings.
+pub fn SqliteDurableStore.explain_query_plan(
+    store: SqliteDurableStore,
+    sql: str,
+    params: Vec<str>
+) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let eqp = prep_sql(db, "EXPLAIN QUERY PLAN $sql")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move eqp)
+        for i in 0u64..params.len() {
+            bind_text(eqp, (i + 1u64).to_i32(), params[i])?
+        }
+        let out: Vec<str> = []
+        while step_stmt(eqp)? == .Row {
+            out.push(col_text(eqp, 3)?)
+        }
+        out
+    }
+}
+
+/// Executes the two SQLite queries of an already-admitted conversation scan (entries + latest head).
+/// Callers must hold an admission from `begin_admitted_read()` and release it via `end_admitted_read()`.
+pub fn SqliteDurableStore.read_admitted_entries_with_head(
+    store: SqliteDurableStore,
+    conversation_id: marrow.cyto_core.ConversationId
+) -> (Vec<marrow.cyto_core.RecordId>, Option<marrow.cyto_core.RecordId>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let ids = std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 ORDER BY id ASC LIMIT 100;"
+        let raw_ids = st.stmt_cache.query_i64_col0_list(db, sql, conversation_id.raw.to_i64())?
+        let out: Vec<marrow.cyto_core.RecordId> = []
+        for i in 0u64..raw_ids.len() {
+            out.push(marrow.cyto_core.RecordId.new(raw_ids[i]))
+        }
+        out
+    }
+    let head: Option<marrow.cyto_core.RecordId> = std.sync.Mutex.with(store.inner) { mut st =>
+        let db = st.db
+        let s = st.schema.clone()
+        let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 AND head IS NOT NULL ORDER BY id DESC LIMIT 1;"
+        match st.stmt_cache.query_i64_col0_opt(db, sql, conversation_id.raw.to_i64())? {
+            .Some(v) => .Some(marrow.cyto_core.RecordId.new(v))
+            .None => .None
+        }
+    }
+    (ids, head)
+}
+
+/// Runs a multi-query read returning `(entry_count, latest_head_id)` while honoring `close_gate`.
+pub fn SqliteDurableStore.scan_entries_with_head(
+    store: SqliteDurableStore,
+    conversation_id: marrow.cyto_core.ConversationId
+) -> (Vec<marrow.cyto_core.RecordId>, Option<marrow.cyto_core.RecordId>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    store.read_admitted_entries_with_head(conversation_id)?
 }
 
 /// First statement inside EVERY `BEGIN IMMEDIATE` write batch: verifies monotonic
@@ -1258,13 +1477,15 @@ priv fn open_sqlite_mutex(path: str, prefix: str, now_ms: i64) -> std.sync.Mutex
     fails { StoreError }
 {
     let store = SqliteDurableStore.open(path, prefix, now_ms)?
-    let SqliteDurableStore { inner } = move store
+    let SqliteDurableStore { inner, close_gate } = move store
+    std.sync.Shared.release_mutex(move close_gate)
     inner
 }
 
 priv fn close_sqlite_mutex(move inner: std.sync.Mutex<SqliteInner>) -> () needs { marrow.cyto_sqlite.SqlSys } {
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _ } = move st
+    StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }
 

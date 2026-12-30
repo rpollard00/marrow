@@ -1,0 +1,1522 @@
+/// Batched SQLite commit engine, prepared statement cache (`StmtCache`), and
+/// statement execution tracer for `SqliteDurableStore`.
+///
+/// Matches upstream `packages/durable/src/storage/sqlite/{commit,statements}.ts`:
+/// - Small rows (text chars <= 8 KiB) inserted via `json_each(?)`, split at 512 KiB.
+/// - Large rows (text chars > 8 KiB) bound column-by-column in power-of-two `VALUES`
+///   chunks within 100 bound parameters so already-JSON payloads are not double-escaped.
+/// - Prepared statements cached once per SQL string per connection and reused via `reset`.
+/// - Pre-reads IDs, documents, latest versions, and created addresses up front via
+///   indexed `json_each(?)` queries, validates each batch in memory, and stops at the
+///   first refused batch while keeping earlier accepted batches.
+namespace marrow.cyto_store
+
+pub const MAX_ARRAY_CHARS: u64 = 512u64 * 1024u64
+pub const LARGE_ROW_CHARS: u64 = 8u64 * 1024u64
+pub const MAX_BOUND_PARAMS: u64 = 100u64
+
+@derive(Eq, Show)
+pub struct RecordedStmt {
+    pub sql: str
+    pub param_count: u64
+    pub param_lens: Vec<u64>
+    pub first_param: str
+}
+
+priv linear struct StmtEntry {
+    sql: str
+    stmt: marrow.cyto_sqlite.Stmt
+}
+
+pub linear struct StmtCache {
+    priv entries: Vec<StmtEntry>
+    priv prepare_counts: Map<str, u64>
+}
+
+pub fn StmtCache.new() -> StmtCache {
+    StmtCache {
+        entries: std.Vec.new_linear<StmtEntry>()
+        prepare_counts: Map.new()
+    }
+}
+
+pub fn StmtCache.close(move cache: StmtCache) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let StmtCache { entries, prepare_counts: _ } = move cache
+    std.Vec.drain_with(move entries) { move entry =>
+        let StmtEntry { sql: _, stmt } = move entry
+        marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    }
+}
+
+pub fn StmtCache.repeated_prepares(cache: StmtCache) -> Vec<str> {
+    let out: Vec<str> = []
+    cache.prepare_counts.for_each { sql, count =>
+        if count > 1u64 {
+            out.push(sql.clone())
+        }
+    }
+    out
+}
+
+priv fn stmt_cache_index(cache: StmtCache, sql: str) -> Option<u64> {
+    let view = cache.entries.view_linear()
+    for i in 0u64..view.len() {
+        if view[i].sql == sql {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ensures `sql` is prepared once in `cache` (resetting on reuse) and returns its slot index.
+pub fn StmtCache.ensure(
+    mut cache: StmtCache,
+    db: marrow.cyto_sqlite.Db,
+    sql: str
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if stmt_cache_index(cache, sql) is .Some(idx) {
+        let st = cache.entries.view_linear()[idx].stmt
+        match try st.reset() {
+            .Ok(()) => ()
+            .Err(e) => fail map_sql_err(e)
+        }
+        return idx
+    }
+    let st = prep_sql(db, sql)?
+    let prev = cache.prepare_counts.lookup(sql) ?? 0u64
+    cache.prepare_counts.insert(sql.clone(), prev + 1u64)
+    let idx = cache.entries.len_linear()
+    cache.entries.push_linear(StmtEntry { sql: sql.clone(), stmt: move st })
+    idx
+}
+
+/// Executes a single-i64-param query returning all column-0 `u64` values, caching the statement.
+pub fn StmtCache.query_i64_col0_list(
+    mut cache: StmtCache,
+    db: marrow.cyto_sqlite.Db,
+    sql: str,
+    arg: i64
+) -> Vec<u64> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let idx = cache.ensure(db, sql)?
+    let st = cache.entries.view_linear()[idx].stmt
+    let out: Vec<u64> = []
+    let res = try {
+        bind_i64(st, 1, arg)?
+        while step_stmt(st)? == .Row {
+            out.push(st.col_i64(0).to_u64())
+        }
+    }
+    cache.reset_at(idx)
+    match res {
+        .Ok(()) => out
+        .Err(e) => fail e
+    }
+}
+
+/// Executes a single-i64-param query returning the optional column-0 `u64` value, caching the statement.
+pub fn StmtCache.query_i64_col0_opt(
+    mut cache: StmtCache,
+    db: marrow.cyto_sqlite.Db,
+    sql: str,
+    arg: i64
+) -> Option<u64> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let idx = cache.ensure(db, sql)?
+    let st = cache.entries.view_linear()[idx].stmt
+    let found: Option<u64> = .None
+    let res = try {
+        bind_i64(st, 1, arg)?
+        if step_stmt(st)? == .Row {
+            found = .Some(st.col_i64(0).to_u64())
+        }
+    }
+    cache.reset_at(idx)
+    match res {
+        .Ok(()) => found
+        .Err(e) => fail e
+    }
+}
+
+/// Always resets cached statement `idx` cleanly after stepping so locks/cursors never linger.
+pub fn StmtCache.reset_at(cache: StmtCache, idx: u64) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let st = cache.entries.view_linear()[idx].stmt
+    let _ = (try st.reset()).ok()
+}
+
+priv fn record_stmt_entry(
+    mut trace: Option<Vec<RecordedStmt>>,
+    sql: str,
+    params: Vec<SqlCell>
+) -> () {
+    let next: Option<Vec<RecordedStmt>> = match trace {
+        .Some(existing) => {
+            let log = existing.clone()
+            let lens: Vec<u64> = []
+            let first: str = ""
+            for i in 0u64..params.len() {
+                match params[i].clone() {
+                    .Null => lens.push(0u64)
+                    .Int { .. } => lens.push(0u64)
+                    .Text { v } => {
+                        lens.push(v.len())
+                        if i == 0u64 { first = v }
+                    }
+                }
+            }
+            log.push(RecordedStmt {
+                sql: sql.clone()
+                param_count: params.len()
+                param_lens: lens
+                first_param: first
+            })
+            .Some(move log)
+        }
+        .None => .None
+    }
+    trace = move next
+}
+
+priv fn record_stmt_text_one(mut trace: Option<Vec<RecordedStmt>>, sql: str, p0: str) -> () {
+    let next: Option<Vec<RecordedStmt>> = match trace {
+        .Some(existing) => {
+            let log = existing.clone()
+            log.push(RecordedStmt {
+                sql: sql.clone()
+                param_count: 1u64
+                param_lens: [p0.len()]
+                first_param: p0.clone()
+            })
+            .Some(move log)
+        }
+        .None => .None
+    }
+    trace = move next
+}
+
+priv fn record_stmt_no_param(mut trace: Option<Vec<RecordedStmt>>, sql: str) -> () {
+    let next: Option<Vec<RecordedStmt>> = match trace {
+        .Some(existing) => {
+            let log = existing.clone()
+            log.push(RecordedStmt {
+                sql: sql.clone()
+                param_count: 0u64
+                param_lens: []
+                first_param: ""
+            })
+            .Some(move log)
+        }
+        .None => .None
+    }
+    trace = move next
+}
+
+priv fn record_stmt_two_i64(mut trace: Option<Vec<RecordedStmt>>, sql: str) -> () {
+    let next: Option<Vec<RecordedStmt>> = match trace {
+        .Some(existing) => {
+            let log = existing.clone()
+            log.push(RecordedStmt {
+                sql: sql.clone()
+                param_count: 2u64
+                param_lens: [0u64, 0u64]
+                first_param: ""
+            })
+            .Some(move log)
+        }
+        .None => .None
+    }
+    trace = move next
+}
+
+@derive(Eq, Show)
+pub enum SqlCell {
+    Null
+    Int { v: i64 }
+    Text { v: str }
+}
+
+priv fn push_cell_json(mut buf: std.bytes.Bytes, cell: SqlCell) -> () {
+    match cell {
+        .Null => buf.push_str("null")
+        .Int { v } => buf.push_i64(v)
+        .Text { v } => {
+            buf.push_byte(34u8)
+            for i in 0u64..v.len() {
+                let b = v.byte(i)
+                if b == 34u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(34u8)
+                } else if b == 92u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(92u8)
+                } else if b == 8u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(98u8)
+                } else if b == 12u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(102u8)
+                } else if b == 10u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(110u8)
+                } else if b == 13u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(114u8)
+                } else if b == 9u8 {
+                    buf.push_byte(92u8)
+                    buf.push_byte(116u8)
+                } else if b < 32u8 {
+                    buf.push_str("\\u00")
+                    let hi = (b >> 4u8) & 0x0Fu8
+                    let lo = b & 0x0Fu8
+                    buf.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+                    buf.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+                } else {
+                    buf.push_byte(b)
+                }
+            }
+            buf.push_byte(34u8)
+        }
+    }
+}
+
+priv fn encode_row_json(row: Vec<SqlCell>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91u8)
+    for i in 0u64..row.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        push_cell_json(mut buf, row[i].clone())
+    }
+    buf.push_byte(93u8)
+    (try buf.to_str()).ok() ?? "[]"
+}
+
+priv fn row_text_len(row: Vec<SqlCell>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..row.len() {
+        if row[i] is .Text { v } {
+            total += v.len()
+        }
+    }
+    total
+}
+
+priv fn json_arrays(parts: Vec<str>) -> Vec<str> {
+    let arrays: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let has_item = false
+    let cur_len: u64 = 2u64
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let extra = if has_item { 1u64 + part.len() } else { part.len() }
+        if has_item && cur_len + extra > MAX_ARRAY_CHARS {
+            buf.push_byte(93u8)
+            arrays.push((try buf.to_str()).ok() ?? "[]")
+            buf.clear()
+            has_item = false
+            cur_len = 2u64
+        }
+        if !has_item {
+            buf.push_byte(91u8)
+            has_item = true
+            cur_len = 2u64
+        } else {
+            buf.push_byte(44u8)
+            cur_len += 1u64
+        }
+        buf.push_str(part)
+        cur_len += part.len()
+    }
+    if has_item {
+        buf.push_byte(93u8)
+        arrays.push((try buf.to_str()).ok() ?? "[]")
+    }
+    arrays
+}
+
+priv fn bind_cell(st: view marrow.cyto_sqlite.Stmt, idx: i32, cell: SqlCell) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    match cell {
+        .Null => bind_null(st, idx)?
+        .Int { v } => bind_i64(st, idx, v)?
+        .Text { v } => bind_text(st, idx, v)?
+    }
+}
+
+priv fn join_str_vec(xs: Vec<str>, sep: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0u64 { buf.push_str(sep) }
+        buf.push_str(xs[i])
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn build_json_insert_sql(table: str, cols: Vec<str>, conflict: str) -> str {
+    let extracts: Vec<str> = []
+    for i in 0u64..cols.len() {
+        extracts.push("json_extract(item.value, '$$[$i]')")
+    }
+    let names = join_str_vec(cols, ", ")
+    let sels = join_str_vec(extracts, ", ")
+    if conflict.is_empty() {
+        "INSERT INTO $table ($names) SELECT $sels FROM json_each(?1) AS item WHERE true;"
+    } else {
+        "INSERT INTO $table ($names) SELECT $sels FROM json_each(?1) AS item WHERE true $conflict;"
+    }
+}
+
+priv fn build_bound_insert_sql(table: str, cols: Vec<str>, num_rows: u64, conflict: str) -> str {
+    let qs: Vec<str> = []
+    for _ in 0u64..cols.len() { qs.push("?") }
+    let tuple = "(${join_str_vec(qs, ", ")})"
+    let tuples: Vec<str> = []
+    for _ in 0u64..num_rows { tuples.push(tuple.clone()) }
+    let names = join_str_vec(cols, ", ")
+    if conflict.is_empty() {
+        "INSERT INTO $table ($names) VALUES ${join_str_vec(tuples, ", ")};"
+    } else {
+        "INSERT INTO $table ($names) VALUES ${join_str_vec(tuples, ", ")} $conflict;"
+    }
+}
+
+/// Inserts rows into `table` using `json_each(?)` for small rows (<= 8 KiB text,
+/// chunked at 512 KiB) and power-of-two multi-row bound `VALUES` chunks (<= 100
+/// parameters) for large rows.
+pub fn batch_insert_rows(
+    db: marrow.cyto_sqlite.Db,
+    mut cache: StmtCache,
+    mut trace: Option<Vec<RecordedStmt>>,
+    table: str,
+    cols: Vec<str>,
+    rows: Vec<Vec<SqlCell>>,
+    conflict: str
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if rows.is_empty() { return }
+    let small: Vec<str> = []
+    let large: Vec<Vec<SqlCell>> = []
+    for i in 0u64..rows.len() {
+        let r = rows[i].clone()
+        if row_text_len(r) > LARGE_ROW_CHARS {
+            large.push(move r)
+        } else {
+            small.push(encode_row_json(r))
+        }
+    }
+    if !small.is_empty() {
+        let sql = build_json_insert_sql(table, cols, conflict)
+        let chunks = json_arrays(small)
+        for ci in 0u64..chunks.len() {
+            let chunk = chunks[ci]
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            bind_text(st, 1, chunk)?
+            record_stmt_text_one(mut trace, sql, chunk)
+            let res = try step_stmt(st)
+            cache.reset_at(idx)
+            match res {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+    if !large.is_empty() {
+        let width = cols.len()
+        let size: u64 = 1u64
+        while size * 2u64 * width <= MAX_BOUND_PARAMS {
+            size *= 2u64
+        }
+        let start: u64 = 0u64
+        while start < large.len() {
+            let rem = large.len() - start
+            while size > rem {
+                size /= 2u64
+            }
+            let sql = build_bound_insert_sql(table, cols, size, conflict)
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            let flat: Vec<SqlCell> = []
+            let p_idx: i32 = 1
+            for ri in 0u64..size {
+                let r = large[start + ri].clone()
+                for ci in 0u64..r.len() {
+                    let c = r[ci].clone()
+                    bind_cell(st, p_idx, c)?
+                    flat.push(move c)
+                    p_idx += 1
+                }
+            }
+            record_stmt_entry(mut trace, sql, flat)
+            let res = try step_stmt(st)
+            cache.reset_at(idx)
+            match res {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+            start += size
+        }
+    }
+}
+
+priv fn batch_run_for_each_i64(
+    db: marrow.cyto_sqlite.Db,
+    mut cache: StmtCache,
+    mut trace: Option<Vec<RecordedStmt>>,
+    sql: str,
+    ids: Vec<i64>
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if ids.is_empty() { return }
+    let parts: Vec<str> = []
+    for i in 0u64..ids.len() {
+        let s = ""
+        std.text.push_i64(mut s, ids[i])
+        parts.push(move s)
+    }
+    let chunks = json_arrays(parts)
+    for ci in 0u64..chunks.len() {
+        let chunk = chunks[ci]
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        bind_text(st, 1, chunk)?
+        record_stmt_text_one(mut trace, sql, chunk)
+        let res = try step_stmt(st)
+        cache.reset_at(idx)
+        match res {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn encode_i64_parts(ids: Vec<i64>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for i in 0u64..ids.len() {
+        let s = ""
+        std.text.push_i64(mut s, ids[i])
+        parts.push(move s)
+    }
+    parts
+}
+
+@derive(Eq, Show)
+pub struct DocAddress {
+    pub kind: str
+    pub scope_kind: str
+    pub owner_id: u64
+    pub family: bool
+    pub key_value: str
+}
+
+priv fn doc_address_of(doc: marrow.cyto_core.DocumentRecord) -> DocAddress {
+    DocAddress {
+        kind: doc.kind.clone()
+        scope_kind: doc.scope.kind_str()
+        owner_id: doc.scope.owner_id_u64()
+        family: doc.family
+        key_value: doc.key.clone()
+    }
+}
+
+priv fn doc_address_key(a: DocAddress) -> str {
+    let fam: str = if a.family { "1" } else { "0" }
+    "${a.kind}\u{0}${a.scope_kind}\u{0}${a.owner_id}\u{0}$fam\u{0}${a.key_value}"
+}
+
+priv fn doc_address_json(a: DocAddress) -> str {
+    let fam: i64 = if a.family { 1 } else { 0 }
+    encode_row_json([
+        .Text { v: a.kind.clone() },
+        .Text { v: a.scope_kind.clone() },
+        .Int { v: a.owner_id.to_i64() },
+        .Int { v: fam },
+        .Text { v: a.key_value.clone() },
+    ])
+}
+
+@derive(Eq, Show)
+pub enum BatchWriteOp {
+    Conversation { conv: marrow.cyto_core.ConversationRecord }
+    Entry {
+        id: marrow.cyto_core.RecordId
+        conversation_id: marrow.cyto_core.ConversationId
+        head: Option<i64>
+        kind: str
+        payload_json: str
+    }
+    Task { task: marrow.cyto_core.TaskRecord }
+    Submission { sub: marrow.cyto_core.SubmissionRecord }
+    DocumentCreate {
+        doc: marrow.cyto_core.DocumentRecord
+        is_delta: bool
+        content_json: str
+        history_latest: bool
+    }
+    DocumentCopy {
+        doc: marrow.cyto_core.DocumentRecord
+        source_id: marrow.cyto_core.DocumentId
+        source_at: Option<marrow.cyto_core.CommitSeq>
+        history_latest: bool
+    }
+    DocumentChange {
+        id: marrow.cyto_core.DocumentId
+        is_delta: bool
+        version: u32
+        content_json: str
+        history_latest: bool
+    }
+    DocumentRetire {
+        id: marrow.cyto_core.DocumentId
+        history_latest: bool
+    }
+}
+
+@derive(Eq, Show)
+pub enum MultiBatchResult {
+    Stored { stored: u64, seqs: Vec<marrow.cyto_core.CommitSeq> }
+    Refused { stored: u64, seqs: Vec<marrow.cyto_core.CommitSeq>, error_msg: str }
+}
+
+priv fn claim_of_op(op: BatchWriteOp) -> Option<(u64, str)> {
+    match op {
+        .Conversation { conv } => .Some((conv.id.raw, "conversation"))
+        .Entry { id, .. } => .Some((id.raw, "entry"))
+        .Task { task } => .Some((task.id.raw, "task"))
+        .Submission { sub } => .Some((sub.id.raw, "submission"))
+        .DocumentCreate { doc, .. } => .Some((doc.id.raw, "document"))
+        .DocumentCopy { doc, .. } => .Some((doc.id.raw, "document"))
+        .DocumentChange { .. } => .None
+        .DocumentRetire { .. } => .None
+    }
+}
+
+priv struct DocAction {
+    create: Option<marrow.cyto_core.DocumentRecord>
+    copy_source: Option<(marrow.cyto_core.DocumentId, Option<marrow.cyto_core.CommitSeq>)>
+    content: Option<(bool, u32, str)>
+    retire: bool
+    history_latest: bool
+}
+
+priv fn prepare_doc_actions(writes: Vec<BatchWriteOp>) -> Map<u64, DocAction> fails { StoreError } {
+    let actions: Map<u64, DocAction> = Map.new()
+    for i in 0u64..writes.len() {
+        match writes[i].clone() {
+            .DocumentCreate { doc, is_delta, content_json, history_latest } => {
+                let did = doc.id.raw
+                let cur = actions.lookup(did) ?? DocAction {
+                    create: .None, copy_source: .None, content: .None, retire: false, history_latest: false
+                }
+                if cur.create is .Some(_) || cur.content is .Some(_) || cur.copy_source is .Some(_) {
+                    fail .InvalidRequest { msg: "Document $did has more than one content command" }
+                }
+                actions.insert(did, DocAction {
+                    create: .Some(doc.clone())
+                    copy_source: .None
+                    content: .Some((is_delta, doc.version, content_json))
+                    retire: cur.retire
+                    history_latest: cur.history_latest || history_latest
+                })
+            }
+            .DocumentCopy { doc, source_id, source_at, history_latest } => {
+                let did = doc.id.raw
+                let cur = actions.lookup(did) ?? DocAction {
+                    create: .None, copy_source: .None, content: .None, retire: false, history_latest: false
+                }
+                if cur.create is .Some(_) || cur.content is .Some(_) || cur.copy_source is .Some(_) {
+                    fail .InvalidRequest { msg: "Document $did has more than one content command" }
+                }
+                actions.insert(did, DocAction {
+                    create: .Some(doc)
+                    copy_source: .Some((source_id, source_at))
+                    content: .None
+                    retire: cur.retire
+                    history_latest: cur.history_latest || history_latest
+                })
+            }
+            .DocumentChange { id, is_delta, version, content_json, history_latest } => {
+                let did = id.raw
+                let cur = actions.lookup(did) ?? DocAction {
+                    create: .None, copy_source: .None, content: .None, retire: false, history_latest: false
+                }
+                if cur.content is .Some(_) || cur.copy_source is .Some(_) {
+                    fail .InvalidRequest { msg: "Document $did has more than one content command" }
+                }
+                actions.insert(did, DocAction {
+                    create: cur.create
+                    copy_source: .None
+                    content: .Some((is_delta, version, content_json))
+                    retire: cur.retire
+                    history_latest: cur.history_latest || history_latest
+                })
+            }
+            .DocumentRetire { id, history_latest } => {
+                let did = id.raw
+                let cur = actions.lookup(did) ?? DocAction {
+                    create: .None, copy_source: .None, content: .None, retire: false, history_latest: false
+                }
+                if cur.retire {
+                    fail .InvalidRequest { msg: "Document $did is retired more than once" }
+                }
+                actions.insert(did, DocAction {
+                    create: cur.create
+                    copy_source: cur.copy_source
+                    content: cur.content
+                    retire: true
+                    history_latest: cur.history_latest || history_latest
+                })
+            }
+            _ => ()
+        }
+    }
+    actions
+}
+
+pub struct CommitCheckState {
+    pub record_ids: Map<u64, str>
+    pub documents: Map<u64, marrow.cyto_core.DocumentRecord>
+    pub versions: Map<u64, u32>
+    pub current: Map<str, Option<u64>>
+}
+
+pub fn CommitCheckState.empty() -> CommitCheckState {
+    CommitCheckState {
+        record_ids: Map.new()
+        documents: Map.new()
+        versions: Map.new()
+        current: Map.new()
+    }
+}
+
+priv fn push_unique_i64(mut xs: Vec<i64>, v: i64) -> () {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) -> () {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn check_batch_in_memory(
+    state: CommitCheckState,
+    writes: Vec<BatchWriteOp>,
+    actions: Map<u64, DocAction>
+) -> () fails { StoreError } {
+    // 1. Check claimed IDs.
+    let claimed: Map<u64, str> = Map.new()
+    for i in 0u64..writes.len() {
+        if claim_of_op(writes[i].clone()) is .Some((id, table)) {
+            let existing = state.record_ids.lookup(id)
+            let earlier = claimed.lookup(id)
+            if table == "conversation" || table == "entry" || table == "document" {
+                if existing is .Some(t) {
+                    fail .InvalidRequest { msg: "ID $id already belongs to $t" }
+                }
+                if earlier is .Some(_) {
+                    fail .InvalidRequest { msg: "ID $id is written more than once" }
+                }
+            } else {
+                if existing is .Some(t) && t != table {
+                    fail .InvalidRequest { msg: "ID $id already belongs to $t" }
+                }
+                if earlier is .Some(t) && t != table {
+                    fail .InvalidRequest { msg: "ID $id is written as two record types" }
+                }
+            }
+            claimed.insert(id, table)
+        }
+    }
+
+    // 2. Check document actions and address live incarnation counts.
+    let live_counts: Map<str, i64> = Map.new()
+    actions.for_each { did, action =>
+        if action.copy_source is .Some((src_id, _)) {
+            if actions.contains(src_id.raw) {
+                fail .InvalidRequest { msg: "Document copy $did source is changed in the copy batch" }
+            }
+        }
+        let existing = state.documents.lookup(did)
+        if action.create is .None && existing is .None {
+            fail .InvalidRequest { msg: "Unknown document: $did" }
+        }
+        if action.create is .Some(_) && existing is .Some(_) {
+            fail .InvalidRequest { msg: "Document $did already exists" }
+        }
+        if existing is .Some(ex) && ex.retired_at is .Some(_) {
+            fail .InvalidRequest { msg: "Document $did is retired" }
+        }
+        if action.content is .Some((is_delta, ver, _)) && is_delta {
+            let .Some(prev) = state.versions.lookup(did) else {
+                fail .InvalidRequest { msg: "Document $did delta has no base" }
+            }
+            if prev != ver {
+                fail .InvalidRequest { msg: "Document $did version transition requires a base" }
+            }
+        }
+        if action.create is .Some(_) || action.retire {
+            let doc_ref = match action.create.clone() {
+                .Some(c) => c
+                .None => existing.clone().unwrap_or(marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(did), kind: "", family: false, key: "",
+                    scope: .Session, version: 0u32, created_at: marrow.cyto_core.CommitSeq.zero(),
+                    retired_at: .None, value_json: "{}"
+                })
+            }
+            let key = doc_address_key(doc_address_of(doc_ref))
+            let live: i64 = match live_counts.lookup(key) {
+                .Some(n) => n
+                .None => match state.current.lookup(key) {
+                    .Some(.Some(_)) => 1
+                    _ => 0
+                }
+            }
+            if action.retire && existing is .Some(_) { live -= 1 }
+            if action.create is .Some(_) && !action.retire { live += 1 }
+            live_counts.insert(key, live)
+        }
+    }
+    live_counts.for_each { _, live =>
+        if live > 1 {
+            fail .InvalidRequest { msg: "Document address already has a current incarnation" }
+        }
+    }
+}
+
+pub fn apply_batch_to_check_state(
+    mut state: CommitCheckState,
+    writes: Vec<BatchWriteOp>,
+    actions: Map<u64, DocAction>,
+    seq: marrow.cyto_core.CommitSeq
+) -> () {
+    for i in 0u64..writes.len() {
+        if claim_of_op(writes[i].clone()) is .Some((id, table)) {
+            state.record_ids.insert(id, table)
+        }
+    }
+    actions.for_each { did, action =>
+        if action.create is .Some(c) {
+            let rec = marrow.cyto_core.DocumentRecord {
+                id: c.id
+                kind: c.kind.clone()
+                family: c.family
+                key: c.key.clone()
+                scope: c.scope
+                version: c.version
+                created_at: seq
+                retired_at: if action.retire { .Some(seq) } else { .None }
+                value_json: c.value_json.clone()
+            }
+            state.documents.insert(did, rec.clone())
+            if !action.retire {
+                state.current.insert(doc_address_key(doc_address_of(rec)), .Some(did))
+            }
+        } else if action.retire {
+            if state.documents.lookup(did) is .Some(ex) {
+                let rec = marrow.cyto_core.DocumentRecord {
+                    id: ex.id
+                    kind: ex.kind
+                    family: ex.family
+                    key: ex.key
+                    scope: ex.scope
+                    version: ex.version
+                    created_at: ex.created_at
+                    retired_at: .Some(seq)
+                    value_json: ex.value_json
+                }
+                let key = doc_address_key(doc_address_of(rec))
+                state.documents.insert(did, move rec)
+                if state.current.lookup(key) is .Some(.Some(cur_id)) && cur_id == did {
+                    state.current.insert(key, .None)
+                }
+            }
+        }
+        if action.content is .Some((_, ver, _)) {
+            state.versions.insert(did, ver)
+        }
+    }
+}
+
+priv struct PendingBatchWrites {
+    record_ids: Map<u64, str>
+    conversations: Vec<Vec<SqlCell>>
+    entries: Vec<Vec<SqlCell>>
+    tasks: Map<u64, Vec<SqlCell>>
+    submissions: Map<u64, Vec<SqlCell>>
+    documents: Map<u64, marrow.cyto_core.DocumentRecord>
+    cleared_docs: Vec<i64>
+    revisions: Vec<Vec<SqlCell>>
+}
+
+priv fn pending_new() -> PendingBatchWrites {
+    PendingBatchWrites {
+        record_ids: Map.new()
+        conversations: []
+        entries: []
+        tasks: Map.new()
+        submissions: Map.new()
+        documents: Map.new()
+        cleared_docs: []
+        revisions: []
+    }
+}
+
+priv fn pending_clear_doc(mut pending: PendingBatchWrites, did: u64) -> () {
+    push_unique_i64(mut pending.cleared_docs, did.to_i64())
+    let kept: Vec<Vec<SqlCell>> = []
+    for i in 0u64..pending.revisions.len() {
+        let r = pending.revisions[i].clone()
+        if r[0] is .Int { v } && v == did.to_i64() {
+            continue
+        }
+        kept.push(move r)
+    }
+    pending.revisions = kept
+}
+
+priv fn pending_add(
+    mut pending: PendingBatchWrites,
+    writes: Vec<BatchWriteOp>,
+    actions: Map<u64, DocAction>,
+    seq: marrow.cyto_core.CommitSeq,
+    state: CommitCheckState
+) -> () {
+    let seq_i64 = seq.raw.to_i64()
+    for i in 0u64..writes.len() {
+        let w = writes[i].clone()
+        if claim_of_op(w) is .Some((id, table)) {
+            pending.record_ids.insert(id, table)
+        }
+        match w {
+            .Conversation { conv } => {
+                let oc: SqlCell = match conv.owner_conversation_id {
+                    .Some(v) => .Int { v: v.raw.to_i64() }
+                    .None => .Null
+                }
+                let ot: SqlCell = match conv.owner_task_id {
+                    .Some(v) => .Int { v: v.raw.to_i64() }
+                    .None => .Null
+                }
+                pending.conversations.push([
+                    .Int { v: conv.id.raw.to_i64() },
+                    oc,
+                    ot,
+                    .Int { v: conv.run_epoch.raw.to_i64() },
+                    .Text { v: std.json.encode(conv) },
+                ])
+            }
+            .Entry { id, conversation_id, head, kind, payload_json } => {
+                let rec = marrow.cyto_core.EntryRecord {
+                    id
+                    conversation_id
+                    parent_id: .None
+                    is_head: head is .Some(_)
+                    commit_seq: seq
+                    kind
+                    payload_json
+                }
+                let h_cell: SqlCell = match head {
+                    .Some(v) => .Int { v }
+                    .None => .Null
+                }
+                pending.entries.push([
+                    .Int { v: id.raw.to_i64() },
+                    .Int { v: conversation_id.raw.to_i64() },
+                    h_cell,
+                    .Int { v: seq_i64 },
+                    .Text { v: std.json.encode(rec) },
+                ])
+            }
+            .Task { task } => {
+                let pt: SqlCell = match task.parent_task_id {
+                    .Some(v) => .Int { v: v.raw.to_i64() }
+                    .None => .Null
+                }
+                pending.tasks.insert(task.id.raw, [
+                    .Int { v: task.id.raw.to_i64() },
+                    .Int { v: task.conversation_id.raw.to_i64() },
+                    pt,
+                    .Text { v: task.kind.kind_name() },
+                    .Text { v: task.state.status_str() },
+                    .Int { v: if task.abort_requested { 1 } else { 0 } },
+                    .Int { v: if task.background { 1 } else { 0 } },
+                    .Text { v: std.json.encode(task) },
+                ])
+            }
+            .Submission { sub } => {
+                let rid: SqlCell = match sub.request_id.clone() {
+                    .Some(v) => .Text { v }
+                    .None => .Null
+                }
+                pending.submissions.insert(sub.id.raw, [
+                    .Int { v: sub.id.raw.to_i64() },
+                    .Int { v: sub.conversation_id.raw.to_i64() },
+                    rid,
+                    .Int { v: sub.run_epoch.raw.to_i64() },
+                    .Text { v: sub.status.status_str() },
+                    .Text { v: std.json.encode(sub) },
+                ])
+            }
+            _ => ()
+        }
+    }
+    actions.for_each { did, action =>
+        if action.create is .Some(_) || action.retire {
+            if state.documents.lookup(did) is .Some(rec) {
+                pending.documents.insert(did, rec)
+            }
+        }
+        if action.content is .Some((is_delta, ver, content_json)) {
+            if !is_delta && action.history_latest {
+                pending_clear_doc(mut pending, did)
+            }
+            let r_kind: str = if is_delta { "delta" } else { "base" }
+            let r_content = content_json.clone()
+            pending.revisions.push([
+                .Int { v: did.to_i64() },
+                .Int { v: seq_i64 },
+                .Text { v: r_kind },
+                .Int { v: ver.to_i64() },
+                .Text { v: r_content },
+            ])
+        }
+        if action.retire && action.history_latest {
+            pending_clear_doc(mut pending, did)
+        }
+    }
+}
+
+priv fn pending_flush(
+    mut pending: PendingBatchWrites,
+    db: marrow.cyto_sqlite.Db,
+    s: SqliteSchema,
+    mut cache: StmtCache,
+    mut trace: Option<Vec<RecordedStmt>>
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if pending.record_ids.len() > 0u64 {
+        let rows: Vec<Vec<SqlCell>> = []
+        pending.record_ids.for_each { id, tbl =>
+            rows.push([.Int { v: id.to_i64() }, .Text { v: tbl.clone() }])
+        }
+        batch_insert_rows(db, mut cache, mut trace, s.record_ids, ["id", "record_type"], rows, "ON CONFLICT(id) DO NOTHING")?
+    }
+    if !pending.conversations.is_empty() {
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.conversations,
+            ["id", "owner_conversation_id", "owner_task_id", "run_epoch", "record"],
+            pending.conversations,
+            ""
+        )?
+    }
+    if !pending.entries.is_empty() {
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.entries,
+            ["id", "conversation_id", "head", "commit_seq", "record"],
+            pending.entries,
+            ""
+        )?
+    }
+    if pending.tasks.len() > 0u64 {
+        let rows: Vec<Vec<SqlCell>> = []
+        pending.tasks.for_each { _, r => rows.push(r.clone()) }
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.tasks,
+            ["id", "conversation_id", "parent_task_id", "kind", "status", "abort_requested", "background", "record"],
+            rows,
+            "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, parent_task_id = excluded.parent_task_id, kind = excluded.kind, status = excluded.status, abort_requested = excluded.abort_requested, background = excluded.background, record = excluded.record"
+        )?
+    }
+    if pending.submissions.len() > 0u64 {
+        let rows: Vec<Vec<SqlCell>> = []
+        pending.submissions.for_each { _, r => rows.push(r.clone()) }
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.submissions,
+            ["id", "conversation_id", "request_id", "run_epoch", "status", "record"],
+            rows,
+            "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, request_id = excluded.request_id, run_epoch = excluded.run_epoch, status = excluded.status, record = excluded.record"
+        )?
+    }
+    if pending.documents.len() > 0u64 {
+        let rows: Vec<Vec<SqlCell>> = []
+        pending.documents.for_each { _, d =>
+            let ret: SqlCell = match d.retired_at {
+                .Some(rseq) => .Int { v: rseq.raw.to_i64() }
+                .None => .Null
+            }
+            rows.push([
+                .Int { v: d.id.raw.to_i64() },
+                .Text { v: d.kind.clone() },
+                .Int { v: if d.family { 1 } else { 0 } },
+                .Text { v: d.key.clone() },
+                .Text { v: d.scope.kind_str() },
+                .Int { v: d.scope.owner_id_u64().to_i64() },
+                .Int { v: d.created_at.raw.to_i64() },
+                ret,
+                .Text { v: std.json.encode(d) },
+            ])
+        }
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.documents,
+            ["id", "kind", "family", "key_value", "scope_kind", "owner_id", "created_at", "retired_at", "record"],
+            rows,
+            "ON CONFLICT(id) DO UPDATE SET retired_at = excluded.retired_at, record = excluded.record"
+        )?
+    }
+    if !pending.cleared_docs.is_empty() {
+        let del_sql = "DELETE FROM ${s.document_revisions} WHERE document_id IN (SELECT value FROM json_each(?1));"
+        batch_run_for_each_i64(db, mut cache, mut trace, del_sql, pending.cleared_docs)?
+    }
+    if !pending.revisions.is_empty() {
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.document_revisions,
+            ["document_id", "seq", "kind", "version", "content"],
+            pending.revisions,
+            ""
+        )?
+    }
+    pending = pending_new()
+}
+
+/// Materializes a document from `documents` + `document_revisions`, replaying all
+/// delta revisions after the latest base at or before `at_seq`.
+pub fn materialize_document_inner(
+    db: marrow.cyto_sqlite.Db,
+    s: SqliteSchema,
+    mut cache: StmtCache,
+    id: marrow.cyto_core.DocumentId,
+    at_seq: Option<marrow.cyto_core.CommitSeq>
+) -> Option<MaterializedDocument> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let raw_doc: Option<str> = .None
+    {
+        let sql = "SELECT record FROM ${s.documents} WHERE id = ?1;"
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        let res = try {
+            bind_i64(st, 1, id.raw.to_i64())?
+            if step_stmt(st)? == .Row {
+                raw_doc = .Some(col_text(st, 0)?)
+            }
+        }
+        cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+    let .Some(doc_json) = raw_doc else {
+        return .None
+    }
+    let record = match try std.json.decode<marrow.cyto_core.DocumentRecord>(doc_json) {
+        .Ok(r) => r
+        .Err(e) => fail .Corruption { msg: "document decode failed for ${id.raw}: $e" }
+    }
+    if at_seq is .Some(at) {
+        if record.created_at.raw > at.raw {
+            return .None
+        }
+        if record.retired_at is .Some(rseq) && at.raw >= rseq.raw {
+            return .None
+        }
+    } else if record.retired_at is .Some(_) {
+        return .None
+    }
+
+    let upper: i64 = match at_seq {
+        .Some(at) => at.raw.to_i64()
+        .None => 9223372036854775807
+    }
+    let base_seq: i64 = -1
+    let base_ver: u32 = 0u32
+    let base_content: str = ""
+    {
+        let sql = "SELECT seq, kind, version, content FROM ${s.document_revisions} WHERE document_id = ?1 AND kind = 'base' AND seq <= ?2 ORDER BY seq DESC LIMIT 1;"
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        let res = try {
+            bind_i64(st, 1, id.raw.to_i64())?
+            bind_i64(st, 2, upper)?
+            if step_stmt(st)? == .Row {
+                base_seq = st.col_i64(0)
+                base_ver = st.col_i64(2).to_u32()
+                base_content = col_text(st, 3)?
+            }
+        }
+        cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+    if base_seq < 0 {
+        fail .Corruption { msg: "Document ${id.raw} is missing a required base" }
+    }
+    let value = parse_json_val(base_content)?
+    let tail_rows: Vec<(str, u32, str)> = []
+    {
+        let sql = "SELECT seq, kind, version, content FROM ${s.document_revisions} WHERE document_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq;"
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        let res = try {
+            bind_i64(st, 1, id.raw.to_i64())?
+            bind_i64(st, 2, base_seq)?
+            bind_i64(st, 3, upper)?
+            while step_stmt(st)? == .Row {
+                let rk = col_text(st, 1)?
+                let rv = st.col_i64(2).to_u32()
+                let rc = col_text(st, 3)?
+                tail_rows.push((rk, rv, rc))
+            }
+        }
+        cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+    for i in 0u64..tail_rows.len() {
+        let (rk, rv, rc) = tail_rows[i].clone()
+        if rk != "delta" || rv != base_ver {
+            fail .Corruption { msg: "Document ${id.raw} crosses a stored version boundary without a base" }
+        }
+        value = apply_delta_ops(value, rc)?
+    }
+    .Some(MaterializedDocument {
+        record
+        version: base_ver
+        value
+        deltas_since_base: tail_rows.len()
+    })
+}
+
+priv fn read_commit_check_state(
+    db: marrow.cyto_sqlite.Db,
+    s: SqliteSchema,
+    mut cache: StmtCache,
+    mut trace: Option<Vec<RecordedStmt>>,
+    batches: Vec<Vec<BatchWriteOp>>
+) -> CommitCheckState needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let ids: Vec<i64> = []
+    let doc_ids: Vec<i64> = []
+    let delta_ids: Vec<i64> = []
+    let addr_map: Map<str, DocAddress> = Map.new()
+    for bi in 0u64..batches.len() {
+        let batch = batches[bi]
+        for wi in 0u64..batch.len() {
+            let w = batch[wi].clone()
+            if claim_of_op(w) is .Some((id, _)) {
+                push_unique_i64(mut ids, id.to_i64())
+            }
+            match w {
+                .DocumentCreate { doc, .. } => {
+                    push_unique_i64(mut doc_ids, doc.id.raw.to_i64())
+                    let addr = doc_address_of(doc)
+                    addr_map.insert(doc_address_key(addr), move addr)
+                }
+                .DocumentCopy { doc, .. } => {
+                    push_unique_i64(mut doc_ids, doc.id.raw.to_i64())
+                    let addr = doc_address_of(doc)
+                    addr_map.insert(doc_address_key(addr), move addr)
+                }
+                .DocumentChange { id, is_delta, .. } => {
+                    push_unique_i64(mut doc_ids, id.raw.to_i64())
+                    if is_delta {
+                        push_unique_i64(mut delta_ids, id.raw.to_i64())
+                    }
+                }
+                .DocumentRetire { id, .. } => {
+                    push_unique_i64(mut doc_ids, id.raw.to_i64())
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let state = CommitCheckState.empty()
+
+    // Check read 1: claimed IDs
+    if !ids.is_empty() {
+        let sql = "SELECT id, record_type FROM ${s.record_ids} WHERE id IN (SELECT value FROM json_each(?1));"
+        let chunks = json_arrays(encode_i64_parts(ids))
+        for ci in 0u64..chunks.len() {
+            let chunk = chunks[ci]
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            record_stmt_text_one(mut trace, sql, chunk)
+            let res = try {
+                bind_text(st, 1, chunk)?
+                while step_stmt(st)? == .Row {
+                    let rid = st.col_i64(0).to_u64()
+                    let rt = col_text(st, 1)?
+                    state.record_ids.insert(rid, rt)
+                }
+            }
+            cache.reset_at(idx)
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    // Check read 2: touched documents
+    if !doc_ids.is_empty() {
+        let sql = "SELECT record FROM ${s.documents} WHERE id IN (SELECT value FROM json_each(?1));"
+        let chunks = json_arrays(encode_i64_parts(doc_ids))
+        for ci in 0u64..chunks.len() {
+            let chunk = chunks[ci]
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            record_stmt_text_one(mut trace, sql, chunk)
+            let res = try {
+                bind_text(st, 1, chunk)?
+                while step_stmt(st)? == .Row {
+                    let raw = col_text(st, 0)?
+                    let rec = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw) {
+                        .Ok(r) => r
+                        .Err(e) => fail .Corruption { msg: "document check decode: $e" }
+                    }
+                    state.documents.insert(rec.id.raw, move rec)
+                }
+            }
+            cache.reset_at(idx)
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    // Check read 3: latest versions for delta-changed documents
+    if !delta_ids.is_empty() {
+        let sql = "SELECT requested.value AS document_id, (SELECT version FROM ${s.document_revisions} WHERE document_id = requested.value ORDER BY seq DESC LIMIT 1) AS version FROM json_each(?1) AS requested;"
+        let chunks = json_arrays(encode_i64_parts(delta_ids))
+        for ci in 0u64..chunks.len() {
+            let chunk = chunks[ci]
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            record_stmt_text_one(mut trace, sql, chunk)
+            let res = try {
+                bind_text(st, 1, chunk)?
+                while step_stmt(st)? == .Row {
+                    let did = st.col_i64(0).to_u64()
+                    let ver = st.col_i64(1).to_u32()
+                    if ver > 0u32 {
+                        state.versions.insert(did, ver)
+                    }
+                }
+            }
+            cache.reset_at(idx)
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    // Check read 4 (only when creating documents): current incarnations at created addresses
+    if addr_map.len() > 0u64 {
+        let addr_parts: Vec<str> = []
+        addr_map.for_each { k, a =>
+            state.current.insert(k.clone(), .None)
+            addr_parts.push(doc_address_json(a))
+        }
+        let sql = "SELECT document.id, document.kind, document.scope_kind, document.owner_id, document.family, document.key_value FROM json_each(?1) AS address JOIN ${s.documents} AS document ON document.kind = json_extract(address.value, '$$[0]') AND document.scope_kind = json_extract(address.value, '$$[1]') AND document.owner_id = json_extract(address.value, '$$[2]') AND document.family = json_extract(address.value, '$$[3]') AND document.key_value = json_extract(address.value, '$$[4]') WHERE document.retired_at IS NULL;"
+        let chunks = json_arrays(addr_parts)
+        for ci in 0u64..chunks.len() {
+            let chunk = chunks[ci]
+            let idx = cache.ensure(db, sql)?
+            let st = cache.entries.view_linear()[idx].stmt
+            record_stmt_text_one(mut trace, sql, chunk)
+            let res = try {
+                bind_text(st, 1, chunk)?
+                while step_stmt(st)? == .Row {
+                    let doc_id = st.col_i64(0).to_u64()
+                    let addr = DocAddress {
+                        kind: col_text(st, 1)?
+                        scope_kind: col_text(st, 2)?
+                        owner_id: st.col_i64(3).to_u64()
+                        family: st.col_i64(4) != 0
+                        key_value: col_text(st, 5)?
+                    }
+                    state.current.insert(doc_address_key(addr), .Some(doc_id))
+                }
+            }
+            cache.reset_at(idx)
+            match res {
+                .Ok(()) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    state
+}
+
+priv fn candidate_next_id_for_batch(writes: Vec<BatchWriteOp>, cur_max: i64) -> i64 {
+    let best = cur_max
+    for i in 0u64..writes.len() {
+        if claim_of_op(writes[i].clone()) is .Some((id, _)) {
+            let n = id.to_i64() + 1
+            if n > best { best = n }
+        }
+    }
+    best
+}
+
+/// Runs a multi-batch checked commit inside a single `BEGIN IMMEDIATE` transaction.
+/// Database/SQL errors abort and roll back ALL batches (including earlier flushed ones).
+/// Domain check refusals commit earlier accepted batches and return `MultiBatchResult.Refused`.
+pub fn sql_commit_batches_inner(
+    db: marrow.cyto_sqlite.Db,
+    s: SqliteSchema,
+    mut cache: StmtCache,
+    mut trace: Option<Vec<RecordedStmt>>,
+    batches: Vec<Vec<BatchWriteOp>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64
+) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    exec_sql(db, "BEGIN IMMEDIATE;")?
+    verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
+    errdefer db.rollback()
+
+    // Statement 1: metadata read
+    let next_id_meta: i64 = 2
+    let cur_seq: i64 = 0
+    let found_meta = false
+    {
+        let sql = "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;"
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        record_stmt_no_param(mut trace, sql)
+        let res = try {
+            if step_stmt(st)? == .Row {
+                found_meta = true
+                next_id_meta = st.col_i64(0)
+                cur_seq = st.col_i64(1)
+            }
+        }
+        cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+    if !found_meta {
+        fail .Corruption { msg: "Durable SQLite metadata is missing" }
+    }
+
+    let state = read_commit_check_state(db, s, mut cache, mut trace, batches)?
+    let pending = pending_new()
+    let seqs: Vec<marrow.cyto_core.CommitSeq> = []
+    let next_seq = cur_seq
+    let cand_next_id = next_id_meta
+    let refused_msg: Option<str> = .None
+
+    for bi in 0u64..batches.len() {
+        let writes = batches[bi]
+        let actions_res = try prepare_doc_actions(writes)
+        let actions = match actions_res {
+            .Ok(a) => a
+            .Err(.InvalidRequest { msg }) => {
+                refused_msg = .Some(msg)
+                break
+            }
+            .Err(e) => fail e
+        }
+        match try check_batch_in_memory(state, writes, actions) {
+            .Ok(()) => ()
+            .Err(.InvalidRequest { msg }) => {
+                refused_msg = .Some(msg)
+                break
+            }
+            .Err(e) => fail e
+        }
+
+        // Check if any action is a document copy: flush earlier batches first so a
+        // source-read failure exercises full transaction rollback of earlier writes.
+        let has_copy = false
+        actions.for_each { _, a =>
+            if a.copy_source is .Some(_) { has_copy = true }
+        }
+        if has_copy {
+            pending_flush(mut pending, db, s, mut cache, mut trace)?
+            let resolved_actions: Map<u64, DocAction> = Map.new()
+            let copy_err: Option<StoreError> = .None
+            actions.for_each { did, a =>
+                if copy_err is .Some(_) { return }
+                match a.copy_source {
+                    .Some((src_id, src_at)) => {
+                        match try materialize_document_inner(db, s, mut cache, src_id, src_at) {
+                            .Ok(.Some(mat)) => {
+                                let encoded = encode_json_val(mat.value)
+                                resolved_actions.insert(did, DocAction {
+                                    create: a.create.clone()
+                                    copy_source: a.copy_source
+                                    content: .Some((false, mat.version, encoded))
+                                    retire: a.retire
+                                    history_latest: a.history_latest
+                                })
+                            }
+                            .Ok(.None) => {
+                                copy_err = .Some(.InvalidRequest { msg: "Fork source document ${src_id.raw} cannot be read" })
+                            }
+                            .Err(e) => {
+                                // Database/corruption error during copy source read rejects the WHOLE call.
+                                copy_err = .Some(e)
+                            }
+                        }
+                    }
+                    .None => resolved_actions.insert(did, a.clone())
+                }
+            }
+            if copy_err is .Some(err) {
+                match err {
+                    .InvalidRequest { msg } => {
+                        refused_msg = .Some(msg)
+                        break
+                    }
+                    other => fail other
+                }
+            }
+            actions = resolved_actions
+        }
+
+        next_seq += 1
+        let seq = marrow.cyto_core.CommitSeq.new(next_seq.to_u64())
+        apply_batch_to_check_state(mut state, writes, actions, seq)
+        pending_add(mut pending, writes, actions, seq, state)
+        seqs.push(seq)
+        cand_next_id = candidate_next_id_for_batch(writes, cand_next_id)
+    }
+
+    pending_flush(mut pending, db, s, mut cache, mut trace)?
+    if !seqs.is_empty() {
+        let sql = "UPDATE ${s.durable_metadata} SET next_id = ?1, next_seq = ?2 WHERE singleton = 1;"
+        let idx = cache.ensure(db, sql)?
+        let st = cache.entries.view_linear()[idx].stmt
+        let res = try {
+            bind_i64(st, 1, cand_next_id)?
+            bind_i64(st, 2, next_seq)?
+            record_stmt_two_i64(mut trace, sql)
+            let _ = step_stmt(st)?
+        }
+        cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+
+    exec_sql(db, "COMMIT;")?
+    match refused_msg {
+        .None => .Stored { stored: seqs.len(), seqs }
+        .Some(error_msg) => .Refused { stored: seqs.len(), seqs, error_msg }
+    }
+}

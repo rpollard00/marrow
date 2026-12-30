@@ -1,0 +1,417 @@
+/// Bounded child-process runner for plugin sources (npm, git, tar).
+/// Mirrors upstream `apps/roam/src/plugin-sources/commands.ts`:
+/// - each command runs in its own process group (`own_group: true`)
+/// - killed whole on deadline, stdout overflow, or caller cancellation
+/// - failure messages use Pi Roam's words; stderr/stdout tail (max 64 KiB,
+///   UTF-8-whole, terminal controls stripped) is carried in `output` for logs only
+/// - `node_npm` locates only Node's bundled `npm-cli.js` (Unix, Windows, Homebrew)
+namespace marrow.ribo_plugins
+
+/// Maximum tail bytes retained from combined stdout/stderr for failure logs (64 KiB).
+pub const COMMAND_OUTPUT_TAIL: u64 = 65536u64
+
+/// Default timeout for metadata commands (`npm view`, `git ls-remote`).
+pub const COMMAND_METADATA_MS: u64 = 30000u64
+
+/// Bounds controlling how a plugin source command runs.
+@derive(Eq, Show)
+pub struct CommandBounds {
+    pub cwd: str
+    pub timeout_ms: u64
+    pub max_bytes: u64
+}
+
+/// Errors produced by `run_command`.
+@derive(Eq, Show)
+pub enum CommandError {
+    Failed { why: str, output: str }
+    Aborted { reason: str }
+}
+
+/// Shared cancellation flag polled while a command runs.
+pub linear struct CommandCancel {
+    priv reason: std.sync.Shared<std.sync.Mutex<Option<str>>>
+}
+
+pub fn CommandCancel.new() -> CommandCancel {
+    let init: Option<str> = .None
+    CommandCancel {
+        reason: std.sync.Shared.new_mutex(move init),
+    }
+}
+
+pub fn CommandCancel.from_shared(move reason: std.sync.Shared<std.sync.Mutex<Option<str>>>) -> CommandCancel {
+    CommandCancel { reason }
+}
+
+pub fn CommandCancel.cancel_shared(s: view std.sync.Shared<std.sync.Mutex<Option<str>>>, reason: str) -> () {
+    s.with_mutex { state =>
+        if state is .None {
+            state = .Some(reason.clone())
+        }
+    }
+}
+
+pub fn CommandCancel.share(c: CommandCancel) -> CommandCancel {
+    CommandCancel {
+        reason: c.reason.share(),
+    }
+}
+
+pub fn CommandCancel.cancel(c: CommandCancel, reason: str) -> () {
+    c.reason.with_mutex { state =>
+        if state is .None {
+            state = .Some(reason.clone())
+        }
+    }
+}
+
+pub fn CommandCancel.reason(c: CommandCancel) -> Option<str> {
+    c.reason.with_mutex { state =>
+        state.clone()
+    }
+}
+
+pub fn CommandCancel.release(move c: CommandCancel) -> () {
+    let CommandCancel { reason } = move c
+    std.sync.Shared.release_mutex(move reason)
+}
+
+/// Strips ANSI escape sequences and ASCII control characters (except `\t` and `\n`).
+pub fn command_output_shown(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b == 0x1bu8 {
+            if i + 1u64 < n {
+                let next = bytes[i + 1u64]
+                if next == 0x5bu8 {
+                    // CSI: ESC [ [0-9;?]* [ -/]* [@-~]
+                    let j = i + 2u64
+                    while j < n {
+                        let cb = bytes[j]
+                        if cb >= 0x40u8 && cb <= 0x7eu8 {
+                            j += 1u64
+                            break
+                        }
+                        if (cb >= 0x30u8 && cb <= 0x3fu8) || (cb >= 0x20u8 && cb <= 0x2fu8) {
+                            j += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                if next >= 0x40u8 && next <= 0x5fu8 {
+                    // Fe escape sequence: ESC [@-_]
+                    i += 2u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // Keep tab (0x09) and newline (0x0a); strip 0x00-0x08, 0x0b-0x1f, 0x7f.
+        if (b <= 0x08u8) || (b >= 0x0bu8 && b <= 0x1fu8) || b == 0x7fu8 {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Retains at most `max_bytes` from the end of `bytes`, advancing past any leading
+/// UTF-8 continuation bytes (`0x80..=0xBF`) so every kept character stays whole.
+priv fn utf8_tail_slice(bytes: [u8], max_bytes: u64) -> Vec<u8> {
+    let n = bytes.len()
+    if n <= max_bytes {
+        let out = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(bytes[i])
+        }
+        return out
+    }
+    let start = n - max_bytes
+    while start < n && (bytes[start] & 0xc0u8) == 0x80u8 {
+        start += 1u64
+    }
+    let out = Vec.with_capacity(n - start)
+    for i in start..n {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Appends `chunk` to `tail`, keeping at most `COMMAND_OUTPUT_TAIL` bytes on a UTF-8 boundary.
+priv fn append_tail(mut tail: Vec<u8>, chunk: [u8]) -> () {
+    for i in 0..chunk.len() {
+        tail.push(chunk[i])
+    }
+    if tail.len() > COMMAND_OUTPUT_TAIL {
+        tail = utf8_tail_slice(tail.view_of(), COMMAND_OUTPUT_TAIL)
+    }
+}
+
+/// Formats milliseconds as seconds matching JavaScript's `${timeoutMs / 1000}`
+/// (e.g. `200` -> `"0.2"`, `1000` -> `"1"`, `30000` -> `"30"`, `1500` -> `"1.5"`).
+priv fn format_timeout_seconds(timeout_ms: u64) -> str {
+    let whole = timeout_ms / 1000u64
+    let frac = timeout_ms % 1000u64
+    if frac == 0u64 {
+        return "$whole"
+    }
+    if frac % 100u64 == 0u64 {
+        return "$whole.${frac / 100u64}"
+    }
+    if frac % 10u64 == 0u64 {
+        let two = frac / 10u64
+        if two < 10u64 {
+            return "$whole.0$two"
+        }
+        return "$whole.$two"
+    }
+    if frac < 10u64 {
+        return "$whole.00$frac"
+    }
+    if frac < 100u64 {
+        return "$whole.0$frac"
+    }
+    "$whole.$frac"
+}
+
+/// Builds the child environment with unattended git/npm defaults, preserving
+/// any user-supplied `GIT_SSH_COMMAND`.
+priv fn unattended_command_env() -> Vec<str> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(pairs.len() + 3u64)
+    let has_ssh = false
+    for pair in pairs {
+        let (k, v) = pair
+        if k == "GIT_TERMINAL_PROMPT" || k == "npm_config_update_notifier" {
+            continue
+        }
+        if k == "GIT_SSH_COMMAND" {
+            has_ssh = true
+        }
+        out.push("$k=$v")
+    }
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("npm_config_update_notifier=false")
+    if !has_ssh {
+        out.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+    }
+    out
+}
+
+priv fn kill_and_abort(move child: std.sys.IoChild) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
+    let pid = child.pid()
+    if pid > 0u32 {
+        let _ = (try marrow.sys.kill_process_group(pid, marrow.sys.SIGKILL)).ok()
+    }
+    child.abort()
+}
+
+/// Runs `command` with `args` within `bounds`, returning captured stdout on exit 0.
+/// Rejects with `CommandError.Aborted` if cancelled, or `CommandError.Failed` with
+/// Pi Roam's wording and stripped 64 KiB output tail for logs.
+pub fn run_command(
+    command: str,
+    args: [str],
+    what: str,
+    bounds: CommandBounds,
+    cancel: Option<view CommandCancel>
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, marrow.sys.PiSysFfi } fails { CommandError } {
+    if cancel is .Some(c) {
+        if c.reason() is .Some(reason) {
+            fail .Aborted { reason }
+        }
+    }
+
+    let cmd = std.sys.command(command)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.cwd = bounds.cwd.clone()
+    cmd.env = .Some(unattended_command_env())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child_res = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move child_res else {
+        fail .Failed {
+            why: "$what could not start (is $command installed?)",
+            output: "",
+        }
+    }
+
+    let deadline_ns = std.sys.Clock.now() + bounds.timeout_ms * 1000000u64
+    let out_bytes: Vec<u8> = Vec.new()
+    let tail_bytes: Vec<u8> = Vec.new()
+    let out_eof = false
+    let err_eof = false
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+
+    while !out_eof || !err_eof {
+        if cancel is .Some(c) {
+            if c.reason() is .Some(reason) {
+                kill_and_abort(move child)
+                fail .Aborted { reason }
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            kill_and_abort(move child)
+            let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+            fail .Failed {
+                why: "$what took longer than ${format_timeout_seconds(bounds.timeout_ms)} s",
+                output: command_output_shown(tail_text),
+            }
+        }
+        let rem_ns = deadline_ns - now_ns
+        let poll_ns = if rem_ns < 10000000u64 { rem_ns } else { 10000000u64 }
+
+        if !out_eof {
+            chunk.clear()
+            match try child.read_stdout_within(mut chunk, poll_ns) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        out_eof = true
+                    } else {
+                        let view = chunk.view_of()
+                        if out_bytes.len() + n > bounds.max_bytes {
+                            append_tail(mut tail_bytes, view)
+                            kill_and_abort(move child)
+                            let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+                            fail .Failed {
+                                why: "$what printed more than ${bounds.max_bytes} bytes",
+                                output: command_output_shown(tail_text),
+                            }
+                        }
+                        for i in 0..n {
+                            out_bytes.push(view[i])
+                        }
+                        append_tail(mut tail_bytes, view)
+                    }
+                }
+                .Err(err) => {
+                    if err.kind != .WouldBlock && err.kind != .TimedOut {
+                        out_eof = true
+                    }
+                }
+            }
+        }
+
+        if !err_eof {
+            chunk.clear()
+            let err_poll = if out_eof { poll_ns } else { 0u64 }
+            match try child.read_stderr_within(mut chunk, err_poll) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        err_eof = true
+                    } else {
+                        append_tail(mut tail_bytes, chunk.view_of())
+                    }
+                }
+                .Err(err) => {
+                    if err.kind != .WouldBlock && err.kind != .TimedOut {
+                        err_eof = true
+                    }
+                }
+            }
+        }
+    }
+
+    if cancel is .Some(c) {
+        if c.reason() is .Some(reason) {
+            kill_and_abort(move child)
+            fail .Aborted { reason }
+        }
+    }
+
+    let exit_res = try child.close_exit()
+    if cancel is .Some(c) {
+        if c.reason() is .Some(reason) {
+            fail .Aborted { reason }
+        }
+    }
+    match exit_res {
+        .Ok(exit) => {
+            match exit {
+                .Code { code } => {
+                    if code != 0u8 {
+                        let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+                        fail .Failed {
+                            why: "$what failed (exit $code)",
+                            output: command_output_shown(tail_text),
+                        }
+                    }
+                    (try std.text.from_utf8(out_bytes)).ok() ?? ""
+                }
+                .Signal { number } => {
+                    let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+                    fail .Failed {
+                        why: "$what failed (signal $number)",
+                        output: command_output_shown(tail_text),
+                    }
+                }
+                .Unknown => {
+                    let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+                    fail .Failed {
+                        why: "$what failed (exit null)",
+                        output: command_output_shown(tail_text),
+                    }
+                }
+            }
+        }
+        .Err(_) => {
+            let tail_text = (try std.text.from_utf8_slice(utf8_tail_slice(tail_bytes.view_of(), COMMAND_OUTPUT_TAIL).view_of())).ok() ?? ""
+            fail .Failed {
+                why: "$what could not start (is $command installed?)",
+                output: command_output_shown(tail_text),
+            }
+        }
+    }
+}
+
+priv fn path_parent_str(p: str) -> str {
+    (try std.path.parent_in(.Posix, p)).ok() ?? "."
+}
+
+priv fn path_base_str(p: str) -> str {
+    (try std.path.file_name_in(.Posix, p)).ok() ?? ""
+}
+
+priv fn path_join_norm(base: str, child: str) -> str {
+    std.path.normalize_in(.Posix, std.path.join_in(.Posix, base, child))
+}
+
+/// Returns `[exec_path, npm-cli.js]` from Node's own distribution, or `.None` if it ships no npm.
+/// Checks Unix (`../lib`), sibling (`./`), and Homebrew (`../libexec/lib`, only when path ends in `bin/node`).
+pub fn node_npm(exec_path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let bin = path_parent_str(exec_path)
+    let cli = "node_modules/npm/bin/npm-cli.js"
+    let candidates: Vec<str> = [
+        path_join_norm(bin, "../lib/$cli"),
+        path_join_norm(bin, cli),
+    ]
+    if path_base_str(bin) == "bin" && path_base_str(exec_path) == "node" {
+        candidates.push(path_join_norm(bin, "../libexec/lib/$cli"))
+    }
+    for cand in candidates {
+        if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            return .Some((exec_path.clone(), cand.clone()))
+        }
+    }
+    .None
+}
