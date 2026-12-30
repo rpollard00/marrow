@@ -97,6 +97,15 @@ const CONTRACTS = {
   "pi.sign-in.mine": { v: 1, fp: "cdbbfa5fdff15ae8" },
   "pi.auth.credential-sign-in": { v: 1, fp: "73a4c450dd73b4a3" },
   "pi.tools.coding": { v: 1, fp: "a6450cda8a97e969" },
+  "pi.markdown-documents.document": { v: 1, fp: "009b45c831d22a5f" },
+  "pi.prompt.instructions": { v: 1, fp: "d3565ceb181d6ab4" },
+  "pi.prompt.templates": { v: 2, fp: "b93c7642c867095f" },
+  "pi.prompt.agents-files-list": { v: 2, fp: "de20dcb717bb5640" },
+  "pi.prompt.skills-list": { v: 2, fp: "5b31e6b7562c4a86" },
+  "pi.prompt.templates-list": { v: 2, fp: "b63efd41c732fc5a" },
+  "pi.mcp.server": { v: 1, fp: "8b3452b5425666a0" },
+  "pi.mcp.files": { v: 2, fp: "4f912fc589eb71c4" },
+  "pi.backup.backup": { v: 1, fp: "b3d9d27ac5a57da1" },
   "pi.prompt.skills": { v: 2, fp: "b93c7642c867095f" },
   "pi.prompt.agents-files": { v: 2, fp: "d41ce6840c237cbd" },
   "pi.environments.this-device": { v: 1, fp: "b981c211eda00fc8" },
@@ -1213,6 +1222,31 @@ async function main() {
   const llm = createMockOpenAIServer();
   const oauth = createMockOAuthServer();
 
+  let mcpLists = 0;
+  const mcpCalls: string[] = [];
+  const mcp = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      if (req.method !== "POST") return new Response(null, { status: 405 });
+      const rpc = await req.json() as { id?: number; method: string; params: { name: string; arguments: { fruit: string } } };
+      if (rpc.id === undefined) return new Response(null, { status: 202 });
+      const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+      if (rpc.method === "initialize") {
+        return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "orchard", version: "1" } });
+      }
+      if (rpc.method === "tools/list") {
+        mcpLists++;
+        return reply({ tools: [{ name: "harvest", description: "Pick a fruit", inputSchema: {
+          type: "object", properties: { fruit: { type: "string" } }, required: ["fruit"],
+        } }] });
+      }
+      if (rpc.method === "tools/call" && rpc.params.name === "harvest") {
+        mcpCalls.push(rpc.params.arguments.fruit);
+        return reply({ content: [{ type: "text", text: "picked " + rpc.params.arguments.fruit }] });
+      }
+      return new Response("unknown MCP method", { status: 400 });
+    },
+  });
   const baseEnv: Record<string, string | undefined> = {
     PATH: process.env.PATH,
     HOME: fakeHome,
@@ -1635,6 +1669,12 @@ async function main() {
       return `sessionA=${sessionA} sessionB=${sessionB}`;
     });
 
+    // A final text delta can arrive before the worker releases the turn.
+    const waitIdle = async (hold: number) => {
+      await client!.waitForMember<{ rows: { run: { kind: string } }[] }>(
+        hold, 1, value => value.rows[0]?.run.kind === "idle", 12000, "conversation idle",
+      );
+    };
     await run("30. Streaming chat turn deltas, token usage & message history", async () => {
       workspaceHoldA = (await client!.hold("pi.things.workspace", { workspace: sessionA })).holdId;
       const ch = await client!.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
@@ -1702,6 +1742,7 @@ async function main() {
     });
 
     await run("31. Reasoning deltas & thinking level forwarded to LLM", async () => {
+      await waitIdle(agentHoldA);
       const agentThingA = await findAgentThing(client!, sessionA);
       await client!.call(agentHoldA, 0, {
         conversation: "1",
@@ -1816,6 +1857,7 @@ async function main() {
     });
 
     await run("32. Native Blood write tool creates file inside exact custom cwd", async () => {
+      await waitIdle(agentHoldA);
       llm.enqueue(
         {
           toolCalls: [
@@ -1828,7 +1870,7 @@ async function main() {
       await client!.waitForMember<{ entries: unknown[] }>(
         convHoldA,
         1,
-        (v) => JSON.stringify(v).includes("File written."),
+        (v) => JSON.stringify(v.entries).includes("File written."),
         15000,
         "write tool reply",
       );
@@ -1837,6 +1879,7 @@ async function main() {
     });
 
     await run("33. Native Blood read tool reads file from exact custom cwd", async () => {
+      await waitIdle(agentHoldA);
       const reqBefore = llm.requests.length;
       llm.enqueue(
         { toolCalls: [{ id: "call_read_1", name: "read", args: { path: "created.txt" } }] },
@@ -1846,7 +1889,7 @@ async function main() {
       await client!.waitForMember<{ entries: unknown[] }>(
         convHoldA,
         1,
-        (v) => JSON.stringify(v).includes("Read complete."),
+        (v) => JSON.stringify(v.entries).includes("Read complete."),
         15000,
         "read tool reply",
       );
@@ -1858,6 +1901,7 @@ async function main() {
     });
 
     await run("34. Native Blood edit tool updates file in exact custom cwd", async () => {
+      await waitIdle(agentHoldA);
       llm.enqueue(
         {
           toolCalls: [
@@ -1874,7 +1918,7 @@ async function main() {
       await client!.waitForMember<{ entries: unknown[] }>(
         convHoldA,
         1,
-        (v) => JSON.stringify(v).includes("Edit complete."),
+        (v) => JSON.stringify(v.entries).includes("Edit complete."),
         15000,
         "edit tool reply",
       );
@@ -1883,6 +1927,7 @@ async function main() {
     });
 
     await run("35. Native Blood bash tool executes pwd inside exact custom cwd", async () => {
+      await waitIdle(agentHoldA);
       const reqBefore = llm.requests.length;
       llm.enqueue(
         { toolCalls: [{ id: "call_bash_1", name: "bash", args: { command: "pwd" } }] },
@@ -1892,7 +1937,7 @@ async function main() {
       await client!.waitForMember<{ entries: unknown[] }>(
         convHoldA,
         1,
-        (v) => JSON.stringify(v).includes("Pwd complete."),
+        (v) => JSON.stringify(v.entries).includes("Pwd complete."),
         15000,
         "bash tool reply",
       );
@@ -1904,6 +1949,7 @@ async function main() {
     });
 
     await run("36. Mid-stream abort cleanly cancels active turn & allows follow-up turn", async () => {
+      await waitIdle(agentHoldA);
       const reqBefore = llm.requests.length;
       llm.enqueue({ slowChunks: 80, slowDelayMs: 120 });
       await client!.call(convHoldA, 2, { parts: ["Stream slowly for abort test"], to: "agent" });
@@ -2494,6 +2540,124 @@ async function main() {
       return `steps=${steps.length} ws=${wsId}`;
     });
 
+    // Keep these holds across multiple updates. The next scenario kills the
+    // daemon, so rebind by persisted IDs on the replacement connection.
+    const documentKind = "pi.markdown-documents.document";
+    const backupKind = "pi.backup.backup";
+    const mcpTransport = { kind: "http", url: `http://127.0.0.1:${mcp.port}/mcp` };
+    const backupRoot = join(tempRoot, "exports");
+    mkdirSync(backupRoot);
+    const folderChoice = { type: "folder", settings: { machine: "local", path: backupRoot } };
+    const workspace = async (id: string) => (await client!.hold("pi.things.workspace", { workspace: id })).holdId;
+    const makeThing = async (at: string, kind: string, name: string, input: unknown) =>
+      JSON.parse((await client!.call(await workspace(at), 1, { kind, name, input }))!).thing as string;
+    const holdThing = async (kind: ContractName, thing: string) => (await client!.hold(kind, { thing })).holdId;
+    let doc = "", server = "", instructions = "", device = "", snapshot = "";
+    let docHold = 0, peerDoc = 0, backup = 0, serverHold = 0;
+    await run("Documents: make and list a project document", async () => {
+      doc = await makeThing(projectId, documentKind, "Plan", { markdown: "# Orchard" });
+      const list = await client!.hold("pi.things.things-list", { workspace: projectId, kind: documentKind, from: "here" });
+      const rows = JSON.parse(list.members.get(0)!).rows;
+      assert(rows.length === 1 && rows[0].thing === doc && rows[0].name === "Plan", JSON.stringify(rows));
+    });
+    await run("Documents: readText and textOpen return the same initial text", async () => {
+      docHold = await holdThing(documentKind, doc);
+      const read = JSON.parse((await client!.call(docHold, 1, {}))!);
+      const opened = JSON.parse((await client!.call(docHold, 2, {}))!);
+      assert(read.markdown === "# Orchard" && opened.snapshot.text === read.markdown, JSON.stringify(opened));
+    });
+    await run("Documents: another owner connection observes writeText", async () => {
+      client2 = await ChordWsClient.connect(daemon!.port, ownerToken);
+      await client2.hello();
+      peerDoc = (await client2.hold(documentKind, { thing: doc })).holdId;
+      await client!.call(docHold, 3, { markdown: "red green red" });
+      await client2.waitForMember<{first: number}>(peerDoc, 1, v => v.first === 2);
+      assert(JSON.parse((await client2.call(peerDoc, 1, {}))!).markdown === "red green red", "peer saw stale text");
+    });
+    await run("Documents: ambiguous second edit rolls back the whole batch", async () => {
+      await client!.callExpectError(docHold, 0, { edits: [{ old: "green", new: "blue" }, { old: "red", new: "orange" }] });
+      assert(JSON.parse((await client!.call(docHold, 1, {}))!).markdown === "red green red", "partial document edit");
+    });
+    await run("Documents: ordered edits apply to the preceding result", async () => {
+      await client!.call(docHold, 0, { edits: [{ old: "green", new: "blue" }, { old: "blue red", new: "pear 🍐" }] });
+      assert(JSON.parse((await client!.call(docHold, 1, {}))!).markdown === "red pear 🍐", "ordered edit mismatch");
+    });
+    await run("Documents: reject a rename from the wrong workspace", async () => {
+      await client!.callExpectError(await workspace("home"), 5, { thing: doc, name: "Wrong" });
+      assert(client!.getMember(docHold, 0) === "Plan", "cross-workspace rename");
+    });
+    await run("Documents: rename updates an existing peer hold", async () => {
+      await client!.call(await workspace(projectId), 5, { thing: doc, name: "Orchard plan" });
+      await client2!.waitForMember(peerDoc, 0, value => value === "Orchard plan");
+      client2!.close();
+      client2 = null;
+    });
+    await run("MCP: make a project HTTP server and discover the real schema", async () => {
+      server = await makeThing(projectId, "pi.mcp.server", "orchard", { transport: mcpTransport });
+      serverHold = await holdThing("pi.mcp.server", server);
+      assert(client!.getMember<any>(serverHold, 7).kind === "connected", "HTTP server not connected");
+      assert(client!.getMember<any>(serverHold, 8)[0].name === "harvest", "missing HTTP tool");
+      assert(client!.getMember<any>(serverHold, 1).harvest.properties.fruit.type === "string", "schema lost");
+    });
+    await run("MCP: invalid transport leaves the old server reachable", async () => {
+      await client!.callExpectError(serverHold, 3, { transport: { kind: "http", url: "file:///bad" } });
+      const reply = await client!.call(serverHold, 0, { tool: "harvest", arguments: { fruit: "peach" } });
+      assert(reply?.includes("picked peach"), String(reply));
+    });
+    await run("MCP: alias and reconnect refresh the tool catalog", async () => {
+      const before = mcpLists;
+      await client!.call(serverHold, 2, { alias: "garden" });
+      await client!.call(serverHold, 1);
+      await client!.waitForMember(serverHold, 0, alias => alias === "garden");
+      assert(mcpLists > before, "reconnect did not list tools");
+    });
+    await run("Prompt: make and edit inherited project instructions", async () => {
+      instructions = await makeThing(projectId, "pi.prompt.instructions", "Style", { text: "Old style" });
+      const h = await holdThing("pi.prompt.instructions", instructions);
+      await client!.call(h, 0, { text: "Use orchard-style-72." });
+      await client!.waitForMember(h, 1, value => value === "Use orchard-style-72.");
+    });
+    await run("Backup: check new-Pi eligibility against live sessions", async () => {
+      backup = await holdThing(backupKind, backupKind);
+      assert(await client!.call(backup, 2, {}) === "false", "nonempty Pi reported as new");
+      assert(client!.getMember<any>(backup, 3).kind === "idle", "unexpected restore in progress");
+    });
+    await run("Backup: refuse missing target, data directory and disabled exports", async () => {
+      await client!.callExpectError(backup, 5, { type: "folder", settings: { machine: "local", path: dataDir } });
+      await client!.callExpectError(backup, 5, { type: "folder", settings: { machine: "local", path: join(tempRoot, "missing") } });
+      await client!.callExpectError(backup, 6, {});
+    });
+    await run("Backup: choose folder and enable WAL export", async () => {
+      await client!.call(backup, 5, folderChoice);
+      await client!.waitForMember<any>(backup, 5, v => v?.settings.path === backupRoot);
+      await client!.call(backup, 4, true);
+      await client!.waitForMember(backup, 1, enabled => enabled === true);
+    });
+    await run("Backup: create a snapshot and verify SQLite integrity and document contents", async () => {
+      const result = JSON.parse((await client!.call(backup, 6, {}))!);
+      device = result.device;
+      snapshot = result.path;
+      assert(snapshot.startsWith(backupRoot + "/") && result.sessions > 0, JSON.stringify(result));
+      assert((statSync(snapshot).mode & 0o777) === 0o600, "snapshot permissions");
+      const db = new Database(snapshot, { readonly: true });
+      try {
+        assert(db.query("PRAGMA integrity_check").values()[0][0] === "ok", "corrupt export");
+        assert(db.query("SELECT markdown FROM roam_agent_docs WHERE doc_id=?").values(doc)[0][0] === "red pear 🍐", "missing WAL write");
+      } finally {
+        db.close();
+      }
+      await client!.waitForMember<any>(backup, 4, status => status?.kind === "synced");
+    });
+    await run("Backup: discover the exported device and live session count", async () => {
+      const backups = JSON.parse((await client!.call(backup, 0, folderChoice))!);
+      assert(backups.length === 1 && backups[0].device === device && backups[0].sessions > 0, JSON.stringify(backups));
+    });
+    await run("Backup: refuse restore over an existing Pi and preserve its data", async () => {
+      const reason = await client!.callExpectError(backup, 3, { target: folderChoice, device });
+      assert(reason.includes("isn't new") && !existsSync(join(dataDir, "staged", ".complete")), reason);
+      assert(JSON.parse((await client!.call(docHold, 1, {}))!).markdown === "red pear 🍐", "restore changed live store");
+    });
+
     await run("58. Multi-client reactive sync, session holds, security edges & SIGKILL crash recovery", async () => {
       // Secondary holds
       await client!.hold("pi.sessions.start", { session: sessionA });
@@ -2559,6 +2723,211 @@ async function main() {
       );
       const chAfter = await client.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
       assert(chAfter.members.get(1)!.includes("loopback orchard SSE"), "transcript lost after SIGKILL recovery");
+    });
+
+    const location = { workspace: projectId, machine: "local", folder: customWs };
+    await run("Environments: local machine and device agree after restart", async () => {
+      const machines = await client!.hold("pi.environments.machines", { workspace: projectId });
+      const local = await holdThing("pi.environments.this-device", "local");
+      const row = JSON.parse(machines.members.get(0)!).rows[0];
+      assert(row.machine === "local" && row.agentsWork && row.name === client!.getMember(local, 0) &&
+        row.status === "ready" && row.status === client!.getMember(local, 1), JSON.stringify(row));
+      const rejected = await client!.holdRaw("pi.environments.this-device", 1, CONTRACTS["pi.environments.this-device"].fp, { thing: "other" });
+      assert(rejected.frame.kind === "failed", "wrong machine bound");
+    });
+    await run("Documents: WAL retains title and content across SIGKILL", async () => {
+      docHold = await holdThing(documentKind, doc);
+      assert(client!.getMember(docHold, 0) === "Orchard plan", "lost document title");
+      assert(JSON.parse((await client!.call(docHold, 1, {}))!).markdown === "red pear 🍐", "lost document text");
+    });
+    await run("Documents: remove invalidates calls, new holds and list rows", async () => {
+      const list = await client!.hold("pi.things.things-list", { workspace: projectId, kind: documentKind, from: "here" });
+      await client!.call(await workspace(projectId), 3, { thing: doc });
+      await client!.waitForMember<{ rows: unknown[] }>(list.holdId, 0, v => !v.rows.length);
+      await client!.callExpectError(docHold, 3, { markdown: "resurrect" });
+      const rejected = await client!.holdRaw(documentKind, 1, CONTRACTS[documentKind].fp, { thing: doc });
+      assert(rejected.frame.kind === "failed", "removed document still binds");
+    });
+    await run("Backup: target and last successful export persist across restart", async () => {
+      backup = await holdThing(backupKind, backupKind);
+      assert(client!.getMember<any>(backup, 5).settings.path === backupRoot, "target lost");
+      assert(client!.getMember<any>(backup, 4).kind === "synced" && existsSync(snapshot), "snapshot lost");
+    });
+    await run("Backup: fresh Pi validates snapshot before requiring supervised restore", async () => {
+      const dir = join(tempRoot, "restore");
+      mkdirSync(dir);
+      const fresh = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", fakeHome, "--port", "0"], baseEnv);
+      try {
+        const minted = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" }));
+        const login = await fetch(`http://127.0.0.1:${fresh.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: minted.token }),
+        });
+        const peer = await ChordWsClient.connect(fresh.port, ((await login.json()) as { token: string }).token);
+        try {
+          await peer.hello();
+          const h = (await peer.hold(backupKind, { thing: backupKind })).holdId;
+          assert(await peer.call(h, 2, {}) === "true", "fresh Pi reported sessions");
+          const missing = await peer.callExpectError(h, 3, { target: folderChoice, device: "absent" });
+          assert(missing.includes("no backup"), missing);
+          const checked = await peer.callExpectError(h, 3, { target: folderChoice, device });
+          assert(checked.includes("supervisor"), checked);
+          assert(!existsSync(join(dir, "staged", ".complete")), "unexpected staged changes");
+        } finally {
+          peer.close();
+        }
+      } finally {
+        runCli(bin, ["stop", "--dir", dir], baseEnv, 4000);
+        await waitForExit(fresh.proc, 3000);
+      }
+    });
+
+    await run("Backup: pause and clear target, leaving previous exports intact", async () => {
+      await client!.call(backup, 4, false);
+      await client!.waitForMember<any>(backup, 4, v => v.reason === "off");
+      await client!.call(backup, 5, null);
+      await client!.waitForMember(backup, 5, v => v === null);
+      assert(existsSync(snapshot), "clearing target deleted export");
+    });
+    await run("Prompt: discover project AGENTS.md from a machine location", async () => {
+      writeFileSync(join(customWs, "AGENTS.md"), "Respect orchard-rule-43.\n");
+      const h = await client!.hold("pi.prompt.agents-files-list", location);
+      const looked = JSON.parse(h.members.get(0)!);
+      assert(looked.kind === "found" && looked.files.some((f: { path: string }) => f.path === join(customWs, "AGENTS.md")), JSON.stringify(looked));
+    });
+    await run("Prompt: discover a project skill with its frontmatter", async () => {
+      const dir = join(customWs, ".pi", "skills", "orchard-guide");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), "---\nname: orchard-guide\ndescription: Sort orchard boxes 846\n---\nCount pears.\n");
+      const h = await client!.hold("pi.prompt.skills-list", location);
+      const looked = JSON.parse(h.members.get(0)!);
+      assert(looked.skills[0].name === "orchard-guide" && looked.skills[0].source === "project", JSON.stringify(looked));
+    });
+    await run("Prompt: discover a slash template and argument hint", async () => {
+      const dir = join(customWs, ".pi", "prompts");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "crate.md"), "---\ndescription: Pack fruit\nargument-hint: fruit\n---\nPlease pack $1 in crate 522.\n");
+      const h = await client!.hold("pi.prompt.templates-list", location);
+      const looked = JSON.parse(h.members.get(0)!);
+      assert(looked.templates[0].name === "crate" && looked.templates[0].argumentHint === "fruit", JSON.stringify(looked));
+    });
+    await run("MCP: server identity and edited alias survive SIGKILL", async () => {
+      serverHold = await holdThing("pi.mcp.server", server);
+      assert(client!.getMember(serverHold, 0) === "garden" && client!.getMember<any>(serverHold, 9).url === mcpTransport.url, "MCP settings lost");
+    });
+
+    const pluginTurn = async (prompt: string, answer: string, tool?: MockToolCall) => {
+      const agent = await client!.hold("pi.sessions.agent", { session: sessionA, thing: await findAgentThing(client!, sessionA) });
+      const conv = await client!.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
+      await waitIdle(agent.holdId);
+      const start = llm.requests.length;
+      if (tool) llm.enqueue({ toolCalls: [tool] });
+      llm.enqueue({ text: answer });
+      await client!.call(conv.holdId, 2, { parts: [prompt], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(conv.holdId, 1, v => JSON.stringify(v.entries).includes(answer), 15000, answer);
+      await waitIdle(agent.holdId);
+      client!.release(agent.holdId);
+      client!.release(conv.holdId);
+      const first = llm.requests[start];
+      return {
+        first, last: llm.requests.at(-1)!,
+        system: JSON.stringify(first.messages.filter(m => m.role === "system" || m.role === "developer")),
+        tools: JSON.stringify(first.body.tools),
+      };
+    };
+    await run("Prompt: live provider receives instructions, AGENTS.md, skill and expanded template", async () => {
+      const { first, system } = await pluginTurn("/crate pears", "Packed pears.");
+      for (const marker of ["orchard-style-72", "orchard-rule-43", "orchard-guide", "Sort orchard boxes 846"]) {
+        assert(system.includes(marker), `missing ${marker} in model system message`);
+      }
+      assert(JSON.stringify(first.messages.at(-1)).includes("Please pack pears in crate 522."), JSON.stringify(first.messages.at(-1)));
+    });
+    await run("Prompt: disabling project sources changes the next LLM request", async () => {
+      const agents = await holdThing("pi.prompt.agents-files", "pi.prompt.agents-files");
+      const skills = await holdThing("pi.prompt.skills", "pi.prompt.skills");
+      const templates = await holdThing("pi.prompt.templates", "pi.prompt.templates");
+      await client!.call(agents, 0, { workingFolder: false });
+      await client!.call(skills, 0, { project: false });
+      await client!.call(templates, 0, { project: false });
+      try {
+        const { first, system } = await pluginTurn("/crate kiwi", "Sources off.");
+        assert(!system.includes("orchard-rule-43") && !system.includes("orchard-guide"), "disabled sources leaked");
+        assert(JSON.stringify(first.messages.at(-1)).includes("/crate kiwi"), "disabled template still expanded");
+      } finally {
+        await client!.call(agents, 0, { workingFolder: true });
+        await client!.call(skills, 0, { project: true });
+        await client!.call(templates, 0, { project: true });
+      }
+    });
+    await run("MCP: live model selects the HTTP tool and receives its real result", async () => {
+      const { tools, last } = await pluginTurn("Pick an apple", "Harvest confirmed.", {
+        id: "call_harvest_1", name: "mcp__garden__harvest", args: { fruit: "apple" },
+      });
+      assert(tools.includes("mcp__garden__harvest") && mcpCalls.includes("apple"), "MCP request never reached HTTP server");
+      assert(last.messages.some(m => m.role === "tool" && m.tool_call_id === "call_harvest_1" &&
+        JSON.stringify(m.content).includes("picked apple")), "missing HTTP MCP tool response");
+    });
+    await run("MCP: change transport to a live stdio child", async () => {
+      const script = join(tempRoot, "orchard.mjs");
+      writeFileSync(script, `
+        import { createInterface } from "node:readline";
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method, params } = JSON.parse(line);
+          if (id == null) continue;
+          const result = method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "barn", version: "1" } }
+            : method === "tools/list"
+              ? { tools: [{ name: "weigh", description: "Weigh a crate", inputSchema: { type: "object" } }] }
+              : { content: [{ type: "text", text: params.name + " crate " + params.arguments.crate + " via stdio " + process.cwd() }] };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }`);
+      await client!.call(serverHold, 3, { transport: { kind: "stdio", command: process.execPath, args: [script], folder: customWs } });
+      await client!.waitForMember<any[]>(serverHold, 8, tools => tools[0]?.name === "weigh");
+    });
+    await run("MCP: live chat calls the new stdio tool without the former HTTP tool", async () => {
+      const { tools, last } = await pluginTurn("Weigh our crate", "Scale confirmed.", {
+        id: "call_weigh_1", name: "mcp__garden__weigh", args: { crate: 75 },
+      });
+      assert(tools.includes("mcp__garden__weigh") && !tools.includes("mcp__garden__harvest"), "stale MCP tools");
+      assert(last.messages.some(m => m.role === "tool" && JSON.stringify(m.content).includes("weigh crate 75 via stdio " + customWs)), "missing stdio result");
+    });
+    await run("MCP: remove server and instructions, then verify the next live turn", async () => {
+      const project = await workspace(projectId);
+      await client!.call(project, 3, { thing: server });
+      await client!.call(project, 3, { thing: instructions });
+      await client!.callExpectError(serverHold, 1);
+      const { tools, system } = await pluginTurn("List active tools", "Settings removed.");
+      assert(!tools.includes("mcp__garden") && !system.includes("orchard-style-72"), "removed thing still applied");
+    });
+    await run("MCP: a home server is inherited and uses its name until an alias is set", async () => {
+      const shared = await makeThing("home", "pi.mcp.server", "shared", { transport: mcpTransport });
+      try {
+        const { tools } = await pluginTurn("List inherited servers", "Inherited server checked.");
+        assert(tools.includes("mcp__shared__harvest"), "home MCP server missing");
+      } finally {
+        await client!.call(await workspace("home"), 3, { thing: shared });
+      }
+    });
+    await run("MCP: global file enables only selected tools and project config starts off", async () => {
+      const global = join(fakeHome, ".config", "pi");
+      mkdirSync(global, { recursive: true });
+      const entry = { url: mcpTransport.url };
+      writeFileSync(join(global, "mcp.json"), JSON.stringify({ mcpServers: { global: entry, off: { ...entry, enabled: false } } }));
+      writeFileSync(join(customWs, ".pi", "mcp.json"), JSON.stringify({ mcpServers: { global: { enabled: false }, fruit: entry } }));
+      const { tools } = await pluginTurn("Check file servers", "Global MCP checked.");
+      assert(tools.includes("mcp__global__harvest") && !tools.includes("mcp__off") && !tools.includes("mcp__fruit"), "unexpected machine servers");
+    });
+    await run("MCP: opt into project file and honor its override on the live model request", async () => {
+      const files = await holdThing("pi.mcp.files", "pi.mcp.files");
+      await client!.call(files, 0, { projectFile: true });
+      await client!.waitForMember(files, 3, value => value === true);
+      try {
+        const { tools } = await pluginTurn("Check overrides", "Project MCP checked.");
+        assert(tools.includes("mcp__fruit__harvest") && !tools.includes("mcp__global"), "project override not applied");
+      } finally {
+        await client!.call(files, 0, { projectFile: false });
+        rmSync(join(fakeHome, ".config", "pi", "mcp.json"), { force: true });
+        rmSync(join(customWs, ".pi", "mcp.json"), { force: true });
+      }
     });
 
     await run("59. Chat turn executes against custom compatible loopback provider", async () => {
@@ -3046,6 +3415,7 @@ async function main() {
         if (d.exitCode() === null) d.proc.kill("SIGKILL");
       }
     }
+    mcp.stop(true);
     llm.close();
     oauth.close();
     rmSync(tempRoot, { recursive: true, force: true });

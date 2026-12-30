@@ -423,7 +423,7 @@ pub fn backup_service_set_folder_target(
     if !backup_is_full_path(folder_path) {
         fail .Invalid { code: BACKUP_INVALID_TARGET_CODE, key: "notFullPath", message: "backup: target path must be absolute" }
     }
-    let st = match try db.prepare("UPDATE backup_config SET target_id = ?1, target_type = 'folder', target_path = ?2 WHERE id = 1;") {
+    let st = match try db.prepare("UPDATE backup_config SET server_synced_head=CASE WHEN target_id=?1 THEN server_synced_head ELSE 0 END, server_status=CASE WHEN target_id=?1 THEN server_status ELSE NULL END, target_id = ?1, target_type = 'folder', target_path = ?2 WHERE id = 1;") {
         .Ok(s) => s
         .Err(e) => fail bsrv_sql_err(e)
     }
@@ -555,7 +555,8 @@ pub fn backup_server_record_commit(db: marrow.cyto_sqlite.Db) -> u64
 /// `server_last_seq`, and persists the bookmark JSON under `<data_dir>/backup/<target>/`.
 pub fn backup_server_flush(
     db: marrow.cyto_sqlite.Db,
-    now_ms: i64
+    now_ms: i64,
+    export_info: Option<(str, str)> = .None
 ) -> u64
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
     fails { BackupServiceError }
@@ -569,9 +570,17 @@ pub fn backup_server_flush(
     if snap.server_last_seq > snap.server_synced_head || snap.server_status is .None {
         let to_seq = snap.server_last_seq
         let after_seq = snap.server_synced_head
-        let payload = std.bytes.of_str("{\"server\":\"$name\",\"after\":$after_seq,\"to\":$to_seq}")
-        let _ = match try fs_sync_put_batch(tpath, name.clone(), after_seq, to_seq, snap.device_id.clone(), payload.view_of(), false, .Some(now_ms), false) {
-            .Ok(r) => r
+        if export_info.is_some() {
+            // Re-selecting a folder must append to its own existing history.
+            let (head, _) = web_backup_head(tpath, snap.device_id)
+            if head >= to_seq { fail .Io { message: "Backup history is ahead of this server" } }
+            after_seq = head
+        }
+        let extra = if export_info is .Some(info) { ",\"snapshot\":\"${info.0}/store.sqlite\",\"sessions\":${info.1}" } else { "" }
+        let payload = std.bytes.of_str("{\"server\":\"$name\",\"after\":$after_seq,\"to\":$to_seq$extra}")
+        match try fs_sync_put_batch(tpath, name.clone(), after_seq, to_seq, snap.device_id.clone(), payload.view_of(), false, .Some(now_ms), false) {
+            .Ok(.Created) => {}
+            .Ok(_) => { if export_info.is_some() { fail .Io { message: "Backup slot already exists" } } }
             .Err(e) => fail .Io { message: "server backup upload failed: $e" }
         }
         // Persist synced head WITHOUT bumping server_last_seq.
@@ -1411,4 +1420,111 @@ fn backup_session_delete_laned(
         bsrv_deactivate_old_uploads(db, session_id)
         backup_service_mark_session_deleted(db, session_id)?
     }
+}
+
+priv fn web_backup_values(db: marrow.cyto_sqlite.Db) -> Option<Vec<str>>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } {
+    let snap = (try backup_service_snapshot(db)).ok() ?? return .None
+    let target = "null"
+    if snap.target_path is .Some(path) && snap.target_id is .Some(tid) {
+        target = "{\"target\":${std.json.encode(tid)},\"type\":\"folder\",\"settings\":{\"machine\":\"local\",\"path\":${std.json.encode(path)}}}"
+    }
+    let enabled = (try backup_effective_enabled(db)).ok() ?? return .None
+    let status = if !enabled { "{\"kind\":\"paused\",\"reason\":\"off\"}" }
+        else if target == "null" { "{\"kind\":\"paused\",\"reason\":\"no_target\"}" }
+        else if snap.server_status == .Some("synced") && snap.server_synced_head == snap.server_last_seq { "{\"kind\":\"synced\"}" }
+        else { "null" }
+    let counts = web_lookup(db, "SELECT json_object('synced',count(*) FILTER(WHERE kind='synced'),
+        'retrying',count(*) FILTER(WHERE kind='retrying'),'paused',count(*) FILTER(WHERE kind='paused'),
+        'stopped',count(*) FILTER(WHERE kind='stopped')) FROM backup_states WHERE target_id=?1", snap.target_id ?? "") ?? return .None
+    let staged = (try std.sys.Fs.exists("${staged_dir_of(snap.data_dir)}/.complete")).ok() ?? false
+    let restoring = if staged { "{\"kind\":\"staged\"}" } else { "{\"kind\":\"idle\"}" }
+    .Some([counts, "$enabled", "\"Backup\"", restoring, status, target])
+}
+
+priv fn web_backup_folder(choice: str, data: str, device: str) -> Option<str>
+    needs { std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi } {
+    if json_opt_str_field(choice, "type") != .Some("folder") { return .None }
+    let settings = roam_raw(choice, "settings") ?? return .None
+    let machine = json_opt_str_field(settings, "machine") ?? return .None
+    let path = json_opt_str_field(settings, "path") ?? return .None
+    let .Open { target } = open_folder_target(machine, path, "local", data, false, false, .Some(device.clone())) else { return .None }
+    .Some(target.root)
+}
+
+priv fn web_backup_call(db: marrow.cyto_sqlite.Db, call: u64, method: u64, body: str, data: str, now: i64)
+    -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi } {
+    let snap = (try backup_service_snapshot(db)).ok() ?? return web_failure(call, "Backup unavailable")
+    let sessions = web_lookup(db, "SELECT CAST(count(*) AS TEXT) FROM rs_agents a JOIN rs_workspaces w ON w.id=a.session_id WHERE w.removed=0 AND w.kind=?1", "pi.sessions.session") ?? return web_failure(call, "Cannot check sessions")
+    if method == 2u64 { return web_result(call, if sessions == "0" { "true" } else { "false" }) }
+    if method == 4u64 {
+        let enabled = (try std.json.decode<bool>(body)).ok() ?? return web_failure(call, "Invalid backup switch")
+        if (try backup_service_set_enabled(db, enabled, true)).is_err() { return web_failure(call, "Cannot change backup switch") }
+        return web_result(call, "null")
+    }
+    if method == 5u64 && body == "null" {
+        if backup_policy_read_lock(data).target_locked || (try db.exec("UPDATE backup_config SET target_id=NULL,target_path=NULL,target_type=NULL,server_status=NULL,server_synced_head=0 WHERE id=1")).is_err() {
+            return web_failure(call, "Cannot clear target")
+        }
+        return web_result(call, "null")
+    }
+    if method == 1u64 || method == 3u64 {
+        if (try std.sys.Fs.exists("${staged_dir_of(data)}/.complete")).ok() ?? false {
+            return web_failure(call, backup_onboarding_message("restoreStaged"))
+        }
+        if method == 1u64 { return web_failure(call, "No restore in progress") }
+        if sessions != "0" { return web_failure(call, backup_onboarding_message("notNewPi")) }
+    }
+    // Native method 6 exports a consistent image, including committed WAL pages.
+    if method == 6u64 {
+        let .Ok((ready, root)) = try bsrv_check_ready_target(db) else { return web_failure(call, "Backup is off or has no available target") }
+        let .Open { target } = open_folder_target("local", root, "local", data, false, false, .Some(ready.device_id.clone()))
+            else { return web_failure(call, "Target unavailable") }
+        let key = (try mint_uuid_v4()).ok() ?? return web_failure(call, "Cannot allocate export")
+        let dir = "$root/export-$key"
+        if target.root != root || posix_mkdir_mode(dir, 0o700u32) != 0 { return web_failure(call, "Cannot create export") }
+        let file = "$dir/store.sqlite"
+        if !web_sql(db, "VACUUM INTO ?1", [file.clone()]) || RoamNetFfi.chmod(std.bytes.of_str(file).view_of(), 0o600u32) < 0
+            || RoamNetFfi.fsync_dir(std.bytes.of_str(dir).view_of()) < 0 || (try backup_server_record_commit(db)).is_err() {
+            bf_rm_rf(dir)
+            return web_failure(call, "Backup failed")
+        }
+        if (try backup_server_flush(db, now, .Some(("export-$key", sessions.clone())))).is_err() {
+            return web_failure(call, "Cannot publish backup")
+        }
+        return web_result(call, "{\"device\":${std.json.encode(snap.device_id)},\"path\":${std.json.encode(file)},\"sessions\":$sessions}")
+    }
+    let choice = if method == 3u64 { roam_raw(body, "target") ?? "" } else { body.clone() }
+    let root = web_backup_folder(choice, data, snap.device_id) ?? return web_failure(call, "Invalid folder target")
+    if method == 5u64 {
+        if snap.target_path == .Some(root.clone()) { return web_result(call, "null") }
+        let tid = (try mint_uuid_v4()).ok() ?? return web_failure(call, "Cannot allocate target")
+        if (try backup_service_set_folder_target(db, tid, root, true)).is_err() { return web_failure(call, "Cannot change target") }
+        return web_result(call, "null")
+    }
+    let backups = backups_at_folder(root)
+    if method == 3u64 {
+        for item in backups {
+            if json_opt_str_field(body, "device") == .Some(item.device.clone()) {
+                if !web_restore_image_valid(root, item.device) { return web_failure(call, "Missing or corrupt SQLite backup") }
+                return web_failure(call, backup_onboarding_message("notSupervised"))
+            }
+        }
+        return web_failure(call, backup_onboarding_message("noBackupThere"))
+    }
+    if method != 0u64 { return web_failure(call, "Invalid backup operation") }
+    let w = std.json.Writer.new()
+    w.array { mut a =>
+        for item in backups {
+            let (_, meta) = web_backup_head(root, item.device)
+            let count = json_opt_u64_field(meta, "sessions") ?? item.sessions
+            a.object { mut row =>
+                row.field_str("device", item.device)
+                write_raw_json_field(mut row, "name", std.json.encode(item.name))
+                write_raw_json_field(mut row, "backedUpAt", std.json.encode(item.backed_up_at))
+                row.field_u64("sessions", count)
+            }
+        }
+    }
+    web_result(call, w.finish())
 }

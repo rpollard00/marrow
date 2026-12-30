@@ -1004,3 +1004,126 @@ pub fn mcp_change_transport_checked(
     }
     .Ok(committed)
 }
+
+priv fn web_mcp_spec(name: str, transport: str) -> Option<marrow.mito_drivers.McpServerSpec> {
+    let kind = json_opt_str_field(transport, "kind") ?? return .None
+    if kind == "http" {
+        let url = json_opt_str_field(transport, "url") ?? return .None
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 2048u64
+            || marrow.mito_mcp.url_carries_credentials(url) { return .None }
+        return .Some(marrow.mito_drivers.McpServerSpec { name: name.clone(), url: .Some(url) })
+    }
+    if kind != "stdio" { return .None }
+    let command = json_opt_str_field(transport, "command") ?? return .None
+    let args = (try std.json.decode<Vec<str>>(roam_raw(transport, "args") ?? "[]")).ok() ?? return .None
+    if command.trim().is_empty() || command.len() > 4096u64 || command.contains("\0") || args.len() > 256u64 { return .None }
+    for arg in args { if arg.len() > 4096u64 || arg.contains("\0") { return .None } }
+    let folder = json_opt_str_field(transport, "folder") ?? ""
+    if roam_raw(transport, "folder").is_some() && !folder.starts_with("/") { return .None }
+    .Some(web_stdio_spec(name, command, args.view_of(), folder, []))
+}
+
+// McpServerSpec has no cwd field. Use env's direct argv form to place the
+// child without changing the daemon's cwd or interpreting a shell command.
+priv fn web_stdio_spec(name: str, command: str, args: [str], folder: str, env: [(str, str)]) -> marrow.mito_drivers.McpServerSpec {
+    let argv: Vec<str> = []
+    if !folder.is_empty() {
+        argv.push("-C")
+        argv.push(folder.clone())
+    }
+    argv.push("--")
+    for pair in env { argv.push("${pair.0}=${pair.1}") }
+    argv.push(command.clone())
+    for arg in args { argv.push(arg.clone()) }
+    marrow.mito_drivers.McpServerSpec { name: name.clone(), command: .Some("/usr/bin/env"), args: move argv }
+}
+
+priv fn web_mcp_catalog(name: str, transport: str) -> Option<(str, str)>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, marrow.sys.PiSysFfi } {
+    let spec = web_mcp_spec(name, transport) ?? return .None
+    let tools = (try mcp_list_tools_for_spec(spec)).ok() ?? return .None
+    let rows = std.json.Writer.new()
+    rows.array { mut rows =>
+        for t in tools {
+            rows.object { mut w =>
+                w.field_str("name", t.name)
+                w.field_str("description", t.description)
+                w.field_str("title", "")
+            }
+        }
+    }
+    let schemas = std.json.Writer.new()
+    schemas.object { mut schemas =>
+        for t in tools { write_raw_json_field(mut schemas, t.name, t.input_schema_json) }
+    }
+    .Some((rows.finish(), schemas.finish()))
+}
+
+priv fn web_mcp_values(db: marrow.cyto_sqlite.Db, id: str, name: str) -> Option<Vec<str>> needs { marrow.cyto_sqlite.SqlSys } {
+    let .Ok(st) = try db.prepare("SELECT alias,schemas,tools,transport FROM roam_mcp_servers WHERE thing=?1") else { return .None }
+    defer st.finalize()
+    if (try st.bind_text(1, id)).is_err() || (try st.step()) != .Ok(.Row) { return .None }
+    let alias = std.json.encode((try st.col_text(0)).ok() ?? "")
+    let schemas = (try st.col_text(1)).ok() ?? return .None
+    let tools = (try st.col_text(2)).ok() ?? return .None
+    let transport = (try st.col_text(3)).ok() ?? return .None
+    let status = "{\"kind\":\"connected\"}"
+    .Some([alias, schemas, "\"\"", name.clone(), "{}", "false", "null", status, tools, transport])
+}
+
+priv fn web_mcp_call(db: marrow.cyto_sqlite.Db, id: str, call: u64, method: u64, body: str) -> marrow.ribo_chord.WireFrame
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, marrow.sys.PiSysFfi } {
+    let name = web_lookup(db, "SELECT name FROM rs_things WHERE id=?1", id) ?? return web_failure(call, "Unknown MCP server")
+    if method == 2u64 {
+        let alias = json_opt_str_field(body, "alias") ?? return web_failure(call, "Missing alias")
+        if alias.len() <= 100u64 && web_sql(db, "UPDATE roam_mcp_servers SET alias=?2 WHERE thing=?1", [id.clone(),alias]) {
+            return web_result(call, "null")
+        }
+    }
+    let transport = if method == 3u64 { roam_raw(body, "transport") ?? "" }
+        else { web_lookup(db, "SELECT transport FROM roam_mcp_servers WHERE thing=?1", id) ?? "" }
+    if method == 1u64 || method == 3u64 {
+        let (tools, schemas) = web_mcp_catalog(name, transport) ?? return web_failure(call, "Cannot discover MCP tools")
+        if web_sql(db, "UPDATE roam_mcp_servers SET transport=?2,tools=?3,schemas=?4 WHERE thing=?1", [id.clone(),transport.clone(),tools,schemas]) {
+            return web_result(call, "null")
+        }
+    }
+    if method == 0u64 {
+        let spec = web_mcp_spec(name, transport) ?? return web_failure(call, "Invalid MCP transport")
+        let tool = json_opt_str_field(body, "tool") ?? return web_failure(call, "Missing tool")
+        let args = roam_raw(body, "arguments") ?? "{}"
+        if (try mcp_call_tool_for_spec(spec, tool, args)) is .Ok(result) {
+            return web_result(call, encode_mcp_call_result_json(result))
+        }
+    }
+    web_failure(call, "MCP operation failed")
+}
+
+priv fn web_mcp_servers(db: marrow.cyto_sqlite.Db, session: str, cwd: str, home: str, files: bool)
+    -> Vec<marrow.mito_drivers.McpServerSpec> needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } {
+    let out: Vec<marrow.mito_drivers.McpServerSpec> = []
+    for row in web_stored_things(db, session, WEB_MCP, "") ?? [] {
+        let raw = web_lookup(db, "SELECT transport FROM roam_mcp_servers WHERE thing=?1", row.0) ?? continue
+        let alias = web_lookup(db, "SELECT alias FROM roam_mcp_servers WHERE thing=?1 AND alias<>''", row.0) ?? row.2
+        if web_mcp_spec(alias, raw) is .Some(spec) { out.push(spec) }
+    }
+    if !files { return out }
+    let sw = (try mcp_files_read(db, MCP_PI_FILES_ID)).ok() ?? return out
+    let machine = if sw.machine_file { (try std.sys.Fs.read_text("$home/.config/pi/mcp.json")).ok() ?? "" } else { "" }
+    let project = if sw.project_file { (try std.sys.Fs.read_text("$cwd/.pi/mcp.json")).ok() ?? "" } else { "" }
+    let global = marrow.mito_mcp.parse_machine_file(machine)
+    let local = marrow.mito_mcp.parse_project_file(project, global.servers.view_of())
+    let location = marrow.mito_mcp.location_config(.Some(global), .Some(local))
+    for server in location.servers {
+        if !server.enabled { continue }
+        match server.transport.clone() {
+            .Http { url } => out.push(marrow.mito_drivers.McpServerSpec { name: server.name.clone(), url: .Some(url) })
+            .Stdio { command, args, env, cwd: dir } => {
+                let folder = dir ?? cwd.clone()
+                if !folder.starts_with("/") { folder = std.path.join(cwd, folder) }
+                out.push(web_stdio_spec(server.name, command, args.view_of(), folder, env.view_of()))
+            }
+        }
+    }
+    out
+}
