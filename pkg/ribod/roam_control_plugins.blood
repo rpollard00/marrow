@@ -136,6 +136,10 @@ pub fn control_init_db(db: marrow.cyto_sqlite.Db) -> ()
         db,
         "CREATE TABLE IF NOT EXISTS roam_ctrl_applies (seq INTEGER PRIMARY KEY AUTOINCREMENT, applied_count INTEGER NOT NULL, at_ms INTEGER NOT NULL) STRICT;"
     )?
+    cp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_ctrl_tickets (ticket TEXT PRIMARY KEY, source_path TEXT NOT NULL, plugin_name TEXT NOT NULL, version TEXT NOT NULL, requires_csv TEXT NOT NULL DEFAULT '', offered_csv TEXT NOT NULL DEFAULT '') STRICT;"
+    )?
 }
 
 priv fn cp_split_csv(csv: str) -> Vec<str> {
@@ -448,6 +452,224 @@ pub fn control_install_folder_source(
     (row, lines)
 }
 
+/// Preview result for `control_preview_source` (`sources-e2e.test.ts` `#1845`).
+@derive(Eq, Show)
+pub struct ControlPreviewResult {
+    pub ticket: str
+    pub plugin_name: str
+    pub version: str
+    pub offered: Vec<str>
+}
+
+priv fn cp_plugin_is_on(db: marrow.cyto_sqlite.Db, plugin_name: str) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ControlPluginError }
+{
+    let st = match try db.prepare("SELECT is_on FROM roam_ctrl_plugins WHERE name = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, plugin_name)
+    match try st.step() {
+        .Ok(.Row) => .Some(st.col_i64(0) == 1i64)
+        _ => .None
+    }
+}
+
+priv fn cp_join_csv(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out = "$out," }
+        out = "$out${items[i]}"
+    }
+    out
+}
+
+/// Reads real `plugin.json` from `source_path`, inspects required plugins currently switched off,
+/// records a ticket in SQLite `roam_ctrl_tickets`, and offers those requirements (`#1845`).
+pub fn control_preview_source(
+    db: marrow.cyto_sqlite.Db,
+    source_path: str,
+) -> ControlPreviewResult
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let manifest_path = std.path.join(source_path, "plugin.json")
+    let raw_bytes = match try std.sys.Fs.read(manifest_path) {
+        .Ok(b) => b
+        .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
+    }
+    let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
+        ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
+    let pname = cp_json_str(raw_text, "name")
+        ?? fail .Invalid { message: "plugin.json missing 'name'" }
+    let version = cp_json_str(raw_text, "version") ?? "0.0.0"
+    let reqs = cp_json_str_array(raw_text, "requires") ?? []
+    let offered: Vec<str> = []
+    for i in 0..reqs.len() {
+        if cp_plugin_is_on(db, reqs[i])? == .Some(false) {
+            offered.push(reqs[i].clone())
+        }
+    }
+    let ticket = "tkt:$pname:$version"
+    let reqs_csv = cp_join_csv(reqs.view_of())
+    let offered_csv = cp_join_csv(offered.view_of())
+    let st = match try db.prepare("INSERT OR REPLACE INTO roam_ctrl_tickets(ticket, source_path, plugin_name, version, requires_csv, offered_csv) VALUES(?1, ?2, ?3, ?4, ?5, ?6);") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    defer st.finalize()
+    let _ = try st.bind_text(1, ticket)
+    let _ = try st.bind_text(2, source_path)
+    let _ = try st.bind_text(3, pname)
+    let _ = try st.bind_text(4, version)
+    let _ = try st.bind_text(5, reqs_csv)
+    let _ = try st.bind_text(6, offered_csv)
+    let _ = try st.step()
+    ControlPreviewResult { ticket, plugin_name: pname, version, offered }
+}
+
+/// Installs a previewed source ticket, verifying no requirement changed switch state since preview
+/// and turning on the requested `turn_on` requirements in SQLite (`#1845`).
+pub fn control_install_with_ticket(
+    db: marrow.cyto_sqlite.Db,
+    db_path: str,
+    ticket: str,
+    turn_on: [str],
+) -> (ControlSourceRow, bool)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let st = match try db.prepare("SELECT source_path, plugin_name, version, requires_csv, offered_csv FROM roam_ctrl_tickets WHERE ticket = ?1 LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, ticket)
+    let row_opt: Option<(str, str, str, str, str)> = match try st.step() {
+        .Ok(.Row) => {
+            .Some((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+                (try st.col_text(3)).ok() ?? "",
+                (try st.col_text(4)).ok() ?? "",
+            ))
+        }
+        _ => .None
+    }
+    st.finalize()
+    let .Some((source_path, pname, version, reqs_csv, offered_csv)) = row_opt else {
+        fail .NotFound { message: "unknown ticket: $ticket" }
+    }
+    let reqs = cp_split_csv(reqs_csv)
+    let offered = cp_split_csv(offered_csv)
+    for i in 0..reqs.len() {
+        let was_offered = false
+        for j in 0..offered.len() {
+            if offered[j] == reqs[i] { was_offered = true; break }
+        }
+        let now_on = cp_plugin_is_on(db, reqs[i])?
+        if !was_offered && now_on == .Some(false) {
+            fail .Invalid { message: "refused: requirement ${reqs[i]} was switched off after preview" }
+        }
+    }
+    let switched = false
+    if !turn_on.is_empty() {
+        let _ = control_switch_plugins(db, db_path, turn_on, true)?
+        switched = true
+    }
+    let s_ins = match try db.prepare("INSERT INTO roam_ctrl_sources(source, layer, plugins_csv) VALUES(?1, 'app', ?2) ON CONFLICT(source) DO UPDATE SET plugins_csv = excluded.plugins_csv;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    defer s_ins.finalize()
+    let _ = try s_ins.bind_text(1, source_path)
+    let _ = try s_ins.bind_text(2, pname)
+    let _ = try s_ins.step()
+    control_register_plugin(db, pname, "yours", version, source_path, reqs_csv, true)?
+    let d_tkt = match try db.prepare("DELETE FROM roam_ctrl_tickets WHERE ticket = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail cp_sql_err(e)
+    }
+    defer d_tkt.finalize()
+    let _ = try d_tkt.bind_text(1, ticket)
+    let _ = try d_tkt.step()
+    (ControlSourceRow { source: source_path, layer: "app", plugins: [pname] }, switched)
+}
+
+/// Updates all listed plugin sources as one batch, judging the post-update plugin name set
+/// together so one source giving up a name another takes succeeds atomically (`#1849`).
+pub fn control_update_all_sources(
+    db: marrow.cyto_sqlite.Db,
+    source_paths: [str],
+) -> Vec<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    fails { ControlPluginError }
+{
+    control_init_db(db)?
+    let staged: Vec<(str, str, str, str)> = [] // (source, new_name, new_version, reqs_csv)
+    let target_names: Vec<str> = []
+    for i in 0..source_paths.len() {
+        let src = source_paths[i]
+        let manifest_path = std.path.join(src, "plugin.json")
+        let raw_bytes = match try std.sys.Fs.read(manifest_path) {
+            .Ok(b) => b
+            .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
+        }
+        let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
+            ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
+        let pname = cp_json_str(raw_text, "name")
+            ?? fail .Invalid { message: "plugin.json missing 'name'" }
+        let version = cp_json_str(raw_text, "version") ?? "0.0.0"
+        let reqs_csv = cp_join_csv((cp_json_str_array(raw_text, "requires") ?? []).view_of())
+        for j in 0..target_names.len() {
+            if target_names[j] == pname {
+                fail .Invalid { message: "duplicate plugin name in update batch: $pname" }
+            }
+        }
+        target_names.push(pname.clone())
+        staged.push((src.clone(), pname, version, reqs_csv))
+    }
+    let outcomes: Vec<(str, str)> = []
+    cp_exec(db, "BEGIN IMMEDIATE;")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try db.exec("ROLLBACK;")
+        }
+    }
+    // Clear old plugin rows owned by the sources in this batch before writing new names.
+    for i in 0..staged.len() {
+        let src = staged[i].0
+        let del = match try db.prepare("DELETE FROM roam_ctrl_plugins WHERE dir_path = ?1;") {
+            .Ok(s) => s
+            .Err(e) => fail cp_sql_err(e)
+        }
+        let _ = try del.bind_text(1, src)
+        let _ = try del.step()
+        del.finalize()
+    }
+    for i in 0..staged.len() {
+        let (src, pname, version, reqs_csv) = staged[i]
+        let up_s = match try db.prepare("INSERT INTO roam_ctrl_sources(source, layer, plugins_csv) VALUES(?1, 'app', ?2) ON CONFLICT(source) DO UPDATE SET plugins_csv = excluded.plugins_csv;") {
+            .Ok(s) => s
+            .Err(e) => fail cp_sql_err(e)
+        }
+        let _ = try up_s.bind_text(1, src)
+        let _ = try up_s.bind_text(2, pname)
+        let _ = try up_s.step()
+        up_s.finalize()
+        control_register_plugin(db, pname, "yours", version, src, reqs_csv, true)?
+        outcomes.push((src.clone(), "updated"))
+    }
+    cp_exec(db, "COMMIT;")?
+    committed = true
+    outcomes
+}
+
 /// Lists installed plugin sources (`#1775`, `#1879`).
 pub fn control_list_sources(db: marrow.cyto_sqlite.Db) -> Vec<ControlSourceRow>
     needs { marrow.cyto_sqlite.SqlSys }
@@ -715,6 +937,54 @@ pub fn control_dispatch_json(
             }
             w.field_array("lines") { mut w =>
                 for i in 0..lines.len() { w.str(lines[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.preview" {
+        let source = cp_json_str(args_json, "source")
+            ?? fail .Invalid { message: "control.preview requires string 'source'" }
+        let p = control_preview_source(db, source)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "ready")
+            w.field_str("ticket", p.ticket)
+            w.field_str("plugin", p.plugin_name)
+            w.field_str("version", p.version)
+            w.field_array("offered") { mut w =>
+                for i in 0..p.offered.len() { w.str(p.offered[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.install_ticket" {
+        let ticket = cp_json_str(args_json, "ticket")
+            ?? fail .Invalid { message: "control.install_ticket requires string 'ticket'" }
+        let turn_on = cp_json_str_array(args_json, "turnOn") ?? []
+        let (row, switched) = control_install_with_ticket(db, db_path, ticket, turn_on.view_of())?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("kind", "installed")
+            w.field_bool("switched", switched)
+            w.field_array("plugins") { mut w =>
+                for i in 0..row.plugins.len() { w.str(row.plugins[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "control.update_all" {
+        let sources = cp_json_str_array(args_json, "sources")
+            ?? fail .Invalid { message: "control.update_all requires 'sources' array" }
+        let outcomes = control_update_all_sources(db, sources.view_of())?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("sources") { mut w =>
+                for i in 0..outcomes.len() {
+                    w.object { mut w =>
+                        w.field_str("source", outcomes[i].0)
+                        w.field_str("outcome", outcomes[i].1)
+                    }
+                }
             }
         }
         return w.finish()
