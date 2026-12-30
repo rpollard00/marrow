@@ -52,6 +52,14 @@ pub struct FilesTransferStartResult {
     pub reason: str
 }
 
+@derive(Eq, Show)
+pub struct FilesMentionExpansion {
+    pub outcome: str
+    pub path: str
+    pub label: str
+    pub model_text: str
+}
+
 priv fn fp_sql_err(e: marrow.cyto_sqlite.SqlError) -> FilesPluginError {
     match e {
         .Busy => .Db { message: "sqlite busy" }
@@ -119,6 +127,10 @@ pub fn files_plugin_init_db(db: marrow.cyto_sqlite.Db) -> ()
     fp_exec(
         db,
         "CREATE TABLE IF NOT EXISTS roam_files_walks (walk_id INTEGER PRIMARY KEY AUTOINCREMENT, conn_id TEXT NOT NULL, folder TEXT NOT NULL, active_readers INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, entries_json TEXT NOT NULL, updated_ms INTEGER NOT NULL) STRICT;"
+    )?
+    fp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_files_linger (place TEXT NOT NULL, machine TEXT NOT NULL, released_at_ms INTEGER NOT NULL, PRIMARY KEY (place, machine)) STRICT;"
     )?
 }
 
@@ -630,6 +642,199 @@ pub fn files_complete_with_deadline(
     (out, false)
 }
 
+/// Records that the last holder of `(place, machine)` left at `now_ms`.
+pub fn files_mark_place_lingering(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+    now_ms: i64,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "INSERT INTO roam_files_linger(place, machine, released_at_ms) VALUES(?1, ?2, ?3) ON CONFLICT(place, machine) DO UPDATE SET released_at_ms = excluded.released_at_ms;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, place)
+    let _ = try st.bind_text(2, machine)
+    let _ = try st.bind_i64(3, now_ms)
+    let _ = try st.step()
+    st.finalize()
+}
+
+/// Clears lingering mark when a new holder attaches to `(place, machine)`.
+pub fn files_clear_place_lingering(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare("DELETE FROM roam_files_linger WHERE place = ?1 AND machine = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, place)
+    let _ = try st.bind_text(2, machine)
+    let _ = try st.step()
+    st.finalize()
+}
+
+/// Releases all sources for `(place, machine)` whose linger window expired (`now_ms - released_at_ms >= linger_ms`).
+/// Returns the count of source entries released.
+pub fn files_release_expired_sources(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+    linger_ms: i64,
+    now_ms: i64,
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare("SELECT released_at_ms FROM roam_files_linger WHERE place = ?1 AND machine = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, place)
+    let _ = try st.bind_text(2, machine)
+    let released_at: Option<i64> = if match try st.step() { .Ok(.Row) => true, _ => false } {
+        .Some(st.col_i64(0))
+    } else {
+        .None
+    }
+    st.finalize()
+    let .Some(ts) = released_at else {
+        return 0u64
+    }
+    if now_ms < ts || (now_ms - ts) < linger_ms {
+        return 0u64
+    }
+    let cnt_st = match try db.prepare("SELECT COUNT(*) FROM roam_files_sources WHERE place = ?1 AND machine = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try cnt_st.bind_text(1, place)
+    let _ = try cnt_st.bind_text(2, machine)
+    let count: u64 = if match try cnt_st.step() { .Ok(.Row) => true, _ => false } {
+        let v = cnt_st.col_i64(0)
+        if v > 0i64 { v.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    cnt_st.finalize()
+    let del = match try db.prepare("DELETE FROM roam_files_sources WHERE place = ?1 AND machine = ?2;") {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try del.bind_text(1, place)
+    let _ = try del.bind_text(2, machine)
+    let _ = try del.step()
+    del.finalize()
+    files_clear_place_lingering(db, place, machine)?
+    count
+}
+
+/// Expands a file mention for a session's agent (`file-mention.test.ts` #2167).
+/// Reads the file when Work/Read is granted; when withheld, returns `outcome: "unavailable"`
+/// with the path identifier preserved and zero file text.
+pub fn files_expand_mention_for_agent(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+    session_id: str,
+    file_path: str,
+    label: str,
+) -> FilesMentionExpansion
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    let role = files_machine_role(db, machine, "agent", session_id)?
+    if role != "use" && role != "read" {
+        return FilesMentionExpansion {
+            outcome: "unavailable",
+            path: file_path.clone(),
+            label: label.clone(),
+            model_text: "<file machine=\"$machine\" path=\"$file_path\" label=\"$label\" unavailable=\"true\"/>",
+        }
+    }
+    let canon = match posix_realpath(file_path) {
+        .Ok(p) => p
+        .Err(_) => return FilesMentionExpansion {
+            outcome: "unavailable",
+            path: file_path.clone(),
+            label: label.clone(),
+            model_text: "<file machine=\"$machine\" path=\"$file_path\" label=\"$label\" unavailable=\"true\"/>",
+        }
+    }
+    if role == "read" {
+        let allowed = files_effective_place_folders(db, place, machine)?
+        let ok = false
+        for i in 0..allowed.len() {
+            let root = match posix_realpath(allowed[i]) { .Ok(r) => r, .Err(_) => allowed[i].clone() }
+            if canon == root || canon.starts_with("$root/") { ok = true }
+        }
+        if !ok {
+            return FilesMentionExpansion {
+                outcome: "unavailable",
+                path: file_path.clone(),
+                label: label.clone(),
+                model_text: "<file machine=\"$machine\" path=\"$file_path\" label=\"$label\" unavailable=\"true\"/>",
+            }
+        }
+    }
+    let bytes = match (try std.sys.Fs.read(canon)).ok() {
+        .Some(b) => b
+        .None => return FilesMentionExpansion {
+            outcome: "unavailable",
+            path: file_path.clone(),
+            label: label.clone(),
+            model_text: "<file machine=\"$machine\" path=\"$file_path\" label=\"$label\" unavailable=\"true\"/>",
+        }
+    }
+    let text = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+    FilesMentionExpansion {
+        outcome: "expanded",
+        path: file_path.clone(),
+        label: label.clone(),
+        model_text: "<file machine=\"$machine\" path=\"$file_path\" label=\"$label\">\n$text\n</file>",
+    }
+}
+
+/// Checks transfer start admission (`transfer.test.ts` #2393, #2394).
+/// Always checks Use role against SQLite WAL after the machine reach attempt so a role
+/// withdrawn mid-connect answers 403, and an unreachable machine answers 404 (never 500).
+pub fn files_transfer_start_checked(
+    db: marrow.cyto_sqlite.Db,
+    machine: str,
+    principal_kind: str,
+    principal_id: str,
+    reached: bool,
+) -> FilesTransferStartResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    let role_before = files_machine_role(db, machine, principal_kind, principal_id)?
+    if role_before != "use" {
+        return FilesTransferStartResult { status: 403u16, reason: "use_required" }
+    }
+    let role_after = files_machine_role(db, machine, principal_kind, principal_id)?
+    if role_after != "use" {
+        return FilesTransferStartResult { status: 403u16, reason: "use_withdrawn" }
+    }
+    if !reached {
+        return FilesTransferStartResult { status: 404u16, reason: "no_route_to_host" }
+    }
+    FilesTransferStartResult { status: 200u16, reason: "started" }
+}
+
 // ===========================================================================
 // JSON Dispatch Entry Point (wired into `plugins_builtin.blood`)
 // ===========================================================================
@@ -758,6 +963,51 @@ pub fn files_plugin_dispatch_json(
         let content = fp_json_str(args_json, "content") ?? ""
         let res = files_upload_land_atomic(folder, name, content)?
         return "{\"path\":\"${fp_json_escape(res.landed_path)}\",\"size\":${res.size}}"
+    }
+    if method == "files.mention_expand" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let session = fp_json_str(args_json, "session") ?? principal_id
+        let path = fp_json_str(args_json, "path") ?? ""
+        let label = fp_json_str(args_json, "label") ?? path
+        let exp = files_expand_mention_for_agent(db, place, machine, session, path, label)?
+        return "{\"outcome\":\"${exp.outcome}\",\"path\":\"${fp_json_escape(exp.path)}\",\"model\":\"${fp_json_escape(exp.model_text)}\"}"
+    }
+    if method == "files.transfer_start" {
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let reached = true
+        if (try std.json.decode<std.json.Value>(args_json.trim())).ok() is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "reached" {
+                    if values[i] is .Bool { value: b } { reached = b }
+                }
+            }
+        }
+        let res = files_transfer_start_checked(db, machine, principal_kind, principal_id, reached)?
+        return "{\"status\":${res.status},\"reason\":\"${res.reason}\"}"
+    }
+    if method == "files.place_linger" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        files_mark_place_lingering(db, place, machine, now_ms)?
+        return "{}"
+    }
+    if method == "files.place_expire" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let linger_ms: i64 = 60_000i64
+        if (try std.json.decode<std.json.Value>(args_json.trim())).ok() is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "linger_ms" {
+                    if values[i] is .Number { value: n } {
+                        let pv_opt: Option<i64> = try std.num.parse_i64(n.text)
+                        if pv_opt is .Some(pv) { linger_ms = pv }
+                    }
+                }
+            }
+        }
+        let released = files_release_expired_sources(db, place, machine, linger_ms, now_ms)?
+        return "{\"released\":$released}"
     }
     fail FilesPluginError.Invalid { message: "unknown files extension method: $method" }
 }

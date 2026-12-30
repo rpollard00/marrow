@@ -1355,6 +1355,48 @@ pub fn DurableHarness.task_abort_handler_crash(
     .Running
 }
 
+/// Persists a fault record for `task_id` using the extension pinned at task creation,
+/// so replacing the extension later still attributes the fault to the one that ran (`#22985`, `#22986`).
+pub fn DurableHarness.task_fault_with_reason(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    reason: str,
+    message: str,
+    now_ms: i64
+) -> TaskFaultInfo
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "Task ${task_id.raw} does not exist" }
+    }
+    let st = harness.get_task_restart_state(task_id)?
+    let info = TaskFaultInfo {
+        task_id: task_id.raw
+        conversation_id: task.conversation_id.raw
+        extension: st.extension.clone()
+        reason: reason.clone()
+        message: message.clone()
+    }
+    harness.save_task_fault_info(info.clone(), now_ms)?
+    let failed_task = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: .Terminal { outcome: .Failed { error: message.clone() } }
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    update_task_record(mut harness, failed_task, now_ms)?
+    info
+}
+
 pub fn DurableHarness.save_task_fault_info(
     mut harness: DurableHarness,
     info: TaskFaultInfo,
@@ -2182,6 +2224,7 @@ pub struct GenerationStateDoc {
     pub result_text: Option<str>,
     pub overflow_attempts: u32,
     pub legacy_running_retry: bool,
+    pub poll_in_flight: bool,
 }
 
 priv fn find_generation_state(
@@ -2296,6 +2339,7 @@ pub fn DurableHarness.generation_begin(
         result_text: .None
         overflow_attempts: 0u32
         legacy_running_retry: false
+        poll_in_flight: false
     }
     harness.save_generation_state(state.clone(), now_ms)?
     state
@@ -2384,17 +2428,42 @@ pub enum GenerationRecoveryOutcome {
 /// Crash-recovery pass for a conversation's generation: converts a committed partial
 /// once into an aborted assistant entry, keeps retry backoff/poll sleep state, and fails
 /// `no_model` when the pinned model is no longer registered.
-pub fn DurableHarness.generation_recover(
+pub fn DurableHarness.generation_recover_with_policy(
     mut harness: DurableHarness,
     conv_id: marrow.cyto_core.ConversationId,
     registered_models: Vec<str>,
-    now_ms: i64
+    restart_limit: Option<u32>,
+    now_ms: i64,
+    cancel_deferred: () -> ()
 ) -> GenerationRecoveryOutcome
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
     let .Some(state) = harness.get_generation_state(conv_id)? else {
         return .NoPartialRetried
+    }
+    let tid_chk = marrow.cyto_core.TaskId.new(state.task_id)
+    let over_limit = match restart_limit {
+        .Some(lim) => {
+            let rst = harness.get_task_restart_state(tid_chk)?
+            rst.restarts > lim
+        }
+        .None => false
+    }
+    if over_limit {
+        let cleared = state.clone()
+        cleared.partial_committed = false
+        cleared.partial_text = ""
+        cleared.poll_in_flight = false
+        cleared.phase = "failed_restart_limit"
+        harness.save_generation_state(cleared, now_ms)?
+        if state.deferred_handle is .Some(_) {
+            cancel_deferred()
+        }
+        if snapshot_task_exists(harness, tid_chk)? {
+            finalize_task_failed(mut harness, tid_chk, "restart_limit", now_ms)?
+        }
+        return .NoModelFailed
     }
     let converted_text = ""
     let converted = false
@@ -2420,6 +2489,22 @@ pub fn DurableHarness.generation_recover(
         return .RetrySleeping { at_ms: at }
     }
     if state.phase == "poll" || state.deferred_handle is .Some(_) {
+        // Interrupted in-flight poll (`#22999`, `#23000`): charge even if clock moved backwards,
+        // and cancel deferred response when retries are disabled.
+        if state.poll_in_flight {
+            next.poll_in_flight = false
+            next.deferred_fetches += 1u32
+            if !state.retry_enabled {
+                cancel_deferred()
+                next.phase = "failed_interrupted"
+                harness.save_generation_state(next, now_ms)?
+                let tid = marrow.cyto_core.TaskId.new(state.task_id)
+                if snapshot_task_exists(harness, tid)? {
+                    finalize_task_failed(mut harness, tid, "interrupted", now_ms)?
+                }
+                return .NoModelFailed
+            }
+        }
         if state.poll_at_ms > now_ms {
             let next2 = next.clone()
             harness.save_generation_state(next2, now_ms)?
@@ -2504,6 +2589,18 @@ pub fn DurableHarness.generation_recover(
         return .ConvertedAborted { text: converted_text, retry_scheduled }
     }
     .NoPartialRetried
+}
+
+pub fn DurableHarness.generation_recover(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    registered_models: Vec<str>,
+    now_ms: i64
+) -> GenerationRecoveryOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    harness.generation_recover_with_policy(conv_id, registered_models, .None, now_ms) { => () }?
 }
 
 priv fn snapshot_task_exists(
@@ -3404,8 +3501,12 @@ pub fn DurableHarness.schedule_blocked_tasks(
         }
         if found_ver is .None {
             if t.abort_requested {
-                if harness.orphan_task_and_retire_docs(tid, "missing_task", now_ms)? {
-                    out.push(tid)
+                // Keep a restart-marked missing-def task waiting until an explicit abort arrives (`#22841`).
+                let rst = harness.get_task_restart_state(tid)?
+                if rst.abort_reason != .Some("restart") {
+                    if harness.orphan_task_and_retire_docs(tid, "missing_task", now_ms)? {
+                        out.push(tid)
+                    }
                 }
             }
         } else if found_ver is .Some(fv) {
