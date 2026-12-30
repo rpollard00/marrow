@@ -22,6 +22,7 @@ pub const TERMINALS_CONTRACT_NAME: str = "pi.terminals.terminals"
 pub const TERMINALS_CONTRACT_VERSION: u64 = 1u64
 pub const TERMINAL_TOOLS_CONTRACT_NAME: str = "pi.terminals.terminal-tools"
 pub const TERMINAL_TOOLS_CONTRACT_VERSION: u64 = 1u64
+pub const OUTPUT_PUMP_SLICE_BYTES: u64 = 65536u64
 
 /// Byte ring buffer tracking absolute stream offsets.
 pub struct TerminalOutputRing {
@@ -165,6 +166,7 @@ pub struct MinimalVt {
     pub palette: TerminalPalette
     pub title: str
     pub mode_2031: bool
+    pub alt_screen: bool
     pub cells: Vec<VtCell>
     pub dirty: Vec<bool>
     pub last_cursor_row: u64
@@ -190,6 +192,7 @@ pub fn MinimalVt.new(cols: u64, rows: u64, palette: TerminalPalette) -> MinimalV
         palette: palette.clone(),
         title: "",
         mode_2031: false,
+        alt_screen: false,
         cells,
         dirty,
         last_cursor_row: 0u64,
@@ -332,6 +335,21 @@ priv fn vt_handle_csi(mut vt: MinimalVt, params: str, final_byte: u8, mut replie
         vt.mode_2031 = true
     } else if final_byte == 'l' && params == "?2031" {
         vt.mode_2031 = false
+    } else if final_byte == 'h' && params == "?1049" {
+        vt.alt_screen = true
+    } else if final_byte == 'l' && params == "?1049" {
+        vt.alt_screen = false
+    } else if final_byte == 'J' && params == "2" {
+        let idx: u64 = 0u64
+        while idx < vt.cells.len() {
+            vt.cells[idx] = VtCell { ch: ' ', text: "", width: 1u8, fg: vt.palette.foreground, bg: -1, flags: 0u8 }
+            idx += 1u64
+        }
+        let r: u64 = 0u64
+        while r < vt.rows {
+            vt_mark_dirty(mut vt, r)
+            r += 1u64
+        }
     } else if final_byte == 'K' {
         let c = vt.cur_col
         while c < vt.cols {
@@ -1146,9 +1164,383 @@ pub fn LivePty.foreground_name(s: LivePty) -> Option<str> needs { RoamNetFfi } {
     (try std.text.from_utf8_slice(buf[0u64..out_len[0]])).ok()
 }
 
+pub fn LivePty.write_bytes(s: LivePty, data: [u8]) -> i32 needs { RoamNetFfi } {
+    RoamNetFfi.write_fd(s.master_fd, data)
+}
+
+pub fn LivePty.read_bytes(s: LivePty, max_bytes: u64, timeout_ms: i32) -> Vec<u8> needs { RoamNetFfi } {
+    let buf = Vec.filled(max_bytes, 0u8)
+    let out_n: Vec<u64> = [0u64]
+    let rc = RoamNetFfi.read_pipe_fd(
+        s.master_fd,
+        mut buf.items.slice_mut(0u64, max_bytes),
+        timeout_ms,
+        mut out_n.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 || out_n[0] == 0u64 {
+        return []
+    }
+    buf.slice(0u64, out_n[0])
+}
+
+pub fn LivePty.is_alive(s: LivePty) -> bool needs { RoamNetFfi } {
+    RoamNetFfi.pid_alive(s.pid) == 1
+}
+
+pub fn LivePty.wait_exit(s: LivePty) -> Option<i32> needs { RoamNetFfi } {
+    let out_sig: Vec<i32> = [0]
+    let rc = RoamNetFfi.wait_pid_status(s.pid, mut out_sig.items.slice_mut(0u64, 1u64))
+    if rc < 0 { .None } else { .Some(rc) }
+}
+
 pub fn LivePty.close(s: LivePty) -> () needs { RoamNetFfi } {
     let _ = RoamNetFfi.kill_pid(s.pid, 9)
     let out_sig: Vec<i32> = [0]
     let _ = RoamNetFfi.wait_pid_status(s.pid, mut out_sig.items.slice_mut(0u64, 1u64))
     RoamNetFfi.close(s.master_fd)
+}
+
+/// Extracts trimmed visible screen rows from `MinimalVt`.
+pub fn MinimalVt.screen_text(s: MinimalVt) -> str {
+    let lines: Vec<str> = []
+    let r: u64 = 0u64
+    while r < s.rows {
+        let row_bytes: Vec<u8> = []
+        let c: u64 = 0u64
+        while c < s.cols {
+            let idx = r * s.cols + c
+            if idx < s.cells.len() {
+                if s.cells[idx].width > 0u8 {
+                    row_bytes.push(s.cells[idx].ch)
+                }
+            }
+            c += 1u64
+        }
+        let line = (try std.text.from_utf8_slice(row_bytes.view_of())).ok() ?? ""
+        lines.push(line.trim_end())
+        r += 1u64
+    }
+    while !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+        let _ = try lines.pop()
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Output pump (`apps/roam/plugins/terminals/output-pump.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum OutputPumpItem {
+    Snapshot { cols: u64, rows: u64, bytes: Vec<u8> }
+    Bytes { bytes: Vec<u8> }
+    Size { cols: u64, rows: u64 }
+}
+
+@derive(Eq, Show)
+pub enum OutputPumpApplied {
+    Reset { cols: u64, rows: u64 }
+    Bytes { len: u64 }
+    Restored
+    Size { cols: u64, rows: u64 }
+}
+
+pub fn OutputPumpApplied.kind_name(a: OutputPumpApplied) -> str {
+    match a {
+        .Reset { .. } => "reset"
+        .Bytes { .. } => "bytes"
+        .Restored => "restored"
+        .Size { .. } => "size"
+    }
+}
+
+/// Frame-sliced terminal output pump matching `output-pump.ts`.
+pub struct OutputPump {
+    pub slice_bytes: u64
+    pub ready: bool
+    pub queue: Vec<OutputPumpItem>
+    pub frame_scheduled: bool
+    pub active_kind: i32
+    pub active_len: u64
+    pub active_offset: u64
+}
+
+pub fn OutputPump.new(ready: bool) -> OutputPump {
+    OutputPump {
+        slice_bytes: OUTPUT_PUMP_SLICE_BYTES,
+        ready,
+        queue: [],
+        frame_scheduled: false,
+        active_kind: 0,
+        active_len: 0u64,
+        active_offset: 0u64,
+    }
+}
+
+pub fn OutputPump.push(mut s: OutputPump, item: OutputPumpItem) -> () {
+    s.queue.push(item.clone())
+    if s.ready {
+        s.frame_scheduled = true
+    }
+}
+
+pub fn OutputPump.resume(mut s: OutputPump) -> () {
+    s.ready = true
+    if !s.queue.is_empty() || s.active_kind != 0 {
+        s.frame_scheduled = true
+    }
+}
+
+pub fn OutputPump.has_pending_frame(s: OutputPump) -> bool {
+    s.frame_scheduled
+}
+
+/// Runs one animation frame, applying at most `slice_bytes` of bytes across queued items.
+/// Returns `(applied_events, parsed_byte_count)`.
+pub fn OutputPump.frame(mut s: OutputPump) -> (Vec<OutputPumpApplied>, u64) {
+    s.frame_scheduled = false
+    if !s.ready {
+        return ([], 0u64)
+    }
+    let applied: Vec<OutputPumpApplied> = []
+    let parsed: u64 = 0u64
+    let budget = s.slice_bytes
+
+    loop {
+        if s.active_kind == 0 {
+            if s.queue.is_empty() {
+                break
+            }
+            let next = (try s.queue.remove(0u64)).ok() ?? break
+            match next {
+                .Size { cols, rows } => {
+                    applied.push(.Size { cols, rows })
+                    continue
+                }
+                .Bytes { bytes } => {
+                    if bytes.is_empty() { continue }
+                    s.active_kind = 1
+                    s.active_len = bytes.len()
+                    s.active_offset = 0u64
+                }
+                .Snapshot { cols, rows, bytes } => {
+                    applied.push(.Reset { cols, rows })
+                    if bytes.is_empty() {
+                        applied.push(.Restored)
+                        continue
+                    }
+                    s.active_kind = 2
+                    s.active_len = bytes.len()
+                    s.active_offset = 0u64
+                }
+            }
+        }
+        if budget == 0u64 {
+            s.frame_scheduled = true
+            break
+        }
+        let rem = s.active_len - s.active_offset
+        let take = if rem <= budget { rem } else { budget }
+        applied.push(.Bytes { len: take })
+        parsed += take
+        s.active_offset += take
+        budget -= take
+        if s.active_offset >= s.active_len {
+            let was_snap = s.active_kind == 2
+            s.active_kind = 0
+            s.active_len = 0u64
+            s.active_offset = 0u64
+            if was_snap {
+                applied.push(.Restored)
+            }
+        }
+    }
+    (applied, parsed)
+}
+
+/// Drops all queued and in-flight data, returning total dropped byte count.
+pub fn OutputPump.drop(mut s: OutputPump) -> u64 {
+    let dropped: u64 = if s.active_kind != 0 { s.active_len - s.active_offset } else { 0u64 }
+    let i: u64 = 0u64
+    while i < s.queue.len() {
+        match s.queue[i] {
+            .Bytes { bytes } => dropped += bytes.len()
+            .Snapshot { bytes, .. } => dropped += bytes.len()
+            .Size { .. } => ()
+        }
+        i += 1u64
+    }
+    s.queue.clear()
+    s.active_kind = 0
+    s.active_len = 0u64
+    s.active_offset = 0u64
+    s.frame_scheduled = false
+    dropped
+}
+
+// ---------------------------------------------------------------------------
+// Attach access follower (`apps/roam/plugins/terminals/attach.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum AccessWatchEvent {
+    AccessChanged { access: str }
+    ReadFailed
+    WatchEnded
+    WatchStopped
+}
+
+@derive(Eq, Show)
+pub enum AccessWatchAction {
+    Keep
+    Lost
+    Close { code: u16 }
+}
+
+/// Evaluates an access-watch event for a socket opened with `opened_access` (`"use"` or `"read"`).
+pub fn follow_access_step(opened_access: str, event: AccessWatchEvent) -> AccessWatchAction {
+    match event {
+        .AccessChanged { access } => {
+            if access == "none" {
+                .Lost
+            } else if access == opened_access {
+                .Keep
+            } else {
+                .Close { code: TERMINALS_CLOSE_ACCESS }
+            }
+        }
+        .ReadFailed => .Close { code: TERMINALS_CLOSE_ACCESS }
+        .WatchEnded => .Close { code: TERMINALS_CLOSE_ACCESS }
+        .WatchStopped => .Keep
+    }
+}
+
+/// Applies an access-watch event directly to a `RunningTerminal` viewer slot.
+pub fn RunningTerminal.apply_access_watch(
+    mut s: RunningTerminal,
+    vid: u64,
+    event: AccessWatchEvent,
+) -> AccessWatchAction {
+    let opened = "none"
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        opened = match s.viewers[idx].access {
+            .Use => "use"
+            .Read => "read"
+        }
+    }
+    let action = follow_access_step(opened, event)
+    match action {
+        .Close { code } => s.viewer_begin_close(vid, code)
+        .Lost => s.viewer_begin_close(vid, TERMINALS_CLOSE_FORBIDDEN)
+        .Keep => ()
+    }
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Terminal keyboard input state machine (`apps/roam/plugins/terminals/keyboard-input.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TerminalKeyEvent {
+    pub code: str
+    pub ctrl: bool
+    pub alt: bool
+}
+
+pub struct TerminalKeyboardInput {
+    pub field_value: str
+    pub cursor: u64
+    pub sticky_ctrl: bool
+    pub sticky_alt: bool
+    pub command_keys: Vec<str>
+    pub encoded: Vec<TerminalKeyEvent>
+    pub last_paste_len: u64
+    pub stopped: bool
+}
+
+pub fn TerminalKeyboardInput.new(command_keys: [str]) -> TerminalKeyboardInput {
+    let ck: Vec<str> = []
+    let i: u64 = 0u64
+    while i < command_keys.len() {
+        ck.push(command_keys[i].clone())
+        i += 1u64
+    }
+    TerminalKeyboardInput {
+        field_value: "",
+        cursor: 0u64,
+        sticky_ctrl: false,
+        sticky_alt: false,
+        command_keys: ck,
+        encoded: [],
+        last_paste_len: 0u64,
+        stopped: false,
+    }
+}
+
+priv fn tki_take_sticky(mut s: TerminalKeyboardInput) -> (bool, bool) {
+    let c = s.sticky_ctrl
+    let a = s.sticky_alt
+    s.sticky_ctrl = false
+    s.sticky_alt = false
+    (c, a)
+}
+
+priv fn tki_is_command_key(s: TerminalKeyboardInput, code: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.command_keys.len() {
+        if s.command_keys[i] == code { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn TerminalKeyboardInput.set_sticky_ctrl(mut s: TerminalKeyboardInput, on: bool) -> () {
+    s.sticky_ctrl = on
+}
+
+pub fn TerminalKeyboardInput.paste(mut s: TerminalKeyboardInput, text: str) -> () {
+    s.last_paste_len = text.len()
+    s.field_value = ""
+    s.cursor = 0u64
+}
+
+pub fn TerminalKeyboardInput.ime_before_input(mut s: TerminalKeyboardInput, input_type: str) -> bool {
+    if s.stopped { return false }
+    if input_type == "deleteContentBackward" && s.cursor == 0u64 {
+        let (c, a) = tki_take_sticky(mut s)
+        s.encoded.push(TerminalKeyEvent { code: "Backspace", ctrl: c, alt: a })
+        return true
+    }
+    if input_type == "insertLineBreak" || input_type == "insertParagraph" {
+        let (c, a) = tki_take_sticky(mut s)
+        s.encoded.push(TerminalKeyEvent { code: "Enter", ctrl: c, alt: a })
+        return true
+    }
+    false
+}
+
+pub fn TerminalKeyboardInput.keydown(mut s: TerminalKeyboardInput, code: str, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if s.stopped { return false }
+    if ctrl && shift && tki_is_command_key(s, code) {
+        return false
+    }
+    let (sc, sa) = tki_take_sticky(mut s)
+    s.encoded.push(TerminalKeyEvent { code: code.clone(), ctrl: ctrl || sc, alt: alt || sa })
+    true
+}
+
+pub fn TerminalKeyboardInput.input_text(mut s: TerminalKeyboardInput, text: str) -> () {
+    if s.stopped || text.is_empty() { return }
+    let (sc, sa) = tki_take_sticky(mut s)
+    if sc || sa {
+        let ch_code = "Key${text.upper()}"
+        s.encoded.push(TerminalKeyEvent { code: ch_code, ctrl: sc, alt: sa })
+    }
+    s.field_value = ""
+    s.cursor = 0u64
+}
+
+pub fn TerminalKeyboardInput.stop(mut s: TerminalKeyboardInput) -> () {
+    s.stopped = true
 }
