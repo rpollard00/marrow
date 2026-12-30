@@ -1,10 +1,10 @@
-import { bool, defineFacet, plugin, Translations } from "@earendil-works/pi-roam/v1";
+import { turnCommands, copy as messages } from "./turn-commands.tsx";
+import { bool, defineFacet, plugin } from "@earendil-works/pi-roam/v1";
 import { SwitchRow } from "@earendil-works/pi-roam/v1/web";
 import { preferenceView, type PreferenceControlProps } from "@earendil-works/pi-roam/v1/web/preferences";
 import { useEffect, useState } from "react";
 
 const labs = plugin("marrow.labs");
-const messages = labs.messages({ en: { group: "Labs", title: "Native Blood UI (Experimental)" } });
 const native = labs.preference("native", { version: 1, schema: bool(), default: false });
 type Mode = "native" | "webview";
 
@@ -45,7 +45,7 @@ function NativeSwitch({ label }: PreferenceControlProps) {
 }
 
 export default defineFacet((_host, self) => {
-  self.contribute(Translations, messages.translations);
+  turnCommands(self);
   preferenceView(self, { preference: native, group: messages.message("group"),
     title: messages.message("title"), component: NativeSwitch });
 });
