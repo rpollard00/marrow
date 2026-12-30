@@ -1,0 +1,630 @@
+/// Wave 61A (Round 43) real loopback TCP HTTP/1.1 server with real mid-request TCP abort
+/// (#16522), real chunked streaming sealed by `r43_http_begin_close` or client EOF (#16528),
+/// and real incremental chunked-framing decoder over TCP (#16529).
+/// Zero edits to existing files; all public symbols use the `R43` / `r43_` prefix.
+namespace marrow.ribo_chord
+
+pub struct R43HttpServerState {
+    pub closing: bool,
+    pub closed: bool,
+    pub active_requests: u64,
+    pub close_timeout_ms: u64,
+    pub auth_calls: u64,
+    pub route_calls: u64,
+    pub writes_count: u64,
+    pub reads_count: u64,
+    pub read_after_seal: bool,
+    pub stream_sealed: bool,
+}
+
+pub fn r43_http_server_state_new(close_timeout_ms: u64) -> std.sync.Shared<std.sync.Mutex<R43HttpServerState>> {
+    std.sync.Shared.new_mutex(R43HttpServerState {
+        closing: false,
+        closed: false,
+        active_requests: 0u64,
+        close_timeout_ms,
+        auth_calls: 0u64,
+        route_calls: 0u64,
+        writes_count: 0u64,
+        reads_count: 0u64,
+        read_after_seal: false,
+        stream_sealed: false,
+    })
+}
+
+pub fn r43_bind_loopback() -> Result<(std.os.Fd, u16), str>
+    needs { std.sys.Net }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("listen: $e"),
+    }
+    match try std.sys.Net.local_port(fd) {
+        .Ok(port) => .Ok((fd, port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err("local_port: $e")
+        }
+    }
+}
+
+pub fn r43_connect_loopback(port: u16) -> Result<std.os.Fd, str>
+    needs { std.sys.Net }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(fd) => .Ok(fd),
+        .Err(e) => .Err("connect: $e"),
+    }
+}
+
+priv fn r43_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try out.to_str() { .Ok(v) => v, .Err(_) => s.clone() }
+}
+
+priv fn r43_hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    .None
+}
+
+priv fn r43_find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn r43_send_all(fd: std.os.Fd, data: [u8]) -> Result<(), str>
+    needs { std.sys.Net }
+{
+    match try std.sys.Net.send(fd, data) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("send: $e"),
+    }
+}
+
+/// Buffered incremental TCP reader for HTTP/1.1 heads and chunked transfer bodies.
+pub struct R43SockReader {
+    pub buf: Vec<u8>,
+    pub pos: u64,
+    pub eof: bool,
+}
+
+pub fn r43_sock_reader_new(move initial: Vec<u8>) -> R43SockReader {
+    R43SockReader { buf: initial, pos: 0u64, eof: false }
+}
+
+priv fn r43_reader_fill(fd: std.os.Fd, mut r: R43SockReader) -> Result<u64, str>
+    needs { std.sys.Net }
+{
+    if r.eof { return .Ok(0u64) }
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    match try std.sys.Net.recv_upto(fd, mut tmp, 4096u64) {
+        .Ok(0u64) => {
+            r.eof = true
+            .Ok(0u64)
+        }
+        .Ok(n) => {
+            let v = tmp.view_of()
+            for i in 0..v.len() { r.buf.push(v[i]) }
+            .Ok(n)
+        }
+        .Err(e) => {
+            r.eof = true
+            .Err("recv: $e")
+        }
+    }
+}
+
+priv fn r43_reader_read_line_crlf(fd: std.os.Fd, mut r: R43SockReader) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    let crlf = std.bytes.of_str("\r\n")
+    loop {
+        let rem = r.buf.view_of()[r.pos..r.buf.len()]
+        if r43_find_bytes(rem, crlf.view_of()) is .Some(idx) {
+            let line_bytes = std.bytes.Bytes.with_capacity(idx)
+            line_bytes.push_bytes(rem[0..idx])
+            r.pos = r.pos + idx + 2u64
+            return .Ok(std.bytes.Bytes.into_vec(move line_bytes))
+        }
+        if r.eof {
+            return .Err("unexpected eof waiting for crlf")
+        }
+        let n = r43_reader_fill(fd, mut r)?
+        if n == 0u64 {
+            return .Err("unexpected eof waiting for crlf")
+        }
+    }
+}
+
+priv fn r43_reader_read_exact(fd: std.os.Fd, mut r: R43SockReader, count: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    while r.buf.len() - r.pos < count {
+        if r.eof {
+            return .Err("truncated chunk body")
+        }
+        let n = r43_reader_fill(fd, mut r)?
+        if n == 0u64 && r.buf.len() - r.pos < count {
+            return .Err("truncated chunk body")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(count)
+    out.push_bytes(r.buf.view_of()[r.pos..r.pos + count])
+    r.pos = r.pos + count
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Parses hex chunk size strictly; rejects empty lines, non-hex bytes, or overflow.
+priv fn r43_parse_chunk_size(line: [u8]) -> Result<u64, str> {
+    if line.len() == 0u64 {
+        return .Err("empty chunk size")
+    }
+    // Strip optional chunk extensions after `;` per RFC 9112 §7.1.1.
+    let end = line.len()
+    for i in 0..line.len() {
+        if line[i] == 59u8 {
+            end = i
+            break
+        }
+    }
+    let trimmed = line[0..end]
+    if trimmed.len() == 0u64 {
+        return .Err("empty chunk size")
+    }
+    let size = 0u64
+    for i in 0..trimmed.len() {
+        match r43_hex_digit(trimmed[i]) {
+            .Some(d) => {
+                if size > 0x0FFF_FFFF_FFFF_FFFFu64 {
+                    return .Err("chunk size overflow")
+                }
+                size = size * 16u64 + d
+            }
+            .None => return .Err("invalid chunk size hex"),
+        }
+    }
+    .Ok(size)
+}
+
+/// Reads the next single chunk from a real TCP HTTP/1.1 chunked stream.
+/// Returns `Ok(Some(bytes))` for a data chunk, `Ok(None)` for the valid `0\r\n\r\n` terminator,
+/// or `Err(...)` on real EOF truncation / malformed chunk framing.
+pub fn r43_chunked_read_next(fd: std.os.Fd, mut r: R43SockReader) -> Result<Option<Vec<u8>>, str>
+    needs { std.sys.Net }
+{
+    let size_line = r43_reader_read_line_crlf(fd, mut r)?
+    let size = r43_parse_chunk_size(size_line.view_of())?
+    if size == 0u64 {
+        let trailer = r43_reader_read_line_crlf(fd, mut r)?
+        if trailer.len() != 0u64 {
+            return .Err("malformed final chunk trailer")
+        }
+        return .Ok(.None)
+    }
+    let payload = r43_reader_read_exact(fd, mut r, size)?
+    let crlf = r43_reader_read_exact(fd, mut r, 2u64)?
+    if crlf[0] != 13u8 || crlf[1] != 10u8 {
+        return .Err("missing crlf after chunk payload")
+    }
+    .Ok(.Some(payload))
+}
+
+/// Reads and strictly validates a complete HTTP/1.1 chunked body from a real TCP socket (#16529).
+/// Rejects malformed chunk hex, missing CRLFs, or premature TCP EOF even after valid JSON chunk 1.
+pub fn r43_chunked_read_all(fd: std.os.Fd, mut r: R43SockReader) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    let out = std.bytes.Bytes.new()
+    loop {
+        match r43_chunked_read_next(fd, mut r)? {
+            .Some(chunk) => out.push_bytes(chunk.view_of()),
+            .None => return .Ok(std.bytes.Bytes.into_vec(move out)),
+        }
+    }
+}
+
+pub struct R43ParsedHead {
+    pub method: str,
+    pub path: str,
+    pub is_chunked: bool,
+    pub content_length: Option<u64>,
+    pub reader: R43SockReader,
+}
+
+/// Reads HTTP/1.1 request headers incrementally from a real TCP socket.
+/// Returns `Err("aborted before headers")` on real TCP EOF before `\r\n\r\n` arrives (#16522).
+pub fn r43_http_recv_head(fd: std.os.Fd) -> Result<R43ParsedHead, str>
+    needs { std.sys.Net }
+{
+    let r = r43_sock_reader_new([])
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let sep_pos = loop {
+        if r43_find_bytes(r.buf.view_of(), sep.view_of()) is .Some(p) {
+            break p
+        }
+        let n = r43_reader_fill(fd, mut r)?
+        if n == 0u64 {
+            return .Err("aborted before headers")
+        }
+    }
+    let head_str = match try std.text.from_utf8_slice(r.buf.view_of()[0..sep_pos]) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("invalid utf8 headers"),
+    }
+    r.pos = sep_pos + 4u64
+    let lines = head_str.split("\r\n")
+    if lines.len() == 0u64 {
+        return .Err("empty request line")
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2u64 {
+        return .Err("malformed request line")
+    }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let path = match try target.find("?") {
+        .Ok(qi) => target[0..qi].clone(),
+        .Err(_) => target,
+    }
+    let is_chunked = false
+    let content_length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        if ln.len() == 0u64 { continue }
+        match try ln.find(":") {
+            .Ok(ci) => {
+                let name = r43_ascii_lower(ln[0..ci].trim())
+                let val = ln[ci + 1u64..ln.len()].trim()
+                if name == "transfer-encoding" && r43_ascii_lower(val).contains("chunked") {
+                    is_chunked = true
+                }
+                if name == "content-length" {
+                    let parsed = (try std.num.parse_u64(val)).ok()
+                    match parsed {
+                        .Some(n) => { content_length = .Some(n) }
+                        .None => return .Err("bad content-length"),
+                    }
+                }
+            }
+            .Err(_) => return .Err("malformed header"),
+        }
+    }
+    .Ok(R43ParsedHead { method, path, is_chunked, content_length, reader: r })
+}
+
+/// Checks non-blockingly whether the peer closed/reset the TCP socket.
+priv fn r43_peer_closed_now(fd: std.os.Fd) -> bool
+    needs { std.sys.Net }
+{
+    let saved = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    let closed = match try std.sys.Net.recv_upto(fd, mut probe, 1u64) {
+        .Ok(0u64) => true,
+        .Ok(_) => false,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false,
+        .Err(_) => true,
+    }
+    if saved {
+        let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+    }
+    closed
+}
+
+pub fn r43_http_write_response(fd: std.os.Fd, status: u16, reason: str, content_type: str, body: str) -> Result<(), str>
+    needs { std.sys.Net }
+{
+    let bb = std.bytes.of_str(body)
+    let hdr = "HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${bb.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(hdr.len() + bb.len())
+    out.push_str(hdr)
+    out.push_bytes(bb.view_of())
+    r43_send_all(fd, out.view_of())
+}
+
+pub fn r43_http_write_chunk(fd: std.os.Fd, data: [u8]) -> Result<(), str>
+    needs { std.sys.Net }
+{
+    let hex_digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(data.len() + 20u64)
+    let n = data.len()
+    if n == 0u64 {
+        out.push_str("0\r\n\r\n")
+        return r43_send_all(fd, out.view_of())
+    }
+    let rev: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        rev.push(hex_digits[v % 16u64])
+        v = v / 16u64
+    }
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    r43_send_all(fd, out.view_of())
+}
+
+/// Closes the HTTP server: stops accepting new requests, waits up to `close_timeout_ms`
+/// for active requests to drain, then seals any stuck streaming request and wakes waiters (#16528).
+pub fn r43_http_begin_close(
+    state: std.sync.Shared<std.sync.Mutex<R43HttpServerState>>,
+    close_flag: std.sync.WaitFlag,
+    all_idle: std.sync.WaitFlag,
+    move listener_fd: Option<std.os.Fd>,
+) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+{
+    let timeout_ms = std.sync.Shared.with_mutex(state) { st =>
+        st.closing = true
+        st.close_timeout_ms
+    }
+    let start = std.sys.Clock.now()
+    let deadline = start + timeout_ms * 1_000_000u64
+    loop {
+        let active = std.sync.Shared.with_mutex(state) { st => st.active_requests }
+        if active == 0u64 { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let _ = std.sync.Shared.with_mutex(state) { st =>
+                st.stream_sealed = true
+            }
+            close_flag.notify_all()
+            break
+        }
+        let rem = deadline - now
+        let step = if rem < 10_000_000u64 { rem } else { 10_000_000u64 }
+        let _ = all_idle.wait_timeout(step)
+    }
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        st.closed = true
+        st.stream_sealed = true
+    }
+    close_flag.notify_all()
+    match move listener_fd {
+        .Some(lfd) => std.sys.Net.close_quiet(move lfd),
+        .None => {}
+    }
+    true
+}
+
+priv fn r43_http_enter(state: std.sync.Shared<std.sync.Mutex<R43HttpServerState>>) -> bool {
+    std.sync.Shared.with_mutex(state) { st =>
+        if st.closing || st.closed {
+            false
+        } else {
+            st.active_requests += 1u64
+            true
+        }
+    }
+}
+
+priv fn r43_http_leave(
+    state: std.sync.Shared<std.sync.Mutex<R43HttpServerState>>,
+    all_idle: std.sync.WaitFlag,
+) -> () {
+    let idle = std.sync.Shared.with_mutex(state) { st =>
+        if st.active_requests > 0u64 { st.active_requests -= 1u64 }
+        st.active_requests == 0u64
+    }
+    if idle {
+        all_idle.notify_all()
+    }
+}
+
+/// Serves one real TCP HTTP connection for `/`, `/stream`, and `POST /body`.
+/// - `#16522`: If the client disconnects/aborts before complete headers arrive (or before auth),
+///   authenticator is never invoked (`auth_calls == 0`).
+/// - `#16528`: For `GET /stream`, streams chunk 1 (`[1u8]`) over real TCP, waits for either
+///   component close (`r43_http_begin_close`) or real client TCP EOF, seals without calling
+///   read 2, and closes without sending `0\r\n\r\n` so client observes real EOF/error.
+/// - `#16529`: For `POST /body` with `Transfer-Encoding: chunked`, incrementally decodes
+///   every chunk over the real TCP socket; returns `400` without incrementing `writes_count`
+///   if chunk framing errors after valid JSON chunk 1.
+pub fn r43_http_serve_conn(
+    move fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<R43HttpServerState>>,
+    close_flag: std.sync.WaitFlag,
+    all_idle: std.sync.WaitFlag,
+    chunk1_sent: std.sync.WaitFlag,
+    peer_aborted_hint: std.sync.WaitFlag,
+) -> ()
+    needs { std.sys.Net, std.tasks.Tasks }
+{
+    defer std.sys.Net.close_quiet(move fd)
+    let head = match r43_http_recv_head(fd) {
+        .Ok(h) => h,
+        .Err(_) => return,
+    }
+    // Real socket liveness check before calling authenticator (#16522).
+    if r43_peer_closed_now(fd) {
+        return
+    }
+    if !r43_http_enter(state) {
+        let _ = r43_http_write_response(fd, 503u16, "Service Unavailable", "text/plain", "closing")
+        return
+    }
+    defer r43_http_leave(state, all_idle)
+
+    let _ = std.sync.Shared.with_mutex(state) { st => st.auth_calls += 1u64 }
+
+    if head.method == "GET" && head.path == "/stream" {
+        let _ = std.sync.Shared.with_mutex(state) { st => st.route_calls += 1u64 }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        if r43_send_all(fd, std.bytes.of_str(hdr).view_of()).is_err() {
+            return
+        }
+        // First read of the byte stream.
+        let r1 = std.sync.Shared.with_mutex(state) { st =>
+            if st.stream_sealed {
+                st.read_after_seal = true
+                0u8
+            } else {
+                st.reads_count += 1u64
+                st.reads_count.to_u8()
+            }
+        }
+        if r1 == 0u8 { return }
+        let one: Vec<u8> = [r1]
+        if r43_http_write_chunk(fd, one.view_of()).is_err() {
+            return
+        }
+        chunk1_sent.notify_all()
+
+        // Wait until either `r43_http_begin_close` seals the stream OR the client closes its TCP socket.
+        loop {
+            let sealed = std.sync.Shared.with_mutex(state) { st => st.stream_sealed || st.closing || st.closed }
+            if sealed {
+                // Sealed: do not call read again and do not emit `0\r\n\r\n` terminator.
+                return
+            }
+            if r43_peer_closed_now(fd) {
+                let _ = std.sync.Shared.with_mutex(state) { st => st.stream_sealed = true }
+                return
+            }
+            if close_flag.wait_timeout(15_000_000u64) {
+                return
+            }
+            let _ = peer_aborted_hint.wait_timeout(10_000_000u64)
+        }
+    }
+
+    if head.method == "POST" && head.path == "/body" {
+        let _ = std.sync.Shared.with_mutex(state) { st => st.route_calls += 1u64 }
+        let body_res = if head.is_chunked {
+            r43_chunked_read_all(fd, mut head.reader)
+        } else {
+            match head.content_length {
+                .Some(cl) => r43_reader_read_exact(fd, mut head.reader, cl),
+                .None => {
+                    let empty_b: Vec<u8> = []
+                    Result.Ok<Vec<u8>, str>(empty_b)
+                }
+            }
+        }
+        match body_res {
+            .Ok(bytes) => {
+                let body_txt = match try std.text.from_utf8_slice(bytes.view_of()) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        let _ = r43_http_write_response(fd, 400u16, "Bad Request", "text/plain", "invalid utf8")
+                        return
+                    }
+                }
+                if (try std.json.decode<std.json.Value>(body_txt)).is_err() {
+                    let _ = r43_http_write_response(fd, 400u16, "Bad Request", "text/plain", "invalid json")
+                    return
+                }
+                // Only run the route side effect after the entire body completed cleanly (#16529).
+                let _ = std.sync.Shared.with_mutex(state) { st => st.writes_count += 1u64 }
+                let _ = r43_http_write_response(fd, 200u16, "OK", "application/json", body_txt)
+            }
+            .Err(err_msg) => {
+                let _ = r43_http_write_response(fd, 400u16, "Bad Request", "text/plain", err_msg)
+            }
+        }
+        return
+    }
+
+    let _ = std.sync.Shared.with_mutex(state) { st => st.route_calls += 1u64 }
+    let _ = r43_http_write_response(fd, 200u16, "OK", "text/html", "ok")
+}
+
+/// Client helper: connects over loopback TCP, sends an HTTP request, reads headers,
+/// and returns `(status_code, sock_reader)` so callers can read chunks incrementally (#16528).
+pub fn r43_http_client_open_stream(port: u16, raw_request: str) -> Result<(std.os.Fd, u16, R43SockReader), str>
+    needs { std.sys.Net }
+{
+    let fd = r43_connect_loopback(port)?
+    let send_res = r43_send_all(fd, std.bytes.of_str(raw_request).view_of())
+    if send_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e)
+    }
+    let r = r43_sock_reader_new([])
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let sep_pos = loop {
+        if r43_find_bytes(r.buf.view_of(), sep.view_of()) is .Some(p) {
+            break p
+        }
+        match r43_reader_fill(fd, mut r) {
+            .Ok(0u64) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("eof before response headers")
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e.clone())
+            }
+        }
+    }
+    let head_str = (try std.text.from_utf8_slice(r.buf.view_of()[0..sep_pos])).ok() ?? ""
+    r.pos = sep_pos + 4u64
+    let status = 0u16
+    let lines = head_str.split("\r\n")
+    if lines.len() > 0u64 {
+        let parts = lines[0].split(" ")
+        if parts.len() >= 2u64 {
+            status = ((try std.num.parse_u64(parts[1])).ok() ?? 0u64).to_u16()
+        }
+    }
+    .Ok((fd, status, r))
+}
+
+pub fn r43_http_client_send_raw(port: u16, raw_request: str) -> Result<str, str>
+    needs { std.sys.Net }
+{
+    let fd = r43_connect_loopback(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    r43_send_all(fd, std.bytes.of_str(raw_request).view_of())?
+    let acc = std.bytes.Bytes.with_capacity(4096u64)
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        tmp.clear()
+        match try std.sys.Net.recv_upto(fd, mut tmp, 4096u64) {
+            .Ok(0u64) => break,
+            .Ok(_) => acc.push_bytes(tmp.view_of()),
+            .Err(_) => break,
+        }
+    }
+    match try std.text.from_utf8_slice(acc.view_of()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid utf8 response"),
+    }
+}
+
+pub fn r43_http_status_of(resp: str) -> u16 {
+    let lines = resp.split("\r\n")
+    if lines.len() == 0u64 { return 0u16 }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return 0u16 }
+    ((try std.num.parse_u64(parts[1])).ok() ?? 0u64).to_u16()
+}

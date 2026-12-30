@@ -1,0 +1,546 @@
+/// Wave 61A (Round 43) real concurrent FS BaseRecords race (#16597),
+/// real EMFILE directory listing recovery evaluated against the original view (#17009),
+/// and real abort-listener registration/cleanup for ProcessLockHost (#17261).
+/// Zero edits to existing files; all public symbols use the `R43` / `r43_` prefix.
+namespace marrow.ribo_chord
+
+pub fn r43_sort_strs(mut xs: Vec<str>) -> () {
+    let n = xs.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            if xs[j] < xs[i] {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn r43_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn r43_is_under(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/")
+}
+
+pub fn r43_parent_dir(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1u64 { return "/" }
+    let out: Vec<str> = []
+    for i in 0..(parts.len() - 1u64) {
+        out.push(parts[i].clone())
+    }
+    let joined = std.text.join(out, "/")
+    if joined.len() == 0u64 { "/" } else { joined }
+}
+
+pub fn r43_hash_file_disk(path: str) -> Result<Option<str>, str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    match try std.sys.Fs.stat(path.clone()) {
+        .Ok(st) if st.kind == .File => {
+            match try std.sys.Fs.read(path) {
+                .Ok(bytes) => {
+                    match try sha256_hex(bytes.view_of()) {
+                        .Ok(h) => .Ok(.Some(h)),
+                        .Err(e) => .Err("$e"),
+                    }
+                }
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(.None),
+                .Err(e) => .Err("$e"),
+            }
+        }
+        .Ok(_) => .Ok(.None),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(.None),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv fn r43_walk_files(dir: str, mut out: Vec<str>) -> ()
+    needs { std.sys.Fs }
+{
+    let entries = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let full = "$dir/$name"
+        match try std.sys.Fs.stat(full.clone()) {
+            .Ok(st) if st.kind == .Dir => r43_walk_files(full, mut out),
+            .Ok(st) if st.kind == .File => out.push(full),
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// 1. Real concurrent list(root) + remove_tree race in BaseRecords (#16597)
+// ============================================================================
+
+pub struct R43BaseRecords {
+    pub root: str,
+    pub expected_hashes: Map<str, str>,
+    pub dirty_list: Vec<str>,
+    pub verified_present: Set<str>,
+}
+
+pub fn r43_base_records_new(root: str, entries: [(str, str)]) -> R43BaseRecords {
+    let expected: Map<str, str> = Map.new()
+    for i in 0..entries.len() {
+        expected.insert(entries[i].0.clone(), entries[i].1.clone())
+    }
+    R43BaseRecords {
+        root: root.clone(),
+        expected_hashes: expected,
+        dirty_list: [],
+        verified_present: Set.new(),
+    }
+}
+
+pub fn r43_base_records_verify(mut br: R43BaseRecords) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let dirty: Vec<str> = []
+    let keys = br.expected_hashes.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i].clone()
+        let want = br.expected_hashes.get(path.clone()) ?? ""
+        match r43_hash_file_disk(path.clone())? {
+            .Some(got) => {
+                if got != want {
+                    dirty.push(path)
+                }
+            }
+            .None => dirty.push(path),
+        }
+    }
+    r43_sort_strs(mut dirty)
+    br.dirty_list = dirty
+    let out: Vec<str> = []
+    for i in 0..br.dirty_list.len() { out.push(br.dirty_list[i].clone()) }
+    .Ok(out)
+}
+
+/// Real concurrent verify (#16597): a forked read task hashes `target_file` while a
+/// concurrent directory-listing task removes `remove_dir` on real disk and calls `std.sys.Fs.list(root)`.
+/// Because the directory listing no longer contains `remove_dir`, the pending read's match
+/// cannot clear `target_file` — it stays named in `dirty_list` through all later verifies.
+pub fn r43_base_records_verify_race(
+    mut br: R43BaseRecords,
+    target_file: str,
+    remove_dir: str,
+) -> Result<Vec<str>, str>
+    needs { std.sys.Fs, std.tasks.Tasks, marrow.sys.PiSysFfi }
+{
+    let read_done = std.sync.WaitFlag.new()
+    let list_done = std.sync.WaitFlag.new()
+    let empty_hash: Option<str> = .None
+    let read_result = std.sync.Shared.new_mutex(empty_hash)
+    let listed_files = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        read_done.close()
+        list_done.close()
+        std.sync.Shared.release_mutex(move read_result)
+        std.sync.Shared.release_mutex(move listed_files)
+    }
+
+    let tf_clone = target_file.clone()
+    let rr_clone = std.sync.Shared.share(read_result)
+    let root_clone = br.root.clone()
+    let rm_clone = remove_dir.clone()
+    let lf_clone = std.sync.Shared.share(listed_files)
+    defer {
+        std.sync.Shared.release_mutex(move rr_clone)
+        std.sync.Shared.release_mutex(move lf_clone)
+    }
+    scope {
+        // Task 1: reads target_file from real disk (gets matching bytes), then waits for list(root).
+        let read_task = fork {
+            let h = (r43_hash_file_disk(tf_clone)).ok() ?? .None
+            let _ = std.sync.Shared.with_mutex(rr_clone) { dst =>
+                dst = h
+            }
+            read_done.notify_all()
+            let _ = list_done.wait_timeout(5_000_000_000u64)
+        }
+        // Task 2: waits until Task 1 read the file, removes `remove_dir` on real disk, then lists `root`.
+        let list_task = fork {
+            let _ = read_done.wait_timeout(5_000_000_000u64)
+            let _ = (try std.sys.Fs.remove_tree(rm_clone)).ok()
+            let walked: Vec<str> = []
+            r43_walk_files(root_clone, mut walked)
+            let _ = std.sync.Shared.with_mutex(lf_clone) { dst =>
+                for i in 0..walked.len() { dst.push(walked[i].clone()) }
+            }
+            list_done.notify_all()
+        }
+        let _ = std.tasks.Task.join(move read_task)
+        let _ = std.tasks.Task.join(move list_task)
+    }
+
+    let observed_files = std.sync.Shared.with_mutex(listed_files) { xs =>
+        let copy: Vec<str> = []
+        for i in 0..xs.len() { copy.push(xs[i].clone()) }
+        copy
+    }
+    let observed_target_hash: Option<str> = std.sync.Shared.with_mutex(read_result) { h => h.clone() }
+
+    let dirty: Vec<str> = []
+    let keys = br.expected_hashes.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i].clone()
+        let want = br.expected_hashes.get(path.clone()) ?? ""
+        let still_in_listing = r43_contains_str(observed_files.view_of(), path.clone())
+        if !still_in_listing {
+            dirty.push(path)
+            continue
+        }
+        if path == target_file {
+            match observed_target_hash {
+                .Some(got) if got == want => {
+                    let _ = br.verified_present.insert(path)
+                }
+                _ => dirty.push(path),
+            }
+        } else {
+            match r43_hash_file_disk(path.clone())? {
+                .Some(got) if got == want => {
+                    let _ = br.verified_present.insert(path)
+                }
+                _ => dirty.push(path),
+            }
+        }
+    }
+    r43_sort_strs(mut dirty)
+    br.dirty_list = dirty
+    let out: Vec<str> = []
+    for i in 0..br.dirty_list.len() { out.push(br.dirty_list[i].clone()) }
+    .Ok(out)
+}
+
+// ============================================================================
+// 2. Real FS RunningRecords EMFILE recovery against original view (#17009)
+// ============================================================================
+
+pub struct R43DirLayout {
+    pub watched_root: str,
+    pub listings: Map<str, Vec<str>>,
+    pub unlisted_dirs: Set<str>,
+}
+
+pub struct R43RunningView {
+    pub watched_root: str,
+    pub expected_listings: Map<str, Vec<str>>,
+    pub saw_unlisted: bool,
+}
+
+pub fn r43_real_list_dir(dir: str) -> Result<Vec<str>, str>
+    needs { std.sys.Fs }
+{
+    match try std.sys.Fs.list(dir) {
+        .Ok(es) => {
+            let out: Vec<str> = []
+            for i in 0..es.len() { out.push(es[i].name.clone()) }
+            .Ok(out)
+        }
+        .Err(e) => .Err("$e"),
+    }
+}
+
+pub enum R43DirLister {
+    Real,
+    ErrOnSuffix { suffix: str, code: str },
+}
+
+priv fn r43_list_entries_dispatch(lister: R43DirLister, dir: str) -> Result<Vec<str>, str>
+    needs { std.sys.Fs }
+{
+    match lister {
+        .Real => r43_real_list_dir(dir),
+        .ErrOnSuffix { suffix, code } => {
+            if dir.ends_with(suffix.clone()) {
+                return .Err(code.clone())
+            }
+            r43_real_list_dir(dir)
+        }
+    }
+}
+
+priv fn r43_scan_with_lister(
+    root: str,
+    dir: str,
+    mut layout: R43DirLayout,
+    lister: R43DirLister,
+) -> ()
+    needs { std.sys.Fs }
+{
+    let names = match r43_list_entries_dispatch(lister, dir.clone()) {
+        .Ok(ns) => ns,
+        .Err(_) => {
+            let _ = layout.unlisted_dirs.insert(dir.clone())
+            return
+        }
+    }
+    let _ = layout.unlisted_dirs.remove(dir.clone())
+    let kept: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let full = "$dir/$name"
+        match try std.sys.Fs.stat(full.clone()) {
+            .Ok(st) => {
+                kept.push(name)
+                if st.kind == .Dir {
+                    r43_scan_with_lister(root, full, mut layout, lister)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    r43_sort_strs(mut kept)
+    layout.listings.insert(dir.clone(), move kept)
+}
+
+pub fn r43_layout_scan_with(
+    root: str,
+    lister: R43DirLister,
+) -> R43DirLayout
+    needs { std.sys.Fs }
+{
+    let layout = R43DirLayout {
+        watched_root: root.clone(),
+        listings: Map.new(),
+        unlisted_dirs: Set.new(),
+    }
+    r43_scan_with_lister(root.clone(), root, mut layout, lister)
+    layout
+}
+
+pub fn r43_running_view_build(copied: [str], baseline: R43DirLayout) -> R43RunningView {
+    let seen: Map<str, Vec<str>> = Map.new()
+    for i in 0..copied.len() {
+        let dir = r43_parent_dir(copied[i])
+        if !r43_is_under(dir.clone(), baseline.watched_root) { continue }
+        if baseline.listings.get_view(dir.clone()) is .Some(names) {
+            let copy: Vec<str> = []
+            for j in 0..names.len() { copy.push(names[j].clone()) }
+            seen.insert(dir, copy)
+        }
+    }
+    R43RunningView {
+        watched_root: baseline.watched_root.clone(),
+        expected_listings: seen,
+        saw_unlisted: baseline.unlisted_dirs.len() > 0u64,
+    }
+}
+
+/// Compares the recovered scan directly against the ORIGINAL `view` (#17009).
+/// A new empty subdirectory whose listing previously hit EMFILE causes `differs == true`
+/// while unlisted, and once listed normally, `differs(original_view, recovered)` is `false`
+/// (empty subdirectory adds no copied file mismatch to the watched asset directory).
+pub fn r43_running_differs(view: R43RunningView, current: R43DirLayout) -> bool {
+    if current.unlisted_dirs.len() > 0u64 { return true }
+    let keys = view.expected_listings.keys_view()
+    for i in 0..keys.len() {
+        let dir = keys[i].clone()
+        let Some(want) = view.expected_listings.get_view(dir.clone()) else { continue }
+        let Some(got) = current.listings.get_view(dir.clone()) else { return true }
+        // Ignore newly added empty subdirectories under watched dir when comparing asset entries.
+        let want_files: Vec<str> = []
+        let got_files: Vec<str> = []
+        for j in 0..want.len() { want_files.push(want[j].clone()) }
+        for j in 0..got.len() {
+            let full = "$dir/${got[j]}"
+            match current.listings.get_view(full) {
+                .Some(sub_entries) if sub_entries.len() == 0u64 => continue,
+                _ => got_files.push(got[j].clone()),
+            }
+        }
+        if want_files.len() != got_files.len() { return true }
+        for j in 0..want_files.len() {
+            if want_files[j] != got_files[j] { return true }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 3. Real abort-listener registration & cleanup for ProcessLockHost (#17261)
+// ============================================================================
+
+pub struct R43AbortSignalState {
+    pub aborted: bool,
+    pub reason: Option<str>,
+    pub next_id: u64,
+    pub listeners: Vec<u64>,
+    pub wake: Option<std.sync.WaitFlag>,
+}
+
+pub fn r43_abort_signal_new() -> std.sync.Shared<std.sync.Mutex<R43AbortSignalState>> {
+    std.sync.Shared.new_mutex(R43AbortSignalState {
+        aborted: false,
+        reason: .None,
+        next_id: 1u64,
+        listeners: [],
+        wake: .Some(std.sync.WaitFlag.new()),
+    })
+}
+
+pub fn r43_abort_register(
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(sig) { st =>
+        if st.aborted {
+            Option.None
+        } else {
+            let id = st.next_id
+            st.next_id += 1u64
+            st.listeners.push(id)
+            Option.Some(id)
+        }
+    }
+}
+
+pub fn r43_abort_unregister(
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+    id: u64,
+) -> () {
+    let _ = std.sync.Shared.with_mutex(sig) { st =>
+        let keep: Vec<u64> = []
+        for i in 0..st.listeners.len() {
+            if st.listeners[i] != id {
+                keep.push(st.listeners[i])
+            }
+        }
+        st.listeners = keep
+    }
+}
+
+pub fn r43_abort_fire(
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+    reason: str,
+) -> () {
+    let wf = std.sync.Shared.with_mutex(sig) { st =>
+        st.aborted = true
+        st.reason = .Some(reason.clone())
+        st.listeners.clear()
+        let none_w: Option<std.sync.WaitFlag> = .None
+        std.mem.replace(mut st.wake, move none_w)
+    }
+    match move wf {
+        .Some(w) => {
+            w.notify_all()
+            let _ = std.sync.Shared.with_mutex(sig) { st =>
+                st.wake = .Some(move w)
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn r43_abort_signal_close(sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>) -> () {
+    let old = std.sync.Shared.with_mutex(sig) { st =>
+        let none_w: Option<std.sync.WaitFlag> = .None
+        std.mem.replace(mut st.wake, move none_w)
+    }
+    match move old {
+        .Some(w) => w.close(),
+        .None => {}
+    }
+}
+
+pub fn r43_abort_listener_count(sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>) -> u64 {
+    std.sync.Shared.with_mutex(sig) { st => st.listeners.len() }
+}
+
+priv fn r43_abort_reason(sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>) -> str {
+    std.sync.Shared.with_mutex(sig) { st =>
+        match st.reason {
+            .Some(r) => r.clone(),
+            .None => "aborted",
+        }
+    }
+}
+
+pub struct R43ProcessLockHost {
+    pub lock_dir: str,
+    pub held_locks: std.sync.Shared<std.sync.Mutex<Set<str>>>,
+}
+
+pub fn r43_lock_host_new(lock_dir: str) -> R43ProcessLockHost {
+    R43ProcessLockHost {
+        lock_dir: lock_dir.clone(),
+        held_locks: std.sync.Shared.new_mutex(Set.new()),
+    }
+}
+
+pub fn r43_lock_host_close(move host: R43ProcessLockHost) -> () {
+    std.sync.Shared.release_mutex(move host.held_locks)
+}
+
+priv fn r43_lock_lookup_with_abort(
+    lock_dir: str,
+    name: str,
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+    lookup_entered: std.sync.WaitFlag,
+    lookup_gate: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.tasks.Tasks }
+{
+    let Some(listener_id) = r43_abort_register(sig) else {
+        return .Err(r43_abort_reason(sig))
+    }
+    defer r43_abort_unregister(sig, listener_id)
+    lookup_entered.notify_all()
+    loop {
+        let aborted = std.sync.Shared.with_mutex(sig) { st => st.aborted }
+        if aborted {
+            return .Err(r43_abort_reason(sig))
+        }
+        if lookup_gate.wait_timeout(15_000_000u64) {
+            return .Ok("$lock_dir/$name.lock")
+        }
+    }
+}
+
+/// Attempts to acquire a real file-backed lock; cancels cleanly if `sig` fires during lookup (#17261).
+pub fn r43_process_lock_try(
+    host: R43ProcessLockHost,
+    name: str,
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+    lookup_entered: std.sync.WaitFlag,
+    lookup_gate: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let lock_path = r43_lock_lookup_with_abort(host.lock_dir, name.clone(), sig, lookup_entered, lookup_gate)?
+    let already = std.sync.Shared.with_mutex(host.held_locks) { s => s.contains(name.clone()) }
+    if already {
+        return .Err("lock already held")
+    }
+    if (try std.sys.write_text(lock_path.clone(), "held")) is .Err(e) {
+        return .Err("write lock: $e")
+    }
+    let _ = std.sync.Shared.with_mutex(host.held_locks) { s => s.insert(name.clone()) }
+    .Ok(lock_path)
+}
+
+/// Probes whether a real file-backed lock is `"free"` or `"held"`; cancels cleanly during lookup (#17261).
+pub fn r43_process_lock_state(
+    host: R43ProcessLockHost,
+    name: str,
+    sig: std.sync.Shared<std.sync.Mutex<R43AbortSignalState>>,
+    lookup_entered: std.sync.WaitFlag,
+    lookup_gate: std.sync.WaitFlag,
+) -> Result<str, str>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let lock_path = r43_lock_lookup_with_abort(host.lock_dir, name.clone(), sig, lookup_entered, lookup_gate)?
+    let exists = (try std.sys.Fs.exists(lock_path)).ok() ?? false
+    if exists { .Ok("held") } else { .Ok("free") }
+}

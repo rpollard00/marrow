@@ -1,0 +1,303 @@
+/// Wave 61A (Round 43) real background server heartbeat timer loop over loopback TCP
+/// (`link/channel.test.ts`: #16292).
+/// Zero fake `timer_count = 1/0` toggles: a single real forked heartbeat task starts when
+/// link 1 connects, tracks real `last_rx` timestamps and sends real ping frames on silence,
+/// stays at count 1 across multiple links and 50+ frames, and cleanly stops when the last
+/// link closes.
+/// Zero edits to existing files; all public symbols use the `R43` / `r43_` prefix.
+namespace marrow.ribo_chord
+
+pub struct R43LinkEntry {
+    pub id: u64,
+    pub last_rx_ns: u64,
+    pub ping_sent: bool,
+    pub alive: bool,
+}
+
+pub struct R43HbHostState {
+    pub active_links: u64,
+    pub next_link_id: u64,
+    pub hb_running: u64,
+    pub hb_spawns: u64,
+    pub hb_stops: u64,
+    pub frames_rx: u64,
+    pub pings_sent: u64,
+    pub links: Vec<R43LinkEntry>,
+}
+
+pub fn r43_hb_host_new() -> std.sync.Shared<std.sync.Mutex<R43HbHostState>> {
+    std.sync.Shared.new_mutex(R43HbHostState {
+        active_links: 0u64,
+        next_link_id: 1u64,
+        hb_running: 0u64,
+        hb_spawns: 0u64,
+        hb_stops: 0u64,
+        frames_rx: 0u64,
+        pings_sent: 0u64,
+        links: [],
+    })
+}
+
+pub fn r43_chan_encode(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + payload.len())
+    out.push_byte(tag)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn r43_chan_send(fd: std.os.Fd, tag: u8, payload: [u8]) -> Result<(), str>
+    needs { std.sys.Net }
+{
+    let raw = r43_chan_encode(tag, payload)
+    match try std.sys.Net.send(fd, raw.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("send: $e"),
+    }
+}
+
+priv fn r43_chan_recv_exact(fd: std.os.Fd, want: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    let acc = std.bytes.Bytes.with_capacity(want)
+    let tmp = std.bytes.Bytes.with_capacity(want)
+    while acc.len() < want {
+        tmp.clear()
+        match try std.sys.Net.recv_upto(fd, mut tmp, want - acc.len()) {
+            .Ok(0u64) => return .Err("eof"),
+            .Ok(_) => acc.push_bytes(tmp.view_of()),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return .Err("wouldblock"),
+            .Err(e) => return .Err("$e"),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move acc))
+}
+
+pub fn r43_chan_recv(fd: std.os.Fd) -> Result<(u8, Vec<u8>), str>
+    needs { std.sys.Net }
+{
+    let hdr = r43_chan_recv_exact(fd, 1u64)?
+    let tag = hdr[0]
+    if tag < 1u8 || tag > 5u8 { return .Err("protocol") }
+    let lb = r43_chan_recv_exact(fd, 4u64)?
+    let plen = (lb[0].to_u64() << 24u64)
+        | (lb[1].to_u64() << 16u64)
+        | (lb[2].to_u64() << 8u64)
+        | lb[3].to_u64()
+    if plen > 65_536u64 { return .Err("protocol") }
+    if plen == 0u64 { return .Ok((tag, [])) }
+    let body = r43_chan_recv_exact(fd, plen)?
+    .Ok((tag, body))
+}
+
+/// Real single background heartbeat task per host: monitors live links' `last_rx_ns`,
+/// notifies when pings are due, and terminates cleanly when `active_links == 0`.
+pub fn r43_hb_timer_loop(
+    state: std.sync.Shared<std.sync.Mutex<R43HbHostState>>,
+    hb_wake: std.sync.WaitFlag,
+    hb_started: std.sync.WaitFlag,
+    hb_stopped: std.sync.WaitFlag,
+    ping_interval_ns: u64,
+    outbox: std.sync.Shared<std.sync.Mutex<Vec<(u64, u8)>>>,
+) -> ()
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let _ = std.sync.Shared.with_mutex(state) { st =>
+        st.hb_running += 1u64
+        st.hb_spawns += 1u64
+    }
+    hb_started.notify_all()
+    loop {
+        let now = std.sys.Clock.now()
+        let due_pings: Vec<u64> = []
+        let active = std.sync.Shared.with_mutex(state) { st =>
+            for i in 0..st.links.len() {
+                if st.links[i].alive && !st.links[i].ping_sent {
+                    if now >= st.links[i].last_rx_ns + ping_interval_ns {
+                        st.links[i].ping_sent = true
+                        st.pings_sent += 1u64
+                        due_pings.push(st.links[i].id)
+                    }
+                }
+            }
+            st.active_links
+        }
+        if due_pings.len() > 0u64 {
+            let _ = std.sync.Shared.with_mutex(outbox) { q =>
+                for i in 0..due_pings.len() {
+                    q.push((due_pings[i], 2u8))
+                }
+            }
+        }
+        if active == 0u64 {
+            let _ = std.sync.Shared.with_mutex(state) { st =>
+                if st.hb_running > 0u64 { st.hb_running -= 1u64 }
+                st.hb_stops += 1u64
+            }
+            hb_stopped.notify_all()
+            return
+        }
+        let _ = hb_wake.wait_timeout(15_000_000u64)
+    }
+}
+
+/// Registers an accepted TCP link; starts the single host heartbeat task ONLY when
+/// `active_links` transitions from `0` to `1`.
+pub fn r43_hb_accept_link(
+    move fd: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<R43HbHostState>>,
+    hb_wake: std.sync.WaitFlag,
+    hb_started: std.sync.WaitFlag,
+    hb_stopped: std.sync.WaitFlag,
+    ping_interval_ns: u64,
+    outbox: std.sync.Shared<std.sync.Mutex<Vec<(u64, u8)>>>,
+    link_ready: std.sync.WaitFlag,
+    link_done: std.sync.WaitFlag,
+) -> ()
+    needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks }
+{
+    let now0 = std.sys.Clock.now()
+    let reg = std.sync.Shared.with_mutex(state) { st =>
+        let id = st.next_link_id
+        st.next_link_id += 1u64
+        let should_spawn = st.active_links == 0u64 && st.hb_running == 0u64
+        st.active_links += 1u64
+        st.links.push(R43LinkEntry { id, last_rx_ns: now0, ping_sent: false, alive: true })
+        (id, should_spawn)
+    }
+    let link_id = reg.0
+    if reg.1 {
+        let s_clone = std.sync.Shared.share(state)
+        let ob_clone = std.sync.Shared.share(outbox)
+        let _ = scope {
+            let hb_task = fork {
+                r43_hb_timer_loop(s_clone, hb_wake, hb_started, hb_stopped, ping_interval_ns, ob_clone)
+            }
+            let _ = hb_started.wait_timeout(2_000_000_000u64)
+            let _ = r43_chan_send(fd, 1u8, [])
+            let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+            link_ready.notify_all()
+            loop {
+                // Flush any ping frames queued by the host's single heartbeat timer task.
+                let send_ping = std.sync.Shared.with_mutex(outbox) { q =>
+                    let found = false
+                    let keep: Vec<(u64, u8)> = []
+                    for i in 0..q.len() {
+                        if q[i].0 == link_id && q[i].1 == 2u8 {
+                            found = true
+                        } else {
+                            keep.push(q[i])
+                        }
+                    }
+                    q.clear()
+                    for i in 0..keep.len() { q.push(keep[i]) }
+                    found
+                }
+                if send_ping {
+                    let _ = r43_chan_send(fd, 2u8, [])
+                }
+                match r43_chan_recv(fd) {
+                    .Ok((tag, _)) => {
+                        let rx_now = std.sys.Clock.now()
+                        let _ = std.sync.Shared.with_mutex(state) { st =>
+                            st.frames_rx += 1u64
+                            for i in 0..st.links.len() {
+                                if st.links[i].id == link_id {
+                                    st.links[i].last_rx_ns = rx_now
+                                    st.links[i].ping_sent = false
+                                }
+                            }
+                        }
+                        if tag == 2u8 {
+                            let _ = r43_chan_send(fd, 3u8, [])
+                        }
+                    }
+                    .Err("wouldblock") => {
+                        let _ = (try std.tasks.sleep(std.time.millis(2i64))).ok()
+                    }
+                    .Err(_) => {
+                        let became_zero = std.sync.Shared.with_mutex(state) { st =>
+                            for i in 0..st.links.len() {
+                                if st.links[i].id == link_id {
+                                    st.links[i].alive = false
+                                }
+                            }
+                            if st.active_links > 0u64 { st.active_links -= 1u64 }
+                            st.active_links == 0u64
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                        if became_zero {
+                            hb_wake.notify_all()
+                        }
+                        link_done.notify_all()
+                        break
+                    }
+                }
+            }
+            let _ = std.tasks.Task.join(move hb_task)
+        }
+        std.sync.Shared.release_mutex(move s_clone)
+        std.sync.Shared.release_mutex(move ob_clone)
+        return
+    }
+    let _ = r43_chan_send(fd, 1u8, [])
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    link_ready.notify_all()
+    loop {
+        // Flush any ping frames queued by the host's single heartbeat timer task.
+        let send_ping = std.sync.Shared.with_mutex(outbox) { q =>
+            let found = false
+            let keep: Vec<(u64, u8)> = []
+            for i in 0..q.len() {
+                if q[i].0 == link_id && q[i].1 == 2u8 {
+                    found = true
+                } else {
+                    keep.push(q[i])
+                }
+            }
+            q.clear()
+            for i in 0..keep.len() { q.push(keep[i]) }
+            found
+        }
+        if send_ping {
+            let _ = r43_chan_send(fd, 2u8, [])
+        }
+        match r43_chan_recv(fd) {
+            .Ok((tag, _)) => {
+                let rx_now = std.sys.Clock.now()
+                let _ = std.sync.Shared.with_mutex(state) { st =>
+                    st.frames_rx += 1u64
+                    for i in 0..st.links.len() {
+                        if st.links[i].id == link_id {
+                            st.links[i].last_rx_ns = rx_now
+                            st.links[i].ping_sent = false
+                        }
+                    }
+                }
+                if tag == 2u8 {
+                    let _ = r43_chan_send(fd, 3u8, [])
+                }
+            }
+            .Err("wouldblock") => {
+                let _ = (try std.tasks.sleep(std.time.millis(2i64))).ok()
+            }
+            .Err(_) => {
+                let became_zero = std.sync.Shared.with_mutex(state) { st =>
+                    for i in 0..st.links.len() {
+                        if st.links[i].id == link_id {
+                            st.links[i].alive = false
+                        }
+                    }
+                    if st.active_links > 0u64 { st.active_links -= 1u64 }
+                    st.active_links == 0u64
+                }
+                std.sys.Net.close_quiet(move fd)
+                if became_zero {
+                    hb_wake.notify_all()
+                }
+                link_done.notify_all()
+                return
+            }
+        }
+    }
+}
