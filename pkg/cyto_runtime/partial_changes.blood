@@ -1,0 +1,791 @@
+/// Streaming partial JSON parser and `PartialChanges` delta tracker wired into
+/// `DurableHarness` (`marrow.cyto_runtime`).
+///
+/// Mirrors upstream `packages/durable/src/harness/partial-changes.ts` and
+/// `packages/durable/test/harness-partial-changes.test.ts` (`#22950`-`#22956`):
+/// - Incremental JSON parsing across arbitrary chunk boundaries (including numbers
+///   immediately followed by strings, `\uXXXX` escapes, and UTF-16 surrogate pairs
+///   split across pieces).
+/// - Minimal string-append ops (`Append { path, text }`) for growing object string
+///   fields (text blocks and tool-call argument strings) instead of full reassignment.
+/// - Failed-commit change retention via `restore()` so the next commit applies them first,
+///   even when the failed commit would have added the call.
+/// - Snapshot fallback when another writer resets the committed `pi.live` partial message.
+/// - Final argument commit / dropped text append on block end events.
+namespace marrow.cyto_runtime
+
+/// Structured delta op emitted by `PartialChanges`.
+@derive(Eq, Show)
+pub enum PartialOp {
+    Set { path: Vec<str>, value_json: str }
+    Append { path: Vec<str>, text: str }
+}
+
+/// One change reported by `StreamingJsonParser.append`.
+@derive(Eq, Show)
+pub struct JsonStreamChange {
+    pub path: Vec<str>
+    pub is_append: bool
+    pub value_json: str
+    pub append_text: str
+}
+
+/// Represents a partial text or tool-call block inside `generation.message.content`.
+@derive(Eq, Show)
+pub enum PartialContentBlock {
+    Text { text: str }
+    Thinking { thinking: str }
+    ToolCall { id: str, name: str, arguments_json: str }
+}
+
+/// Streaming assistant message event consumed by `PartialChanges.observe`.
+@derive(Eq, Show)
+pub enum PartialStreamEvent {
+    TextDelta { content_index: u64, delta: str }
+    ThinkingDelta { content_index: u64, delta: str }
+    TextEnd { content_index: u64 }
+    ThinkingEnd { content_index: u64 }
+    ToolCallStart { content_index: u64 }
+    ToolCallDelta { content_index: u64, delta: str }
+    ToolCallEnd { content_index: u64 }
+}
+
+/// One tracked tool-call buffer inside `PartialChanges`.
+@derive(Eq, Show)
+pub struct TrackedToolCallState {
+    pub content_index: u64
+    pub raw_buffer: str
+    pub emitted_len: u64
+    pub pending_changes: Vec<JsonStreamChange>
+    pub committed_once: bool
+    pub last_parsed_json: str
+}
+
+/// Taken commit batch from `PartialChanges.take()`.
+@derive(Eq, Show)
+pub struct TakenPartialCommit {
+    pub text_appends: Vec<(u64, str, str)>
+    pub tool_changes: Vec<(u64, Vec<JsonStreamChange>, str)>
+}
+
+/// Live partial state persisted on `pi.live` (and returned by `commit_partial_changes`).
+@derive(Eq, Show, std.Json)
+pub struct PartialLiveDoc {
+    pub attempt: u32
+    pub blocks: Vec<PartialLiveBlockDoc>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PartialLiveBlockDoc {
+    pub kind: str
+    pub text: str
+    pub call_id: str
+    pub name: str
+    pub arguments_json: str
+}
+
+priv fn pc_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn pc_parse_hex4(s: str, off: u64) -> Option<u32> {
+    if off + 4u64 > s.len() { return .None }
+    let .Some(d0) = pc_hex_val(s.byte(off)) else { return .None }
+    let .Some(d1) = pc_hex_val(s.byte(off + 1u64)) else { return .None }
+    let .Some(d2) = pc_hex_val(s.byte(off + 2u64)) else { return .None }
+    let .Some(d3) = pc_hex_val(s.byte(off + 3u64)) else { return .None }
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+priv fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u32) -> () {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn safe_json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn pc_skip_ws(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Parses a possibly-incomplete JSON string starting at opening `"` at `pos`.
+/// Returns `(decoded_string, next_pos, closed)`. Incomplete trailing escapes stop
+/// cleanly before the escape sequence so the next chunk resumes from there.
+priv fn parse_partial_json_string(s: str, pos: u64) -> (str, u64, bool) {
+    let out = std.bytes.Bytes.new()
+    let i = pos + 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            let text = (try out.to_str()).ok() ?? ""
+            return (text, i + 1u64, true)
+        }
+        if b == 92u8 {
+            if i + 1u64 >= s.len() {
+                let text = (try out.to_str()).ok() ?? ""
+                return (text, i, false)
+            }
+            let esc = s.byte(i + 1u64)
+            if esc == 34u8 { out.push_byte(34u8); i += 2u64 }
+            else if esc == 92u8 { out.push_byte(92u8); i += 2u64 }
+            else if esc == 47u8 { out.push_byte(47u8); i += 2u64 }
+            else if esc == 98u8 { out.push_byte(8u8); i += 2u64 }
+            else if esc == 102u8 { out.push_byte(12u8); i += 2u64 }
+            else if esc == 110u8 { out.push_byte(10u8); i += 2u64 }
+            else if esc == 114u8 { out.push_byte(13u8); i += 2u64 }
+            else if esc == 116u8 { out.push_byte(9u8); i += 2u64 }
+            else if esc == 117u8 {
+                let .Some(hi) = pc_parse_hex4(s, i + 2u64) else {
+                    let text = (try out.to_str()).ok() ?? ""
+                    return (text, i, false)
+                }
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    // High surrogate: wait until the low surrogate `\uXXXX` arrives in full.
+                    if i + 12u64 > s.len() {
+                        let text = (try out.to_str()).ok() ?? ""
+                        return (text, i, false)
+                    }
+                    if s.byte(i + 6u64) == 92u8 && s.byte(i + 7u64) == 117u8 {
+                        if pc_parse_hex4(s, i + 8u64) is .Some(lo) && lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            let cp = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                            push_unicode_scalar(mut out, cp)
+                            i += 12u64
+                            continue
+                        }
+                    }
+                    push_unicode_scalar(mut out, 0xFFFDu32)
+                    i += 6u64
+                } else {
+                    push_unicode_scalar(mut out, hi)
+                    i += 6u64
+                }
+            } else {
+                out.push_byte(esc)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let text = (try out.to_str()).ok() ?? ""
+    (text, i, false)
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 || b == 46u8 || b == 101u8 || b == 69u8
+}
+
+priv fn complete_partial_value(s: str, pos_in: u64, mut out: std.bytes.Bytes) -> (u64, bool) {
+    let pos = pc_skip_ws(s, pos_in)
+    if pos >= s.len() { return (pos, false) }
+    let b = s.byte(pos)
+    if b == 34u8 {
+        let (decoded, next, closed) = parse_partial_json_string(s, pos)
+        out.push_str(safe_json_quote(decoded))
+        return (next, closed)
+    }
+    if b == 123u8 {
+        out.push_byte(123u8)
+        pos = pc_skip_ws(s, pos + 1u64)
+        let first = true
+        while pos < s.len() {
+            if s.byte(pos) == 125u8 {
+                out.push_byte(125u8)
+                return (pos + 1u64, true)
+            }
+            if !first {
+                if s.byte(pos) == 44u8 {
+                    pos = pc_skip_ws(s, pos + 1u64)
+                    if pos >= s.len() || s.byte(pos) == 125u8 {
+                        if pos < s.len() && s.byte(pos) == 125u8 {
+                            out.push_byte(125u8)
+                            return (pos + 1u64, true)
+                        }
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            if s.byte(pos) != 34u8 { break }
+            let (key, after_key, key_closed) = parse_partial_json_string(s, pos)
+            if !key_closed { break }
+            let after_colon = pc_skip_ws(s, after_key)
+            if after_colon >= s.len() || s.byte(after_colon) != 58u8 { break }
+            let val_start = pc_skip_ws(s, after_colon + 1u64)
+            if val_start >= s.len() { break }
+            let val_buf = std.bytes.Bytes.new()
+            let (val_end, val_closed) = complete_partial_value(s, val_start, mut val_buf)
+            if val_buf.len() == 0u64 { break }
+            if !first { out.push_byte(44u8) }
+            out.push_str(safe_json_quote(key))
+            out.push_byte(58u8)
+            out.push_bytes(val_buf.view_of())
+            first = false
+            pos = pc_skip_ws(s, val_end)
+            if !val_closed { break }
+        }
+        out.push_byte(125u8)
+        return (pos, false)
+    }
+    if b == 91u8 {
+        out.push_byte(91u8)
+        pos = pc_skip_ws(s, pos + 1u64)
+        let first = true
+        while pos < s.len() {
+            if s.byte(pos) == 93u8 {
+                out.push_byte(93u8)
+                return (pos + 1u64, true)
+            }
+            if !first {
+                if s.byte(pos) == 44u8 {
+                    pos = pc_skip_ws(s, pos + 1u64)
+                    if pos >= s.len() || s.byte(pos) == 93u8 {
+                        if pos < s.len() && s.byte(pos) == 93u8 {
+                            out.push_byte(93u8)
+                            return (pos + 1u64, true)
+                        }
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            let val_buf = std.bytes.Bytes.new()
+            let (val_end, val_closed) = complete_partial_value(s, pos, mut val_buf)
+            if val_buf.len() == 0u64 { break }
+            if !first { out.push_byte(44u8) }
+            out.push_bytes(val_buf.view_of())
+            first = false
+            pos = pc_skip_ws(s, val_end)
+            if !val_closed { break }
+        }
+        out.push_byte(93u8)
+        return (pos, false)
+    }
+    if b == 116u8 {
+        let rest = s[pos..s.len()]
+        if "true".starts_with(rest) || rest.starts_with("true") {
+            if rest.len() >= 4u64 && rest.starts_with("true") {
+                out.push_str("true")
+                return (pos + 4u64, true)
+            }
+            return (pos, false)
+        }
+        return (pos, false)
+    }
+    if b == 102u8 {
+        let rest = s[pos..s.len()]
+        if rest.len() >= 5u64 && rest.starts_with("false") {
+            out.push_str("false")
+            return (pos + 5u64, true)
+        }
+        return (pos, false)
+    }
+    if b == 110u8 {
+        let rest = s[pos..s.len()]
+        if rest.len() >= 4u64 && rest.starts_with("null") {
+            out.push_str("null")
+            return (pos + 4u64, true)
+        }
+        return (pos, false)
+    }
+    if is_num_char(b) {
+        let start = pos
+        while pos < s.len() && is_num_char(s.byte(pos)) {
+            pos += 1u64
+        }
+        let num_str = s[start..pos]
+        // Reject incomplete trailing '-', '.', 'e', 'e+', 'e-'.
+        let last = num_str.byte(num_str.len() - 1u64)
+        if last == 45u8 || last == 43u8 || last == 46u8 || last == 101u8 || last == 69u8 {
+            return (start, false)
+        }
+        out.push_str(num_str)
+        return (pos, pos < s.len())
+    }
+    (pos, false)
+}
+
+/// Parses a possibly-incomplete JSON text into a valid compact JSON string.
+/// Unclosed strings decode completed escape sequences (waiting on split `\uXXXX` and
+/// UTF-16 surrogate pairs), trailing commas/partial keys are omitted, and containers close cleanly.
+pub fn parse_partial_json_object(raw: str) -> str {
+    let pos = pc_skip_ws(raw, 0u64)
+    if pos >= raw.len() { return "{}" }
+    let out = std.bytes.Bytes.new()
+    let _ = complete_partial_value(raw, pos, mut out)
+    if out.len() == 0u64 { return "{}" }
+    let parsed = (try out.to_str()).ok() ?? "{}"
+    if strict_compact_json(parsed) is .Ok(compact) {
+        return compact
+    }
+    "{}"
+}
+
+/// Inspects `raw` to detect whether the parser is currently inside a growing top-level
+/// string field (`{"key":"...<growing>`) and returns its `(key, decoded_value)`.
+priv fn active_top_level_string_field(raw: str) -> Option<(str, str)> {
+    let pos = pc_skip_ws(raw, 0u64)
+    if pos >= raw.len() || raw.byte(pos) != 123u8 { return .None }
+    pos = pc_skip_ws(raw, pos + 1u64)
+    let last_open: Option<(str, str)> = .None
+    while pos < raw.len() {
+        if s_byte_eq(raw, pos, 125u8) { return .None }
+        if !s_byte_eq(raw, pos, 34u8) { return last_open }
+        let (key, after_key, key_closed) = parse_partial_json_string(raw, pos)
+        if !key_closed { return last_open }
+        let after_colon = pc_skip_ws(raw, after_key)
+        if !s_byte_eq(raw, after_colon, 58u8) { return last_open }
+        let val_start = pc_skip_ws(raw, after_colon + 1u64)
+        if val_start >= raw.len() { return last_open }
+        if s_byte_eq(raw, val_start, 34u8) {
+            let (val, after_val, val_closed) = parse_partial_json_string(raw, val_start)
+            if !val_closed {
+                return .Some((key, val))
+            }
+            pos = pc_skip_ws(raw, after_val)
+        } else {
+            let tmp = std.bytes.Bytes.new()
+            let (after_val, closed) = complete_partial_value(raw, val_start, mut tmp)
+            if !closed { return .None }
+            pos = pc_skip_ws(raw, after_val)
+        }
+        if s_byte_eq(raw, pos, 44u8) {
+            pos = pc_skip_ws(raw, pos + 1u64)
+        } else {
+            return .None
+        }
+    }
+    last_open
+}
+
+priv fn s_byte_eq(s: str, pos: u64, expected: u8) -> bool {
+    pos < s.len() && s.byte(pos) == expected
+}
+
+/// Incremental partial-message delta tracker mirroring upstream `PartialChanges`.
+pub struct PartialChanges {
+    priv pending_text: Vec<(u64, str, str)>
+    priv tool_calls: Vec<TrackedToolCallState>
+    priv active_fields: Vec<(u64, str, str)>
+    pub committed_blocks: Vec<PartialContentBlock>
+    pub last_ops: Vec<PartialOp>
+}
+
+pub fn PartialChanges.new() -> PartialChanges {
+    PartialChanges {
+        pending_text: []
+        tool_calls: []
+        active_fields: []
+        committed_blocks: []
+        last_ops: []
+    }
+}
+
+priv fn find_text_slot(pending: Vec<(u64, str, str)>, idx: u64) -> Option<u64> {
+    for i in 0..pending.len() {
+        if pending[i].0 == idx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_tool_slot(calls: Vec<TrackedToolCallState>, idx: u64) -> Option<u64> {
+    for i in 0..calls.len() {
+        if calls[i].content_index == idx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_active_field(fields: Vec<(u64, str, str)>, idx: u64, key: str) -> Option<str> {
+    for i in 0..fields.len() {
+        if fields[i].0 == idx && fields[i].1 == key {
+            return .Some(fields[i].2.clone())
+        }
+    }
+    .None
+}
+
+priv fn set_active_field(mut fields: Vec<(u64, str, str)>, idx: u64, key: str, val: str) -> () {
+    for i in 0..fields.len() {
+        if fields[i].0 == idx && fields[i].1 == key {
+            fields[i] = (idx, key.clone(), val.clone())
+            return
+        }
+    }
+    fields.push((idx, key.clone(), val.clone()))
+}
+
+/// Records one streamed event into `pc`.
+pub fn PartialChanges.observe(mut pc: PartialChanges, event: PartialStreamEvent) -> () {
+    match event {
+        .TextDelta { content_index, delta } => {
+            match find_text_slot(pc.pending_text, content_index) {
+                .Some(si) => {
+                    if pc.pending_text[si].1 == "text" {
+                        let combined = "${pc.pending_text[si].2}$delta"
+                        pc.pending_text[si] = (content_index, "text", combined)
+                    } else {
+                        pc.pending_text[si] = (content_index, "text", delta.clone())
+                    }
+                }
+                .None => pc.pending_text.push((content_index, "text", delta.clone()))
+            }
+        }
+        .ThinkingDelta { content_index, delta } => {
+            match find_text_slot(pc.pending_text, content_index) {
+                .Some(si) => {
+                    if pc.pending_text[si].1 == "thinking" {
+                        let combined = "${pc.pending_text[si].2}$delta"
+                        pc.pending_text[si] = (content_index, "thinking", combined)
+                    } else {
+                        pc.pending_text[si] = (content_index, "thinking", delta.clone())
+                    }
+                }
+                .None => pc.pending_text.push((content_index, "thinking", delta.clone()))
+            }
+        }
+        .TextEnd { content_index } => {
+            let kept: Vec<(u64, str, str)> = []
+            for i in 0..pc.pending_text.len() {
+                if pc.pending_text[i].0 != content_index {
+                    kept.push(pc.pending_text[i].clone())
+                }
+            }
+            pc.pending_text = kept
+        }
+        .ThinkingEnd { content_index } => {
+            let kept: Vec<(u64, str, str)> = []
+            for i in 0..pc.pending_text.len() {
+                if pc.pending_text[i].0 != content_index {
+                    kept.push(pc.pending_text[i].clone())
+                }
+            }
+            pc.pending_text = kept
+        }
+        .ToolCallStart { content_index } => {
+            if find_tool_slot(pc.tool_calls, content_index) is .None {
+                pc.tool_calls.push(TrackedToolCallState {
+                    content_index
+                    raw_buffer: ""
+                    emitted_len: 0u64
+                    pending_changes: []
+                    committed_once: false
+                    last_parsed_json: "{}"
+                })
+            }
+        }
+        .ToolCallDelta { content_index, delta } => {
+            let .Some(si) = find_tool_slot(pc.tool_calls, content_index) else { return }
+            let next_raw = "${pc.tool_calls[si].raw_buffer}$delta"
+            pc.tool_calls[si].raw_buffer = next_raw.clone()
+            let parsed = parse_partial_json_object(next_raw)
+            // Detect growing top-level string field for append optimization.
+            let emitted_append = false
+            if active_top_level_string_field(next_raw) is .Some((fkey, fval)) {
+                if find_active_field(pc.active_fields, content_index, fkey) is .Some(prev_val) {
+                    if fval.starts_with(prev_val) && fval.len() > prev_val.len() {
+                        let suffix = fval[prev_val.len()..fval.len()].clone()
+                        let path: Vec<str> = ["generation", "message", "content", pc_show_u64(content_index), "arguments", fkey.clone()]
+                        pc.tool_calls[si].pending_changes.push(JsonStreamChange {
+                            path
+                            is_append: true
+                            value_json: ""
+                            append_text: suffix
+                        })
+                        set_active_field(mut pc.active_fields, content_index, fkey, fval)
+                        emitted_append = true
+                    }
+                } else if !fval.is_empty() {
+                    set_active_field(mut pc.active_fields, content_index, fkey, fval)
+                }
+            }
+            if !emitted_append && parsed != pc.tool_calls[si].last_parsed_json {
+                let path: Vec<str> = ["generation", "message", "content", pc_show_u64(content_index), "arguments"]
+                pc.tool_calls[si].pending_changes.push(JsonStreamChange {
+                    path
+                    is_append: false
+                    value_json: parsed.clone()
+                    append_text: ""
+                })
+            }
+            pc.tool_calls[si].last_parsed_json = parsed
+        }
+        .ToolCallEnd { content_index } => {
+            let kept: Vec<TrackedToolCallState> = []
+            for i in 0..pc.tool_calls.len() {
+                if pc.tool_calls[i].content_index != content_index {
+                    kept.push(pc.tool_calls[i].clone())
+                }
+            }
+            pc.tool_calls = kept
+        }
+    }
+}
+
+priv fn pc_show_u64(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+/// Takes accumulated deltas since the last commit. Call `restore()` if storage commit fails.
+pub fn PartialChanges.take(mut pc: PartialChanges) -> TakenPartialCommit {
+    let text_appends = pc.pending_text.clone()
+    pc.pending_text = []
+    let tool_changes: Vec<(u64, Vec<JsonStreamChange>, str)> = []
+    for i in 0..pc.tool_calls.len() {
+        let ch = pc.tool_calls[i].pending_changes.clone()
+        let snap = pc.tool_calls[i].last_parsed_json.clone()
+        pc.tool_calls[i].pending_changes = []
+        tool_changes.push((pc.tool_calls[i].content_index, ch, snap))
+    }
+    TakenPartialCommit { text_appends, tool_changes }
+}
+
+/// Restores changes from a failed commit ahead of any newer deltas.
+pub fn PartialChanges.restore(mut pc: PartialChanges, taken: TakenPartialCommit) -> () {
+    let merged_text = taken.text_appends.clone()
+    for i in 0..pc.pending_text.len() {
+        merged_text.push(pc.pending_text[i].clone())
+    }
+    pc.pending_text = merged_text
+    for i in 0..taken.tool_changes.len() {
+        let (idx, prior_changes, _) = taken.tool_changes[i].clone()
+        if find_tool_slot(pc.tool_calls, idx) is .Some(si) {
+            let merged = prior_changes
+            for j in 0..pc.tool_calls[si].pending_changes.len() {
+                merged.push(pc.tool_calls[si].pending_changes[j].clone())
+            }
+            pc.tool_calls[si].pending_changes = merged
+        }
+    }
+}
+
+/// Simulates another writer resetting the committed `pi.live` partial message so the next
+/// commit detects the lost block and falls back to its parsed snapshot.
+pub fn PartialChanges.replace_committed_blocks(
+    mut pc: PartialChanges,
+    blocks: Vec<PartialContentBlock>
+) -> () {
+    pc.committed_blocks = blocks.clone()
+}
+
+/// Applies `taken` onto `pc.committed_blocks` using `snapshot_blocks` as the target shape,
+/// recording minimal `PartialOp` entries in `pc.last_ops`.
+pub fn PartialChanges.commit(
+    mut pc: PartialChanges,
+    snapshot_blocks: Vec<PartialContentBlock>,
+    taken: TakenPartialCommit
+) -> Vec<PartialOp> {
+    let ops: Vec<PartialOp> = []
+    let prev_len = pc.committed_blocks.len()
+
+    // Ensure committed_blocks has slots up to snapshot_blocks.len().
+    for i in 0..snapshot_blocks.len() {
+        if i >= pc.committed_blocks.len() {
+            pc.committed_blocks.push(snapshot_blocks[i].clone())
+        }
+    }
+
+    // Apply text/thinking appends where tracked; otherwise replace block text from snapshot.
+    let appended_idx: Set<u64> = Set.new()
+    for i in 0..taken.text_appends.len() {
+        let (idx, field, delta) = taken.text_appends[i].clone()
+        if idx >= pc.committed_blocks.len() { continue }
+        match pc.committed_blocks[idx].clone() {
+            .Text { text } => {
+                if field == "text" {
+                    let next = "$text$delta"
+                    let matches_snap = if idx < snapshot_blocks.len() {
+                        match snapshot_blocks[idx].clone() {
+                            .Text { text: st } => st == next
+                            _ => false
+                        }
+                    } else { true }
+                    if matches_snap && idx < prev_len {
+                        pc.committed_blocks[idx] = .Text { text: next }
+                        ops.push(.Append {
+                            path: ["generation", "message", "content", pc_show_u64(idx), "text"]
+                            text: delta
+                        })
+                        let _ = appended_idx.insert(idx)
+                    } else {
+                        pc.committed_blocks[idx] = snapshot_blocks[idx].clone()
+                    }
+                }
+            }
+            .Thinking { thinking } => {
+                if field == "thinking" {
+                    let next = "$thinking$delta"
+                    pc.committed_blocks[idx] = .Thinking { thinking: next }
+                    ops.push(.Append {
+                        path: ["generation", "message", "content", pc_show_u64(idx), "thinking"]
+                        text: delta
+                    })
+                    let _ = appended_idx.insert(idx)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // For ended or replaced text blocks not appended, commit snapshot value.
+    for i in 0..snapshot_blocks.len() {
+        if appended_idx.contains(i) { continue }
+        match snapshot_blocks[i].clone() {
+            .Text { text } => {
+                let changed = if i < prev_len {
+                    match pc.committed_blocks[i].clone() {
+                        .Text { text: prev_t } => prev_t != text
+                        _ => true
+                    }
+                } else { true }
+                if changed {
+                    pc.committed_blocks[i] = .Text { text: text.clone() }
+                    ops.push(.Set {
+                        path: ["generation", "message", "content", pc_show_u64(i), "text"]
+                        value_json: safe_json_quote(text)
+                    })
+                }
+            }
+            .Thinking { thinking } => {
+                let changed = if i < prev_len {
+                    match pc.committed_blocks[i].clone() {
+                        .Thinking { thinking: prev_t } => prev_t != thinking
+                        _ => true
+                    }
+                } else { true }
+                if changed {
+                    pc.committed_blocks[i] = .Thinking { thinking: thinking.clone() }
+                    ops.push(.Set {
+                        path: ["generation", "message", "content", pc_show_u64(i), "thinking"]
+                        value_json: safe_json_quote(thinking)
+                    })
+                }
+            }
+            .ToolCall { id, name, arguments_json } => {
+                if find_tool_slot(pc.tool_calls, i) is .None {
+                    pc.committed_blocks[i] = .ToolCall { id, name, arguments_json: arguments_json.clone() }
+                    ops.push(.Set {
+                        path: ["generation", "message", "content", pc_show_u64(i), "arguments"]
+                        value_json: arguments_json
+                    })
+                }
+            }
+        }
+    }
+
+    // Apply tracked tool-call argument changes, or fall back to snapshot if another writer reset it.
+    for i in 0..taken.tool_changes.len() {
+        let (idx, changes, snap_args) = taken.tool_changes[i].clone()
+        let .Some(si) = find_tool_slot(pc.tool_calls, idx) else { continue }
+        if idx >= prev_len && pc.tool_calls[si].committed_once {
+            // Another writer cleared the committed call: commit the full snapshot and stop tracking.
+            if idx < pc.committed_blocks.len() {
+                match pc.committed_blocks[idx].clone() {
+                    .ToolCall { id, name, arguments_json: _ } => {
+                        pc.committed_blocks[idx] = .ToolCall { id, name, arguments_json: snap_args.clone() }
+                    }
+                    _ => ()
+                }
+            }
+            ops.push(.Set {
+                path: ["generation", "message", "content", pc_show_u64(idx), "arguments"]
+                value_json: snap_args
+            })
+            let kept: Vec<TrackedToolCallState> = []
+            for j in 0..pc.tool_calls.len() {
+                if pc.tool_calls[j].content_index != idx {
+                    kept.push(pc.tool_calls[j].clone())
+                }
+            }
+            pc.tool_calls = kept
+            continue
+        }
+        pc.tool_calls[si].committed_once = true
+        for j in 0..changes.len() {
+            let ch = changes[j].clone()
+            if ch.is_append {
+                ops.push(.Append { path: ch.path, text: ch.append_text })
+            } else {
+                ops.push(.Set { path: ch.path, value_json: ch.value_json })
+            }
+        }
+        if idx < pc.committed_blocks.len() {
+            match pc.committed_blocks[idx].clone() {
+                .ToolCall { id, name, arguments_json: _ } => {
+                    pc.committed_blocks[idx] = .ToolCall { id, name, arguments_json: snap_args }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    pc.last_ops = ops.clone()
+    ops
+}
+
+/// Persists `pc.committed_blocks` into the real `pi.live` document inside SQLite WAL
+/// through `DurableHarness.session.put_document`.
+pub fn DurableHarness.commit_partial_changes_to_live(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    mut pc: PartialChanges,
+    snapshot_blocks: Vec<PartialContentBlock>,
+    attempt: u32,
+    now_ms: i64
+) -> Vec<PartialOp>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let taken = pc.take()
+    let ops = pc.commit(snapshot_blocks, taken)
+    let blocks_doc: Vec<PartialLiveBlockDoc> = []
+    for i in 0..pc.committed_blocks.len() {
+        match pc.committed_blocks[i].clone() {
+            .Text { text } => blocks_doc.push(PartialLiveBlockDoc {
+                kind: "text", text, call_id: "", name: "", arguments_json: ""
+            })
+            .Thinking { thinking } => blocks_doc.push(PartialLiveBlockDoc {
+                kind: "thinking", text: thinking, call_id: "", name: "", arguments_json: ""
+            })
+            .ToolCall { id, name, arguments_json } => blocks_doc.push(PartialLiveBlockDoc {
+                kind: "toolCall", text: "", call_id: id, name, arguments_json
+            })
+        }
+    }
+    let encoded = std.json.encode(PartialLiveDoc { attempt, blocks: blocks_doc })
+    let _ = harness.session.put_document(
+        "pi.live.partial", false, "default", .Conversation { conversation_id: conv_id }, encoded, now_ms
+    )?
+    ops
+}
