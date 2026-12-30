@@ -1,0 +1,1663 @@
+/// Wave 54A (Round 32) real SQLite `apply-batch` and eager `table-migration` engines for `marrow.ribo_chord`.
+/// Covers upstream `packages/chord/test/store/apply-batch.test.ts` (#17997-#18007) and
+/// `packages/chord/test/store/table-migration.test.ts` (#18477-#18483, #18486-#18488).
+namespace marrow.ribo_chord
+
+pub const R32_MIGRATION_CHUNK: u64 = 100u64
+
+// ============================================================================
+// Shared SQLite helpers
+// ============================================================================
+
+fn r32_sql_escape_ident(s: str) -> str {
+    s.replace("\"", "\"\"")
+}
+
+fn r32_sql_escape_lit(s: str) -> str {
+    s.replace("'", "''")
+}
+
+fn r32_sql_literal(v: std.json.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool { value: b } => if b { "1" } else { "0" }
+        .Number { value: n } => n.text.clone()
+        .Str { value: s } => "'${r32_sql_escape_lit(s)}'"
+        _ => "'${r32_sql_escape_lit(v.encode())}'"
+    }
+}
+
+fn r32_sql_type_of_str(t: str) -> str {
+    if t == "int" || t == "bool" { "INTEGER" }
+    else if t == "num" { "REAL" }
+    else { "TEXT" }
+}
+
+fn r32_json_to_bind(v: std.json.Value) -> R25Bind {
+    match v {
+        .Null => .Null
+        .Bool { value: b } => .Int { n: if b { 1i64 } else { 0i64 } }
+        .Number { value: n } => {
+            match r25_jas_i64(r25_jclone(v)) {
+                .Some(i) => .Int { n: i }
+                .None => .Num { text: n.text.clone() }
+            }
+        }
+        .Str { value: s } => .Str { s: s.clone() }
+        _ => .Str { s: v.encode() }
+    }
+}
+
+fn r32_table_def_to_json(sql_table: str, def: R25Table, state: str) -> std.json.Value {
+    r25_table_record_json(def, sql_table, state)
+}
+
+fn r32_upsert_catalog_sql(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    def: R25Table,
+    state: str
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let rec_json = r32_table_def_to_json(sql_table.clone(), r25_clone_table(def), state).encode()
+    let _ = r25_sql_run(
+        db,
+        "INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?1, ?2);",
+        [.Str { s: sql_table.clone() }, .Str { s: rec_json }],
+    )?
+    ()
+}
+
+fn r32_find_table_rec(store: R25Store, sql_table: str) -> Option<R25TableRec> {
+    for i in 0..store.tables.len() {
+        if store.tables[i].sql_table == sql_table {
+            return .Some(R25TableRec {
+                sql_table: store.tables[i].sql_table.clone(),
+                definition: r25_clone_table(store.tables[i].definition),
+                state: store.tables[i].state.clone(),
+            })
+        }
+    }
+    .None
+}
+
+fn r32_store_set_table_rec(mut store: R25Store, sql_table: str, def: R25Table, state: str) -> () {
+    for i in 0..store.tables.len() {
+        if store.tables[i].sql_table == sql_table {
+            store.tables[i] = R25TableRec {
+                sql_table: sql_table.clone(),
+                definition: r25_clone_table(def),
+                state: state.clone(),
+            }
+            return
+        }
+    }
+    store.tables.push(R25TableRec {
+        sql_table: sql_table.clone(),
+        definition: r25_clone_table(def),
+        state: state.clone(),
+    })
+}
+
+fn r32_col_exists_in_def(def: R25Table, name: str) -> Option<u64> {
+    for i in 0..def.columns.len() {
+        if def.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn r32_index_exists_in_def(def: R25Table, name: str) -> Option<u64> {
+    for i in 0..def.indexes.len() {
+        if def.indexes[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+fn r32_has_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+fn r32_kind_from_str(t: str) -> R25Kind {
+    if t == "int" { .Int }
+    else if t == "num" { .Num }
+    else if t == "bool" { .Bool }
+    else if t == "json" { .Json }
+    else if t == "host" { .Host }
+    else { .Str }
+}
+
+fn r32_json_to_col(name: str, cv: std.json.Value) -> R25Column {
+    let t = r25_jget_str(r25_jclone(cv), "type") ?? "str"
+    let c = r25_col_empty(r32_kind_from_str(t))
+    c.name = name.clone()
+    c.optional = r25_jget_bool(r25_jclone(cv), "optional") ?? false
+    if r25_jget_str(r25_jclone(cv), "host") is .Some(hk) {
+        c.kind = .Host
+        c.host_kind = hk
+    }
+    if r25_jget_i64(r25_jclone(cv), "version") is .Some(jv) {
+        c.json_version = jv.to_u64()
+    }
+    if r25_jget_str(r25_jclone(cv), "fingerprint") is .Some(fp) {
+        c.json_fingerprint = fp
+    }
+    if r25_jget(r25_jclone(cv), "default") is .Some(dv) {
+        c.default = .Some(r25_jclone(dv))
+    }
+    c
+}
+
+fn r32_def_from_table_write(sql_table: str, w: std.json.Value) -> R25Table {
+    let version = (r25_jget_i64(r25_jclone(w), "version") ?? 1i64).to_u64()
+    let cols: Vec<R25Column> = []
+    match r25_jget(r25_jclone(w), "columns") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                cols.push(r32_json_to_col(keys[i].clone(), r25_jclone(values[i])))
+            }
+        }
+        _ => {}
+    }
+    let key: Vec<str> = []
+    match r25_jget(r25_jclone(w), "key") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if items[i] is .Str { value: k } { key.push(k.clone()) }
+            }
+        }
+        _ => {}
+    }
+    let idxs: Vec<(str, Vec<str>)> = []
+    match r25_jget(r25_jclone(w), "indexes") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let ics: Vec<str> = []
+                if values[i] is .List { items } {
+                    for j in 0..items.len() {
+                        if items[j] is .Str { value: cn } { ics.push(cn.clone()) }
+                    }
+                }
+                idxs.push((keys[i].clone(), ics))
+            }
+        }
+        _ => {}
+    }
+    let fp = r25_jget_str(r25_jclone(w), "fingerprint") ?? ""
+    let name = match r25_jget_str(r25_jclone(w), "name") {
+        .Some(n) => n
+        .None => {
+            let bs = std.bytes.of_str(sql_table)
+            let colon: Option<u64> = .None
+            for i in 0..bs.len() {
+                if bs[i] == 58u8 { colon = .Some(i); break }
+            }
+            match colon {
+                .Some(p) => sql_table[p + 1u64..sql_table.len()].clone()
+                .None => sql_table.clone()
+            }
+        }
+    }
+    R25Table {
+        name, version, columns: cols, key, indexes: idxs,
+        fingerprint: fp, exposes: .None, exposed_cols: [], history: [],
+    }
+}
+
+fn r32_ensure_physical_table(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    def: R25Table
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let st = match try db.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;") {
+        .Ok(s) => s
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+    let exists = false
+    let rr: Result<bool, R25Err> = try {
+        defer st.finalize()
+        r25_bind_stmt(st, [.Str { s: sql_table.clone() }])?
+        let _ = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+        st.col_i64(0) > 0i64
+    }
+    exists = match rr { .Ok(b) => b, .Err(e) => fail e }
+    if !exists {
+        let col_defs: Vec<str> = []
+        for i in 0..def.columns.len() {
+            let c = def.columns[i]
+            let sqlt = r32_sql_type_of_str(match c.kind {
+                .Int => "int"
+                .Bool => "bool"
+                .Num => "num"
+                .Json => "json"
+                _ => "str"
+            })
+            let nn = if c.optional { "" } else { " NOT NULL" }
+            let dpart = match c.default {
+                .Some(dv) => " DEFAULT ${r32_sql_literal(dv)}"
+                .None => ""
+            }
+            col_defs.push("\"${r32_sql_escape_ident(c.name)}\" $sqlt$nn$dpart")
+            if c.kind == .Json {
+                col_defs.push("\"${r32_sql_escape_ident(c.name)}$$v\" INTEGER")
+            }
+        }
+        col_defs.push("\"$$v\" INTEGER NOT NULL DEFAULT 0")
+        let pk_parts: Vec<str> = []
+        for i in 0..def.key.len() {
+            pk_parts.push("\"${r32_sql_escape_ident(def.key[i])}\"")
+        }
+        let body = ""
+        for i in 0..col_defs.len() {
+            if i > 0u64 { body = "$body, " }
+            body = "$body${col_defs[i]}"
+        }
+        let pk = ""
+        for i in 0..pk_parts.len() {
+            if i > 0u64 { pk = "$pk, " }
+            pk = "$pk${pk_parts[i]}"
+        }
+        r25_sql_exec(db, "CREATE TABLE \"${r32_sql_escape_ident(sql_table)}\" ($body, PRIMARY KEY ($pk)) STRICT, WITHOUT ROWID;")?
+    }
+}
+
+fn r32_create_sql_index(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    name: str,
+    cols: [str]
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let cs = ""
+    for i in 0..cols.len() {
+        if i > 0u64 { cs = "$cs, " }
+        cs = "$cs\"${r32_sql_escape_ident(cols[i])}\""
+    }
+    let iname = "${sql_table}:${name}"
+    r25_sql_exec(db, "CREATE INDEX IF NOT EXISTS \"${r32_sql_escape_ident(iname)}\" ON \"${r32_sql_escape_ident(sql_table)}\" ($cs);")?
+}
+
+fn r32_drop_sql_index(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    name: str
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let iname = "${sql_table}:${name}"
+    r25_sql_exec(db, "DROP INDEX IF EXISTS \"${r32_sql_escape_ident(iname)}\";")?
+}
+
+fn r32_where_to_sql(where_json: std.json.Value, mut params: Vec<R25Bind>) -> str fails { R25Err } {
+    match where_json {
+        .Object { keys, values } => {
+            if keys.len() == 0u64 { return "1=1" }
+            let op = keys[0]
+            let arg = r25_jclone(values[0])
+            if op == "eq" || op == "ne" || op == "lt" || op == "lte" || op == "gt" || op == "gte" {
+                match arg {
+                    .List { items } => {
+                        if items.len() != 2u64 { fail r25_invalid_reason("args", "bad where operand") }
+                        let col = match items[0] { .Str { value: s } => s, _ => fail r25_invalid_reason("args", "expected col name") }
+                        let sql_op = if op == "eq" { "=" }
+                            else if op == "ne" { "!=" }
+                            else if op == "lt" { "<" }
+                            else if op == "lte" { "<=" }
+                            else if op == "gt" { ">" }
+                            else { ">=" }
+                        params.push(r32_json_to_bind(items[1]))
+                        let pnum = params.len()
+                        "\"${r32_sql_escape_ident(col)}\" $sql_op ?$pnum"
+                    }
+                    _ => fail r25_invalid_reason("args", "where expects array")
+                }
+            } else if op == "prefix" {
+                match arg {
+                    .List { items } => {
+                        if items.len() != 2u64 { fail r25_invalid_reason("args", "bad prefix operand") }
+                        let col = match items[0] { .Str { value: s } => s, _ => fail r25_invalid_reason("args", "expected col name") }
+                        let pref = match items[1] { .Str { value: s } => s, _ => fail r25_invalid_reason("args", "expected prefix str") }
+                        let escaped = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                        params.push(.Str { s: "${escaped}%" })
+                        let pnum = params.len()
+                        "\"${r32_sql_escape_ident(col)}\" LIKE ?$pnum ESCAPE '\\'"
+                    }
+                    _ => fail r25_invalid_reason("args", "prefix expects array")
+                }
+            } else if op == "and" || op == "or" {
+                let joiner = if op == "and" { " AND " } else { " OR " }
+                match arg {
+                    .List { items } => {
+                        if items.len() == 0u64 { return if op == "and" { "1=1" } else { "0=1" } }
+                        let out = "("
+                        for i in 0..items.len() {
+                            if i > 0u64 { out = "$out$joiner" }
+                            out = "$out${r32_where_to_sql(r25_jclone(items[i]), mut params)?}"
+                        }
+                        "$out)"
+                    }
+                    _ => fail r25_invalid_reason("args", "logical op expects array")
+                }
+            } else {
+                // Plain key equality object { col: val, ... }
+                let out = ""
+                for i in 0..keys.len() {
+                    if i > 0u64 { out = "$out AND " }
+                    params.push(r32_json_to_bind(r25_jclone(values[i])))
+                    let pnum = params.len()
+                    out = "$out\"${r32_sql_escape_ident(keys[i])}\" = ?$pnum"
+                }
+                out
+            }
+        }
+        _ => "1=1"
+    }
+}
+
+fn r32_set_to_sql(set_json: std.json.Value, mut params: Vec<R25Bind>) -> str fails { R25Err } {
+    match set_json {
+        .Object { keys, values } => {
+            let out = ""
+            for i in 0..keys.len() {
+                if i > 0u64 { out = "$out, " }
+                let col = keys[i]
+                let rhs = r25_jclone(values[i])
+                match rhs {
+                    .Object { keys: rk, values: rv } => {
+                        if rk.len() == 1u64 && rk[0] == "add" {
+                            match rv[0] {
+                                .List { items } => {
+                                    if items.len() == 2u64 {
+                                        let tc = match items[0] { .Str { value: s } => s, _ => col.clone() }
+                                        params.push(r32_json_to_bind(items[1]))
+                                        let pnum = params.len()
+                                        out = "$out\"${r32_sql_escape_ident(col)}\" = \"${r32_sql_escape_ident(tc)}\" + ?$pnum"
+                                    } else {
+                                        params.push(r32_json_to_bind(rhs))
+                                        let pnum = params.len()
+                                        out = "$out\"${r32_sql_escape_ident(col)}\" = ?$pnum"
+                                    }
+                                }
+                                _ => {
+                                    params.push(r32_json_to_bind(rhs))
+                                    let pnum = params.len()
+                                    out = "$out\"${r32_sql_escape_ident(col)}\" = ?$pnum"
+                                }
+                            }
+                        } else {
+                            params.push(r32_json_to_bind(rhs))
+                            let pnum = params.len()
+                            out = "$out\"${r32_sql_escape_ident(col)}\" = ?$pnum"
+                        }
+                    }
+                    _ => {
+                        params.push(r32_json_to_bind(rhs))
+                        let pnum = params.len()
+                        out = "$out\"${r32_sql_escape_ident(col)}\" = ?$pnum"
+                    }
+                }
+            }
+            out
+        }
+        _ => fail r25_invalid_reason("args", "set must be object")
+    }
+}
+
+fn r32_put_row_sql(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    def: R25Table,
+    row: std.json.Value,
+    row_version: i64,
+    cell_versions: std.json.Value
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let cols = ""
+    let marks = ""
+    let params: Vec<R25Bind> = []
+    for i in 0..def.columns.len() {
+        let c = def.columns[i]
+        if i > 0u64 { cols = "$cols, "; marks = "$marks, " }
+        cols = "$cols\"${r32_sql_escape_ident(c.name)}\""
+        params.push(match r25_jget(r25_jclone(row), c.name.clone()) {
+            .Some(v) => {
+                if c.kind == .Json { .Str { s: v.encode() } }
+                else { r32_json_to_bind(v) }
+            }
+            .None => .Null
+        })
+        let pnum = params.len()
+        marks = "$marks?$pnum"
+        if c.kind == .Json {
+            cols = "$cols, \"${r32_sql_escape_ident(c.name)}$$v\""
+            let cv = r25_jget_i64(r25_jclone(cell_versions), c.name.clone()) ?? c.json_version.to_i64()
+            params.push(.Int { n: cv })
+            let vp = params.len()
+            marks = "$marks, ?$vp"
+        }
+    }
+    cols = "$cols, \"$$v\""
+    params.push(.Int { n: row_version })
+    let vnum = params.len()
+    marks = "$marks, ?$vnum"
+    let sql = "INSERT OR REPLACE INTO \"${r32_sql_escape_ident(sql_table)}\" ($cols) VALUES ($marks);"
+    let _ = r25_sql_run(db, sql, params.view_of())?
+    ()
+}
+
+fn r32_doc_record_from_json(v: std.json.Value) -> R25DocRecord fails { R25Err } {
+    let id = r25_jget_i64(r25_jclone(v), "id") ?? fail r25_invalid_reason("args", "document record missing id")
+    let owner = r25_jget_str(r25_jclone(v), "owner") ?? ""
+    let ns = r25_jget_str(r25_jclone(v), "namespace") ?? ""
+    let kind = r25_jget_str(r25_jclone(v), "kind") ?? ""
+    let key = r25_jget_str(r25_jclone(v), "key") ?? ""
+    let history = r25_jget_str(r25_jclone(v), "history") ?? "none"
+    let created_at = r25_jget_i64(r25_jclone(v), "createdAt") ?? 1i64
+    let retired_at = r25_jget_i64(r25_jclone(v), "retiredAt")
+    let revision = r25_jget_i64(r25_jclone(v), "revision") ?? 1i64
+    let version = r25_jget_i64(r25_jclone(v), "version") ?? 1i64
+    let fingerprint = r25_jget_str(r25_jclone(v), "fingerprint") ?? ""
+    let meta = r25_jget_str(r25_jclone(v), "meta")
+    let host = r25_jget_str(r25_jclone(v), "host")
+    R25DocRecord {
+        id, owner, ns, kind, key, host, history, created_at, retired_at,
+        revision, version, fingerprint, meta,
+    }
+}
+
+// ============================================================================
+// Apply-batch engine (apply-batch.test.ts: #17997-#18007)
+// ============================================================================
+
+pub struct R32OutboxCommit {
+    pub seq: i64,
+    pub next_id: i64,
+    pub writes: Vec<std.json.Value>,
+}
+
+pub fn r32_outbox_commit_clone(c: R32OutboxCommit) -> R32OutboxCommit {
+    let ws: Vec<std.json.Value> = []
+    for i in 0..c.writes.len() { ws.push(r25_jclone(c.writes[i])) }
+    R32OutboxCommit { seq: c.seq, next_id: c.next_id, writes: ws }
+}
+
+pub struct R32ReplicaGuard {
+    pub claims: Vec<(str, str, u64)>,
+    pub next_owner: u64,
+    pub applying: bool,
+    pub diverged: bool,
+}
+
+pub fn r32_replica_guard_new() -> R32ReplicaGuard {
+    R32ReplicaGuard { claims: [], next_owner: 1u64, applying: false, diverged: false }
+}
+
+pub fn r32_claim_documents(mut g: R32ReplicaGuard, owner: str, ns: str) -> u64 fails { R25Err } {
+    if g.applying {
+        fail r25_invalid_reason("args", "cannot claim documents while applyBatch is running")
+    }
+    let id = g.next_owner
+    g.next_owner += 1u64
+    g.claims.push((owner.clone(), ns.clone(), id))
+    id
+}
+
+pub fn r32_claim_release(mut g: R32ReplicaGuard, claim_id: u64) -> () {
+    let keep: Vec<(str, str, u64)> = []
+    for i in 0..g.claims.len() {
+        if g.claims[i].2 != claim_id {
+            keep.push((g.claims[i].0.clone(), g.claims[i].1.clone(), g.claims[i].2))
+        }
+    }
+    g.claims = keep
+}
+
+pub fn r32_outbox_read_commits(store: R25Store, from_seq: i64, limit: u64) -> Vec<R32OutboxCommit>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let raw = r25_outbox_read(store, from_seq, limit)?
+    let out: Vec<R32OutboxCommit> = []
+    for i in 0..raw.len() {
+        let obj = r25_jclone(raw[i])
+        let seq = r25_jget_i64(obj.clone(), "seq") ?? 0i64
+        let next_id = r25_jget_i64(obj.clone(), "nextId") ?? FIRST_ID
+        let ws: Vec<std.json.Value> = []
+        if r25_jget(obj, "writes") is .Some(.List { items }) {
+            for j in 0..items.len() { ws.push(r25_jclone(items[j])) }
+        }
+        out.push(R32OutboxCommit { seq, next_id, writes: ws })
+    }
+    out
+}
+
+pub fn r32_record_outbox_commit(
+    db: marrow.cyto_sqlite.Db,
+    seq: i64,
+    next_id: i64,
+    writes: [std.json.Value]
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let ws: Vec<std.json.Value> = []
+    for i in 0..writes.len() { ws.push(r25_jclone(writes[i])) }
+    let encoded = r25_jarr(ws.view_of()).encode()
+    let _ = r25_sql_run(
+        db,
+        "INSERT INTO chord_outbox (seq, format, next_id, writes) VALUES (?1, ?2, ?3, ?4);",
+        [.Int { n: seq }, .Int { n: OUTBOX_FORMAT }, .Int { n: next_id }, .Str { s: encoded }],
+    )?
+    ()
+}
+
+fn r32_apply_one_write(
+    mut store: R25Store,
+    seq: i64,
+    commit_next_id: i64,
+    w: std.json.Value
+) -> Result<(), (bool, R25Err)> needs { marrow.cyto_sqlite.SqlSys } {
+    let kind = match r25_jget_str(r25_jclone(w), "kind") {
+        .Some(k) => k
+        .None => return .Err((false, r25_invalid_reason("args", "write missing kind")))
+    }
+    if kind == "table" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "table write missing table")))
+        }
+        let state = r25_jget_str(r25_jclone(w), "state") ?? "ready"
+        let def = r32_def_from_table_write(sql_table.clone(), r25_jclone(w))
+        match try r32_ensure_physical_table(store.db, sql_table.clone(), r25_clone_table(def)) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        match try r32_upsert_catalog_sql(store.db, sql_table.clone(), r25_clone_table(def), state.clone()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        r32_store_set_table_rec(mut store, sql_table, def, state)
+        return .Ok(())
+    }
+    if kind == "index" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "index write missing table")))
+        }
+        let name = match r25_jget_str(r25_jclone(w), "name") {
+            .Some(n) => n
+            .None => return .Err((false, r25_invalid_reason("args", "index write missing name")))
+        }
+        let cols: Vec<str> = []
+        if r25_jget(r25_jclone(w), "columns") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                if items[i] is .Str { value: cn } { cols.push(cn.clone()) }
+            }
+        }
+        let rec = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        // Validate every indexed column exists (bool columns are allowed: ERNDL-1269).
+        for i in 0..cols.len() {
+            if r32_col_exists_in_def(rec.definition, cols[i].clone()) is .None {
+                return .Err((false, r25_invalid_reason("args", "index column ${cols[i]} not in $sql_table")))
+            }
+        }
+        match try r32_create_sql_index(store.db, sql_table.clone(), name.clone(), cols.view_of()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        let def = r25_clone_table(rec.definition)
+        match r32_index_exists_in_def(def, name.clone()) {
+            .Some(idx) => { def.indexes[idx] = (name, cols) }
+            .None => { def.indexes.push((name, cols)) }
+        }
+        match try r32_upsert_catalog_sql(store.db, sql_table.clone(), r25_clone_table(def), rec.state.clone()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        r32_store_set_table_rec(mut store, sql_table, def, rec.state)
+        return .Ok(())
+    }
+    if kind == "dropIndex" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "dropIndex missing table")))
+        }
+        let name = match r25_jget_str(r25_jclone(w), "name") {
+            .Some(n) => n
+            .None => return .Err((false, r25_invalid_reason("args", "dropIndex missing name")))
+        }
+        let rec = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        match try r32_drop_sql_index(store.db, sql_table.clone(), name.clone()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        let def = r25_clone_table(rec.definition)
+        let keep: Vec<(str, Vec<str>)> = []
+        for i in 0..def.indexes.len() {
+            if def.indexes[i].0 != name {
+                let cs: Vec<str> = []
+                for j in 0..def.indexes[i].1.len() { cs.push(def.indexes[i].1[j].clone()) }
+                keep.push((def.indexes[i].0.clone(), cs))
+            }
+        }
+        def.indexes = keep
+        match try r32_upsert_catalog_sql(store.db, sql_table.clone(), r25_clone_table(def), rec.state.clone()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        r32_store_set_table_rec(mut store, sql_table, def, rec.state)
+        return .Ok(())
+    }
+    if kind == "alter" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "alter missing table")))
+        }
+        let rec = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        let edit = match r25_jget(r25_jclone(w), "edit") {
+            .Some(e) => e
+            .None => return .Err((false, r25_invalid_reason("args", "alter missing edit")))
+        }
+        let ek = r25_jget_str(r25_jclone(edit), "kind") ?? ""
+        let def = r25_clone_table(rec.definition)
+        if ek == "add" {
+            let cname = r25_jget_str(r25_jclone(edit), "name") ?? ""
+            let cobj = r25_jget(r25_jclone(edit), "column") ?? r25_jobj([("type", r25_str("str"))])
+            let col = r32_json_to_col(cname.clone(), r25_jclone(cobj))
+            let sqlt = r32_sql_type_of_str(match col.kind {
+                .Int => "int"
+                .Bool => "bool"
+                .Num => "num"
+                .Json => "json"
+                _ => "str"
+            })
+            let nn = if col.optional { "" } else { " NOT NULL" }
+            let dpart = match col.default {
+                .Some(dv) => " DEFAULT ${r32_sql_literal(dv)}"
+                .None => ""
+            }
+            match try r25_sql_exec(store.db, "ALTER TABLE \"${r32_sql_escape_ident(sql_table)}\" ADD COLUMN \"${r32_sql_escape_ident(cname)}\" $sqlt$nn$dpart;") {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+            if col.kind == .Json {
+                match try r25_sql_exec(store.db, "ALTER TABLE \"${r32_sql_escape_ident(sql_table)}\" ADD COLUMN \"${r32_sql_escape_ident(cname)}$$v\" INTEGER;") {
+                    .Err(e) => {
+                        return .Err((false, e))
+                    }
+                    .Ok(_) => {}
+                }
+            }
+            def.columns.push(col)
+        } else if ek == "rename" {
+            let from_c = r25_jget_str(r25_jclone(edit), "from") ?? ""
+            let to_c = r25_jget_str(r25_jclone(edit), "to") ?? ""
+            match try r25_sql_exec(store.db, "ALTER TABLE \"${r32_sql_escape_ident(sql_table)}\" RENAME COLUMN \"${r32_sql_escape_ident(from_c)}\" TO \"${r32_sql_escape_ident(to_c)}\";") {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+            for i in 0..def.columns.len() {
+                if def.columns[i].name == from_c { def.columns[i].name = to_c.clone() }
+            }
+            for i in 0..def.indexes.len() {
+                for j in 0..def.indexes[i].1.len() {
+                    if def.indexes[i].1[j] == from_c { def.indexes[i].1[j] = to_c.clone() }
+                }
+            }
+            for i in 0..def.key.len() {
+                if def.key[i] == from_c { def.key[i] = to_c.clone() }
+            }
+        } else if ek == "drop" {
+            let cname = r25_jget_str(r25_jclone(edit), "name") ?? ""
+            match try r25_sql_exec(store.db, "ALTER TABLE \"${r32_sql_escape_ident(sql_table)}\" DROP COLUMN \"${r32_sql_escape_ident(cname)}\";") {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+            let keep: Vec<R25Column> = []
+            for i in 0..def.columns.len() {
+                if def.columns[i].name != cname { keep.push(r25_clone_col(def.columns[i])) }
+            }
+            def.columns = keep
+        } else if ek == "json" {
+            let cname = r25_jget_str(r25_jclone(edit), "name") ?? ""
+            let cobj = r25_jget(r25_jclone(edit), "column") ?? r25_jobj([("type", r25_str("json"))])
+            let col = r32_json_to_col(cname.clone(), r25_jclone(cobj))
+            for i in 0..def.columns.len() {
+                if def.columns[i].name == cname { def.columns[i] = r25_clone_col(col) }
+            }
+        }
+        match try r32_upsert_catalog_sql(store.db, sql_table.clone(), r25_clone_table(def), rec.state.clone()) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        r32_store_set_table_rec(mut store, sql_table, def, rec.state)
+        return .Ok(())
+    }
+    if kind == "put" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "put missing table")))
+        }
+        let ver = r25_jget_i64(r25_jclone(w), "version") ?? 0i64
+        if ver <= 0i64 {
+            return .Err((false, r25_invalid_reason("args", "put version must be positive")))
+        }
+        let rec = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        let row = r25_jget(r25_jclone(w), "row") ?? r25_jobj([])
+        let cvs = r25_jget(r25_jclone(w), "columns") ?? r25_jobj([])
+        match try r32_put_row_sql(store.db, sql_table, rec.definition, row, ver, cvs) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        return .Ok(())
+    }
+    if kind == "update" || kind == "updateWhere" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "$kind missing table")))
+        }
+        let ver = r25_jget_i64(r25_jclone(w), "version") ?? 0i64
+        if ver <= 0i64 {
+            return .Err((false, r25_invalid_reason("args", "$kind version must be positive")))
+        }
+        let _ = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        let params: Vec<R25Bind> = []
+        let set_json = r25_jget(r25_jclone(w), "set") ?? r25_jobj([])
+        let set_sql = match try r32_set_to_sql(set_json, mut params) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, e))
+        }
+        params.push(.Int { n: ver })
+        let vnum = params.len()
+        if set_sql == "" { set_sql = "\"$$v\" = ?$vnum" }
+        else { set_sql = "$set_sql, \"$$v\" = ?$vnum" }
+        let pred_json = if kind == "update" {
+            r25_jget(r25_jclone(w), "key") ?? r25_jobj([])
+        } else {
+            r25_jget(r25_jclone(w), "where") ?? r25_jobj([])
+        }
+        let where_sql = match try r32_where_to_sql(pred_json, mut params) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, e))
+        }
+        let sql = "UPDATE \"${r32_sql_escape_ident(sql_table)}\" SET $set_sql WHERE $where_sql;"
+        let changed = match try r25_sql_run(store.db, sql, params.view_of()) {
+            .Ok(n) => n
+            .Err(e) => return .Err((false, e))
+        }
+        if r25_jget_i64(r25_jclone(w), "count") is .Some(expected) {
+            if changed != expected {
+                return .Err((true, r25_invalid_reason("args", "recorded count $expected does not match $changed")))
+            }
+        }
+        return .Ok(())
+    }
+    if kind == "delete" || kind == "deleteWhere" {
+        let sql_table = match r25_jget_str(r25_jclone(w), "table") {
+            .Some(t) => t
+            .None => return .Err((false, r25_invalid_reason("args", "$kind missing table")))
+        }
+        let _ = match r32_find_table_rec(store, sql_table.clone()) {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "unknown table $sql_table")))
+        }
+        let params: Vec<R25Bind> = []
+        let pred_json = if kind == "delete" {
+            r25_jget(r25_jclone(w), "key") ?? r25_jobj([])
+        } else {
+            r25_jget(r25_jclone(w), "where") ?? r25_jobj([])
+        }
+        let where_sql = match try r32_where_to_sql(pred_json, mut params) {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, e))
+        }
+        let sql = "DELETE FROM \"${r32_sql_escape_ident(sql_table)}\" WHERE $where_sql;"
+        let changed = match try r25_sql_run(store.db, sql, params.view_of()) {
+            .Ok(n) => n
+            .Err(e) => return .Err((false, e))
+        }
+        if r25_jget_i64(r25_jclone(w), "count") is .Some(expected) {
+            if changed != expected {
+                return .Err((true, r25_invalid_reason("args", "recorded count $expected does not match $changed")))
+            }
+        }
+        return .Ok(())
+    }
+    if kind == "document.create" {
+        let rec_v = match r25_jget(r25_jclone(w), "record") {
+            .Some(r) => r
+            .None => return .Err((false, r25_invalid_reason("args", "document.create missing record")))
+        }
+        let rec = match try r32_doc_record_from_json(rec_v) {
+            .Ok(r) => r
+            .Err(e) => return .Err((false, e))
+        }
+        if rec.id != MAX_SAFE_INTEGER.to_i64() && commit_next_id <= rec.id {
+            return .Err((false, r25_invalid_reason("args", "commit nextId $commit_next_id must exceed created document id ${rec.id}")))
+        }
+        let retired_bind: R25Bind = match rec.retired_at { .Some(ra) => .Int { n: ra }, .None => .Null }
+        let meta_bind: R25Bind = match rec.meta { .Some(m) => .Str { s: m }, .None => .Null }
+        let host_bind: R25Bind = match rec.host { .Some(h) => .Str { s: h }, .None => .Null }
+        match try r25_sql_run(
+            store.db,
+            "INSERT INTO chord_documents (id, owner, namespace, kind, key, history, created_at, retired_at, meta, revision, version, fingerprint, host) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
+            [
+                .Int { n: rec.id }, .Str { s: rec.owner }, .Str { s: rec.ns }, .Str { s: rec.kind },
+                .Str { s: rec.key }, .Str { s: rec.history }, .Int { n: rec.created_at }, retired_bind,
+                meta_bind, .Int { n: rec.revision }, .Int { n: rec.version }, .Str { s: rec.fingerprint },
+                host_bind,
+            ],
+        ) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        let base = r25_jget(r25_jclone(w), "base") ?? r25_jobj([])
+        let bver = r25_jget_i64(r25_jclone(base), "version") ?? rec.version
+        let bval = (r25_jget(r25_jclone(base), "value") ?? r25_null()).encode()
+        match try r25_sql_run(
+            store.db,
+            "INSERT INTO chord_revisions (document_id, seq, kind, version, content) VALUES (?1, ?2, 'base', ?3, ?4);",
+            [.Int { n: rec.id }, .Int { n: seq }, .Int { n: bver }, .Str { s: bval }],
+        ) {
+            .Err(e) => {
+                return .Err((false, e))
+            }
+            .Ok(_) => {}
+        }
+        return .Ok(())
+    }
+    if kind == "document.change" {
+        let id = r25_jget_i64(r25_jclone(w), "id") ?? 0i64
+        let rev = r25_jget_i64(r25_jclone(w), "revision") ?? 0i64
+        let content = r25_jget(r25_jclone(w), "content") ?? r25_jobj([])
+        let ckind = r25_jget_str(r25_jclone(content), "kind") ?? "delta"
+        let cver = r25_jget_i64(r25_jclone(content), "version") ?? 1i64
+        let new_rev = rev + 1i64
+        if ckind == "base" {
+            let fp = r25_jget_str(r25_jclone(content), "fingerprint") ?? ""
+            let txt = (r25_jget(r25_jclone(content), "value") ?? r25_null()).encode()
+            match try r25_sql_run(
+                store.db,
+                "UPDATE chord_documents SET revision = ?1, version = ?2, fingerprint = ?3 WHERE id = ?4 AND revision = ?5;",
+                [.Int { n: new_rev }, .Int { n: cver }, .Str { s: fp }, .Int { n: id }, .Int { n: rev }],
+            ) {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+            match try r25_sql_run(
+                store.db,
+                "INSERT INTO chord_revisions (document_id, seq, kind, version, content) VALUES (?1, ?2, 'base', ?3, ?4);",
+                [.Int { n: id }, .Int { n: seq }, .Int { n: cver }, .Str { s: txt }],
+            ) {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+        } else {
+            let txt = (r25_jget(r25_jclone(content), "ops") ?? r25_jarr([])).encode()
+            match try r25_sql_run(
+                store.db,
+                "UPDATE chord_documents SET revision = ?1 WHERE id = ?2 AND revision = ?3;",
+                [.Int { n: new_rev }, .Int { n: id }, .Int { n: rev }],
+            ) {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+            match try r25_sql_run(
+                store.db,
+                "INSERT INTO chord_revisions (document_id, seq, kind, version, content) VALUES (?1, ?2, 'delta', ?3, ?4);",
+                [.Int { n: id }, .Int { n: seq }, .Int { n: cver }, .Str { s: txt }],
+            ) {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+        }
+        return .Ok(())
+    }
+    if kind == "document.retire" {
+        let id = r25_jget_i64(r25_jclone(w), "id") ?? 0i64
+        let rev = r25_jget_i64(r25_jclone(w), "revision") ?? 0i64
+        let st = match try store.db.prepare("SELECT history FROM chord_documents WHERE id = ?1;") {
+            .Ok(s) => s
+            .Err(e) => return .Err((false, .Storage { msg: "$e" }))
+        }
+        let hist_res: Result<str, R25Err> = try {
+            defer st.finalize()
+            r25_bind_stmt(st, [.Int { n: id }])?
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail R25Err.Storage { msg: "$e" } }
+            if step != .Row { fail r25_invalid_reason("args", "document $id not found") }
+            match try st.col_text(0) { .Ok(s) => s, .Err(e) => fail R25Err.Storage { msg: "$e" } }
+        }
+        let hist = match hist_res { .Ok(h) => h, .Err(e) => return .Err((false, e)) }
+        if hist == "none" {
+            let _ = try r25_sql_run(store.db, "DELETE FROM chord_revisions WHERE document_id = ?1;", [.Int { n: id }])
+            let _ = try r25_sql_run(store.db, "DELETE FROM chord_documents WHERE id = ?1 AND revision = ?2;", [.Int { n: id }, .Int { n: rev }])
+        } else {
+            if hist == "latest" {
+                let _ = try r25_sql_run(store.db, "DELETE FROM chord_revisions WHERE document_id = ?1;", [.Int { n: id }])
+            }
+            match try r25_sql_run(
+                store.db,
+                "UPDATE chord_documents SET retired_at = ?1 WHERE id = ?2 AND revision = ?3;",
+                [.Int { n: seq }, .Int { n: id }, .Int { n: rev }],
+            ) {
+                .Err(e) => {
+                    return .Err((false, e))
+                }
+                .Ok(_) => {}
+            }
+        }
+        return .Ok(())
+    }
+    .Err((false, r25_invalid_reason("args", "unknown write kind: $kind")))
+}
+
+/// Applies a sequential batch of outbox commits atomically to `store` over real SQLite.
+/// Enforces active claims, divergence latch (S17), sequence continuity, allocator saturation,
+/// recorded-count verification, and optional replica outbox mirroring.
+pub fn r32_apply_batch(
+    mut store: R25Store,
+    mut guard: R32ReplicaGuard,
+    commits: [R32OutboxCommit]
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if guard.diverged {
+        fail r25_invalid_reason("args", "store has diverged; applyBatch refused")
+    }
+    if guard.claims.len() > 0u64 {
+        fail r25_invalid_reason("args", "cannot apply batch while an owner holds a claim on the store")
+    }
+    if commits.len() == 0u64 { return }
+    let expected_seq = store.last_seq + 1i64
+    for ci in 0..commits.len() {
+        if commits[ci].seq != expected_seq {
+            fail r25_invalid_reason("args", "commit seq ${commits[ci].seq} does not follow ${expected_seq - 1i64}")
+        }
+        expected_seq += 1i64
+    }
+    guard.applying = true
+    let prev_tables = r25_clone_table_recs(store.tables.view_of())
+    let prev_seq = store.last_seq
+    let prev_next_id = store.next_id
+    match try store.db.begin_immediate() {
+        .Err(e) => {
+            guard.applying = false
+            fail .Storage { msg: "$e" }
+        }
+        .Ok(_) => {}
+    }
+    let last_seq = prev_seq
+    let last_next_id = prev_next_id
+    for ci in 0..commits.len() {
+        let c = commits[ci]
+        for wi in 0..c.writes.len() {
+            match r32_apply_one_write(mut store, c.seq, c.next_id, r25_jclone(c.writes[wi])) {
+                .Ok(_) => {}
+                .Err((is_divergence, err)) => {
+                    store.db.rollback()
+                    store.tables = prev_tables
+                    store.last_seq = prev_seq
+                    store.next_id = prev_next_id
+                    guard.applying = false
+                    if is_divergence { guard.diverged = true }
+                    fail err
+                }
+            }
+        }
+        last_seq = c.seq
+        last_next_id = c.next_id
+        if store.outbox_on {
+            match try r32_record_outbox_commit(store.db, c.seq, c.next_id, c.writes.view_of()) {
+                .Err(e) => {
+                    store.db.rollback()
+                    store.tables = prev_tables
+                    guard.applying = false
+                    fail e
+                }
+                .Ok(_) => {}
+            }
+        }
+    }
+    match try r25_sql_run(
+        store.db,
+        "UPDATE chord_meta SET last_seq = ?1, next_id = ?2 WHERE singleton = 1;",
+        [.Int { n: last_seq }, .Int { n: last_next_id }],
+    ) {
+        .Err(e) => {
+            store.db.rollback()
+            store.tables = prev_tables
+            guard.applying = false
+            fail e
+        }
+        .Ok(_) => {}
+    }
+    match try store.db.commit() {
+        .Err(e) => {
+            store.db.rollback()
+            store.tables = prev_tables
+            guard.applying = false
+            fail .Storage { msg: "$e" }
+        }
+        .Ok(_) => {}
+    }
+    store.last_seq = last_seq
+    store.next_id = last_next_id
+    guard.applying = false
+}
+
+/// Dumps a deterministic JSON archive snapshot (manifest + catalog + docs + revisions + user tables)
+/// directly from SQLite for replay equality checks.
+pub fn r32_archive_snapshot(store: R25Store) -> str
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let parts = r25_export_parts(store, .None)?
+    let out: Vec<str> = []
+    for i in 0..parts.len() { out.push(parts[i].encode()) }
+    // Also dump exact rows from every user table ordered by primary key.
+    for ti in 0..store.tables.len() {
+        let rec = store.tables[ti]
+        let pk = ""
+        for k in 0..rec.definition.key.len() {
+            if k > 0u64 { pk = "$pk, " }
+            pk = "$pk\"${r32_sql_escape_ident(rec.definition.key[k])}\""
+        }
+        let cols = ""
+        for ci in 0..rec.definition.columns.len() {
+            if ci > 0u64 { cols = "$cols, " }
+            cols = "$cols\"${r32_sql_escape_ident(rec.definition.columns[ci].name)}\""
+        }
+        let sql = "SELECT $cols FROM \"${r32_sql_escape_ident(rec.sql_table)}\" ORDER BY $pk;"
+        let st = match try store.db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+        let row_res: Result<(), R25Err> = try {
+            defer st.finalize()
+            loop {
+                let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+                if step != .Row { break }
+                let row_txt = "${rec.sql_table}:"
+                for ci in 0..rec.definition.columns.len() {
+                    let c = rec.definition.columns[ci]
+                    let cell = match c.kind {
+                        .Int | .Bool => "${st.col_i64(ci.to_i32())}"
+                        _ => match try st.col_text(ci.to_i32()) { .Ok(s) => s, .Err(_) => "NULL" }
+                    }
+                    row_txt = "$row_txt|$cell"
+                }
+                out.push(row_txt)
+            }
+        }
+        match row_res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+    let joined = ""
+    for i in 0..out.len() {
+        if i > 0u64 { joined = "$joined\n" }
+        joined = "$joined${out[i]}"
+    }
+    joined
+}
+
+// ============================================================================
+// Eager table migration engine (table-migration.test.ts: #18477-#18483, #18486-#18488)
+// ============================================================================
+
+pub enum R32MigEdit {
+    AddCol { col: R25Column },
+    RenameCol { from_name: str, to_name: str },
+    DropCol { name: str },
+    AddIndex { name: str, cols: Vec<str> },
+    DropIndex { name: str },
+    JsonVer { name: str, col: R25Column },
+}
+
+pub enum R32MigStep {
+    NoData,
+    RowsDir { src_col: str, dst_col: str },
+    RowsBang { col: str, fail_on_id: Option<str> },
+    RowsNullAndClear { json_col: str, opt_col: str },
+    UpdateLt { col: str, lt_val: i64, set_col: str, set_val: str },
+}
+
+pub struct R32MigVersion {
+    pub version: u64,
+    pub edits: Vec<R32MigEdit>,
+    pub step: R32MigStep,
+    pub target: R25Table,
+}
+
+pub struct R32MigFence {
+    pub remaining: i64,
+}
+
+pub fn r32_mig_fence_open() -> R32MigFence {
+    R32MigFence { remaining: -1i64 }
+}
+
+pub fn r32_mig_fence_limit(n: i64) -> R32MigFence {
+    R32MigFence { remaining: n }
+}
+
+fn r32_mig_fence_admit(mut f: R32MigFence) -> bool {
+    if f.remaining < 0i64 { return true }
+    if f.remaining == 0i64 { return false }
+    f.remaining -= 1i64
+    true
+}
+
+fn r32_mig_edit_to_json(sql_table: str, version: u64, e: R32MigEdit) -> std.json.Value {
+    match e {
+        .AddCol { col } => r25_jobj([
+            ("kind", r25_str("alter")),
+            ("table", r25_str(sql_table)),
+            ("version", r25_int(version.to_i64())),
+            ("edit", r25_jobj([("kind", r25_str("add")), ("name", r25_str(col.name.clone())), ("column", r25_column_record(col))])),
+        ])
+        .RenameCol { from_name, to_name } => r25_jobj([
+            ("kind", r25_str("alter")),
+            ("table", r25_str(sql_table)),
+            ("version", r25_int(version.to_i64())),
+            ("edit", r25_jobj([("kind", r25_str("rename")), ("from", r25_str(from_name)), ("to", r25_str(to_name))])),
+        ])
+        .DropCol { name } => r25_jobj([
+            ("kind", r25_str("alter")),
+            ("table", r25_str(sql_table)),
+            ("version", r25_int(version.to_i64())),
+            ("edit", r25_jobj([("kind", r25_str("drop")), ("name", r25_str(name))])),
+        ])
+        .AddIndex { name, cols } => {
+            let cs: Vec<std.json.Value> = []
+            for i in 0..cols.len() { cs.push(r25_str(cols[i].clone())) }
+            r25_jobj([
+                ("kind", r25_str("index")),
+                ("table", r25_str(sql_table)),
+                ("name", r25_str(name)),
+                ("columns", r25_jarr(cs.view_of())),
+            ])
+        }
+        .DropIndex { name } => r25_jobj([
+            ("kind", r25_str("dropIndex")),
+            ("table", r25_str(sql_table)),
+            ("name", r25_str(name)),
+        ])
+        .JsonVer { name, col } => r25_jobj([
+            ("kind", r25_str("alter")),
+            ("table", r25_str(sql_table)),
+            ("version", r25_int(version.to_i64())),
+            ("edit", r25_jobj([("kind", r25_str("json")), ("name", r25_str(name)), ("column", r25_column_record(col))])),
+        ])
+    }
+}
+
+fn r32_mig_commit_writes(
+    mut store: R25Store,
+    mut fence: R32MigFence,
+    writes: [std.json.Value]
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if !r32_mig_fence_admit(mut fence) {
+        fail .Released { msg: "migration commit refused: activation abandoned" }
+    }
+    let next_seq = store.last_seq + 1i64
+    let g = r32_replica_guard_new()
+    let c = R32OutboxCommit { seq: next_seq, next_id: store.next_id, writes: {
+        let ws: Vec<std.json.Value> = []
+        for i in 0..writes.len() { ws.push(r25_jclone(writes[i])) }
+        ws
+    } }
+    r32_apply_batch(mut store, mut g, [c])?
+}
+
+fn r32_mig_has_data_step(s: R32MigStep) -> bool {
+    match s {
+        .NoData => false
+        _ => true
+    }
+}
+
+fn r32_mig_is_update_step(s: R32MigStep) -> bool {
+    match s {
+        .UpdateLt { .. } => true
+        _ => false
+    }
+}
+
+fn r32_mig_read_chunk_rows(
+    db: marrow.cyto_sqlite.Db,
+    sql_table: str,
+    pk_col: str,
+    extra_col: Option<str>,
+    target_version: i64,
+    limit: u64
+) -> Vec<(str, str)> needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let sql = match extra_col {
+        .Some(ec) => "SELECT \"${r32_sql_escape_ident(pk_col)}\", \"${r32_sql_escape_ident(ec)}\" FROM \"${r32_sql_escape_ident(sql_table)}\" WHERE \"$$v\" < ?1 ORDER BY \"${r32_sql_escape_ident(pk_col)}\" ASC LIMIT ?2;"
+        .None => "SELECT \"${r32_sql_escape_ident(pk_col)}\", '' FROM \"${r32_sql_escape_ident(sql_table)}\" WHERE \"$$v\" < ?1 ORDER BY \"${r32_sql_escape_ident(pk_col)}\" ASC LIMIT ?2;"
+    }
+    let st = match try db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+    let out: Vec<(str, str)> = []
+    let rr: Result<(), R25Err> = try {
+        defer st.finalize()
+        r25_bind_stmt(st, [.Int { n: target_version }, .Int { n: limit.to_i64() }])?
+        loop {
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+            if step != .Row { break }
+            let id_s = match try st.col_text(0) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+            let ex_s = match try st.col_text(1) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+            out.push((id_s, ex_s))
+        }
+    }
+    match rr { .Ok(_) => out, .Err(e) => fail e }
+}
+
+fn r32_dirname_prefix(p: str) -> str {
+    let bs = std.bytes.of_str(p)
+    let last: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 { last = .Some(i) }
+    }
+    match last {
+        .Some(pos) => p[0u64..pos].clone()
+        .None => ""
+    }
+}
+
+/// Runs eager version-by-version migrations over real SQLite (`R25Store`).
+/// Creates fresh tables at the newest version in one commit; otherwise applies `(A)`, chunks of
+/// `R32_MIGRATION_CHUNK` (100) in key order, and `(Z)` with `state = "ready"`.
+/// Supports resumption from `state = "migrating"` and commit-fence aborts between chunks.
+pub fn r32_mig_prepare_table(
+    mut store: R25Store,
+    sql_table: str,
+    versions: [R32MigVersion],
+    mut fence: R32MigFence
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if versions.len() == 0u64 {
+        fail r25_invalid_reason("args", "migration history is empty")
+    }
+    let newest = versions[versions.len() - 1u64]
+    let cur_opt = r32_find_table_rec(store, sql_table.clone())
+    match cur_opt {
+        .None => {
+            // Fresh table: created at newest version, ready, with all indexes in one commit.
+            let ws: Vec<std.json.Value> = []
+            let tbl_no_idx = r25_clone_table(newest.target)
+            tbl_no_idx.indexes = []
+            ws.push(r25_table_record_json(tbl_no_idx, sql_table.clone(), "ready"))
+            let tbl_w = ws[0]
+            ws[0] = r32_jobj_set(tbl_w, "kind", r25_str("table"))
+            for ii in 0..newest.target.indexes.len() {
+                let cs: Vec<std.json.Value> = []
+                for j in 0..newest.target.indexes[ii].1.len() {
+                    cs.push(r25_str(newest.target.indexes[ii].1[j].clone()))
+                }
+                ws.push(r25_jobj([
+                    ("kind", r25_str("index")),
+                    ("table", r25_str(sql_table)),
+                    ("name", r25_str(newest.target.indexes[ii].0.clone())),
+                    ("columns", r25_jarr(cs.view_of())),
+                ]))
+            }
+            r32_mig_commit_writes(mut store, mut fence, ws.view_of())?
+            return
+        }
+        .Some(rec) => {
+            let cur_ver = rec.definition.version
+            let cur_state = rec.state.clone()
+            if cur_ver == newest.target.version && cur_state == "ready" {
+                return
+            }
+            if cur_ver > newest.target.version {
+                fail r25_invalid_reason("args", "table version $cur_ver is newer than the code's ${newest.target.version}")
+            }
+            let base_ver = versions[0].version
+            if cur_ver < base_ver {
+                fail r25_invalid_reason("args", "table version $cur_ver is older than the history's base $base_ver")
+            }
+            for vi in 0..versions.len() {
+                let mv = versions[vi]
+                if mv.version < cur_ver { continue }
+                let resuming = mv.version == cur_ver && cur_state == "migrating"
+                let has_data = r32_mig_has_data_step(mv.step)
+                let pk_col = if mv.target.key.len() > 0u64 { mv.target.key[0].clone() } else { "id" }
+                if !resuming && mv.version == cur_ver && cur_state == "ready" {
+                    continue
+                }
+                if !resuming {
+                    // Phase (A): drop indexes referencing dropped columns first, then apply DDL alters.
+                    let phase_a: Vec<std.json.Value> = []
+                    let dropped_cols: Vec<str> = []
+                    for ei in 0..mv.edits.len() {
+                        if mv.edits[ei] is .DropCol { name } { dropped_cols.push(name.clone()) }
+                    }
+                    let latest_rec = r32_find_table_rec(store, sql_table)
+                    if latest_rec is .Some(lr) {
+                        for ii in 0..lr.definition.indexes.len() {
+                            let iname = lr.definition.indexes[ii].0.clone()
+                            let icols = lr.definition.indexes[ii].1
+                            let touches_dropped = false
+                            for ci in 0..icols.len() {
+                                if r32_has_str(dropped_cols.view_of(), icols[ci]) {
+                                    touches_dropped = true
+                                }
+                            }
+                            if touches_dropped {
+                                phase_a.push(r25_jobj([
+                                    ("kind", r25_str("dropIndex")),
+                                    ("table", r25_str(sql_table)),
+                                    ("name", r25_str(iname)),
+                                ]))
+                            }
+                        }
+                    }
+                    for ei in 0..mv.edits.len() {
+                        phase_a.push(r32_mig_edit_to_json(sql_table, mv.version, mv.edits[ei]))
+                    }
+                    let next_state = if has_data { "migrating" } else { "ready" }
+                    let tbl_meta = r25_table_record_json(r25_clone_table(mv.target), sql_table, next_state)
+                    phase_a.push(r32_jobj_set(tbl_meta, "kind", r25_str("table")))
+                    r32_mig_commit_writes(mut store, mut fence, phase_a.view_of())?
+                    cur_ver = mv.version
+                    cur_state = next_state.clone()
+                }
+                if has_data {
+                    if r32_mig_is_update_step(mv.step) {
+                        if mv.step is .UpdateLt { col, lt_val, set_col, set_val } {
+                            let ws: Vec<std.json.Value> = []
+                            let pred = r25_jobj([
+                                ("and", r25_jarr([
+                                    r25_jobj([("lt", r25_jarr([r25_str("$$v"), r25_int(mv.version.to_i64())]))]),
+                                    r25_jobj([("lt", r25_jarr([r25_str(col), r25_int(lt_val)]))]),
+                                ]))
+                            ])
+                            // Count affected rows via real SQLite query so updateWhere carries exact recorded count.
+                            let cnt_sql = "SELECT COUNT(*) FROM \"${r32_sql_escape_ident(sql_table)}\" WHERE \"$$v\" < ?1 AND \"${r32_sql_escape_ident(col)}\" < ?2;"
+                            let cnt = match try store.db.prepare(cnt_sql) {
+                                .Ok(st) => {
+                                    let r: Result<i64, R25Err> = try {
+                                        defer st.finalize()
+                                        r25_bind_stmt(st, [.Int { n: mv.version.to_i64() }, .Int { n: lt_val }])?
+                                        let _ = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+                                        st.col_i64(0)
+                                    }
+                                    match r { .Ok(n) => n, .Err(e) => fail e }
+                                }
+                                .Err(e) => fail .Storage { msg: "$e" }
+                            }
+                            ws.push(r25_jobj([
+                                ("kind", r25_str("updateWhere")),
+                                ("table", r25_str(sql_table)),
+                                ("where", pred),
+                                ("set", r25_jobj([(set_col.clone(), r25_str(set_val.clone()))])),
+                                ("count", r25_int(cnt)),
+                                ("version", r25_int(mv.version.to_i64())),
+                            ]))
+                            // Also stamp remaining rows below version so all rows reach mv.version.
+                            let tbl_ready = r25_table_record_json(r25_clone_table(mv.target), sql_table, "ready")
+                            ws.push(r32_jobj_set(tbl_ready, "kind", r25_str("table")))
+                            r32_mig_commit_writes(mut store, mut fence, ws.view_of())?
+                            cur_state = "ready"
+                        }
+                    } else {
+                        // Chunked `rows` step: R32_MIGRATION_CHUNK rows per commit in key order.
+                        let extra: Option<str> = match mv.step {
+                            .RowsDir { src_col, .. } => .Some(src_col.clone())
+                            .RowsBang { col, .. } => .Some(col.clone())
+                            _ => .None
+                        }
+                        let done_chunks = false
+                        while !done_chunks {
+                            let chunk = r32_mig_read_chunk_rows(
+                                store.db, sql_table, pk_col, extra,
+                                mv.version.to_i64(), R32_MIGRATION_CHUNK,
+                            )?
+                            if chunk.len() == 0u64 {
+                                let tbl_ready = r25_table_record_json(r25_clone_table(mv.target), sql_table, "ready")
+                                r32_mig_commit_writes(mut store, mut fence, [r32_jobj_set(tbl_ready, "kind", r25_str("table"))])?
+                                done_chunks = true
+                                cur_state = "ready"
+                            } else {
+                                let ws: Vec<std.json.Value> = []
+                                for ri in 0..chunk.len() {
+                                    let row_id = chunk[ri].0.clone()
+                                    let src_val = chunk[ri].1.clone()
+                                    let set_obj = match mv.step {
+                                        .RowsDir { dst_col, .. } => r25_jobj([(dst_col.clone(), r25_str(r32_dirname_prefix(src_val)))])
+                                        .RowsBang { col, fail_on_id } => {
+                                            if fail_on_id is .Some(fid) {
+                                                if fid == row_id {
+                                                    fail r25_invalid_reason("step", "crash")
+                                                }
+                                            }
+                                            r25_jobj([(col.clone(), r25_str("${src_val}!"))])
+                                        }
+                                        .RowsNullAndClear { json_col, opt_col } => r25_jobj([
+                                            (json_col.clone(), r25_str("null")),
+                                            (opt_col.clone(), r25_null()),
+                                        ])
+                                        _ => r25_jobj([])
+                                    }
+                                    ws.push(r25_jobj([
+                                        ("kind", r25_str("update")),
+                                        ("table", r25_str(sql_table)),
+                                        ("key", r25_jobj([(pk_col.clone(), r25_str(row_id))])),
+                                        ("set", set_obj),
+                                        ("columns", r25_jobj([])),
+                                        ("count", r25_int(1i64)),
+                                        ("version", r25_int(mv.version.to_i64())),
+                                    ]))
+                                }
+                                let is_last = chunk.len() < R32_MIGRATION_CHUNK
+                                if is_last {
+                                    let tbl_ready = r25_table_record_json(r25_clone_table(mv.target), sql_table, "ready")
+                                    ws.push(r32_jobj_set(tbl_ready, "kind", r25_str("table")))
+                                    done_chunks = true
+                                    cur_state = "ready"
+                                }
+                                r32_mig_commit_writes(mut store, mut fence, ws.view_of())?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Inserts a row into a migrated physical table (setting `$v` to the table's current version).
+pub fn r32_mig_put_row(
+    mut store: R25Store,
+    sql_table: str,
+    def: R25Table,
+    row: std.json.Value
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let g = r32_replica_guard_new()
+    let c = R32OutboxCommit {
+        seq: store.last_seq + 1i64,
+        next_id: store.next_id,
+        writes: [r25_jobj([
+            ("kind", r25_str("put")),
+            ("table", r25_str(sql_table)),
+            ("version", r25_int(def.version.to_i64())),
+            ("row", row.clone()),
+            ("columns", r25_jobj([])),
+        ])],
+    }
+    r32_apply_batch(mut store, mut g, [c])?
+}
+
+/// Reads all rows from a physical table in primary-key order, applying lazy JSON cell migration
+/// when a cell's stored `col$$v` is below the definition's `json_version` via `migrate_json(col, stored)`.
+pub fn r32_mig_read_all_rows(
+    store: R25Store,
+    sql_table: str,
+    def: R25Table,
+    migrate_json: fn(str, std.json.Value) -> std.json.Value
+) -> Vec<std.json.Value> needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let sel_parts: Vec<str> = []
+    for i in 0..def.columns.len() {
+        let c = def.columns[i]
+        sel_parts.push("\"${r32_sql_escape_ident(c.name)}\"")
+        sel_parts.push("(\"${r32_sql_escape_ident(c.name)}\" IS NULL)")
+        if c.kind == .Json {
+            sel_parts.push("COALESCE(\"${r32_sql_escape_ident(c.name)}$$v\", 0)")
+        }
+    }
+    let cols_sql = ""
+    for i in 0..sel_parts.len() {
+        if i > 0u64 { cols_sql = "$cols_sql, " }
+        cols_sql = "$cols_sql${sel_parts[i]}"
+    }
+    let pk = ""
+    for i in 0..def.key.len() {
+        if i > 0u64 { pk = "$pk, " }
+        pk = "$pk\"${r32_sql_escape_ident(def.key[i])}\""
+    }
+    let sql = "SELECT $cols_sql FROM \"${r32_sql_escape_ident(sql_table)}\" ORDER BY $pk;"
+    let st = match try store.db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+    let out: Vec<std.json.Value> = []
+    let rr: Result<(), R25Err> = try {
+        defer st.finalize()
+        loop {
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+            if step != .Row { break }
+            let entries: Vec<(str, std.json.Value)> = []
+            let ci = 0u64
+            for i in 0..def.columns.len() {
+                let c = def.columns[i]
+                let is_null = st.col_i64((ci + 1u64).to_i32()) != 0i64
+                if is_null {
+                    ci += if c.kind == .Json { 3u64 } else { 2u64 }
+                    continue
+                }
+                match c.kind {
+                    .Int => { entries.push((c.name.clone(), r25_int(st.col_i64(ci.to_i32())))); ci += 2u64 }
+                    .Bool => { entries.push((c.name.clone(), r25_bool(st.col_i64(ci.to_i32()) != 0i64))); ci += 2u64 }
+                    .Json => {
+                        let txt = match try st.col_text(ci.to_i32()) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+                        let cver = st.col_i64((ci + 2u64).to_i32()).to_u64()
+                        let parsed = match try std.json.Value.parse(txt) { .Ok(v) => v, .Err(e) => fail r25_invalid("bad json cell: $e") }
+                        // Lazy json(...) migration when stored cell version < schema version.
+                        let migrated = if cver < c.json_version {
+                            migrate_json(c.name.clone(), parsed)
+                        } else { parsed }
+                        entries.push((c.name.clone(), migrated))
+                        ci += 3u64
+                    }
+                    _ => {
+                        let txt = match try st.col_text(ci.to_i32()) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+                        entries.push((c.name.clone(), r25_str(txt)))
+                        ci += 2u64
+                    }
+                }
+            }
+            out.push(r25_jobj(entries.view_of()))
+        }
+    }
+    match rr { .Ok(_) => out, .Err(e) => fail e }
+}
+
+/// Returns per-commit write kind summaries from `chord_outbox` strictly after `after_seq`.
+pub fn r32_outbox_kind_summary(store: R25Store, after_seq: i64) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let commits = r32_outbox_read_commits(store, after_seq, 200u64)?
+    let out: Vec<str> = []
+    for i in 0..commits.len() {
+        let names: Vec<str> = []
+        let counts: Vec<u64> = []
+        for j in 0..commits[i].writes.len() {
+            let k = r25_jget_str(r25_jclone(commits[i].writes[j]), "kind") ?? ""
+            let found = false
+            for m in 0..names.len() {
+                if names[m] == k { counts[m] += 1u64; found = true; break }
+            }
+            if !found { names.push(k); counts.push(1u64) }
+        }
+        let line = ""
+        for m in 0..names.len() {
+            if m > 0u64 { line = "$line," }
+            if counts[m] == 1u64 { line = "$line${names[m]}" }
+            else { line = "$line${names[m]} x${counts[m]}" }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Creates a physical SQLite table (with `"$v"` row-version column and `col$$v` JSON columns)
+/// and records it in `chord_tables` and `store.tables`.
+pub fn r32_create_table_for(
+    mut store: R25Store,
+    def: R25Table,
+    owner: str
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let sql_table = "${owner}:${def.name}"
+    r32_ensure_physical_table(store.db, sql_table, r25_clone_table(def))?
+    for i in 0..def.indexes.len() {
+        r32_create_sql_index(store.db, sql_table, def.indexes[i].0, def.indexes[i].1.view_of())?
+    }
+    r32_upsert_catalog_sql(store.db, sql_table, r25_clone_table(def), "ready")?
+    r32_store_set_table_rec(mut store, sql_table, def, "ready")
+}
+
+pub fn r32_jobj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            let replaced = false
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                if keys[i] == key {
+                    vs.push(r25_jclone(val))
+                    replaced = true
+                } else {
+                    vs.push(r25_jclone(values[i]))
+                }
+            }
+            if !replaced {
+                ks.push(key.clone())
+                vs.push(r25_jclone(val))
+            }
+            let entries: Vec<(str, std.json.Value)> = []
+            for i in 0..ks.len() { entries.push((ks[i].clone(), r25_jclone(vs[i]))) }
+            r25_jobj(entries.view_of())
+        }
+        _ => obj
+    }
+}

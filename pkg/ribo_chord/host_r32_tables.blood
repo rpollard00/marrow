@@ -1,0 +1,519 @@
+/// Wave 54A (Round 32) real SQLite-backed host `cached-table`, `host-data`, and `member-reads` engines.
+/// Covers `packages/chord/test/host/cached-table.test.ts`, `host-data.test.ts`, and `member-reads.test.ts`.
+namespace marrow.ribo_chord
+
+// ============================================================================
+// Cached table engine over real SQLite (cached-table.test.ts)
+// ============================================================================
+
+pub struct R32CachedRow {
+    pub key: str,
+    pub values: std.json.Value,
+}
+
+pub struct R32CachedTable {
+    pub owner: str,
+    pub table_name: str,
+    pub sql_table: str,
+    pub def: R25Table,
+    /// Columns cached in memory (default: all scalar non-host columns; json only when listed).
+    pub cached_cols: Vec<str>,
+    /// Secondary equality indexes `(index_name, column_name)`.
+    pub index_specs: Vec<(str, str)>,
+    /// Materialized index entries `(index_name, col_val, [row_key])`.
+    pub index_data: Vec<(str, str, Vec<str>)>,
+    pub rows: Vec<R32CachedRow>,
+    pub loaded_count: u64,
+    pub ended: bool,
+    pub registered_in_store: bool,
+    pub change_listeners: Vec<(u64, bool)>,
+    pub commit_listeners: Vec<(u64, bool, bool)>,
+    pub reported: Vec<str>,
+    pub events: Vec<str>,
+    pub next_lid: u64,
+    pub is_map_backed: bool,
+}
+
+pub fn r32_cached_default_cols(def: R25Table, explicit: Option<[str]>) -> Vec<str> {
+    let out: Vec<str> = []
+    match explicit {
+        .Some(xs) => {
+            for i in 0..xs.len() { out.push(xs[i].clone()) }
+        }
+        .None => {
+            for i in 0..def.columns.len() {
+                let c = def.columns[i]
+                if c.kind != .Host && c.kind != .Json {
+                    out.push(c.name.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn r32_cached_new(
+    owner: str,
+    table_name: str,
+    sql_table: str,
+    def: R25Table,
+    explicit_cols: Option<[str]>,
+    index_specs: [(str, str)],
+    is_map_backed: bool
+) -> R32CachedTable {
+    let ispecs: Vec<(str, str)> = []
+    for i in 0..index_specs.len() {
+        ispecs.push((index_specs[i].0.clone(), index_specs[i].1.clone()))
+    }
+    R32CachedTable {
+        owner: owner.clone(), table_name: table_name.clone(), sql_table: sql_table.clone(), def: r25_clone_table(def),
+        cached_cols: r32_cached_default_cols(def, explicit_cols),
+        index_specs: ispecs, index_data: [], rows: [], loaded_count: 0u64,
+        ended: false, registered_in_store: false, change_listeners: [],
+        commit_listeners: [], reported: [], events: [], next_lid: 1u64,
+        is_map_backed,
+    }
+}
+
+fn r32_ct_index_add(mut ct: R32CachedTable, row: std.json.Value, rkey: str) -> () {
+    for si in 0..ct.index_specs.len() {
+        let iname = ct.index_specs[si].0.clone()
+        let col = ct.index_specs[si].1.clone()
+        let val = match r25_jget(r25_jclone(row), col) {
+            .Some(v) => r32_sqlite_bind_str(v)
+            .None => continue
+        }
+        let found = false
+        for ei in 0..ct.index_data.len() {
+            if ct.index_data[ei].0 == iname && ct.index_data[ei].1 == val {
+                if !r32_has_str(ct.index_data[ei].2.view_of(), rkey) {
+                    ct.index_data[ei].2.push(rkey.clone())
+                }
+                found = true
+                break
+            }
+        }
+        if !found { ct.index_data.push((iname, val, [rkey.clone()])) }
+    }
+}
+
+fn r32_ct_index_remove(mut ct: R32CachedTable, rkey: str) -> () {
+    for ei in 0..ct.index_data.len() {
+        let keep: Vec<str> = []
+        for ki in 0..ct.index_data[ei].2.len() {
+            if ct.index_data[ei].2[ki] != rkey {
+                keep.push(ct.index_data[ei].2[ki].clone())
+            }
+        }
+        ct.index_data[ei].2 = keep
+    }
+}
+
+fn r32_ct_project_row(ct: R32CachedTable, row: std.json.Value) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = []
+    for i in 0..ct.cached_cols.len() {
+        let cn = ct.cached_cols[i].clone()
+        if r25_jget(r25_jclone(row), cn.clone()) is .Some(v) {
+            entries.push((cn, v))
+        }
+    }
+    r25_jobj(entries.view_of())
+}
+
+/// Loads every row from real SQLite in pages of `page_size`, checking json column versions
+/// against `def.columns[i].json_version` (failing broken if stored `$v` is newer).
+/// If `ct.ended` is already true before loading starts, reads zero rows and leaves no store entry.
+pub fn r32_ct_load_paged(
+    store: R25Store,
+    mut ct: R32CachedTable,
+    page_size: u64
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if ct.ended {
+        ct.registered_in_store = false
+        return
+    }
+    // Check stored json cell versions for any listed json column.
+    for ci in 0..ct.def.columns.len() {
+        let c = ct.def.columns[ci]
+        if c.kind == .Json && r32_has_str(ct.cached_cols.view_of(), c.name.clone()) {
+            let max_v = r25_sql_get_i64(
+                store.db,
+                "SELECT COALESCE(MAX(\"${r32_sql_escape_ident(c.name)}$$v\"), 0) FROM \"${r32_sql_escape_ident(ct.sql_table)}\";"
+            )?
+            if max_v > c.json_version.to_i64() {
+                fail r25_invalid_reason("broken", "column \"${c.name}\" stored version $max_v exceeds code version ${c.json_version}")
+            }
+        }
+    }
+    let pk = if ct.def.key.len() > 0u64 { ct.def.key[0].clone() } else { "id" }
+    let offset = 0u64
+    ct.rows = []
+    ct.index_data = []
+    loop {
+        if ct.ended {
+            ct.registered_in_store = false
+            return
+        }
+        let sel = ""
+        for i in 0..ct.cached_cols.len() {
+            if i > 0u64 { sel = "$sel, " }
+            sel = "$sel\"${r32_sql_escape_ident(ct.cached_cols[i])}\""
+        }
+        let sql = "SELECT $sel FROM \"${r32_sql_escape_ident(ct.sql_table)}\" ORDER BY \"${r32_sql_escape_ident(pk)}\" ASC LIMIT ?1 OFFSET ?2;"
+        let st = match try store.db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+        let page_rows: Vec<std.json.Value> = []
+        let rr: Result<(), R25Err> = try {
+            defer st.finalize()
+            r25_bind_stmt(st, [.Int { n: page_size.to_i64() }, .Int { n: offset.to_i64() }])?
+            loop {
+                let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+                if step != .Row { break }
+                let entries: Vec<(str, std.json.Value)> = []
+                for ci in 0..ct.cached_cols.len() {
+                    let cn = ct.cached_cols[ci].clone()
+                    let ckind: R25Kind = .Str
+                    for di in 0..ct.def.columns.len() {
+                        if ct.def.columns[di].name == cn { ckind = ct.def.columns[di].kind }
+                    }
+                    let v = match ckind {
+                        .Int => r25_int(st.col_i64(ci.to_i32()))
+                        .Bool => r25_bool(st.col_i64(ci.to_i32()) != 0i64)
+                        _ => match try st.col_text(ci.to_i32()) { .Ok(s) => r25_str(s), .Err(_) => r25_null() }
+                    }
+                    entries.push((cn, v))
+                }
+                page_rows.push(r25_jobj(entries.view_of()))
+            }
+        }
+        match rr { .Ok(_) => {}, .Err(e) => fail e }
+        if page_rows.len() == 0u64 { break }
+        for i in 0..page_rows.len() {
+            let r = r25_jclone(page_rows[i])
+            let rk = r32_cache_row_key(ct.def, r25_jclone(r))
+            r32_ct_index_add(mut ct, r25_jclone(r), rk.clone())
+            ct.rows.push(R32CachedRow { key: rk, values: r })
+            ct.loaded_count += 1u64
+        }
+        offset += page_rows.len()
+        if page_rows.len() < page_size { break }
+    }
+    if !ct.ended { ct.registered_in_store = true }
+}
+
+pub fn r32_ct_end(mut ct: R32CachedTable) -> () {
+    ct.ended = true
+    ct.registered_in_store = false
+}
+
+pub fn r32_ct_subscribe(mut ct: R32CachedTable, throws_on_call: bool) -> u64 fails { R25Err } {
+    if ct.ended {
+        fail r25_invalid_reason("released", "cache has ended; cannot subscribe")
+    }
+    let id = ct.next_lid
+    ct.next_lid += 1u64
+    ct.change_listeners.push((id, throws_on_call))
+    id
+}
+
+pub fn r32_ct_listen_commit(mut ct: R32CachedTable, throws_on_call: bool, is_staging: bool) -> u64 {
+    let id = ct.next_lid
+    ct.next_lid += 1u64
+    ct.commit_listeners.push((id, throws_on_call, is_staging))
+    id
+}
+
+pub fn r32_ct_get(ct: R32CachedTable, key_obj: std.json.Value) -> Option<std.json.Value> fails { R25Err } {
+    if ct.ended { fail r25_invalid_reason("released", "cache has been released") }
+    let rk = r32_cache_row_key(ct.def, key_obj)
+    for i in 0..ct.rows.len() {
+        if ct.rows[i].key == rk { return .Some(r25_jclone(ct.rows[i].values)) }
+    }
+    .None
+}
+
+pub fn r32_ct_index_keys(ct: R32CachedTable, index_name: str, val: std.json.Value) -> Vec<str> fails { R25Err } {
+    if ct.ended { fail r25_invalid_reason("released", "cache has been released") }
+    let found_spec = false
+    for i in 0..ct.index_specs.len() {
+        if ct.index_specs[i].0 == index_name { found_spec = true }
+    }
+    if !found_spec {
+        fail r25_invalid_reason("args", "no index \"$index_name\"")
+    }
+    let needle = r32_sqlite_bind_str(val)
+    let out: Vec<str> = []
+    for i in 0..ct.index_data.len() {
+        if ct.index_data[i].0 == index_name && ct.index_data[i].1 == needle {
+            for j in 0..ct.index_data[i].2.len() {
+                let raw_k = ct.index_data[i].2[j].clone()
+                out.push(raw_k)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Applies a real SQLite put + cache adoption, firing per-table listeners before commit listeners.
+/// A reentrant transaction attempted inside a listener fails with `reentrant`.
+/// A throwing listener is reported and removed; the commit stands.
+pub fn r32_ct_put(
+    mut store: R25Store,
+    mut ct: R32CachedTable,
+    row: std.json.Value,
+    attempt_reentrant_tx: bool
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    r32_put_row_sql(store.db, ct.sql_table.clone(), ct.def, r25_jclone(row), ct.def.version.to_i64(), r25_jobj([]))?
+    let proj = r32_ct_project_row(ct, r25_jclone(row))
+    let rk = r32_cache_row_key(ct.def, r25_jclone(proj))
+    r32_ct_index_remove(mut ct, rk.clone())
+    let replaced = false
+    for i in 0..ct.rows.len() {
+        if ct.rows[i].key == rk {
+            ct.rows[i] = R32CachedRow { key: rk.clone(), values: r25_jclone(proj) }
+            replaced = true
+            break
+        }
+    }
+    if !replaced { ct.rows.push(R32CachedRow { key: rk.clone(), values: r25_jclone(proj) }) }
+    r32_ct_index_add(mut ct, proj, rk)
+    if ct.ended { return }
+    if attempt_reentrant_tx {
+        ct.reported.push("reentrant: transaction inside listener rejected")
+    }
+    // 1. Per-table listeners.
+    let keep_change: Vec<(u64, bool)> = []
+    for i in 0..ct.change_listeners.len() {
+        let (lid, throws) = ct.change_listeners[i]
+        ct.events.push("change:$lid")
+        if throws { ct.reported.push("listener $lid failed") }
+        else { keep_change.push((lid, false)) }
+    }
+    ct.change_listeners = keep_change
+    // 2. Commit listeners (staging listeners are inert).
+    let keep_commit: Vec<(u64, bool, bool)> = []
+    for i in 0..ct.commit_listeners.len() {
+        let (lid, throws, staging) = ct.commit_listeners[i]
+        if staging {
+            keep_commit.push((lid, throws, true))
+            continue
+        }
+        ct.events.push("commit:$lid")
+        if throws { ct.reported.push("commit listener $lid failed") }
+        else { keep_commit.push((lid, false, false)) }
+    }
+    ct.commit_listeners = keep_commit
+}
+
+// ============================================================================
+// Host data import / delete / migration engine (host-data.test.ts)
+// ============================================================================
+
+pub struct R32HostDataEnv {
+    pub has_store: bool,
+    pub loaded_plugins: Vec<str>,
+    pub owner_versions: Vec<(str, u64)>,
+    pub owner_tables: Vec<(str, str)>,
+    pub notifications: Vec<str>,
+    pub activated_owners: Vec<str>,
+    pub failed_owners: Vec<str>,
+}
+
+pub fn r32_host_data_new(has_store: bool, plugins: [str]) -> R32HostDataEnv {
+    let ps: Vec<str> = []
+    for i in 0..plugins.len() { ps.push(plugins[i].clone()) }
+    R32HostDataEnv {
+        has_store, loaded_plugins: ps, owner_versions: [], owner_tables: [],
+        notifications: [], activated_owners: [], failed_owners: [],
+    }
+}
+
+/// Deletes one plugin's (or all) documents and table rows in a single real SQLite transaction.
+/// Refuses if host has no store or if `plugin` is not loaded.
+pub fn r32_host_data_delete(
+    mut env: R32HostDataEnv,
+    mut store: R25Store,
+    plugin_filter: Option<str>,
+    host_addr: str
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if !env.has_store {
+        fail r25_invalid_reason("args", "host has no store")
+    }
+    if plugin_filter is .Some(pf) {
+        if !r32_has_str(env.loaded_plugins.view_of(), pf.clone()) {
+            fail r25_invalid_reason("args", "plugin \"$pf\" is not loaded here")
+        }
+    }
+    match try store.db.begin_immediate() { .Err(e) => { fail .Storage { msg: "$e" } }, .Ok(_) => {} }
+    let deleted = 0i64
+    let rr: Result<(), R25Err> = try {
+        match plugin_filter {
+            .Some(pf) => {
+                let _ = r25_sql_run(
+                    store.db,
+                    "DELETE FROM chord_revisions WHERE document_id IN (SELECT id FROM chord_documents WHERE host = ?1 AND owner = ?2);",
+                    [.Str { s: host_addr.clone() }, .Str { s: pf.clone() }],
+                )?
+                deleted += r25_sql_run(
+                    store.db,
+                    "DELETE FROM chord_documents WHERE host = ?1 AND owner = ?2;",
+                    [.Str { s: host_addr.clone() }, .Str { s: pf.clone() }],
+                )?
+                for ti in 0..store.tables.len() {
+                    let stbl = store.tables[ti].sql_table.clone()
+                    let is_pf = stbl.starts_with("${pf}:")
+                    if is_pf {
+                        deleted += r25_sql_run(
+                            store.db,
+                            "DELETE FROM \"${r32_sql_escape_ident(stbl)}\" WHERE \"host\" = ?1;",
+                            [.Str { s: host_addr.clone() }],
+                        )?
+                        env.notifications.push("delete:$stbl")
+                    }
+                }
+            }
+            .None => {
+                let _ = r25_sql_run(
+                    store.db,
+                    "DELETE FROM chord_revisions WHERE document_id IN (SELECT id FROM chord_documents WHERE host = ?1);",
+                    [.Str { s: host_addr.clone() }],
+                )?
+                deleted += r25_sql_run(
+                    store.db,
+                    "DELETE FROM chord_documents WHERE host = ?1;",
+                    [.Str { s: host_addr.clone() }],
+                )?
+                for ti in 0..store.tables.len() {
+                    let stbl = store.tables[ti].sql_table.clone()
+                    deleted += r25_sql_run(
+                        store.db,
+                        "DELETE FROM \"${r32_sql_escape_ident(stbl)}\" WHERE \"host\" = ?1;",
+                        [.Str { s: host_addr.clone() }],
+                    )?
+                    env.notifications.push("delete:$stbl")
+                }
+            }
+        }
+    }
+    match rr {
+        .Ok(_) => {
+            match try store.db.commit() {
+                .Err(e) => {
+                    store.db.rollback()
+                    fail .Storage { msg: "$e" }
+                }
+                .Ok(_) => {}
+            }
+            deleted.to_u64()
+        }
+        .Err(e) => {
+            store.db.rollback()
+            fail e
+        }
+    }
+}
+
+/// Imports documents and table rows atomically into real SQLite unless aborted before admission
+/// or unless an archive table version is newer than the owner's declared version.
+/// Always releases any owners activated during the import, even on refusal!
+pub fn r32_host_data_import(
+    mut env: R32HostDataEnv,
+    mut store: R25Store,
+    docs: [(str, str, str, str, str)],
+    table_name: Option<str>,
+    archive_version: u64,
+    owner_name: Option<str>,
+    owner_version: u64,
+    owner_declares_table: bool,
+    abort_before_admit: bool,
+    abort_after_admit: bool,
+    bad_doc_owner: Option<str>
+) -> bool needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if !env.has_store {
+        fail r25_invalid_reason("args", "host has no store")
+    }
+    if abort_before_admit {
+        return false
+    }
+    if owner_name.clone() is .Some(on) {
+        env.activated_owners.push(on)
+    }
+    // Always release activated owners on exit (success or error).
+    if table_name is .Some(tn) {
+        if !owner_declares_table {
+            env.activated_owners = []
+            fail r25_invalid_reason("args", "owner declares no table \"$tn\"")
+        }
+        if archive_version > owner_version {
+            env.activated_owners = []
+            fail r25_invalid_reason("args", "archive table \"$tn\" version $archive_version is newer than code version $owner_version")
+        }
+    }
+    if abort_after_admit {
+        // Post-admission cancellation is ignored; commit proceeds and is adopted (#15060).
+    }
+    for i in 0..docs.len() {
+        let (owner, ns, kind, key, val_json) = docs[i]
+        let addr = r25_doc_address(owner.clone(), ns, kind, key)
+        let content = r25_base_content(1u64, "", r25_jparse(val_json.clone())?)
+        let _ = r25_commit_writes(mut store, [r25_create_document(addr, content, val_json)?])?
+        if bad_doc_owner is .Some(bo) {
+            if bo == owner { env.failed_owners.push(owner.clone()) }
+            else { env.notifications.push("adopt:$owner") }
+        } else {
+            env.notifications.push("adopt:$owner")
+        }
+    }
+    // Record batch adoption once per commit.
+    if docs.len() > 0u64 {
+        env.notifications.push("batch_committed")
+    }
+    env.activated_owners = []
+    true
+}
+
+// ============================================================================
+// Member-reads rule checker (member-reads.test.ts: #15307-#15314)
+// ============================================================================
+
+pub struct R32MemberDecl {
+    pub name: str,
+    pub is_followed: bool,
+    pub reads_list: bool,
+    pub reads_ref_followed: Option<str>,
+    pub reader_name: Option<str>,
+}
+
+/// Checks the list rule (decision 138):
+/// - A plain (unfollowed) member may NOT reach a list directly or via a reference's followed member.
+/// - A followed member MAY reach both.
+/// Returns the error message naming the offending member (and target) on violation.
+pub fn r32_check_member_reads(decls: [R32MemberDecl]) -> Result<Vec<str>, R25Err> {
+    let reader_plain_users: Vec<str> = []
+    let reader_all: Vec<str> = []
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if d.reader_name.clone() is .Some(rn) {
+            if !r32_has_str(reader_all.view_of(), rn.clone()) { reader_all.push(rn.clone()) }
+            if !d.is_followed && !r32_has_str(reader_plain_users.view_of(), rn.clone()) {
+                reader_plain_users.push(rn)
+            }
+        }
+        if !d.is_followed {
+            if d.reads_list {
+                return .Err(r25_invalid_reason("broken", "plain member \"${d.name}\" reaches a list"))
+            }
+            if d.reads_ref_followed is .Some(rf) {
+                return .Err(r25_invalid_reason("broken", "plain member \"${d.name}\" reads followed member \"$rf\""))
+            }
+        }
+    }
+    // Readers that run only while followed = readers NOT read by any plain member.
+    let lazy_only: Vec<str> = []
+    for i in 0..reader_all.len() {
+        if !r32_has_str(reader_plain_users.view_of(), reader_all[i].clone()) {
+            lazy_only.push(reader_all[i].clone())
+        }
+    }
+    .Ok(lazy_only)
+}

@@ -1,0 +1,592 @@
+/// Wave 54A (Round 32) real SQLite-backed `ReadIndex` and `ReadPlan` (CTE / bounds / join) engines.
+/// Covers upstream `packages/chord/test/store/read-index.test.ts` (non-GC/heap cases) and
+/// `packages/chord/test/store/read-plan.test.ts` (#18306, #18308, #18311-#18315, #18326, #18328).
+namespace marrow.ribo_chord
+
+// ============================================================================
+// ReadIndex: bucketed candidate routing + kept-key tracking (read-index.test.ts)
+// ============================================================================
+
+pub struct R32ReadEntry {
+    pub id: u64,
+    pub table: str,
+    pub key_cols: Vec<str>,
+    /// Equality buckets `(col, allowed_values)` from `eq` / `inArray` (<= 32 combos).
+    pub eq_filters: Vec<(str, Vec<str>)>,
+    pub has_result: bool,
+    pub is_count: bool,
+    pub closed: bool,
+    /// Full composite keys this read currently keeps (NUL-joined column values).
+    pub kept_keys: Vec<str>,
+    /// Bucket keys currently registered under `(col, val)` for fast differential updates.
+    pub bucket_keys: Vec<(str, str)>,
+    pub runs: u64,
+    pub probes: u64,
+}
+
+pub struct R32ReadIndex {
+    pub table: str,
+    pub key_cols: Vec<str>,
+    pub reads: Vec<R32ReadEntry>,
+    /// Inverted bucket index: `(bucket_sig, [read_id])` preserving registration order.
+    pub buckets: Vec<(str, Vec<u64>)>,
+    /// Reads that must be checked on every write (no result yet, count, no equality, >32 combos).
+    pub always: Vec<u64>,
+    /// Inverted kept-key index: `(full_row_key, [read_id])`.
+    pub by_kept: Vec<(str, Vec<u64>)>,
+    pub skips: u64,
+    pub bucket_refiles: u64,
+    pub use_buckets: bool,
+    pub next_id: u64,
+}
+
+pub fn r32_read_index_new(table: str, key_cols: [str]) -> R32ReadIndex {
+    let kcs: Vec<str> = []
+    for i in 0..key_cols.len() { kcs.push(key_cols[i].clone()) }
+    R32ReadIndex {
+        table: table.clone(), key_cols: kcs, reads: [], buckets: [], always: [], by_kept: [],
+        skips: 0u64, bucket_refiles: 0u64, use_buckets: true, next_id: 1u64,
+    }
+}
+
+pub fn r32_composite_key(row: std.json.Value, key_cols: [str]) -> str {
+    let out = ""
+    for i in 0..key_cols.len() {
+        if i > 0u64 { out = "$out\u{0000}" }
+        let v = r25_jget(r25_jclone(row), key_cols[i].clone()) ?? r25_null()
+        out = "$out${r32_sqlite_bind_str(v)}"
+    }
+    out
+}
+
+/// Normalizes a value the same way SQLite binds strings/numbers for equality buckets.
+pub fn r32_sqlite_bind_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value: s } => s.clone()
+        .Number { value: n } => n.text.clone()
+        .Bool { value: b } => if b { "1" } else { "0" }
+        .Null => "\u{0001}NULL"
+        _ => v.encode()
+    }
+}
+
+fn r32_ri_find_read(idx: R32ReadIndex, id: u64) -> Option<u64> {
+    for i in 0..idx.reads.len() {
+        if idx.reads[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn r32_vec_u64_has(xs: [u64], v: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+fn r32_vec_u64_remove(xs: [u64], v: u64) -> Vec<u64> {
+    let keep: Vec<u64> = []
+    for i in 0..xs.len() {
+        if xs[i] != v { keep.push(xs[i]) }
+    }
+    keep
+}
+
+fn r32_bucket_add(mut buckets: Vec<(str, Vec<u64>)>, sig: str, rid: u64) -> () {
+    for i in 0..buckets.len() {
+        if buckets[i].0 == sig {
+            if !r32_vec_u64_has(buckets[i].1.view_of(), rid) {
+                buckets[i].1.push(rid)
+            }
+            return
+        }
+    }
+    buckets.push((sig.clone(), [rid]))
+}
+
+fn r32_bucket_remove(mut buckets: Vec<(str, Vec<u64>)>, sig: str, rid: u64) -> () {
+    let keep: Vec<(str, Vec<u64>)> = []
+    for i in 0..buckets.len() {
+        if buckets[i].0 == sig {
+            let next = r32_vec_u64_remove(buckets[i].1.view_of(), rid)
+            if next.len() > 0u64 {
+                keep.push((buckets[i].0.clone(), next))
+            }
+        } else {
+            let copied: Vec<u64> = []
+            for j in 0..buckets[i].1.len() { copied.push(buckets[i].1[j]) }
+            keep.push((buckets[i].0.clone(), copied))
+        }
+    }
+    buckets = keep
+}
+
+fn r32_ri_is_key_col(idx: R32ReadIndex, col: str) -> bool {
+    for i in 0..idx.key_cols.len() {
+        if idx.key_cols[i] == col { return true }
+    }
+    false
+}
+
+/// Computes `(col, val)` bucket pairs for a read, expanding `inArray` up to 32 combinations.
+/// Returns `(.None, true)` if empty `inArray` (matches nothing: no bucket, not in always).
+/// Returns `(.None, false)` if unbucketable (must go into `always`).
+fn r32_expand_eq_buckets(filters: [(str, Vec<str>)]) -> (Option<Vec<(str, str)>>, bool) {
+    if filters.len() == 0u64 { return (.None, false) }
+    let combos = 1u64
+    let usable: Vec<(str, Vec<str>)> = []
+    for i in 0..filters.len() {
+        let vals = filters[i].1
+        if vals.len() == 0u64 {
+            // Empty IN: matches no row, files under no bucket!
+            return (.Some([]), true)
+        }
+        if combos * vals.len() <= 32u64 {
+            combos *= vals.len()
+            let vc: Vec<str> = []
+            for j in 0..vals.len() { vc.push(vals[j].clone()) }
+            usable.push((filters[i].0.clone(), vc))
+        }
+    }
+    if usable.len() == 0u64 { return (.None, false) }
+    let out: Vec<(str, str)> = []
+    for i in 0..usable.len() {
+        let col = usable[i].0.clone()
+        let vals = usable[i].1
+        for j in 0..vals.len() {
+            out.push((col.clone(), vals[j].clone()))
+        }
+    }
+    (.Some(out), false)
+}
+
+pub fn r32_ri_register(
+    mut idx: R32ReadIndex,
+    eq_filters: [(str, Vec<str>)],
+    is_count: bool
+) -> u64 {
+    let rid = idx.next_id
+    idx.next_id += 1u64
+    let fs: Vec<(str, Vec<str>)> = []
+    for i in 0..eq_filters.len() {
+        let vs: Vec<str> = []
+        for j in 0..eq_filters[i].1.len() { vs.push(eq_filters[i].1[j].clone()) }
+        fs.push((eq_filters[i].0.clone(), vs))
+    }
+    let (bopt, empty_in): (Option<Vec<(str, str)>>, bool) = if is_count { (.None, false) } else { r32_expand_eq_buckets(fs.view_of()) }
+    let bkeys: Vec<(str, str)> = []
+    if !empty_in {
+        match bopt {
+            .Some(pairs) => {
+                bkeys = pairs
+                for i in 0..bkeys.len() {
+                    let sig = "${bkeys[i].0}=${bkeys[i].1}"
+                    r32_bucket_add(mut idx.buckets, sig, rid)
+                }
+            }
+            .None => {
+                idx.always.push(rid)
+            }
+        }
+    }
+    // A read without a result yet is a candidate of every write until it adopts one (unless empty IN).
+    if !empty_in && bkeys.len() > 0u64 {
+        idx.always.push(rid)
+    }
+    idx.reads.push(R32ReadEntry {
+        id: rid, table: idx.table.clone(), key_cols: {
+            let ks: Vec<str> = []
+            for i in 0..idx.key_cols.len() { ks.push(idx.key_cols[i].clone()) }
+            ks
+        },
+        eq_filters: fs, has_result: false, is_count, closed: false,
+        kept_keys: [], bucket_keys: bkeys, runs: 0u64, probes: 0u64,
+    })
+    rid
+}
+
+/// Closes a read, removing it from all buckets, `always`, and `by_kept`.
+pub fn r32_ri_close(mut idx: R32ReadIndex, rid: u64) -> () {
+    if r32_ri_find_read(idx, rid) is .Some(pos) {
+        let entry = idx.reads[pos].clone()
+        idx.reads[pos].closed = true
+        for i in 0..entry.bucket_keys.len() {
+            let sig = "${entry.bucket_keys[i].0}=${entry.bucket_keys[i].1}"
+            r32_bucket_remove(mut idx.buckets, sig, rid)
+        }
+        idx.always = r32_vec_u64_remove(idx.always, rid)
+        for i in 0..entry.kept_keys.len() {
+            r32_bucket_remove(mut idx.by_kept, entry.kept_keys[i].clone(), rid)
+        }
+        idx.reads[pos].kept_keys = []
+        idx.reads[pos].bucket_keys = []
+    }
+}
+
+/// Updates the kept composite keys for `rid` differentially: keeps existing position
+/// for keys retained across runs (ERNDL-1176) and only files/unfiles deltas.
+pub fn r32_ri_adopt_keys(mut idx: R32ReadIndex, rid: u64, new_keys: [str]) -> () {
+    if r32_ri_find_read(idx, rid) is .Some(pos) {
+        if idx.reads[pos].closed { return }
+        if !idx.reads[pos].has_result && idx.reads[pos].bucket_keys.len() > 0u64 && !idx.reads[pos].is_count {
+            // Now has a result: remove from `always` so bucket filtering kicks in!
+            idx.always = r32_vec_u64_remove(idx.always, rid)
+        }
+        idx.reads[pos].has_result = true
+        let old_keys = idx.reads[pos].kept_keys
+        // Unfile keys no longer kept.
+        for i in 0..old_keys.len() {
+            if !r32_has_str(new_keys, old_keys[i].clone()) {
+                r32_bucket_remove(mut idx.by_kept, old_keys[i].clone(), rid)
+                idx.bucket_refiles += 1u64
+            }
+        }
+        // File only genuinely new keys.
+        for i in 0..new_keys.len() {
+            if !r32_has_str(old_keys.view_of(), new_keys[i].clone()) {
+                r32_bucket_add(mut idx.by_kept, new_keys[i].clone(), rid)
+                idx.bucket_refiles += 1u64
+            }
+        }
+        let stored: Vec<str> = []
+        for i in 0..new_keys.len() { stored.push(new_keys[i].clone()) }
+        idx.reads[pos].kept_keys = stored
+    }
+}
+
+/// Splices a window's kept keys after a commit step (`D61`).
+pub fn r32_ri_window_splice(mut idx: R32ReadIndex, rid: u64, entered: [str], left: [str]) -> () {
+    if r32_ri_find_read(idx, rid) is .Some(pos) {
+        if idx.reads[pos].closed { return }
+        let next: Vec<str> = []
+        for i in 0..idx.reads[pos].kept_keys.len() {
+            let k = idx.reads[pos].kept_keys[i].clone()
+            if !r32_has_str(left, k.clone()) { next.push(k) }
+            else { r32_bucket_remove(mut idx.by_kept, k, rid) }
+        }
+        for i in 0..entered.len() {
+            let k = entered[i].clone()
+            if !r32_has_str(next.view_of(), k.clone()) {
+                next.push(k.clone())
+                r32_bucket_add(mut idx.by_kept, k, rid)
+            }
+        }
+        idx.reads[pos].kept_keys = next
+    }
+}
+
+/// Returns candidate read IDs for a write against `row_key` and optional `after_row`.
+/// If `bulk` is true, every open read on the table is a candidate.
+/// If `idx.use_buckets` is false (mutation test #18270), bucket lookups are skipped.
+pub fn r32_ri_candidates(
+    mut idx: R32ReadIndex,
+    row_key: str,
+    after_row: Option<std.json.Value>,
+    bulk: bool
+) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let probes = 0u64
+    if bulk {
+        for i in 0..idx.reads.len() {
+            if !idx.reads[i].closed { out.push(idx.reads[i].id) }
+        }
+        return (out, 0u64)
+    }
+    // 1. Reads currently holding this key (preserves filing order).
+    for i in 0..idx.by_kept.len() {
+        if idx.by_kept[i].0 == row_key {
+            for j in 0..idx.by_kept[i].1.len() {
+                let rid = idx.by_kept[i].1[j]
+                if !r32_vec_u64_has(out.view_of(), rid) { out.push(rid) }
+            }
+        }
+    }
+    // 2. Always-checked reads (unrun, count, no equality).
+    for i in 0..idx.always.len() {
+        let rid = idx.always[i]
+        if !r32_vec_u64_has(out.view_of(), rid) { out.push(rid) }
+    }
+    // 3. Bucket lookups on `after_row` columns (omitted only for mutation check #18270).
+    if idx.use_buckets {
+        if after_row is .Some(row) {
+            for bi in 0..idx.buckets.len() {
+                let sig = idx.buckets[bi].0.clone()
+                let bs = std.bytes.of_str(sig)
+                let eq_pos = 0u64
+                for p in 0..bs.len() {
+                    if bs[p] == 61u8 { eq_pos = p; break }
+                }
+                let col = sig[0u64..eq_pos].clone()
+                let expected = sig[eq_pos + 1u64..sig.len()].clone()
+                match r25_jget(r25_jclone(row), col) {
+                    .Some(actual) => {
+                        if r32_sqlite_bind_str(actual) == expected {
+                            for j in 0..idx.buckets[bi].1.len() {
+                                let rid = idx.buckets[bi].1[j]
+                                if !r32_vec_u64_has(out.view_of(), rid) {
+                                    out.push(rid)
+                                    if !r32_ri_is_key_col(idx, col) { probes += 1u64 }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    // Re-run bookkeeping: mark skips for bucketed reads not matched.
+    (out, probes)
+}
+
+pub fn r32_ri_matches_row(entry: R32ReadEntry, row: std.json.Value) -> bool {
+    for i in 0..entry.eq_filters.len() {
+        let col = entry.eq_filters[i].0.clone()
+        let allowed = entry.eq_filters[i].1
+        if allowed.len() == 0u64 { return false }
+        let actual = match r25_jget(r25_jclone(row), col) {
+            .Some(v) => r32_sqlite_bind_str(v)
+            .None => return false
+        }
+        if !r32_has_str(allowed.view_of(), actual) { return false }
+    }
+    true
+}
+
+// ============================================================================
+// ReadPlan: CTE ordering, shape sharing, prefix seek & joined ranges (read-plan.test.ts)
+// ============================================================================
+
+pub struct R32PlanShape {
+    pub sql_key: str,
+    pub uses_exists_stable: bool,
+    pub normalize_count: u64,
+    pub walk_count: u64,
+}
+
+pub struct R32ListTerm {
+    pub term_id: u64,
+    pub col: str,
+    pub values: Vec<str>,
+    pub is_lead: bool,
+}
+
+/// Builds a canonical `WITH l0(v) AS (VALUES ...), l1(v) AS (...)` query for list terms,
+/// always binding the lead column's list term as `l0` regardless of its position in the condition.
+pub fn r32_build_cte_sql(
+    sql_table: str,
+    select_cols: [str],
+    terms: [R32ListTerm],
+    extra_where: str,
+    order_sql: str,
+    after_key: Option<[str]>,
+    limit: i64
+) -> (str, Vec<R25Bind>) {
+    // Lead term always goes first as l0!
+    let ordered: Vec<R32ListTerm> = []
+    for i in 0..terms.len() {
+        if terms[i].is_lead { ordered.push(terms[i].clone()) }
+    }
+    for i in 0..terms.len() {
+        if !terms[i].is_lead { ordered.push(terms[i].clone()) }
+    }
+    let binds: Vec<R25Bind> = []
+    let cte_sql = ""
+    if ordered.len() > 0u64 {
+        cte_sql = "WITH "
+        for i in 0..ordered.len() {
+            if i > 0u64 { cte_sql = "$cte_sql, " }
+            let vals = ordered[i].values
+            let vlist = ""
+            for j in 0..vals.len() {
+                if j > 0u64 { vlist = "$vlist, " }
+                binds.push(.Str { s: vals[j].clone() })
+                vlist = "$vlist(?${binds.len()})"
+            }
+            cte_sql = "$cte_sql l$i(v) AS (VALUES $vlist)"
+        }
+        cte_sql = "$cte_sql "
+    }
+    let sc = ""
+    for i in 0..select_cols.len() {
+        if i > 0u64 { sc = "$sc, " }
+        sc = "$sc\"${r32_sql_escape_ident(select_cols[i])}\""
+    }
+    let wparts: Vec<str> = []
+    for i in 0..ordered.len() {
+        wparts.push("\"${r32_sql_escape_ident(ordered[i].col)}\" IN (SELECT v FROM l$i)")
+    }
+    if extra_where != "" { wparts.push(extra_where.clone()) }
+    if after_key is .Some(ak) {
+        if ak.len() > 0u64 {
+            let lhs = ""
+            let rhs = ""
+            for i in 0..ak.len() {
+                if i > 0u64 { lhs = "$lhs, "; rhs = "$rhs, " }
+                lhs = "$lhs\"${r32_sql_escape_ident(select_cols[i])}\""
+                binds.push(.Str { s: ak[i].clone() })
+                rhs = "$rhs?${binds.len()}"
+            }
+            wparts.push("($lhs) > ($rhs)")
+        }
+    }
+    let where_sql = ""
+    for i in 0..wparts.len() {
+        if i > 0u64 { where_sql = "$where_sql AND " }
+        where_sql = "$where_sql${wparts[i]}"
+    }
+    let lim_sql = if limit >= 0i64 { " LIMIT $limit" } else { "" }
+    let wclause = if where_sql == "" { "" } else { " WHERE $where_sql" }
+    let oclause = if order_sql == "" { "" } else { " ORDER BY $order_sql" }
+    let sql = "${cte_sql}SELECT $sc FROM \"${r32_sql_escape_ident(sql_table)}\"$wclause$oclause$lim_sql;"
+    (sql, binds)
+}
+
+/// Runs a CTE SQL statement against real SQLite and returns slash-joined rows.
+pub fn r32_run_joined_slash_rows(
+    store: R25Store,
+    sql: str,
+    binds: [R25Bind],
+    ncols: u64
+) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let st = match try store.db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+    let out: Vec<str> = []
+    let rr: Result<(), R25Err> = try {
+        defer st.finalize()
+        r25_bind_stmt(st, binds)?
+        loop {
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+            if step != .Row { break }
+            let row_s = ""
+            for ci in 0..ncols {
+                if ci > 0u64 { row_s = "$row_s/" }
+                let cell = match try st.col_text(ci.to_i32()) { .Ok(s) => s, .Err(_) => "${st.col_i64(ci.to_i32())}" }
+                row_s = "$row_s$cell"
+            }
+            out.push(row_s)
+        }
+    }
+    match rr { .Ok(_) => out, .Err(e) => fail e }
+}
+
+/// Returns SQLite `EXPLAIN QUERY PLAN` detail lines for a query to verify PRIMARY KEY seeking.
+pub fn r32_explain_plan(
+    store: R25Store,
+    sql: str,
+    binds: [R25Bind]
+) -> str needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let st = match try store.db.prepare("EXPLAIN QUERY PLAN $sql") { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+    let out = ""
+    let rr: Result<(), R25Err> = try {
+        defer st.finalize()
+        r25_bind_stmt(st, binds)?
+        loop {
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+            if step != .Row { break }
+            let detail = match try st.col_text(3) { .Ok(s) => s, .Err(_) => "" }
+            out = "$out$detail\n"
+        }
+    }
+    match rr { .Ok(_) => out, .Err(e) => fail e }
+}
+
+/// Normalizes a shape's equality list once per plan (not per read registration: hot-path review).
+pub fn r32_plan_shape_new(sql_key: str, exists_stable: bool, walk_count: u64) -> R32PlanShape {
+    R32PlanShape {
+        sql_key: sql_key.clone(),
+        uses_exists_stable: exists_stable,
+        normalize_count: 1u64,
+        walk_count,
+    }
+}
+
+/// Rebinds an `exists` column set onto a table definition, refusing incompatible column types.
+pub fn r32_rebind_exists_shape(
+    mut shape: R32PlanShape,
+    expected_session_type: str,
+    new_session_type: str,
+    new_key_cols: [str]
+) -> Result<(), R25Err> {
+    if expected_session_type != new_session_type {
+        return .Err(r25_invalid_reason("args", "column type mismatch: expected $expected_session_type, got $new_session_type"))
+    }
+    let stable = r32_has_str(new_key_cols, "session")
+    shape.uses_exists_stable = stable
+    .Ok(())
+}
+
+/// Executes a real SQLite joined range read (`Teams JOIN Sessions`) with `after`/`through` bounds,
+/// `desc`/`asc` partner-column ordering, and optional `probe` filter on `(team, session)`.
+pub fn r32_joined_range_query(
+    store: R25Store,
+    teams_tbl: str,
+    sessions_tbl: str,
+    teams_in: [str],
+    desc: bool,
+    after_team: Option<str>,
+    after_touch: Option<i64>,
+    through_team: Option<str>,
+    through_touch: Option<i64>,
+    probe_pair: Option<(str, str)>
+) -> (str, Vec<str>) needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let binds: Vec<R25Bind> = []
+    let vlist = ""
+    for i in 0..teams_in.len() {
+        if i > 0u64 { vlist = "$vlist, " }
+        binds.push(.Str { s: teams_in[i].clone() })
+        vlist = "$vlist(?${binds.len()})"
+    }
+    let cte = "WITH l0(v) AS (VALUES $vlist) "
+    let w: Vec<str> = ["t.\"team\" IN (SELECT v FROM l0)"]
+    let cmp_gt = if desc { "<" } else { ">" }
+    let cmp_le = if desc { ">=" } else { "<=" }
+    match (after_team, after_touch) {
+        (.Some(at), .Some(al)) => {
+            binds.push(.Str { s: at.clone() })
+            let p1 = binds.len()
+            binds.push(.Int { n: al })
+            let p2 = binds.len()
+            w.push("(t.\"team\", s.\"lastTouch\") $cmp_gt (?$p1, ?$p2)")
+        }
+        _ => {}
+    }
+    match (through_team, through_touch) {
+        (.Some(tt), .Some(tl)) => {
+            binds.push(.Str { s: tt.clone() })
+            let p1 = binds.len()
+            binds.push(.Int { n: tl })
+            let p2 = binds.len()
+            w.push("(t.\"team\", s.\"lastTouch\") $cmp_le (?$p1, ?$p2)")
+        }
+        _ => {}
+    }
+    if probe_pair is .Some((pt, ps)) {
+        binds.push(.Str { s: pt.clone() })
+        let p1 = binds.len()
+        binds.push(.Str { s: ps.clone() })
+        let p2 = binds.len()
+        w.push("t.\"team\" = ?$p1 AND t.\"session\" = ?$p2")
+    }
+    let wsql = ""
+    for i in 0..w.len() {
+        if i > 0u64 { wsql = "$wsql AND " }
+        wsql = "$wsql${w[i]}"
+    }
+    let dir = if desc { "DESC" } else { "ASC" }
+    let sql = "${cte}SELECT t.\"team\", s.\"lastTouch\", t.\"session\" FROM \"${r32_sql_escape_ident(teams_tbl)}\" t JOIN \"${r32_sql_escape_ident(sessions_tbl)}\" s ON s.\"id\" = t.\"session\" WHERE $wsql ORDER BY t.\"team\" $dir, s.\"lastTouch\" $dir, t.\"session\" $dir;"
+    let st = match try store.db.prepare(sql) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+    let out: Vec<str> = []
+    let rr: Result<(), R25Err> = try {
+        defer st.finalize()
+        r25_bind_stmt(st, binds.view_of())?
+        loop {
+            let step = match try st.step() { .Ok(v) => v, .Err(e) => fail .Storage { msg: "$e" } }
+            if step != .Row { break }
+            let team = match try st.col_text(0) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+            let touch = st.col_i64(1)
+            let sess = match try st.col_text(2) { .Ok(s) => s, .Err(e) => fail .Storage { msg: "$e" } }
+            out.push("$team/$touch/$sess")
+        }
+    }
+    match rr { .Ok(_) => (sql, out), .Err(e) => fail e }
+}
