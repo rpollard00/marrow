@@ -2051,3 +2051,249 @@ pub fn move_thing_at_workspace(
     coord.check_move_thing(th.meta.place_id, from_id, to_id, kind_name, from_role, to_role, is_agent)?
     mgr.reparent_thing(mut store, thing_id, from_id, to_id, now_ms)?
 }
+
+// ---------------------------------------------------------------------------
+// Making table & override/additive/quiet-place rules (`making-rules.test.ts`)
+// ---------------------------------------------------------------------------
+
+/// Kind metadata consumed by the making table evaluator.
+@derive(Eq, Show)
+pub struct MakingKindRule {
+    pub kind_name: str
+    pub is_workspace_kind: bool = false
+    pub has_make: bool = true
+    pub make_people_only: bool = false
+    pub people_at_least: RoamRole = .Member
+    pub agents_at_least: RoamRole = .Member
+    pub agents_have_tick: bool = true
+    pub override_kind: bool = false
+    pub applies_only_below: bool = false
+}
+
+/// Evaluates whether `caller` at `rung` may make `kind` at a workspace with `is_leaf` and `has_one_here`.
+pub fn eval_making_table(
+    kind: MakingKindRule,
+    caller_role: RoamRole,
+    is_agent: bool,
+    is_leaf: bool,
+    has_one_here: bool
+) -> Result<(), str> {
+    if !kind.has_make {
+        return .Err("forbidden mayNotMake")
+    }
+    if kind.is_workspace_kind && is_leaf {
+        return .Err("forbidden leafHoldsNoWorkspaces")
+    }
+    if kind.applies_only_below && is_leaf {
+        return .Err("forbidden appliesOnlyBelow")
+    }
+    if is_agent && kind.make_people_only {
+        return .Err("forbidden makePeopleOnly")
+    }
+    if is_agent && !kind.agents_have_tick {
+        return .Err("forbidden makeAgentsNoUse")
+    }
+    let req = if is_agent { kind.agents_at_least } else { kind.people_at_least }
+    if !caller_role.at_least(req) {
+        let key = match req {
+            .Owner => "needsAdmin"
+            .Member => "needsEditor"
+            .Viewer => "needsViewer"
+            .None => "needsViewer"
+        }
+        return .Err("forbidden $key")
+    }
+    if kind.override_kind && has_one_here {
+        return .Err("forbidden oneHere")
+    }
+    .Ok(())
+}
+
+/// SQLite-persisted switch row for hiding/showing override & additive things across restarts (`13b`).
+pub fn init_making_switches_table(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match try db.exec(
+        "CREATE TABLE IF NOT EXISTS roam_making_switches (
+            workspace_id TEXT NOT NULL,
+            thing_id TEXT NOT NULL,
+            shown INTEGER NOT NULL,
+            PRIMARY KEY (workspace_id, thing_id)
+        );"
+    ) {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+}
+
+pub fn set_making_switch(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str,
+    shown: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let val: i64 = if shown { 1 } else { 0 }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT OR REPLACE INTO roam_making_switches (workspace_id, thing_id, shown) VALUES (?1, ?2, ?3);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, thing_id)?
+        st.bind_i64(3, val)?
+        let _ = st.step()?
+    }
+    if res is .Err(e) { fail .Storage { msg: "$e" } }
+}
+
+pub fn get_making_switch(
+    db: marrow.cyto_sqlite.Db,
+    workspace_id: str,
+    thing_id: str
+) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Option<bool>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT shown FROM roam_making_switches WHERE workspace_id = ?1 AND thing_id = ?2;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, thing_id)?
+        if st.step()? == .Row {
+            .Some(st.col_i64(0) != 0)
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+/// Checks whether a fixed/seeded thing may be removed or moved (always refused with `fixedStays`).
+pub fn check_fixed_thing_stays(is_fixed: bool) -> () fails { ThingsError } {
+    if is_fixed {
+        fail .Forbidden { reason: "fixedStays" }
+    }
+}
+
+/// Checks whether a thing with `applies_only_below` may be placed/moved into a target workspace.
+pub fn check_applies_only_below(applies_only_below: bool, target_is_leaf: bool) -> () fails { ThingsError } {
+    if applies_only_below && target_is_leaf {
+        fail .InvalidInput { msg: "appliesOnlyBelow" }
+    }
+}
+
+/// Checks whether a workspace-managed group may be named on a thing living at `thing_home_id`.
+/// Confinement checks `thing_home_id` (where the thing lives), NEVER the workspace the row is set from!
+pub fn check_group_confined_to_subtree(
+    group_owner_ws: str,
+    thing_home_ancestor_path: [str]
+) -> () fails { ThingsError } {
+    if !str_slice_contains(thing_home_ancestor_path, group_owner_ws) {
+        fail .InvalidInput { msg: "groupOutsideSubtree" }
+    }
+}
+
+/// Resolves the effective override thing id at `path` (root first, target last),
+/// honoring persisted `roam_making_switches` and quiet places.
+/// Hiding the nearest override thing at Q suppresses fallback to Pi's override at Q and below,
+/// unless Pi's thing is explicitly re-shown at Q.
+pub fn resolve_effective_override(
+    db: marrow.cyto_sqlite.Db,
+    path: [str],
+    things: [(str, str)], // (workspace_id, thing_id) in root-first order
+    quiet_places: [str]
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let active: Option<str> = .None
+    let suppressed = false
+    for pi in 0..path.len() {
+        let ws = path[pi]
+        let is_quiet = str_slice_contains(quiet_places, ws)
+        if is_quiet {
+            active = .None
+            // Re-enable any ancestor thing explicitly shown here.
+            for ti in 0..things.len() {
+                if things[ti].0 != ws {
+                    if get_making_switch(db, ws, things[ti].1) is .Some(true) {
+                        active = .Some(things[ti].1.clone())
+                        suppressed = false
+                    }
+                }
+            }
+        }
+        // Check explicit hide/show switches at this workspace for inherited active thing.
+        if active is .Some(cur_id) {
+            if get_making_switch(db, ws, cur_id) is .Some(false) {
+                active = .None
+                suppressed = true
+            }
+        }
+        // If suppressed, check if another ancestor thing is explicitly shown at this workspace.
+        if suppressed {
+            for ti in 0..things.len() {
+                if things[ti].0 != ws {
+                    if get_making_switch(db, ws, things[ti].1) is .Some(true) {
+                        active = .Some(things[ti].1.clone())
+                        suppressed = false
+                    }
+                }
+            }
+        }
+        // Any thing living at `ws` overrides what came from above.
+        for ti in 0..things.len() {
+            if things[ti].0 == ws {
+                active = .Some(things[ti].1.clone())
+                suppressed = false
+            }
+        }
+    }
+    active
+}
+
+/// Lists additive things along `path` (root first, nearest last), honoring per-thing hide switches and quiet places.
+pub fn resolve_additive_things(
+    db: marrow.cyto_sqlite.Db,
+    path: [str],
+    things: [(str, str)], // (workspace_id, thing_id) in root-first, creation order
+    quiet_places: [str]
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let target = if path.len() > 0u64 { path[path.len() - 1u64].clone() } else { "" }
+    let target_quiet = str_slice_contains(quiet_places, target)
+    let out: Vec<str> = []
+    for pi in 0..path.len() {
+        let ws = path[pi]
+        let is_own = ws == target
+        for ti in 0..things.len() {
+            if things[ti].0 != ws { continue }
+            let tid = things[ti].1
+            if !is_own && target_quiet {
+                if get_making_switch(db, target, tid) is .Some(true) {
+                    out.push(tid.clone())
+                }
+                continue
+            }
+            let hidden = false
+            for qi in 0..path.len() {
+                if get_making_switch(db, path[qi], tid) is .Some(false) {
+                    hidden = true
+                    break
+                }
+            }
+            if !hidden {
+                out.push(tid.clone())
+            }
+        }
+    }
+    out
+}

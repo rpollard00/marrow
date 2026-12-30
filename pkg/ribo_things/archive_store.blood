@@ -745,6 +745,17 @@ pub fn arch_restore_workspace(
                 upd.bind_text(2, at_id)?
                 upd.bind_text(3, pk)?
                 let _ = upd.step()?
+                // If an outside agent role row became live again, make its session Private in this commit (#10489).
+                if blocker == 0 && pk.starts_with("agent/") {
+                    let sess_id = pk[6..pk.len()].clone()
+                    let is_outside = !arch_is_in_subtree(db, wid, sess_id)
+                    if is_outside {
+                        let priv_upd = db.prepare("UPDATE roam_arch_workspaces SET is_private = 1 WHERE workspace_id = ?1;")?
+                        defer priv_upd.finalize()
+                        priv_upd.bind_text(1, sess_id)?
+                        let _ = priv_upd.step()?
+                    }
+                }
             }
         }
 
@@ -1361,4 +1372,226 @@ pub fn arch_get_archived_place(
         fail .Forbidden { reason: "archived place denied" }
     }
     (pid, wname)
+}
+
+// ---------------------------------------------------------------------------
+// Process-local restore gate (`restores.ts`, `Things.beginRestore`)
+// ---------------------------------------------------------------------------
+
+pub const RESTORE_IN_PROGRESS_MSG: str = "a restore is in progress"
+
+@derive(Eq, Show)
+pub enum SeedAttemptState {
+    Idle
+    Running
+    RefusedByRestore
+    UndoInFlightAfterRefusal
+    FailedBefore
+    FailedWhileRunning
+    Seeded
+}
+
+@derive(Eq, Show)
+pub struct RestoreSeedEntry {
+    pub kind_name: str
+    pub state: SeedAttemptState = .Idle
+    pub attempts: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct RestoreStuckProblem {
+    pub key: str
+    pub details: str
+}
+
+/// Process-local restore gate: forgotten across crash/reopen (never persisted on disk).
+pub struct RestoreGate {
+    pub active_token: Option<str> = .None
+    pub active_kind: Option<str> = .None
+    pub next_seq: u64 = 1u64
+    pub stuck: Option<RestoreStuckProblem> = .None
+    pub seeds: Vec<RestoreSeedEntry> = []
+    pub making_runs: u64 = 0u64
+}
+
+pub fn RestoreGate.new() -> RestoreGate {
+    RestoreGate {
+        active_token: .None,
+        active_kind: .None,
+        next_seq: 1u64,
+        stuck: .None,
+        seeds: [],
+        making_runs: 0u64,
+    }
+}
+
+pub fn RestoreGate.is_active(g: RestoreGate) -> bool {
+    g.active_token.is_some()
+}
+
+pub fn is_restore_refusal(err: ThingsError) -> bool {
+    let msg = "$err"
+    msg.contains(RESTORE_IN_PROGRESS_MSG)
+}
+
+/// Begins a restore on the store line. Fails if another restore is active, or leaves no gate up if cancelled.
+pub fn RestoreGate.begin(
+    mut g: RestoreGate,
+    kind_name: str,
+    cancelled_waiting: bool,
+    cancelled_on_answer: bool
+) -> str fails { ThingsError } {
+    if cancelled_waiting {
+        fail .Forbidden { reason: "cancelled while waiting for restore" }
+    }
+    if g.active_token.is_some() {
+        fail .ConcurrencyConflict { entity: "restore", id: RESTORE_IN_PROGRESS_MSG }
+    }
+    let tok = "restore_${g.next_seq}"
+    g.next_seq = g.next_seq + 1u64
+    if cancelled_on_answer {
+        fail .Forbidden { reason: "cancelled as beginRestore answered" }
+    }
+    g.active_token = .Some(tok.clone())
+    g.active_kind = .Some(kind_name.clone())
+    g.stuck = .None
+    tok
+}
+
+/// Ends the restore ONLY if `token` matches the currently active restore (a late end never ends the next one).
+/// Returns the kinds whose seeds should be retried now.
+pub fn RestoreGate.end(mut g: RestoreGate, token: str) -> Vec<str> {
+    let .Some(cur) = g.active_token else { return [] }
+    if cur != token {
+        return []
+    }
+    g.active_token = .None
+    g.active_kind = .None
+    g.stuck = .None
+    let retry: Vec<str> = []
+    for i in 0..g.seeds.len() {
+        if g.seeds[i].state == .RefusedByRestore || g.seeds[i].state == .UndoInFlightAfterRefusal {
+            g.seeds[i].state = .Seeded
+            g.seeds[i].attempts = g.seeds[i].attempts + 1u64
+            retry.push(g.seeds[i].kind_name.clone())
+        }
+    }
+    retry
+}
+
+/// Refuses any store write while a restore is active.
+pub fn RestoreGate.refuse_write(g: RestoreGate) -> () fails { ThingsError } {
+    if g.active_token.is_some() {
+        fail .Forbidden { reason: RESTORE_IN_PROGRESS_MSG }
+    }
+}
+
+/// Refuses a method/replacement call of any kind other than the active restoring kind.
+pub fn RestoreGate.refuse_call(g: RestoreGate, kind_name: str) -> () fails { ThingsError } {
+    if g.active_kind is .Some(rk) {
+        if rk != kind_name {
+            fail .Forbidden { reason: RESTORE_IN_PROGRESS_MSG }
+        }
+    }
+}
+
+/// Runs a make guarded by the restore gate: refuses BEFORE `making_runs` increments.
+pub fn RestoreGate.guarded_make(mut g: RestoreGate) -> () fails { ThingsError } {
+    g.refuse_write()?
+    g.making_runs = g.making_runs + 1u64
+}
+
+/// Records why a restore is stuck; rejects wrong/stale tokens.
+pub fn RestoreGate.mark_stuck(
+    mut g: RestoreGate,
+    token: str,
+    key: str,
+    details: str
+) -> () fails { ThingsError } {
+    let .Some(cur) = g.active_token else {
+        fail .InvalidInput { msg: "no active restore" }
+    }
+    if cur != token {
+        fail .InvalidInput { msg: "restore token mismatch" }
+    }
+    g.stuck = .Some(RestoreStuckProblem { key: key.clone(), details: details.clone() })
+}
+
+/// Tracks a seed entry for post-restore retry discipline.
+pub fn RestoreGate.track_seed(mut g: RestoreGate, kind_name: str, move state: SeedAttemptState, attempts: u64) -> () {
+    for i in 0..g.seeds.len() {
+        if g.seeds[i].kind_name == kind_name {
+            g.seeds[i].state = state
+            g.seeds[i].attempts = attempts
+            return
+        }
+    }
+    g.seeds.push(RestoreSeedEntry { kind_name: kind_name.clone(), state, attempts })
+}
+
+pub fn RestoreGate.seed_state(g: RestoreGate, kind_name: str) -> Option<(SeedAttemptState, u64)> {
+    for i in 0..g.seeds.len() {
+        if g.seeds[i].kind_name == kind_name {
+            return .Some((g.seeds[i].state.clone(), g.seeds[i].attempts))
+        }
+    }
+    .None
+}
+
+/// Minimal plugin-record binding table honoring restore refusals while keeping reads open.
+pub struct ThingRecordTable {
+    pub rows: Vec<(str, str, str, bool)> = []
+}
+
+pub fn ThingRecordTable.new() -> ThingRecordTable {
+    ThingRecordTable { rows: [] }
+}
+
+pub fn ThingRecordTable.reserve(mut t: ThingRecordTable, gate: RestoreGate, owner: str, thing: str, token: str) -> () fails { ThingsError } {
+    gate.refuse_write()?
+    t.rows.push((owner.clone(), thing.clone(), token.clone(), false))
+}
+
+pub fn ThingRecordTable.commit(mut t: ThingRecordTable, gate: RestoreGate, owner: str, thing: str, token: str) -> () fails { ThingsError } {
+    gate.refuse_write()?
+    for i in 0..t.rows.len() {
+        if t.rows[i].0 == owner && t.rows[i].1 == thing && t.rows[i].2 == token {
+            t.rows[i].3 = true
+            return
+        }
+    }
+}
+
+pub fn ThingRecordTable.cancel_pending(mut t: ThingRecordTable, gate: RestoreGate, owner: str, thing: str, token: str) -> () fails { ThingsError } {
+    gate.refuse_write()?
+    let next: Vec<(str, str, str, bool)> = []
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if !(r.0 == owner && r.1 == thing && r.2 == token && !r.3) {
+            next.push((r.0.clone(), r.1.clone(), r.2.clone(), r.3))
+        }
+    }
+    t.rows = move next
+}
+
+pub fn ThingRecordTable.remove(mut t: ThingRecordTable, gate: RestoreGate, owner: str, thing: str, token: str) -> () fails { ThingsError } {
+    gate.refuse_write()?
+    let next: Vec<(str, str, str, bool)> = []
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if !(r.0 == owner && r.1 == thing && r.2 == token) {
+            next.push((r.0.clone(), r.1.clone(), r.2.clone(), r.3))
+        }
+    }
+    t.rows = move next
+}
+
+pub fn ThingRecordTable.is_bound(t: ThingRecordTable, owner: str, thing: str, token: str) -> bool {
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if r.0 == owner && r.1 == thing && r.2 == token && r.3 {
+            return true
+        }
+    }
+    false
 }

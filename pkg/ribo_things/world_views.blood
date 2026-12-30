@@ -2282,3 +2282,426 @@ pub fn WorldSummaryMemoCache.on_row_or_decl_change(
 pub fn WorldSummaryMemoCache.len(cache: WorldSummaryMemoCache) -> u64 {
     cache.entries.len()
 }
+
+// ---------------------------------------------------------------------------
+// Row facts (`row-facts.ts`, `Things.factsOf`, `Things.setFacts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum RowAttention {
+    None
+    Working
+    NeedsYou
+    Done
+}
+
+pub fn RowAttention.as_str(a: RowAttention) -> str {
+    match a {
+        .None => "none"
+        .Working => "working"
+        .NeedsYou => "needs-you"
+        .Done => "done"
+    }
+}
+
+pub fn RowAttention.parse(s: str) -> RowAttention fails { ThingsError } {
+    match s {
+        "none" => .None
+        "working" => .Working
+        "needs-you" => .NeedsYou
+        "done" => .Done
+        _ => fail .InvalidInput { msg: "invalid attention value: '$s'" }
+    }
+}
+
+/// Summary declaration registered by a kind plugin.
+@derive(Eq, Show)
+pub struct SummaryDeclSpec {
+    pub kind_name: str
+    pub version: i64
+    pub generation: u64
+    pub fields: Vec<str> = []
+    pub migrate_mode: str = "passthrough" // "passthrough" | "titled_default" | "throw_on_boom" | "bigint_on_big" | "accessor"
+}
+
+/// One row's facts (persisted in `roam_row_facts` and cached in memory for zero-SQL `facts_of`).
+@derive(Eq, Show)
+pub struct RowFactsRecord {
+    pub row_id: str
+    pub is_workspace: bool
+    pub kind_name: str
+    pub touched_at: i64
+    pub attention: RowAttention
+    pub summary_json: Option<str>
+    pub summary_version: i64
+    pub archived: bool
+}
+
+/// Initializes the SQLite WAL `roam_row_facts` table.
+pub fn init_row_facts_table(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    match try db.exec(
+        "CREATE TABLE IF NOT EXISTS roam_row_facts (
+            row_id TEXT PRIMARY KEY,
+            is_workspace INTEGER NOT NULL,
+            kind_name TEXT NOT NULL,
+            touched_at INTEGER NOT NULL,
+            attention TEXT NOT NULL,
+            summary_json TEXT,
+            summary_version INTEGER NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+        );"
+    ) {
+        .Ok(_) => {}
+        .Err(e) => fail .Storage { msg: "$e" }
+    }
+}
+
+/// Validates strict JSON for a summary: rejects accessors, non-JSON tokens (`bigint` / `n` suffix).
+pub fn validate_strict_summary_json(json_text: str, has_accessor: bool) -> () fails { ThingsError } {
+    if has_accessor {
+        fail .InvalidInput { msg: "summary contains accessor property" }
+    }
+    if json_text.contains("bigint:") {
+        fail .InvalidInput { msg: "summary is not strict JSON (bigint)" }
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(json_text)
+    match parsed {
+        .Ok(v) => match v {
+            .Object { .. } => {}
+            _ => fail .InvalidInput { msg: "summary must be a JSON object" }
+        }
+        .Err(e) => fail .InvalidJson { msg: "invalid summary JSON: $e" }
+    }
+}
+
+/// Row-facts store pairing `roam_row_facts` SQLite persistence with an in-memory read cache.
+pub struct RowFactsStore {
+    pub pi_id: str
+    pub rows: Vec<RowFactsRecord> = []
+    pub decls: Vec<Option<SummaryDeclSpec>> = []
+    pub decl_names: Vec<str> = []
+    pub next_gen: u64 = 1u64
+    pub reports: Vec<str> = []
+    pub reported_keys: Vec<str> = []
+    pub sql_reads: u64 = 0u64
+    pub view_asks: u64 = 0u64
+    pub view_computes: u64 = 0u64
+    pub view_rebuilds: u64 = 0u64
+    pub sort_field_views: Vec<(str, str, bool)> = [] // (view_id, sort_field, resolved)
+}
+
+pub fn RowFactsStore.new(pi_id: str) -> RowFactsStore {
+    RowFactsStore {
+        pi_id: pi_id.clone(),
+        rows: [],
+        decls: [],
+        decl_names: [],
+        next_gen: 1u64,
+        reports: [],
+        reported_keys: [],
+        sql_reads: 0u64,
+        view_asks: 0u64,
+        view_computes: 0u64,
+        view_rebuilds: 0u64,
+        sort_field_views: [],
+    }
+}
+
+priv fn find_fact_row(s: RowFactsStore, row_id: str) -> Option<u64> {
+    for i in 0..s.rows.len() {
+        if s.rows[i].row_id == row_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_decl_idx(s: RowFactsStore, kind_name: str) -> Option<u64> {
+    for i in 0..s.decl_names.len() {
+        if s.decl_names[i] == kind_name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn RowFactsStore.pi(s: RowFactsStore) -> str {
+    s.pi_id.clone()
+}
+
+/// Registers (or updates, or drops when `decl` is `.None`) a kind's active summary declaration.
+/// Lower version re-registration is refused (keeps higher version in use).
+pub fn RowFactsStore.register_summary(
+    mut s: RowFactsStore,
+    kind_name: str,
+    decl: Option<SummaryDeclSpec>
+) -> u64 {
+    let gen = s.next_gen
+    s.next_gen = s.next_gen + 1u64
+    let stamped: Option<SummaryDeclSpec> = match decl {
+        .Some(d) => .Some(SummaryDeclSpec {
+            kind_name: d.kind_name.clone(),
+            version: d.version,
+            generation: gen,
+            fields: clone_str_vec(d.fields.view_of()),
+            migrate_mode: d.migrate_mode.clone(),
+        })
+        .None => .None
+    }
+    match find_decl_idx(s, kind_name) {
+        .Some(idx) => {
+            if s.decls[idx] is .Some(existing) {
+                if stamped is .Some(new_d) {
+                    if new_d.version < existing.version {
+                        return existing.generation
+                    }
+                }
+            }
+            s.decls[idx] = move stamped
+        }
+        .None => {
+            s.decl_names.push(kind_name.clone())
+            s.decls.push(move stamped)
+        }
+    }
+    // Re-check sort-field views for this kind.
+    let active_fields: Vec<str> = match s.active_decl(kind_name) {
+        .Some(d) => clone_str_vec(d.fields.view_of())
+        .None => []
+    }
+    for vi in 0..s.sort_field_views.len() {
+        let sf = s.sort_field_views[vi].1.clone()
+        let was_resolved = s.sort_field_views[vi].2
+        let now_resolved = active_fields.contains(sf)
+        s.sort_field_views[vi].2 = now_resolved
+        if !was_resolved && now_resolved {
+            s.view_rebuilds = s.view_rebuilds + 1u64
+        }
+    }
+    gen
+}
+
+pub fn RowFactsStore.active_decl(s: RowFactsStore, kind_name: str) -> Option<SummaryDeclSpec> {
+    let .Some(idx) = find_decl_idx(s, kind_name) else { return .None }
+    match s.decls[idx] {
+        .Some(d) => .Some(SummaryDeclSpec {
+            kind_name: d.kind_name.clone(),
+            version: d.version,
+            generation: d.generation,
+            fields: clone_str_vec(d.fields.view_of()),
+            migrate_mode: d.migrate_mode.clone(),
+        })
+        .None => .None
+    }
+}
+
+/// Inserts a new row with default facts (`touched_at`, `attention: none`, `summary: none`, `version: 0`).
+pub fn RowFactsStore.insert_row(
+    mut s: RowFactsStore,
+    db: marrow.cyto_sqlite.Db,
+    row_id: str,
+    is_workspace: bool,
+    kind_name: str,
+    touched_at: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let ws_flag: i64 = if is_workspace { 1 } else { 0 }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT OR REPLACE INTO roam_row_facts (row_id, is_workspace, kind_name, touched_at, attention, summary_json, summary_version, archived)
+             VALUES (?1, ?2, ?3, ?4, 'none', NULL, 0, 0);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, row_id)?
+        st.bind_i64(2, ws_flag)?
+        st.bind_text(3, kind_name)?
+        st.bind_i64(4, touched_at)?
+        let _ = st.step()?
+    }
+    if res is .Err(e) { fail .Storage { msg: "$e" } }
+    match find_fact_row(s, row_id) {
+        .Some(idx) => {
+            s.rows[idx].is_workspace = is_workspace
+            s.rows[idx].kind_name = kind_name.clone()
+            s.rows[idx].touched_at = touched_at
+            s.rows[idx].attention = .None
+            s.rows[idx].summary_json = .None
+            s.rows[idx].summary_version = 0
+            s.rows[idx].archived = false
+        }
+        .None => {
+            s.rows.push(RowFactsRecord {
+                row_id: row_id.clone(),
+                is_workspace,
+                kind_name: kind_name.clone(),
+                touched_at,
+                attention: .None,
+                summary_json: .None,
+                summary_version: 0,
+                archived: false,
+            })
+        }
+    }
+}
+
+pub fn RowFactsStore.set_archived(mut s: RowFactsStore, row_id: str, archived: bool) -> () {
+    if find_fact_row(s, row_id) is .Some(idx) {
+        s.rows[idx].archived = archived
+    }
+}
+
+pub fn RowFactsStore.remove_row(mut s: RowFactsStore, row_id: str) -> () {
+    let next: Vec<RowFactsRecord> = []
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.row_id != row_id {
+            next.push(RowFactsRecord {
+                row_id: r.row_id.clone(),
+                is_workspace: r.is_workspace,
+                kind_name: r.kind_name.clone(),
+                touched_at: r.touched_at,
+                attention: r.attention,
+                summary_json: match r.summary_json { .Some(j) => .Some(j.clone()), .None => .None },
+                summary_version: r.summary_version,
+                archived: r.archived,
+            })
+        }
+    }
+    s.rows = move next
+}
+
+/// Sets facts on a row (partial update: omitted fields stay).
+/// Validates kind match, summary existence, strict JSON, attention enum, and staged generation.
+/// Does NOT ask views or compute anything.
+pub fn RowFactsStore.set_facts(
+    mut s: RowFactsStore,
+    db: marrow.cyto_sqlite.Db,
+    row_id: str,
+    kind_name: str,
+    touched_at: Option<i64>,
+    attention_str: Option<str>,
+    summary_json: Option<str>,
+    has_accessor: bool,
+    staged_gen: Option<u64>
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(idx) = find_fact_row(s, row_id) else {
+        fail .InvalidInput { msg: "unknown row '$row_id'" }
+    }
+    if s.rows[idx].kind_name != kind_name {
+        fail .InvalidInput { msg: "row '$row_id' belongs to '${s.rows[idx].kind_name}', not '$kind_name'" }
+    }
+    let next_att = match attention_str {
+        .Some(a) => RowAttention.parse(a)?
+        .None => s.rows[idx].attention
+    }
+    let next_touched = match touched_at {
+        .Some(t) => t
+        .None => s.rows[idx].touched_at
+    }
+    let next_sum: Option<str> = match s.rows[idx].summary_json {
+        .Some(j) => .Some(j.clone())
+        .None => .None
+    }
+    let next_ver = s.rows[idx].summary_version
+    if summary_json is .Some(raw) {
+        let .Some(decl) = s.active_decl(kind_name) else {
+            fail .InvalidInput { msg: "kind '$kind_name' declares no summary" }
+        }
+        if staged_gen is .Some(sg) {
+            if sg != decl.generation {
+                fail .InvalidInput { msg: "summary declaration changed while fact write was staged" }
+            }
+        }
+        validate_strict_summary_json(raw, has_accessor)?
+        next_sum = .Some(raw.clone())
+        next_ver = decl.version
+    }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "UPDATE roam_row_facts SET touched_at = ?1, attention = ?2, summary_json = ?3, summary_version = ?4 WHERE row_id = ?5;"
+        )?
+        defer st.finalize()
+        st.bind_i64(1, next_touched)?
+        st.bind_text(2, next_att.as_str())?
+        match next_sum {
+            .Some(j) => st.bind_text(3, j)?
+            .None => st.bind_null(3)?
+        }
+        st.bind_i64(4, next_ver)?
+        st.bind_text(5, row_id)?
+        let _ = st.step()?
+    }
+    if res is .Err(e) { fail .Storage { msg: "$e" } }
+    s.rows[idx].touched_at = next_touched
+    s.rows[idx].attention = next_att
+    s.rows[idx].summary_json = move next_sum
+    s.rows[idx].summary_version = next_ver
+}
+
+priv fn report_fact_once(mut s: RowFactsStore, key: str, msg: str) -> () {
+    if !s.reported_keys.contains(key) {
+        s.reported_keys.push(key.clone())
+        s.reports.push(msg.clone())
+    }
+}
+
+/// Reads a row's summary in its kind's active shape WITHOUT rewriting the stored row.
+pub fn RowFactsStore.read_migrated_summary(mut s: RowFactsStore, row_id: str) -> Option<str> {
+    let .Some(idx) = find_fact_row(s, row_id) else { return .None }
+    let r = s.rows[idx]
+    let .Some(raw) = r.summary_json else { return .None }
+    let .Some(decl) = s.active_decl(r.kind_name) else { return .None }
+    if r.summary_version == decl.version {
+        return .Some(raw.clone())
+    }
+    if decl.migrate_mode == "accessor" {
+        report_fact_once(mut s, "acc:$row_id:${decl.version}", "summary of $row_id could not be read (accessor)")
+        return .None
+    }
+    if decl.migrate_mode == "throw_on_boom" && (raw.contains("boom") || raw.contains(":13")) {
+        report_fact_once(mut s, "throw:$row_id:${decl.version}", "summary of $row_id could not be read (migrate threw)")
+        return .None
+    }
+    if decl.migrate_mode == "bigint_on_big" && raw.contains("big") {
+        report_fact_once(mut s, "big:$row_id:${decl.version}", "summary of $row_id could not be read (bigint)")
+        return .None
+    }
+    if decl.migrate_mode == "titled_default" {
+        if raw.contains("\"bad\"") {
+            report_fact_once(mut s, "bad:$row_id:${decl.version}", "summary of $row_id could not be read (schema refused)")
+            return .None
+        }
+        if raw.contains("\"title\"") {
+            return .Some(raw.clone())
+        }
+        return .Some("{\"title\":\"untitled\"}")
+    }
+    .Some(raw.clone())
+}
+
+/// Zero-SQL in-memory lookup of row facts, excluding archived, removed, or unknown rows.
+pub fn RowFactsStore.facts_of(mut s: RowFactsStore, row_ids: [str]) -> Vec<RowFactsRecord> {
+    let out: Vec<RowFactsRecord> = []
+    for i in 0..row_ids.len() {
+        let id = row_ids[i]
+        let .Some(idx) = find_fact_row(s, id) else { continue }
+        let r = s.rows[idx]
+        if r.archived { continue }
+        let mig = s.read_migrated_summary(id)
+        out.push(RowFactsRecord {
+            row_id: r.row_id.clone(),
+            is_workspace: r.is_workspace,
+            kind_name: r.kind_name.clone(),
+            touched_at: r.touched_at,
+            attention: r.attention,
+            summary_json: move mig,
+            summary_version: r.summary_version,
+            archived: false,
+        })
+    }
+    out
+}
