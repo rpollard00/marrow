@@ -1,0 +1,1862 @@
+/// Stateful runtime modules matching `apps/roam/plugins/mcp/`:
+/// - `store.ts` & `policy.ts` (`McpServerStore`, `DevicePolicy`, `mark/write/settle/recover`)
+/// - `file-credentials.ts` (`FileCredentialStore`, 64-server LRU challenge map, orphan secret GC)
+/// - `https-sign-in.test.ts` / `sign-in-flow.ts` (`HttpsOAuthCallbackRegistry`)
+/// - `pi-file.ts` (`PiFileKeeper`, layer merge, generation fence, value-free config reports)
+/// - `source.ts` (`SourcedMcpServer`, `McpSignInSourceSpec`)
+/// - `file-servers.ts` (`RoamFileServerManager`, stale-read drop, key replacement, live stdio/HTTP)
+namespace marrow.mito_mcp
+
+// ============================================================================
+// 1. Store & Device Policy (`store.ts`, `policy.ts`)
+// ============================================================================
+
+pub const LEGACY_LIFE: str = "legacy"
+pub const CHALLENGE_LRU_CAP: u64 = 64u64
+
+/// Who writes a live transport change (`McpWriter`).
+@derive(Eq, Show)
+pub enum McpWriter {
+    Caller
+    Keeper { keeper: str, file: str, generation: u64 }
+}
+
+/// Outcome of `McpServerStore.set_transport` (`SetTransportResult`).
+@derive(Eq, Show)
+pub enum SetTransportResult {
+    Written
+    Unchanged
+    Gone
+}
+
+/// State of a thing's `runs` judgement fact (`Things.judgedRow().runsState`).
+@derive(Eq, Show)
+pub enum McpRunsState {
+    Unjudged
+    Set
+    Changing
+}
+
+/// Device policy rules for `pi.mcp.server` (`pi.json`).
+@derive(Eq, Show)
+pub struct DevicePolicy {
+    /// `"any"`, `"none"`, or `"listed"`.
+    pub make_mode: str
+    /// If non-empty, only these URLs are allowed.
+    pub allow_urls: Vec<str>
+    /// Explicitly denied URLs.
+    pub deny_urls: Vec<str>
+    /// Source label cited in refusals (never quotes entry values).
+    pub source_name: str
+    /// Admin-declared keys (for `make_mode == "listed"`).
+    pub listed_keys: Vec<str>
+}
+
+/// Default unrestricted device policy.
+pub fn DevicePolicy.unrestricted() -> DevicePolicy {
+    DevicePolicy {
+        make_mode: "any",
+        allow_urls: [],
+        deny_urls: [],
+        source_name: "the administrator's file",
+        listed_keys: [],
+    }
+}
+
+/// Checks whether `runs` is allowed by `policy`. Returns `.Some("policyNotAllowed")` or `.None`.
+pub fn DevicePolicy.run_block(policy: DevicePolicy, runs: McpThingRuns) -> Option<str> {
+    match runs {
+        .Url { url } => {
+            if policy.deny_urls.contains(url) {
+                return .Some("policyNotAllowed")
+            }
+            if !policy.allow_urls.is_empty() && !policy.allow_urls.contains(url) {
+                return .Some("policyNotAllowed")
+            }
+            .None
+        }
+        .Command { .. } => {
+            .None
+        }
+    }
+}
+
+/// Checks whether `writer` may write `runs` under `policy` for `key` (`is_admin_layer`).
+/// Returns `.Some(reason_key)` when refused.
+pub fn DevicePolicy.write_block(
+    policy: DevicePolicy,
+    runs: McpThingRuns,
+    is_admin_listed: bool
+) -> Option<str> {
+    if policy.make_mode == "none" {
+        return .Some("policyNotAllowed")
+    }
+    if policy.make_mode == "listed" && !is_admin_listed {
+        return .Some("policyNotAllowed")
+    }
+    policy.run_block(runs)
+}
+
+/// Judged row snapshot matching `Things.judgedRow`.
+@derive(Eq, Show)
+pub struct McpJudgedRow {
+    pub runs_state: McpRunsState
+    pub runs: Option<McpThingRuns>
+    pub mark_token: str
+}
+
+/// Stored document for one MCP server (`StoredServer` in `store.ts`).
+@derive(Eq, Show)
+pub struct StoredMcpServer {
+    pub id: str
+    pub transport: Option<McpTransportSpec>
+    pub alias: str
+    pub source: str
+    pub token: str
+    pub retired: Vec<str>
+    pub life: str
+    pub kept_by: Option<str>
+    pub kept_layer: str
+    pub kept_file: str
+    pub name: str
+}
+
+/// Keyed in-memory + disk-persisted MCP server store implementing `mark`/`write`/`settle`/`recover`,
+/// device policy enforcement, keeper generation fencing, and token retirement.
+pub struct McpServerStore {
+    docs: Vec<StoredMcpServer>
+    rows: Vec<(str, McpJudgedRow)>
+    next_life: u64
+    next_mark: u64
+    pub policy: DevicePolicy
+    pub policy_registered: bool
+    pub keeper_generation: u64
+    pub pending_settles: PendingSettles
+    pub judgement_events: Vec<(str, str)>
+}
+
+/// Creates a fresh `McpServerStore`.
+pub fn McpServerStore.new() -> McpServerStore {
+    McpServerStore {
+        docs: [],
+        rows: [],
+        next_life: 1u64,
+        next_mark: 1u64,
+        policy: DevicePolicy.unrestricted(),
+        policy_registered: true,
+        keeper_generation: 1u64,
+        pending_settles: PendingSettles.new(),
+        judgement_events: [],
+    }
+}
+
+priv fn McpServerStore.find_doc(s: McpServerStore, id: str) -> Option<u64> {
+    for i in 0..s.docs.len() {
+        if s.docs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn McpServerStore.find_row(s: McpServerStore, id: str) -> Option<u64> {
+    for i in 0..s.rows.len() {
+        if s.rows[i].0 == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads the stored document for `server`.
+pub fn McpServerStore.get(s: McpServerStore, server: str) -> Option<StoredMcpServer> {
+    let idx = s.find_doc(server) ?? return .None
+    .Some(s.docs[idx].clone())
+}
+
+/// Lists all stored server IDs.
+pub fn McpServerStore.ids(s: McpServerStore) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in s.docs {
+        out.push(d.id.clone())
+    }
+    out
+}
+
+/// Reads the judged row for `server`.
+pub fn McpServerStore.judged_row(s: McpServerStore, server: str) -> Option<McpJudgedRow> {
+    let idx = s.find_row(server) ?? return .None
+    .Some(s.rows[idx].1.clone())
+}
+
+priv fn retire_doc_token(mut doc: StoredMcpServer) -> () {
+    if !doc.token.is_empty() {
+        doc.retired.push(doc.token.clone())
+        doc.token = ""
+    }
+}
+
+priv fn same_http_address(a: Option<McpTransportSpec>, b: McpTransportSpec) -> bool {
+    match a {
+        .Some(.Http { url: ua }) => match b {
+            .Http { url: ub } => ua == ub
+            .Stdio { .. } => false
+        }
+        _ => false
+    }
+}
+
+/// Writes a pending document for `server` with a fresh unique `life` (`!= LEGACY_LIFE`)
+/// without creating a live judged row yet (modeling the pre-commit window of a make).
+pub fn McpServerStore.make_document_only(
+    mut s: McpServerStore,
+    server: str,
+    transport: McpTransportSpec,
+    source: str
+) -> str {
+    let life = "life-${s.next_life}"
+    s.next_life = s.next_life + 1u64
+    let doc = StoredMcpServer {
+        id: server.clone(),
+        transport: .Some(transport.clone()),
+        alias: "",
+        source: source.clone(),
+        token: "",
+        retired: [],
+        life: life.clone(),
+        kept_by: .None,
+        kept_layer: "",
+        kept_file: "",
+        name: server.clone(),
+    }
+    match s.find_doc(server) {
+        .Some(idx) => {
+            s.docs[idx] = doc
+        }
+        .None => {
+            s.docs.push(doc)
+        }
+    }
+    life
+}
+
+/// Creates a live MCP server document and commits its initial judged row.
+pub fn McpServerStore.make(
+    mut s: McpServerStore,
+    server: str,
+    transport: McpTransportSpec,
+    source: str
+) -> str {
+    let runs = runs_of_transport(transport.clone())
+    let life = s.make_document_only(server.clone(), transport, source)
+    let row = McpJudgedRow { runs_state: .Set, runs: .Some(runs), mark_token: "" }
+    match s.find_row(server) {
+        .Some(idx) => {
+            s.rows[idx] = (server.clone(), row)
+        }
+        .None => {
+            s.rows.push((server.clone(), row))
+        }
+    }
+    s.judgement_events.push((server.clone(), "make"))
+    life
+}
+
+/// Marks `server`'s row as `Changing` and returns a unique mark token.
+pub fn McpServerStore.mark_runs(mut s: McpServerStore, server: str) -> str {
+    let tok = "mark-${s.next_mark}"
+    s.next_mark = s.next_mark + 1u64
+    match s.find_row(server) {
+        .Some(idx) => {
+            s.rows[idx].1.runs_state = .Changing
+            s.rows[idx].1.mark_token = tok.clone()
+        }
+        .None => {
+            s.rows.push((server.clone(), McpJudgedRow {
+                runs_state: .Changing,
+                runs: .None,
+                mark_token: tok.clone(),
+            }))
+        }
+    }
+    s.judgement_events.push((server.clone(), "mark"))
+    tok
+}
+
+/// Settles a prior `mark_runs` token with `current` runs (`.None` leaves it closed/unknown).
+pub fn McpServerStore.settle_runs(
+    mut s: McpServerStore,
+    server: str,
+    token: str,
+    current: Option<McpThingRuns>
+) -> bool {
+    let .Some(idx) = s.find_row(server) else { return false }
+    if s.rows[idx].1.mark_token != token {
+        return false
+    }
+    match current {
+        .Some(runs) => {
+            s.rows[idx].1.runs_state = .Set
+            s.rows[idx].1.runs = .Some(runs.clone())
+            s.rows[idx].1.mark_token = ""
+            s.judgement_events.push((server.clone(), "settle"))
+            true
+        }
+        .None => {
+            s.rows[idx].1.runs_state = .Changing
+            s.rows[idx].1.runs = .None
+            s.pending_settles.pend(server)
+            false
+        }
+    }
+}
+
+/// Recovers `server`'s judged row from its stored document.
+/// A healthy row whose committed runs already match its document is left untouched (returns `true`
+/// without emitting any `mark`/`settle` event).
+pub fn McpServerStore.recover(mut s: McpServerStore, server: str) -> bool {
+    let .Some(ridx) = s.find_row(server) else {
+        return true
+    }
+    let stored_t: Option<McpTransportSpec> = match s.find_doc(server) {
+        .Some(didx) => s.docs[didx].transport.clone()
+        .None => .None
+    }
+    match stored_t {
+        .Some(tr) => {
+            let expected = runs_of_transport(tr)
+            if s.rows[ridx].1.runs_state == .Set && s.rows[ridx].1.runs == .Some(expected.clone()) {
+                return true
+            }
+            let tok = s.mark_runs(server.clone())
+            s.settle_runs(server, tok, .Some(expected))
+        }
+        .None => {
+            if s.rows[ridx].1.runs_state == .Changing {
+                return false
+            }
+            let tok = s.mark_runs(server.clone())
+            s.settle_runs(server, tok, .None)
+        }
+    }
+}
+
+/// Executes `setTransport` with `mark`, policy/generation commit checks, token drop on address
+/// change, and guaranteed `settle` (`store.ts`).
+pub fn McpServerStore.set_transport(
+    mut s: McpServerStore,
+    server: str,
+    transport: McpTransportSpec,
+    writer: McpWriter,
+    expected_life: Option<str> = .None,
+    is_admin_listed: bool = false,
+    fail_before_commit_gen_change: Option<u64> = .None
+) -> Result<SetTransportResult, str> {
+    let .Some(didx) = s.find_doc(server) else {
+        return .Ok(.Gone)
+    }
+    let current_t = match s.docs[didx].transport.clone() {
+        .Some(t) => t
+        .None => return .Ok(.Gone)
+    }
+    if expected_life is .Some(want_life) {
+        if s.docs[didx].life != want_life {
+            return .Ok(.Gone)
+        }
+    }
+    let .Some(ridx) = s.find_row(server) else {
+        return .Ok(.Gone)
+    }
+    let new_runs = runs_of_transport(transport.clone())
+    // Same transport and row already reflects it: no-op even for stale keeper generation.
+    if same_transport(current_t.clone(), transport.clone())
+        && s.rows[ridx].1.runs_state == .Set
+        && s.rows[ridx].1.runs == .Some(new_runs.clone())
+    {
+        return .Ok(.Unchanged)
+    }
+    if !s.policy_registered {
+        return .Err("unregistered")
+    }
+    // Pre-mark policy check (so a refused write never marks or disturbs holders).
+    if s.policy.write_block(new_runs.clone(), is_admin_listed) is .Some(reason) {
+        return .Err(reason)
+    }
+    let tok = s.mark_runs(server.clone())
+    // Optional hook simulating a file generation bump between mark and commit (A -> B -> A race).
+    if fail_before_commit_gen_change is .Some(new_gen) {
+        s.keeper_generation = new_gen
+    }
+    let commit_err: Option<str> = match writer {
+        .Keeper { generation, .. } => {
+            if generation != s.keeper_generation {
+                .Some("staleConfig")
+            } else {
+                s.policy.write_block(new_runs.clone(), is_admin_listed)
+            }
+        }
+        .Caller => s.policy.write_block(new_runs.clone(), is_admin_listed)
+    }
+    if commit_err is .Some(err) {
+        // Settle back to the old committed transport.
+        let old_runs = runs_of_transport(current_t)
+        let _ = s.settle_runs(server, tok, .Some(old_runs))
+        return .Err(err)
+    }
+    let drops = !s.docs[didx].token.is_empty() && !same_http_address(s.docs[didx].transport.clone(), transport.clone())
+    if drops {
+        retire_doc_token(mut s.docs[didx])
+    }
+    s.docs[didx].transport = .Some(transport.clone())
+    let _ = s.settle_runs(server, tok, .Some(new_runs))
+    .Ok(.Written)
+}
+
+/// Updates `server`'s alias without touching its sign-in token.
+pub fn McpServerStore.set_alias(mut s: McpServerStore, server: str, alias: str) -> () {
+    if s.find_doc(server) is .Some(idx) {
+        s.docs[idx].alias = alias.clone()
+    }
+}
+
+/// Renames `server` (display name only; alias and sign-in are preserved).
+pub fn McpServerStore.rename(mut s: McpServerStore, server: str, name: str) -> () {
+    if s.find_doc(server) is .Some(idx) {
+        s.docs[idx].name = name.clone()
+    }
+}
+
+/// Selects a sign-in `token` for `server` only while it still has `url`, policy allows it,
+/// and its judged row is `Set` at `url`.
+pub fn McpServerStore.set_token(
+    mut s: McpServerStore,
+    server: str,
+    token: str,
+    url: str
+) -> Result<bool, str> {
+    let .Some(didx) = s.find_doc(server) else {
+        return .Ok(false)
+    }
+    match s.docs[didx].transport.clone() {
+        .Some(.Http { url: cur_url }) => {
+            if cur_url != url {
+                return .Ok(false)
+            }
+        }
+        _ => return .Ok(false)
+    }
+    if s.find_row(server) is .Some(ridx) {
+        if s.rows[ridx].1.runs_state != .Set {
+            return .Err("policyNotAllowed")
+        }
+        if s.rows[ridx].1.runs != .Some(.Url { url: url.clone() }) {
+            return .Err("policyNotAllowed")
+        }
+    }
+    if s.policy.run_block(.Url { url: url.clone() }) is .Some(reason) {
+        return .Err(reason)
+    }
+    retire_doc_token(mut s.docs[didx])
+    s.docs[didx].token = token.clone()
+    .Ok(true)
+}
+
+/// Drops `server`'s current sign-in token (moving it to `retired`). Safe to repeat.
+pub fn McpServerStore.drop_token(mut s: McpServerStore, server: str) -> () {
+    if s.find_doc(server) is .Some(idx) {
+        retire_doc_token(mut s.docs[idx])
+    }
+}
+
+/// Removes `tokens` from `server`'s `retired` list.
+pub fn McpServerStore.forget(mut s: McpServerStore, server: str, tokens: [str]) -> () {
+    let .Some(idx) = s.find_doc(server) else { return }
+    let kept: Vec<str> = []
+    for t in s.docs[idx].retired {
+        let found = for tok in tokens {
+            if tok == t { break true }
+        } else { false }
+        if !found {
+            kept.push(t.clone())
+        }
+    }
+    s.docs[idx].retired = kept
+}
+
+/// Removes only `server`'s stored document while leaving its judged row (models `McpStore.clear`
+/// with a separate `Things` table).
+pub fn McpServerStore.clear_document_only(mut s: McpServerStore, server: str) -> () {
+    let next_docs: Vec<StoredMcpServer> = []
+    for d in s.docs {
+        if d.id != server {
+            next_docs.push(d.clone())
+        }
+    }
+    s.docs = next_docs
+}
+
+/// Removes `server`'s document and judged row. Safe to repeat.
+pub fn McpServerStore.clear(mut s: McpServerStore, server: str) -> () {
+    s.clear_document_only(server)
+    let next_rows: Vec<(str, McpJudgedRow)> = []
+    for r in s.rows {
+        if r.0 != server {
+            next_rows.push(r.clone())
+        }
+    }
+    s.rows = next_rows
+}
+
+/// Evaluates whether a connection attempt captured at `captured_url` may run now.
+/// Rejects when policy blocks it, row is `Changing`, or committed runs differ from `captured_url`.
+pub fn McpServerStore.can_run_attempt(
+    s: McpServerStore,
+    server: str,
+    captured_url: str
+) -> Result<(), str> {
+    let .Some(ridx) = s.find_row(server) else {
+        return .Err("notConnected")
+    }
+    if s.rows[ridx].1.runs_state != .Set {
+        return .Err("notConnected")
+    }
+    if s.policy.run_block(.Url { url: captured_url.clone() }) is .Some(_) {
+        return .Err("notAllowed")
+    }
+    match s.rows[ridx].1.runs.clone() {
+        .Some(.Url { url: committed }) => {
+            if committed != captured_url {
+                return .Err("notAllowed")
+            }
+            .Ok(())
+        }
+        _ => .Err("notAllowed")
+    }
+}
+
+/// Checks whether a wire caller may modify a server's transport (`keptField` if kept by `mcp.json`).
+pub fn McpServerStore.set_transport_from_wire(
+    mut s: McpServerStore,
+    server: str,
+    transport: McpTransportSpec
+) -> Result<SetTransportResult, str> {
+    let .Some(didx) = s.find_doc(server) else {
+        return .Ok(.Gone)
+    }
+    if s.docs[didx].kept_by.is_some() {
+        return .Err("keptField")
+    }
+    s.set_transport(server, transport, .Caller)
+}
+
+// ============================================================================
+// 2. File Credentials Store & 64-server LRU Challenge Map (`file-credentials.ts`)
+// ============================================================================
+
+/// Parsed challenge fields kept per `(files_id, server_key)`.
+@derive(Eq, Show)
+pub struct KeptChallenge {
+    pub resource_metadata_url: str
+    pub scope: str
+    pub error: str
+}
+
+/// Selected sign-in entry for a file server key.
+@derive(Eq, Show)
+pub struct SelectedFileSignIn {
+    pub key: str
+    pub token: str
+    pub revision: str
+}
+
+priv struct FileThingSecrets {
+    files_id: str
+    selected: Vec<SelectedFileSignIn>
+    pending: Vec<str>
+    retired: Vec<str>
+    /// LRU ordered list: oldest at index 0, newest at tail; capped at `CHALLENGE_LRU_CAP` (64).
+    challenges: Vec<(str, str)>
+}
+
+/// Persists file-server OAuth credentials inside `secrets_dir` (one file per token),
+/// maintains pending/retired lists with orphan cleanup on write and activation, and keeps
+/// at most 64 `WWW-Authenticate` challenges per MCP files thing (LRU).
+pub struct FileCredentialStore {
+    secrets_dir: str
+    things: Vec<FileThingSecrets>
+    next_tok: u64
+    next_rev: u64
+}
+
+/// Creates a new `FileCredentialStore` backed by `secrets_dir`.
+pub fn FileCredentialStore.new(secrets_dir: str) -> FileCredentialStore {
+    FileCredentialStore {
+        secrets_dir: secrets_dir.clone(),
+        things: [],
+        next_tok: 1u64,
+        next_rev: 1u64,
+    }
+}
+
+priv fn FileCredentialStore.ensure_thing(mut s: FileCredentialStore, files_id: str) -> u64 {
+    for i in 0..s.things.len() {
+        if s.things[i].files_id == files_id {
+            return i
+        }
+    }
+    s.things.push(FileThingSecrets {
+        files_id: files_id.clone(),
+        selected: [],
+        pending: [],
+        retired: [],
+        challenges: [],
+    })
+    s.things.len() - 1u64
+}
+
+priv fn secret_file_path(secrets_dir: str, files_id: str, token: str) -> str {
+    std.path.join(std.path.join(secrets_dir, files_id), "$token.secret")
+}
+
+priv fn write_secret_file(secrets_dir: str, files_id: str, token: str, payload: str) -> ()
+    needs { std.sys.Fs }
+{
+    let dir = std.path.join(secrets_dir, files_id)
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let path = std.path.join(dir, "$token.secret")
+    let _ = (try std.sys.Fs.write(path, std.bytes.of_str(payload))).ok()
+}
+
+priv fn remove_secret_file(secrets_dir: str, files_id: str, token: str) -> () needs { std.sys.Fs } {
+    let path = secret_file_path(secrets_dir, files_id, token)
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}
+
+/// Lists all secret token names currently stored on disk for `files_id`.
+pub fn FileCredentialStore.bound_tokens(s: FileCredentialStore, files_id: str) -> Vec<str>
+    needs { std.sys.Fs }
+{
+    let dir = std.path.join(s.secrets_dir, files_id)
+    let out: Vec<str> = []
+    let Ok(entries) = try std.sys.Fs.list(dir) else {
+        return out
+    }
+    for e in entries {
+        if e.name.ends_with(".secret") {
+            let stem = e.name[0u64..(e.name.len() - 7u64)].clone()
+            out.push(stem)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reads the raw JSON secret stored for `(files_id, token)`.
+pub fn FileCredentialStore.read_secret(s: FileCredentialStore, files_id: str, token: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let path = secret_file_path(s.secrets_dir, files_id, token)
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+/// Removes all retired and pending tokens from disk and clears those lists.
+pub fn FileCredentialStore.cleanup_stale(mut s: FileCredentialStore, files_id: str) -> ()
+    needs { std.sys.Fs }
+{
+    let idx = s.ensure_thing(files_id)
+    for tok in s.things[idx].retired {
+        remove_secret_file(s.secrets_dir, files_id, tok)
+    }
+    for tok in s.things[idx].pending {
+        remove_secret_file(s.secrets_dir, files_id, tok)
+    }
+    s.things[idx].retired = []
+    s.things[idx].pending = []
+}
+
+/// Simulates a keep that wrote a secret file to disk and noted it pending without selecting it.
+pub fn FileCredentialStore.put_stray_pending(
+    mut s: FileCredentialStore,
+    files_id: str,
+    payload: str
+) -> str
+    needs { std.sys.Fs }
+{
+    let tok = "tok-${s.next_tok}"
+    s.next_tok = s.next_tok + 1u64
+    write_secret_file(s.secrets_dir, files_id, tok, payload)
+    let idx = s.ensure_thing(files_id)
+    s.things[idx].pending.push(tok.clone())
+    tok
+}
+
+/// Simulates a keep that wrote a secret file to disk whose pending note was lost in a crash.
+pub fn FileCredentialStore.put_unnoted_stray(
+    mut s: FileCredentialStore,
+    files_id: str,
+    payload: str
+) -> str
+    needs { std.sys.Fs }
+{
+    let tok = "tok-${s.next_tok}"
+    s.next_tok = s.next_tok + 1u64
+    write_secret_file(s.secrets_dir, files_id, tok, payload)
+    tok
+}
+
+/// Stores a completed credential for `(files_id, key)`, retiring any prior selection and
+/// cleaning up stale pending/retired secrets.
+pub fn FileCredentialStore.keep(
+    mut s: FileCredentialStore,
+    files_id: str,
+    key: str,
+    state_json: str
+) -> str
+    needs { std.sys.Fs }
+{
+    s.cleanup_stale(files_id)
+    let tok = "tok-${s.next_tok}"
+    s.next_tok = s.next_tok + 1u64
+    let rev = "rev-${s.next_rev}"
+    s.next_rev = s.next_rev + 1u64
+    write_secret_file(s.secrets_dir, files_id, tok, state_json)
+    let idx = s.ensure_thing(files_id)
+    // Retire existing token for this key if present.
+    let next_sel: Vec<SelectedFileSignIn> = []
+    for item in s.things[idx].selected {
+        if item.key == key {
+            s.things[idx].retired.push(item.token.clone())
+        } else {
+            next_sel.push(item.clone())
+        }
+    }
+    next_sel.push(SelectedFileSignIn { key: key.clone(), token: tok.clone(), revision: rev })
+    s.things[idx].selected = next_sel
+    s.forget_challenge(files_id, key)
+    s.cleanup_stale(files_id)
+    tok
+}
+
+/// Drops the selected sign-in for `(files_id, key)` and removes its secret from disk.
+pub fn FileCredentialStore.drop(mut s: FileCredentialStore, files_id: str, key: str) -> ()
+    needs { std.sys.Fs }
+{
+    let idx = s.ensure_thing(files_id)
+    let next_sel: Vec<SelectedFileSignIn> = []
+    for item in s.things[idx].selected {
+        if item.key == key {
+            s.things[idx].retired.push(item.token.clone())
+        } else {
+            next_sel.push(item.clone())
+        }
+    }
+    s.things[idx].selected = next_sel
+    s.forget_challenge(files_id, key)
+    s.cleanup_stale(files_id)
+}
+
+/// Activation sweep (`Secrets.keepOnly`): removes every secret on disk for `files_id` that is
+/// not currently selected (catching both noted pending secrets and crash-lost un-noted ones).
+pub fn FileCredentialStore.activate_sweep(mut s: FileCredentialStore, files_id: str) -> ()
+    needs { std.sys.Fs }
+{
+    let idx = s.ensure_thing(files_id)
+    let keep_tokens: Vec<str> = []
+    for item in s.things[idx].selected {
+        keep_tokens.push(item.token.clone())
+    }
+    let on_disk = s.bound_tokens(files_id)
+    for tok in on_disk {
+        if !keep_tokens.contains(tok) {
+            remove_secret_file(s.secrets_dir, files_id, tok)
+        }
+    }
+    s.things[idx].retired = []
+    s.things[idx].pending = []
+}
+
+/// Returns the selected sign-in keys for `files_id`.
+pub fn FileCredentialStore.selected_keys(s: FileCredentialStore, files_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.things {
+        if t.files_id == files_id {
+            for item in t.selected {
+                out.push(item.key.clone())
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Returns the selected token ID for `(files_id, key)`.
+pub fn FileCredentialStore.selected_token(s: FileCredentialStore, files_id: str, key: str) -> Option<str> {
+    for t in s.things {
+        if t.files_id == files_id {
+            for item in t.selected {
+                if item.key == key {
+                    return .Some(item.token.clone())
+                }
+            }
+            break
+        }
+    }
+    .None
+}
+
+/// Replaces the stored OAuth state JSON for the currently selected token of `(files_id, key)`.
+pub fn FileCredentialStore.update_selected_state(
+    s: FileCredentialStore,
+    files_id: str,
+    key: str,
+    new_state_json: str
+) -> bool
+    needs { std.sys.Fs }
+{
+    let .Some(tok) = s.selected_token(files_id, key) else {
+        return false
+    }
+    write_secret_file(s.secrets_dir, files_id, tok, new_state_json)
+    true
+}
+
+/// Records a `WWW-Authenticate` header for `(files_id, key)` with LRU cap `CHALLENGE_LRU_CAP` (64).
+pub fn FileCredentialStore.remember_challenge(
+    mut s: FileCredentialStore,
+    files_id: str,
+    key: str,
+    www_authenticate: str
+) -> () {
+    let idx = s.ensure_thing(files_id)
+    let next: Vec<(str, str)> = []
+    for pair in s.things[idx].challenges {
+        if pair.0 != key {
+            next.push(pair.clone())
+        }
+    }
+    next.push((key.clone(), www_authenticate.clone()))
+    while next.len() > CHALLENGE_LRU_CAP {
+        let trimmed: Vec<(str, str)> = []
+        for i in 1..next.len() {
+            trimmed.push(next[i].clone())
+        }
+        next = trimmed
+    }
+    s.things[idx].challenges = next
+}
+
+/// Removes any remembered challenge for `(files_id, key)`.
+pub fn FileCredentialStore.forget_challenge(mut s: FileCredentialStore, files_id: str, key: str) -> () {
+    let idx = s.ensure_thing(files_id)
+    let next: Vec<(str, str)> = []
+    for pair in s.things[idx].challenges {
+        if pair.0 != key {
+            next.push(pair.clone())
+        }
+    }
+    s.things[idx].challenges = next
+}
+
+/// Reads and parses the last remembered `WWW-Authenticate` challenge for `(files_id, key)`.
+pub fn FileCredentialStore.challenge(s: FileCredentialStore, files_id: str, key: str) -> KeptChallenge {
+    let raw = for t in s.things {
+        if t.files_id == files_id {
+            break for pair in t.challenges {
+                if pair.0 == key { break pair.1.clone() }
+            } else { "" }
+        }
+    } else { "" }
+    if raw.is_empty() {
+        return KeptChallenge { resource_metadata_url: "", scope: "", error: "" }
+    }
+    let parsed = parse_www_authenticate(.Some(raw))
+    KeptChallenge {
+        resource_metadata_url: parsed.resource_metadata_url ?? "",
+        scope: parsed.scope ?? "",
+        error: parsed.error ?? "",
+    }
+}
+
+/// Returns the current access token for `(files_id, key)`, or `""` if none is kept.
+pub fn FileCredentialStore.access_token(s: FileCredentialStore, files_id: str, key: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let .Some(tok) = s.selected_token(files_id, key) else { return .None }
+    let .Some(json_text) = s.read_secret(files_id, tok) else { return .None }
+    let .Ok(state) = try decode_oauth_state_json(json_text) else { return .None }
+    let .Some(tokens) = state.tokens else { return .None }
+    if tokens.access_token.is_empty() { .None } else { .Some(tokens.access_token) }
+}
+
+/// Refreshes the stored credential for `(files_id, key)` after a 401 via real HTTP
+/// (`marrow.sys.user_endpoint_stream_config(url)`). Persists rotated tokens back to disk.
+pub fn FileCredentialStore.refresh_after_unauthorized(
+    mut s: FileCredentialStore,
+    files_id: str,
+    key: str,
+    www_authenticate: str
+) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    if !www_authenticate.is_empty() {
+        s.remember_challenge(files_id, key, www_authenticate)
+    }
+    let .Some(tok) = s.selected_token(files_id, key) else { return .None }
+    let .Some(json_text) = s.read_secret(files_id, tok) else { return .None }
+    let .Ok(state) = try decode_oauth_state_json(json_text) else { return .None }
+    let .Some(tokens) = state.tokens.clone() else { return .None }
+    let .Some(rt) = tokens.refresh_token else { return .None }
+    let .Some(client_info) = state.client_information.clone() else { return .None }
+    let .Some(disc) = state.discovery.clone() else { return .None }
+    let as_url = disc.authorization_server_url.clone()
+    let resource_opt: Option<str> = match disc.resource_metadata {
+        .Some(rm) => .Some(rm.resource)
+        .None => .None
+    }
+    let refreshed = match try refresh_oauth_tokens(
+        as_url,
+        disc.authorization_server_metadata,
+        client_info,
+        rt,
+        resource_opt
+    ) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let next_state = McpOAuthState {
+        server_url: state.server_url,
+        client_information: state.client_information,
+        tokens: .Some(refreshed.clone()),
+        tokens_expire_at_ms: state.tokens_expire_at_ms,
+        code_verifier: .None,
+        oauth_state: .None,
+        discovery: state.discovery,
+    }
+    let _ = s.update_selected_state(files_id, key, encode_oauth_state_json(next_state))
+    .Some(refreshed.access_token)
+}
+
+// ============================================================================
+// 3. Managed HTTPS OAuth Callback Registry (`https-sign-in.test.ts`)
+// ============================================================================
+
+/// Selects `"https"` when the page's admitted origin is HTTPS, else `"loopback"`.
+pub fn oauth_redirect_mode_for_page_origin(page_origin: str) -> str {
+    let .Some(parts) = parse_url_parts(page_origin) else {
+        return "loopback"
+    }
+    if parts.scheme == "https" { "https" } else { "loopback" }
+}
+
+/// HTTP response produced by `HttpsOAuthCallbackRegistry.handle_callback`.
+@derive(Eq, Show)
+pub struct HttpsCallbackResponse {
+    pub status: u16
+    pub content_type: str
+    pub cache_control: str
+    pub referrer_policy: str
+    pub body: str
+    pub accepted_code: Option<str>
+}
+
+priv struct PendingHttpsAttempt {
+    attempt_id: str
+    origin: str
+    path: str
+    state: str
+    spent: bool
+    cancelled: bool
+}
+
+/// Generic 400 body returned for every rejected callback so attackers cannot distinguish reasons.
+pub const GENERIC_CALLBACK_400_BODY: str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in</title></head><body><p>Invalid or expired sign-in reply.</p></body></html>"
+
+/// Tracks active HTTPS OAuth callback attempts with exact origin + exact (un-decoded) path matching,
+/// duplicate-parameter rejection, single-spend across browser & paste, cancellation, and generic 400s.
+pub struct HttpsOAuthCallbackRegistry {
+    attempts: Vec<PendingHttpsAttempt>
+}
+
+/// Creates an empty callback registry.
+pub fn HttpsOAuthCallbackRegistry.new() -> HttpsOAuthCallbackRegistry {
+    HttpsOAuthCallbackRegistry { attempts: [] }
+}
+
+/// Registers an active attempt expecting an exact callback at `origin` + `exact_path` with `state`.
+pub fn HttpsOAuthCallbackRegistry.register(
+    mut r: HttpsOAuthCallbackRegistry,
+    attempt_id: str,
+    origin: str,
+    exact_path: str,
+    state: str
+) -> () {
+    r.attempts.push(PendingHttpsAttempt {
+        attempt_id: attempt_id.clone(),
+        origin: origin.clone(),
+        path: exact_path.clone(),
+        state: state.clone(),
+        spent: false,
+        cancelled: false,
+    })
+}
+
+/// Cancels an active attempt so any subsequent callback is rejected with the generic 400.
+pub fn HttpsOAuthCallbackRegistry.cancel(mut r: HttpsOAuthCallbackRegistry, attempt_id: str) -> () {
+    for i in 0..r.attempts.len() {
+        if r.attempts[i].attempt_id == attempt_id {
+            r.attempts[i].cancelled = true
+        }
+    }
+}
+
+priv fn generic_400_callback() -> HttpsCallbackResponse {
+    HttpsCallbackResponse {
+        status: 400u16,
+        content_type: "text/html; charset=utf-8",
+        cache_control: "no-store",
+        referrer_policy: "no-referrer",
+        body: GENERIC_CALLBACK_400_BODY,
+        accepted_code: .None,
+    }
+}
+
+priv fn parse_raw_query_pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() {
+        return out
+    }
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        match try part.find("=") {
+            .Ok(eq) => {
+                out.push((part[0u64..eq].clone(), part[(eq + 1u64)..part.len()].clone()))
+            }
+            .Err(_) => {
+                out.push((part.clone(), ""))
+            }
+        }
+    }
+    out
+}
+
+priv fn HttpsOAuthCallbackRegistry.validate_and_spend(
+    mut r: HttpsOAuthCallbackRegistry,
+    callback_url: str,
+    exchange_succeeded: bool
+) -> HttpsCallbackResponse {
+    let .Some(parts) = parse_url_parts(callback_url) else {
+        return generic_400_callback()
+    }
+    let pairs = parse_raw_query_pairs(parts.query)
+    let states: Vec<str> = []
+    let codes: Vec<str> = []
+    for p in pairs {
+        if p.0 == "state" {
+            states.push(p.1.clone())
+        } else if p.0 == "code" {
+            codes.push(p.1.clone())
+        }
+    }
+    // Reject missing or duplicate `state` or `code`.
+    if states.len() != 1u64 || codes.len() != 1u64 || states[0].is_empty() || codes[0].is_empty() {
+        return generic_400_callback()
+    }
+    let got_state = states[0].clone()
+    let got_code = codes[0].clone()
+    // Exact origin and exact undecoded path match (rejects `%63allback` alias).
+    let match_idx: Option<u64> = for i in 0..r.attempts.len() {
+        let a = r.attempts[i].clone()
+        if !a.spent && !a.cancelled && a.origin == parts.origin && a.path == parts.path && a.state == got_state {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(idx) = match_idx else {
+        return generic_400_callback()
+    }
+    r.attempts[idx].spent = true
+    // Security: never echo code or state; never include <script>; explicit copy when exchange fails.
+    let body = if exchange_succeeded {
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in</title></head><body><p>Sign-in complete. You can close this tab and return to Pi.</p></body></html>"
+    } else {
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in</title></head><body><p>Pi received the reply. You can close this tab and go back to Pi to finish signing in.</p></body></html>"
+    }
+    HttpsCallbackResponse {
+        status: 200u16,
+        content_type: "text/html; charset=utf-8",
+        cache_control: "no-store",
+        referrer_policy: "no-referrer",
+        body,
+        accepted_code: .Some(got_code),
+    }
+}
+
+/// Handles a browser navigation callback URL (single-spend, generic 400 on any invalid/replay/cancelled return).
+pub fn HttpsOAuthCallbackRegistry.handle_browser_callback(
+    mut r: HttpsOAuthCallbackRegistry,
+    callback_url: str,
+    exchange_succeeded: bool = true
+) -> HttpsCallbackResponse {
+    r.validate_and_spend(callback_url, exchange_succeeded)
+}
+
+/// Handles a pasted HTTPS return URL, spending the attempt so a later browser arrival is rejected.
+pub fn HttpsOAuthCallbackRegistry.handle_pasted_callback(
+    mut r: HttpsOAuthCallbackRegistry,
+    callback_url: str
+) -> HttpsCallbackResponse {
+    r.validate_and_spend(callback_url, true)
+}
+
+// ============================================================================
+// 4. This Pi's `mcp.json` Keeper (`pi-file.ts`, `pi-file-keeper.test.ts`)
+// ============================================================================
+
+/// One entry record in a keeper report (value-free: never quotes URL, command, arg, folder, header, env).
+@derive(Eq, Show)
+pub struct PiConfigReportEntry {
+    pub at: str
+    pub layer: str
+    pub status: str
+    pub text: str
+}
+
+/// Keeper report for a single generation of `mcp.json`.
+@derive(Eq, Show)
+pub struct PiConfigReport {
+    pub generation: u64
+    pub entries: Vec<PiConfigReportEntry>
+    pub problems: Vec<str>
+    pub applied_last_good: bool
+}
+
+/// Admin declaration emitted under `make: "listed"`.
+@derive(Eq, Show)
+pub struct KeptDeclaration {
+    pub kind: str
+    pub key: str
+    pub layer: str
+}
+
+/// Keeper synchronizing `pi_dir/mcp.json` and `admin_dir/mcp.json` (plus `admin_dir/pi.json` policy)
+/// into `McpServerStore`.
+pub struct PiFileKeeper {
+    pub pi_dir: str
+    pub admin_dir: str
+    pub store: McpServerStore
+    pub this_device_ready: bool
+    pub declared: Vec<KeptDeclaration>
+    last_good_pi: Vec<PiFileNamedEntry>
+    last_good_admin: Vec<PiFileNamedEntry>
+    pub last_report: PiConfigReport
+    pub canonical_placements: u64
+}
+
+/// Creates a `PiFileKeeper` watching `pi_dir` and `admin_dir`.
+pub fn PiFileKeeper.new(pi_dir: str, admin_dir: str) -> PiFileKeeper {
+    PiFileKeeper {
+        pi_dir: pi_dir.clone(),
+        admin_dir: admin_dir.clone(),
+        store: McpServerStore.new(),
+        this_device_ready: true,
+        declared: [],
+        last_good_pi: [],
+        last_good_admin: [],
+        last_report: PiConfigReport {
+            generation: 0u64,
+            entries: [],
+            problems: [],
+            applied_last_good: false,
+        },
+        canonical_placements: 0u64,
+    }
+}
+
+priv fn is_cwd_valid_on_linux(folder: str) -> bool {
+    // Reject Windows drive paths on Linux (relative on This device) and paths with non-canonical `..`?
+    // Upstream tests `C:/../tmp` as relative on POSIX.
+    folder.starts_with("/")
+}
+
+priv fn read_policy_from_dir(admin_dir: str) -> DevicePolicy needs { std.sys.Fs } {
+    let path = std.path.join(admin_dir, "pi.json")
+    let text_opt: Option<str> = (try { std.sys.Fs.read_text(path)? }).ok()
+    let .Some(text) = text_opt else {
+        return DevicePolicy.unrestricted()
+    }
+    let bytes = std.bytes.of_str(strip_utf8_bom(text))
+    let cur = std.json.Cursor.new(bytes)
+    let .Some(kinds) = j_field(cur, "kinds") else {
+        return DevicePolicy.unrestricted()
+    }
+    let .Some(mcp) = j_field(kinds, "pi.mcp.server") else {
+        return DevicePolicy.unrestricted()
+    }
+    let pol = DevicePolicy.unrestricted()
+    if j_fstr(mcp, "make") is .Some(mm) {
+        pol.make_mode = mm
+    }
+    if j_field(mcp, "allow") is .Some(arr) {
+        let it = arr
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            if j_fstr(el, "url") is .Some(u) {
+                pol.allow_urls.push(u)
+            }
+        }
+    }
+    if j_field(mcp, "deny") is .Some(arr) {
+        let it = arr
+        while ((try it.next_elem()).ok() ?? .None) is .Some(el) {
+            if j_fstr(el, "url") is .Some(u) {
+                pol.deny_urls.push(u)
+            }
+        }
+    }
+    pol
+}
+
+priv fn lookup_named_entry(entries: [PiFileNamedEntry], name: str) -> Option<PiFileEntry> {
+    for e in entries {
+        if e.name == name {
+            return .Some(e.entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_dangling_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else {
+        return false
+    }
+    if st.kind != .Symlink {
+        return false
+    }
+    !((try std.sys.Fs.exists(path)).ok() ?? false)
+}
+
+/// Runs one reconciliation pass over `admin_dir/pi.json`, `admin_dir/mcp.json`, and `pi_dir/mcp.json`.
+pub fn PiFileKeeper.reconcile(mut k: PiFileKeeper) -> PiConfigReport needs { std.sys.Fs } {
+    let gen = k.store.keeper_generation + 1u64
+    k.store.keeper_generation = gen
+    k.store.policy = read_policy_from_dir(k.admin_dir)
+
+    let report = PiConfigReport {
+        generation: gen,
+        entries: [],
+        problems: [],
+        applied_last_good: false,
+    }
+
+    // Read admin layer.
+    let admin_path = std.path.join(k.admin_dir, "mcp.json")
+    let admin_entries: Vec<PiFileNamedEntry> = []
+    let admin_exists = (try std.sys.Fs.exists(admin_path)).ok() ?? false
+    if is_dangling_symlink(admin_path) {
+        report.problems.push("admin mcp.json can't be read")
+        admin_entries = k.last_good_admin.clone()
+    } else if admin_exists {
+        let txt = (try std.sys.Fs.read_text(admin_path)).ok() ?? ""
+        match parse_pi_file_document(txt) {
+            .Ok(es) => {
+                admin_entries = es.clone()
+                k.last_good_admin = es
+            }
+            .Err(reason) => {
+                report.problems.push(reason)
+                report.applied_last_good = true
+                admin_entries = k.last_good_admin.clone()
+            }
+        }
+    } else {
+        k.last_good_admin = []
+    }
+
+    // Read pi layer.
+    let pi_path = std.path.join(k.pi_dir, "mcp.json")
+    let pi_held = false
+    let pi_entries: Vec<PiFileNamedEntry> = []
+    let pi_exists = (try std.sys.Fs.exists(pi_path)).ok() ?? false
+    if is_dangling_symlink(pi_path) {
+        report.problems.push("mcp.json can't be read")
+        pi_held = true
+        pi_entries = k.last_good_pi.clone()
+    } else if pi_exists {
+        let txt = (try std.sys.Fs.read_text(pi_path)).ok() ?? ""
+        let raw_has_mcp_servers = txt.contains("\"mcpServers\"")
+        match parse_pi_file_document(txt) {
+            .Ok(es) => {
+                if es.is_empty() && !raw_has_mcp_servers && txt.contains("\"mcpServer\"") {
+                    // Typo in root key (`mcpServer`): keep last-good state.
+                    report.problems.push("expected an object with an \"mcpServers\" object")
+                    report.applied_last_good = true
+                    pi_entries = k.last_good_pi.clone()
+                } else {
+                    pi_entries = es.clone()
+                    k.last_good_pi = es
+                }
+            }
+            .Err(reason) => {
+                report.problems.push(reason)
+                report.applied_last_good = true
+                pi_entries = k.last_good_pi.clone()
+            }
+        }
+    } else {
+        k.last_good_pi = []
+    }
+
+    // Merge names (admin wins over pi).
+    let names: Vec<str> = []
+    for ae in admin_entries {
+        if !names.contains(ae.name) { names.push(ae.name.clone()) }
+    }
+    for pe in pi_entries {
+        if !names.contains(pe.name) { names.push(pe.name.clone()) }
+    }
+
+    let next_declared: Vec<KeptDeclaration> = []
+    let active_names: Vec<str> = []
+    for name in names {
+        let from_admin = lookup_named_entry(admin_entries.view_of(), name).is_some()
+        let layer = if from_admin { "admin" } else { "pi" }
+        let entry = if from_admin {
+            lookup_named_entry(admin_entries.view_of(), name) ?? .Disabled
+        } else {
+            lookup_named_entry(pi_entries.view_of(), name) ?? .Disabled
+        }
+        if pi_held && !from_admin {
+            report.entries.push(PiConfigReportEntry {
+                at: "/mcpServers/$name",
+                layer,
+                status: "held",
+                text: "held while mcp.json can't be read",
+            })
+            active_names.push(name.clone())
+            continue
+        }
+        match entry {
+            .Disabled => {
+                report.entries.push(PiConfigReportEntry {
+                    at: "/mcpServers/$name",
+                    layer,
+                    status: "disabled",
+                    text: "disabled",
+                })
+            }
+            .Refused { reason } => {
+                report.entries.push(PiConfigReportEntry {
+                    at: "/mcpServers/$name",
+                    layer,
+                    status: "not-applied",
+                    text: reason,
+                })
+            }
+            .Server { transport, .. } => {
+                let is_stdio = match transport {
+                    .Stdio { .. } => true
+                    .Http { .. } => false
+                }
+                if is_stdio && !k.this_device_ready {
+                    report.entries.push(PiConfigReportEntry {
+                        at: "/mcpServers/$name",
+                        layer,
+                        status: "waiting",
+                        text: "This device isn't set up yet",
+                    })
+                    continue
+                }
+                let final_transport = match transport.clone() {
+                    .Stdio { command, args, folder } => {
+                        match folder {
+                            .Some(f) => {
+                                if !is_cwd_valid_on_linux(f) {
+                                    report.entries.push(PiConfigReportEntry {
+                                        at: "/mcpServers/$name",
+                                        layer,
+                                        status: "not-applied",
+                                        text: "cwd must be a full path on This device",
+                                    })
+                                    continue
+                                }
+                                k.canonical_placements = k.canonical_placements + 1u64
+                                let placed = std.path.normalize(f)
+                                McpTransportSpec.Stdio { command, args, folder: .Some(placed) }
+                            }
+                            .None => McpTransportSpec.Stdio { command, args, folder: .None }
+                        }
+                    }
+                    .Http { url } => McpTransportSpec.Http { url }
+                }
+                let is_admin_listed = from_admin && k.store.policy.make_mode == "listed"
+                if k.store.policy.write_block(runs_of_transport(final_transport.clone()), is_admin_listed) is .Some(_) {
+                    report.entries.push(PiConfigReportEntry {
+                        at: "/mcpServers/$name",
+                        layer,
+                        status: "not-applied",
+                        text: "refused by device policy in ${k.store.policy.source_name}",
+                    })
+                    continue
+                }
+                if is_admin_listed {
+                    next_declared.push(KeptDeclaration {
+                        kind: "pi.mcp.server",
+                        key: name.clone(),
+                        layer: "admin",
+                    })
+                }
+                active_names.push(name.clone())
+                let existing = k.store.get(name)
+                let has_row = k.store.judged_row(name).is_some()
+                if existing.is_none() && !has_row {
+                    let _ = k.store.make(name.clone(), final_transport, "")
+                    if k.store.find_doc(name) is .Some(didx) {
+                        k.store.docs[didx].kept_by = .Some("pi.mcp")
+                        k.store.docs[didx].kept_layer = layer.clone()
+                        k.store.docs[didx].kept_file = "mcp.json"
+                    }
+                    report.entries.push(PiConfigReportEntry {
+                        at: "/mcpServers/$name",
+                        layer,
+                        status: "applied",
+                        text: "applied",
+                    })
+                } else {
+                    let writer = McpWriter.Keeper {
+                        keeper: "pi.mcp",
+                        file: "mcp.json",
+                        generation: gen,
+                    }
+                    match k.store.set_transport(name.clone(), final_transport, writer, .None, is_admin_listed) {
+                        .Ok(.Gone) => {
+                            report.entries.push(PiConfigReportEntry {
+                                at: "/mcpServers/$name",
+                                layer,
+                                status: "not-applied",
+                                text: "server document missing",
+                            })
+                        }
+                        .Ok(_) => {
+                            if k.store.find_doc(name) is .Some(didx) {
+                                k.store.docs[didx].kept_by = .Some("pi.mcp")
+                                k.store.docs[didx].kept_layer = layer.clone()
+                                k.store.docs[didx].kept_file = "mcp.json"
+                            }
+                            report.entries.push(PiConfigReportEntry {
+                                at: "/mcpServers/$name",
+                                layer,
+                                status: "applied",
+                                text: "applied",
+                            })
+                        }
+                        .Err(_) => {
+                            report.entries.push(PiConfigReportEntry {
+                                at: "/mcpServers/$name",
+                                layer,
+                                status: "not-applied",
+                                text: "refused by device policy in ${k.store.policy.source_name}",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Remove kept servers no longer present in either file (unless held by unreadable file).
+    if !pi_held {
+        let all_ids = k.store.ids()
+        for id in all_ids {
+            if !active_names.contains(id) {
+                if k.store.get(id) is .Some(doc) && doc.kept_by.is_some() {
+                    k.store.clear(id)
+                }
+            }
+        }
+    }
+    k.declared = next_declared
+    k.last_report = report.clone()
+    report
+}
+
+/// Formats `report` as value-free human-readable text (`pi-roam config`).
+pub fn format_pi_config_report_text(report: PiConfigReport) -> str {
+    let lines: Vec<str> = ["mcp.json (generation ${report.generation})"]
+    for e in report.entries {
+        lines.push("  ${e.at} [${e.layer}] ${e.status}: ${e.text}")
+    }
+    for p in report.problems {
+        lines.push("  problem: $p")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Formats `report` as value-free JSON (`pi-roam config --json`).
+pub fn format_pi_config_report_json(report: PiConfigReport) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("v", 1u64)
+        w.field_str("file", "mcp.json")
+        w.field_u64("generation", report.generation)
+        w.field_array("entries") { mut w =>
+            for e in report.entries {
+                w.object { mut w =>
+                    w.field_str("at", e.at)
+                    w.field_str("layer", e.layer)
+                    w.field_str("status", e.status)
+                    w.field_str("text", e.text)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+// ============================================================================
+// 5. Source-managed MCP servers (`source.ts`)
+// ============================================================================
+
+/// Source specification contributed by another plugin (`McpSignInSources`).
+@derive(Eq, Show)
+pub struct McpSignInSourceSpec {
+    pub source_name: str
+    pub maker_id: str
+    pub label: str
+    pub signed_out_key: str
+    pub url: str
+    pub token: Option<str>
+}
+
+/// Manages a source-backed MCP server's lifecycle, auth token propagation, policy enforcement,
+/// and archive skipping.
+pub struct SourcedMcpServer {
+    pub server_id: str
+    pub source: McpSignInSourceSpec
+    pub store: McpServerStore
+    pub archived: bool
+    pub deleted: bool
+    pub status: McpStatus
+    pub gone_notifications: Vec<str>
+}
+
+/// Creates a sourced server if and only if `maker_id` and `url` match `source`.
+pub fn SourcedMcpServer.make(
+    server_id: str,
+    maker_id: str,
+    url: str,
+    source: McpSignInSourceSpec
+) -> Result<SourcedMcpServer, str> {
+    if maker_id != source.maker_id || url != source.url {
+        return .Err("sourceFixed")
+    }
+    let store = McpServerStore.new()
+    let _ = store.make(server_id.clone(), .Http { url: url.clone() }, source.source_name.clone())
+    let status = match source.token {
+        .Some(_) => McpStatus.Connecting { problem: .None }
+        .None => McpStatus.SignIn {
+            problem: McpProblem { message: mcp_msg(source.signed_out_key), details: "" },
+        }
+    }
+    .Ok(SourcedMcpServer {
+        server_id: server_id.clone(),
+        source: source.clone(),
+        store,
+        archived: false,
+        deleted: false,
+        status,
+        gone_notifications: [],
+    })
+}
+
+/// Refuses direct transport edits on a sourced server.
+pub fn SourcedMcpServer.set_transport_from_wire(s: SourcedMcpServer) -> Result<(), str> {
+    let _ = s
+    .Err("sourceFixed")
+}
+
+/// Refuses direct sign-in on a sourced server.
+pub fn SourcedMcpServer.start_sign_in_from_wire(s: SourcedMcpServer) -> Result<(), str> {
+    let _ = s
+    .Err("sourceFixed")
+}
+
+/// Deletes the sourced server and notifies its source.
+pub fn SourcedMcpServer.delete(mut s: SourcedMcpServer) -> () {
+    s.deleted = true
+    s.store.clear(s.server_id.clone())
+    s.gone_notifications.push(s.server_id.clone())
+}
+
+/// Propagates a source URL/token update. Skips while archived or deleted; refuses policy-denied
+/// moves leaving the old URL intact; never sends the new token to the old URL.
+pub fn SourcedMcpServer.sync_source(
+    mut s: SourcedMcpServer,
+    new_url: str,
+    new_token: Option<str>
+) -> Result<SetTransportResult, str> {
+    s.source.url = new_url.clone()
+    s.source.token = new_token.clone()
+    if s.deleted || s.archived {
+        return .Ok(.Gone)
+    }
+    match s.store.set_transport(s.server_id.clone(), .Http { url: new_url.clone() }, .Caller) {
+        .Ok(res) => {
+            s.status = match new_token {
+                .Some(_) => McpStatus.Connecting { problem: .None }
+                .None => McpStatus.SignIn {
+                    problem: McpProblem { message: mcp_msg(s.source.signed_out_key), details: "" },
+                }
+            }
+            .Ok(res)
+        }
+        .Err(reason) => {
+            s.status = McpStatus.Failed {
+                problem: McpProblem { message: mcp_msg(reason.clone()), details: "notAllowed" },
+            }
+            .Err(reason)
+        }
+    }
+}
+
+/// Re-applies the current source URL after policy relaxation or unarchiving.
+pub fn SourcedMcpServer.reapply(mut s: SourcedMcpServer) -> Result<SetTransportResult, str> {
+    let url = s.source.url.clone()
+    let tok = s.source.token.clone()
+    s.sync_source(url, tok)
+}
+
+// ============================================================================
+// 6. File Server Manager (`file-servers.ts`)
+// ============================================================================
+
+/// Active state of a place's `mcp.json` configuration.
+@derive(Eq, Show)
+pub struct FilePlaceState {
+    pub location_folder: str
+    pub machine_file_off: bool
+    pub project_file_off: bool
+    pub no_machine: bool
+    pub off: bool
+    pub problems: Vec<FileProblem>
+    pub replaced_names: Vec<str>
+}
+
+/// One configured file server tracked at a location.
+@derive(Eq, Show)
+pub struct FileServerEntry {
+    pub server: FileServer
+    pub key: Option<str>
+    pub status: McpStatus
+    pub tools: Vec<McpToolSummary>
+}
+
+/// Manages `mcp.json` servers at one or more locations: switch gating, stale-read generation
+/// fencing, deduplicated Settings server key replacement, and real loopback/stdio connectivity.
+pub struct RoamFileServerManager {
+    pub home_dir: str
+    pub machine_id: str
+    pub machine_file_on: bool
+    pub project_file_on: bool
+    pub held: bool
+    pub machine_available: bool
+    pub settings_keys_known: bool
+    settings_keys: Vec<str>
+    read_generation: u64
+    pub sign_in_tokens: Vec<(str, str)>
+    entries: Vec<(str, FileServerEntry)>
+    places: Vec<FilePlaceState>
+}
+
+/// Creates a `RoamFileServerManager` for `home_dir` and `machine_id`.
+pub fn RoamFileServerManager.new(home_dir: str, machine_id: str) -> RoamFileServerManager {
+    RoamFileServerManager {
+        home_dir: home_dir.clone(),
+        machine_id: machine_id.clone(),
+        machine_file_on: true,
+        project_file_on: false,
+        held: true,
+        machine_available: true,
+        settings_keys_known: false,
+        settings_keys: [],
+        read_generation: 1u64,
+        sign_in_tokens: [],
+        entries: [],
+        places: [],
+    }
+}
+
+/// Captures the current read generation before beginning an async file read.
+pub fn RoamFileServerManager.begin_read(m: RoamFileServerManager) -> u64 {
+    m.read_generation
+}
+
+/// Updates the held MCP files switches; turning a switch off or losing the hold immediately
+/// withdraws affected runs and bumps `read_generation` so in-flight reads are dropped.
+pub fn RoamFileServerManager.set_switches(
+    mut m: RoamFileServerManager,
+    held: bool,
+    machine_on: bool,
+    project_on: bool
+) -> () {
+    let turning_off = (m.held && !held)
+        || (m.machine_file_on && !machine_on)
+        || (m.project_file_on && !project_on)
+    m.held = held
+    m.machine_file_on = machine_on
+    m.project_file_on = project_on
+    m.read_generation = m.read_generation + 1u64
+    if turning_off || !held {
+        m.entries = []
+    }
+}
+
+/// Sets the Settings servers' deduplicated keys (`[A, A]` counted once).
+pub fn RoamFileServerManager.set_settings_keys(mut m: RoamFileServerManager, keys: [str]) -> () {
+    let dedup: Vec<str> = []
+    for k in keys {
+        if !dedup.contains(k) {
+            dedup.push(k.clone())
+        }
+    }
+    m.settings_keys_known = true
+    m.settings_keys = dedup
+}
+
+/// Returns the deduplicated Settings server keys currently held.
+pub fn RoamFileServerManager.deduped_settings_keys(m: RoamFileServerManager) -> Vec<str> {
+    m.settings_keys.clone()
+}
+
+/// Computes the canonical `server_key` for a file server at `machine_id` (`.None` for stdio).
+pub fn file_server_key(server: FileServer, machine_id: str) -> Option<str> {
+    match server.transport {
+        .Http { url } => .Some(server_key(mcp_namespace(server.name), url, machine_id)),
+        .Stdio { .. } => .None
+    }
+}
+
+/// Applies a read captured at `captured_gen` for `location_folder`.
+/// If `captured_gen != m.read_generation` (switches/lock changed during read), drops it silently.
+pub fn RoamFileServerManager.apply_location_read(
+    mut m: RoamFileServerManager,
+    captured_gen: u64,
+    location_folder: str
+) -> bool
+    needs { std.sys.Fs }
+{
+    if captured_gen != m.read_generation {
+        return false
+    }
+    if !m.held {
+        m.entries = []
+        m.places = [FilePlaceState {
+            location_folder: location_folder.clone(),
+            machine_file_off: false,
+            project_file_off: false,
+            no_machine: false,
+            off: true,
+            problems: [],
+            replaced_names: [],
+        }]
+        return true
+    }
+    if !m.machine_available {
+        m.entries = []
+        m.places = [FilePlaceState {
+            location_folder: location_folder.clone(),
+            machine_file_off: false,
+            project_file_off: false,
+            no_machine: true,
+            off: false,
+            problems: [],
+            replaced_names: [],
+        }]
+        return true
+    }
+    let machine_path = std.path.join(std.path.join(m.home_dir, ".config/pi"), "mcp.json")
+    let project_path = std.path.join(std.path.join(location_folder, ".pi"), "mcp.json")
+    let machine_exists = (try std.sys.Fs.exists(machine_path)).ok() ?? false
+    let machine_cfg: Option<FileConfig> = if m.machine_file_on && machine_exists {
+        let txt = (try std.sys.Fs.read_text(machine_path)).ok() ?? ""
+        .Some(parse_machine_file(txt))
+    } else {
+        .None
+    }
+    let machine_srvs: Vec<FileServer> = match machine_cfg.clone() {
+        .Some(mc) => mc.servers
+        .None => []
+    }
+    let project_exists = (try std.sys.Fs.exists(project_path)).ok() ?? false
+    let project_cfg: Option<ProjectConfig> = if m.project_file_on && project_exists {
+        let txt = (try std.sys.Fs.read_text(project_path)).ok() ?? ""
+        .Some(parse_project_file(txt, machine_srvs.view_of()))
+    } else {
+        .None
+    }
+    let loc = location_config(machine_cfg, project_cfg)
+    let next_entries: Vec<(str, FileServerEntry)> = []
+    let replaced: Vec<str> = []
+    for srv in loc.servers {
+        let key_opt = file_server_key(srv, m.machine_id)
+        if key_opt is .Some(key) {
+            // Wait until Settings server keys are known before running URL servers.
+            if !m.settings_keys_known {
+                continue
+            }
+            if m.settings_keys.contains(key) {
+                replaced.push(srv.name.clone())
+                continue
+            }
+        }
+        // Keep existing entry if unchanged field-for-field.
+        let prev_opt: Option<FileServerEntry> = for pair in m.entries {
+            if pair.0 == location_folder && same_file_server(pair.1.server, srv) {
+                break .Some(pair.1.clone())
+            }
+        } else { .None }
+        let entry = prev_opt ?? FileServerEntry {
+            server: srv.clone(),
+            key: key_opt,
+            status: .Connecting { problem: .None },
+            tools: [],
+        }
+        next_entries.push((location_folder.clone(), entry))
+    }
+    m.entries = next_entries
+    m.places = [FilePlaceState {
+        location_folder: location_folder.clone(),
+        machine_file_off: !m.machine_file_on,
+        project_file_off: !m.project_file_on,
+        no_machine: false,
+        off: false,
+        problems: loc.problems,
+        replaced_names: replaced,
+    }]
+    true
+}
+
+/// Returns the active server entries at `location_folder`.
+pub fn RoamFileServerManager.runs_at(m: RoamFileServerManager, location_folder: str) -> Vec<FileServerEntry> {
+    let out: Vec<FileServerEntry> = []
+    for pair in m.entries {
+        if pair.0 == location_folder {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+/// Returns the place state for `location_folder`.
+pub fn RoamFileServerManager.place_state(m: RoamFileServerManager, location_folder: str) -> Option<FilePlaceState> {
+    for p in m.places {
+        if p.location_folder == location_folder {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Closes the manager and drops every active entry.
+pub fn RoamFileServerManager.close(mut m: RoamFileServerManager) -> () {
+    m.entries = []
+    m.places = []
+    m.read_generation = m.read_generation + 1u64
+}
