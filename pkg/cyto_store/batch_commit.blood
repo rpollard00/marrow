@@ -529,7 +529,7 @@ priv fn doc_address_json(a: DocAddress) -> str {
     ])
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub enum BatchWriteOp {
     Conversation { conv: marrow.cyto_core.ConversationRecord }
     Entry {
@@ -565,6 +565,18 @@ pub enum BatchWriteOp {
         history_latest: bool
     }
 }
+
+/// JSON payload recorded in `durable_outbox` for each committed batch when outbox
+/// emission is enabled, allowing deterministic replay into an empty replica store.
+@derive(Eq, Show, std.Json)
+pub struct OutboxCommitPayload {
+    pub seq: u64
+    pub owner: str
+    pub created_at_ms: i64
+    pub ops: Vec<BatchWriteOp>
+}
+
+pub const OUTBOX_BATCH_COMMIT_KIND: str = "batch_commit"
 
 @derive(Eq, Show)
 pub enum MultiBatchResult {
@@ -836,6 +848,50 @@ pub fn apply_batch_to_check_state(
     }
 }
 
+priv fn validate_batch_staging(writes: Vec<BatchWriteOp>) -> () fails { StoreError } {
+    for i in 0u64..writes.len() {
+        match writes[i].clone() {
+            .Entry { id, kind, .. } => {
+                match try marrow.cyto_core.validate_identity("entry.kind", kind, false) {
+                    .Ok(()) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging entry ${id.raw} kind invalid: $e" }
+                }
+            }
+            .DocumentCreate { doc, content_json, .. } => {
+                match try marrow.cyto_core.validate_identity("document.kind", doc.kind, false) {
+                    .Ok(()) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${doc.id.raw} kind invalid: $e" }
+                }
+                match try marrow.cyto_core.validate_identity("document.key", doc.key, true) {
+                    .Ok(()) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${doc.id.raw} key invalid: $e" }
+                }
+                match try parse_json_val(content_json) {
+                    .Ok(_) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${doc.id.raw} content is not valid JSON: $e" }
+                }
+            }
+            .DocumentCopy { doc, .. } => {
+                match try marrow.cyto_core.validate_identity("document.kind", doc.kind, false) {
+                    .Ok(()) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${doc.id.raw} kind invalid: $e" }
+                }
+                match try marrow.cyto_core.validate_identity("document.key", doc.key, true) {
+                    .Ok(()) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${doc.id.raw} key invalid: $e" }
+                }
+            }
+            .DocumentChange { id, content_json, .. } => {
+                match try parse_json_val(content_json) {
+                    .Ok(_) => ()
+                    .Err(e) => fail .InvalidRequest { msg: "staging document ${id.raw} content is not valid JSON: $e" }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
 priv struct PendingBatchWrites {
     record_ids: Map<u64, str>
     conversations: Vec<Vec<SqlCell>>
@@ -845,6 +901,7 @@ priv struct PendingBatchWrites {
     documents: Map<u64, marrow.cyto_core.DocumentRecord>
     cleared_docs: Vec<i64>
     revisions: Vec<Vec<SqlCell>>
+    outbox: Vec<Vec<SqlCell>>
 }
 
 priv fn pending_new() -> PendingBatchWrites {
@@ -857,6 +914,7 @@ priv fn pending_new() -> PendingBatchWrites {
         documents: Map.new()
         cleared_docs: []
         revisions: []
+        outbox: []
     }
 }
 
@@ -1077,6 +1135,15 @@ priv fn pending_flush(
             ["document_id", "seq", "kind", "version", "content"],
             pending.revisions,
             ""
+        )?
+    }
+    if !pending.outbox.is_empty() {
+        batch_insert_rows(
+            db, mut cache, mut trace,
+            s.durable_outbox,
+            ["id", "kind", "conversation_id", "payload", "created_at_ms", "delivered_at_ms"],
+            pending.outbox,
+            "ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, conversation_id = excluded.conversation_id, payload = excluded.payload, created_at_ms = excluded.created_at_ms, delivered_at_ms = excluded.delivered_at_ms"
         )?
     }
     pending = pending_new()
@@ -1370,19 +1437,27 @@ priv fn candidate_next_id_for_batch(writes: Vec<BatchWriteOp>, cur_max: i64) -> 
 
 /// Runs a multi-batch checked commit inside a single `BEGIN IMMEDIATE` transaction.
 /// Database/SQL errors abort and roll back ALL batches (including earlier flushed ones).
-/// Domain check refusals commit earlier accepted batches and return `MultiBatchResult.Refused`.
-pub fn sql_commit_batches_inner(
+/// Domain check and staging-encode refusals commit earlier accepted batches and return
+/// `MultiBatchResult.Refused`. A failed `COMMIT;` marks the store stopped (`storage_failed`).
+priv fn sql_commit_batches_inner(
     db: marrow.cyto_sqlite.Db,
     s: SqliteSchema,
     mut cache: StmtCache,
     mut trace: Option<Vec<RecordedStmt>>,
+    mut tx_count: u64,
+    mut stopped: bool,
+    mut stopped_reason: str,
     batches: Vec<Vec<BatchWriteOp>>,
     fence: marrow.cyto_core.FenceToken,
     owner_id: str,
     now_ms: i64,
-    ttl_ms: i64
+    ttl_ms: i64,
+    emit_outbox: bool,
+    outbox_owner: str,
+    before_commit: () -> ()
 ) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     exec_sql(db, "BEGIN IMMEDIATE;")?
+    tx_count += 1u64
     verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
     errdefer db.rollback()
 
@@ -1421,6 +1496,14 @@ pub fn sql_commit_batches_inner(
 
     for bi in 0u64..batches.len() {
         let writes = batches[bi]
+        match try validate_batch_staging(writes) {
+            .Ok(()) => ()
+            .Err(.InvalidRequest { msg }) => {
+                refused_msg = .Some(msg)
+                break
+            }
+            .Err(e) => fail e
+        }
         let actions_res = try prepare_doc_actions(writes)
         let actions = match actions_res {
             .Ok(a) => a
@@ -1492,6 +1575,22 @@ pub fn sql_commit_batches_inner(
         let seq = marrow.cyto_core.CommitSeq.new(next_seq.to_u64())
         apply_batch_to_check_state(mut state, writes, actions, seq)
         pending_add(mut pending, writes, actions, seq, state)
+        if emit_outbox {
+            let payload_json = std.json.encode(OutboxCommitPayload {
+                seq: seq.raw
+                owner: outbox_owner.clone()
+                created_at_ms: now_ms
+                ops: writes.clone()
+            })
+            pending.outbox.push([
+                .Int { v: next_seq },
+                .Text { v: OUTBOX_BATCH_COMMIT_KIND },
+                .Int { v: 0 },
+                .Text { v: payload_json },
+                .Int { v: now_ms },
+                .Null,
+            ])
+        }
         seqs.push(seq)
         cand_next_id = candidate_next_id_for_batch(writes, cand_next_id)
     }
@@ -1514,7 +1613,17 @@ pub fn sql_commit_batches_inner(
         }
     }
 
-    exec_sql(db, "COMMIT;")?
+    before_commit()
+
+    match try exec_sql(db, "COMMIT;") {
+        .Ok(()) => ()
+        .Err(e) => {
+            stopped = true
+            stopped_reason = "COMMIT failed: $e"
+            db.rollback()
+            fail .Io { msg: "storage_failed: COMMIT failed: $e" }
+        }
+    }
     match refused_msg {
         .None => .Stored { stored: seqs.len(), seqs }
         .Some(error_msg) => .Refused { stored: seqs.len(), seqs, error_msg }

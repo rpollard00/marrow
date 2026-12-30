@@ -98,11 +98,14 @@ pub fn SqliteSchema.default() -> SqliteSchema {
     }
 }
 
-@derive(Copy, Eq)
 priv struct CloseGateState {
     closed: bool
     admitted_reads: u64
+    admitted_writes: u64
+    writer_busy: bool
+    exporting: bool
     drain_sent: bool
+    claims: Vec<str>
 }
 
 priv linear struct SqliteInner {
@@ -111,6 +114,9 @@ priv linear struct SqliteInner {
     memo_key: std.crypto.SipKey
     stmt_cache: StmtCache
     trace: Option<Vec<RecordedStmt>>
+    tx_count: u64
+    stopped: bool
+    stopped_reason: str
 }
 
 /// SQLite WAL durable store with monotonic fencing and prefixable 13-table schema.
@@ -168,7 +174,19 @@ priv fn col_text(st: marrow.cyto_sqlite.Stmt, col: i32) -> str needs { marrow.cy
     }
 }
 
+priv fn schema_v1_applied(db: marrow.cyto_sqlite.Db, s: SqliteSchema) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    let .Ok(st) = try db.prepare("SELECT version FROM ${s.durable_schema} WHERE version = 1;") else {
+        return false
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    (try st.step()).ok() == .Some(.Row)
+}
+
 priv fn init_schema(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    // Fast path: an already-initialized WAL database needs no write lock on open.
+    if schema_v1_applied(db, s) {
+        return
+    }
     let p = s.prefix
     exec_sql(db, "BEGIN IMMEDIATE;")?
     errdefer db.rollback()
@@ -393,11 +411,18 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
         memo_key
         stmt_cache: StmtCache.new()
         trace: .None
+        tx_count: 0u64
+        stopped: false
+        stopped_reason: ""
     }
     let gate = std.sync.Shared.new_mutex(CloseGateState {
         closed: false
         admitted_reads: 0u64
+        admitted_writes: 0u64
+        writer_busy: false
+        exporting: false
         drain_sent: false
+        claims: []
     })
     SqliteDurableStore {
         inner: std.sync.Mutex.new(move inner)
@@ -405,11 +430,51 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
     }
 }
 
+/// Opens a `SqliteDurableStore` attached to an existing shared `CloseGateState` so
+/// multiple handles/owners serialize commits, exports, and closes over one queue.
+pub fn SqliteDurableStore.open_with_gate(
+    path: str,
+    prefix: str,
+    now_ms: i64,
+    gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>
+) -> SqliteDurableStore
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { StoreError }
+{
+    let schema = SqliteSchema.with_prefix(prefix)?
+    let memo_key = sip_key_from_openssl()?
+    let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail map_sql_err(e)
+    }
+    match try init_schema(db, schema, now_ms) {
+        .Ok(()) => ()
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail e
+        }
+    }
+    let inner = SqliteInner {
+        db: move db
+        schema
+        memo_key
+        stmt_cache: StmtCache.new()
+        trace: .None
+        tx_count: 0u64
+        stopped: false
+        stopped_reason: ""
+    }
+    SqliteDurableStore {
+        inner: std.sync.Mutex.new(move inner)
+        close_gate: gate.share()
+    }
+}
+
 pub fn SqliteDurableStore.close(move store: SqliteDurableStore) -> () needs { marrow.cyto_sqlite.SqlSys } {
     let SqliteDurableStore { inner, close_gate } = move store
     std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
     StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }
@@ -419,22 +484,36 @@ pub fn SqliteDurableStore.close_gate_handle(store: SqliteDurableStore) -> std.sy
     store.close_gate.share()
 }
 
-/// Marks a shared close gate closed and blocks until all admitted reads drain.
+priv fn park_gate_ms(ms_ns: u64) -> () {
+    let park: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.release(move park)
+    let _ = park.recv_timeout(ms_ns)
+}
+
+/// Marks a shared close gate closed, waits until all admitted reads, active writes,
+/// and active exports drain, and then releases all owner claims.
 pub fn request_close_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
     let need_wait = std.sync.Shared.with_mutex(gate) { mut g =>
         g.closed = true
-        if g.admitted_reads > 0u64 {
+        if g.admitted_reads > 0u64 || g.admitted_writes > 0u64 || g.exporting {
             true
         } else {
             g.drain_sent = true
+            g.claims = []
             false
         }
     }
     if need_wait {
         loop {
-            let done = std.sync.Shared.with_mutex(gate) { mut g => g.admitted_reads == 0u64 }
+            let done = std.sync.Shared.with_mutex(gate) { mut g =>
+                g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting
+            }
             if done { break }
-            std.tasks.fiber_sleep(1_000_000u64)
+            park_gate_ms(1_000_000u64)
+        }
+        std.sync.Shared.with_mutex(gate) { mut g =>
+            g.drain_sent = true
+            g.claims = []
         }
     }
 }
@@ -444,10 +523,223 @@ pub fn SqliteDurableStore.is_closed(store: SqliteDurableStore) -> bool {
     std.sync.Shared.with_mutex(store.close_gate) { mut g => g.closed }
 }
 
+/// Claims an exclusive logical owner name on this store's shared gate.
+pub fn SqliteDurableStore.claim_owner(store: SqliteDurableStore, owner: str) -> () fails { StoreError } {
+    let status: u8 = std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+        if g.closed {
+            2u8
+        } else {
+            let exists = for i in 0u64..g.claims.len() {
+                if g.claims[i] == owner {
+                    break true
+                }
+            } else {
+                false
+            }
+            if exists {
+                1u8
+            } else {
+                g.claims.push(owner.clone())
+                0u8
+            }
+        }
+    }
+    if status == 1u8 {
+        fail .InvalidRequest { msg: "invalid args: owner $owner is already claimed" }
+    }
+    if status == 2u8 {
+        fail .Io { msg: "released: store is closed" }
+    }
+}
+
+/// Returns whether `owner` currently holds a claim on this store's shared gate.
+pub fn SqliteDurableStore.is_owner_claimed(store: SqliteDurableStore, owner: str) -> bool {
+    std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+        for i in 0u64..g.claims.len() {
+            if g.claims[i] == owner { return true }
+        }
+        false
+    }
+}
+
+/// Releases a previously claimed logical owner name from this store's shared gate.
+pub fn SqliteDurableStore.release_owner(store: SqliteDurableStore, owner: str) -> () {
+    std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+        let kept: Vec<str> = []
+        for i in 0u64..g.claims.len() {
+            if g.claims[i] != owner {
+                kept.push(g.claims[i].clone())
+            }
+        }
+        g.claims = kept
+    }
+}
+
 priv fn assert_store_open(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () fails { StoreError } {
     let closed = std.sync.Shared.with_mutex(gate) { mut g => g.closed }
     if closed {
         fail .Io { msg: "SqliteStorage is closed" }
+    }
+}
+
+priv fn assert_not_stopped(stopped: bool, reason: str) -> () fails { StoreError } {
+    if stopped {
+        fail .Io { msg: "storage_failed: $reason" }
+    }
+}
+
+/// Returns whether this connection stopped due to an unknown-outcome `COMMIT` failure.
+pub fn SqliteDurableStore.is_stopped(store: SqliteDurableStore) -> bool {
+    std.sync.Mutex.with(store.inner) { mut st => st.stopped }
+}
+
+/// Returns the number of write transactions started on this store handle.
+pub fn SqliteDurableStore.tx_count(store: SqliteDurableStore) -> u64 {
+    std.sync.Mutex.with(store.inner) { mut st => st.tx_count }
+}
+
+/// Returns the current `next_seq` stored in `durable_metadata`.
+pub fn SqliteDurableStore.last_seq(store: SqliteDurableStore) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sel = prep_sql(db, "SELECT next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        if step_stmt(sel)? == .Row {
+            sel.col_i64(0).to_u64()
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Shared coordination state for serializing concurrent commits, queued writers,
+/// and snapshot reads across `fork` tasks without leaking linear channels.
+@derive(Copy, Eq)
+pub struct TxBarrierState {
+    pub queued: bool
+    pub in_tx: bool
+    pub released: bool
+}
+
+pub fn new_tx_barrier() -> std.sync.Shared<std.sync.Mutex<TxBarrierState>> {
+    std.sync.Shared.new_mutex(TxBarrierState {
+        queued: false
+        in_tx: false
+        released: false
+    })
+}
+
+/// Acquires the single-writer queue slot on `gate`. If the store closes while queued,
+/// fails `StoreError.Io { msg: "released: store is closed" }`.
+priv fn begin_admitted_write(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () fails { StoreError } {
+    loop {
+        let state_code = std.sync.Shared.with_mutex(gate) { mut g =>
+            if g.closed {
+                2u8
+            } else if !g.writer_busy && !g.exporting {
+                g.writer_busy = true
+                g.admitted_writes += 1u64
+                1u8
+            } else {
+                0u8
+            }
+        }
+        if state_code == 1u8 { return }
+        if state_code == 2u8 { fail .Io { msg: "released: store is closed" } }
+        park_gate_ms(1_000_000u64)
+    }
+}
+
+priv fn begin_admitted_write_barrier(
+    gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>,
+    barrier: std.sync.Shared<std.sync.Mutex<TxBarrierState>>
+) -> () fails { StoreError } {
+    let notified = false
+    loop {
+        let state_code = std.sync.Shared.with_mutex(gate) { mut g =>
+            if g.closed {
+                2u8
+            } else if !g.writer_busy && !g.exporting {
+                g.writer_busy = true
+                g.admitted_writes += 1u64
+                1u8
+            } else {
+                0u8
+            }
+        }
+        if state_code == 1u8 { return }
+        if state_code == 2u8 { fail .Io { msg: "released: store is closed" } }
+        if !notified {
+            notified = true
+            std.sync.Shared.with_mutex(barrier) { mut st => st.queued = true }
+        }
+        park_gate_ms(1_000_000u64)
+    }
+}
+
+priv fn wait_on_tx_barrier(barrier: std.sync.Shared<std.sync.Mutex<TxBarrierState>>) -> () {
+    let should_wait = std.sync.Shared.with_mutex(barrier) { mut st =>
+        if !st.queued {
+            st.in_tx = true
+            !st.released
+        } else {
+            false
+        }
+    }
+    if should_wait {
+        loop {
+            let done = std.sync.Shared.with_mutex(barrier) { mut st => st.released }
+            if done { break }
+            park_gate_ms(1_000_000u64)
+        }
+    }
+}
+
+priv fn end_admitted_write(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.writer_busy = false
+        if g.admitted_writes > 0u64 {
+            g.admitted_writes -= 1u64
+        }
+        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting {
+            g.drain_sent = true
+        }
+    }
+}
+
+priv fn begin_export_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () fails { StoreError } {
+    loop {
+        let state_code = std.sync.Shared.with_mutex(gate) { mut g =>
+            if g.closed {
+                2u8
+            } else if !g.writer_busy && !g.exporting {
+                g.exporting = true
+                1u8
+            } else {
+                0u8
+            }
+        }
+        if state_code == 1u8 {
+            return
+        }
+        if state_code == 2u8 {
+            fail .Io { msg: "released: store is closed" }
+        }
+        park_gate_ms(1_000_000u64)
+    }
+}
+
+priv fn end_export_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.exporting = false
+        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 {
+            g.drain_sent = true
+        }
     }
 }
 
@@ -519,12 +811,116 @@ pub fn SqliteDurableStore.commit_batches(
     now_ms: i64,
     ttl_ms: i64
 ) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
-    assert_store_open(store.close_gate)?
+    store.commit_batches_ex(
+        batches,
+        fence,
+        owner_id,
+        now_ms,
+        ttl_ms,
+        false,
+        owner_id
+    )?
+}
+
+/// Runs a multi-batch checked commit with optional `durable_outbox` emission and
+/// logical data owner tag.
+pub fn SqliteDurableStore.commit_batches_ex(
+    store: SqliteDurableStore,
+    batches: Vec<Vec<BatchWriteOp>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64,
+    emit_outbox: bool,
+    outbox_owner: str
+) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
-        sql_commit_batches_inner(db, s, mut st.stmt_cache, mut st.trace, batches, fence, owner_id, now_ms, ttl_ms)?
+        sql_commit_batches_inner(
+            db,
+            s,
+            mut st.stmt_cache,
+            mut st.trace,
+            mut st.tx_count,
+            mut st.stopped,
+            mut st.stopped_reason,
+            batches,
+            fence,
+            owner_id,
+            now_ms,
+            ttl_ms,
+            emit_outbox,
+            outbox_owner
+        ) { () }?
     }
+}
+
+/// Runs a multi-batch checked commit synchronized against a shared `TxBarrierState`
+/// for queue, close, and snapshot-isolation coordination across `fork` tasks.
+pub fn SqliteDurableStore.commit_batches_barrier(
+    store: SqliteDurableStore,
+    batches: Vec<Vec<BatchWriteOp>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64,
+    emit_outbox: bool,
+    outbox_owner: str,
+    barrier: std.sync.Shared<std.sync.Mutex<TxBarrierState>>
+) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write_barrier(store.close_gate, barrier)?
+    defer end_admitted_write(store.close_gate)
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        sql_commit_batches_inner(
+            db,
+            s,
+            mut st.stmt_cache,
+            mut st.trace,
+            mut st.tx_count,
+            mut st.stopped,
+            mut st.stopped_reason,
+            batches,
+            fence,
+            owner_id,
+            now_ms,
+            ttl_ms,
+            emit_outbox,
+            outbox_owner
+        ) { wait_on_tx_barrier(barrier) }?
+    }
+}
+
+/// Runs a multi-batch checked commit and invokes `on_receipt(batch_index, seq)` strictly
+/// after `COMMIT;` succeeds, in batch order.
+pub fn SqliteDurableStore.commit_batches_with_receipts(
+    store: SqliteDurableStore,
+    batches: Vec<Vec<BatchWriteOp>>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    now_ms: i64,
+    ttl_ms: i64,
+    emit_outbox: bool,
+    outbox_owner: str,
+    on_receipt: (u64, marrow.cyto_core.CommitSeq) -> ()
+) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let res = store.commit_batches_ex(
+        batches, fence, owner_id, now_ms, ttl_ms, emit_outbox, outbox_owner
+    )?
+    let seqs: Vec<marrow.cyto_core.CommitSeq> = match res.clone() {
+        .Stored { seqs: s, .. } => s
+        .Refused { seqs: s, .. } => s
+    }
+    for i in 0u64..seqs.len() {
+        on_receipt(i, seqs[i])
+    }
+    res
 }
 
 /// Materializes a document at `at_seq` (`None` = current) by replaying stored delta revisions.
@@ -535,9 +931,125 @@ pub fn SqliteDurableStore.materialize_document(
 ) -> Option<MaterializedDocument> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     assert_store_open(store.close_gate)?
     std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         materialize_document_inner(db, s, mut st.stmt_cache, id, at_seq)?
+    }
+}
+
+/// Returns the latest head-marker entry ID for `conversation_id`, optionally bounded
+/// at or before `at_entry_id`, using the partial `entry_heads_by_conversation` index.
+pub fn SqliteDurableStore.find_latest_head_marker(
+    store: SqliteDurableStore,
+    conversation_id: marrow.cyto_core.ConversationId,
+    at_entry_id: Option<marrow.cyto_core.RecordId>
+) -> Option<marrow.cyto_core.RecordId> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        match at_entry_id {
+            .None => {
+                let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 AND head IS NOT NULL ORDER BY id DESC LIMIT 1;"
+                match st.stmt_cache.query_i64_col0_opt(db, sql, conversation_id.raw.to_i64())? {
+                    .Some(v) => .Some(marrow.cyto_core.RecordId.new(v))
+                    .None => .None
+                }
+            }
+            .Some(bound) => {
+                let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 AND head IS NOT NULL AND id <= ?2 ORDER BY id DESC LIMIT 1;"
+                let idx = st.stmt_cache.ensure(db, sql)?
+                let stmt = st.stmt_cache.entries.view_linear()[idx].stmt
+                let found: Option<marrow.cyto_core.RecordId> = .None
+                let res = try {
+                    bind_i64(stmt, 1, conversation_id.raw.to_i64())?
+                    bind_i64(stmt, 2, bound.raw.to_i64())?
+                    if step_stmt(stmt)? == .Row {
+                        found = .Some(marrow.cyto_core.RecordId.new(stmt.col_i64(0).to_u64()))
+                    }
+                }
+                st.stmt_cache.reset_at(idx)
+                match res {
+                    .Ok(()) => found
+                    .Err(e) => fail e
+                }
+            }
+        }
+    }
+}
+
+/// Reads a single conversation record if present.
+pub fn SqliteDurableStore.get_conversation(
+    store: SqliteDurableStore,
+    conversation_id: marrow.cyto_core.ConversationId
+) -> Option<marrow.cyto_core.ConversationRecord> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sql = "SELECT record FROM ${s.conversations} WHERE id = ?1 LIMIT 1;"
+        let idx = st.stmt_cache.ensure(db, sql)?
+        let stmt = st.stmt_cache.entries.view_linear()[idx].stmt
+        let found: Option<str> = .None
+        let res = try {
+            bind_i64(stmt, 1, conversation_id.raw.to_i64())?
+            if step_stmt(stmt)? == .Row {
+                found = .Some(col_text(stmt, 0)?)
+            }
+        }
+        st.stmt_cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+        match found {
+            .Some(raw) => match try std.json.decode<marrow.cyto_core.ConversationRecord>(raw) {
+                .Ok(r) => .Some(move r)
+                .Err(e) => fail .Corruption { msg: "conversation decode: $e" }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Reads an entry's decoded record and commit_seq if present.
+pub fn SqliteDurableStore.get_entry(
+    store: SqliteDurableStore,
+    entry_id: marrow.cyto_core.RecordId
+) -> Option<marrow.cyto_core.EntryRecord> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sql = "SELECT record FROM ${s.entries} WHERE id = ?1 LIMIT 1;"
+        let idx = st.stmt_cache.ensure(db, sql)?
+        let stmt = st.stmt_cache.entries.view_linear()[idx].stmt
+        let found: Option<str> = .None
+        let res = try {
+            bind_i64(stmt, 1, entry_id.raw.to_i64())?
+            if step_stmt(stmt)? == .Row {
+                found = .Some(col_text(stmt, 0)?)
+            }
+        }
+        st.stmt_cache.reset_at(idx)
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+        match found {
+            .Some(raw) => match try std.json.decode<marrow.cyto_core.EntryRecord>(raw) {
+                .Ok(r) => .Some(move r)
+                .Err(e) => fail .Corruption { msg: "entry decode: $e" }
+            }
+            .None => .None
+        }
     }
 }
 
@@ -572,6 +1084,7 @@ pub fn SqliteDurableStore.read_admitted_entries_with_head(
     fails { StoreError }
 {
     let ids = std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 ORDER BY id ASC LIMIT 100;"
@@ -583,6 +1096,7 @@ pub fn SqliteDurableStore.read_admitted_entries_with_head(
         out
     }
     let head: Option<marrow.cyto_core.RecordId> = std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sql = "SELECT id FROM ${s.entries} WHERE conversation_id = ?1 AND head IS NOT NULL ORDER BY id DESC LIMIT 1;"
@@ -594,7 +1108,7 @@ pub fn SqliteDurableStore.read_admitted_entries_with_head(
     (ids, head)
 }
 
-/// Runs a multi-query read returning `(entry_count, latest_head_id)` while honoring `close_gate`.
+/// Runs a multi-query read returning `(entry_ids, latest_head_id)` while honoring `close_gate`.
 pub fn SqliteDurableStore.scan_entries_with_head(
     store: SqliteDurableStore,
     conversation_id: marrow.cyto_core.ConversationId
@@ -604,6 +1118,31 @@ pub fn SqliteDurableStore.scan_entries_with_head(
 {
     store.begin_admitted_read()?
     defer store.end_admitted_read()
+    store.read_admitted_entries_with_head(conversation_id)?
+}
+
+/// Runs a multi-query read that first checks conversation existence inside the admitted
+/// read window, failing `StoreError.InvalidRequest` for unknown conversations without
+/// affecting concurrent reads or subsequent operations.
+pub fn SqliteDurableStore.scan_entries_checked(
+    store: SqliteDurableStore,
+    conversation_id: marrow.cyto_core.ConversationId
+) -> (Vec<marrow.cyto_core.RecordId>, Option<marrow.cyto_core.RecordId>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    let exists = std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sql = "SELECT id FROM ${s.conversations} WHERE id = ?1 LIMIT 1;"
+        (st.stmt_cache.query_i64_col0_opt(db, sql, conversation_id.raw.to_i64())?) is .Some(_)
+    }
+    if !exists {
+        fail .InvalidRequest { msg: "Unknown conversation: ${conversation_id.raw}" }
+    }
     store.read_admitted_entries_with_head(conversation_id)?
 }
 
@@ -1484,7 +2023,7 @@ priv fn open_sqlite_mutex(path: str, prefix: str, now_ms: i64) -> std.sync.Mutex
 
 priv fn close_sqlite_mutex(move inner: std.sync.Mutex<SqliteInner>) -> () needs { marrow.cyto_sqlite.SqlSys } {
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
     StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }

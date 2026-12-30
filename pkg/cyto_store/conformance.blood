@@ -311,6 +311,13 @@ pub fn SqliteDurableStore.open_migrated(path: str, prefix: str, now_ms: i64) -> 
 {
     let store = SqliteDurableStore.open(path, prefix, now_ms)?
     match try store.migrate_schema(now_ms) {
+        .Ok(_) => ()
+        .Err(e) => {
+            SqliteDurableStore.close(move store)
+            fail e
+        }
+    }
+    match try store.migrate_legacy_document_addresses() {
         .Ok(_) => move store
         .Err(e) => {
             SqliteDurableStore.close(move store)
@@ -945,8 +952,184 @@ pub fn SqliteDurableStore.export_jsonl(store: SqliteDurableStore) -> str
             }
         }
 
-        join_lines(lines)
+        let jsonl = join_lines(lines)
+        jsonl
     }
+}
+
+/// Handle representing an active export session holding the store queue lock so
+/// concurrent writers wait until the export finishes and are excluded from its archive.
+pub struct ExportSession {
+    pub last_seq: u64
+    pub jsonl: str
+}
+
+/// Begins a locked export session: acquires the export gate (blocking concurrent writers
+/// until `finish_export_session` runs) and captures a consistent JSONL archive snapshot.
+pub fn SqliteDurableStore.begin_export_session(store: SqliteDurableStore) -> ExportSession
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    begin_export_gate(store.close_gate)?
+    let last_seq_res = try store.last_seq()
+    let last_seq = match last_seq_res {
+        .Ok(s) => s
+        .Err(e) => {
+            end_export_gate(store.close_gate)
+            fail e
+        }
+    }
+    let jsonl_res = try store.export_jsonl()
+    let jsonl = match jsonl_res {
+        .Ok(j) => j
+        .Err(e) => {
+            end_export_gate(store.close_gate)
+            fail e
+        }
+    }
+    ExportSession { last_seq, jsonl }
+}
+
+/// Releases the export queue gate held by an `ExportSession` and returns its archive.
+pub fn SqliteDurableStore.finish_export_session(store: SqliteDurableStore, move sess: ExportSession) -> str {
+    end_export_gate(store.close_gate)
+    sess.jsonl
+}
+
+/// Rewrites legacy JSON-quoted `documents.kind` and `documents.key_value` addresses to
+/// plain text WITHOUT advancing `next_seq` or emitting a commit. Validates identities
+/// first and rolls back cleanly if any row contains a forbidden NUL or lone surrogate.
+pub fn SqliteDurableStore.migrate_legacy_document_addresses(store: SqliteDurableStore) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        exec_sql(db, "BEGIN IMMEDIATE;")?
+        errdefer db.rollback()
+
+        let rows: Vec<(i64, str, str, str)> = []
+        {
+            let sel = prep_sql(db, "SELECT id, kind, key_value, record FROM ${s.documents} ORDER BY id ASC;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            while step_stmt(sel)? == .Row {
+                let id = sel.col_i64(0)
+                let kind = col_text(sel, 1)?
+                let key_val = col_text(sel, 2)?
+                let rec = col_text(sel, 3)?
+                rows.push((id, kind, key_val, rec))
+            }
+        }
+
+        let updates: Vec<(i64, str, str, str)> = []
+        for i in 0u64..rows.len() {
+            let (id, raw_kind, raw_key, raw_rec) = rows[i].clone()
+            if raw_kind == MEMO_DOC_KIND { continue }
+            let (norm_kind, kind_changed) = normalize_v2_indexed_string("document.kind", raw_kind, false)?
+            let (norm_key, key_changed) = normalize_v2_indexed_string("document.key", raw_key, true)?
+            if kind_changed || key_changed {
+                let decoded = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw_rec) {
+                    .Ok(r) => r
+                    .Err(e) => fail .Corruption { msg: "document $id cannot be migrated: $e" }
+                }
+                let updated = marrow.cyto_core.DocumentRecord {
+                    id: decoded.id
+                    kind: norm_kind.clone()
+                    family: decoded.family
+                    key: norm_key.clone()
+                    scope: decoded.scope
+                    version: decoded.version
+                    created_at: decoded.created_at
+                    retired_at: decoded.retired_at
+                    value_json: decoded.value_json
+                }
+                updates.push((id, norm_kind, norm_key, std.json.encode(updated)))
+            }
+        }
+
+        let count: u64 = 0u64
+        for i in 0u64..updates.len() {
+            let (id, nk, nkey, nrec) = updates[i].clone()
+            let upd = prep_sql(
+                db,
+                "UPDATE ${s.documents} SET kind = ?1, key_value = ?2, record = ?3 WHERE id = ?4;"
+            )?
+            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+            bind_text(upd, 1, nk)?
+            bind_text(upd, 2, nkey)?
+            bind_text(upd, 3, nrec)?
+            bind_i64(upd, 4, id)?
+            let _ = step_stmt(upd)?
+            count += 1u64
+        }
+
+        exec_sql(db, "COMMIT;")?
+        count
+    }
+}
+
+/// Reads recorded `batch_commit` entries from `durable_outbox` with `id > since_seq`.
+pub fn SqliteDurableStore.read_outbox_commits(
+    store: SqliteDurableStore,
+    since_seq: u64,
+    limit: u64
+) -> Vec<OutboxCommitPayload> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
+    std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sel = prep_sql(
+            db,
+            "SELECT payload FROM ${s.durable_outbox} WHERE kind = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3;"
+        )?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        bind_text(sel, 1, OUTBOX_BATCH_COMMIT_KIND)?
+        bind_i64(sel, 2, since_seq.to_i64())?
+        bind_i64(sel, 3, limit.to_i64())?
+        let out: Vec<OutboxCommitPayload> = []
+        while step_stmt(sel)? == .Row {
+            let raw = col_text(sel, 0)?
+            let dec = match try std.json.decode<OutboxCommitPayload>(raw) {
+                .Ok(p) => p
+                .Err(e) => fail .Corruption { msg: "outbox commit decode failed: $e" }
+            }
+            out.push(move dec)
+        }
+        out
+    }
+}
+
+/// Replays recorded `OutboxCommitPayload` batches in order into this store,
+/// preserving exact commit sequences, `durable_outbox` timestamps, and `next_id`.
+pub fn SqliteDurableStore.replay_outbox_commits(
+    store: SqliteDurableStore,
+    commits: Vec<OutboxCommitPayload>,
+    fence: marrow.cyto_core.FenceToken,
+    owner_id: str,
+    ttl_ms: i64
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let replayed: u64 = 0u64
+    for i in 0u64..commits.len() {
+        let c = commits[i].clone()
+        let res = store.commit_batches_ex(
+            [c.ops],
+            fence,
+            owner_id,
+            c.created_at_ms,
+            ttl_ms,
+            true,
+            c.owner
+        )?
+        match res {
+            .Stored { stored: s, .. } => replayed += s
+            .Refused { error_msg, .. } => fail .Corruption { msg: "outbox replay refused at seq ${c.seq}: $error_msg" }
+        }
+    }
+    replayed
 }
 
 /// Imports a JSONL archive atomically into a `SqliteDurableStore` under fence ownership.
