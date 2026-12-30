@@ -1,0 +1,233 @@
+/// Wave 64D (Round 44, Batch 161 Delta-Audited) upstream `packages/durable` wired provider cleanup parity tests.
+/// Approved (2): #22790, #22792 (+ #23330 recover_task_crash clean_close resumed polish).
+namespace marrow.cyto_runtime
+
+priv fn r44_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r44_provider_doc_sid(
+    mut h: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> str needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let doc_opt = h.session.get_document("harness.provider", scope, "", now_ms)?
+    let .Some(doc) = doc_opt else { fail .InvalidState { msg: "missing harness.provider doc" } }
+    let .Ok(ps) = try std.json.decode<ProviderStateDoc>(doc.value_json) else {
+        fail .InvalidState { msg: "invalid provider state doc" }
+    }
+    ps.session_id
+}
+
+/// Fails one commit with `StoreError.Io("disk gone")` when armed.
+priv layer R44FailStore(move handle: std.sync.Shared<std.sync.Mutex<bool>>): marrow.cyto_store.DurableStore needs { marrow.cyto_store.DurableStore } {
+    fn acquire_lease(owner_id: str, now_ms: i64, ttl_ms: i64) -> marrow.cyto_core.FenceToken
+        fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.acquire_lease(owner_id, now_ms, ttl_ms)?
+    }
+    fn heartbeat_lease(fence: marrow.cyto_core.FenceToken, owner_id: str, now_ms: i64, ttl_ms: i64) -> ()
+        fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.heartbeat_lease(fence, owner_id, now_ms, ttl_ms)?
+    }
+    fn current_lease() -> Option<marrow.cyto_core.LeaseInfo> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.current_lease()?
+    }
+    fn snapshot() -> marrow.cyto_core.SnapshotView fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.snapshot()?
+    }
+    fn allocate_id(record_type: str) -> u64 fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.allocate_id(record_type)?
+    }
+    fn commit_batch(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto_store.BatchCommitResult
+        fails { marrow.cyto_store.StoreError } {
+        let fail_now = std.sync.Shared.with_mutex(handle) { mut armed =>
+            if armed {
+                armed = false
+                true
+            } else {
+                false
+            }
+        }
+        if fail_now {
+            fail .Io { msg: "disk gone" }
+        }
+        marrow.cyto_store.DurableStore.commit_batch(req)?
+    }
+    fn due_wakes(now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry>
+        fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.due_wakes(now_ms, limit)?
+    }
+    fn next_wake_ms() -> Option<i64> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.next_wake_ms()?
+    }
+    fn signal_waiters(signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry>
+        fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.signal_waiters(signal_key)?
+    }
+    fn pending_outbox(limit: u64) -> Vec<marrow.cyto_core.OutboxEvent>
+        fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.pending_outbox(limit)?
+    }
+    fn ack_outbox(
+        ids: Vec<marrow.cyto_core.OutboxId>,
+        fence: marrow.cyto_core.FenceToken,
+        owner_id: str,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> () fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.ack_outbox(ids, fence, owner_id, now_ms, ttl_ms)?
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22790] cleans up provider session resources after running tasks join" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("r44t90") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "t90.db")
+        let registry = ProviderResourceCleanupRegistryHandle.new()
+        defer ProviderResourceCleanupRegistryHandle.free(registry)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "r44t90_", 1000) } {
+            let h = DurableHarness.open_with_provider_cleanup("r44-90", 1000, 10_000, r44_key(22790u64), registry)?
+            let root_res = h.ensure_root_harness(AgentConfigPatch.empty(), .None, 1001)?
+            let root = match root_res { .Ok(c) => c, .Err(_) => { assert false; return } }
+            let sid = h.ensure_provider_session_id(root.id, 1002)?
+            assert registry.live() == [sid.clone()]
+            assert registry.cleaned().is_empty()
+            let tid = h.create_managed_task(root.id, "test.provider-cleanup-order", .None, false, "cleanup", 1003)?
+            assert h.task_reserve_run(tid, 3u32, 1004)? is .Running
+            let ws = TaskWaitState.new()
+            ws.record_task_created(tid.raw, false)
+
+            let entered_ch = std.sync.Channel.new<bool>(8u64)
+            let keep_entered = entered_ch.sink()
+            let tx_entered = keep_entered.share()
+            let rx_entered = entered_ch.with_receiver { r => r.share() }
+            let proceed_ch = std.sync.Channel.new<bool>(8u64)
+            let keep_proceed = proceed_ch.sink()
+            let tx_proceed = keep_proceed.share()
+            let rx_proceed = proceed_ch.with_receiver { r => r.share() }
+            let during_live = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move during_live)
+            let during_cleaned = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move during_cleaned)
+
+            scope {
+                let watcher = fork {
+                    let _ = rx_entered.recv() ?? false
+                    let live_now = registry.live()
+                    let cleaned_now = registry.cleaned()
+                    std.sync.Shared.with_mutex(during_live) { mut v => v = live_now }
+                    std.sync.Shared.with_mutex(during_cleaned) { mut v => v = cleaned_now }
+                    let _ = tx_proceed.send(true)
+                }
+                let close_res = h.close_harness_tasks_sealed_with_join(mut ws, { =>
+                    let _ = tx_entered.send(true)
+                    let _ = rx_proceed.recv() ?? false
+                }, 1005)
+                watcher.join()
+                assert close_res.is_ok()
+            }
+            std.sync.Receiver.release(move rx_entered)
+            std.sync.Receiver.release(move rx_proceed)
+            std.sync.Sink.release(move tx_entered)
+            std.sync.Sink.release(move keep_entered)
+            std.sync.Channel.release(move entered_ch)
+            std.sync.Sink.release(move tx_proceed)
+            std.sync.Sink.release(move keep_proceed)
+            std.sync.Channel.release(move proceed_ch)
+
+            let live_seen = std.sync.Shared.with_mutex(during_live) { v => v.clone() }
+            let cleaned_seen = std.sync.Shared.with_mutex(during_cleaned) { v => v.clone() }
+            assert live_seen == [sid.clone()]
+            assert cleaned_seen.is_empty()
+            assert registry.cleaned() == [sid.clone()]
+            assert registry.live().is_empty()
+            assert ws.order_log == [
+                "seal_admission",
+                "stop_watches",
+                "signal_handlers",
+                "join_handlers_done",
+                "cleanup_provider_resources"
+            ]
+            assert h.session.closed
+            let snap = session_snapshot()?
+            let .Some(tr) = snap.tasks.lookup(tid) else { assert false; return }
+            assert tr.state == .Pending
+        }
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22792] does not clean up provider session resources owned by another Harness" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let mem1 = marrow.cyto_store.MemoryStore.new(9201u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem1)
+        let mem2 = marrow.cyto_store.MemoryStore.new(9202u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem2)
+        let registry = ProviderResourceCleanupRegistryHandle.new()
+        defer ProviderResourceCleanupRegistryHandle.free(registry)
+        let h2_opt: Option<DurableHarness> = .None
+        let sid1 = ""
+        let sid_child = ""
+        let sid2 = ""
+
+        provide { marrow.cyto_store.MemoryStoreLayer(mem1.handle()) } {
+            let h1 = DurableHarness.open_with_provider_cleanup("r44-92a", 1000, 10_000, r44_key(22792u64), registry)?
+            let root1_res = h1.ensure_root_harness(AgentConfigPatch.empty(), .None, 1001)?
+            let root1 = match root1_res { .Ok(c) => c, .Err(_) => { assert false; return } }
+            let child_res = h1.create_conversation_harness(
+                .None, .None, AgentConfigPatch.empty(), .None, false, .None, 1002
+            )?
+            let child1 = match child_res { .Ok(c) => c, .Err(_) => { assert false; return } }
+            sid1 = r44_provider_doc_sid(mut h1, root1.id, 1003)?
+            sid_child = r44_provider_doc_sid(mut h1, child1.id, 1004)?
+            assert sid1 != sid_child
+            assert h1.provider_resources.tracked.is_empty()
+            assert registry.live().is_empty() && registry.cleaned().is_empty()
+
+            provide { marrow.cyto_store.MemoryStoreLayer(mem2.handle()) } {
+                let h2 = DurableHarness.open_with_provider_cleanup("r44-92b", 2000, 10_000, r44_key(22792u64), registry)?
+                let root2_res = h2.ensure_root_harness(AgentConfigPatch.empty(), .None, 2001)?
+                let root2 = match root2_res { .Ok(c) => c, .Err(_) => { assert false; return } }
+                sid2 = r44_provider_doc_sid(mut h2, root2.id, 2002)?
+                assert sid2 != sid1 && sid2 != sid_child
+                assert h2.provider_resources.tracked.is_empty()
+                assert registry.live().is_empty()
+                let acquired2 = h2.ensure_provider_session_id(root2.id, 2003)?
+                assert acquired2 == sid2
+                assert h2.provider_resources.tracked == [sid2.clone()]
+                assert registry.live() == [sid2.clone()]
+                h2_opt = .Some(h2)
+            }
+
+            let acquired1 = h1.ensure_provider_session_id(root1.id, 1005)?
+            let acquired_child = h1.ensure_provider_session_id(child1.id, 1006)?
+            assert acquired1 == sid1 && acquired_child == sid_child
+            assert h1.provider_resources.tracked == [sid1.clone(), sid_child.clone()]
+            assert registry.live().len() == 3u64
+            let ws1 = TaskWaitState.new()
+            let close1 = h1.close_harness_tasks_sealed(mut ws1, 1007)
+            assert close1.is_ok()
+            let cleaned_after_first = registry.cleaned()
+            let live_after_first = registry.live()
+            assert cleaned_after_first.len() == 2u64
+            assert cleaned_after_first.contains(sid1.clone())
+            assert cleaned_after_first.contains(sid_child.clone())
+            assert !cleaned_after_first.contains(sid2.clone())
+            assert live_after_first == [sid2.clone()]
+        }
+
+        provide { marrow.cyto_store.MemoryStoreLayer(mem2.handle()) } {
+            let h2 = match h2_opt { .Some(h) => h, .None => { assert false; return } }
+            let ws2 = TaskWaitState.new()
+            let close2 = h2.close_harness_tasks_sealed(mut ws2, 2008)
+            assert close2.is_ok()
+        }
+        let all_cleaned = registry.cleaned()
+        assert all_cleaned.len() == 3u64
+        assert all_cleaned.contains(sid1.clone())
+        assert all_cleaned.contains(sid_child.clone())
+        assert all_cleaned.contains(sid2.clone())
+        assert registry.live().is_empty()
+    }
+}
