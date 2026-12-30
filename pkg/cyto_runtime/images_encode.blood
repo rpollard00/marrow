@@ -709,9 +709,12 @@ pub fn resize_rgba_nearest(src_w: u64, src_h: u64, src: [u8], dst_w: u64, dst_h:
     out
 }
 
-/// Real pure-Blood image processor supporting PNG/BMP decode, resize, BMP->PNG conversion,
-/// 3/4 shrink-to-fit byte-limit loops, strict MIME correction, and header validation.
-/// Returns `.None` for undecodable/corrupted bytes or unsupported JPEG transcodes.
+/// Real pure-Blood image processor supporting PNG/JPEG/BMP decode, EXIF orientation (1..=8)
+/// upright transform, resize, BMP->PNG conversion, JPEG re-encoding (PNG->JPEG fallback &
+/// JPEG-first for JPEG sources), 3/4 shrink-to-fit byte-limit loops via `encode_to_fit`,
+/// strict declared-vs-detected MIME checking (returning bytes unchanged only under the type
+/// they actually are), and memory ceiling enforcement.
+/// Returns `.None` for undecodable/corrupted bytes or unsupported GIF/WebP transcodes.
 pub fn real_png_bmp_image_processor(
     bytes: [u8],
     mime_type: str,
@@ -764,68 +767,123 @@ pub fn real_png_bmp_image_processor(
     } else {
         1u32
     }
-    let from = ImageSize { width: dims.width, height: dims.height }
-    let decoded_png: Option<(u64, u64, Vec<u8>)> = if detected == "image/png" {
+    let decoded: Option<(u64, u64, Vec<u8>)> = if detected == "image/png" {
         let d = decode_png_to_rgba_buf(bytes)
+        if d is .None { return .Ok(.None) }
+        d
+    } else if detected == "image/jpeg" {
+        let d = decode_jpeg_to_rgba(bytes)
         if d is .None { return .Ok(.None) }
         d
     } else {
         .None
     }
-    if within_limits(from, limits) && may_return_as_is(bytes, detected, orient, limits) {
-        let converted_from: Option<str> = if mime_type != detected {
-            .Some(mime_type.clone())
-        } else {
-            .None
-        }
+    let raw_size = ImageSize { width: dims.width, height: dims.height }
+    if mime_type == detected && within_limits(raw_size, limits) && may_return_as_is(bytes, detected, orient, limits) {
         return .Ok(.Some(EncodedImage {
             data_base64: base64_encode(bytes)
             mime_type: detected
-            converted_from
+            converted_from: .None
             resized: .None
         }))
     }
-    if detected == "image/png" {
-        let .Some((sw, sh, src_rgba)) = decoded_png else {
-            return .Ok(.None)
-        }
-        let first = fitted_size(ImageSize { width: sw, height: sh }, limits)
-        let cur_w = first.width
-        let cur_h = first.height
-        loop {
-            let png = if cur_w == sw && cur_h == sh {
-                encode_rgba_as_compact_png(cur_w, cur_h, src_rgba.view_of())
-            } else {
-                let cur_rgba = resize_rgba_nearest(sw, sh, src_rgba.view_of(), cur_w, cur_h)
-                encode_rgba_as_compact_png(cur_w, cur_h, cur_rgba.view_of())
-            }
-            if base64_length(png.len()) <= limits.max_bytes {
-                let resized: Option<ImageResized> = if cur_w == sw && cur_h == sh {
-                    .None
-                } else {
-                    .Some(ImageResized { from: ImageSize { width: sw, height: sh }, to: ImageSize { width: cur_w, height: cur_h } })
-                }
-                let converted_from: Option<str> = if mime_type != "image/png" {
-                    .Some(mime_type.clone())
-                } else {
-                    .None
-                }
-                return .Ok(.Some(EncodedImage {
-                    data_base64: base64_encode(png.view_of())
-                    mime_type: "image/png"
-                    converted_from
-                    resized
-                }))
-            }
-            if cur_w == 1u64 && cur_h == 1u64 {
-                return .Ok(.None)
-            }
-            let next = shrink_three_quarters(ImageSize { width: cur_w, height: cur_h })
-            cur_w = next.width
-            cur_h = next.height
-        }
+    let .Some((raw_w, raw_h, raw_rgba)) = decoded else {
+        return .Ok(.None)
     }
-    .Ok(.None)
+    let (sw, sh, src_rgba): (u64, u64, Vec<u8>) = if orient != 1u32 {
+        apply_exif_orientation_rgba(raw_rgba.view_of(), raw_w, raw_h, bytes)
+    } else {
+        (raw_w, raw_h, raw_rgba)
+    }
+    let from = ImageSize { width: sw, height: sh }
+    let first = fitted_size(from, limits)
+    let cur_w = first.width
+    let cur_h = first.height
+    let cur_rgba = if cur_w == sw && cur_h == sh {
+        src_rgba.clone()
+    } else {
+        resize_rgba_nearest(sw, sh, src_rgba.view_of(), cur_w, cur_h)
+    }
+    let encoded = encode_to_fit(
+        { op =>
+            match op {
+                .Shrink { size } => {
+                    cur_w = size.width
+                    cur_h = size.height
+                    cur_rgba = resize_rgba_nearest(sw, sh, src_rgba.view_of(), cur_w, cur_h)
+                    .None
+                }
+                .Png => .Some(encode_rgba_as_compact_png(cur_w, cur_h, cur_rgba.view_of()))
+                .Jpeg { quality } => .Some(encode_jpeg_from_rgba(cur_w, cur_h, cur_rgba.view_of(), quality.to_u64()))
+            }
+        },
+        from,
+        first,
+        mime_type,
+        limits.max_bytes
+    )
+    .Ok(encoded)
+}
+
+/// Prepares an image on a `std.tasks.PoolTasks` worker thread while invoking `on_tick()` on
+/// the calling thread until the worker sends its result. Copies `bytes` into an owned buffer
+/// before spawning so the caller's input bytes remain untouched.
+/// Returns `(result, tick_count)`.
+pub fn prepare_image_nonblocking(
+    bytes: [u8],
+    mime_type: str,
+    limits: ImageLimits,
+    on_tick: () -> ()
+) -> (Result<Option<EncodedImage>, str>, u64)
+    needs { std.tasks.Tasks }
+{
+    let copy_buf = std.bytes.Bytes.with_capacity(bytes.len())
+    copy_buf.push_bytes(bytes)
+    let owned_bytes = std.bytes.Bytes.into_vec(move copy_buf)
+    let mime_copy = mime_type.clone()
+    let ch = std.sync.Channel.new<Result<Option<EncodedImage>, str>>(1u64)
+    let keep_tx = ch.sink()
+    let tx = keep_tx.share()
+    let ticks: u64 = 0u64
+    let got: Option<Result<Option<EncodedImage>, str>> = .None
+    scope {
+        let worker = fork {
+            let res = real_png_bmp_image_processor(owned_bytes.view_of(), mime_copy, limits)
+            let _ = tx.send(res)
+        }
+        loop {
+            on_tick()
+            ticks += 1u64
+            match ch.try_recv() {
+                .Ok(r) => {
+                    got = .Some(r)
+                    break
+                }
+                .Err(_) => {
+                    let _ = (try std.tasks.sleep(std.time.millis(1))).ok()
+                }
+            }
+        }
+        worker.join()
+    }
+    std.sync.Sink.release(move tx)
+    std.sync.Sink.release(move keep_tx)
+    std.sync.Channel.release(move ch)
+    let final_res = got ?? .Err("image worker exited without a result")
+    (final_res, ticks)
+}
+
+/// Convenience wrapper that prepares an image on a `std.tasks.PoolTasks` worker thread and
+/// returns the exact same `Result<Option<EncodedImage>, str>` as `real_png_bmp_image_processor`.
+pub fn prepare_image_in_worker(
+    bytes: [u8],
+    mime_type: str,
+    limits: ImageLimits
+) -> Result<Option<EncodedImage>, str>
+    needs { std.tasks.Tasks }
+{
+    let (res, _) = prepare_image_nonblocking(bytes, mime_type, limits, { => () })
+    res
 }
 
 // ===========================================================================
