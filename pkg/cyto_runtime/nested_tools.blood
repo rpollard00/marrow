@@ -3563,3 +3563,210 @@ pub fn DurableHarness.execute_wrapped_parkable_tool(
     }
 }
 
+/// Settles a parked nested call child task in SQLite WAL once its awaited signal or work completes,
+/// storing the terminal `NestedToolResult` inside `NestedCallDoc` and updating `NestedLiveDoc`
+/// (`harness-park-children.test.ts` `#22940`).
+pub fn DurableHarness.complete_parked_nested_call(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    key: str,
+    structured_output: str,
+    now_ms: i64
+) -> Result<NestedToolResult, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((nc_doc, nc)) = find_nested_call_doc(snap, parent_task_id, key) else {
+        return .Err("Nested call key $key not found for parent ${parent_task_id.raw}")
+    }
+    let .Some(ct) = snap.tasks.lookup(nc.child_task_id) else {
+        return .Err("Child task ${nc.child_task_id.raw} missing")
+    }
+    if nc.result is .Some(existing) && ct.state.is_terminal() {
+        return .Ok(existing)
+    }
+    let res = NestedToolResult {
+        task_id: ct.id
+        call_id: nc.call_id.clone()
+        is_error: false
+        structured_output: .Some(structured_output.clone())
+        details_json: .None
+        diagnostics: []
+        duration_ms: if now_ms >= ct.created_at_ms { now_ms - ct.created_at_ms } else { 0i64 }
+        usage: .None
+        subject_json: nc.intent_subject_json.clone()
+    }
+    let done_nc = NestedCallDoc {
+        parent_task_id: nc.parent_task_id
+        parent_call_id: nc.parent_call_id.clone()
+        key: nc.key.clone()
+        call_id: nc.call_id.clone()
+        tool_name: nc.tool_name.clone()
+        original_args_json: nc.original_args_json.clone()
+        canonical_args_json: nc.canonical_args_json.clone()
+        progress: nc.progress
+        child_task_id: ct.id
+        result: .Some(res.clone())
+        intent_subject_json: nc.intent_subject_json.clone()
+    }
+    let nc_json = std.json.encode(done_nc)
+    let nc_doc2 = marrow.cyto_core.DocumentRecord {
+        id: nc_doc.id
+        kind: nc_doc.kind
+        family: nc_doc.family
+        key: nc_doc.key.clone()
+        scope: nc_doc.scope
+        version: nc_doc.version + 1u32
+        created_at: nc_doc.created_at
+        retired_at: .None
+        value_json: nc_json.clone()
+    }
+    let done_task = marrow.cyto_core.TaskRecord {
+        id: ct.id
+        conversation_id: ct.conversation_id
+        parent_task_id: ct.parent_task_id
+        kind: .ToolCall {
+            call_id: nc.call_id.clone()
+            tool_name: nc.tool_name.clone()
+            replay: .Safe
+            cancel_grace_ms: 1000u64
+            phase: .AfterTool
+        }
+        state: .Terminal { outcome: .Completed { result_json: structured_output.clone() } }
+        abort_requested: false
+        background: ct.background
+        attempt: ct.attempt
+        max_attempts: ct.max_attempts
+        created_at_ms: ct.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let summary = format_nested_done_summary(false, res.duration_ms, [], .Some(structured_output.clone()), .None)
+    let done_slot = NestedToolLiveSlot {
+        call_id: nc.call_id.clone()
+        parent_call_id: nc.parent_call_id.clone()
+        parent_task_id: nc.parent_task_id
+        name: nc.tool_name.clone()
+        task_id: ct.id
+        arguments_json: nc.original_args_json.clone()
+        status: "done"
+        output: if nc.progress { .Some(structured_output.clone()) } else { .None }
+        details_json: .None
+        summary: .Some(summary)
+        started_at_ms: ct.created_at_ms
+        ended_at_ms: .Some(now_ms)
+    }
+    let empty_slots: Vec<NestedToolLiveSlot> = []
+    let (live_id, live_ver, live_created, live_slots) = match find_nested_live_doc(snap, ct.conversation_id) {
+        .Some((d, ld)) => (d.id, d.version + 1u32, d.created_at, ld.slots)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), empty_slots)
+    }
+    let live_json = std.json.encode(NestedLiveDoc { slots: upsert_live_slot(live_slots, done_slot) })
+    let live_doc = marrow.cyto_core.DocumentRecord {
+        id: live_id
+        kind: NESTED_LIVE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: ct.conversation_id }
+        version: live_ver
+        created_at: live_created
+        retired_at: .None
+        value_json: live_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(done_task.clone())
+        wtx.put_document(nc_doc2.clone(), false, nc_json.clone())
+        wtx.put_document(live_doc.clone(), false, live_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(res)
+}
+
+/// Admits one nested call under single-admission locking backed by real `DurableHarness`
+/// and SQLite WAL `NestedCallDoc` (`harness-nested-tools.test.ts` `#22865`).
+/// Returns `Ok((child_tid, true, .None))` to the leader that created the child task,
+/// `Ok((child_tid, false, .Some(res)))` if already settled, or `Ok((child_tid, false, .None))`
+/// if another concurrent caller already admitted it and is still running.
+pub fn DurableHarness.admit_nested_call_single(
+    mut harness: DurableHarness,
+    parent_task_id: marrow.cyto_core.TaskId,
+    parent_call_id: str,
+    key: str,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64
+) -> Result<(marrow.cyto_core.TaskId, bool, Option<NestedToolResult>), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let valid_key = match validate_nested_call_key(key) {
+        .Ok(k) => k
+        .Err(msg) => return .Err(msg)
+    }
+    let snap = session_snapshot()?
+    let .Some(parent) = snap.tasks.lookup(parent_task_id) else {
+        return .Err("Nested caller ${parent_task_id.raw} does not exist")
+    }
+    if parent.abort_requested || parent.state.is_terminal() {
+        return .Err("Nested caller ${parent_task_id.raw} has abort mark or has settled")
+    }
+    let canon_args = canonicalize_json(args_json)
+    if find_nested_call_doc(snap, parent_task_id, valid_key) is .Some((_, existing)) {
+        if existing.tool_name != tool_name || existing.canonical_args_json != canon_args {
+            return .Err("Nested call $parent_call_id/$valid_key was already made with another tool or other arguments")
+        }
+        return .Ok((existing.child_task_id, false, existing.result.clone()))
+    }
+    match harness.start_running_nested_call(
+        RunningNestedCallSpec {
+            parent_task_id
+            parent_call_id: parent_call_id.clone()
+            key: valid_key
+            tool_name: tool_name.clone()
+            args_json: args_json.clone()
+            progress: true
+            output: .None
+            details_json: .None
+        },
+        now_ms
+    )? {
+        .Ok((cid, _)) => .Ok((cid, true, .None))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Settles a parked wrapped tool task after verifying its awaited signal exists in SQLite WAL
+/// (`harness-tool-parks.test.ts` `#23386`).
+pub fn DurableHarness.complete_signalled_wrapped_tool(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    sig_def: SignalDefinition,
+    signal_key: str,
+    result_text: str,
+    now_ms: i64
+) -> Result<bool, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    match harness.read_task_signal(task_id, sig_def, signal_key, { v => v.clone() })? {
+        .Ok(.Some((status, _))) if status == "value" => {
+            let payload = "{\"text\":\"$result_text\",\"isError\":false}"
+            let _ = harness.finish_tool_call(
+                task_id,
+                payload,
+                false,
+                { _out, _err => .Keep },
+                now_ms
+            )?
+            .Ok(true)
+        }
+        .Ok(_) => .Err("Task ${task_id.raw} signal $signal_key has not been delivered")
+        .Err(e) => .Err(e)
+    }
+}
+
