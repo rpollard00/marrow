@@ -198,6 +198,9 @@ pub fn dispatch_server_sock_command(
             w.field_str("kind", "running")
             w.field_u64("port", port.to_u64())
             w.field_i64("pid", pid.to_i64())
+            w.field_array("workers") { mut _w => }
+            w.field_str("version", ROAMD_VERSION)
+            w.field_i64("startedAt", 0)
             w.field_i64("commitSeq", store.last_seq)
             w.field_u64("places", places_count)
             w.field_u64("things", things_count)
@@ -1291,4 +1294,277 @@ pub fn validate_supervisor_status_json(raw: str) -> Result<NormalizedSupervisorS
         }
     }
     .Ok(NormalizedSupervisorStatus { kind: kind_s, pid, server })
+}
+
+// ===========================================================================
+// Timed take-guard, live probe states, step waiter, and stop-with-workers
+// (`command.test.ts` #8062-#8069)
+// ===========================================================================
+
+priv fn ls_sleep_ms(ms: i32) -> () needs { RoamNetFfi } {
+    let fds: Vec<i32> = []
+    let rev: Vec<u32> = []
+    let _ = RoamNetFfi.poll_fds(
+        fds.view_of(),
+        mut rev.items.slice_mut(0u64, 0u64),
+        if ms < 1 { 1 } else { ms },
+    )
+}
+
+@derive(Eq, Show)
+pub enum SocketProbeState {
+    Running { status: NormalizedServerStatus }
+    Starting { status: NormalizedServerStatus }
+    NotAnswering
+    SupervisorNotAnswering
+    NotRunning
+}
+
+/// Probes `server.sock` (and `supervisor.sock` when `server.sock` is absent), distinguishing a
+/// hung server/supervisor (`NotAnswering` / `SupervisorNotAnswering`) from one that is not
+/// running (`NotRunning`) (`#8062`, `#8066`).
+pub fn probe_daemon_socket_state(
+    data_dir: str,
+    timeout_ms: i64,
+    xdg_runtime_dir: Option<str>,
+) -> SocketProbeState needs { RoamNetFfi, std.sys.Fs } {
+    let srv_sock = std.path.join(data_dir, "server.sock")
+    let has_srv = (try std.sys.Fs.exists(srv_sock)).ok() ?? false
+    if has_srv {
+        match exchange_local_socket(srv_sock, "{\"kind\":\"status\"}", timeout_ms, xdg_runtime_dir) {
+            .Ok(.Answered { raw_json }) => {
+                match validate_server_status_json(raw_json) {
+                    .Ok(st) if st.kind == "running" => return .Running { status: st }
+                    .Ok(st) if st.kind == "starting" => return .Starting { status: st }
+                    _ => return .NotAnswering
+                }
+            }
+            .Ok(.Silent) => return .NotAnswering
+            .Ok(.None) => {}
+            .Err(_) => return .NotAnswering
+        }
+    }
+    let sup_sock = std.path.join(data_dir, "supervisor.sock")
+    let has_sup = (try std.sys.Fs.exists(sup_sock)).ok() ?? false
+    if has_sup {
+        match exchange_local_socket(sup_sock, "{\"kind\":\"status\"}", timeout_ms, xdg_runtime_dir) {
+            .Ok(.Answered { raw_json }) => {
+                match validate_supervisor_status_json(raw_json) {
+                    .Ok(st) if st.kind == "supervising" => {
+                        return .Starting {
+                            status: NormalizedServerStatus { kind: "starting", pid: st.pid },
+                        }
+                    }
+                    _ => return .SupervisorNotAnswering
+                }
+            }
+            .Ok(.Silent) => return .SupervisorNotAnswering
+            .Ok(.None) => return .NotRunning
+            .Err(_) => return .SupervisorNotAnswering
+        }
+    }
+    .NotRunning
+}
+
+/// Polls `server.sock` until `kind == "running"`, collecting each distinct `"starting: <step>"`
+/// line once in order (`#8064`).
+pub fn wait_for_server_start(
+    data_dir: str,
+    timeout_ms: u64,
+    xdg_runtime_dir: Option<str>,
+) -> Result<(u64, Vec<str>), str> needs { RoamNetFfi, std.sys.Fs } {
+    let srv_sock = std.path.join(data_dir, "server.sock")
+    let deadline_ns = RoamNetFfi.monotonic_ns() + (timeout_ms * 1_000_000u64)
+    let raw_steps: Vec<str> = []
+    loop () {
+        match exchange_local_socket(srv_sock, "{\"kind\":\"status\"}", 1000, xdg_runtime_dir) {
+            .Ok(.Answered { raw_json }) => {
+                match validate_server_status_json(raw_json) {
+                    .Ok(st) if st.kind == "running" => {
+                        return .Ok((st.port, format_starting_step_lines(raw_steps.view_of())))
+                    }
+                    .Ok(st) if st.kind == "starting" => {
+                        if st.step is .Some(step) && !step.is_empty() {
+                            raw_steps.push(step)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if RoamNetFfi.monotonic_ns() >= deadline_ns {
+            return .Err("the server on $data_dir did not finish starting within ${timeout_ms} ms")
+        }
+        ls_sleep_ms(20)
+        continue()
+    }
+}
+
+@derive(Eq, Show)
+pub struct StopServerOutcome {
+    pub killed: bool
+    pub not_answering: bool
+    pub stops_sent: u64
+    pub killed_pids: Vec<i32>
+}
+
+priv fn ls_kill_if_alive(pid: i32, mut killed_pids: Vec<i32>) -> () needs { RoamNetFfi } {
+    if pid <= 1 { return }
+    if posix_pid_alive(pid) {
+        let _ = posix_kill_pid(pid, 9)
+        if !killed_pids.contains(pid) {
+            killed_pids.push(pid)
+        }
+    }
+}
+
+/// Stops a running server over `server.sock` (and its supervisor over `supervisor.sock` if present):
+/// - retries `stop` when a `starting` server replies with its status instead of `"stopping"` (`#8065`);
+/// - never asks `supervisor.sock` until the `server.sock` ask has fully ended (`#8069`);
+/// - on timeout, sends `SIGKILL` to each reported worker PID (plus server/supervisor PIDs) (`#8063`);
+/// - if `server.sock` is hung (silent timeout) with no supervisor, reports `not_answering` (`#8062`).
+pub fn stop_server_and_workers(
+    data_dir: str,
+    wait_ms: u64,
+    xdg_runtime_dir: Option<str>,
+) -> StopServerOutcome needs { RoamNetFfi, std.sys.Fs } {
+    let srv_sock = std.path.join(data_dir, "server.sock")
+    let sup_sock = std.path.join(data_dir, "supervisor.sock")
+    let deadline_ns = RoamNetFfi.monotonic_ns() + (wait_ms * 1_000_000u64)
+    let srv_pid: i32 = -1
+    let worker_pids: Vec<i32> = []
+    let stops_sent: u64 = 0u64
+    let srv_silent = false
+    let srv_answered_stop = false
+
+    // 1. Ask server status to capture PID and worker PIDs (completes before touching supervisor).
+    let ask_ms = if wait_ms < 1000u64 { wait_ms.to_i64() } else { 1000 }
+    match exchange_local_socket(srv_sock, "{\"kind\":\"status\"}", ask_ms, xdg_runtime_dir) {
+        .Ok(.Answered { raw_json }) => {
+            if validate_server_status_json(raw_json) is .Ok(st) {
+                srv_pid = st.pid.to_i32()
+                for i in 0..st.workers.len() {
+                    worker_pids.push(st.workers[i].to_i32())
+                }
+            }
+        }
+        .Ok(.Silent) => { srv_silent = true }
+        .Ok(.None) => {}
+        .Err(_) => { srv_silent = true }
+    }
+
+    // 2. If server answered status, send stop (retrying if it replies `starting`).
+    if !srv_silent {
+        loop () {
+            stops_sent += 1u64
+            let rem_ns = if deadline_ns > RoamNetFfi.monotonic_ns() { deadline_ns - RoamNetFfi.monotonic_ns() } else { 0u64 }
+            let rem_ms = (rem_ns / 1_000_000u64).to_i64()
+            let t_ms = if rem_ms < 50 { 50 } else { rem_ms }
+            match exchange_local_socket(srv_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", t_ms, xdg_runtime_dir) {
+                .Ok(.Answered { raw_json }) => {
+                    if is_clean_stop_reply(.Some(raw_json.clone())) {
+                        srv_answered_stop = true
+                        break
+                    }
+                    if validate_server_status_json(raw_json) is .Ok(st) && st.kind == "starting" {
+                        if RoamNetFfi.monotonic_ns() < deadline_ns {
+                            ls_sleep_ms(20)
+                            continue()
+                        }
+                    }
+                    break
+                }
+                .Ok(.Silent) => {
+                    srv_silent = true
+                    break
+                }
+                .Ok(.None) => {
+                    srv_answered_stop = true
+                    break
+                }
+                .Err(_) => break
+            }
+        }
+    }
+
+    // Wait for server and its workers to exit cleanly before killing.
+    // If `server.sock` is already removed and no reported workers remain alive, treat as cleanly stopped (`#8065`).
+    if srv_answered_stop {
+        while RoamNetFfi.monotonic_ns() < deadline_ns {
+            let workers_alive = false
+            for i in 0..worker_pids.len() {
+                if worker_pids[i] > 1 && posix_pid_alive(worker_pids[i]) {
+                    workers_alive = true
+                }
+            }
+            let sock_exists = (try std.sys.Fs.exists(srv_sock)).ok() ?? false
+            let srv_alive = srv_pid > 1 && posix_pid_alive(srv_pid)
+            if !workers_alive && (!srv_alive || !sock_exists) {
+                return StopServerOutcome {
+                    killed: false,
+                    not_answering: false,
+                    stops_sent,
+                    killed_pids: [],
+                }
+            }
+            ls_sleep_ms(25)
+        }
+    }
+
+    // 3. Only AFTER server ask has completely ended, query supervisor.sock (if present).
+    let has_sup = (try std.sys.Fs.exists(sup_sock)).ok() ?? false
+    let sup_pid: i32 = -1
+    if has_sup {
+        match exchange_local_socket(sup_sock, "{\"kind\":\"status\"}", ask_ms, xdg_runtime_dir) {
+            .Ok(.Answered { raw_json }) => {
+                if validate_supervisor_status_json(raw_json) is .Ok(sup_st) {
+                    sup_pid = sup_st.pid.to_i32()
+                    if srv_pid <= 1 {
+                        if sup_st.server is .Some(sp) {
+                            srv_pid = sp.to_i32()
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = exchange_local_socket(sup_sock, "{\"kind\":\"stop\"}", 300, xdg_runtime_dir)
+    }
+
+    // 4. If server hung with no supervisor and no known worker PIDs to reap, report not_answering.
+    if srv_silent && !has_sup && worker_pids.is_empty() {
+        return StopServerOutcome {
+            killed: false,
+            not_answering: true,
+            stops_sent,
+            killed_pids: [],
+        }
+    }
+
+    // 5. Escalate to SIGKILL for any surviving reported workers, server, and supervisor.
+    let killed_pids: Vec<i32> = []
+    for i in 0..worker_pids.len() {
+        ls_kill_if_alive(worker_pids[i], mut killed_pids)
+    }
+    ls_kill_if_alive(srv_pid, mut killed_pids)
+    ls_kill_if_alive(sup_pid, mut killed_pids)
+    if !killed_pids.is_empty() {
+        for _ in 0..40u64 {
+            let still = false
+            for i in 0..killed_pids.len() {
+                if posix_pid_alive(killed_pids[i]) {
+                    still = true
+                }
+            }
+            if !still { break }
+            ls_sleep_ms(15)
+        }
+    }
+    StopServerOutcome {
+        killed: !killed_pids.is_empty(),
+        not_answering: srv_silent && killed_pids.is_empty(),
+        stops_sent,
+        killed_pids,
+    }
 }

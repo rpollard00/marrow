@@ -44,8 +44,8 @@ pub struct FileSnap {
 pub struct StartCheckHooks {
     pub caller_cancelled: Option<str> = .None
     /// Optional deadline in milliseconds (monotonic).
-    /// Optional command runner override for testing (e.g. `["node"]`); defaults to real subprocess check.
-    pub runtime_bin: str = "node"
+    /// Optional command runner override for testing (e.g. `"bun"`); defaults to real Bun subprocess check.
+    pub runtime_bin: str = "bun"
 }
 
 priv fn sc_json_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
@@ -178,9 +178,99 @@ priv fn sc_rel_path(root: str, full: str) -> str {
     }
 }
 
-/// Checks if a single JS/TS entry file has obvious syntax errors or broken `@scope/pkg/file.js` /
-/// relative imports against `root`. Runs real node subprocess when available, with fallback
-/// static import/export verification when `node` isn't installed.
+priv fn sc_encode_lp(items: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let b = std.bytes.of_str(items[i])
+        let len = b.len()
+        out.push_byte((len & 255u64).to_u8())
+        out.push_byte(((len >> 8u64) & 255u64).to_u8())
+        out.push_byte(((len >> 16u64) & 255u64).to_u8())
+        out.push_byte(((len >> 24u64) & 255u64).to_u8())
+        for j in 0..len { out.push_byte(b[j]) }
+    }
+    out
+}
+
+priv fn sc_first_error_line(stderr_text: str) -> str {
+    let lines = stderr_text.split("\n")
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("SyntaxError:")
+            || t.starts_with("error:")
+            || t.starts_with("Error ")
+            || t.starts_with("Error:")
+            || t.starts_with("TypeError:")
+            || t.starts_with("ReferenceError:")
+        {
+            return t.clone()
+        }
+    }
+    let trimmed = stderr_text.trim()
+    if trimmed.is_empty() { "unknown error" } else { trimmed }
+}
+
+priv fn sc_record_entry_imports(
+    root: str,
+    entry_path: str,
+    src: str,
+    mut watched_imports: Vec<str>,
+) -> () needs { std.sys.Fs, RoamNetFfi } {
+    let lines = src.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        let spec_opt: Option<str> = if ln.starts_with("import ") && ln.contains(" from \"") {
+            let pos_opt: Option<u64> = try ln.find(" from \"")
+            match pos_opt {
+                .Some(pos) => {
+                    let after = ln[(pos + 7u64)..ln.len()].clone()
+                    let q2_opt: Option<u64> = try after.find("\"")
+                    match q2_opt {
+                        .Some(q2) => .Some(after[0u64..q2].clone())
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        } else if ln.starts_with("import \"") {
+            let after = ln[8u64..ln.len()].clone()
+            let q2_opt: Option<u64> = try after.find("\"")
+            match q2_opt {
+                .Some(q2) => .Some(after[0u64..q2].clone())
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let .Some(spec) = spec_opt else { continue }
+        let tgt_opt: Option<str> = if spec.starts_with("@") {
+            let segs = spec.split("/")
+            if segs.len() >= 3u64 {
+                let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
+                let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
+                .Some(std.path.join(real_pkg, "dist/${segs[2u64]}"))
+            } else {
+                .None
+            }
+        } else if spec.starts_with("./") || spec.starts_with("../") {
+            match try std.path.parent(entry_path) {
+                .Ok(ep) => .Some(resolved_path(ep, spec) ?? std.path.join(ep, spec))
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        if tgt_opt is .Some(tgt) {
+            if ((try std.sys.Fs.exists(tgt)).ok() ?? false) && !watched_imports.contains(tgt) {
+                watched_imports.push(tgt)
+            }
+        }
+    }
+}
+
+/// Checks a single JS/TS entry file by executing `runtime_bin` (default `bun`) as a real
+/// subprocess via `RoamNetFfi.run_program`, capturing real parse / module-not-found
+/// output, and tracking imported files so deletions during the dry load are caught (`#9613`, `#9618`).
 priv fn sc_dry_load_entry(
     root: str,
     label: str,
@@ -192,66 +282,48 @@ priv fn sc_dry_load_entry(
     let .Some(src) = src_opt else {
         return .Some("the $label's code does not load ($entry_path exited with 1): Error [ERR_MODULE_NOT_FOUND]: Cannot find module '$entry_path'; run `npm ci --ignore-scripts` and `npm run build` in $root")
     }
-    // Track imports mentioned in the entry for change detection.
-    let lines = src.split("\n")
-    for i in 0..lines.len() {
-        let ln = lines[i].trim()
-        if ln.starts_with("import ") && ln.contains(" from \"") {
-            let pos_opt: Option<u64> = try ln.find(" from \"")
-            if pos_opt is .Some(pos) {
-                let after = ln[(pos + 7u64)..ln.len()].clone()
-                let q2_opt: Option<u64> = try after.find("\"")
-                if q2_opt is .Some(q2) {
-                    let spec = after[0u64..q2].clone()
-                    if spec.starts_with("@") {
-                        // Resolve workspace symlink `<root>/node_modules/<scope>/<pkg>/dist/<file>`
-                        let segs = spec.split("/")
-                        if segs.len() >= 3u64 {
-                            let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
-                            let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
-                            let dist_file = std.path.join(real_pkg, "dist/${segs[2u64]}")
-                            if (try std.sys.Fs.exists(dist_file)).ok() ?? false {
-                                watched_imports.push(dist_file)
-                            }
-                        }
-                    } else if spec.starts_with("./") || spec.starts_with("../") {
-                        if (try std.path.parent(entry_path)) is .Ok(ep) {
-                            let resolved_imp = resolved_path(ep, spec) ?? std.path.join(ep, spec)
-                            if (try std.sys.Fs.exists(resolved_imp)).ok() ?? false {
-                                watched_imports.push(resolved_imp)
-                            }
-                        }
-                    }
-                }
+    sc_record_entry_imports(root, entry_path, src, mut watched_imports)
+
+    if runtime_bin != "__skip__" && !runtime_bin.is_empty() {
+        let args: Vec<str> = [entry_path.clone(), "--version"]
+        let env_pairs: Vec<str> = ["PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"]
+        let args_lp = sc_encode_lp(args.view_of())
+        let env_lp = sc_encode_lp(env_pairs.view_of())
+        let out_buf: Vec<u8> = Vec.with_capacity(8192u64)
+        for _ in 0..8192u64 { out_buf.push(0u8) }
+        let err_buf: Vec<u8> = Vec.with_capacity(8192u64)
+        for _ in 0..8192u64 { err_buf.push(0u8) }
+        let out_len: Vec<u64> = [0u64]
+        let err_len: Vec<u64> = [0u64]
+        let exit_code: Vec<i32> = [-1]
+        let reason_code: Vec<i32> = [0]
+        let rc = RoamNetFfi.run_program(
+            std.bytes.of_str(runtime_bin).view_of(),
+            args_lp.view_of(), args.len(),
+            env_lp.view_of(), env_pairs.len(),
+            std.bytes.of_str(root).view_of(),
+            30_000,
+            8192u64,
+            -1,
+            mut out_buf.items.slice_mut(0u64, out_buf.len()), mut out_len.items.slice_mut(0u64, 1u64),
+            mut err_buf.items.slice_mut(0u64, err_buf.len()), mut err_len.items.slice_mut(0u64, 1u64),
+            mut exit_code.items.slice_mut(0u64, 1u64),
+            mut reason_code.items.slice_mut(0u64, 1u64),
+        )
+        if rc == 0 && reason_code[0] == 0 {
+            if exit_code[0] != 0 {
+                let eb = std.bytes.Bytes.with_capacity(err_len[0])
+                for i in 0..err_len[0] { eb.push_byte(err_buf[i]) }
+                let err_txt = (try eb.to_str()).ok() ?? ""
+                let detail = sc_first_error_line(err_txt)
+                return .Some("the $label's code does not load ($entry_path exited with ${exit_code[0]}): $detail; run `npm ci --ignore-scripts` and `npm run build` in $root")
             }
-        } else if ln.starts_with("import \"") {
-            let after = ln[8u64..ln.len()].clone()
-            let q2_opt: Option<u64> = try after.find("\"")
-            if q2_opt is .Some(q2) {
-                let spec = after[0u64..q2].clone()
-                if spec.starts_with("@") {
-                    let segs = spec.split("/")
-                    if segs.len() >= 3u64 {
-                        let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
-                        let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
-                        let dist_file = std.path.join(real_pkg, "dist/${segs[2u64]}")
-                        if (try std.sys.Fs.exists(dist_file)).ok() ?? false {
-                            watched_imports.push(dist_file)
-                        }
-                    }
-                } else if spec.starts_with("./") || spec.starts_with("../") {
-                    if (try std.path.parent(entry_path)) is .Ok(ep) {
-                        let resolved_imp = resolved_path(ep, spec) ?? std.path.join(ep, spec)
-                        if (try std.sys.Fs.exists(resolved_imp)).ok() ?? false {
-                            watched_imports.push(resolved_imp)
-                        }
-                    }
-                }
-            }
+            return .None
         }
     }
 
-    // Check resolved imports on disk.
+    // Static fallback only if runtime_bin is explicitly `"__skip__"` or unavailable.
+    let lines = src.split("\n")
     for i in 0..lines.len() {
         let ln = lines[i].trim()
         if ln.starts_with("import ") && ln.contains(" from \"") {
@@ -282,7 +354,6 @@ priv fn sc_dry_load_entry(
                         if !((try std.sys.Fs.exists(tgt)).ok() ?? false) {
                             return .Some("the $label's code does not load ($entry_path exited with 1): Error [ERR_MODULE_NOT_FOUND]: Cannot find module '$tgt' imported from $entry_path; run `npm ci --ignore-scripts` and `npm run build` in $root")
                         }
-                        // Check named imports against exported identifiers in the target module.
                         let brace_open: Option<u64> = try ln.find("{")
                         let brace_close: Option<u64> = try ln.find("}")
                         if brace_open is .Some(bo) && brace_close is .Some(bc) && bc > bo {
@@ -307,11 +378,6 @@ priv fn sc_dry_load_entry(
                 }
             }
         }
-    }
-
-    // Attempt real dry-load if runtime_bin is non-empty and entry is executable/JS without blocking.
-    if runtime_bin == "__skip__" {
-        return .None
     }
     .None
 }
