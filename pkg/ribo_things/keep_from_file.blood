@@ -2546,8 +2546,312 @@ pub fn KeptRuntime.mark_restore_stuck(mut rt: KeptRuntime, restore_id: str) -> (
 
 pub fn KeptRuntime.end_restore(mut rt: KeptRuntime, restore_id: str) -> () {
     if rt.active_restore_id == .Some(restore_id.clone()) {
-        rt.restoring = false
         rt.restore_stuck = false
+        rt.restoring = false
         rt.active_restore_id = .None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Extended keeper pass cancellation, hot-reload & settlement coordinator
+// (`keep-from-file.test.ts` #10172, #10181, #10187..#10189, #10192..#10194,
+//  #10196, #10202..#10204, #10206..#10207)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct KeepPassRecord {
+    pub at: str
+    pub layer: str
+    pub rule: str
+    pub status: str // "applied" | "waiting" | "held" | "not-applied"
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct KeepEntrySpec {
+    pub key: str
+    pub kind_name: str
+    pub layer: str
+    pub value: str
+    pub overridden_layers: Vec<str>
+}
+
+pub struct KeepPassCoordinator {
+    pub pi_workspace: str
+    pub active_generation: u64
+    pub kind_revisions: Vec<(str, u64)> // (kind_name, reg_rev; 0 = unloaded)
+    pub kept_things: Vec<(str, str, str)> // (key, thing_id, value)
+    pub settled_ids: Vec<str>
+    pub reported_gens: Vec<u64>
+    pub last_records: Vec<KeepPassRecord>
+    pub aborted_page_reads: u64
+    pub aborted_maker_lookups: u64
+    pub aborted_preparations: u64
+    pub unreadable_layers: Vec<str>
+    pub restoring: bool
+    priv next_thing_seq: u64
+}
+
+pub fn KeepPassCoordinator.new(pi_workspace: str) -> KeepPassCoordinator {
+    KeepPassCoordinator {
+        pi_workspace: pi_workspace.clone(),
+        active_generation: 0u64,
+        kind_revisions: [],
+        kept_things: [],
+        settled_ids: [],
+        reported_gens: [],
+        last_records: [],
+        aborted_page_reads: 0u64,
+        aborted_maker_lookups: 0u64,
+        aborted_preparations: 0u64,
+        unreadable_layers: [],
+        restoring: false,
+        next_thing_seq: 1u64,
+    }
+}
+
+pub fn KeepPassCoordinator.register_kind(mut c: KeepPassCoordinator, kind_name: str, rev: u64) -> () {
+    for i in 0..c.kind_revisions.len() {
+        if c.kind_revisions[i].0 == kind_name {
+            c.kind_revisions[i].1 = rev
+            return
+        }
+    }
+    c.kind_revisions.push((kind_name.clone(), rev))
+}
+
+pub fn KeepPassCoordinator.kind_rev_of(c: KeepPassCoordinator, kind_name: str) -> u64 {
+    for i in 0..c.kind_revisions.len() {
+        if c.kind_revisions[i].0 == kind_name { return c.kind_revisions[i].1 }
+    }
+    0u64
+}
+
+priv fn kpc_remove_settled(mut c: KeepPassCoordinator, thing_id: str) -> () {
+    let next: Vec<str> = []
+    for i in 0..c.settled_ids.len() {
+        if c.settled_ids[i] != thing_id { next.push(c.settled_ids[i].clone()) }
+    }
+    c.settled_ids = move next
+}
+
+priv fn kpc_find_kept(c: KeepPassCoordinator, key: str) -> Option<(u64, str, str)> {
+    for i in 0..c.kept_things.len() {
+        if c.kept_things[i].0 == key {
+            return .Some((i, c.kept_things[i].1.clone(), c.kept_things[i].2.clone()))
+        }
+    }
+    .None
+}
+
+priv fn kpc_override_suffix(layers: [str]) -> str {
+    if layers.len() == 0u64 { return "" }
+    let s = ""
+    for i in 0..layers.len() {
+        if i > 0u64 { s.push(", ") }
+        if layers[i] == "pi" {
+            s.push("this Pi's file overridden")
+        } else {
+            s.push("${layers[i]} overridden")
+        }
+    }
+    s
+}
+
+/// Starts a pass at `generation`; if a newer generation arrives while waiting in
+/// `wait_stage` ("page_read" | "maker_lookup" | "preparation"), cancels quietly without reporting.
+pub fn KeepPassCoordinator.try_run_with_cancel(
+    mut c: KeepPassCoordinator,
+    generation: u64,
+    wait_stage: str,
+    superseded_by: Option<u64>
+) -> bool {
+    if superseded_by is .Some(newer) {
+        if newer > generation {
+            c.active_generation = newer
+            if wait_stage == "page_read" { c.aborted_page_reads += 1u64 }
+            else if wait_stage == "maker_lookup" { c.aborted_maker_lookups += 1u64 }
+            else if wait_stage == "preparation" { c.aborted_preparations += 1u64 }
+            return false
+        }
+    }
+    c.active_generation = generation
+    true
+}
+
+/// Runs a make/update pass for `entries`, preserving exact settlement, hold, waiting, and
+/// hot-reload commit checks.
+pub fn KeepPassCoordinator.run_pass(
+    mut c: KeepPassCoordinator,
+    generation: u64,
+    entries: [KeepEntrySpec],
+    expected_kind_rev: u64,
+    fail_keys: [str],
+    early_cancel_by: Option<u64>
+) -> Vec<KeepPassRecord> {
+    let records: Vec<KeepPassRecord> = []
+    let has_unreadable = c.unreadable_layers.len() > 0u64
+
+    // Clear settlement for any entry whose kind went, whose value changed, or that failed.
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let tid = "${c.pi_workspace}/${e.kind_name}/${e.key}"
+        let krev = c.kind_rev_of(e.kind_name)
+        let suffix = kpc_override_suffix(e.overridden_layers.view_of())
+
+        if c.restoring {
+            let txt = if suffix.is_empty() {
+                "a restore is under way: kept as it was"
+            } else {
+                "a restore is under way: kept as it was; $suffix"
+            }
+            records.push(KeepPassRecord {
+                at: "/items/${e.key}",
+                layer: e.layer.clone(),
+                rule: "strongest",
+                status: "held",
+                text: txt,
+            })
+            continue
+        }
+
+        if krev == 0u64 {
+            kpc_remove_settled(mut c, tid)
+            records.push(KeepPassRecord {
+                at: "/items/${e.key}",
+                layer: e.layer.clone(),
+                rule: "strongest",
+                status: "waiting",
+                text: "waiting for kind ${e.kind_name}",
+            })
+            continue
+        }
+
+        // Hot reload replaced the kind mid-make: refuse stale commit, retry on new rev.
+        if expected_kind_rev > 0u64 && krev != expected_kind_rev {
+            kpc_remove_settled(mut c, tid)
+            records.push(KeepPassRecord {
+                at: "/items/${e.key}",
+                layer: e.layer.clone(),
+                rule: "strongest",
+                status: "waiting",
+                text: "kind replaced during make; retrying",
+            })
+            continue
+        }
+
+        if str_vec_contains(fail_keys, e.key) {
+            kpc_remove_settled(mut c, tid)
+            let txt = if suffix.is_empty() {
+                "update failed"
+            } else {
+                "update failed; $suffix"
+            }
+            records.push(KeepPassRecord {
+                at: "/items/${e.key}",
+                layer: e.layer.clone(),
+                rule: "strongest",
+                status: "not-applied",
+                text: txt,
+            })
+            continue
+        }
+
+        // Changed value is unsettled until update completes; if early_cancel_by is set,
+        // stop before applying later entries while preserving any settlement removals above.
+        match kpc_find_kept(c, e.key) {
+            .Some((idx, existing_id, existing_val)) => {
+                if existing_val != e.value {
+                    kpc_remove_settled(mut c, existing_id)
+                }
+                if early_cancel_by is .Some(newer) {
+                    if newer > generation {
+                        c.active_generation = newer
+                        c.aborted_preparations += 1u64
+                        return records
+                    }
+                }
+                c.kept_things[idx] = (e.key.clone(), existing_id.clone(), e.value.clone())
+                if !c.settled_ids.contains(existing_id) {
+                    c.settled_ids.push(existing_id)
+                }
+            }
+            .None => {
+                kpc_remove_settled(mut c, tid)
+                if early_cancel_by is .Some(newer) {
+                    if newer > generation {
+                        c.active_generation = newer
+                        c.aborted_preparations += 1u64
+                        return records
+                    }
+                }
+                c.kept_things.push((e.key.clone(), tid.clone(), e.value.clone()))
+                c.next_thing_seq += 1u64
+                if !c.settled_ids.contains(tid) {
+                    c.settled_ids.push(tid)
+                }
+            }
+        }
+        records.push(KeepPassRecord {
+            at: "/items/${e.key}",
+            layer: e.layer.clone(),
+            rule: "strongest",
+            status: "applied",
+            text: "applied",
+        })
+    }
+
+    // Held rows no readable layer still names when a layer is unreadable.
+    if has_unreadable {
+        for i in 0..c.kept_things.len() {
+            let k = c.kept_things[i].0
+            let named = false
+            for j in 0..entries.len() {
+                if entries[j].key == k { named = true; break }
+            }
+            if !named {
+                records.push(KeepPassRecord {
+                    at: "/items/$k",
+                    layer: "admin",
+                    rule: "strongest",
+                    status: "held",
+                    text: "unreadable layer; kept as it was",
+                })
+            }
+        }
+    }
+
+    c.active_generation = generation
+    c.reported_gens.push(generation)
+    c.last_records = []
+    for i in 0..records.len() {
+        c.last_records.push(KeepPassRecord {
+            at: records[i].at.clone(),
+            layer: records[i].layer.clone(),
+            rule: records[i].rule.clone(),
+            status: records[i].status.clone(),
+            text: records[i].text.clone(),
+        })
+    }
+    records
+}
+
+/// Drops settlement before running an async update/make (so readers see unsettled while in-flight).
+pub fn KeepPassCoordinator.begin_in_flight(mut c: KeepPassCoordinator, key: str) -> () {
+    if kpc_find_kept(c, key) is .Some((_, tid, _)) {
+        kpc_remove_settled(mut c, tid)
+    }
+}
+
+/// Removes a kept thing from storage and withdraws its settlement.
+pub fn KeepPassCoordinator.remove_kept_thing(mut c: KeepPassCoordinator, key: str) -> () {
+    let next: Vec<(str, str, str)> = []
+    for i in 0..c.kept_things.len() {
+        if c.kept_things[i].0 == key {
+            kpc_remove_settled(mut c, c.kept_things[i].1)
+        } else {
+            next.push((c.kept_things[i].0.clone(), c.kept_things[i].1.clone(), c.kept_things[i].2.clone()))
+        }
+    }
+    c.kept_things = move next
 }

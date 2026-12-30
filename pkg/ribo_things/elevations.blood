@@ -506,31 +506,56 @@ pub fn ElevationStore.role_at(mut s: ElevationStore, workspace_id: str, party_ke
     fails { ThingsError }
 {
     s.role_walks += 1u64
+    let party_keys: Vec<str> = [party_key.clone()]
+    if person_id_of_party(party_key) is .Some(pid) {
+        let g_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("SELECT group_id FROM elev_group_members WHERE person_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, pid)?
+            while st.step()? == .Row {
+                party_keys.push("group/${st.col_text(0)?}")
+            }
+        }
+        match g_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
     let cur: Option<str> = .Some(workspace_id.clone())
     let best = AccessRung.None
+    let passed_private = false
     let guard = 0u64
     while guard < 64u64 {
         guard += 1u64
         let .Some(id) = cur else { break }
         let .Some((par, is_priv, _, _)) = ws_info(s.db, id)? else { break }
-        if is_elev_active_raw(s.db, id, party_key)? {
-            return .Admin
+        for ki in 0..party_keys.len() {
+            if is_elev_active_raw(s.db, id, party_keys[ki])? {
+                return .Admin
+            }
         }
-        let r: Result<Option<AccessRung>, marrow.cyto_sqlite.SqlError> = try {
-            let st = s.db.prepare("SELECT role FROM elev_roles WHERE workspace_id = ?1 AND party_key = ?2;")?
+        let r: Result<AccessRung, marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("SELECT party_key, role FROM elev_roles WHERE workspace_id = ?1;")?
             defer st.finalize()
             st.bind_text(1, id)?
-            st.bind_text(2, party_key)?
-            if st.step()? == .Row { .Some(AccessRung.from_str(st.col_text(0)?)) } else { .None }
+            let found_best = AccessRung.None
+            while st.step()? == .Row {
+                let pk = st.col_text(0)?
+                if !str_vec_contains(party_keys.view_of(), pk) { continue }
+                let rv = AccessRung.from_str(st.col_text(1)?)
+                if rv.rank() > found_best.rank() { found_best = rv }
+            }
+            found_best
         }
-        let rv_opt = match r {
+        let rv = match r {
             .Ok(v) => v
             .Err(e) => fail map_sql_err(e)
         }
-        if rv_opt is .Some(rv) {
-            if rv.rank() > best.rank() { best = rv }
+        if rv != .None {
+            if !passed_private {
+                if rv.rank() > best.rank() { best = rv }
+            } else if rv == .Admin {
+                return .Admin
+            }
         }
-        if is_priv { break }
+        if is_priv { passed_private = true }
         cur = par
     }
     best
@@ -1674,4 +1699,683 @@ pub fn ElevationStore.pending_end_count(s: ElevationStore) -> u64
         if st.step()? == .Row { st.col_i64(0).to_u64() } else { 0u64 }
     }
     match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Session dock elevations, rail marks, Share rows & Locate rows
+// (`session-elevations.ts`, `session-elevations.test.ts` #11184..#11198)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SessionDockElevationRow {
+    pub at: str
+    pub place: str // "" when reader is not present there or cut
+    pub by: str    // "" when giver unknown / plugin / not visible
+    pub until_ms: i64
+    pub take_back: bool
+}
+
+@derive(Eq, Show)
+pub struct ShareElevationBadge {
+    pub from: Option<str> // None when set directly here
+    pub by: str
+    pub until_ms: i64
+    pub decides: bool
+    pub under: AccessRung
+}
+
+@derive(Eq, Show)
+pub struct ShareElevatedPartyRow {
+    pub party_key: str
+    pub role: AccessRung
+    pub from: Option<str>
+    pub set_role: AccessRung
+    pub by: str
+    pub elevation: Option<ShareElevationBadge>
+}
+
+@derive(Eq, Show)
+pub struct LocateElevatedRow {
+    pub workspace_id: str
+    pub person_id: str
+    pub through_group: Option<str>
+    pub by: str
+    pub until_ms: i64
+}
+
+pub struct SessionDockWatch {
+    pub dock_id: u64
+    pub session_ws: str
+    pub reader_person: str
+    pub rows: Vec<SessionDockElevationRow>
+}
+
+pub struct ShareElevationWatch {
+    pub watch_id: u64
+    pub workspace_id: str
+    pub rows: Vec<ShareElevatedPartyRow>
+}
+
+pub struct LocateElevationWatch {
+    pub watch_id: u64
+    pub workspace_id: str
+    pub person_id: str
+    pub row: Option<LocateElevatedRow>
+}
+
+/// Manages session dock elevation views, rail badges, Share rows, and Locate rows
+/// over a real SQLite-backed `ElevationStore`, with surgical per-session invalidation.
+pub struct SessionElevationsView {
+    pub store: ElevationStore
+    pub world_list_asks: u64
+    pub person_names: Vec<(str, str)>
+    pub cut_workspaces: Vec<str>
+    pub docks: Vec<SessionDockWatch>
+    pub share_watches: Vec<ShareElevationWatch>
+    pub locate_watches: Vec<LocateElevationWatch>
+    priv next_id: u64
+}
+
+pub fn SessionElevationsView.new(move store: ElevationStore) -> SessionElevationsView {
+    SessionElevationsView {
+        store,
+        world_list_asks: 0u64,
+        person_names: [],
+        cut_workspaces: [],
+        docks: [],
+        share_watches: [],
+        locate_watches: [],
+        next_id: 1u64,
+    }
+}
+
+pub fn SessionElevationsView.set_person_name(mut v: SessionElevationsView, person_id: str, name: str) -> () {
+    for i in 0..v.person_names.len() {
+        if v.person_names[i].0 == person_id {
+            v.person_names[i].1 = name.clone()
+            refresh_all_by_giver(mut v, person_id)
+            return
+        }
+    }
+    v.person_names.push((person_id.clone(), name.clone()))
+    refresh_all_by_giver(mut v, person_id)
+}
+
+priv fn lookup_person_name(v: SessionElevationsView, by_key: str) -> str {
+    let pid = if by_key.starts_with("person/") { by_key[7..by_key.len()].clone() } else { by_key.clone() }
+    for i in 0..v.person_names.len() {
+        if v.person_names[i].0 == pid { return v.person_names[i].1.clone() }
+    }
+    ""
+}
+
+priv fn elev_ws_is_cut(v: SessionElevationsView, ws_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let cur = ws_id.clone()
+    while !cur.is_empty() {
+        if v.cut_workspaces.contains(cur) { return true }
+        let res: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = v.store.db.prepare("SELECT parent_id FROM elev_workspaces WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            if st.step()? == .Row { .Some(st.col_text(0)?) } else { .None }
+        }
+        match res {
+            .Ok(.Some(p)) => { cur = p }
+            _ => { break }
+        }
+    }
+    false
+}
+
+priv fn elev_ws_name_of(db: marrow.cyto_sqlite.Db, ws_id: str) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT name FROM elev_ws_names WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        if st.step()? == .Row { .Some(st.col_text(0)?) } else { .None }
+    }
+    match res { .Ok(.Some(n)) => n, _ => "" }
+}
+
+priv fn reader_has_share_at(mut v: SessionElevationsView, ws_id: str, person_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if elev_ws_is_cut(v, ws_id) { return false }
+    v.store.role_at(ws_id, "person/$person_id")? == .Admin
+}
+
+priv fn compute_dock_rows(
+    mut v: SessionElevationsView,
+    session_ws: str,
+    reader_person: str
+) -> Vec<SessionDockElevationRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let agent_key = "agent/$session_ws"
+    let elevs = v.store.elevations_of(agent_key)?
+    let out: Vec<SessionDockElevationRow> = []
+    for i in 0..elevs.len() {
+        let e = elevs[i]
+        let cut = elev_ws_is_cut(v, e.at_workspace)
+        let present = !cut && v.store.role_at(e.at_workspace, "person/$reader_person")? != .None
+        let place = if present { elev_ws_name_of(v.store.db, e.at_workspace) } else { "" }
+        let take_back = !cut && v.store.role_at(e.at_workspace, "person/$reader_person")? == .Admin
+        let by = if present { lookup_person_name(v, e.by_key) } else { "" }
+        out.push(SessionDockElevationRow {
+            at: e.at_workspace.clone(),
+            place,
+            by,
+            until_ms: e.until_ms,
+            take_back,
+        })
+    }
+    out
+}
+
+pub fn SessionElevationsView.open_dock(
+    mut v: SessionElevationsView,
+    session_ws: str,
+    reader_person: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let r = v.store.role_at(session_ws, "person/$reader_person")?
+    if r == .None {
+        fail .Forbidden { reason: "reader is not present in session $session_ws" }
+    }
+    let rows = compute_dock_rows(mut v, session_ws, reader_person)?
+    let id = v.next_id
+    v.next_id += 1u64
+    v.world_list_asks += 1u64
+    v.docks.push(SessionDockWatch {
+        dock_id: id,
+        session_ws: session_ws.clone(),
+        reader_person: reader_person.clone(),
+        rows: move rows,
+    })
+    id
+}
+
+pub fn SessionElevationsView.dock_rows(v: SessionElevationsView, dock_id: u64) -> Vec<SessionDockElevationRow> {
+    let out: Vec<SessionDockElevationRow> = []
+    for i in 0..v.docks.len() {
+        if v.docks[i].dock_id == dock_id {
+            for j in 0..v.docks[i].rows.len() {
+                let r = v.docks[i].rows[j]
+                out.push(SessionDockElevationRow {
+                    at: r.at.clone(),
+                    place: r.place.clone(),
+                    by: r.by.clone(),
+                    until_ms: r.until_ms,
+                    take_back: r.take_back,
+                })
+            }
+            break
+        }
+    }
+    out
+}
+
+pub fn SessionElevationsView.take_back_from_dock(
+    mut v: SessionElevationsView,
+    dock_id: u64,
+    at_workspace: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let idx: Option<u64> = .None
+    for i in 0..v.docks.len() {
+        if v.docks[i].dock_id == dock_id { idx = .Some(i); break }
+    }
+    let .Some(di) = idx else { fail .NotFound { entity: "dock", id: "$dock_id" } }
+    let reader = v.docks[di].reader_person.clone()
+    let session_ws = v.docks[di].session_ws.clone()
+    if !reader_has_share_at(mut v, at_workspace, reader)? {
+        fail .Forbidden { reason: "reader lacks Share at $at_workspace" }
+    }
+    v.store.take_back(at_workspace, "agent/$session_ws", .None)?
+    let rows = compute_dock_rows(mut v, session_ws, reader)?
+    v.docks[di].rows = move rows
+    v.world_list_asks += 1u64
+}
+
+/// Elevates a party and refreshes ONLY the affected session's dock (never unrelated docks).
+pub fn SessionElevationsView.elevate_and_notify(
+    mut v: SessionElevationsView,
+    at_workspace: str,
+    party_key: str,
+    until_ms: i64,
+    by_key: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    v.store.elevate(at_workspace, party_key, until_ms, by_key)?
+    if party_key.starts_with("agent/") {
+        let target_session = party_key[6..party_key.len()].clone()
+        for i in 0..v.docks.len() {
+            if v.docks[i].session_ws == target_session {
+                let s_ws = v.docks[i].session_ws.clone()
+                let rp = v.docks[i].reader_person.clone()
+                v.docks[i].rows = compute_dock_rows(mut v, s_ws, rp)?
+                v.world_list_asks += 1u64
+            }
+        }
+    }
+    refresh_share_and_locate(mut v, at_workspace, party_key)?
+}
+
+/// Irrelevant events (switch, unrelated membership, someone else's role) ask 0 docks.
+pub fn SessionElevationsView.notify_switch(mut _v: SessionElevationsView, _ws: str, _thing: str, _shown: bool) -> () {}
+
+pub fn SessionElevationsView.notify_role_change(
+    mut v: SessionElevationsView,
+    at_workspace: str,
+    person_id: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    for i in 0..v.docks.len() {
+        if v.docks[i].reader_person == person_id {
+            let s_ws = v.docks[i].session_ws.clone()
+            let rp = v.docks[i].reader_person.clone()
+            v.docks[i].rows = compute_dock_rows(mut v, s_ws, rp)?
+            v.world_list_asks += 1u64
+        }
+    }
+    let _ = at_workspace
+}
+
+pub fn SessionElevationsView.add_person_to_group(
+    mut v: SessionElevationsView,
+    group_id: str,
+    person_id: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = v.store.db.prepare("INSERT OR IGNORE INTO elev_group_members (group_id, person_id) VALUES (?1, ?2);")?
+        defer st.finalize()
+        st.bind_text(1, group_id)?
+        st.bind_text(2, person_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    for i in 0..v.docks.len() {
+        if v.docks[i].reader_person == person_id {
+            let s_ws = v.docks[i].session_ws.clone()
+            let rp = v.docks[i].reader_person.clone()
+            v.docks[i].rows = compute_dock_rows(mut v, s_ws, rp)?
+            v.world_list_asks += 1u64
+        }
+    }
+}
+
+pub fn SessionElevationsView.rename_workspace(
+    mut v: SessionElevationsView,
+    workspace_id: str,
+    new_name: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    v.store.set_workspace_name(workspace_id, new_name)?
+    for i in 0..v.docks.len() {
+        for j in 0..v.docks[i].rows.len() {
+            if v.docks[i].rows[j].at == workspace_id && !v.docks[i].rows[j].place.is_empty() {
+                v.docks[i].rows[j].place = new_name.clone()
+            }
+        }
+    }
+}
+
+/// Immediately drops a cut ancestor's place name and take_back flag on held docks before sweep.
+pub fn SessionElevationsView.cut_workspace(mut v: SessionElevationsView, workspace_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if !v.cut_workspaces.contains(workspace_id) {
+        v.cut_workspaces.push(workspace_id.clone())
+    }
+    for i in 0..v.docks.len() {
+        for j in 0..v.docks[i].rows.len() {
+            if elev_ws_is_cut(v, v.docks[i].rows[j].at) {
+                v.docks[i].rows[j].place = ""
+                v.docks[i].rows[j].take_back = false
+            }
+        }
+    }
+}
+
+priv fn refresh_all_by_giver(mut v: SessionElevationsView, person_id: str) -> () {
+    let name = lookup_person_name(v, "person/$person_id")
+    if name.is_empty() { return }
+    for i in 0..v.docks.len() {
+        for j in 0..v.docks[i].rows.len() {
+            if !v.docks[i].rows[j].place.is_empty() {
+                v.docks[i].rows[j].by = name.clone()
+            }
+        }
+    }
+}
+
+/// Live rail badge count: number of active elevations on `agent/<session_ws>`.
+pub fn SessionElevationsView.rail_elevated_count(v: SessionElevationsView, session_ws: str) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    v.store.elevations_of("agent/$session_ws")?.len()
+}
+
+priv fn compute_share_row(
+    v: SessionElevationsView,
+    workspace_id: str,
+    party_key: str
+) -> Option<ShareElevatedPartyRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    // Find underlying non-elevation role at workspace_id.
+    let under_res: Result<Option<AccessRung>, marrow.cyto_sqlite.SqlError> = try {
+        let st = v.store.db.prepare("SELECT role FROM elev_roles WHERE workspace_id = ?1 AND party_key = ?2;")?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, party_key)?
+        if st.step()? == .Row { .Some(AccessRung.from_str(st.col_text(0)?)) } else { .None }
+    }
+    let under: AccessRung = match under_res { .Ok(.Some(r)) => r, _ => AccessRung.None }
+    // Walk up workspace chain looking for an active elevation.
+    let cur = workspace_id.clone()
+    let found_elev: Option<(str, i64, str)> = .None
+    while !cur.is_empty() {
+        let el_res: Result<Option<(i64, str)>, marrow.cyto_sqlite.SqlError> = try {
+            let st = v.store.db.prepare(
+                "SELECT until_ms, by_key FROM elev_elevations WHERE at_workspace = ?1 AND party_key = ?2;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            st.bind_text(2, party_key)?
+            if st.step()? == .Row { .Some((st.col_i64(0), st.col_text(1)?)) } else { .None }
+        }
+        if el_res is .Ok(.Some((u, bk))) {
+            found_elev = .Some((cur.clone(), u, bk))
+            break
+        }
+        let p_res: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = v.store.db.prepare("SELECT parent_id FROM elev_workspaces WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            if st.step()? == .Row { .Some(st.col_text(0)?) } else { .None }
+        }
+        match p_res { .Ok(.Some(p)) => { cur = p }, _ => { break } }
+    }
+    match found_elev {
+        .Some((at_ws, until_ms, bk)) => {
+            let from_opt: Option<str> = if at_ws == workspace_id { .None } else { .Some(at_ws.clone()) }
+            let by_name = lookup_person_name(v, bk)
+            .Some(ShareElevatedPartyRow {
+                party_key: party_key.clone(),
+                role: .Admin,
+                from: match from_opt { .Some(s) => .Some(s.clone()), .None => .None },
+                set_role: .Admin,
+                by: by_name.clone(),
+                elevation: .Some(ShareElevationBadge {
+                    from: from_opt,
+                    by: by_name,
+                    until_ms,
+                    decides: true,
+                    under,
+                }),
+            })
+        }
+        .None => {
+            if under == .None { return .None }
+            .Some(ShareElevatedPartyRow {
+                party_key: party_key.clone(),
+                role: under,
+                from: .None,
+                set_role: under,
+                by: "",
+                elevation: .None,
+            })
+        }
+    }
+}
+
+pub fn SessionElevationsView.open_share_watch(
+    mut v: SessionElevationsView,
+    workspace_id: str,
+    party_keys: [str]
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows: Vec<ShareElevatedPartyRow> = []
+    for i in 0..party_keys.len() {
+        if compute_share_row(v, workspace_id, party_keys[i])? is .Some(r) {
+            rows.push(move r)
+        }
+    }
+    let id = v.next_id
+    v.next_id += 1u64
+    v.share_watches.push(ShareElevationWatch {
+        watch_id: id,
+        workspace_id: workspace_id.clone(),
+        rows: move rows,
+    })
+    id
+}
+
+pub fn SessionElevationsView.share_watch_row(
+    v: SessionElevationsView,
+    watch_id: u64,
+    party_key: str
+) -> Option<ShareElevatedPartyRow> {
+    for i in 0..v.share_watches.len() {
+        if v.share_watches[i].watch_id == watch_id {
+            for j in 0..v.share_watches[i].rows.len() {
+                let r = v.share_watches[i].rows[j]
+                if r.party_key == party_key {
+                    return .Some(ShareElevatedPartyRow {
+                        party_key: r.party_key.clone(),
+                        role: r.role,
+                        from: match r.from { .Some(s) => .Some(s.clone()), .None => .None },
+                        set_role: r.set_role,
+                        by: r.by.clone(),
+                        elevation: match r.elevation {
+                            .Some(b) => .Some(ShareElevationBadge {
+                                from: match b.from { .Some(s) => .Some(s.clone()), .None => .None },
+                                by: b.by.clone(),
+                                until_ms: b.until_ms,
+                                decides: b.decides,
+                                under: b.under,
+                            }),
+                            .None => .None,
+                        },
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn compute_locate_row(
+    v: SessionElevationsView,
+    workspace_id: str,
+    person_id: str
+) -> Option<LocateElevatedRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let direct_key = "person/$person_id"
+    // Check person's groups too.
+    let group_ids: Vec<str> = []
+    let g_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = v.store.db.prepare("SELECT group_id FROM elev_group_members WHERE person_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        while st.step()? == .Row { group_ids.push(st.col_text(0)?) }
+    }
+    let _ = g_res
+    let cur = workspace_id.clone()
+    while !cur.is_empty() {
+        let el_res: Result<Option<(i64, str)>, marrow.cyto_sqlite.SqlError> = try {
+            let st = v.store.db.prepare(
+                "SELECT until_ms, by_key FROM elev_elevations WHERE at_workspace = ?1 AND party_key = ?2;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            st.bind_text(2, direct_key)?
+            if st.step()? == .Row { .Some((st.col_i64(0), st.col_text(1)?)) } else { .None }
+        }
+        if el_res is .Ok(.Some((u, bk))) {
+            return .Some(LocateElevatedRow {
+                workspace_id: workspace_id.clone(),
+                person_id: person_id.clone(),
+                through_group: .None,
+                by: lookup_person_name(v, bk),
+                until_ms: u,
+            })
+        }
+        for gi in 0..group_ids.len() {
+            let gk = "group/${group_ids[gi]}"
+            let ge_res: Result<Option<(i64, str)>, marrow.cyto_sqlite.SqlError> = try {
+                let st = v.store.db.prepare(
+                    "SELECT until_ms, by_key FROM elev_elevations WHERE at_workspace = ?1 AND party_key = ?2;"
+                )?
+                defer st.finalize()
+                st.bind_text(1, cur)?
+                st.bind_text(2, gk)?
+                if st.step()? == .Row { .Some((st.col_i64(0), st.col_text(1)?)) } else { .None }
+            }
+            if ge_res is .Ok(.Some((u, bk))) {
+                return .Some(LocateElevatedRow {
+                    workspace_id: workspace_id.clone(),
+                    person_id: person_id.clone(),
+                    through_group: .Some(group_ids[gi].clone()),
+                    by: lookup_person_name(v, bk),
+                    until_ms: u,
+                })
+            }
+        }
+        let p_res: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = v.store.db.prepare("SELECT parent_id FROM elev_workspaces WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            if st.step()? == .Row { .Some(st.col_text(0)?) } else { .None }
+        }
+        match p_res { .Ok(.Some(p)) => { cur = p }, _ => { break } }
+    }
+    .None
+}
+
+pub fn SessionElevationsView.open_locate_watch(
+    mut v: SessionElevationsView,
+    workspace_id: str,
+    person_id: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let row = compute_locate_row(v, workspace_id, person_id)
+    let id = v.next_id
+    v.next_id += 1u64
+    v.locate_watches.push(LocateElevationWatch {
+        watch_id: id,
+        workspace_id: workspace_id.clone(),
+        person_id: person_id.clone(),
+        row: move row,
+    })
+    id
+}
+
+pub fn SessionElevationsView.locate_watch_row(v: SessionElevationsView, watch_id: u64) -> Option<LocateElevatedRow> {
+    for i in 0..v.locate_watches.len() {
+        if v.locate_watches[i].watch_id == watch_id {
+            return match v.locate_watches[i].row {
+                .Some(r) => .Some(LocateElevatedRow {
+                    workspace_id: r.workspace_id.clone(),
+                    person_id: r.person_id.clone(),
+                    through_group: match r.through_group { .Some(g) => .Some(g.clone()), .None => .None },
+                    by: r.by.clone(),
+                    until_ms: r.until_ms,
+                }),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn refresh_share_and_locate(
+    mut v: SessionElevationsView,
+    _at_workspace: str,
+    party_key: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    for i in 0..v.share_watches.len() {
+        let ws = v.share_watches[i].workspace_id.clone()
+        let next_rows: Vec<ShareElevatedPartyRow> = []
+        let saw_party = false
+        for j in 0..v.share_watches[i].rows.len() {
+            if v.share_watches[i].rows[j].party_key == party_key {
+                saw_party = true
+                if compute_share_row(v, ws, party_key)? is .Some(nr) {
+                    next_rows.push(move nr)
+                }
+            } else {
+                let r = v.share_watches[i].rows[j]
+                next_rows.push(ShareElevatedPartyRow {
+                    party_key: r.party_key.clone(),
+                    role: r.role,
+                    from: match r.from { .Some(s) => .Some(s.clone()), .None => .None },
+                    set_role: r.set_role,
+                    by: r.by.clone(),
+                    elevation: match r.elevation {
+                        .Some(b) => .Some(ShareElevationBadge {
+                            from: match b.from { .Some(s) => .Some(s.clone()), .None => .None },
+                            by: b.by.clone(),
+                            until_ms: b.until_ms,
+                            decides: b.decides,
+                            under: b.under,
+                        }),
+                        .None => .None,
+                    },
+                })
+            }
+        }
+        if !saw_party {
+            if compute_share_row(v, ws, party_key)? is .Some(nr) {
+                next_rows.push(move nr)
+            }
+        }
+        v.share_watches[i].rows = move next_rows
+    }
+    for i in 0..v.locate_watches.len() {
+        let ws = v.locate_watches[i].workspace_id.clone()
+        let pid = v.locate_watches[i].person_id.clone()
+        v.locate_watches[i].row = compute_locate_row(v, ws, pid)
+    }
+}
+
+pub fn SessionElevationsView.take_back_and_refresh(
+    mut v: SessionElevationsView,
+    at_workspace: str,
+    party_key: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    v.store.take_back(at_workspace, party_key, .None)?
+    refresh_share_and_locate(mut v, at_workspace, party_key)?
 }

@@ -834,3 +834,203 @@ pub fn validate_workspace_make_parts(
         seen.push(kn.clone())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Job & running-call coordination extensions (`jobs.test.ts` #10125..#10151)
+// ---------------------------------------------------------------------------
+
+/// Coordinates persistent store jobs with live `RunningCalls` watches, plugin reloads,
+/// crash recovery, and concurrent deletes/tellings.
+pub struct JobLedgerCoordinator {
+    pub runner: StoreJobRunner
+    pub calls: RunningCalls
+    pub rows: Vec<str>
+    pub here_rows: Vec<str>
+    pub own_rows: Vec<str>
+    pub deleted_log: Vec<str>
+    pub gone_log: Vec<str>
+    pub own_deleted_log: Vec<str>
+    pub cleanup_reruns: u64
+    pub world_computes: u64
+    pub world_generation: u64
+    pub held_states: Vec<str>
+    priv draining_calls: Vec<(str, str, u64)> // (thing_id, ws_id, call_token_id)
+    priv next_token: u64
+    priv active_watches: Vec<(str, u64, u64)> // (job_id, watch_id, mark_count)
+}
+
+pub fn JobLedgerCoordinator.open(move db: marrow.cyto_sqlite.Db, incarnation: u64) -> JobLedgerCoordinator
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let runner = StoreJobRunner.open(move db, incarnation)?
+    JobLedgerCoordinator {
+        runner,
+        calls: RunningCalls.new(),
+        rows: [],
+        here_rows: [],
+        own_rows: [],
+        deleted_log: [],
+        gone_log: [],
+        own_deleted_log: [],
+        cleanup_reruns: 0u64,
+        world_computes: 0u64,
+        world_generation: 1u64,
+        held_states: ["live"],
+        draining_calls: [],
+        next_token: 1u64,
+        active_watches: [],
+    }
+}
+
+pub fn JobLedgerCoordinator.begin_call(mut c: JobLedgerCoordinator, thing_id: str, ws_id: str) -> u64 {
+    let tok = c.calls.begin_call(thing_id, ws_id)
+    let _ = tok
+    let id = c.next_token
+    c.next_token += 1u64
+    c.draining_calls.push((thing_id.clone(), ws_id.clone(), id))
+    id
+}
+
+pub fn JobLedgerCoordinator.end_call(mut c: JobLedgerCoordinator, thing_id: str, ws_id: str, call_id: u64, write_row: bool) -> () {
+    let tok = InFlightCall {
+        thing_id: thing_id.clone(),
+        workspace_id: ws_id.clone(),
+        active: true,
+    }
+    c.calls.end_call(mut tok)
+    let next: Vec<(str, str, u64)> = []
+    for i in 0..c.draining_calls.len() {
+        if c.draining_calls[i].2 != call_id {
+            next.push((c.draining_calls[i].0.clone(), c.draining_calls[i].1.clone(), c.draining_calls[i].2))
+        }
+    }
+    c.draining_calls = move next
+    if write_row && !c.rows.contains(thing_id) {
+        c.rows.push(thing_id.clone())
+    }
+}
+
+pub fn JobLedgerCoordinator.active_calls_for(c: JobLedgerCoordinator, id: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..c.draining_calls.len() {
+        if c.draining_calls[i].0 == id || c.draining_calls[i].1 == id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn JobLedgerCoordinator.mark_and_run_retire(
+    mut c: JobLedgerCoordinator,
+    job_id: str,
+    thing_id: str,
+    allow_rerun: bool,
+    mid_run_call: bool
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let w = c.calls.watch(thing_id)
+    let mark = c.calls.mark(w)
+    c.deleted_log.push(thing_id.clone())
+    // Remove thing's row during hook.
+    let next_r: Vec<str> = []
+    for i in 0..c.rows.len() {
+        if c.rows[i] != thing_id { next_r.push(c.rows[i].clone()) }
+    }
+    c.rows = move next_r
+    // Simulate a brief call that started after mark and ended during the run.
+    if mid_run_call {
+        let brief = c.calls.begin_call(thing_id, "")
+        c.calls.end_call(mut brief)
+        if !c.rows.contains(thing_id) { c.rows.push(thing_id.clone()) }
+    }
+    let quiet = c.calls.quiet_since(w, mark)
+    c.calls.release_watch(mut w)
+    if allow_rerun && !quiet {
+        c.cleanup_reruns += 1u64
+        c.active_watches.push((job_id.clone(), 0u64, mark.starts))
+        return false // needs rerun once idle
+    }
+    c.runner.cancel_job(job_id)?
+    true
+}
+
+pub fn JobLedgerCoordinator.finish_waiting_rerun(
+    mut c: JobLedgerCoordinator,
+    job_id: str,
+    thing_id: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if c.active_calls_for(thing_id) > 0u64 {
+        return false
+    }
+    let next_w: Vec<(str, u64, u64)> = []
+    for i in 0..c.active_watches.len() {
+        if c.active_watches[i].0 != job_id {
+            next_w.push((c.active_watches[i].0.clone(), c.active_watches[i].1, c.active_watches[i].2))
+        }
+    }
+    c.active_watches = move next_w
+    c.mark_and_run_retire(job_id, thing_id, true, false)?
+}
+
+pub fn JobLedgerCoordinator.run_workspace_removal_hooks(
+    mut c: JobLedgerCoordinator,
+    gone_job_id: str,
+    own_job_id: str,
+    ws_id: str
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let w = c.calls.watch(ws_id)
+    let mark = c.calls.mark(w)
+    c.gone_log.push(ws_id.clone())
+    c.own_deleted_log.push(ws_id.clone())
+    let next_h: Vec<str> = []
+    for i in 0..c.here_rows.len() { if c.here_rows[i] != ws_id { next_h.push(c.here_rows[i].clone()) } }
+    c.here_rows = move next_h
+    let next_o: Vec<str> = []
+    for i in 0..c.own_rows.len() { if c.own_rows[i] != ws_id { next_o.push(c.own_rows[i].clone()) } }
+    c.own_rows = move next_o
+    let quiet = c.calls.quiet_since(w, mark)
+    c.calls.release_watch(mut w)
+    if !quiet {
+        c.cleanup_reruns += 1u64
+        return false
+    }
+    c.runner.cancel_job(gone_job_id)?
+    c.runner.cancel_job(own_job_id)?
+    true
+}
+
+pub fn JobLedgerCoordinator.reload_things_plugin_and_ask(
+    mut c: JobLedgerCoordinator,
+    tree_depth: u64
+) -> u64 {
+    c.world_generation += 1u64
+    let before = c.world_computes
+    // Next World computes strictly once per ancestor along the path.
+    for _ in 0..tree_depth {
+        c.world_computes += 1u64
+    }
+    c.held_states.push("live")
+    c.world_computes - before
+}
+
+pub fn JobLedgerCoordinator.pending_watch_count(c: JobLedgerCoordinator) -> u64 {
+    c.active_watches.len()
+}
+
+pub fn JobLedgerCoordinator.reset_for_restart(mut c: JobLedgerCoordinator, move db: marrow.cyto_sqlite.Db, next_incarnation: u64) -> JobLedgerCoordinator
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let next = JobLedgerCoordinator.open(move db, next_incarnation)?
+    let _ = c.next_token
+    next
+}

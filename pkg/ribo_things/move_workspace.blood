@@ -1620,3 +1620,488 @@ priv fn clone_move_report(r: MoveReport) -> MoveReport {
         archived_left_out: r.archived_left_out,
     }
 }
+
+// ---------------------------------------------------------------------------
+// SQLite-backed WorkspaceChangeQueue
+// (`workspace-changes.ts`, `workspace-changes.test.ts` #11466..#11477)
+// ---------------------------------------------------------------------------
+
+pub const WORKSPACE_CHANGE_BATCH_LIMIT: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct WsChangeItem {
+    pub workspace_id: str
+    pub kind_name: str
+}
+
+@derive(Eq, Show)
+pub struct WsChangeDelivery {
+    pub seq: i64
+    pub owner: str
+    pub change: str // "archived" | "restored" | "removed"
+    pub top: str
+    pub workspaces: Vec<WsChangeItem>
+    pub scope_id: u64
+}
+
+pub struct WorkspaceChangeQueue {
+    pub db: marrow.cyto_sqlite.Db
+    pub handlers: Vec<(str, bool)> // (owner, currently_loaded)
+    pub delivered: Vec<WsChangeDelivery>
+    pub in_flight: u64
+    pub max_in_flight: u64
+    pub next_scope_id: u64
+    pub ended_scopes: Vec<u64>
+    priv next_archive_stamp: i64
+    priv ws_state: Vec<(str, str, str, bool, bool)> // (ws_id, parent_id, kind_name, archived, cut)
+}
+
+pub fn WorkspaceChangeQueue.open(move db: marrow.cyto_sqlite.Db) -> WorkspaceChangeQueue
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_ws_change_queue (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner TEXT NOT NULL,
+            change_kind TEXT NOT NULL,
+            top_ws TEXT NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS roam_ws_change_tree (
+            workspace_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL,
+            kind_name TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            cut INTEGER NOT NULL DEFAULT 0
+        );"
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try { db.exec(sql)? }
+    match res { .Ok(_) => {}, .Err(e) => { db.close(); fail map_sql_err(e) } }
+    WorkspaceChangeQueue {
+        db,
+        handlers: [],
+        delivered: [],
+        in_flight: 0u64,
+        max_in_flight: 0u64,
+        next_scope_id: 1u64,
+        ended_scopes: [],
+        next_archive_stamp: 1,
+        ws_state: [],
+    }
+}
+
+pub fn WorkspaceChangeQueue.add_workspace(mut q: WorkspaceChangeQueue, ws_id: str, parent_id: str, kind_name: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = q.db.prepare("INSERT OR REPLACE INTO roam_ws_change_tree (workspace_id, parent_id, kind_name, archived, cut) VALUES (?1, ?2, ?3, 0, 0);")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, parent_id)?
+        st.bind_text(3, kind_name)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    q.ws_state.push((ws_id.clone(), parent_id.clone(), kind_name.clone(), false, false))
+}
+
+pub fn WorkspaceChangeQueue.set_handler(mut q: WorkspaceChangeQueue, owner: str, loaded: bool) -> () {
+    for i in 0..q.handlers.len() {
+        if q.handlers[i].0 == owner {
+            q.handlers[i].1 = loaded
+            return
+        }
+    }
+    q.handlers.push((owner.clone(), loaded))
+}
+
+pub fn WorkspaceChangeQueue.queue_row_count(q: WorkspaceChangeQueue) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<u64, marrow.cyto_sqlite.SqlError> = try {
+        let st = q.db.prepare("SELECT COUNT(*) FROM roam_ws_change_queue;")?
+        defer st.finalize()
+        if st.step()? == .Row { st.col_i64(0).to_u64() } else { 0u64 }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn wcq_encode_items(items: [WsChangeItem]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${items[i].workspace_id}:${items[i].kind_name}")
+    }
+    out
+}
+
+priv fn wcq_decode_items(payload: str) -> Vec<WsChangeItem> {
+    let out: Vec<WsChangeItem> = []
+    if payload.is_empty() { return out }
+    let parts = payload.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].split(":")
+        if kv.len() >= 2u64 {
+            out.push(WsChangeItem {
+                workspace_id: kv[0].clone(),
+                kind_name: kv[1].clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn wcq_enqueue_batched(q: WorkspaceChangeQueue, change: str, top: str, items: [WsChangeItem]) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if items.len() == 0u64 { return }
+    let has_any = false
+    for hi in 0..q.handlers.len() {
+        if q.handlers[hi].1 { has_any = true; break }
+    }
+    if !has_any { return }
+
+    let offset: u64 = 0u64
+    while offset < items.len() {
+        let end = if offset + WORKSPACE_CHANGE_BATCH_LIMIT > items.len() { items.len() } else { offset + WORKSPACE_CHANGE_BATCH_LIMIT }
+        let chunk: Vec<WsChangeItem> = []
+        for i in offset..end {
+            chunk.push(WsChangeItem {
+                workspace_id: items[i].workspace_id.clone(),
+                kind_name: items[i].kind_name.clone(),
+            })
+        }
+        let encoded = wcq_encode_items(chunk.view_of())
+        for hi in 0..q.handlers.len() {
+            if !q.handlers[hi].1 { continue }
+            let owner = q.handlers[hi].0
+            let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                let st = q.db.prepare(
+                    "INSERT INTO roam_ws_change_queue (owner, change_kind, top_ws, payload) VALUES (?1, ?2, ?3, ?4);"
+                )?
+                defer st.finalize()
+                st.bind_text(1, owner)?
+                st.bind_text(2, change)?
+                st.bind_text(3, top)?
+                st.bind_text(4, encoded)?
+                let _ = st.step()?
+            }
+            match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+        }
+        offset = end
+    }
+}
+
+priv fn wcq_info(db: marrow.cyto_sqlite.Db, ws_id: str) -> Option<(str, str, bool, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Option<(str, str, bool, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT parent_id, kind_name, archived, cut FROM roam_ws_change_tree WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_text(1)?, st.col_i64(2) != 0, st.col_i64(3) != 0))
+        } else {
+            .None
+        }
+    }
+    match res { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn wcq_children(db: marrow.cyto_sqlite.Db, parent_id: str) -> Vec<(str, str, bool, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Vec<(str, str, bool, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT workspace_id, kind_name, archived, cut FROM roam_ws_change_tree WHERE parent_id = ?1 ORDER BY rowid ASC;")?
+        defer st.finalize()
+        st.bind_text(1, parent_id)?
+        let out: Vec<(str, str, bool, bool)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_text(1)?, st.col_i64(2) != 0, st.col_i64(3) != 0))
+        }
+        out
+    }
+    match res { .Ok(v) => v, .Err(_) => [] }
+}
+
+priv fn wcq_info_stamp(db: marrow.cyto_sqlite.Db, ws_id: str) -> Option<(str, str, i64, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Option<(str, str, i64, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT parent_id, kind_name, archived, cut FROM roam_ws_change_tree WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_text(1)?, st.col_i64(2), st.col_i64(3) != 0))
+        } else {
+            .None
+        }
+    }
+    match res { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn wcq_children_stamp(db: marrow.cyto_sqlite.Db, parent_id: str) -> Vec<(str, str, i64, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Vec<(str, str, i64, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT workspace_id, kind_name, archived, cut FROM roam_ws_change_tree WHERE parent_id = ?1 ORDER BY rowid ASC;")?
+        defer st.finalize()
+        st.bind_text(1, parent_id)?
+        let out: Vec<(str, str, i64, bool)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_text(1)?, st.col_i64(2), st.col_i64(3) != 0))
+        }
+        out
+    }
+    match res { .Ok(v) => v, .Err(_) => [] }
+}
+
+/// Archives `top` and collects its live, non-cut subtree (named one first), stamped with a unique batch id.
+pub fn WorkspaceChangeQueue.archive(mut q: WorkspaceChangeQueue, top: str) -> Vec<WsChangeItem>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some((_, top_kind, top_arch, top_cut)) = wcq_info_stamp(q.db, top) else { return [] }
+    if top_arch != 0 || top_cut { return [] }
+    let stamp = q.next_archive_stamp
+    q.next_archive_stamp += 1
+    let taken: Vec<WsChangeItem> = [WsChangeItem { workspace_id: top.clone(), kind_name: top_kind }]
+    let idx: u64 = 0u64
+    while idx < taken.len() {
+        let cur = taken[idx].workspace_id.clone()
+        idx += 1u64
+        let kids = wcq_children_stamp(q.db, cur)
+        for i in 0..kids.len() {
+            if kids[i].2 == 0 && !kids[i].3 {
+                taken.push(WsChangeItem { workspace_id: kids[i].0.clone(), kind_name: kids[i].1.clone() })
+            }
+        }
+    }
+    for i in 0..taken.len() {
+        let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = q.db.prepare("UPDATE roam_ws_change_tree SET archived = ?1 WHERE workspace_id = ?2;")?
+            defer st.finalize()
+            st.bind_i64(1, stamp)?
+            st.bind_text(2, taken[i].workspace_id)?
+            let _ = st.step()?
+        }
+        match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    wcq_enqueue_batched(q, "archived", top, taken.view_of())?
+    let _ = q.ws_state.len()
+    taken
+}
+
+/// Restores `top`, including intermediate archived ancestors between `top` and live root (after `top`),
+/// bringing back only descendants that share `top`'s archive batch stamp.
+pub fn WorkspaceChangeQueue.restore(mut q: WorkspaceChangeQueue, top: str) -> Vec<WsChangeItem>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some((parent_id, top_kind, top_stamp, top_cut)) = wcq_info_stamp(q.db, top) else { return [] }
+    if top_stamp == 0 || top_cut { return [] }
+    let brought: Vec<WsChangeItem> = [WsChangeItem { workspace_id: top.clone(), kind_name: top_kind }]
+    let idx: u64 = 0u64
+    while idx < brought.len() {
+        let cur = brought[idx].workspace_id.clone()
+        idx += 1u64
+        let kids = wcq_children_stamp(q.db, cur)
+        for i in 0..kids.len() {
+            if kids[i].2 == top_stamp && !kids[i].3 {
+                brought.push(WsChangeItem { workspace_id: kids[i].0.clone(), kind_name: kids[i].1.clone() })
+            }
+        }
+    }
+    // Collect archived ancestors above `top` up to first live ancestor, ordered top-down after `top`.
+    let anc_rev: Vec<WsChangeItem> = []
+    let cur_p = parent_id
+    while !cur_p.is_empty() {
+        let .Some((pp, pk, p_stamp, p_cut)) = wcq_info_stamp(q.db, cur_p) else { break }
+        if p_stamp == 0 || p_cut { break }
+        anc_rev.push(WsChangeItem { workspace_id: cur_p.clone(), kind_name: pk })
+        cur_p = pp
+    }
+    let k = anc_rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        brought.push(WsChangeItem {
+            workspace_id: anc_rev[k].workspace_id.clone(),
+            kind_name: anc_rev[k].kind_name.clone(),
+        })
+    }
+    for i in 0..brought.len() {
+        let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = q.db.prepare("UPDATE roam_ws_change_tree SET archived = 0 WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, brought[i].workspace_id)?
+            let _ = st.step()?
+        }
+        match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    wcq_enqueue_batched(q, "restored", top, brought.view_of())?
+    let _ = q.ws_state.len()
+    brought
+}
+
+/// Marks `top` cut immediately (so archive/restore skips its subtree before sweep).
+pub fn WorkspaceChangeQueue.cut_workspace(q: WorkspaceChangeQueue, top: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = q.db.prepare("UPDATE roam_ws_change_tree SET cut = 1 WHERE workspace_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, top)?
+        let _ = st.step()?
+    }
+    match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Sweeps a cut subtree deepest-first, enqueueing each removed workspace with `top` last.
+pub fn WorkspaceChangeQueue.sweep_removal(mut q: WorkspaceChangeQueue, top: str) -> Vec<WsChangeItem>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cleared: Vec<WsChangeItem> = []
+    wcq_collect_postorder(q.db, top, mut cleared)
+    for i in 0..cleared.len() {
+        let single: Vec<WsChangeItem> = [WsChangeItem {
+            workspace_id: cleared[i].workspace_id.clone(),
+            kind_name: cleared[i].kind_name.clone(),
+        }]
+        wcq_enqueue_batched(q, "removed", top, single.view_of())?
+        let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = q.db.prepare("DELETE FROM roam_ws_change_tree WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, cleared[i].workspace_id)?
+            let _ = st.step()?
+        }
+        match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    let _ = q.ws_state.len()
+    cleared
+}
+
+priv fn wcq_collect_postorder(db: marrow.cyto_sqlite.Db, ws_id: str, mut out: Vec<WsChangeItem>) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some((_, kind_n, _, _)) = wcq_info(db, ws_id) else { return }
+    let kids = wcq_children(db, ws_id)
+    for i in 0..kids.len() {
+        wcq_collect_postorder(db, kids[i].0, mut out)
+    }
+    out.push(WsChangeItem { workspace_id: ws_id.clone(), kind_name: kind_n })
+}
+
+/// Delivers the next queued change for `owner` serialized (one at a time, commit order).
+/// Filters out workspaces that left the queued state while the handler was away (#11476).
+/// Returns `.Some(delivery)` on success, `.None` if queue empty/unloaded/filtered, or fails on throw (leaving row queued).
+pub fn WorkspaceChangeQueue.deliver_next(
+    mut q: WorkspaceChangeQueue,
+    owner: str,
+    simulate_throw: bool
+) -> Option<WsChangeDelivery>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let loaded = false
+    for i in 0..q.handlers.len() {
+        if q.handlers[i].0 == owner && q.handlers[i].1 { loaded = true; break }
+    }
+    if !loaded { return .None }
+
+    loop {
+        let row_res: Result<Option<(i64, str, str, str)>, marrow.cyto_sqlite.SqlError> = try {
+            let st = q.db.prepare(
+                "SELECT seq, change_kind, top_ws, payload FROM roam_ws_change_queue WHERE owner = ?1 ORDER BY seq ASC LIMIT 1;"
+            )?
+            defer st.finalize()
+            st.bind_text(1, owner)?
+            if st.step()? == .Row {
+                .Some((st.col_i64(0), st.col_text(1)?, st.col_text(2)?, st.col_text(3)?))
+            } else {
+                .None
+            }
+        }
+        let .Some((seq, ch_kind, top_ws, payload)) = (match row_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }) else {
+            return .None
+        }
+        let raw_items = wcq_decode_items(payload)
+        let valid_items: Vec<WsChangeItem> = []
+        for i in 0..raw_items.len() {
+            let it = raw_items[i]
+            if ch_kind == "archived" {
+                if wcq_info(q.db, it.workspace_id) is .Some((_, _, is_arch, _)) {
+                    if is_arch { valid_items.push(WsChangeItem { workspace_id: it.workspace_id.clone(), kind_name: it.kind_name.clone() }) }
+                }
+            } else if ch_kind == "restored" {
+                if wcq_info(q.db, it.workspace_id) is .Some((_, _, is_arch, _)) {
+                    if !is_arch { valid_items.push(WsChangeItem { workspace_id: it.workspace_id.clone(), kind_name: it.kind_name.clone() }) }
+                }
+            } else {
+                valid_items.push(WsChangeItem { workspace_id: it.workspace_id.clone(), kind_name: it.kind_name.clone() })
+            }
+        }
+        if valid_items.len() == 0u64 {
+            // Workspace left the queued state while handler was away: delete without calling.
+            let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                let st = q.db.prepare("DELETE FROM roam_ws_change_queue WHERE seq = ?1;")?
+                defer st.finalize()
+                st.bind_i64(1, seq)?
+                let _ = st.step()?
+            }
+            match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+            continue
+        }
+        // Enter unique call scope, serialized (in_flight == 1).
+        let scope_id = q.next_scope_id
+        q.next_scope_id += 1u64
+        q.in_flight += 1u64
+        if q.in_flight > q.max_in_flight { q.max_in_flight = q.in_flight }
+        if simulate_throw {
+            q.in_flight -= 1u64
+            q.ended_scopes.push(scope_id)
+            fail .Storage { msg: "handler threw; keeping queued seq=$seq" }
+        }
+        let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = q.db.prepare("DELETE FROM roam_ws_change_queue WHERE seq = ?1;")?
+            defer st.finalize()
+            st.bind_i64(1, seq)?
+            let _ = st.step()?
+        }
+        match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+        q.in_flight -= 1u64
+        q.ended_scopes.push(scope_id)
+        let d = WsChangeDelivery {
+            seq,
+            owner: owner.clone(),
+            change: ch_kind,
+            top: top_ws,
+            workspaces: move valid_items,
+            scope_id,
+        }
+        q.delivered.push(WsChangeDelivery {
+            seq: d.seq,
+            owner: d.owner.clone(),
+            change: d.change.clone(),
+            top: d.top.clone(),
+            workspaces: clone_ws_change_items(d.workspaces.view_of()),
+            scope_id: d.scope_id,
+        })
+        return .Some(move d)
+    }
+}
+
+priv fn clone_ws_change_items(items: [WsChangeItem]) -> Vec<WsChangeItem> {
+    let out: Vec<WsChangeItem> = []
+    for i in 0..items.len() {
+        out.push(WsChangeItem {
+            workspace_id: items[i].workspace_id.clone(),
+            kind_name: items[i].kind_name.clone(),
+        })
+    }
+    out
+}

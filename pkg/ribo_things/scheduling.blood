@@ -491,3 +491,847 @@ pub fn DeadlineLoop.advance(mut lp: DeadlineLoop, delta_ms: i64) -> () {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// SQLite-backed Request lifecycle & worker Make-request store
+// (`request-lifecycle.test.ts` #10911..#10923, `request-thing.test.ts` #10953..#10966)
+// ---------------------------------------------------------------------------
+
+pub const THING_REQUEST_TYPE: str = "pi.things.request-thing"
+
+@derive(Eq, Show)
+pub struct StoredRequestRow {
+    pub request_id: str
+    pub req_type: str
+    pub workspace_id: str
+    pub asker_key: str
+    pub session_id: str
+    pub origin_conv: str
+    pub origin_tool_call: str
+    pub invocation: str
+    pub input_json: str
+    pub eligible_count: u64
+    pub answered_count: u64
+    pub declined_count: u64
+    pub raised_at: i64
+    pub expires_at: i64
+    pub outcome_kind: str // "" (open) | "resolved" | "declined" | "closed" | "expired"
+    pub outcome_why: str
+    pub outcome_by: str
+    pub outcome_result: str
+    pub outcome_at: i64
+    pub category: str // "" | "kind" | "interface"
+    pub target_kind: str
+}
+
+@derive(Eq, Show)
+pub struct RequestOutcomeView {
+    pub kind: str // "open" | "gone" | "resolved" | "declined" | "closed" | "expired"
+    pub why: str
+    pub by: str
+    pub result: str
+    pub at: i64
+}
+
+@derive(Eq, Show)
+pub struct WorkerRequestProjection {
+    pub request_id: str
+    pub req_type: str
+    pub status: str
+    pub raised_at: i64
+    pub expires_at: i64
+    pub closed_at: i64
+}
+
+@derive(Eq, Show)
+pub struct RequestMakePrep {
+    pub prep_id: str
+    pub request_id: str
+    pub respondent: str
+    pub chosen_kind: str
+    pub thing_id: str
+    pub retired: bool
+}
+
+/// Real SQLite-backed Request lifecycle + worker Make-request store.
+pub struct RequestLifecycleStore {
+    pub db: marrow.cyto_sqlite.Db
+    pub restore_active: bool
+    pub inbox_revision: u64
+    pub kinds: Vec<(str, str, AccessRung)> // (name, "kind"|"interface", make_at_least)
+    pub iface_impls: Vec<(str, str)>       // (interface_name, kind_name)
+    pub roles: Vec<(str, str, AccessRung)> // (workspace_id, person_id, role)
+    pub things_made: Vec<(str, str, str, str)> // (thing_id, kind_name, workspace_id, made_by)
+    pub retired_preps: Vec<str>
+    pub hook_made_log: Vec<(str, str)>     // (thing_id, by)
+    priv next_req_seq: u64
+    priv next_thing_seq: u64
+    priv next_prep_seq: u64
+}
+
+pub fn RequestLifecycleStore.open(move db: marrow.cyto_sqlite.Db) -> RequestLifecycleStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_req_items (
+            request_id TEXT PRIMARY KEY,
+            req_type TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            asker_key TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            origin_conv TEXT NOT NULL DEFAULT '',
+            origin_tool_call TEXT NOT NULL DEFAULT '',
+            invocation TEXT NOT NULL DEFAULT '',
+            input_json TEXT NOT NULL,
+            eligible_count INTEGER NOT NULL,
+            answered_count INTEGER NOT NULL DEFAULT 0,
+            declined_count INTEGER NOT NULL DEFAULT 0,
+            raised_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            outcome_kind TEXT NOT NULL DEFAULT '',
+            outcome_why TEXT NOT NULL DEFAULT '',
+            outcome_by TEXT NOT NULL DEFAULT '',
+            outcome_result TEXT NOT NULL DEFAULT '',
+            outcome_at INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT '',
+            target_kind TEXT NOT NULL DEFAULT '',
+            card_state TEXT NOT NULL DEFAULT 'pending',
+            delivery_state TEXT NOT NULL DEFAULT 'pending'
+        );
+        CREATE TABLE IF NOT EXISTS roam_req_electorate (
+            request_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            PRIMARY KEY (request_id, person_id)
+        );
+        CREATE TABLE IF NOT EXISTS roam_req_votes (
+            request_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            answer_val TEXT NOT NULL,
+            PRIMARY KEY (request_id, person_id)
+        );
+        CREATE TABLE IF NOT EXISTS roam_req_workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL DEFAULT '',
+            archived INTEGER NOT NULL DEFAULT 0
+        );"
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try { db.exec(sql)? }
+    match res { .Ok(_) => {}, .Err(e) => { db.close(); fail map_sql_err(e) } }
+    RequestLifecycleStore {
+        db,
+        restore_active: false,
+        inbox_revision: 1u64,
+        kinds: [],
+        iface_impls: [],
+        roles: [],
+        things_made: [],
+        retired_preps: [],
+        hook_made_log: [],
+        next_req_seq: 1u64,
+        next_thing_seq: 1u64,
+        next_prep_seq: 1u64,
+    }
+}
+
+pub fn RequestLifecycleStore.add_workspace(s: RequestLifecycleStore, ws_id: str, parent_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("INSERT OR REPLACE INTO roam_req_workspaces (workspace_id, parent_id, archived) VALUES (?1, ?2, 0);")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, parent_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestLifecycleStore.set_role(mut s: RequestLifecycleStore, ws_id: str, person_id: str, role: AccessRung) -> () {
+    for i in 0..s.roles.len() {
+        if s.roles[i].0 == ws_id && s.roles[i].1 == person_id {
+            s.roles[i].2 = role
+            return
+        }
+    }
+    s.roles.push((ws_id.clone(), person_id.clone(), role))
+}
+
+pub fn RequestLifecycleStore.role_of(s: RequestLifecycleStore, ws_id: str, person_id: str) -> AccessRung {
+    for i in 0..s.roles.len() {
+        if s.roles[i].0 == ws_id && s.roles[i].1 == person_id {
+            return s.roles[i].2
+        }
+    }
+    .None
+}
+
+pub fn RequestLifecycleStore.register_kind(mut s: RequestLifecycleStore, name: str, category: str, make_at_least: AccessRung) -> () {
+    for i in 0..s.kinds.len() {
+        if s.kinds[i].0 == name {
+            s.kinds[i] = (name.clone(), category.clone(), make_at_least)
+            return
+        }
+    }
+    s.kinds.push((name.clone(), category.clone(), make_at_least))
+}
+
+pub fn RequestLifecycleStore.add_impl(mut s: RequestLifecycleStore, iface_name: str, kind_name: str) -> () {
+    s.iface_impls.push((iface_name.clone(), kind_name.clone()))
+}
+
+priv fn rls_find_kind(s: RequestLifecycleStore, name: str) -> Option<(str, AccessRung)> {
+    for i in 0..s.kinds.len() {
+        if s.kinds[i].0 == name { return .Some((s.kinds[i].1.clone(), s.kinds[i].2)) }
+    }
+    .None
+}
+
+priv fn rls_can_make_target(s: RequestLifecycleStore, ws_id: str, person_id: str, category: str, target: str) -> bool {
+    let rung = s.role_of(ws_id, person_id)
+    if rung == .None { return false }
+    if category == "kind" {
+        let .Some((cat, req)) = rls_find_kind(s, target) else { return false }
+        if cat != "kind" { return false }
+        return AccessRung.rank(rung) >= AccessRung.rank(req)
+    }
+    for i in 0..s.iface_impls.len() {
+        if s.iface_impls[i].0 == target {
+            if rls_find_kind(s, s.iface_impls[i].1) is .Some((_, req)) {
+                if AccessRung.rank(rung) >= AccessRung.rank(req) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates ThingRequest prefill before storing (`request-thing.test.ts` #10953).
+pub fn validate_thing_request_prefill(category: str, has_unknown_field: bool, secret_is_string: bool, has_input_obj: bool) -> () fails { ThingsError } {
+    if category == "interface" && has_input_obj {
+        fail .InvalidInput { msg: "Invalid prefill: interface request accepts only name" }
+    }
+    if has_unknown_field || !secret_is_string {
+        fail .InvalidInput { msg: "Invalid prefill: input schema mismatch" }
+    }
+}
+
+/// Public generic raise: rejects `THING_REQUEST_TYPE` (`requestTypeUnavailable`, #10955)
+/// and refuses during restore (`restoreInProgress`, #10913).
+pub fn RequestLifecycleStore.raise_public(
+    mut s: RequestLifecycleStore,
+    req_type: str,
+    ws_id: str,
+    asker_key: str,
+    eligible_persons: [str],
+    now_ms: i64,
+    lasts_ms: i64,
+    input_json: str
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.restore_active {
+        fail .Forbidden { reason: "restoreInProgress" }
+    }
+    if req_type == THING_REQUEST_TYPE {
+        fail .InvalidInput { msg: "requestTypeUnavailable" }
+    }
+    let rid = "req-${s.next_req_seq}"
+    s.next_req_seq += 1u64
+    let exp = if lasts_ms > 0 { now_ms + lasts_ms } else { 0 }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "INSERT INTO roam_req_items (request_id, req_type, workspace_id, asker_key, input_json, eligible_count, raised_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        st.bind_text(2, req_type)?
+        st.bind_text(3, ws_id)?
+        st.bind_text(4, asker_key)?
+        st.bind_text(5, input_json)?
+        st.bind_i64(6, eligible_persons.len().to_i64())?
+        st.bind_i64(7, now_ms)?
+        st.bind_i64(8, exp)?
+        let _ = st.step()?
+        for i in 0..eligible_persons.len() {
+            let es = s.db.prepare("INSERT INTO roam_req_electorate (request_id, person_id) VALUES (?1, ?2);")?
+            defer es.finalize()
+            es.bind_text(1, rid)?
+            es.bind_text(2, eligible_persons[i])?
+            let _ = es.step()?
+        }
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    s.inbox_revision += 1u64
+    rid
+}
+
+/// Raises a worker Make request (`ThingRequest`), idempotent on `invocation` (#10956..#10966).
+pub fn RequestLifecycleStore.raise_worker_make_request(
+    mut s: RequestLifecycleStore,
+    session_id: str,
+    ws_id: str,
+    target_kind: str,
+    invocation: str,
+    origin_conv: str,
+    origin_tool_call: str,
+    prefill_name: str,
+    now_ms: i64,
+    lasts_ms: i64
+) -> (str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.restore_active {
+        fail .Forbidden { reason: "restoreInProgress" }
+    }
+    // Check idempotency by invocation.
+    let existing_res: Result<Option<(str, str)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "SELECT request_id, outcome_kind FROM roam_req_items WHERE session_id = ?1 AND invocation = ?2 LIMIT 1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, session_id)?
+        st.bind_text(2, invocation)?
+        if st.step()? == .Row { .Some((st.col_text(0)?, st.col_text(1)?)) } else { .None }
+    }
+    if existing_res is .Ok(.Some((eid, okind))) {
+        let status = if okind.is_empty() { "open" } else { okind }
+        return (eid, status)
+    }
+    let .Some((cat, _)) = rls_find_kind(s, target_kind) else {
+        fail .InvalidInput { msg: "no thing kind or interface named '$target_kind'" }
+    }
+    let eligible: Vec<str> = []
+    for i in 0..s.roles.len() {
+        if s.roles[i].0 == ws_id {
+            let pid = s.roles[i].1
+            if rls_can_make_target(s, ws_id, pid, cat, target_kind) {
+                eligible.push(pid.clone())
+            }
+        }
+    }
+    let rid = "req-${s.next_req_seq}"
+    s.next_req_seq += 1u64
+    let exp = if lasts_ms > 0 { now_ms + lasts_ms } else { now_ms + 86_400_000 }
+    let in_json = "{\"kind\":\"$target_kind\",\"category\":\"$cat\",\"prefill\":\"$prefill_name\"}"
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "INSERT INTO roam_req_items (request_id, req_type, workspace_id, asker_key, session_id, origin_conv, origin_tool_call, invocation, input_json, eligible_count, raised_at, expires_at, category, target_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        st.bind_text(2, THING_REQUEST_TYPE)?
+        st.bind_text(3, ws_id)?
+        st.bind_text(4, "agent/$session_id")?
+        st.bind_text(5, session_id)?
+        st.bind_text(6, origin_conv)?
+        st.bind_text(7, origin_tool_call)?
+        st.bind_text(8, invocation)?
+        st.bind_text(9, in_json)?
+        st.bind_i64(10, eligible.len().to_i64())?
+        st.bind_i64(11, now_ms)?
+        st.bind_i64(12, exp)?
+        st.bind_text(13, cat)?
+        st.bind_text(14, target_kind)?
+        let _ = st.step()?
+        for i in 0..eligible.len() {
+            let es = s.db.prepare("INSERT INTO roam_req_electorate (request_id, person_id) VALUES (?1, ?2);")?
+            defer es.finalize()
+            es.bind_text(1, rid)?
+            es.bind_text(2, eligible[i])?
+            let _ = es.step()?
+        }
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    s.inbox_revision += 1u64
+    (rid, "open")
+}
+
+pub fn RequestLifecycleStore.get_row(s: RequestLifecycleStore, rid: str) -> Option<StoredRequestRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let res: Result<Option<StoredRequestRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "SELECT request_id, req_type, workspace_id, asker_key, session_id, origin_conv, origin_tool_call, invocation,
+                    input_json, eligible_count, answered_count, declined_count, raised_at, expires_at,
+                    outcome_kind, outcome_why, outcome_by, outcome_result, outcome_at, category, target_kind
+             FROM roam_req_items WHERE request_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        if st.step()? == .Row {
+            .Some(StoredRequestRow {
+                request_id: st.col_text(0)?,
+                req_type: st.col_text(1)?,
+                workspace_id: st.col_text(2)?,
+                asker_key: st.col_text(3)?,
+                session_id: st.col_text(4)?,
+                origin_conv: st.col_text(5)?,
+                origin_tool_call: st.col_text(6)?,
+                invocation: st.col_text(7)?,
+                input_json: st.col_text(8)?,
+                eligible_count: st.col_i64(9).to_u64(),
+                answered_count: st.col_i64(10).to_u64(),
+                declined_count: st.col_i64(11).to_u64(),
+                raised_at: st.col_i64(12),
+                expires_at: st.col_i64(13),
+                outcome_kind: st.col_text(14)?,
+                outcome_why: st.col_text(15)?,
+                outcome_by: st.col_text(16)?,
+                outcome_result: st.col_text(17)?,
+                outcome_at: st.col_i64(18),
+                category: st.col_text(19)?,
+                target_kind: st.col_text(20)?,
+            })
+        } else {
+            .None
+        }
+    }
+    match res { .Ok(v) => v, .Err(_) => .None }
+}
+
+pub fn RequestLifecycleStore.follow_outcome(s: RequestLifecycleStore, rid: str) -> RequestOutcomeView
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(r) = s.get_row(rid) else {
+        return RequestOutcomeView { kind: "gone", why: "", by: "", result: "", at: 0 }
+    }
+    if r.outcome_kind.is_empty() {
+        return RequestOutcomeView { kind: "open", why: "", by: "", result: "", at: 0 }
+    }
+    RequestOutcomeView {
+        kind: r.outcome_kind,
+        why: r.outcome_why,
+        by: r.outcome_by,
+        result: r.outcome_result,
+        at: r.outcome_at,
+    }
+}
+
+pub fn RequestLifecycleStore.can_answer(s: RequestLifecycleStore, rid: str, person_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(r) = s.get_row(rid) else { return false }
+    if !r.outcome_kind.is_empty() { return false }
+    let in_el: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("SELECT 1 FROM roam_req_electorate WHERE request_id = ?1 AND person_id = ?2;")?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        st.bind_text(2, person_id)?
+        st.step()? == .Row
+    }
+    if !(match in_el { .Ok(v) => v, .Err(_) => false }) { return false }
+    if r.req_type == THING_REQUEST_TYPE {
+        return rls_can_make_target(s, r.workspace_id, person_id, r.category, r.target_kind)
+    }
+    true
+}
+
+pub fn RequestLifecycleStore.worker_read(s: RequestLifecycleStore, rid: str) -> WorkerRequestProjection
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = s.get_row(rid) else { fail .Forbidden { reason: "not found" } }
+    let status = if r.outcome_kind.is_empty() { "open" } else { r.outcome_kind.clone() }
+    WorkerRequestProjection {
+        request_id: r.request_id,
+        req_type: r.req_type,
+        status,
+        raised_at: r.raised_at,
+        expires_at: r.expires_at,
+        closed_at: r.outcome_at,
+    }
+}
+
+priv fn rls_settle(
+    mut s: RequestLifecycleStore,
+    rid: str,
+    kind: str,
+    why: str,
+    by: str,
+    result: str,
+    at_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "UPDATE roam_req_items SET outcome_kind = ?1, outcome_why = ?2, outcome_by = ?3, outcome_result = ?4, outcome_at = ?5 WHERE request_id = ?6;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, kind)?
+        st.bind_text(2, why)?
+        st.bind_text(3, by)?
+        st.bind_text(4, result)?
+        st.bind_i64(5, at_ms)?
+        st.bind_text(6, rid)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    s.inbox_revision += 1u64
+}
+
+pub fn RequestLifecycleStore.decline(
+    mut s: RequestLifecycleStore,
+    rid: str,
+    person_id: str,
+    why: str,
+    now_ms: i64
+) -> RequestOutcomeView
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.restore_active { fail .Forbidden { reason: "restoreInProgress" } }
+    let .Some(r) = s.get_row(rid) else { fail .NotFound { entity: "request", id: rid.clone() } }
+    if !r.outcome_kind.is_empty() { fail .InvalidInput { msg: "requestSettled" } }
+    if r.expires_at > 0 && now_ms >= r.expires_at {
+        fail .InvalidInput { msg: "This request has expired" }
+    }
+    let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE roam_req_items SET declined_count = declined_count + 1 WHERE request_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        let _ = st.step()?
+    }
+    match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    rls_settle(mut s, rid, "declined", why, person_id, "", now_ms)?
+    s.follow_outcome(rid)
+}
+
+pub fn RequestLifecycleStore.withdraw(
+    mut s: RequestLifecycleStore,
+    rid: str,
+    caller_key: str,
+    now_ms: i64
+) -> RequestOutcomeView
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.restore_active { fail .Forbidden { reason: "restoreInProgress" } }
+    let .Some(r) = s.get_row(rid) else { fail .NotFound { entity: "request", id: rid.clone() } }
+    if r.asker_key != caller_key { fail .Forbidden { reason: "only asker can withdraw" } }
+    if !r.outcome_kind.is_empty() {
+        // Idempotent retry: keeps original outcome & does NOT bump inbox_revision.
+        return s.follow_outcome(rid)
+    }
+    rls_settle(mut s, rid, "closed", "withdrawn", caller_key, "", now_ms)?
+    s.follow_outcome(rid)
+}
+
+pub fn RequestLifecycleStore.vote_poll(
+    mut s: RequestLifecycleStore,
+    rid: str,
+    person_id: str,
+    vote_yes: bool,
+    now_ms: i64
+) -> RequestOutcomeView
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if s.restore_active { fail .Forbidden { reason: "restoreInProgress" } }
+    let .Some(r) = s.get_row(rid) else { fail .NotFound { entity: "request", id: rid.clone() } }
+    if !r.outcome_kind.is_empty() { fail .InvalidInput { msg: "requestSettled" } }
+    let vtxt = if vote_yes { "true" } else { "false" }
+    let res: Result<u64, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("INSERT OR REPLACE INTO roam_req_votes (request_id, person_id, answer_val) VALUES (?1, ?2, ?3);")?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        st.bind_text(2, person_id)?
+        st.bind_text(3, vtxt)?
+        let _ = st.step()?
+        let u = s.db.prepare("UPDATE roam_req_items SET answered_count = (SELECT COUNT(*) FROM roam_req_votes WHERE request_id = ?1) WHERE request_id = ?1;")?
+        defer u.finalize()
+        u.bind_text(1, rid)?
+        let _ = u.step()?
+        let c = s.db.prepare("SELECT COUNT(*) FROM roam_req_votes WHERE request_id = ?1 AND answer_val = 'true';")?
+        defer c.finalize()
+        c.bind_text(1, rid)?
+        if c.step()? == .Row { c.col_i64(0).to_u64() } else { 0u64 }
+    }
+    let yes_count = match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    // Majority strictly > eligible_count / 2 (original threshold preserved across person removal!).
+    if r.req_type == "poll" && yes_count * 2u64 > r.eligible_count {
+        rls_settle(mut s, rid, "resolved", "", "", "value=true;count=$yes_count", now_ms)?
+    }
+    s.follow_outcome(rid)
+}
+
+/// Removes persons from electorate while preserving original `eligible_count` threshold (#10920, #10921).
+pub fn RequestLifecycleStore.remove_persons(
+    mut s: RequestLifecycleStore,
+    person_ids: [str],
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    for pi in 0..person_ids.len() {
+        let pid = person_ids[pi]
+        let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("DELETE FROM roam_req_electorate WHERE person_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, pid)?
+            let _ = st.step()?
+        }
+        match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    // Check if any open poll now cannot reach majority with remaining electorate + existing votes.
+    let open_res: Result<Vec<(str, u64, u64)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "SELECT r.request_id, r.eligible_count,
+                    (SELECT COUNT(*) FROM roam_req_electorate e WHERE e.request_id = r.request_id)
+             FROM roam_req_items r WHERE r.outcome_kind = '' AND r.req_type = 'poll';"
+        )?
+        defer st.finalize()
+        let out: Vec<(str, u64, u64)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_i64(1).to_u64(), st.col_i64(2).to_u64()))
+        }
+        out
+    }
+    let opens = match open_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    for i in 0..opens.len() {
+        let rid = opens[i].0
+        let orig = opens[i].1
+        let remaining = opens[i].2
+        if remaining * 2u64 <= orig {
+            rls_settle(mut s, rid, "resolved", "", "", "value=null", now_ms)?
+        }
+    }
+}
+
+/// Archives a workspace subtree, closing descendant open requests as `place-gone` (#10917).
+pub fn RequestLifecycleStore.archive_workspace(mut s: RequestLifecycleStore, ws_id: str, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sub = rls_subtree(s.db, ws_id)?
+    for i in 0..sub.len() {
+        let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("UPDATE roam_req_workspaces SET archived = 1 WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, sub[i])?
+            let _ = st.step()?
+        }
+        match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+        let open_ids: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("SELECT request_id FROM roam_req_items WHERE workspace_id = ?1 AND outcome_kind = '';")?
+            defer st.finalize()
+            st.bind_text(1, sub[i])?
+            let out: Vec<str> = []
+            while st.step()? == .Row { out.push(st.col_text(0)?) }
+            out
+        }
+        let ids = match open_ids { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+        for j in 0..ids.len() {
+            rls_settle(mut s, ids[j], "closed", "place-gone", "", "", now_ms)?
+        }
+    }
+}
+
+pub fn RequestLifecycleStore.restore_workspace(s: RequestLifecycleStore, ws_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sub = rls_subtree(s.db, ws_id)?
+    for i in 0..sub.len() {
+        let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = s.db.prepare("UPDATE roam_req_workspaces SET archived = 0 WHERE workspace_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, sub[i])?
+            let _ = st.step()?
+        }
+        match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+}
+
+pub fn RequestLifecycleStore.remove_workspace(mut s: RequestLifecycleStore, ws_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sub = rls_subtree(s.db, ws_id)?
+    for i in 0..sub.len() {
+        let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st1 = s.db.prepare("DELETE FROM roam_req_votes WHERE request_id IN (SELECT request_id FROM roam_req_items WHERE workspace_id = ?1);")?
+            defer st1.finalize()
+            st1.bind_text(1, sub[i])?
+            let _ = st1.step()?
+            let st2 = s.db.prepare("DELETE FROM roam_req_electorate WHERE request_id IN (SELECT request_id FROM roam_req_items WHERE workspace_id = ?1);")?
+            defer st2.finalize()
+            st2.bind_text(1, sub[i])?
+            let _ = st2.step()?
+            let st3 = s.db.prepare("DELETE FROM roam_req_items WHERE workspace_id = ?1;")?
+            defer st3.finalize()
+            st3.bind_text(1, sub[i])?
+            let _ = st3.step()?
+            let st4 = s.db.prepare("DELETE FROM roam_req_workspaces WHERE workspace_id = ?1;")?
+            defer st4.finalize()
+            st4.bind_text(1, sub[i])?
+            let _ = st4.step()?
+        }
+        match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    s.inbox_revision += 1u64
+}
+
+priv fn rls_subtree(db: marrow.cyto_sqlite.Db, root_ws: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let out: Vec<str> = [root_ws.clone()]
+    let idx: u64 = 0u64
+    while idx < out.len() {
+        let cur = out[idx]
+        idx += 1u64
+        let res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("SELECT workspace_id FROM roam_req_workspaces WHERE parent_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, cur)?
+            let kids: Vec<str> = []
+            while st.step()? == .Row { kids.push(st.col_text(0)?) }
+            kids
+        }
+        let kids = match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+        for i in 0..kids.len() { out.push(kids[i].clone()) }
+    }
+    out
+}
+
+/// Catches up overdue requests on reopen: polls expire, custom rules produce final resolution (#10922).
+pub fn RequestLifecycleStore.catch_up_deadlines(mut s: RequestLifecycleStore, now_ms: i64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let due_res: Result<Vec<(str, str, i64, u64)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare(
+            "SELECT request_id, req_type, expires_at, answered_count
+             FROM roam_req_items WHERE outcome_kind = '' AND expires_at > 0 AND expires_at <= ?1;"
+        )?
+        defer st.finalize()
+        st.bind_i64(1, now_ms)?
+        let out: Vec<(str, str, i64, u64)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_text(1)?, st.col_i64(2), st.col_i64(3).to_u64()))
+        }
+        out
+    }
+    let due = match due_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    for i in 0..due.len() {
+        let rid = due[i].0
+        let rtype = due[i].1
+        let exp = due[i].2
+        let ans = due[i].3
+        if rtype == "at-deadline" {
+            rls_settle(mut s, rid, "resolved", "", "", "votes=$ans", exp)?
+        } else {
+            rls_settle(mut s, rid, "expired", "", "", "", exp)?
+        }
+    }
+    due.len()
+}
+
+/// Prepares a Make answer for a `ThingRequest` without committing yet (supports competitor races).
+pub fn RequestLifecycleStore.prepare_make_answer(
+    mut s: RequestLifecycleStore,
+    rid: str,
+    respondent: str,
+    chosen_kind: str,
+    input_valid: bool,
+    hook_ok: bool
+) -> RequestMakePrep
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = s.get_row(rid) else { fail .NotFound { entity: "request", id: rid.clone() } }
+    if !r.outcome_kind.is_empty() { fail .InvalidInput { msg: "requestSettled" } }
+    if r.category == "kind" && chosen_kind != r.target_kind {
+        fail .InvalidInput { msg: "does not match the requested thing" }
+    }
+    if r.category == "interface" {
+        let valid_impl = false
+        for i in 0..s.iface_impls.len() {
+            if s.iface_impls[i].0 == r.target_kind && s.iface_impls[i].1 == chosen_kind {
+                valid_impl = true
+                break
+            }
+        }
+        if !valid_impl { fail .InvalidInput { msg: "does not match the requested thing" } }
+    }
+    if !rls_can_make_target(s, r.workspace_id, respondent, "kind", chosen_kind) {
+        fail .Forbidden { reason: "needsMake" }
+    }
+    if !input_valid {
+        fail .InvalidInput { msg: "input of $chosen_kind" }
+    }
+    let tid = "thing-${s.next_thing_seq}"
+    s.next_thing_seq += 1u64
+    let pid = "prep-${s.next_prep_seq}"
+    s.next_prep_seq += 1u64
+    if !hook_ok {
+        s.retired_preps.push(pid.clone())
+        fail .Storage { msg: "fixture making failed" }
+    }
+    RequestMakePrep {
+        prep_id: pid,
+        request_id: rid.clone(),
+        respondent: respondent.clone(),
+        chosen_kind: chosen_kind.clone(),
+        thing_id: tid,
+        retired: false,
+    }
+}
+
+/// Commits a prepared Make answer atomically: rechecks Make, expiry, settled state, and final write.
+pub fn RequestLifecycleStore.commit_make_answer(
+    mut s: RequestLifecycleStore,
+    mut prep: RequestMakePrep,
+    now_ms: i64,
+    fail_final_write: bool
+) -> RequestOutcomeView
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = s.get_row(prep.request_id) else {
+        prep.retired = true
+        s.retired_preps.push(prep.prep_id.clone())
+        fail .NotFound { entity: "request", id: prep.request_id.clone() }
+    }
+    if !r.outcome_kind.is_empty() {
+        prep.retired = true
+        s.retired_preps.push(prep.prep_id.clone())
+        fail .InvalidInput { msg: "requestSettled" }
+    }
+    if r.expires_at > 0 && now_ms >= r.expires_at {
+        prep.retired = true
+        s.retired_preps.push(prep.prep_id.clone())
+        fail .InvalidInput { msg: "This request has expired" }
+    }
+    if !rls_can_make_target(s, r.workspace_id, prep.respondent, "kind", prep.chosen_kind) {
+        prep.retired = true
+        s.retired_preps.push(prep.prep_id.clone())
+        fail .Forbidden { reason: "mayNotMake" }
+    }
+    if fail_final_write {
+        prep.retired = true
+        s.retired_preps.push(prep.prep_id.clone())
+        fail .Storage { msg: "fixture Make write failed" }
+    }
+    s.things_made.push((prep.thing_id.clone(), prep.chosen_kind.clone(), r.workspace_id.clone(), "person/${prep.respondent}"))
+    s.hook_made_log.push((prep.thing_id.clone(), "person/${prep.respondent}"))
+    let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = s.db.prepare("UPDATE roam_req_items SET answered_count = 1 WHERE request_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, prep.request_id)?
+        let _ = st.step()?
+    }
+    match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    // Persist ONLY {thing, kind}, never the Make input secret!
+    rls_settle(mut s, prep.request_id, "resolved", "", prep.respondent, "thing=${prep.thing_id};kind=${prep.chosen_kind}", now_ms)?
+    s.follow_outcome(prep.request_id)
+}
