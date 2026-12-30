@@ -1424,3 +1424,453 @@ pub fn refresh_oauth_credential(
     let cid_opt: Option<str> = if client_id.is_empty() { cred.client_id.clone() } else { .Some(client_id.clone()) }
     parse_oauth_token_json(cred.provider, resp_body, .Some(refresh_tok.clone()), cid_opt, cred.gateway_url)?
 }
+
+// ============================================================================
+// GitHub Copilot catalog filtering & policy updates (#12546..#12550, #12552..#12555)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CopilotCatalogModel {
+    pub id: str
+    pub model_picker_enabled: bool = false
+    /// `"enabled"` | `"disabled"` | `"unconfigured"` | `""`
+    pub policy_state: str = ""
+    /// `"chat"` | `"decisions"` | `""`
+    pub capability_type: str = "chat"
+    pub supports_tool_calls: bool = true
+}
+
+@derive(Eq, Show)
+pub struct CopilotFilteredCatalog {
+    pub available_model_ids: Vec<str> = []
+    pub available_classifier_model_ids: Vec<str> = []
+}
+
+priv fn oa_vec_contains(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+/// Filters GitHub Copilot account catalog entries into chat picker models (with
+/// Individual-only fallback to explicitly enabled policy models) and decision classifier models.
+pub fn filter_copilot_catalog(
+    catalog: Vec<CopilotCatalogModel>,
+    known_model_ids: Vec<str>,
+    is_individual: bool
+) -> CopilotFilteredCatalog {
+    let picker: Vec<str> = []
+    let policy_enabled: Vec<str> = []
+    let classifiers: Vec<str> = []
+    for entry in catalog {
+        let disabled = entry.policy_state == "disabled"
+        if entry.capability_type == "decisions" {
+            if !disabled {
+                classifiers.push(entry.id.clone())
+            }
+            continue
+        }
+        if disabled { continue }
+        if entry.model_picker_enabled {
+            if known_model_ids.is_empty() || oa_vec_contains(known_model_ids, entry.id) {
+                picker.push(entry.id.clone())
+            }
+        } else if entry.policy_state == "enabled" && entry.supports_tool_calls {
+            if known_model_ids.is_empty() || oa_vec_contains(known_model_ids, entry.id) {
+                policy_enabled.push(entry.id.clone())
+            }
+        }
+    }
+    let chat = if !picker.is_empty() {
+        picker
+    } else if is_individual {
+        policy_enabled
+    } else {
+        []
+    }
+    CopilotFilteredCatalog {
+        available_model_ids: chat,
+        available_classifier_model_ids: classifiers,
+    }
+}
+
+/// Selects only known, tool-capable, unconfigured account model IDs for policy enablement.
+pub fn select_copilot_policy_update_ids(
+    catalog: Vec<CopilotCatalogModel>,
+    known_model_ids: Vec<str>
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in catalog {
+        if entry.policy_state == "unconfigured"
+            && entry.supports_tool_calls
+            && oa_vec_contains(known_model_ids, entry.id)
+        {
+            out.push(entry.id.clone())
+        }
+    }
+    out
+}
+
+/// Outcome of refreshing Copilot credentials + catalog (catalog 429 is NOT retried).
+@derive(Eq, Show)
+pub struct CopilotPolicyUpdateReport {
+    pub updated_model_ids: Vec<str> = []
+    pub attempted_model_ids: Vec<str> = []
+    pub stopped_by_budget: bool = false
+    pub total_slept_ms: u64 = 0u64
+}
+
+pub service CopilotPolicyTransport {
+    /// Sends `POST /models/{model_id}/policy`, returning `(status, retry_after_secs)` or `.Err(transport_msg)`.
+    fn put_policy(model_id: str) -> std.Result<(u16, Option<u64>), str>
+}
+
+/// Enables unconfigured Copilot model policies while honoring `Retry-After`, continuing past
+/// transport failures, and stopping cleanly once the retry delay exceeds `login_budget_ms`.
+pub fn update_copilot_model_policies(
+    catalog: Vec<CopilotCatalogModel>,
+    known_model_ids: Vec<str>,
+    login_budget_ms: u64 = 3_000u64
+) -> CopilotPolicyUpdateReport
+    needs { CopilotPolicyTransport, RetrySleeper }
+{
+    let target_ids = select_copilot_policy_update_ids(catalog, known_model_ids)
+    let report = CopilotPolicyUpdateReport {}
+    for mid in target_ids {
+        report.attempted_model_ids.push(mid.clone())
+        let retried = false
+        loop {
+            match CopilotPolicyTransport.put_policy(mid) {
+                .Ok((status, retry_after_s)) => {
+                    if status >= 200u16 && status < 300u16 {
+                        report.updated_model_ids.push(mid.clone())
+                        break
+                    }
+                    if status == 429u16 && !retried {
+                        let delay_ms = (retry_after_s ?? 1u64) * 1000u64
+                        if report.total_slept_ms + delay_ms > login_budget_ms {
+                            report.stopped_by_budget = true
+                            return report
+                        }
+                        let _ = RetrySleeper.sleep_ms(delay_ms)
+                        report.total_slept_ms = report.total_slept_ms + delay_ms
+                        retried = true
+                        continue
+                    }
+                    break
+                }
+                .Err(_) => {
+                    // Continue policy updates after a transport failure.
+                    break
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Fetches a Copilot model catalog once without retrying throttling responses (e.g. HTTP 429).
+pub fn refresh_copilot_catalog_once(
+    catalog_status: u16,
+    catalog_body: str,
+    known_model_ids: Vec<str>,
+    is_individual: bool
+) -> CopilotFilteredCatalog fails { AiError } {
+    if catalog_status < 200u16 || catalog_status >= 300u16 {
+        fail .HttpStatus { status: catalog_status, body: catalog_body.clone() }
+    }
+    let .Some(root) = jv_decode(catalog_body) else {
+        fail .Protocol { detail: "Invalid Copilot catalog JSON" }
+    }
+    let parsed: Vec<CopilotCatalogModel> = []
+    if jv_obj_field(root, "data") is .Some(dv) {
+        if dv is .List { .. } {
+            let items = jv_list_items(dv)
+            for item in items {
+            let id = match jv_obj_field(item.clone(), "id") { .Some(.Str { value }) => value, _ => continue }
+            let picker = match jv_obj_field(item.clone(), "model_picker_enabled") { .Some(.Bool { value }) => value, _ => false }
+            let pstate = match jv_obj_field(item.clone(), "policy") {
+                .Some(pv) => match jv_obj_field(pv, "state") { .Some(.Str { value }) => value, _ => "" }
+                _ => ""
+            }
+            let ctype = "chat"
+            let tools = true
+            if jv_obj_field(item, "capabilities") is .Some(cv) {
+                if jv_obj_field(cv.clone(), "type") is .Some(.Str { value }) { ctype = value }
+                if jv_obj_field(cv, "supports") is .Some(sv) {
+                    if jv_obj_field(sv, "tool_calls") is .Some(.Bool { value }) { tools = value }
+                }
+            }
+            parsed.push(CopilotCatalogModel {
+                id,
+                model_picker_enabled: picker,
+                policy_state: pstate,
+                capability_type: ctype,
+                supports_tool_calls: tools,
+            })
+        }
+        }
+    }
+    filter_copilot_catalog(parsed, known_model_ids, is_individual)
+}
+
+// ============================================================================
+// OpenAI Codex OAuth login & device code flow (#12938..#12947)
+// ============================================================================
+
+pub const CODEX_OAUTH_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+pub const CODEX_DEVICE_USERCODE_URL: str = "https://auth.openai.com/api/accounts/deviceauth/usercode"
+pub const CODEX_DEVICE_TOKEN_URL: str = "https://auth.openai.com/api/accounts/deviceauth/token"
+pub const CODEX_DEVICE_VERIFY_URL: str = "https://auth.openai.com/codex/device"
+pub const CODEX_DEVICE_REDIRECT_URI: str = "https://auth.openai.com/deviceauth/callback"
+pub const CODEX_OAUTH_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+pub const CODEX_BROWSER_REDIRECT_URI: str = "http://localhost:1455/auth/callback"
+pub const CODEX_DEVICE_TIMEOUT_MS: u64 = 15u64 * 60u64 * 1000u64
+
+@derive(Eq, Show)
+pub struct CodexDeviceCodeInfo {
+    pub user_code: str
+    pub verification_uri: str
+    pub interval_seconds: u64
+    pub expires_in_seconds: u64
+}
+
+@derive(Eq, Show)
+pub struct CodexLoginMethodPrompt {
+    pub message: str
+    pub options: Vec<(str, str)>
+    pub default_id: str
+}
+
+pub fn codex_login_method_prompt() -> CodexLoginMethodPrompt {
+    CodexLoginMethodPrompt {
+        message: "Select OpenAI Codex login method:",
+        options: [
+            ("browser", "Browser login (default)"),
+            ("device_code", "Device code login (headless)"),
+        ],
+        default_id: "browser",
+    }
+}
+
+/// Builds the OpenAI Codex browser authorization URL, setting `originator` to `agent_name`.
+pub fn build_codex_browser_auth_url(
+    state: str,
+    code_challenge: str,
+    agent_name: str = "pi"
+) -> str {
+    let orig = if agent_name.is_empty() { "pi" } else { agent_name }
+    let q: Vec<(str, str)> = [
+        ("response_type", "code"),
+        ("client_id", CODEX_OAUTH_CLIENT_ID),
+        ("redirect_uri", CODEX_BROWSER_REDIRECT_URI),
+        ("scope", "openid profile email offline_access"),
+        ("code_challenge", code_challenge.clone()),
+        ("code_challenge_method", "S256"),
+        ("state", state.clone()),
+        ("originator", orig.clone()),
+    ]
+    "https://auth.openai.com/oauth/authorize?${encode_form_body(q)}"
+}
+
+/// Formats an OpenAI Codex token refresh failure cleanly (never writes to stderr).
+pub fn format_codex_refresh_error(status: u16, body: str) -> str {
+    "OpenAI Codex token refresh failed ($status): $body"
+}
+
+/// Formats an OpenAI Codex device auth poll failure including the raw response body.
+pub fn format_codex_device_poll_error(status: u16, body: str) -> str {
+    "OpenAI Codex device auth failed with status $status: $body"
+}
+
+/// Evaluates one OpenAI Codex device auth poll response: HTTP 403 and 404 are pending;
+/// HTTP 200 with `authorization_code` completes; other statuses fail with response body.
+pub fn classify_codex_device_poll_response(
+    status: u16,
+    body: str
+) -> std.Result<Option<(str, str)>, str> {
+    if status == 403u16 || status == 404u16 {
+        return .Ok(.None)
+    }
+    if status < 200u16 || status >= 300u16 {
+        return .Err(format_codex_device_poll_error(status, body))
+    }
+    let .Some(root) = jv_decode(body) else {
+        return .Err(format_codex_device_poll_error(status, body))
+    }
+    let code = match jv_obj_field(root.clone(), "authorization_code") { .Some(.Str { value }) => value, _ => "" }
+    let verifier = match jv_obj_field(root, "code_verifier") { .Some(.Str { value }) => value, _ => "" }
+    if code.is_empty() || verifier.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some((code, verifier)))
+}
+
+pub service CodexOAuthTransport {
+    fn post_json(url: str, body: str) -> std.Result<(u16, str), str>
+    fn post_form(url: str, form_body: str) -> std.Result<(u16, str), str>
+}
+
+pub service CodexLoginInteraction {
+    fn select_method(prompt: CodexLoginMethodPrompt) -> std.Result<str, str>
+    fn on_device_code(info: CodexDeviceCodeInfo) -> ()
+    fn on_auth_url(url: str) -> ()
+    fn prompt_manual_redirect() -> std.Result<str, str>
+}
+
+/// Runs the OpenAI Codex device code login flow with deterministic `RetrySleeper` and `AbortSignal`.
+pub fn login_openai_codex_device_code(
+    now_ms: i64 = 0
+) -> std.Result<AuthCredential, str>
+    needs { CodexOAuthTransport, CodexLoginInteraction, AbortSignal, RetrySleeper }
+{
+    let uc_body = "{\"client_id\":\"$CODEX_OAUTH_CLIENT_ID\"}"
+    let (uc_status, uc_resp) = match CodexOAuthTransport.post_json(CODEX_DEVICE_USERCODE_URL, uc_body) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if uc_status < 200u16 || uc_status >= 300u16 {
+        return .Err("OpenAI Codex device usercode failed ($uc_status): $uc_resp")
+    }
+    let .Some(root) = jv_decode(uc_resp) else {
+        return .Err("Invalid OpenAI Codex device usercode JSON")
+    }
+    let device_auth_id = match jv_obj_field(root.clone(), "device_auth_id") { .Some(.Str { value }) => value, _ => "" }
+    let user_code = match jv_obj_field(root.clone(), "user_code") { .Some(.Str { value }) => value, _ => "" }
+    let interval_secs: u64 = match jv_obj_field(root, "interval") {
+        .Some(.Str { value }) => (try std.num.parse_u64(value.trim())).ok() ?? 5u64
+        .Some(nv) => (jv_number_f64(nv).map { move f => f.to_u64() }) ?? 5u64
+        _ => 5u64
+    }
+    if interval_secs == 0u64 { interval_secs = 5u64 }
+    CodexLoginInteraction.on_device_code(CodexDeviceCodeInfo {
+        user_code: user_code.clone(),
+        verification_uri: CODEX_DEVICE_VERIFY_URL,
+        interval_seconds: interval_secs,
+        expires_in_seconds: 900u64,
+    })
+
+    let elapsed_ms: u64 = 0u64
+    let interval_ms: u64 = interval_secs * 1000u64
+    let poll_body = "{\"device_auth_id\":\"$device_auth_id\",\"user_code\":\"$user_code\"}"
+    loop {
+        if AbortSignal.is_aborted() {
+            return .Err("Login cancelled")
+        }
+        let (p_status, p_resp) = match CodexOAuthTransport.post_json(CODEX_DEVICE_TOKEN_URL, poll_body) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        match classify_codex_device_poll_response(p_status, p_resp) {
+            .Err(e) => return .Err(e)
+            .Ok(.Some((auth_code, code_verifier))) => {
+                let form = encode_form_body([
+                    ("grant_type", "authorization_code"),
+                    ("client_id", CODEX_OAUTH_CLIENT_ID),
+                    ("code", auth_code),
+                    ("redirect_uri", CODEX_DEVICE_REDIRECT_URI),
+                    ("code_verifier", code_verifier.clone()),
+                ])
+                let (t_status, t_resp) = match CodexOAuthTransport.post_form(CODEX_OAUTH_TOKEN_URL, form) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                if t_status < 200u16 || t_status >= 300u16 {
+                    return .Err("OpenAI Codex token exchange failed ($t_status): $t_resp")
+                }
+                let .Some(troot) = jv_decode(t_resp) else {
+                    return .Err("Invalid OpenAI Codex token JSON")
+                }
+                let access = match jv_obj_field(troot.clone(), "access_token") { .Some(.Str { value }) => value, _ => "" }
+                let refresh = match jv_obj_field(troot.clone(), "refresh_token") { .Some(.Str { value }) => value, _ => "" }
+                let expires_in = match jv_obj_field(troot, "expires_in") { .Some(nv) => (jv_number_f64(nv).map { move f => f.to_i64() }) ?? 3600, _ => 3600 }
+                return .Ok(AuthCredential {
+                    provider: "openai-codex",
+                    kind: "oauth",
+                    key: access.clone(),
+                    refresh_token: .Some(refresh),
+                    expires_at_ms: now_ms + elapsed_ms.to_i64() + expires_in * 1000,
+                    account_id: extract_jwt_account_id(access),
+                })
+            }
+            .Ok(.None) => {
+                if elapsed_ms >= CODEX_DEVICE_TIMEOUT_MS {
+                    return .Err("Device flow timed out")
+                }
+                let wait = if elapsed_ms + interval_ms > CODEX_DEVICE_TIMEOUT_MS {
+                    CODEX_DEVICE_TIMEOUT_MS - elapsed_ms
+                } else {
+                    interval_ms
+                }
+                if !RetrySleeper.sleep_ms(wait) || AbortSignal.is_aborted() {
+                    return .Err("Login cancelled")
+                }
+                elapsed_ms = elapsed_ms + wait
+                if elapsed_ms >= CODEX_DEVICE_TIMEOUT_MS {
+                    return .Err("Device flow timed out")
+                }
+            }
+        }
+    }
+}
+
+/// Runs the OpenAI Codex login flow (browser default or headless device code), falling back
+/// to a pasted redirect URL when fixed callback port 1455 is unavailable.
+pub fn login_openai_codex(
+    agent_name: str = "pi",
+    callback_port_taken: bool = false,
+    state: str = "codex-state",
+    code_challenge: str = "codex-challenge",
+    code_verifier: str = "codex-verifier",
+    now_ms: i64 = 0
+) -> std.Result<AuthCredential, str>
+    needs { CodexOAuthTransport, CodexLoginInteraction, AbortSignal, RetrySleeper }
+{
+    let method = match CodexLoginInteraction.select_method(codex_login_method_prompt()) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if method == "device_code" {
+        return login_openai_codex_device_code(now_ms)
+    }
+    let auth_url = build_codex_browser_auth_url(state.clone(), code_challenge, agent_name)
+    CodexLoginInteraction.on_auth_url(auth_url)
+    let _ = callback_port_taken
+    let pasted = match CodexLoginInteraction.prompt_manual_redirect() {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let parsed = match parse_oauth_redirect_input(pasted, .Some(state.clone())) {
+        .Ok(cb) => cb
+        .Err(e) => return .Err(e)
+    }
+    let form = encode_form_body([
+        ("grant_type", "authorization_code"),
+        ("client_id", CODEX_OAUTH_CLIENT_ID),
+        ("code", parsed.code),
+        ("redirect_uri", CODEX_BROWSER_REDIRECT_URI),
+        ("code_verifier", code_verifier.clone()),
+    ])
+    let (t_status, t_resp) = match CodexOAuthTransport.post_form(CODEX_OAUTH_TOKEN_URL, form) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if t_status < 200u16 || t_status >= 300u16 {
+        return .Err("OpenAI Codex token exchange failed ($t_status): $t_resp")
+    }
+    let .Some(troot) = jv_decode(t_resp) else {
+        return .Err("Invalid OpenAI Codex token JSON")
+    }
+    let access = match jv_obj_field(troot.clone(), "access_token") { .Some(.Str { value }) => value, _ => "" }
+    let refresh = match jv_obj_field(troot.clone(), "refresh_token") { .Some(.Str { value }) => value, _ => "" }
+    let expires_in = match jv_obj_field(troot, "expires_in") { .Some(nv) => (jv_number_f64(nv).map { move f => f.to_i64() }) ?? 3600, _ => 3600 }
+    .Ok(AuthCredential {
+        provider: "openai-codex",
+        kind: "oauth",
+        key: access.clone(),
+        refresh_token: .Some(refresh),
+        expires_at_ms: now_ms + expires_in * 1000,
+        account_id: extract_jwt_account_id(access),
+    })
+}

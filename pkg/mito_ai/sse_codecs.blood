@@ -263,7 +263,12 @@ priv fn effective_max_tokens_field(model: Model) -> str {
     }
 }
 
-priv fn resolve_chat_template_kwargs_json(raw_json: str, enabled: bool, effort: Option<str>) -> str {
+priv fn resolve_chat_template_kwargs_json(
+    raw_json: str,
+    enabled: bool,
+    effort: Option<str>,
+    budget: Option<u64> = .None
+) -> str {
     let bytes = std.bytes.of_str(raw_json)
     let cur = std.json.Cursor.new(bytes)
     if c_kind(cur) != .Object { return raw_json.clone() }
@@ -294,6 +299,14 @@ priv fn resolve_chat_template_kwargs_json(raw_json: str, enabled: bool, effort: 
                         }
                         continue
                     }
+                    if vname == "thinking.budget" {
+                        if enabled {
+                            if budget is .Some(bv) {
+                                w.field_u64(k, bv)
+                            }
+                        }
+                        continue
+                    }
                 }
             }
             let rb = (try f.value.raw()).ok() ?? []
@@ -302,6 +315,275 @@ priv fn resolve_chat_template_kwargs_json(raw_json: str, enabled: bool, effort: 
         }
     }
     w.finish()
+}
+
+/// Resolves the clamped thinking token budget for OpenAI-compatible completions requests.
+/// Clamps `xhigh` / `max` to the `high` budget and reserves 1024 tokens below `ceiling`.
+pub fn resolve_thinking_token_budget(
+    req: StreamRequest,
+    eff_thinking: ThinkingLevel,
+    ceiling: u64
+) -> Option<u64> {
+    if eff_thinking == .Off { return .None }
+    let base: u64 = match eff_thinking {
+        .Minimal => match req.thinking_budgets { .Some(tb) => (tb.minimal ?? 1024).to_u64(), .None => 1024u64 }
+        .Low => match req.thinking_budgets { .Some(tb) => (tb.low ?? 2048).to_u64(), .None => 2048u64 }
+        .Medium => match req.thinking_budgets { .Some(tb) => (tb.medium ?? 8192).to_u64(), .None => 8192u64 }
+        .High | .XHigh | .Max => match req.thinking_budgets { .Some(tb) => (tb.high ?? 16384).to_u64(), .None => 16384u64 }
+        .Off => return .None
+    }
+    let clamped = if ceiling > 1024u64 && base >= ceiling {
+        ceiling - 1024u64
+    } else {
+        base
+    }
+    .Some(clamped)
+}
+
+/// Resolves the wire field name for thinking token budget (`thinking_token_budget_field` wins over alias).
+pub fn resolve_thinking_token_budget_field(model: Model) -> Option<str> {
+    if model.compat.thinking_token_budget_field is .Some(f) && !f.is_empty() {
+        return .Some(f.clone())
+    }
+    if model.compat.supports_thinking_token_budget == .Some(true) {
+        return .Some("thinking_token_budget")
+    }
+    .None
+}
+
+/// Merges JSON object sampling params: `model.sampling_params_json` <
+/// `model.sampling_params_by_thinking_level_json[level]` < `req.sampling_params_json`.
+pub fn resolve_effective_sampling_params(
+    req: StreamRequest,
+    eff_level: ThinkingLevel
+) -> Vec<(str, str)> {
+    let merged: Vec<(str, str)> = []
+    if req.model.sampling_params_json is .Some(raw) {
+        for kv in sc_json_object_raw_entries(raw) {
+            sc_upsert_raw_entry(mut merged, kv.0, kv.1)
+        }
+    }
+    if req.model.sampling_params_by_thinking_level_json is .Some(by_lvl_raw) {
+        let key = ThinkingLevel.as_str(eff_level)
+        if jv_decode(by_lvl_raw) is .Some(root) {
+            if jv_obj_field(root, key) is .Some(lvl_obj) {
+                for kv in sc_json_object_raw_entries(jv_encode(lvl_obj)) {
+                    sc_upsert_raw_entry(mut merged, kv.0, kv.1)
+                }
+            }
+        }
+    }
+    if req.sampling_params_json is .Some(raw) {
+        for kv in sc_json_object_raw_entries(raw) {
+            sc_upsert_raw_entry(mut merged, kv.0, kv.1)
+        }
+    }
+    merged
+}
+
+priv fn sc_json_object_raw_entries(raw_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes)
+    if c_kind(cur) != .Object { return out }
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        let k = f.key_str() ?? ""
+        if k.is_empty() { continue }
+        let rb = (try f.value.raw()).ok() ?? []
+        let rv = if rb.is_empty() { "null" } else { (try std.text.from_utf8_slice(rb)).ok() ?? "null" }
+        out.push((k, rv))
+    }
+    out
+}
+
+priv fn sc_upsert_raw_entry(mut entries: Vec<(str, str)>, key: str, raw_val: str) -> () {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), raw_val.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), raw_val.clone()))
+}
+
+priv fn sc_has_raw_entry(entries: Vec<(str, str)>, key: str) -> bool {
+    for e in entries {
+        if e.0 == key { return true }
+    }
+    false
+}
+
+/// Estimates prompt input tokens for clamping `max_tokens` to remaining context window.
+pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
+    let chars: u64 = SystemMessage.render(req.system).len()
+    for m in req.messages {
+        match m {
+            .User { msg } => {
+                for b in msg.content {
+                    if b is .Text { text, .. } { chars = chars + text.len() }
+                }
+            }
+            .Assistant { msg } => {
+                for b in msg.content {
+                    match b {
+                        .Text { text, .. } => chars = chars + text.len()
+                        .Thinking { thinking, .. } => chars = chars + thinking.len()
+                        .ToolCall { arguments_json, name, .. } => chars = chars + name.len() + arguments_json.len()
+                        _ => ()
+                    }
+                }
+            }
+            .ToolResult { msg } => {
+                for b in msg.content {
+                    if b is .Text { text, .. } { chars = chars + text.len() }
+                }
+            }
+        }
+    }
+    (chars + 3u64) / 4u64
+}
+
+/// Clamps `desired` output tokens to remaining context window when input tokens are large.
+pub fn clamp_max_tokens_to_context(model: Model, req: StreamRequest, desired: u64) -> u64 {
+    if model.context_window == 0u64 { return desired }
+    let est_in = estimate_request_input_tokens(req)
+    if est_in >= model.context_window {
+        return 1u64
+    }
+    let remaining = model.context_window - est_in
+    if desired > remaining { remaining } else { desired }
+}
+
+/// Resolves Cloudflare AI Gateway `/compat` base URL substituting account/gateway IDs from `env`.
+pub fn resolve_cloudflare_gateway_base_url(base_url: str, env: Vec<(str, str)>) -> str {
+    let acct = ""
+    let gw = ""
+    for p in env {
+        if p.0 == "CLOUDFLARE_ACCOUNT_ID" { acct = p.1.clone() }
+        if p.0 == "CLOUDFLARE_GATEWAY_ID" { gw = p.1.clone() }
+    }
+    if acct.is_empty() || gw.is_empty() {
+        return base_url.clone()
+    }
+    if base_url.contains("{CLOUDFLARE_ACCOUNT_ID}") || base_url.contains("{CLOUDFLARE_GATEWAY_ID}") {
+        return base_url.replace("{CLOUDFLARE_ACCOUNT_ID}", acct).replace("{CLOUDFLARE_GATEWAY_ID}", gw)
+    }
+    if base_url.contains("gateway.ai.cloudflare.com") && base_url.contains("/v1/") {
+        return base_url.clone()
+    }
+    "https://gateway.ai.cloudflare.com/v1/$acct/$gw/compat"
+}
+
+priv fn sc_messages_have_tool_history(msgs: Vec<Message>) -> bool {
+    for m in msgs {
+        match m {
+            .ToolResult { .. } => return true
+            .Assistant { msg } => {
+                for b in msg.content {
+                    if b is .ToolCall { .. } { return true }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Normalizes and merges consecutive OpenRouter `reasoning_details` deltas (#9534, #12615).
+pub fn merge_reasoning_details_json(prev_json: str, incoming_json: str) -> str {
+    let items: Vec<std.json.Value> = []
+    if !prev_json.is_empty() {
+        if jv_decode(prev_json) is .Some(pv) {
+            if pv is .List { .. } {
+                for p in jv_list_items(pv) { items.push(p.clone()) }
+            }
+        }
+    }
+    let .Some(inc_v) = jv_decode(incoming_json) else {
+        return jv_encode(jv_list(items))
+    }
+    if !(inc_v is .List { .. }) {
+        return jv_encode(jv_list(items))
+    }
+    let inc_items = jv_list_items(inc_v)
+    for raw_item in inc_items {
+        let itype = match jv_obj_field(raw_item.clone(), "type") { .Some(tv) => jv_str(tv) ?? "", .None => "" }
+        if itype == "reasoning.text" || itype == "reasoning.summary" {
+            let text_field = if itype == "reasoning.text" { "text" } else { "summary" }
+            let inc_idx: Option<i64> = match jv_obj_field(raw_item.clone(), "index") {
+                .Some(nv) => jv_number_f64(nv).map { move f => f.to_i64() }
+                _ => .None
+            }
+            let inc_text = match jv_obj_field(raw_item.clone(), text_field) {
+                .Some(.Str { value }) => value
+                _ => ""
+            }
+            let inc_sig: Option<str> = match jv_obj_field(raw_item.clone(), "signature") { .Some(v) => jv_str(v), .None => .None }
+            let inc_fmt: Option<str> = match jv_obj_field(raw_item.clone(), "format") { .Some(v) => jv_str(v), .None => .None }
+            let inc_id: Option<str> = match jv_obj_field(raw_item.clone(), "id") { .Some(v) => jv_str(v), .None => .None }
+
+            let merged = false
+            if !items.is_empty() {
+                let last_i = items.len() - 1u64
+                let last = items[last_i].clone()
+                let ltype = match jv_obj_field(last.clone(), "type") { .Some(tv) => jv_str(tv) ?? "", .None => "" }
+                let lidx: Option<i64> = match jv_obj_field(last.clone(), "index") {
+                    .Some(nv) => jv_number_f64(nv).map { move f => f.to_i64() }
+                    _ => .None
+                }
+                if ltype == itype && lidx == inc_idx {
+                    let prev_text = match jv_obj_field(last.clone(), text_field) { .Some(.Str { value }) => value, _ => "" }
+                    let prev_sig: Option<str> = match jv_obj_field(last.clone(), "signature") { .Some(v) => jv_str(v), .None => .None }
+                    let prev_fmt: Option<str> = match jv_obj_field(last.clone(), "format") { .Some(v) => jv_str(v), .None => .None }
+                    let prev_id: Option<str> = match jv_obj_field(last, "id") { .Some(v) => jv_str(v), .None => .None }
+                    let ks: Vec<str> = ["type", text_field.clone()]
+                    let vs: Vec<std.json.Value> = [.Str { value: itype.clone() }, .Str { value: "$prev_text$inc_text" }]
+                    if lidx is .Some(n) { ks.push("index"); vs.push(.Number { value: std.json.Number { text: "$n" } }) }
+                    let fsig: Option<str> = if inc_sig.is_some() { inc_sig } else { prev_sig }
+                    if fsig is .Some(sv) { ks.push("signature"); vs.push(.Str { value: sv }) }
+                    let ffmt: Option<str> = if inc_fmt.is_some() { inc_fmt } else { prev_fmt }
+                    if ffmt is .Some(fv) { ks.push("format"); vs.push(.Str { value: fv }) }
+                    let fid: Option<str> = if inc_id.is_some() { inc_id } else { prev_id }
+                    if fid is .Some(iv) { ks.push("id"); vs.push(.Str { value: iv }) }
+                    items[last_i] = jv_obj(ks, vs)
+                    merged = true
+                }
+            }
+            if !merged {
+                let ks: Vec<str> = ["type", text_field]
+                let vs: Vec<std.json.Value> = [.Str { value: itype }, .Str { value: inc_text }]
+                if inc_idx is .Some(n) { ks.push("index"); vs.push(.Number { value: std.json.Number { text: "$n" } }) }
+                if inc_sig is .Some(sv) { ks.push("signature"); vs.push(.Str { value: sv }) }
+                if inc_fmt is .Some(fv) { ks.push("format"); vs.push(.Str { value: fv }) }
+                if inc_id is .Some(iv) { ks.push("id"); vs.push(.Str { value: iv }) }
+                items.push(jv_obj(ks, vs))
+            }
+        } else {
+            items.push(raw_item.clone())
+        }
+    }
+    jv_encode(jv_list(items))
+}
+
+/// Checks if a string looks like a serialized JSON array of `reasoning_details`.
+priv fn sc_is_reasoning_details_sig(sig: str) -> bool {
+    let t = sig.trim()
+    t.starts_with("[") && t.contains("reasoning.")
+}
+
+/// Checks if a string looks like a serialized JSON object for a single encrypted `reasoning_detail`.
+priv fn sc_is_encrypted_reasoning_detail_obj(sig: str) -> bool {
+    let t = sig.trim()
+    t.starts_with("{") && t.contains("reasoning.encrypted")
+}
+
+priv fn sc_extract_native_from_raw_stop(raw_stop: Option<str>) -> Option<str> {
+    let .Some(rs) = raw_stop else { return .None }
+    match try rs.find(".") {
+        .Ok(pos) => .Some(rs[(pos + 1u64)..rs.len()].clone())
+        .Err(_) => .None
+    }
 }
 
 pub fn build_openai_completions_body(req: StreamRequest) -> str {
@@ -321,6 +603,13 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
     let is_openai_direct = pa_ascii_lower(req.model.base_url).contains("api.openai.com")
     let supports_cache_key = cache_key_mode == "enabled"
         || (cache_key_mode == "auto" && (is_openai_direct || (cache_retention == "long" && supports_long_cache)))
+    let sampling_entries = resolve_effective_sampling_params(req.clone(), eff_thinking)
+    let ceiling_max = match req.max_tokens {
+        .Some(mt) => if mt < req.model.max_tokens { mt } else { req.model.max_tokens }
+        .None => req.model.max_tokens
+    }
+    let eff_budget = resolve_thinking_token_budget(req.clone(), eff_thinking, ceiling_max)
+    let budget_field = resolve_thinking_token_budget_field(req.model.clone())
 
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -343,10 +632,16 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
             w.field_bool("store", st)
         }
         if req.max_tokens is .Some(mt) {
-            w.field_u64(max_tok_field, mt)
+            let clamped_mt = clamp_max_tokens_to_context(req.model.clone(), req.clone(), mt)
+            w.field_u64(max_tok_field, clamped_mt)
         }
-        if req.temperature is .Some(t) {
+        if req.temperature is .Some(t) && !sc_has_raw_entry(sampling_entries.clone(), "temperature") {
             w.field_f64("temperature", t)
+        }
+        if budget_field is .Some(bf) {
+            if eff_budget is .Some(bv) {
+                w.field_u64(bf, bv)
+            }
         }
         // Thinking / reasoning effort formatting per compat.thinking_format
         if thinking_fmt == "deepseek" || thinking_fmt == "ant-ling" {
@@ -423,7 +718,7 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
             }
         } else if thinking_fmt == "chat-template" {
             if req.model.compat.chat_template_kwargs_json is .Some(raw_kw) {
-                let resolved_kw = resolve_chat_template_kwargs_json(raw_kw, eff_thinking != .Off, eff_effort)
+                let resolved_kw = resolve_chat_template_kwargs_json(raw_kw, eff_thinking != .Off, eff_effort, eff_budget)
                 let _ = (try w.field_raw("chat_template_kwargs", resolved_kw)).ok()
             }
         } else {
@@ -432,6 +727,9 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                     w.field_str("reasoning_effort", ef)
                 }
             }
+        }
+        for kv in sampling_entries {
+            let _ = (try w.field_raw(kv.0, kv.1)).ok()
         }
         w.field_array("messages") { mut w =>
             if !sys_text.is_empty() {
@@ -488,17 +786,27 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                             let txt_parts: Vec<str> = []
                             let think_parts: Vec<str> = []
                             let think_sig: Option<str> = .None
+                            let rd_replay_json: Option<str> = .None
+                            let encrypted_tc_details: Vec<str> = []
                             let calls: Vec<(str, str, str)> = []
                             for b in msg.content {
                                 match b {
                                     .Text { text, .. } => txt_parts.push(text.clone())
                                     .Thinking { thinking, thinking_signature, redacted } => {
-                                        if !redacted && !thinking.is_empty() {
-                                            think_parts.push(thinking.clone())
-                                            if think_sig.is_none() { think_sig = thinking_signature.clone() }
+                                        if !redacted {
+                                            if thinking_signature is .Some(sig) && sc_is_reasoning_details_sig(sig) {
+                                                rd_replay_json = .Some(sig.clone())
+                                            }
+                                            if !thinking.is_empty() {
+                                                think_parts.push(thinking.clone())
+                                                if think_sig.is_none() { think_sig = thinking_signature.clone() }
+                                            }
                                         }
                                     }
-                                    .ToolCall { id, name, arguments_json, .. } => {
+                                    .ToolCall { id, name, arguments_json, thought_signature } => {
+                                        if thought_signature is .Some(ts) && sc_is_encrypted_reasoning_detail_obj(ts) {
+                                            encrypted_tc_details.push(ts.clone())
+                                        }
                                         calls.push((id.clone(), name.clone(), arguments_json.clone()))
                                     }
                                     _ => ()
@@ -512,7 +820,11 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                             } else {
                                 w.field_null("content")
                             }
-                            if !think_parts.is_empty() {
+                            if rd_replay_json is .Some(rdj) {
+                                let _ = (try w.field_raw("reasoning_details", rdj)).ok()
+                            } else if !encrypted_tc_details.is_empty() {
+                                let _ = (try w.field_raw("reasoning_details", "[${join_strs(encrypted_tc_details, ",")}]")).ok()
+                            } else if !think_parts.is_empty() {
                                 let joined_think = sanitize_surrogates(join_strs(think_parts, "\n"))
                                 let field_name = if req.model.provider == "opencode-go" || req_reasoning_replay {
                                     "reasoning_content"
@@ -621,6 +933,8 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
             if req.model.compat.zai_tool_stream == .Some(true) {
                 w.field_bool("tool_stream", true)
             }
+        } else if (req.model.compat.requires_tools_with_tool_history ?? false) && sc_messages_have_tool_history(clean_msgs.clone()) {
+            w.field_array("tools") { mut w => let _ = w }
         }
         if req.tool_choice is .Some(tc) {
             match tc {
@@ -655,6 +969,9 @@ pub struct OpenAiCompletionsAcc {
     pub saw_choices_chunk: bool = false
     pub saw_finish_reason: bool = false
     pub supports_finish_reason: bool = true
+    pub last_native_finish_reason: Option<str> = .None
+    pub last_finish_reason: Option<str> = .None
+    pub reasoning_details_json: str = ""
 }
 
 pub fn OpenAiCompletionsAcc.new(model: Model) -> OpenAiCompletionsAcc {
@@ -750,13 +1067,24 @@ pub fn OpenAiCompletionsAcc.feed(
     if obj_field(choice, "finish_reason") is .Some(frv) {
         if c_str(frv) is .Some(fr) && !fr.is_empty() {
             acc.saw_finish_reason = true
+            acc.last_finish_reason = .Some(fr.clone())
+            let native_incoming = if model.provider == "openrouter" {
+                if obj_field(choice, "native_finish_reason") is .Some(nfv) { c_str(nfv) ?? "" } else { "" }
+            } else { "" }
+            if !native_incoming.is_empty() {
+                acc.last_native_finish_reason = .Some(native_incoming.clone())
+            }
+            let native = acc.last_native_finish_reason ?? ""
+            let raw_stop = if model.provider == "openrouter" && !native.is_empty() && native != fr {
+                "$fr.$native"
+            } else {
+                fr.clone()
+            }
+            acc.msg.raw_stop_reason = .Some(raw_stop)
             let parsed = StopReason.parse(fr)
             acc.msg.stop_reason = parsed
             if parsed == .Error {
-                let native = if model.provider == "openrouter" {
-                    if obj_field(choice, "native_finish_reason") is .Some(nfv) { c_str(nfv) ?? "" } else { "" }
-                } else { "" }
-                if !native.is_empty() && native != fr {
+                if model.provider == "openrouter" && !native.is_empty() && native != fr {
                     acc.msg.error_message = .Some("Provider finish_reason: $fr (native_finish_reason: $native)")
                 } else {
                     acc.msg.error_message = .Some("Provider finish_reason: $fr")
@@ -767,6 +1095,31 @@ pub fn OpenAiCompletionsAcc.feed(
 
     let .Some(delta) = obj_field(choice, "delta") else { return }
     if c_kind(delta) != .Object { return }
+
+    // Capture & merge OpenRouter `reasoning_details` BEFORE text content (#9534, #10926, #12615).
+    if obj_field(delta, "reasoning_details") is .Some(rdv) && c_kind(rdv) == .Array {
+        let rdb = (try rdv.raw()).ok() ?? []
+        let rd_raw = (try std.text.from_utf8_slice(rdb)).ok() ?? "[]"
+        acc.reasoning_details_json = merge_reasoning_details_json(acc.reasoning_details_json.clone(), rd_raw)
+        let idx = match acc.think_idx {
+            .Some(i) => i
+            .None => {
+                let i = acc.msg.content.len()
+                acc.msg.content.push(.Thinking { thinking: "", thinking_signature: .Some(acc.reasoning_details_json.clone()) })
+                acc.think_idx = .Some(i)
+                events.push(.ThinkingStart { content_index: i })
+                i
+            }
+        }
+        let cur_b = acc.msg.content[idx].clone()
+        if cur_b is .Thinking { thinking, redacted, .. } {
+            acc.msg.content[idx] = .Thinking {
+                thinking,
+                thinking_signature: .Some(acc.reasoning_details_json.clone()),
+                redacted,
+            }
+        }
+    }
 
     let r_delta = ""
     let r_field = "reasoning_content"
@@ -804,6 +1157,16 @@ pub fn OpenAiCompletionsAcc.feed(
             }
         }
         append_thinking_block(mut acc.msg, idx, r_delta)
+        if !acc.reasoning_details_json.is_empty() {
+            let cur_b = acc.msg.content[idx].clone()
+            if cur_b is .Thinking { thinking, redacted, .. } {
+                acc.msg.content[idx] = .Thinking {
+                    thinking,
+                    thinking_signature: .Some(acc.reasoning_details_json.clone()),
+                    redacted,
+                }
+            }
+        }
         events.push(.ThinkingDelta { content_index: idx, delta: r_delta })
     }
 
@@ -929,6 +1292,14 @@ pub fn OpenAiCompletionsAcc.finish(mut acc: OpenAiCompletionsAcc, mut events: Ve
     }
     if !acc.tool_slots.is_empty() && acc.msg.stop_reason == .Stop {
         acc.msg.stop_reason = .ToolUse
+    }
+    // OpenRouter hidden MALFORMED_RESPONSE on empty/whitespace/reasoning-only stop (#12407, #11931)
+    if acc.msg.provider == "openrouter" && acc.msg.stop_reason == .Stop {
+        let native = acc.last_native_finish_reason ?? (sc_extract_native_from_raw_stop(acc.msg.raw_stop_reason) ?? "")
+        if pa_ascii_lower(native) == "malformed_response" && acc.msg.text_concat().trim().is_empty() && acc.tool_slots.is_empty() {
+            acc.msg.stop_reason = .Error
+            acc.msg.error_message = .Some("OpenRouter returned an empty response (native_finish_reason: $native)")
+        }
     }
     if acc.msg.usage.total_tokens == 0u64 {
         acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
@@ -1500,6 +1871,19 @@ priv fn build_responses_tool_defs_json(tools: Vec<ToolDef>, model: Model, strict
 }
 
 pub fn build_openai_responses_body(req: StreamRequest) -> str {
+    let grammar_props: Vec<(str, str)> = []
+    for td in req.tools {
+        if resolve_grammar_constrained_sampling(td.clone(), req.model.compat.supports_openai_grammar_tools ?? true) is .Ok(.Some(g)) {
+            grammar_props.push((td.name.clone(), g.input_property))
+        }
+    }
+    build_openai_responses_body_with_grammar(req, grammar_props)
+}
+
+pub fn build_openai_responses_body_with_grammar(
+    req: StreamRequest,
+    grammar_props: Vec<(str, str)>
+) -> str {
     let clean_msgs = transform_messages(req.messages, req.model)
     let sys_text = SystemMessage.render(req.system)
     let is_codex = req.model.api == .OpenAiCodexResponses
@@ -1509,6 +1893,8 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
         && (req.model.compat.supports_mid_convo_system_messages ?? false)
     let omit_cache = (req.cache_retention ?? "") == "none"
         || (req.model.compat.prompt_cache_key_mode ?? "") == "disabled"
+    let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
+    let sampling_entries = resolve_effective_sampling_params(req.clone(), eff_thinking)
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("model", req.model.id)
@@ -1526,16 +1912,19 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
                 w.field_u64("max_output_tokens", out_mt)
             }
         }
-        if req.temperature is .Some(t) {
+        if req.temperature is .Some(t) && !sc_has_raw_entry(sampling_entries.clone(), "temperature") {
             w.field_f64("temperature", t)
+        }
+        for kv in sampling_entries {
+            let _ = (try w.field_raw(kv.0, kv.1)).ok()
         }
         if !omit_cache {
             if req.session_id is .Some(sid) && !sid.is_empty() {
                 w.field_str("prompt_cache_key", clamp_codex_cache_key(sid))
             }
         }
-        let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
-        if eff_thinking != .Off {
+        let eff_thinking_r = clamp_thinking_for_model(req.model, req.thinking)
+        if eff_thinking_r != .Off {
             if resolve_thinking_effort(req.model, req.thinking) is .Some(ef) {
                 w.field_object("reasoning") { mut w =>
                     w.field_str("effort", ef)
@@ -1633,11 +2022,27 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
                                     }
                                 }
                                 .ToolCall { id, name, arguments_json, .. } => {
-                                    w.object { mut w =>
-                                        w.field_str("type", "function_call")
-                                        w.field_str("call_id", id)
-                                        w.field_str("name", name)
-                                        w.field_str("arguments", sanitize_surrogates(arguments_json))
+                                    let same_provider = msg.provider == req.model.provider
+                                    let (cid, maybe_iid) = split_responses_tool_call_id(id.clone())
+                                    if lookup_grammar_input_property(grammar_props.clone(), name.clone()) is .Some(input_prop) {
+                                        let g_input = (get_grammar_tool_input(name.clone(), arguments_json.clone(), input_prop)).ok() ?? ""
+                                        w.object { mut w =>
+                                            w.field_str("type", "custom_tool_call")
+                                            if same_provider {
+                                                if maybe_iid is .Some(iid) { w.field_str("id", iid) }
+                                            }
+                                            w.field_str("call_id", cid)
+                                            w.field_str("name", name)
+                                            w.field_str("input", sanitize_surrogates(g_input))
+                                            w.field_str("status", "completed")
+                                        }
+                                    } else {
+                                        w.object { mut w =>
+                                            w.field_str("type", "function_call")
+                                            w.field_str("call_id", id)
+                                            w.field_str("name", name)
+                                            w.field_str("arguments", sanitize_surrogates(arguments_json))
+                                        }
                                     }
                                 }
                                 _ => ()
@@ -1662,9 +2067,11 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
                         }
                         let joined = join_strs(parts, "\n")
                         let has_text = !joined.trim().is_empty()
+                        let is_grammar_result = lookup_grammar_input_property(grammar_props.clone(), msg.tool_name.clone()).is_some()
+                        let (res_cid, _) = split_responses_tool_call_id(msg.tool_call_id.clone())
                         w.object { mut w =>
-                            w.field_str("type", "function_call_output")
-                            w.field_str("call_id", msg.tool_call_id)
+                            w.field_str("type", if is_grammar_result { "custom_tool_call_output" } else { "function_call_output" })
+                            w.field_str("call_id", if is_grammar_result { res_cid } else { msg.tool_call_id })
                             if !images.is_empty() {
                                 w.field_array("output") { mut w =>
                                     if has_text {
@@ -1746,6 +2153,18 @@ pub struct OpenAiResponsesAcc {
     pub is_terminal: bool = false
     /// Optional raw provider-event observer (Codex `onProviderStreamEvent` parity).
     pub provider_event_fn: Option<fn(str, Model)> = .None
+    /// Enables strict terminal event & `output_item.done` verification (#13182..#13191).
+    pub strict_terminal_checks: bool = false
+    /// Tracks content indexes of tool calls that received `output_item.done`.
+    pub finished_tool_cis: Vec<u64> = []
+    /// Tracks whether parallel tool calls arrived without `output_index`.
+    pub missing_output_index_tool_call: bool = false
+    /// Tracks last message phase (`"commentary"` | `"final_answer"`).
+    pub last_phase: Option<str> = .None
+    /// Grammar tool input property mapping `(tool_name, input_property)` for `custom_tool_call`.
+    pub grammar_props: Vec<(str, str)> = []
+    /// Per-content-index grammar input streaming buffers (`(ci, input_property, buf)`).
+    pub grammar_buffers: Vec<(u64, str, GrammarToolInputJsonBuffer)> = []
 }
 
 pub fn OpenAiResponsesAcc.new(model: Model) -> OpenAiResponsesAcc {
@@ -1757,6 +2176,36 @@ pub fn OpenAiResponsesAcc.new(model: Model) -> OpenAiResponsesAcc {
             stop_reason: .Stop,
         },
         provider_event_fn: .None,
+    }
+}
+
+pub fn OpenAiResponsesAcc.new_strict(model: Model) -> OpenAiResponsesAcc {
+    OpenAiResponsesAcc {
+        msg: AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Pending,
+        },
+        provider_event_fn: .None,
+        strict_terminal_checks: true,
+    }
+}
+
+pub fn OpenAiResponsesAcc.new_with_grammar(
+    model: Model,
+    grammar_props: Vec<(str, str)>
+) -> OpenAiResponsesAcc {
+    OpenAiResponsesAcc {
+        msg: AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Pending,
+        },
+        provider_event_fn: .None,
+        strict_terminal_checks: true,
+        grammar_props: grammar_props.clone(),
     }
 }
 
@@ -1868,21 +2317,94 @@ pub fn OpenAiResponsesAcc.feed(
     } else if ev_type == "response.output_item.added" {
         if obj_field(cur, "item") is .Some(item) && c_kind(item) == .Object {
             let itype = if obj_field(item, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
+            let has_out_idx = obj_field(cur, "output_index").is_some()
             if itype == "function_call" {
+                if !has_out_idx { acc.missing_output_index_tool_call = true }
                 let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
                 let call_id = if obj_field(item, "call_id") is .Some(v) { c_str(v) ?? item_id.clone() } else { item_id.clone() }
                 let name = if obj_field(item, "name") is .Some(v) { c_str(v) ?? "" } else { "" }
                 let ci = acc.msg.content.len()
-                acc.msg.content.push(.ToolCall { id: call_id.clone(), name: name.clone(), arguments_json: "" })
+                let stored_id = if acc.strict_terminal_checks && !item_id.is_empty() && !call_id.is_empty() {
+                    "$call_id|$item_id"
+                } else {
+                    call_id.clone()
+                }
+                acc.msg.content.push(.ToolCall { id: stored_id.clone(), name: name.clone(), arguments_json: "" })
                 acc.item_map.push((item_id, ci))
                 acc.active_tool_ci = .Some(ci)
-                events.push(.ToolCallStart { content_index: ci, id: call_id, name })
+                events.push(.ToolCallStart { content_index: ci, id: stored_id, name })
+            } else if itype == "custom_tool_call" {
+                let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let call_id = if obj_field(item, "call_id") is .Some(v) { c_str(v) ?? item_id.clone() } else { item_id.clone() }
+                let name = if obj_field(item, "name") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let init_input = if obj_field(item, "input") is .Some(v) { c_str(v) ?? "" } else { "" }
+                let stored_id = if !item_id.is_empty() { "$call_id|$item_id" } else { call_id.clone() }
+                let prop = lookup_grammar_input_property(acc.grammar_props.clone(), name.clone()) ?? "input"
+                let gbuf = GrammarToolInputJsonBuffer.new()
+                let init_args = if !init_input.is_empty() {
+                    let delta_opt = (append_grammar_tool_input_json_delta(mut gbuf, prop.clone(), init_input)).ok() ?? .None
+                    delta_opt ?? ""
+                } else { "" }
+                let ci = acc.msg.content.len()
+                acc.msg.content.push(.ToolCall { id: stored_id.clone(), name: name.clone(), arguments_json: init_args.clone() })
+                acc.item_map.push((item_id, ci))
+                acc.grammar_buffers.push((ci, prop, gbuf))
+                acc.active_tool_ci = .Some(ci)
+                events.push(.ToolCallStart { content_index: ci, id: stored_id, name })
+                if !init_args.is_empty() {
+                    events.push(.ToolCallDelta { content_index: ci, delta: init_args })
+                }
+            } else if itype == "message" {
+                if obj_field(item, "phase") is .Some(pv) {
+                    if c_str(pv) is .Some(ph) && !ph.is_empty() {
+                        acc.last_phase = .Some(ph.clone())
+                        if ph == "final_answer" {
+                            acc.msg.stop_reason = .Stop
+                        } else if ph == "commentary" {
+                            acc.msg.stop_reason = .Pending
+                        }
+                    }
+                }
             } else if itype == "reasoning" {
                 if acc.think_idx.is_none() {
                     let ci = acc.msg.content.len()
                     acc.msg.content.push(.Thinking { thinking: "" })
                     acc.think_idx = .Some(ci)
                     events.push(.ThinkingStart { content_index: ci })
+                }
+            }
+        }
+    } else if ev_type == "response.custom_tool_call_input.delta" {
+        let item_id = if obj_field(cur, "item_id") is .Some(v) { c_str(v) ?? "" } else { "" }
+        let delta = if obj_field(cur, "delta") is .Some(v) { c_str(v) ?? "" } else { "" }
+        if responses_find_tool_ci(acc, item_id) is .Some(ci) {
+            for bi in 0..acc.grammar_buffers.len() {
+                if acc.grammar_buffers[bi].0 == ci {
+                    let prop = acc.grammar_buffers[bi].1.clone()
+                    let buf = acc.grammar_buffers[bi].2.clone()
+                    if (append_grammar_tool_input_json_delta(mut buf, prop, delta)).ok() is .Some(.Some(frag)) {
+                        append_tool_args_block(mut acc.msg, ci, frag.clone())
+                        events.push(.ToolCallDelta { content_index: ci, delta: frag })
+                    }
+                    acc.grammar_buffers[bi] = (ci, acc.grammar_buffers[bi].1.clone(), buf)
+                    break
+                }
+            }
+        }
+    } else if ev_type == "response.custom_tool_call_input.done" {
+        let item_id = if obj_field(cur, "item_id") is .Some(v) { c_str(v) ?? "" } else { "" }
+        let final_in: Option<str> = if obj_field(cur, "input") is .Some(v) { c_str(v) } else { .None }
+        if responses_find_tool_ci(acc, item_id) is .Some(ci) {
+            for bi in 0..acc.grammar_buffers.len() {
+                if acc.grammar_buffers[bi].0 == ci {
+                    let prop = acc.grammar_buffers[bi].1.clone()
+                    let buf = acc.grammar_buffers[bi].2.clone()
+                    if (close_grammar_tool_input_json(mut buf, prop, final_in)).ok() is .Some(.Some(frag)) {
+                        append_tool_args_block(mut acc.msg, ci, frag.clone())
+                        events.push(.ToolCallDelta { content_index: ci, delta: frag })
+                    }
+                    acc.grammar_buffers[bi] = (ci, acc.grammar_buffers[bi].1.clone(), buf)
+                    break
                 }
             }
         }
@@ -1907,10 +2429,31 @@ pub fn OpenAiResponsesAcc.feed(
             let itype = if obj_field(item, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
             if itype == "function_call" {
                 let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                if responses_find_tool_ci(acc, item_id.clone()) is .Some(ci) {
+                    acc.finished_tool_cis.push(ci)
+                }
                 if obj_field(item, "arguments") is .Some(av) {
                     if c_str(av) is .Some(full_args) && !full_args.is_empty() {
                         if responses_find_tool_ci(acc, item_id) is .Some(ci) {
                             set_tool_args_block(mut acc.msg, ci, full_args)
+                        }
+                    }
+                }
+            } else if itype == "custom_tool_call" {
+                let item_id = if obj_field(item, "id") is .Some(v) { c_str(v) ?? "" } else { "" }
+                if responses_find_tool_ci(acc, item_id.clone()) is .Some(ci) {
+                    acc.finished_tool_cis.push(ci)
+                    let final_in: Option<str> = if obj_field(item, "input") is .Some(v) { c_str(v) } else { .None }
+                    for bi in 0..acc.grammar_buffers.len() {
+                        if acc.grammar_buffers[bi].0 == ci {
+                            let prop = acc.grammar_buffers[bi].1.clone()
+                            let buf = acc.grammar_buffers[bi].2.clone()
+                            if (close_grammar_tool_input_json(mut buf, prop, final_in)).ok() is .Some(.Some(frag)) {
+                                append_tool_args_block(mut acc.msg, ci, frag.clone())
+                                events.push(.ToolCallDelta { content_index: ci, delta: frag })
+                            }
+                            acc.grammar_buffers[bi] = (ci, acc.grammar_buffers[bi].1.clone(), buf)
+                            break
                         }
                     }
                 }
@@ -1980,6 +2523,7 @@ pub fn OpenAiResponsesAcc.feed(
     } else if ev_type == "response.failed" {
         acc.is_terminal = true
         acc.msg.stop_reason = .Error
+        acc.msg.raw_stop_reason = .Some("failed")
         if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
             if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
             if obj_field(resp, "error") is .Some(ev) && c_kind(ev) != .Null {
@@ -1992,7 +2536,27 @@ pub fn OpenAiResponsesAcc.feed(
         }
     } else if ev_type == "response.completed" || ev_type == "response.incomplete" || ev_type == "response.done" {
         acc.is_terminal = true
-        if ev_type == "response.incomplete" { acc.msg.stop_reason = .Length }
+        let inc_reason = ""
+        if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
+            if obj_field(resp, "incomplete_details") is .Some(idv) && c_kind(idv) == .Object {
+                if obj_field(idv, "reason") is .Some(rv) { inc_reason = c_str(rv) ?? "" }
+            }
+        }
+        if ev_type == "response.incomplete" {
+            if !inc_reason.is_empty() && inc_reason != "max_output_tokens" {
+                acc.msg.stop_reason = .Error
+                acc.msg.raw_stop_reason = .Some("incomplete.$inc_reason")
+                acc.msg.error_message = .Some("Response incomplete: $inc_reason")
+            } else {
+                acc.msg.stop_reason = .Length
+                acc.msg.raw_stop_reason = .Some(if inc_reason.is_empty() { "incomplete" } else { "incomplete.$inc_reason" })
+            }
+        } else {
+            acc.msg.raw_stop_reason = .Some("completed")
+            if acc.msg.stop_reason == .Pending {
+                acc.msg.stop_reason = .Stop
+            }
+        }
         if obj_field(cur, "response") is .Some(resp) && c_kind(resp) == .Object {
             if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
             if obj_field(resp, "end_turn") is .Some(etv) {
@@ -2000,14 +2564,29 @@ pub fn OpenAiResponsesAcc.feed(
             }
             if obj_field(resp, "status") is .Some(stv) {
                 if c_str(stv) is .Some(st) {
-                    if st == "incomplete" { acc.msg.stop_reason = .Length }
-                    else if st == "failed" {
+                    if st == "incomplete" {
+                        if !inc_reason.is_empty() && inc_reason != "max_output_tokens" {
+                            acc.msg.stop_reason = .Error
+                            acc.msg.raw_stop_reason = .Some("incomplete.$inc_reason")
+                            acc.msg.error_message = .Some("Response incomplete: $inc_reason")
+                        } else {
+                            acc.msg.stop_reason = .Length
+                            acc.msg.raw_stop_reason = .Some(if inc_reason.is_empty() { "incomplete" } else { "incomplete.$inc_reason" })
+                        }
+                    } else if st == "failed" {
                         acc.msg.stop_reason = .Error
+                        acc.msg.raw_stop_reason = .Some("failed")
                         if obj_field(resp, "error") is .Some(ev) && c_kind(ev) != .Null {
                             acc.msg.error_message = .Some(extract_sse_error_text(ev))
                         }
                     } else if st == "cancelled" {
                         acc.msg.stop_reason = .Aborted
+                        acc.msg.raw_stop_reason = .Some("cancelled")
+                    } else if st == "completed" {
+                        acc.msg.raw_stop_reason = .Some("completed")
+                        if acc.msg.stop_reason == .Pending {
+                            acc.msg.stop_reason = .Stop
+                        }
                     }
                 }
             }
@@ -2060,6 +2639,26 @@ pub fn OpenAiResponsesAcc.finish(mut acc: OpenAiResponsesAcc, mut events: Vec<Ai
                 name: name.clone(),
                 arguments_json: arguments_json.clone(),
             })
+        }
+    }
+    if acc.strict_terminal_checks {
+        if !acc.is_terminal {
+            acc.msg.stop_reason = .Error
+            acc.msg.error_message = .Some("OpenAI Responses stream ended before a terminal response event")
+        } else if acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted {
+            for p in acc.item_map {
+                let done = false
+                for fci in acc.finished_tool_cis {
+                    if fci == p.1 { done = true; break }
+                }
+                if !done {
+                    if acc.msg.content[p.1] is .ToolCall { id, name, .. } {
+                        acc.msg.stop_reason = .Error
+                        acc.msg.error_message = .Some("OpenAI Responses stream completed with an unfinished tool call: $name ($id)")
+                        break
+                    }
+                }
+            }
         }
     }
     if !acc.item_map.is_empty() && acc.msg.stop_reason == .Stop {
@@ -3351,6 +3950,7 @@ pub fn build_request_url(req: StreamRequest) -> str {
         .GoogleVertex => build_google_vertex_url(req.model.base_url, req.model.id)
         .GoogleGeminiCli => build_google_gemini_cli_url(req.model.base_url, req.model.id)
         .BedrockConverseStream => build_bedrock_converse_url(req.model.base_url, req.model.id)
+        .PiMessages => build_pi_messages_url(req.model.base_url, req.debug)
         .Custom => {
             if req.model.base_url.ends_with("/chat/completions") || req.model.base_url.ends_with("/responses") {
                 req.model.base_url.clone()
@@ -3366,6 +3966,7 @@ pub fn build_request_body(req: StreamRequest) -> str {
     match req.model.api {
         .OpenAiCompletions | .Custom => build_openai_completions_body(req)
         .MistralConversations => build_mistral_conversations_body(req)
+        .PiMessages => build_pi_messages_body(req)
         .OpenAiResponses | .OpenAiCodexResponses => build_openai_responses_body(req)
         .AzureOpenAiResponses => build_azure_openai_responses_body(req)
         .AnthropicMessages => build_anthropic_messages_body(req)
@@ -3397,6 +3998,7 @@ pub fn build_auth_headers(req: StreamRequest) -> Vec<(str, str)> {
         | .GoogleVertex
         | .GoogleGeminiCli
         | .BedrockConverseStream
+        | .PiMessages
         | .Custom => {
             out.push(("Authorization", "Bearer $key"))
         }
@@ -3458,6 +4060,18 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
         return if req.headers.is_empty() { base_codex } else { merge_headers(base_codex, req.headers) }
     }
     let out: Vec<(str, str)> = [("Accept", "text/event-stream")]
+    // Apply client identity headers BELOW model and request headers (#12677..#12680).
+    let id_target = ClientIdentityTarget {
+        provider: req.model.provider.clone(),
+        base_url: req.model.base_url.clone(),
+    }
+    if req.identity.is_some() {
+        out = merge_headers(out, get_identity_headers(id_target.clone(), req.identity.clone()))
+    }
+    let oc_session = get_open_code_session_headers(id_target, req.session_id.clone())
+    if !oc_session.is_empty() {
+        out = merge_headers(out, oc_session)
+    }
     if !req.model.headers.is_empty() {
         out = merge_headers(out, req.model.headers)
     }
@@ -3500,6 +4114,35 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
     let auth = build_auth_headers(req)
     if !auth.is_empty() {
         out = merge_headers(out, auth)
+    }
+    // Cloudflare AI Gateway: add `cf-aig-authorization`, preserve BYOK inline Authorization (#12994..#12997).
+    if req.model.provider == "cloudflare-ai-gateway" {
+        if cloudflare_ai_gateway_resolve_auth(req.env.clone()) is .Some(cf_auth) {
+            let has_inline_auth = false
+            for h in req.headers {
+                if pa_ascii_lower(h.0) == "authorization" { has_inline_auth = true; break }
+            }
+            let overrides: Vec<(str, Option<str>)> = []
+            for h in cf_auth.headers {
+                if has_inline_auth && pa_ascii_lower(h.0) == "authorization" {
+                    continue
+                }
+                overrides.push(h.clone())
+            }
+            out = apply_header_overrides(out, overrides)
+        }
+        if req.model.id.starts_with("workers-ai/") {
+            if req.session_id is .Some(sid) && !sid.is_empty() {
+                out = merge_headers(out, [
+                    ("session_id", sid.clone()),
+                    ("x-client-request-id", sid.clone()),
+                    ("x-session-affinity", sid.clone()),
+                ])
+            }
+        }
+    }
+    if !req.header_overrides.is_empty() {
+        out = apply_header_overrides(out, req.header_overrides)
     }
     out
 }
@@ -3703,6 +4346,37 @@ priv fn run_http_stream(
                 let batch: Vec<AiEvent> = []
                 acc.feed(ev.data, req.model, mut batch)
                 emit_events(sink, batch)
+            }
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
+        }
+        .PiMessages => {
+            let acc = PiMessagesAcc.new(req.model)
+            loop {
+                if AbortSignal.is_aborted() {
+                    return finish_aborted_stream(mut stream, sink, acc.msg)
+                }
+                if acc.is_terminal { break }
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            if !acc.is_terminal {
+                if flush_sse_eof(mut parser) is .Some(ev) {
+                    let batch: Vec<AiEvent> = []
+                    acc.feed(ev.data, req.model, mut batch)
+                    emit_events(sink, batch)
+                }
             }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)
@@ -3914,6 +4588,40 @@ priv fn run_http_stream_cancellable(
                 let batch: Vec<AiEvent> = []
                 acc.feed(ev.data, req.model, mut batch)
                 emit_events(sink, batch)
+            }
+            let final_ev: Vec<AiEvent> = []
+            let final_msg = acc.finish(mut final_ev)
+            emit_events(sink, final_ev)
+            final_msg
+        }
+        .PiMessages => {
+            let acc = PiMessagesAcc.new(req.model)
+            loop {
+                if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                    return finish_aborted_stream(mut stream, sink, acc.msg)
+                }
+                if acc.is_terminal { break }
+                match try stream.next_sse_with_cancel(mut parser, tok) {
+                    .Ok(.Some(ev)) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .Ok(.None) => break
+                    .Err(_) => {
+                        if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                            return finish_aborted_stream(mut stream, sink, acc.msg)
+                        }
+                        fail .Network { detail: "SSE read error" }
+                    }
+                }
+            }
+            if !acc.is_terminal {
+                if flush_sse_eof(mut parser) is .Some(ev) {
+                    let batch: Vec<AiEvent> = []
+                    acc.feed(ev.data, req.model, mut batch)
+                    emit_events(sink, batch)
+                }
             }
             let final_ev: Vec<AiEvent> = []
             let final_msg = acc.finish(mut final_ev)
