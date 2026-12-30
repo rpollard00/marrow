@@ -2625,9 +2625,40 @@ priv fn reason_phrase(status: u16) -> str {
     else { "Error" }
 }
 
-/// Accepts one loopback HTTP callback request (closing cleanly on timeout without hanging on
-/// idle preconnect sockets), renders plain text or HTML with `Cache-Control: no-store`, and returns
-/// the parsed `OAuthCallbackHttpResult`.
+priv fn close_all_fds(move fds: Vec<std.os.Fd>) -> () needs { std.sys.Net } {
+    for fd in move fds {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn send_callback_http_response(client: std.os.Fd, result: OAuthCallbackHttpResult, render_html: bool) -> ()
+    needs { std.sys.Net }
+{
+    let body_bytes = std.bytes.of_str(result.body)
+    let cache_hdr = if render_html { "Cache-Control: no-store\r\n" } else { "" }
+    let resp = "HTTP/1.1 ${result.status} ${reason_phrase(result.status)}\r\nContent-Type: ${result.content_type}\r\n${cache_hdr}Content-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n${result.body}"
+    let _ = (try std.sys.Net.send(client, std.bytes.of_str(resp).view_of())).ok()
+}
+
+priv fn parse_request_target_from_bytes(buf: std.bytes.Bytes) -> Option<str> {
+    let txt = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
+    if (try txt.find("\r\n")) is .Ok(eol) {
+        let line = txt[0u64..eol].clone()
+        let parts = line.split(" ")
+        if parts.len() >= 2u64 {
+            return .Some(parts[1].trim().clone())
+        }
+        return .Some("")
+    }
+    if buf.len() > 8192u64 {
+        return .Some("")
+    }
+    .None
+}
+
+/// Accepts one loopback HTTP callback request while tolerating idle/unused preconnect sockets
+/// (#11311): polls the listener and all accepted connections non-blockingly, responds to the
+/// first request that sends a request line, and closes every spare connection before returning.
 pub fn serve_one_oauth_callback(
     listener: std.os.Fd,
     expected_path: str,
@@ -2639,34 +2670,59 @@ pub fn serve_one_oauth_callback(
     needs { std.sys.Net, std.sys.Clock }
     fails { McpOAuthError }
 {
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).ok()
     let deadline = std.sys.Clock.now() + idle_timeout_ns
-    let .Ok(client) = try std.sys.Net.accept(listener) else {
-        fail .Http { detail: "OAuth callback server accept failed" }
-    }
-    defer std.sys.Net.close_quiet(move client)
-    let buf = std.bytes.Bytes.with_capacity(2048u64)
-    let target = ""
-    while std.sys.Clock.now() < deadline {
-        let chunk = std.bytes.Bytes.with_capacity(1024u64)
-        let n = (try std.sys.Net.recv(client, mut chunk)).ok() ?? 0u64
-        if n == 0u64 { break }
-        buf.push_bytes(chunk.view_of()[0u64..n])
-        let txt = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-        if (try txt.find("\r\n")) is .Ok(eol) {
-            let line = txt[0u64..eol].clone()
-            let parts = line.split(" ")
-            if parts.len() >= 2u64 {
-                target = parts[1].trim().clone()
+    let open_fds: Vec<std.os.Fd> = []
+    let open_bufs: Vec<std.bytes.Bytes> = []
+    let target_opt: Option<str> = .None
+    let answered_idx: Option<u64> = .None
+
+    while std.sys.Clock.now() < deadline && target_opt.is_none() {
+        // Drain any pending incoming connections without blocking on an idle preconnect socket.
+        loop {
+            match try std.sys.Net.accept(listener) {
+                .Ok(c) => {
+                    let _ = (try std.sys.Net.set_nonblocking(c, true)).ok()
+                    open_fds.push(c)
+                    open_bufs.push(std.bytes.Bytes.with_capacity(2048u64))
+                }
+                .Err(_) => break
             }
-            break
         }
-        if buf.len() > 8192u64 { break }
+        let idx: u64 = 0u64
+        while idx < open_fds.len() {
+            let chunk = std.bytes.Bytes.with_capacity(1024u64)
+            match try std.sys.Net.recv(open_fds[idx], mut chunk) {
+                .Ok(n) if n > 0u64 => {
+                    open_bufs[idx].push_bytes(chunk.view_of()[0u64..n])
+                    if parse_request_target_from_bytes(open_bufs[idx]) is .Some(t) {
+                        target_opt = .Some(t)
+                        answered_idx = .Some(idx)
+                        break
+                    }
+                }
+                _ => ()
+            }
+            idx = idx + 1u64
+        }
+        if target_opt.is_none() {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
     }
-    let result = handle_oauth_callback_target_with_options(target, expected_path, extra_paths, expected_state, render_html)
-    let body_bytes = std.bytes.of_str(result.body)
-    let cache_hdr = if render_html { "Cache-Control: no-store\r\n" } else { "" }
-    let resp = "HTTP/1.1 ${result.status} ${reason_phrase(result.status)}\r\nContent-Type: ${result.content_type}\r\n${cache_hdr}Content-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n${result.body}"
-    let _ = (try std.sys.Net.send(client, std.bytes.of_str(resp).view_of())).ok()
+    let result = match target_opt {
+        .Some(target) => {
+            let r = handle_oauth_callback_target_with_options(target, expected_path, extra_paths, expected_state, render_html)
+            if answered_idx is .Some(ai) {
+                send_callback_http_response(open_fds[ai], r, render_html)
+            }
+            r
+        }
+        .None => {
+            close_all_fds(move open_fds)
+            fail .Http { detail: "OAuth callback server timed out waiting for callback" }
+        }
+    }
+    close_all_fds(move open_fds)
     result
 }
 
@@ -2882,7 +2938,16 @@ priv fn resolve_discovery_cancel(
     }
     if cfg.auth_server_metadata_url is .Some(explicit_url) && !explicit_url.trim().is_empty() {
         let checked = ensure_secure_oauth_endpoint(explicit_url)?
-        let rm_opt = (try discover_protected_resource_metadata_cancel(cfg.server_url, rm_url, MCP_PROTOCOL_VERSION, cancel)).ok()
+        let rm_opt: Option<OAuthProtectedResourceMetadata> = match try discover_protected_resource_metadata_cancel(
+            cfg.server_url,
+            rm_url,
+            MCP_PROTOCOL_VERSION,
+            cancel
+        ) {
+            .Ok(rm) => .Some(rm)
+            .Err(.Cancelled { detail }) => fail .Cancelled { detail }
+            .Err(_) => .None
+        }
         let (st, body) = oauth_http_get_cancel(checked, MCP_PROTOCOL_VERSION, cancel)?
         if st < 200u16 || st >= 300u16 {
             fail .DiscoveryFailed { detail: "HTTP $st loading authorization server metadata from $checked" }
@@ -3694,4 +3759,73 @@ pub fn bind_oauth_callback_listener(
         .None => apply_oauth_callback_port(callback_url, actual_port)
     }
     (listener, eff_url)
+}
+
+// ============================================================================
+// Loopback Sign-In Server & Wait (`loopback.test.ts`, `oauth.test.ts` #11311)
+// ============================================================================
+
+/// Loopback OAuth callback HTTP server that tolerates idle/unused preconnect sockets and closes
+/// promptly when `close()` is called.
+pub struct OAuthCallbackServer {
+    pub listener: std.os.Fd
+    pub redirect_url: str
+    pub expected_path: str
+    pub extra_paths: Vec<str> = []
+    pub render_html: bool = false
+    pub closed: bool = false
+}
+
+/// Starts a loopback OAuth callback server on `127.0.0.1` (ephemeral port when `fixed_port` is `.None`).
+pub fn OAuthCallbackServer.listen(
+    path: str = "/callback",
+    extra_paths: Vec<str> = [],
+    fixed_port: Option<u16> = .None,
+    render_html: bool = false
+) -> OAuthCallbackServer
+    needs { std.sys.Net }
+    fails { McpOAuthError }
+{
+    let base_url = "http://127.0.0.1$path"
+    let (listener, eff_url) = bind_oauth_callback_listener(base_url, fixed_port)?
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).ok()
+    OAuthCallbackServer {
+        listener,
+        redirect_url: eff_url,
+        expected_path: path.clone(),
+        extra_paths: extra_paths.clone(),
+        render_html,
+        closed: false,
+    }
+}
+
+/// Waits for one callback request matching `expected_state` (and optional override `path`),
+/// draining idle preconnect sockets and closing all accepted sockets before returning.
+pub fn OAuthCallbackServer.wait_for_callback(
+    s: OAuthCallbackServer,
+    expected_state: str,
+    path_override: Option<str> = .None,
+    timeout_ns: u64 = 5_000_000_000u64
+) -> OAuthCallbackHttpResult
+    needs { std.sys.Net, std.sys.Clock }
+    fails { McpOAuthError }
+{
+    if s.closed {
+        fail .Cancelled { detail: "OAuth callback server is closed" }
+    }
+    let exp_path = path_override ?? s.expected_path.clone()
+    serve_one_oauth_callback(
+        s.listener,
+        exp_path,
+        s.extra_paths,
+        expected_state,
+        s.render_html,
+        timeout_ns
+    )?
+}
+
+/// Immediately closes the listening socket, consuming the server.
+pub fn OAuthCallbackServer.close(move s: OAuthCallbackServer) -> () needs { std.sys.Net } {
+    let OAuthCallbackServer { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
 }
