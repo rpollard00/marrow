@@ -1,0 +1,919 @@
+/// Conversation context, continue decisions, and context range caching
+/// (`harness-context.test.ts`, `harness-context-range.test.ts`, `harness-continue.test.ts`).
+namespace marrow.cyto_runtime
+
+pub const CONTEXT_RETENTION_DEFAULT_MS: i64 = 600_000i64
+
+@derive(Eq, Show, std.Json)
+pub struct ContextToolCall {
+    pub id: str
+    pub name: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextSection {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextMessage {
+    pub role: str
+    pub content: str
+    pub stop_reason: Option<str>
+    pub tool_calls: Vec<ContextToolCall>
+    pub tool_call_id: Option<str>
+    pub tool_name: Option<str>
+    pub details_json: Option<str>
+    pub sections: Vec<ContextSection>
+}
+
+pub fn context_message_user(text: str) -> ContextMessage {
+    ContextMessage {
+        role: "user"
+        content: text.clone()
+        stop_reason: .None
+        tool_calls: []
+        tool_call_id: .None
+        tool_name: .None
+        details_json: .None
+        sections: []
+    }
+}
+
+pub fn context_message_assistant(text: str, stop_reason: Option<str>, calls: Vec<ContextToolCall>) -> ContextMessage {
+    ContextMessage {
+        role: "assistant"
+        content: text.clone()
+        stop_reason: stop_reason.clone()
+        tool_calls: calls.clone()
+        tool_call_id: .None
+        tool_name: .None
+        details_json: .None
+        sections: []
+    }
+}
+
+pub fn context_message_tool_result(
+    call_id: str,
+    tool_name: str,
+    content: str,
+    details_json: Option<str>
+) -> ContextMessage {
+    ContextMessage {
+        role: "toolResult"
+        content: content.clone()
+        stop_reason: .None
+        tool_calls: []
+        tool_call_id: .Some(call_id.clone())
+        tool_name: .Some(tool_name.clone())
+        details_json: details_json.clone()
+        sections: []
+    }
+}
+
+pub fn context_message_system(sections: Vec<ContextSection>) -> ContextMessage {
+    ContextMessage {
+        role: "system"
+        content: ""
+        stop_reason: .None
+        tool_calls: []
+        tool_call_id: .None
+        tool_name: .None
+        details_json: .None
+        sections: sections.clone()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextEdit {
+    pub target: u64
+    pub action: str
+    pub messages: Vec<ContextMessage>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextEntryPayload {
+    pub model: Vec<ContextMessage>
+    pub head_self: bool
+    pub head_target: Option<u64>
+    pub edits: Vec<ContextEdit>
+}
+
+pub fn ContextEntryPayload.empty() -> ContextEntryPayload {
+    ContextEntryPayload { model: [], head_self: false, head_target: .None, edits: [] }
+}
+
+pub fn ContextEntryPayload.with_model(p: ContextEntryPayload, model: Vec<ContextMessage>) -> ContextEntryPayload {
+    let next = p.clone()
+    next.model = model.clone()
+    next
+}
+
+pub fn ContextEntryPayload.with_head_self(p: ContextEntryPayload) -> ContextEntryPayload {
+    let next = p.clone()
+    next.head_self = true
+    next
+}
+
+pub fn ContextEntryPayload.with_head_target(p: ContextEntryPayload, target: u64) -> ContextEntryPayload {
+    let next = p.clone()
+    next.head_target = .Some(target)
+    next
+}
+
+pub fn ContextEntryPayload.with_edit(p: ContextEntryPayload, edit: ContextEdit) -> ContextEntryPayload {
+    let next = p.clone()
+    next.edits.push(edit.clone())
+    next
+}
+
+pub fn decode_context_payload(raw: str) -> ContextEntryPayload {
+    match try std.json.decode<ContextEntryPayload>(raw) {
+        .Ok(p) => p
+        .Err(_) => ContextEntryPayload.empty()
+    }
+}
+
+pub fn DurableHarness.append_context_payload(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    kind: str,
+    payload: ContextEntryPayload,
+    now_ms: i64
+) -> marrow.cyto_core.EntryRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    harness.session.append_entry(conv_id, .None, true, kind, std.json.encode(payload), now_ms)?
+}
+
+pub fn DurableHarness.append_context_message(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    kind: str,
+    message: ContextMessage,
+    now_ms: i64
+) -> marrow.cyto_core.EntryRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let payload = ContextEntryPayload.empty().with_model([message.clone()])
+    harness.append_context_payload(conv_id, kind, payload, now_ms)?
+}
+
+@derive(Eq, Show)
+pub struct HarnessContextView {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub head: Option<marrow.cyto_core.EntryRecord>
+    pub entries: Vec<marrow.cyto_core.EntryRecord>
+    pub messages: Vec<ContextMessage>
+    pub contributions: Vec<Vec<ContextMessage>>
+}
+
+priv fn ctx_is_assistant_excluded(m: ContextMessage) -> bool {
+    if m.role != "assistant" { return false }
+    match m.stop_reason {
+        .Some(sr) => sr == "aborted" || sr == "error" || sr == "deferred"
+        .None => false
+    }
+}
+
+priv fn ctx_entry_sort(a: marrow.cyto_core.EntryRecord, b: marrow.cyto_core.EntryRecord) -> Ordering {
+    if a.id.raw < b.id.raw { return .Less }
+    if a.id.raw > b.id.raw { return .Greater }
+    .Equal
+}
+
+pub fn build_context_from_entries(
+    conv_id: marrow.cyto_core.ConversationId,
+    raw_entries: Vec<marrow.cyto_core.EntryRecord>
+) -> HarnessContextView {
+    let all = raw_entries.clone()
+    all.sort_by { a, b => ctx_entry_sort(a, b) }
+
+    // Locate newest head marker.
+    let head_idx: Option<u64> = .None
+    let head_payload = ContextEntryPayload.empty()
+    for i in 0..all.len() {
+        let p = decode_context_payload(all[i].payload_json)
+        if p.head_self || p.head_target is .Some(_) {
+            head_idx = .Some(i)
+            head_payload = p
+        }
+    }
+
+    let active: Vec<marrow.cyto_core.EntryRecord> = []
+    let head_rec: Option<marrow.cyto_core.EntryRecord> = .None
+    match head_idx {
+        .None => {
+            for i in 0..all.len() { active.push(all[i].clone()) }
+        }
+        .Some(hi) => {
+            let he = all[hi].clone()
+            head_rec = .Some(he.clone())
+            if head_payload.head_self {
+                for i in hi..all.len() { active.push(all[i].clone()) }
+            } else if head_payload.head_target is .Some(t) {
+                active.push(he.clone())
+                for i in 0..all.len() {
+                    if all[i].id.raw == t {
+                        for j in i..all.len() {
+                            if all[j].id.raw == he.id.raw && j == hi { continue }
+                            active.push(all[j].clone())
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect newest edit per target within active range.
+    let edit_action: Map<u64, str> = Map.new()
+    let edit_msgs: Map<u64, Vec<ContextMessage>> = Map.new()
+    for i in 0..active.len() {
+        let p = decode_context_payload(active[i].payload_json)
+        for j in 0..p.edits.len() {
+            let ed = p.edits[j].clone()
+            edit_action.insert(ed.target, ed.action.clone())
+            edit_msgs.insert(ed.target, ed.messages)
+        }
+    }
+
+    // Contributions per active entry after edits.
+    let contributions: Vec<Vec<ContextMessage>> = []
+    for i in 0..active.len() {
+        let rec = active[i].clone()
+        let p = decode_context_payload(rec.payload_json)
+        match edit_action.lookup(rec.id.raw) {
+            .Some(act) if act == "omit" => contributions.push([])
+            .Some(act) if act == "replace" => {
+                contributions.push(edit_msgs.lookup(rec.id.raw) ?? [])
+            }
+            _ => contributions.push(p.model)
+        }
+    }
+
+    // Determine baseline entry that leads the message list (#10904).
+    let boundary_id: u64 = match head_rec {
+        .Some(h) => if head_payload.head_self { h.id.raw } else { h.id.raw + 1u64 },
+        .None => 0u64
+    }
+    let baseline_id: Option<u64> = .None
+    for i in 0..active.len() {
+        if active[i].id.raw < boundary_id { continue }
+        let orig = decode_context_payload(active[i].payload_json)
+        let has_system = false
+        for j in 0..orig.model.len() {
+            if orig.model[j].role == "system" { has_system = true; break }
+        }
+        if !has_system { continue }
+        // First system-bearing entry in range decides whether a baseline can lead.
+        let act = edit_action.lookup(active[i].id.raw)
+        let usable = match act {
+            .Some(a) if a == "omit" || a == "replace" => false
+            _ => true
+        }
+        if active[i].kind == "pi.system" && usable {
+            baseline_id = .Some(active[i].id.raw)
+        }
+        break
+    }
+
+    // Map tool results by call id.
+    let results_by_call: Map<str, ContextMessage> = Map.new()
+    for i in 0..contributions.len() {
+        for j in 0..contributions[i].len() {
+            let m = contributions[i][j].clone()
+            if m.role == "toolResult" {
+                if m.tool_call_id is .Some(cid) {
+                    results_by_call.insert(cid.clone(), m.clone())
+                }
+            }
+        }
+    }
+    let consumed_results: Map<str, bool> = Map.new()
+
+    let leading_system: Vec<ContextMessage> = []
+    let flat: Vec<ContextMessage> = []
+
+    for i in 0..active.len() {
+        let rec = active[i]
+        let msgs = contributions[i].clone()
+        let is_baseline = baseline_id == .Some(rec.id.raw)
+        for j in 0..msgs.len() {
+            let m = msgs[j].clone()
+            if m.role == "toolResult" { continue }
+            if m.role == "system" && is_baseline {
+                leading_system.push(m)
+                continue
+            }
+            if m.role == "assistant" {
+                if ctx_is_assistant_excluded(m.clone()) { continue }
+                flat.push(m.clone())
+                for k in 0..m.tool_calls.len() {
+                    let call = m.tool_calls[k].clone()
+                    let key = call.id.clone()
+                    if consumed_results.contains(key) { continue }
+                    consumed_results.insert(key.clone(), true)
+                    match results_by_call.lookup(key) {
+                        .Some(res) => flat.push(res),
+                        .None => flat.push(context_message_tool_result(
+                            call.id.clone(),
+                            "tool-${call.id}",
+                            "error",
+                            .Some("{\"reason\":\"missing_result\"}")
+                        ))
+                    }
+                }
+            } else {
+                flat.push(m)
+            }
+        }
+    }
+
+    let messages: Vec<ContextMessage> = []
+    for i in 0..leading_system.len() { messages.push(leading_system[i].clone()) }
+    for i in 0..flat.len() { messages.push(flat[i].clone()) }
+
+    HarnessContextView {
+        conversation_id: conv_id
+        head: head_rec
+        entries: active
+        messages
+        contributions
+    }
+}
+
+pub fn DurableHarness.build_context(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    at: Option<marrow.cyto_core.RecordId>
+) -> Result<HarnessContextView, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let all = harness.session.list_entries(conv_id)?
+    if at is .Some(target) {
+        let found = false
+        let cut: Vec<marrow.cyto_core.EntryRecord> = []
+        for i in 0..all.len() {
+            if all[i].id == target { found = true }
+            if all[i].id.raw <= target.raw { cut.push(all[i].clone()) }
+        }
+        if !found {
+            return .Err("entry ${target.raw} is not visible in conversation ${conv_id.raw}")
+        }
+        return .Ok(build_context_from_entries(conv_id, cut))
+    }
+    .Ok(build_context_from_entries(conv_id, all))
+}
+
+// ===========================================================================
+// Kept context ranges and cache retention
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct ContextRange {
+    pub conversation_id: marrow.cyto_core.ConversationId
+    pub start_id: Option<u64>
+    pub last_id: Option<u64>
+    pub current: bool
+}
+
+/// Advances a kept context range with newly committed entries. A stale range
+/// (`current == false`) is left untouched so the next read rescans from storage.
+pub fn advance_context_range(range: ContextRange, new_entries: Vec<marrow.cyto_core.EntryRecord>) -> ContextRange {
+    if !range.current { return range.clone() }
+    let next = range.clone()
+    for i in 0..new_entries.len() {
+        let id = new_entries[i].id.raw
+        if next.last_id is .None || id > (next.last_id ?? 0u64) {
+            next.last_id = .Some(id)
+        }
+        if next.start_id is .None {
+            next.start_id = .Some(id)
+        }
+    }
+    next
+}
+
+@derive(Eq, Show)
+pub struct ContextReadResult {
+    pub view: HarnessContextView
+    pub range: ContextRange
+}
+
+/// Builds a context view from a scanned snapshot and marks the range current only
+/// when no entry was committed between scan start and finish.
+pub fn read_context_from_entries(
+    conv_id: marrow.cyto_core.ConversationId,
+    scanned_entries: Vec<marrow.cyto_core.EntryRecord>,
+    finish_entries: Vec<marrow.cyto_core.EntryRecord>,
+    at: Option<marrow.cyto_core.RecordId>
+) -> ContextReadResult {
+    let filtered: Vec<marrow.cyto_core.EntryRecord> = []
+    let scanned_max: u64 = 0u64
+    let has_any = false
+    for i in 0..scanned_entries.len() {
+        let e = scanned_entries[i].clone()
+        if at is .Some(t) && e.id.raw > t.raw { continue }
+        if e.id.raw > scanned_max { scanned_max = e.id.raw }
+        has_any = true
+        filtered.push(e)
+    }
+    let fresh_seen = false
+    for i in 0..finish_entries.len() {
+        let e = finish_entries[i].clone()
+        if at is .Some(t) && e.id.raw > t.raw { continue }
+        if !has_any || e.id.raw > scanned_max {
+            fresh_seen = true
+        }
+    }
+    let current = !fresh_seen
+    let view = build_context_from_entries(conv_id, filtered)
+    let start_id: Option<u64> = if has_any { .Some(scanned_max) } else { .None }
+    ContextReadResult {
+        view
+        range: ContextRange {
+            conversation_id: conv_id
+            start_id
+            last_id: start_id
+            current
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct CachedContextRange {
+    pub range: ContextRange
+    pub last_active_ms: i64
+    pub entry_count: u64
+    pub entries: Vec<marrow.cyto_core.EntryRecord>
+}
+
+pub struct HarnessContextCache {
+    pub retention_ms: i64
+    pub ranges: Map<marrow.cyto_core.ConversationId, CachedContextRange>
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub evictions: u64
+}
+
+pub fn HarnessContextCache.new(retention_ms: i64) -> HarnessContextCache {
+    HarnessContextCache {
+        retention_ms
+        ranges: Map.new()
+        cache_hits: 0u64
+        cache_misses: 0u64
+        evictions: 0u64
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContextCacheRead {
+    pub view: HarnessContextView
+    pub rows_scanned: u64
+    pub cache_hit: bool
+    pub range_current: bool
+}
+
+pub fn HarnessContextCache.evict_idle(mut cache: HarnessContextCache, now_ms: i64) -> u64 {
+    let expired: Vec<marrow.cyto_core.ConversationId> = []
+    cache.ranges.for_each { cid, cr =>
+        let age = now_ms - cr.last_active_ms
+        if cache.retention_ms <= 0i64 || age >= cache.retention_ms {
+            expired.push(cid)
+        }
+    }
+    let count: u64 = 0u64
+    for i in 0..expired.len() {
+        if cache.ranges.remove(expired[i]) is .Some(_) {
+            count += 1u64
+            cache.evictions += 1u64
+        }
+    }
+    count
+}
+
+/// Reads a conversation's context through the cache. First reads scan the whole transcript;
+/// subsequent reads extend kept ranges with new entries (0 scan cost) until idle eviction.
+pub fn HarnessContextCache.read(
+    mut cache: HarnessContextCache,
+    conv_id: marrow.cyto_core.ConversationId,
+    entries: Vec<marrow.cyto_core.EntryRecord>,
+    now_ms: i64
+) -> ContextCacheRead {
+    let _ = cache.evict_idle(now_ms)
+    let cached_opt = cache.ranges.lookup(conv_id)
+    let full_scan = false
+    if cached_opt is .Some(cr) {
+        // A new head marker / reset invalidates incremental extension.
+        let seen_max = cr.range.last_id ?? 0u64
+        let new_head = false
+        for i in 0..entries.len() {
+            if entries[i].id.raw > seen_max {
+                let p = decode_context_payload(entries[i].payload_json)
+                if p.head_self || p.head_target is .Some(_) || entries[i].kind == "reset" || entries[i].kind == "pi.reset" {
+                    new_head = true
+                }
+            }
+        }
+        if new_head { full_scan = true }
+        if !full_scan && entries.len() < cr.entry_count { full_scan = true }
+    } else {
+        full_scan = true
+    }
+
+    if full_scan || cached_opt is .None {
+        cache.cache_misses += 1u64
+        let view = build_context_from_entries(conv_id, entries.clone())
+        let last_id: Option<u64> = if entries.is_empty() { .None } else { .Some(entries[entries.len() - 1u64].id.raw) }
+        let range = ContextRange {
+            conversation_id: conv_id
+            start_id: last_id
+            last_id
+            current: true
+        }
+        cache.ranges.insert(conv_id, CachedContextRange {
+            range: range.clone()
+            last_active_ms: now_ms
+            entry_count: entries.len()
+            entries: entries.clone()
+        })
+        return ContextCacheRead {
+            view
+            rows_scanned: entries.len()
+            cache_hit: false
+            range_current: true
+        }
+    }
+
+    let .Some(prev) = cached_opt.clone() else {
+        return ContextCacheRead {
+            view: build_context_from_entries(conv_id, entries.clone())
+            rows_scanned: entries.len()
+            cache_hit: false
+            range_current: true
+        }
+    }
+    cache.cache_hits += 1u64
+    // Merge new entries onto kept entries; committed entries are picked up without scanning rows.
+    let merged = prev.entries.clone()
+    let new_count: u64 = 0u64
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let exists = false
+        for j in 0..merged.len() {
+            if merged[j].id == e.id { exists = true; break }
+        }
+        if !exists {
+            merged.push(e)
+            new_count += 1u64
+        }
+    }
+    let view = build_context_from_entries(conv_id, merged.clone())
+    let last_id: Option<u64> = if merged.is_empty() { .None } else { .Some(merged[merged.len() - 1u64].id.raw) }
+    let range = ContextRange {
+        conversation_id: conv_id
+        start_id: prev.range.start_id
+        last_id
+        current: true
+    }
+    cache.ranges.insert(conv_id, CachedContextRange {
+        range: range.clone()
+        last_active_ms: now_ms
+        entry_count: merged.len()
+        entries: merged
+    })
+    ContextCacheRead {
+        view
+        rows_scanned: 0u64
+        cache_hit: true
+        range_current: true
+    }
+}
+
+/// Task-scoped read: if the task ended before the read finished, the result is not kept.
+pub fn HarnessContextCache.read_for_task(
+    mut cache: HarnessContextCache,
+    conv_id: marrow.cyto_core.ConversationId,
+    entries: Vec<marrow.cyto_core.EntryRecord>,
+    task_still_active: bool,
+    now_ms: i64
+) -> ContextCacheRead {
+    if !task_still_active {
+        let view = build_context_from_entries(conv_id, entries.clone())
+        return ContextCacheRead {
+            view
+            rows_scanned: entries.len()
+            cache_hit: false
+            range_current: true
+        }
+    }
+    cache.read(conv_id, entries, now_ms)
+}
+
+pub fn DurableHarness.read_context_cached(
+    mut harness: DurableHarness,
+    mut cache: HarnessContextCache,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> ContextCacheRead
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let entries = harness.session.list_entries(conv_id)?
+    cache.read(conv_id, entries, now_ms)
+}
+
+// ===========================================================================
+// `submit({ type: "continue" })` decisions
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum ContinueDecision {
+    Start { history_first: Option<u64>, last_role: str, synthesized_tool_result: bool }
+    NothingToAnswer { reason: str }
+    PlaceResetThenNothing
+    Busy
+    Deduplicated { submission_id: u64 }
+}
+
+pub fn evaluate_continue(view: HarnessContextView) -> ContinueDecision {
+    let last: Option<ContextMessage> = .None
+    for i in 0..view.messages.len() {
+        let m = view.messages[i].clone()
+        if m.role == "system" { continue }
+        last = .Some(m)
+    }
+    let .Some(last_msg) = last else {
+        return .NothingToAnswer { reason: "nothing_to_answer" }
+    }
+    if last_msg.role == "user" {
+        return .Start {
+            history_first: if view.entries.is_empty() { .None } else { .Some(view.entries[0u64].id.raw) }
+            last_role: "user"
+            synthesized_tool_result: false
+        }
+    }
+    if last_msg.role == "toolResult" {
+        let synth = match last_msg.details_json {
+            .Some(d) => match try d.find("missing_result") { .Ok(_) => true, .Err(_) => false }
+            .None => false
+        }
+        return .Start {
+            history_first: if view.entries.is_empty() { .None } else { .Some(view.entries[0u64].id.raw) }
+            last_role: "toolResult"
+            synthesized_tool_result: synth
+        }
+    }
+    if last_msg.role == "assistant" {
+        if last_msg.stop_reason == .Some("length") && !last_msg.tool_calls.is_empty() {
+            // Tool calls cut off at output limit: continue with synthesized missing results.
+            return .Start {
+                history_first: if view.entries.is_empty() { .None } else { .Some(view.entries[0u64].id.raw) }
+                last_role: "toolResult"
+                synthesized_tool_result: true
+            }
+        }
+        return .NothingToAnswer { reason: "nothing_to_answer" }
+    }
+    .NothingToAnswer { reason: "nothing_to_answer" }
+}
+
+
+pub fn continue_decision_for_entries(
+    conv_id: marrow.cyto_core.ConversationId,
+    entries: Vec<marrow.cyto_core.EntryRecord>
+) -> ContinueDecision {
+    let view = build_context_from_entries(conv_id, entries)
+    evaluate_continue(view)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContinueSubmissionDoc {
+    pub conversation_id: u64
+    pub request_id: Option<str>
+    pub status: str
+    pub reason: Option<str>
+    pub history_first: Option<u64>
+    pub last_role: str
+    pub synthesized_tool_result: bool
+    pub joined_inputs: Vec<u64>
+}
+
+pub fn DurableHarness.submit_continue_checked(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    request_id: Option<str>,
+    busy: bool,
+    has_pending_reset: bool,
+    queued_input_ids: Vec<u64>,
+    now_ms: i64
+) -> Result<ContinueSubmissionDoc, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    // Request ID dedup happens before busy rejection.
+    if request_id is .Some(rid) {
+        let snap0 = session_snapshot()?
+        let found: Option<ContinueSubmissionDoc> = .None
+        snap0.documents.for_each { _, doc =>
+            if doc.retired_at is .None && doc.kind == "harness.continue_submission" {
+                if doc.scope is .Conversation { conversation_id: cid } && cid == conv_id {
+                    if (try std.json.decode<ContinueSubmissionDoc>(doc.value_json)) is .Ok(doc_sub) {
+                        if doc_sub.request_id == .Some(rid.clone()) {
+                            found = .Some(doc_sub)
+                        }
+                    }
+                }
+            }
+        }
+        if found is .Some(existing) {
+            return .Ok(existing)
+        }
+    }
+    if busy {
+        return .Err("conversation_busy")
+    }
+    if has_pending_reset {
+        return .Ok(ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "unanswered"
+            reason: .Some("nothing_to_answer")
+            history_first: .None
+            last_role: "none"
+            synthesized_tool_result: false
+            joined_inputs: []
+        })
+    }
+    let all = harness.session.list_entries(conv_id)?
+    let decision = continue_decision_for_entries(conv_id, all)
+    let doc = match decision {
+        .Start { history_first, last_role, synthesized_tool_result } => ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "placed"
+            reason: .None
+            history_first
+            last_role
+            synthesized_tool_result
+            joined_inputs: queued_input_ids.clone()
+        }
+        .NothingToAnswer { reason } => ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "unanswered"
+            reason: .Some(reason.clone())
+            history_first: .None
+            last_role: "none"
+            synthesized_tool_result: false
+            joined_inputs: if reason == "nothing_to_answer" { queued_input_ids.clone() } else { [] }
+        }
+        .PlaceResetThenNothing => ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "unanswered"
+            reason: .Some("nothing_to_answer")
+            history_first: .None
+            last_role: "none"
+            synthesized_tool_result: false
+            joined_inputs: []
+        }
+        .Busy => ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "unanswered"
+            reason: .Some("busy")
+            history_first: .None
+            last_role: "none"
+            synthesized_tool_result: false
+            joined_inputs: []
+        }
+        .Deduplicated { submission_id } => ContinueSubmissionDoc {
+            conversation_id: conv_id.raw
+            request_id: request_id.clone()
+            status: "deduplicated"
+            reason: .Some("${submission_id}")
+            history_first: .None
+            last_role: "none"
+            synthesized_tool_result: false
+            joined_inputs: []
+        }
+    }
+    let doc_json = std.json.encode(doc)
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let rec_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    let rec = marrow.cyto_core.DocumentRecord {
+        id: rec_id
+        kind: "harness.continue_submission"
+        family: true
+        key: "req_${rec_id.raw}"
+        scope
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: doc_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(rec.clone(), false, doc_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(doc)
+}
+
+
+@derive(Eq, Show, std.Json)
+pub struct ContinueTraceLink {
+    pub conversation_id: u64
+    pub request_id: Option<str>
+    pub caller_context: str
+    pub submission_context: str
+    pub parent_id: Option<str>
+    pub links_json: str
+    pub result: str
+}
+
+/// Links a continue submission's trace as a root span whose parent is null and whose
+/// links carry the caller's trace context, mirroring input submission traces.
+pub fn DurableHarness.link_continue_trace(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    request_id: Option<str>,
+    caller_context: str,
+    now_ms: i64
+) -> ContinueTraceLink
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let trace = ContinueTraceLink {
+        conversation_id: conv_id.raw
+        request_id: request_id.clone()
+        caller_context: caller_context.clone()
+        submission_context: "ctx:${conv_id.raw}:${caller_context.len()}"
+        parent_id: .None
+        links_json: "[{\"context\":${std.json.encode(caller_context)},\"attributes\":{}}]"
+        result: "placed"
+    }
+    let tjson = std.json.encode(trace)
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let _ = harness.session.put_document("harness.continue_trace", true, "trace_${conv_id.raw}", scope, tjson, now_ms)?
+    trace
+}
+
+/// Appends multiple context entries atomically in one commit (same-commit prefixes).
+pub fn DurableHarness.append_context_payloads_atomic(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    kinds: Vec<str>,
+    payloads: Vec<ContextEntryPayload>,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.EntryRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let seq = snap.seq.next()
+    let mut_head: Option<marrow.cyto_core.RecordId> = latest_head_entry_id(snap.clone(), conv_id)
+    let drafts: Vec<marrow.cyto_core.EntryDraft> = []
+    let records: Vec<marrow.cyto_core.EntryRecord> = []
+    for i in 0..payloads.len() {
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        let kind = kinds[i].clone()
+        let pjson = std.json.encode(payloads[i])
+        drafts.push(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: conv_id
+            parent_id: mut_head
+            is_head: true
+            kind: kind.clone()
+            payload_json: pjson.clone()
+        })
+        records.push(marrow.cyto_core.EntryRecord {
+            id: eid
+            conversation_id: conv_id
+            parent_id: mut_head
+            is_head: true
+            commit_seq: seq
+            kind: kind.clone()
+            payload_json: pjson
+        })
+        mut_head = .Some(eid)
+    }
+    let drafts_p = drafts.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..drafts_p.len() { wtx.append_entry(drafts_p[i].clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    records
+}

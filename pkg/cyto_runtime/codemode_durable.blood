@@ -1,0 +1,1783 @@
+/// Durable Code Mode runtime (`marrow.cyto_runtime`):
+/// - Prompt description/namespace section builder (`codemode-describe.test.ts`)
+/// - Document checkpoint policies for task-scoped codemode docs + 64-delta store checkpoints
+/// - Model catalog/classifier context validation + 4-slot model call scheduler + hidden image notes
+/// - Durable script journal / park / restart / replay / timeout / output spill state machine
+/// - Pending namespace tool wait/install/fail and deferred/replay call listing.
+namespace marrow.cyto_runtime
+
+pub const CODEMODE_STORE_DOC_KIND: str = "codemode.store"
+pub const CODEMODE_RUN_DOC_KIND: str = "codemode.run"
+pub const CODEMODE_JOURNAL_DOC_KIND: str = "codemode.journal"
+pub const CODEMODE_NESTED_DOC_KIND: str = "durable.nested_call"
+pub const CODEMODE_STORE_CHECKPOINT_DELTAS: u64 = 64u64
+pub const CODEMODE_MODEL_MAX_IN_FLIGHT: u64 = 4u64
+pub const CODEMODE_ARG_LIMIT: u64 = 200u64
+
+// ===========================================================================
+// 1. Code Mode description, namespaces, and prompt section
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct CodemodeNamespace {
+    pub name: str
+    pub description: str
+    pub instructions: str
+}
+
+pub fn CodemodeNamespace.new(name: str, description: str) -> CodemodeNamespace {
+    CodemodeNamespace { name: name.clone(), description: description.clone(), instructions: "" }
+}
+
+@derive(Eq, Show)
+pub struct CodemodeToolSpec {
+    pub name: str
+    pub description: str
+    pub tool_namespace: Option<CodemodeNamespace>
+    pub deferred: bool
+    pub callers: Vec<str>
+    pub structured_fields: Vec<str>
+    pub parameters_json: str
+}
+
+pub fn CodemodeToolSpec.simple(name: str, description: str) -> CodemodeToolSpec {
+    CodemodeToolSpec {
+        name: name.clone()
+        description: description.clone()
+        tool_namespace: .None
+        deferred: false
+        callers: ["model", "tools"]
+        structured_fields: []
+        parameters_json: "{}"
+    }
+}
+
+pub fn CodemodeToolSpec.with_namespace(tool: CodemodeToolSpec, ns: CodemodeNamespace) -> CodemodeToolSpec {
+    let next = tool.clone()
+    next.tool_namespace = .Some(ns.clone())
+    next
+}
+
+pub fn CodemodeToolSpec.deferred(tool: CodemodeToolSpec) -> CodemodeToolSpec {
+    let next = tool.clone()
+    next.deferred = true
+    next
+}
+
+pub fn CodemodeToolSpec.with_structured_fields(tool: CodemodeToolSpec, fields: Vec<str>) -> CodemodeToolSpec {
+    let next = tool.clone()
+    next.structured_fields = fields.clone()
+    next
+}
+
+pub fn CodemodeToolSpec.with_callers(tool: CodemodeToolSpec, callers: Vec<str>) -> CodemodeToolSpec {
+    let next = tool.clone()
+    next.callers = callers.clone()
+    next
+}
+
+@derive(Eq, Show)
+pub struct CodemodeExtension {
+    pub name: str
+    pub tool_namespace: Option<CodemodeNamespace>
+    pub tools: Vec<CodemodeToolSpec>
+}
+
+pub fn CodemodeExtension.new(name: str, tools: Vec<CodemodeToolSpec>) -> CodemodeExtension {
+    CodemodeExtension { name: name.clone(), tool_namespace: .None, tools: tools.clone() }
+}
+
+pub fn CodemodeExtension.with_namespace(ext: CodemodeExtension, ns: CodemodeNamespace) -> CodemodeExtension {
+    let next = ext.clone()
+    next.tool_namespace = .Some(ns.clone())
+    next
+}
+
+/// Builds the Code Mode tool description; identical for every conversation.
+pub fn codemode_description(with_models: bool) -> str {
+    let base = "Run JavaScript in a sandbox. Call a tool with `await tools.<name>(args)` and a namespace with `return await api(...)`."
+    if with_models {
+        return "$base Use `models` to read the model catalog."
+    }
+    base
+}
+
+/// Maps a tool name to its effective tool_namespace: a tool's own namespace beats its extension's,
+/// and the first extension naming a tool wins.
+pub fn namespaces_of(extensions: Vec<CodemodeExtension>) -> Map<str, CodemodeNamespace> {
+    let out: Map<str, CodemodeNamespace> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..extensions.len() {
+        let ext = extensions[i].clone()
+        for j in 0..ext.tools.len() {
+            let tool = ext.tools[j].clone()
+            if seen.contains(tool.name) { continue }
+            seen.insert(tool.name.clone(), true)
+            let ns_opt = match tool.tool_namespace {
+                .Some(ns) => Option<CodemodeNamespace>.Some(ns)
+                .None => ext.tool_namespace.clone()
+            }
+            if ns_opt is .Some(ns) {
+                out.insert(tool.name.clone(), ns)
+            }
+        }
+    }
+    out
+}
+
+priv fn find_tool_spec(extensions: Vec<CodemodeExtension>, name: str) -> Option<CodemodeToolSpec> {
+    for i in 0..extensions.len() {
+        let ext = extensions[i].clone()
+        for j in 0..ext.tools.len() {
+            if ext.tools[j].name == name {
+                return .Some(ext.tools[j].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn add_namespace_entry(
+    mut namespaces: Vec<CodemodeNamespace>
+    mut seen: Map<str, bool>
+    ns: CodemodeNamespace
+) -> () {
+    if seen.contains(ns.name) { return }
+    seen.insert(ns.name.clone(), true)
+    namespaces.push(ns.clone())
+}
+
+/// Renders the Code Mode system-prompt section (`codemode-describe.test.ts`).
+/// - `budget == 0`: one summary line for ungrouped tools + one line per namespace.
+/// - `budget > 0`: ungrouped declarations first, then every namespace line, then namespace declarations.
+/// - `offered_tools` (when provided) adds the "except structured output" preamble and omits if none.
+pub fn codemode_section(
+    callable_tools: Vec<CodemodeToolSpec>
+    extensions: Vec<CodemodeExtension>
+    budget: u64
+    offered_tools: Option<Vec<CodemodeToolSpec>>
+) -> Option<str> {
+    let ns_by_tool = namespaces_of(extensions.clone())
+
+    // Collect namespaces referenced by callable tools or extension-level namespaces.
+    let namespaces: Vec<CodemodeNamespace> = []
+    let ns_seen: Map<str, bool> = Map.new()
+    for i in 0..callable_tools.len() {
+        let tool = callable_tools[i].clone()
+        let own_ns: Option<CodemodeNamespace> = match ns_by_tool.lookup(tool.name) {
+            .Some(ns) => Option<CodemodeNamespace>.Some(ns)
+            .None => .None
+        }
+        if own_ns is .Some(ns) {
+            add_namespace_entry(mut namespaces, mut ns_seen, ns)
+        }
+    }
+    for i in 0..extensions.len() {
+        let ext = extensions[i].clone()
+        let ext_ns = ext.tool_namespace.clone()
+        if ext.tools.is_empty() {
+            if ext_ns is .Some(ns) {
+                add_namespace_entry(mut namespaces, mut ns_seen, ns)
+            }
+        } else {
+            // A deferred tool's namespace still appears even when not callable.
+            for j in 0..ext.tools.len() {
+                let tool = ext.tools[j].clone()
+                if tool.deferred {
+                    if tool.tool_namespace is .Some(ns) {
+                        add_namespace_entry(mut namespaces, mut ns_seen, ns)
+                    } else if ext_ns is .Some(ns) {
+                        add_namespace_entry(mut namespaces, mut ns_seen, ns)
+                    }
+                }
+            }
+        }
+    }
+
+    let ungrouped: Vec<CodemodeToolSpec> = []
+    for i in 0..callable_tools.len() {
+        let tool = callable_tools[i].clone()
+        match ns_by_tool.lookup(tool.name) {
+            .Some(_) => ()
+            .None => ungrouped.push(tool)
+        }
+    }
+
+    // Structured-output preamble from offered tools.
+    let preamble: Option<str> = match offered_tools {
+        .Some(offered) => {
+            let exceptions: Vec<str> = []
+            for i in 0..offered.len() {
+                let t = offered[i].clone()
+                if !t.structured_fields.is_empty() {
+                    let fields: Vec<str> = []
+                    for j in 0..t.structured_fields.len() {
+                        fields.push(t.structured_fields[j].clone())
+                    }
+                    exceptions.push("`tools.${t.name}()` to `{ ${std.text.join(fields, ", ")} }`")
+                }
+            }
+            if exceptions.is_empty() {
+                .None
+            } else {
+                .Some("In scripts, the tools you are offered resolve to text, except: ${std.text.join(exceptions, ", ")}.")
+            }
+        }
+        .None => .None
+    }
+
+    if budget == 0u64 {
+        let lines: Vec<str> = []
+        if preamble is .Some(pre) {
+            lines.push(pre)
+        }
+        if !ungrouped.is_empty() {
+            let names: Vec<str> = []
+            for i in 0..ungrouped.len() { names.push(ungrouped[i].name.clone()) }
+            lines.push("Tools scripts can call: ${std.text.join(names, ", ")}")
+        }
+        if !namespaces.is_empty() {
+            lines.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:")
+            for i in 0..namespaces.len() {
+                lines.push("- ${namespaces[i].name}: ${namespaces[i].description}")
+            }
+        }
+        if lines.is_empty() { return .None }
+        return .Some(std.text.join(lines, "\n"))
+    }
+
+    // Budgeted declarations.
+    let blocks: Vec<str> = []
+    if preamble is .Some(pre) {
+        blocks.push(pre)
+    }
+    let ns_summary: Vec<str> = []
+    if !namespaces.is_empty() {
+        ns_summary.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:")
+        for i in 0..namespaces.len() {
+            ns_summary.push("- ${namespaces[i].name}: ${namespaces[i].description}")
+        }
+    }
+
+    let used: u64 = 0u64
+    let out = ""
+    for i in 0..ungrouped.len() {
+        let t = ungrouped[i].clone()
+        let decl = codemode_tool_declaration(t, false)
+        if used + decl.len() > budget && used > 0u64 { continue }
+        if used + decl.len() > budget { continue }
+        out.push("${decl}\n")
+        used += decl.len() + 1u64
+    }
+    if !ns_summary.is_empty() {
+        let joined = std.text.join(ns_summary, "\n")
+        out.push("${joined}\n")
+        used += joined.len() + 1u64
+    }
+    // Namespace declarations: each namespace's tools after all namespace summary lines.
+    for i in 0..callable_tools.len() {
+        let t = callable_tools[i].clone()
+        if ns_by_tool.lookup(t.name) is .Some(_) {
+            let decl = codemode_tool_declaration(t, true)
+            if used + decl.len() <= budget {
+                out.push("${decl}\n")
+                used += decl.len() + 1u64
+            }
+        }
+    }
+    if out.is_empty() { return .None }
+    .Some(out.trim())
+}
+
+priv fn codemode_tool_declaration(tool: CodemodeToolSpec, namespaced: bool) -> str {
+    let ret = if tool.structured_fields.is_empty() { "Promise<string>" } else { "Promise<object>" }
+    let params = if tool.parameters_json.trim().is_empty() { "{}" } else { tool.parameters_json.trim() }
+    let ns_note = if namespaced { "// in namespace" } else { "" }
+    "### `${tool.name}`\n${tool.description}\n```ts\n${tool.name}(args: ${params}): ${ret}\n```${ns_note}"
+}
+
+/// Wraps the rendered section in `<codemode>...</codemode>`.
+pub fn codemode_system_section(
+    callable_tools: Vec<CodemodeToolSpec>
+    extensions: Vec<CodemodeExtension>
+    budget: u64
+    offered_tools: Option<Vec<CodemodeToolSpec>>
+) -> Option<str> {
+    match codemode_section(callable_tools, extensions, budget, offered_tools) {
+        .Some(body) => .Some("<codemode>\n${body}\n</codemode>")
+        .None => .None
+    }
+}
+
+/// Renders the section from the conversation's extensions/callable tools into a durable
+/// `pi.system` entry carrying `sections.codemode` and offered tool declarations.
+pub fn DurableHarness.render_codemode_system_prompt(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+    callable_tools: Vec<CodemodeToolSpec>
+    extensions: Vec<CodemodeExtension>
+    offered_tools: Vec<CodemodeToolSpec>
+    budget: u64
+    has_models: bool
+    now_ms: i64
+) -> Option<marrow.cyto_core.RecordId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let section_opt = codemode_system_section(callable_tools, extensions.clone(), budget, .Some(offered_tools.clone()))
+    let description = codemode_description(has_models)
+    let tool_names_json = {
+        let names: Vec<str> = []
+        for i in 0..offered_tools.len() {
+            names.push("\"${offered_tools[i].name}\"")
+        }
+        "[${std.text.join(names, ",")}]"
+    }
+    let payload = if section_opt is .Some(sec) {
+        "{\"model\":[{\"role\":\"system\",\"content\":\"\",\"sections\":{\"codemode\":${std.json.encode(sec)},\"description\":${std.json.encode(description)}},\"toolsAdded\":${tool_names_json}}]}"
+    } else {
+        "{\"model\":[{\"role\":\"system\",\"content\":\"\",\"sections\":{\"description\":${std.json.encode(description)}},\"toolsAdded\":${tool_names_json}}]}"
+    }
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let snap = session_snapshot()?
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let draft = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "pi.system"
+        payload_json: payload.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(draft.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Some(eid)
+}
+
+/// Returns the callable tool names exposed by a registry assembly (excludes codemode itself
+/// and internal `models.*` tools). Also records that the extension loads without WASM.
+pub fn codemode_callable_names(extensions: Vec<CodemodeExtension>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..extensions.len() {
+        let ext = extensions[i].clone()
+        for j in 0..ext.tools.len() {
+            let t = ext.tools[j].clone()
+            if t.name.starts_with("models.") || t.name == "codemode" { continue }
+            let callable = for k in 0..t.callers.len() {
+                if t.callers[k] == "tools" { break true }
+            } else {
+                false
+            }
+            if callable {
+                out.push(t.name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Builds a Code Mode extension handle without loading any WASM sandbox runtime.
+pub fn create_codemode_extension_handle() -> CodemodeExtension {
+    let models_tools: Vec<CodemodeToolSpec> = []
+    CodemodeExtension.new("codemode", models_tools)
+}
+
+// ===========================================================================
+// 2. Built-in document checkpoint policies + codemode store
+// ===========================================================================
+
+/// Policy from `codemode-checkpoints.test.ts`: task-scoped docs stay delta-only until retire,
+/// while the conversation-scoped codemode store checkpoints into a base after 64 deltas.
+pub fn codemode_checkpoint_when(kind: str, scope: marrow.cyto_core.DocumentScope, deltas_since_base: u64) -> bool {
+    if kind == CODEMODE_NESTED_DOC_KIND || kind == CODEMODE_RUN_DOC_KIND || kind == CODEMODE_JOURNAL_DOC_KIND {
+        return false
+    }
+    if kind == CODEMODE_STORE_DOC_KIND {
+        return match scope {
+            .Task { .. } => false
+            .Conversation { .. } => deltas_since_base > CODEMODE_STORE_CHECKPOINT_DELTAS
+            .Session => false
+        }
+    }
+    deltas_since_base >= CODEMODE_STORE_CHECKPOINT_DELTAS
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeStoreHistoryEntry {
+    pub seq: u64
+    pub value_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeStoreDoc {
+    pub values_json: str
+    pub deltas_since_base: u64
+    pub version_number: u32
+    pub history: Vec<CodemodeStoreHistoryEntry>
+}
+
+@derive(Eq, Show)
+pub struct CodemodeStoreWrite {
+    pub doc_id: marrow.cyto_core.DocumentId
+    pub deltas_since_base: u64
+    pub wrote_base: bool
+    pub seq: u64
+}
+
+priv fn find_codemode_store_doc(
+    snap: marrow.cyto_core.SnapshotView
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, CodemodeStoreDoc)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, CodemodeStoreDoc)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == CODEMODE_STORE_DOC_KIND {
+            if doc.scope is .Conversation { conversation_id: cid } && cid == conv_id {
+                match try std.json.decode<CodemodeStoreDoc>(doc.value_json) {
+                    .Ok(v) => found = .Some((doc.clone(), v))
+                    .Err(_) => ()
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Writes a new codemode store value. Emits deltas until 64 accumulate, then checkpoints
+/// into a complete base (`is_delta = false`) while preserving its version history.
+pub fn DurableHarness.write_codemode_store(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+    value_json: str
+    now_ms: i64
+) -> CodemodeStoreWrite
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let next_seq = snap.seq.next()
+    let existing_opt = find_codemode_store_doc(snap.clone(), conv_id)
+    let (doc_id, doc_ver, created_at, state, is_update) = match existing_opt {
+        .Some((d, st)) => (d.id, d.version + 1u32, d.created_at, st, true)
+        .None => (
+            marrow.cyto_core.DocumentId.new(session_alloc_id("document")?),
+            1u32,
+            next_seq,
+            CodemodeStoreDoc { values_json: "{}", deltas_since_base: 0u64, version_number: 0u32, history: [] },
+            false
+        )
+    }
+    state.values_json = value_json.clone()
+    state.version_number += 1u32
+    let next_deltas = if !is_update { 0u64 } else { state.deltas_since_base + 1u64 }
+    let checkpoint = does_checkpoint_codemode_store(conv_id, next_deltas)
+    if checkpoint {
+        state.deltas_since_base = 0u64
+    } else {
+        state.deltas_since_base = next_deltas
+    }
+    state.history.push(CodemodeStoreHistoryEntry { seq: next_seq.raw, value_json: value_json.clone() })
+    let state_json = std.json.encode(state)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: CODEMODE_STORE_DOC_KIND
+        family: true
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: doc_ver
+        created_at
+        retired_at: .None
+        value_json: state_json.clone()
+    }
+    let is_delta = !checkpoint && is_update
+    let content_json = if is_delta {
+        "{\"set\":${std.json.encode(value_json)}}"
+    } else {
+        state_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), is_delta, content_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let new_seq = harness.session.coord.last_seq.raw
+    CodemodeStoreWrite {
+        doc_id
+        deltas_since_base: state.deltas_since_base
+        wrote_base: !is_delta
+        seq: new_seq
+    }
+}
+
+priv fn does_checkpoint_codemode_store(conv_id: marrow.cyto_core.ConversationId, deltas: u64) -> bool {
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    codemode_checkpoint_when(CODEMODE_STORE_DOC_KIND, scope, deltas)
+}
+
+pub fn DurableHarness.get_codemode_store(
+    harness: DurableHarness
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<CodemodeStoreDoc>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_codemode_store_doc(snap, conv_id) {
+        .Some((_, st)) => .Some(st)
+        .None => .None
+    }
+}
+
+/// Reads the codemode store value as of a commit sequence (historical reads across checkpoints).
+pub fn DurableHarness.get_codemode_store_as_of(
+    harness: DurableHarness
+    conv_id: marrow.cyto_core.ConversationId
+    seq: u64
+) -> Option<str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let .Some(st) = harness.get_codemode_store(conv_id)? else { return .None }
+    let chosen: Option<str> = .None
+    for i in 0..st.history.len() {
+        if st.history[i].seq <= seq {
+            chosen = .Some(st.history[i].value_json.clone())
+        }
+    }
+    chosen
+}
+
+/// Forks a conversation at `entry_id` and copies the codemode store value as of that
+/// fork commit (instead of the latest checkpointed value).
+pub fn DurableHarness.fork_codemode_at_entry(
+    mut harness: DurableHarness,
+    source_conv_id: marrow.cyto_core.ConversationId
+    entry_id: marrow.cyto_core.RecordId
+    now_ms: i64
+) -> Option<ForkResult>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let spec = ForkOptions {
+        source_conversation_id: source_conv_id
+        fork_at_entry_id: .Some(entry_id)
+        fork_at_seq: .None
+        doc_mode: .None
+        meta_json: ""
+    }
+    let res = harness.session.fork_conversation(spec, now_ms)?
+    let val_opt = harness.get_codemode_store_as_of(source_conv_id, res.fork_point_seq.raw)?
+    if val_opt is .Some(val) {
+        let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: res.fork_conversation_id }
+        let _ = harness.session.put_document(CODEMODE_STORE_DOC_KIND, true, "", scope, std.json.encode(CodemodeStoreDoc {
+            values_json: val
+            deltas_since_base: 0u64
+            version_number: 1u32
+            history: []
+        }), now_ms)?
+    }
+    .Some(res)
+}
+
+// ===========================================================================
+// 3. Code Mode models.* catalog, classifier, scheduler, and hidden output note
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CodemodeModelKind {
+    Classifier
+    Image
+}
+
+pub fn CodemodeModelKind.as_str(k: CodemodeModelKind) -> str {
+    match k {
+        .Classifier => "classifier"
+        .Image => "image"
+    }
+}
+
+@derive(Eq, Show)
+pub struct CodemodeModelSpec {
+    pub id: str
+    pub name: str
+    pub provider: str
+    pub kind: CodemodeModelKind
+    pub base_url: str
+    pub input_types: Vec<str>
+    pub output_types: Vec<str>
+    pub has_headers: bool
+}
+
+@derive(Eq, Show)
+pub struct CodemodeModelInfo {
+    pub id: str
+    pub name: str
+    pub provider: str
+    pub kind: str
+    pub base_url: str
+    pub input_types: Vec<str>
+    pub output_types: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CodemodeModelsCatalog {
+    pub models: Vec<CodemodeModelSpec>
+}
+
+pub fn CodemodeModelsCatalog.get_models_of_type(
+    cat: CodemodeModelsCatalog
+    kind: str
+    provider_opt: Option<str>
+) -> Vec<CodemodeModelInfo> {
+    let out: Vec<CodemodeModelInfo> = []
+    for i in 0..cat.models.len() {
+        let m = cat.models[i].clone()
+        if m.kind.as_str() != kind { continue }
+        if provider_opt is .Some(p) && m.provider != p { continue }
+        out.push(CodemodeModelInfo {
+            id: m.id
+            name: m.name
+            provider: m.provider
+            kind: kind.clone()
+            base_url: m.base_url
+            input_types: m.input_types
+            output_types: m.output_types
+        })
+    }
+    out
+}
+
+pub fn CodemodeModelsCatalog.get_model_of_type(
+    cat: CodemodeModelsCatalog
+    kind: str
+    provider: str
+    id: str
+) -> Option<CodemodeModelInfo> {
+    let list = cat.get_models_of_type(kind, .Some(provider.clone()))
+    for i in 0..list.len() {
+        if list[i].id == id { return .Some(list[i].clone()) }
+    }
+    .None
+}
+
+pub fn CodemodeModelsCatalog.get_available_of_type(
+    cat: CodemodeModelsCatalog
+    kind: str
+) -> Vec<CodemodeModelInfo> {
+    cat.get_models_of_type(kind, .None)
+}
+
+/// Validates classifier context shape before any model request.
+pub fn validate_classifier_context(context_json: str) -> Result<str, str> {
+    let t = context_json.trim()
+    if !t.starts_with("{") {
+        return .Err("context.state must be an object\nExpected context: { state: object, questions: object }")
+    }
+    let has_state = match try t.find("\"state\"") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let has_questions = match try t.find("\"questions\"") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !has_state {
+        return .Err("context.state must be an object\nExpected context: { state: object, questions: object }")
+    }
+    let state_pos = match try t.find("\"state\"") {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    let colon = match try t.find_from(":", state_pos) {
+        .Ok(c) => c
+        .Err(_) => return .Err("context.state must be an object\nExpected context: { state: object, questions: object }")
+    }
+    let rest = "${t[(colon + 1u64)..t.len()]}".trim()
+    if !rest.starts_with("{") {
+        return .Err("context.state must be an object\nExpected context: { state: object, questions: object }")
+    }
+    if !has_questions {
+        return .Err("context.questions must be an object\nExpected context: { state: object, questions: object }")
+    }
+    .Ok(t.clone())
+}
+
+@derive(Eq, Show)
+pub struct CodemodeClassifyResult {
+    pub status: str
+    pub stop_reason: str
+    pub answers_json: str
+    pub error_message: Option<str>
+    pub internal_tool_name: str
+}
+
+/// Runs a validated classifier call, records its hidden internal tool detail, and accounts
+/// usage under `pi.codemode.models.classify` rather than exposing it in tool listings.
+pub fn DurableHarness.run_codemode_classify(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+    context_json: str
+    response_json: str
+    input_tokens: u64
+    output_tokens: u64
+    now_ms: i64
+) -> Result<CodemodeClassifyResult, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    validate_classifier_context(context_json)?
+    let is_error = match try response_json.find("\"stopReason\":\"error\"") {
+        .Ok(_) => true
+        .Err(_) => match try response_json.find("\"errorMessage\"") {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    let error_msg: Option<str> = if is_error {
+        match some_json_string_field(response_json, "errorMessage") { .Some(v) => .Some(v), .None => .Some("classifier error") }
+    } else {
+        .None
+    }
+    let status = if is_error { "error" } else { "ok" }
+    let stop_reason = if is_error { "error" } else { "stop" }
+    let answers = if is_error { "{}" } else { extract_json_object_field(response_json, "answers") ?? "{}" }
+    let call_json = "{\"calls\":[{\"id\":1,\"name\":\"models.classify\",\"status\":${std.json.encode(status)}}]}"
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+    let _ = harness.session.put_document("codemode.model_calls", false, "", scope, call_json, now_ms)?
+    let _ = harness.set_tool_usage(
+        conv_id,
+        "pi.codemode.models.classify",
+        input_tokens,
+        output_tokens,
+        0u64,
+        0u64,
+        now_ms
+    )?
+    .Ok(CodemodeClassifyResult {
+        status
+        stop_reason
+        answers_json: answers
+        error_message: error_msg
+        internal_tool_name: "pi.codemode.models.classify"
+    })
+}
+
+pub fn some_json_string_field(json: str, field: str) -> Option<str> {
+    let pat = "\"$field\":\""
+    let pos = match try json.find(pat) {
+        .Ok(p) => p + pat.len(),
+        .Err(_) => return .None
+    }
+    let end = match try json.find_from("\"", pos) {
+        .Ok(e) => e
+        .Err(_) => return .None
+    }
+    .Some("${json[pos..end]}")
+}
+
+pub fn extract_json_object_field(json: str, field: str) -> Option<str> {
+    let pat = "\"$field\":"
+    let pos = match try json.find(pat) {
+        .Ok(p) => p + pat.len(),
+        .Err(_) => return .None
+    }
+    let start = match try json.find_from("{", pos) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let depth: u64 = 0u64
+    let i = start
+    while i < json.len() {
+        let c = json.byte(i)
+        if c == 123u8 { depth += 1u64 }
+        if c == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some("${json[start..(i + 1u64)]}")
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct ModelSlotQueue {
+    pub max_in_flight: u64
+    pub active: Vec<str>
+    pub waiting: Vec<str>,
+    pub peak_active: u64,
+    pub started_calls: u64,
+    pub script_ended: bool,
+}
+
+pub fn ModelSlotQueue.new(max_in_flight: u64) -> ModelSlotQueue {
+    ModelSlotQueue {
+        max_in_flight: if max_in_flight == 0u64 { CODEMODE_MODEL_MAX_IN_FLIGHT } else { max_in_flight }
+        active: []
+        waiting: []
+        peak_active: 0u64
+        started_calls: 0u64
+        script_ended: false
+    }
+}
+
+/// Requests a model call slot. Returns `true` when started immediately, `false` when queued.
+pub fn ModelSlotQueue.request(mut q: ModelSlotQueue, call_id: str) -> bool {
+    if q.script_ended { return false }
+    if q.active.len() < q.max_in_flight {
+        q.active.push(call_id.clone())
+        q.started_calls += 1u64
+        if q.active.len() > q.peak_active { q.peak_active = q.active.len() }
+        return true
+    }
+    q.waiting.push(call_id.clone())
+    false
+}
+
+pub fn ModelSlotQueue.mark_script_ended(mut q: ModelSlotQueue) -> u64 {
+    q.script_ended = true
+    let dropped = q.waiting.len()
+    q.waiting = []
+    dropped
+}
+
+/// Releases a slot; starts the first waiting call only if the script has not ended.
+pub fn ModelSlotQueue.release(mut q: ModelSlotQueue, call_id: str) -> Option<str> {
+    let next_active: Vec<str> = []
+    for i in 0..q.active.len() {
+        if q.active[i] != call_id { next_active.push(q.active[i].clone()) }
+    }
+    q.active = next_active
+    if q.script_ended || q.waiting.is_empty() { return .None }
+    let next = q.waiting[0u64].clone()
+    let rest: Vec<str> = []
+    for i in 1..q.waiting.len() { rest.push(q.waiting[i].clone()) }
+    q.waiting = rest
+    q.active.push(next.clone())
+    q.started_calls += 1u64
+    if q.active.len() > q.peak_active { q.peak_active = q.active.len() }
+    .Some(next)
+}
+
+pub fn format_hidden_generated_images_note(total_images: u64, shown_images: u64) -> Option<str> {
+    if total_images <= shown_images { return .None }
+    let hidden = total_images - shown_images
+    let plural = if hidden == 1u64 { "image" } else { "images" }
+    .Some("Note: models.generateImages() returned $hidden $plural that the script did not show")
+}
+
+// ===========================================================================
+// 4. Durable Code Mode script journal, park/restart, details, and replay
+// ===========================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeCallDetail {
+    pub id: u64
+    pub name: str
+    pub args: str
+    pub status: str
+    pub error: Option<str>
+    pub subject_json: Option<str>
+    pub duration_ms: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeJournalEntry {
+    pub id: u64
+    pub key: str
+    pub call_id: str
+    pub name: str
+    pub args_json: str
+    pub subject_json: Option<str>,
+    pub status: str,
+    pub result_json: Option<str>,
+    pub issued_after: Option<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeJournalDoc {
+    pub entries: Vec<CodemodeJournalEntry>
+    pub next_id: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodemodeRunDoc {
+    pub script: str
+    pub module_version: u32
+    pub fingerprint: str
+    pub store_json: str
+    pub status: str,
+    pub result_json: Option<str>,
+    pub is_error: bool,
+    pub waiting_calls: Vec<str>,
+    pub waiting: bool,
+    pub full_output_path: Option<str>,
+    pub calls: Vec<CodemodeCallDetail>,
+}
+
+priv fn cm_find_doc(
+    snap: marrow.cyto_core.SnapshotView
+    kind: str
+    scope: marrow.cyto_core.DocumentScope
+) -> Option<marrow.cyto_core.DocumentRecord> {
+    let found: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == kind && doc.scope == scope {
+            found = .Some(doc.clone())
+        }
+    }
+    found
+}
+
+priv fn cm_write_docs_plan(
+    move snap: marrow.cyto_core.SnapshotView,
+    kind_scope_updates: Vec<(marrow.cyto_core.DocumentRecord, str)>
+) -> marrow.cyto_core.CommitPlan {
+    let plans = kind_scope_updates.clone()
+    marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for i in 0..plans.len() {
+            let (d, j) = plans[i].clone()
+            wtx.put_document(d, true, j)
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+}
+
+/// Starts a durable Code Mode script task with task-scoped run + journal docs.
+pub fn DurableHarness.codemode_start_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+    script: str
+    module_version: u32
+    fingerprint: str
+    store_json: str
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Codemode { module_version, deadline_task: .None, phase: .Running }
+        state: .Running
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let next_seq = snap.seq.next()
+    let run_doc = CodemodeRunDoc {
+        script: script.clone()
+        module_version
+        fingerprint: fingerprint.clone()
+        store_json: store_json.clone()
+        status: "running"
+        result_json: .None
+        is_error: false
+        waiting_calls: []
+        waiting: false
+        full_output_path: .None
+        calls: []
+    }
+    let journal = CodemodeJournalDoc { entries: [], next_id: 1u64 }
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id: tid }
+    let run_json = std.json.encode(run_doc)
+    let journal_json = std.json.encode(journal)
+    let run_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: CODEMODE_RUN_DOC_KIND
+        family: false
+        key: ""
+        scope
+        version: 1u32
+        created_at: next_seq
+        retired_at: .None
+        value_json: run_json.clone()
+    }
+    let journal_rec = marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+        kind: CODEMODE_JOURNAL_DOC_KIND
+        family: false
+        key: ""
+        scope
+        version: 1u32
+        created_at: next_seq
+        retired_at: .None
+        value_json: journal_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        wtx.put_document(run_rec.clone(), true, run_json.clone())
+        wtx.put_document(journal_rec.clone(), true, journal_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    tid
+}
+
+pub fn DurableHarness.codemode_get_run(
+    harness: DurableHarness
+    task_id: marrow.cyto_core.TaskId
+) -> Option<CodemodeRunDoc>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let rec = cm_find_doc(snap, CODEMODE_RUN_DOC_KIND, scope)?
+    match try std.json.decode<CodemodeRunDoc>(rec.value_json) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+pub fn DurableHarness.codemode_get_journal(
+    harness: DurableHarness
+    task_id: marrow.cyto_core.TaskId
+) -> Option<CodemodeJournalDoc>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let rec = cm_find_doc(snap, CODEMODE_JOURNAL_DOC_KIND, scope)?
+    match try std.json.decode<CodemodeJournalDoc>(rec.value_json) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+/// Records a call intent (or replays an existing keyed result). Refuses new calls once
+/// the script ended. Returns `(entry, replayed)`.
+pub fn DurableHarness.codemode_begin_call(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+    key: str
+    call_id: str
+    name: str
+    args_json: str
+    subject_json: Option<str>
+    issued_after: Option<u64>
+    now_ms: i64
+) -> Result<(CodemodeJournalEntry, bool), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let .Some(run) = harness.codemode_get_run(task_id)? else { return .Err("codemode run not found") }
+    if run.status != "running" {
+        return .Err("script_ended")
+    }
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let .Some(jrec) = cm_find_doc(snap.clone(), CODEMODE_JOURNAL_DOC_KIND, scope) else {
+        return .Err("journal not found")
+    }
+    let .Ok(journal) = try std.json.decode<CodemodeJournalDoc>(jrec.value_json) else {
+        return .Err("journal corrupt")
+    }
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i].clone()
+        if e.key == key || e.call_id == call_id {
+            if e.status == "ok" || e.status == "error" || e.status == "interrupted" {
+                return .Ok((e, true))
+            }
+            if e.status == "running" || e.status == "parked" {
+                return .Ok((e, true))
+            }
+        }
+    }
+    let entry = CodemodeJournalEntry {
+        id: journal.next_id
+        key: key.clone()
+        call_id: call_id.clone()
+        name: name.clone()
+        args_json: args_json.clone()
+        subject_json: subject_json.clone()
+        status: "running"
+        result_json: .None
+        issued_after
+    }
+    journal.next_id += 1u64
+    journal.entries.push(entry.clone())
+    let jjson = std.json.encode(journal)
+    let new_jrec = marrow.cyto_core.DocumentRecord {
+        id: jrec.id
+        kind: jrec.kind.clone()
+        family: false
+        key: jrec.key.clone()
+        scope
+        version: jrec.version + 1u32
+        created_at: jrec.created_at
+        retired_at: .None
+        value_json: jjson.clone()
+    }
+    let plan = cm_write_docs_plan(move snap, [(new_jrec, jjson)])
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok((entry, false))
+}
+
+/// Commits a call's terminal result durably into the journal. Results become deliverable
+/// only after this commit lands; late results are dropped once the script ended.
+pub fn DurableHarness.codemode_complete_call(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+    key: str
+    status: str
+    result_json: Option<str>
+    subject_json: Option<str>
+    now_ms: i64
+) -> Result<bool, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let .Some(run) = harness.codemode_get_run(task_id)? else { return .Err("codemode run not found") }
+    if run.status != "running" && status != "cancelled" && status != "interrupted" {
+        return .Ok(false)
+    }
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let .Some(jrec) = cm_find_doc(snap.clone(), CODEMODE_JOURNAL_DOC_KIND, scope) else {
+        return .Err("journal not found")
+    }
+    let .Ok(journal) = try std.json.decode<CodemodeJournalDoc>(jrec.value_json) else {
+        return .Err("journal corrupt")
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..journal.entries.len() {
+        if journal.entries[i].key == key { found_idx = .Some(i); break }
+    }
+    let .Some(idx) = found_idx else { return .Ok(false) }
+    let prev = journal.entries[idx].clone()
+    journal.entries[idx] = CodemodeJournalEntry {
+        id: prev.id
+        key: prev.key
+        call_id: prev.call_id
+        name: prev.name
+        args_json: prev.args_json
+        subject_json: if subject_json is .Some(_) { subject_json } else { prev.subject_json }
+        status: status.clone()
+        result_json: if result_json is .Some(_) { result_json } else { prev.result_json }
+        issued_after: prev.issued_after
+    }
+    let jjson = std.json.encode(journal)
+    let new_jrec = marrow.cyto_core.DocumentRecord {
+        id: jrec.id
+        kind: jrec.kind.clone()
+        family: false
+        key: jrec.key.clone()
+        scope
+        version: jrec.version + 1u32
+        created_at: jrec.created_at
+        retired_at: .None
+        value_json: jjson.clone()
+    }
+    let plan = cm_write_docs_plan(move snap, [(new_jrec, jjson)])
+    let committed = harness.session.coord.commit_one(plan, now_ms)?.is_some()
+    if committed && run.waiting {
+        // If every waiting call is now terminal, reload and clear the wait.
+        let all_done = match harness.codemode_get_journal(task_id)? {
+            .Some(j) => journal_waiting_all_done(j, run.waiting_calls),
+            .None => false
+        }
+        if all_done {
+            let snap2 = session_snapshot()?
+            let .Some(run_rec) = cm_find_doc(snap2.clone(), CODEMODE_RUN_DOC_KIND, scope) else { return .Ok(true) }
+            let nr = run.clone()
+            nr.waiting = false
+            nr.waiting_calls = []
+            let rjson = std.json.encode(nr)
+            let updated = marrow.cyto_core.DocumentRecord {
+                id: run_rec.id
+                kind: run_rec.kind.clone()
+                family: false
+                key: run_rec.key.clone()
+                scope
+                version: run_rec.version + 1u32
+                created_at: run_rec.created_at
+                retired_at: .None
+                value_json: rjson.clone()
+            }
+            let p2 = cm_write_docs_plan(move snap2, [(updated, rjson)])
+            let _ = harness.session.coord.commit_one(p2, now_ms)?
+        }
+    }
+    .Ok(committed)
+}
+
+priv fn journal_waiting_all_done(j: CodemodeJournalDoc, waiting_calls: Vec<str>) -> bool {
+    if waiting_calls.is_empty() { return false }
+    for i in 0..waiting_calls.len() {
+        let key = waiting_calls[i].clone()
+        let found = false
+        for k in 0..j.entries.len() {
+            let e = j.entries[k].clone()
+            if e.key == key && (e.status == "ok" || e.status == "error" || e.status == "interrupted") {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Decides whether to park the script on `waiting_calls`. Returns false (no park) if any
+/// wait already resolved, or if the script ended, or if the sandbox closed.
+pub fn DurableHarness.codemode_decide_park(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+    waiting_calls: Vec<str>
+    sandbox_closed: bool
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let .Some(run) = harness.codemode_get_run(task_id)? else { return false }
+    if sandbox_closed || run.status != "running" { return false }
+    if run.waiting_calls.len() > 0u64 && run.waiting { return true }
+    let .Some(journal) = harness.codemode_get_journal(task_id)? else { return false }
+    for i in 0..waiting_calls.len() {
+        let key = waiting_calls[i].clone()
+        for k in 0..journal.entries.len() {
+            let e = journal.entries[k].clone()
+            if e.key == key && (e.status == "ok" || e.status == "error" || e.status == "interrupted") {
+                // A resolved call wins over the park: no wait, replay delivers it immediately.
+                return false
+            }
+        }
+    }
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let .Some(run_rec) = cm_find_doc(snap.clone(), CODEMODE_RUN_DOC_KIND, scope) else { return false }
+    let nr = run
+    nr.waiting = true
+    nr.waiting_calls = waiting_calls.clone()
+    let jr = journal.clone()
+    for i in 0..waiting_calls.len() {
+        let key = waiting_calls[i].clone()
+        for k in 0..jr.entries.len() {
+            if jr.entries[k].key == key && jr.entries[k].status == "running" {
+                let prev = jr.entries[k].clone()
+                jr.entries[k] = CodemodeJournalEntry {
+                    id: prev.id
+                    key: prev.key
+                    call_id: prev.call_id
+                    name: prev.name
+                    args_json: prev.args_json
+                    subject_json: prev.subject_json
+                    status: "parked"
+                    result_json: prev.result_json
+                    issued_after: prev.issued_after
+                }
+            }
+        }
+    }
+    let rjson = std.json.encode(nr)
+    let jjson = std.json.encode(jr)
+    let scope_doc = scope
+    let .Some(jrec) = cm_find_doc(snap.clone(), CODEMODE_JOURNAL_DOC_KIND, scope_doc) else { return false }
+    let new_r = marrow.cyto_core.DocumentRecord {
+        id: run_rec.id
+        kind: run_rec.kind.clone()
+        family: false
+        key: run_rec.key.clone()
+        scope
+        version: run_rec.version + 1u32
+        created_at: run_rec.created_at
+        retired_at: .None
+        value_json: rjson.clone()
+    }
+    let new_j = marrow.cyto_core.DocumentRecord {
+        id: jrec.id
+        kind: jrec.kind.clone()
+        family: false
+        key: jrec.key.clone()
+        scope
+        version: jrec.version + 1u32
+        created_at: jrec.created_at
+        retired_at: .None
+        value_json: jjson.clone()
+    }
+    let plan = cm_write_docs_plan(move snap.clone(), [(new_r, rjson), (new_j, jjson)])
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    // Mark the script task as sleeping on a signal wait so parked scripts do not count as cut off.
+    if snap.tasks.lookup(task_id) is .Some(t) {
+        if !t.state.is_terminal() {
+            let updated = marrow.cyto_core.TaskRecord {
+                id: t.id
+                conversation_id: t.conversation_id
+                parent_task_id: t.parent_task_id
+                kind: t.kind.clone()
+                state: .WaitingSignal { signal_key: "codemode:${t.id.raw}" }
+                abort_requested: t.abort_requested
+                background: t.background
+                attempt: t.attempt
+                max_attempts: t.max_attempts
+                created_at_ms: t.created_at_ms
+                updated_at_ms: now_ms
+            }
+            let snap2 = session_snapshot()?
+            let p2 = marrow.cyto_core.plan_commit(move snap2) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(updated.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(p2, now_ms)?
+        }
+    }
+    true
+}
+
+/// Answers a parked call from another process, waking the script exactly once.
+pub fn DurableHarness.codemode_answer_call(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+    key: str
+    result_json: str
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let committed_res = harness.codemode_complete_call(task_id, key, "ok", .Some(result_json.clone()), .None, now_ms)?
+    let committed = match committed_res {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    if committed {
+        // Wake the script from WaitingSignal back to Pending/Running.
+        let snap = session_snapshot()?
+        if snap.tasks.lookup(task_id) is .Some(t) {
+            if t.state.is_sleeping() {
+                let updated = marrow.cyto_core.TaskRecord {
+                    id: t.id
+                    conversation_id: t.conversation_id
+                    parent_task_id: t.parent_task_id
+                    kind: t.kind.clone()
+                    state: .Pending
+                    abort_requested: false
+                    background: t.background
+                    attempt: t.attempt
+                    max_attempts: t.max_attempts
+                    created_at_ms: t.created_at_ms
+                    updated_at_ms: now_ms
+                }
+                let p = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.put_task(updated.clone())
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let _ = harness.session.coord.commit_one(p, now_ms)?
+            }
+        }
+    }
+    committed
+}
+
+/// Ends a Code Mode script: records its result, cancels still-running calls, and rejects
+/// any future call admission.
+pub fn DurableHarness.codemode_end_script(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+    result_json: str
+    is_error: bool
+    now_ms: i64
+) -> Result<CodemodeRunDoc, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let .Some(run) = harness.codemode_get_run(task_id)? else { return .Err("codemode run not found") }
+    if run.status != "running" {
+        return .Err("script_ended")
+    }
+    let snap = session_snapshot()?
+    let scope = marrow.cyto_core.DocumentScope.Task { task_id }
+    let .Some(run_rec) = cm_find_doc(snap.clone(), CODEMODE_RUN_DOC_KIND, scope) else { return .Err("run doc missing") }
+    let .Some(jrec) = cm_find_doc(snap.clone(), CODEMODE_JOURNAL_DOC_KIND, scope) else { return .Err("journal missing") }
+    let journal = match try std.json.decode<CodemodeJournalDoc>(jrec.value_json) {
+        .Ok(j) => j
+        .Err(_) => return .Err("journal corrupt")
+    }
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i].clone()
+        if e.status == "running" || e.status == "parked" {
+            let prev = e.clone()
+            journal.entries[i] = CodemodeJournalEntry {
+                id: prev.id
+                key: prev.key
+                call_id: prev.call_id
+                name: prev.name
+                args_json: prev.args_json
+                subject_json: prev.subject_json
+                status: "cancelled"
+                result_json: prev.result_json
+                issued_after: prev.issued_after
+            }
+        }
+    }
+    let nr = run.clone()
+    nr.status = if is_error { "failed" } else { "completed" }
+    nr.result_json = .Some(result_json.clone())
+    nr.is_error = is_error
+    nr.waiting = false
+    nr.waiting_calls = []
+    let details = codemode_call_details(journal.clone(), run.calls)
+    nr.calls = details.clone()
+    let rjson = std.json.encode(nr)
+    let jjson = std.json.encode(journal)
+    let new_r = marrow.cyto_core.DocumentRecord {
+        id: run_rec.id
+        kind: run_rec.kind.clone()
+        family: false
+        key: run_rec.key.clone()
+        scope
+        version: run_rec.version + 1u32
+        created_at: run_rec.created_at
+        retired_at: .None
+        value_json: rjson.clone()
+    }
+    let new_j = marrow.cyto_core.DocumentRecord {
+        id: jrec.id
+        kind: jrec.kind.clone()
+        family: false
+        key: jrec.key.clone()
+        scope
+        version: jrec.version + 1u32
+        created_at: jrec.created_at
+        retired_at: .None
+        value_json: jjson.clone()
+    }
+    let task_opt = snap.tasks.lookup(task_id)
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(new_r.clone(), true, rjson.clone())
+        wtx.put_document(new_j.clone(), true, jjson.clone())
+        if task_opt is .Some(t) {
+            if !t.state.is_terminal() {
+                wtx.put_task(marrow.cyto_core.TaskRecord {
+                    id: t.id
+                    conversation_id: t.conversation_id
+                    parent_task_id: t.parent_task_id
+                    kind: t.kind.clone()
+                    state: .Terminal {
+                        outcome: if is_error {
+                            .Failed { error: result_json.clone() }
+                        } else {
+                            .Completed { result_json: result_json.clone() }
+                        }
+                    }
+                    abort_requested: t.abort_requested
+                    background: t.background
+                    attempt: t.attempt
+                    max_attempts: t.max_attempts
+                    created_at_ms: t.created_at_ms
+                    updated_at_ms: now_ms
+                })
+            }
+        }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(nr)
+}
+
+/// Drops a late result for a call after the script finished, returning whether accepted.
+pub fn DurableHarness.codemode_accept_late_result(
+    harness: DurableHarness
+    task_id: marrow.cyto_core.TaskId
+    key: str
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let run = match harness.codemode_get_run(task_id)? {
+        .Some(r) => r
+        .None => return false
+    }
+    if run.status != "running" { return false }
+    let _ = key
+    true
+}
+
+/// Finds a call by its stable key even after slots before it were removed/reordered.
+pub fn codemode_find_call_by_key(journal: CodemodeJournalDoc, key: str) -> Option<CodemodeJournalEntry> {
+    for i in 0..journal.entries.len() {
+        if journal.entries[i].key == key {
+            return .Some(journal.entries[i].clone())
+        }
+    }
+    .None
+}
+
+/// Truncates call arguments to `CODEMODE_ARG_LIMIT` bytes with a trailing `...`,
+/// keeping the structured subject intact alongside.
+pub fn truncate_codemode_args(args_json: str) -> str {
+    if args_json.len() <= CODEMODE_ARG_LIMIT { return args_json.clone() }
+    let keep = CODEMODE_ARG_LIMIT - 3u64
+    let cut = args_json.floor_char_boundary(keep)
+    "${args_json[0u64..cut]}..."
+}
+
+/// Builds deterministic call details from journal entries in call order. Subjects are kept
+/// whole while oversized arguments are truncated; entries stored before subjects existed omit it.
+pub fn codemode_call_details(journal: CodemodeJournalDoc, previous: Vec<CodemodeCallDetail>) -> Vec<CodemodeCallDetail> {
+    let out: Vec<CodemodeCallDetail> = []
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i].clone()
+        let duration_ms: i64 = 0i64
+        for j in 0..previous.len() {
+            if previous[j].id == e.id {
+                duration_ms = previous[j].duration_ms
+            }
+        }
+        let err: Option<str> = if e.status == "error" {
+            e.result_json.clone()
+        } else {
+            .None
+        }
+        out.push(CodemodeCallDetail {
+            id: e.id
+            name: e.name
+            args: truncate_codemode_args(e.args_json.clone())
+            status: if e.status == "parked" { "cancelled" } else { e.status.clone() }
+            error: err
+            subject_json: e.subject_json
+            duration_ms
+        })
+    }
+    out
+}
+
+/// Details for a timed-out script: prior ok calls stay, open calls are cancelled, and
+/// subjects come only from stored results (older entries without a subject omit it).
+pub fn codemode_timeout_call_details(journal: CodemodeJournalDoc, previous: Vec<CodemodeCallDetail>) -> Vec<CodemodeCallDetail> {
+    let out = codemode_call_details(journal, previous)
+    for i in 0..out.len() {
+        if out[i].status == "running" || out[i].status == "parked" {
+            out[i].status = "cancelled"
+        }
+    }
+    out
+}
+
+/// Verifies a replay's calls against an earlier journal. Returns an error message matching
+/// upstream "took a different path" checks.
+pub fn codemode_replay_check(
+    journal: CodemodeJournalDoc
+    replayed_keys: Vec<str>
+    replayed_names: Vec<str>
+    replayed_args: Vec<str>
+    module_version_ok: bool
+    fingerprint_ok: bool
+) -> Result<(), str> {
+    if !module_version_ok || !fingerprint_ok {
+        return .Err("cannot resume: code mode version or sandbox fingerprint changed")
+    }
+    let n_old = journal.entries.len()
+    let n_new = replayed_keys.len()
+    if n_new < n_old {
+        return .Err("script took a different path: its first run made $n_old calls, where it had made $n_new")
+    }
+    for i in 0..n_new {
+        if i >= n_old {
+            return .Err("script took a different path: call ${i + 1u64} is new on replay")
+        }
+        let e = journal.entries[i].clone()
+        if e.key != replayed_keys[i] || e.name != replayed_names[i] {
+            return .Err("script took a different path: call ${i + 1u64} is ${replayed_names[i]}(), but was ${e.name}(${e.args_json})")
+        }
+        if e.args_json != replayed_args[i] {
+            return .Err("script took a different path: call ${i + 1u64} is ${e.name}(${replayed_args[i]}), but was ${e.name}(${e.args_json})")
+        }
+    }
+    .Ok(())
+}
+
+/// Reattaches stored call results by key without re-executing them; returns keys in order.
+pub fn codemode_reattach_keyed_results(journal: CodemodeJournalDoc) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i].clone()
+        if (e.status == "ok" || e.status == "error") && e.result_json is .Some(res) {
+            out.push((e.key.clone(), res))
+        }
+    }
+    out
+}
+
+/// Applies a crash recovery pass to Code Mode tasks. Sleeping parked tasks keep their state;
+/// running/replaying tasks are requeued and charged a restart up to `restart_limit`, while
+/// unsafe cut-off calls become `.interrupted` and never run again.
+pub fn DurableHarness.codemode_recover(
+    mut harness: DurableHarness,
+    restart_limit: u32
+    clean_close: bool
+    now_ms: i64
+) -> RestartReconcileReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let code_tasks: Vec<marrow.cyto_core.TaskId> = []
+    snap.tasks.for_each { tid, t =>
+        if t.kind is .Codemode { .. } && !t.state.is_terminal() {
+            code_tasks.push(tid)
+        }
+    }
+    // Mark unsafe running calls interrupted before restart reconciliation.
+    for i in 0..code_tasks.len() {
+        let tid = code_tasks[i]
+        let .Some(j) = harness.codemode_get_journal(tid)? else { continue }
+        for k in 0..j.entries.len() {
+            let e = j.entries[k].clone()
+            if e.status == "running" && !(e.key.starts_with("safe:")) {
+                let interrupted = "{\"status\":\"interrupted\",\"error\":\"call interrupted by process crash\"}"
+                let _ = harness.codemode_complete_call(tid, e.key.clone(), "interrupted", .Some(interrupted), .None, now_ms)?
+            }
+        }
+    }
+    harness.reconcile_restart_limit(restart_limit, clean_close, now_ms)?
+}
+
+// ===========================================================================
+// 5. Code Mode output limits, stable spill paths, and pending namespaces
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct CodemodeOutputResult {
+    pub text: str,
+    pub truncated: bool,
+    pub full_output_path: Option<str>,
+    pub warning: Option<str>,
+}
+
+/// Keeps a script result within the tool's output byte/line limits regardless of
+/// max_output_tokens, spilling the complete text to a stable path keyed by task + script.
+pub fn DurableHarness.codemode_limit_output(
+    harness: DurableHarness
+    task_id: marrow.cyto_core.TaskId
+    raw_output: str
+    max_bytes: u64
+    max_lines: u64
+    spill_dir: str
+    now_ms: i64
+) -> CodemodeOutputResult
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let _ = harness
+    let _ = now_ms
+    let total_bytes = raw_output.len()
+    let lines = split_content_lines(raw_output)
+    let total_lines = lines.len()
+    if total_bytes <= max_bytes && total_lines <= max_lines {
+        return CodemodeOutputResult {
+            text: raw_output.clone()
+            truncated: false
+            full_output_path: .None
+            warning: .None
+        }
+    }
+    let _ = (try std.sys.Fs.make_dir_all(spill_dir)).ok()
+    let path = std.path.join(spill_dir, "codemode-task-${task_id.raw}-output.txt")
+    let _ = (try std.sys.write_text(path.clone(), raw_output)).ok()
+    let kept: Vec<str> = []
+    let used: u64 = 0u64
+    for i in 0..lines.len() {
+        if kept.len() >= max_lines { break }
+        let line = lines[i].clone()
+        let add = line.len() + if kept.is_empty() { 0u64 } else { 1u64 }
+        if used + add > max_bytes { break }
+        kept.push(line)
+        used += add
+    }
+    let head = std.text.join(kept, "\n")
+    // Preserve start and end when budget is larger than two lines.
+    let out_text = if max_bytes >= 32u64 && raw_output.len() > max_bytes && max_lines >= 2u64 {
+        let half = max_bytes / 2u64 - 3u64
+        let start_cut = raw_output.floor_char_boundary(half)
+        let end_start = raw_output.floor_char_boundary(raw_output.len() - half)
+        "${raw_output[0u64..start_cut]}...${raw_output[end_start..raw_output.len()]}"
+    } else {
+        head
+    }
+    CodemodeOutputResult {
+        text: out_text.clone()
+        truncated: true
+        full_output_path: .Some(path.clone())
+        warning: .Some("Warning: truncated output\n[Full output: $path ${total_bytes} bytes]")
+    }
+}
+
+/// Pending namespace tool resolution: waits while namespace pending, runs once installed,
+/// and fails with the available tool list if the namespace resolves without the tool.
+pub fn resolve_pending_namespace_tool(
+    namespace_name: str
+    namespace_pending: bool
+    requested_tool: str
+    installed_tools: Vec<str>
+) -> Result<str, str> {
+    if namespace_pending {
+        return .Err("WAIT:namespace:$namespace_name")
+    }
+    let names: Vec<str> = []
+    for i in 0..installed_tools.len() {
+        let t = installed_tools[i].clone()
+        names.push(t.clone())
+        if t == requested_tool {
+            return .Ok(t)
+        }
+    }
+    .Err("Tool $requested_tool is not available: $namespace_name has no such tool. Its tools: ${std.text.join(names, ", ")}")
+}
+
+
+/// Resolves a schema-less Code Mode tool's return value to its text, even when the
+/// tool returned images; structured tools resolve to their structured JSON value.
+pub fn resolve_codemode_tool_value(
+    structured_json: Option<str>,
+    text: str,
+    image_count: u64
+) -> str {
+    let _ = image_count
+    match structured_json {
+        .Some(v) => v.clone()
+        .None => text.clone()
+    }
+}
+
+/// Formats a bounded truncation warning for nested Code Mode calls (max 5 warnings).
+pub fn format_codemode_truncation_warnings(call_names: Vec<str>, total_truncated: u64) -> str {
+    let out: Vec<str> = []
+    let limit = if call_names.len() > 5u64 { 5u64 } else { call_names.len() }
+    for i in 0..limit {
+        out.push("[warn] tools.${call_names[i]}: Output truncated to its beginning")
+    }
+    if total_truncated > 5u64 {
+        out.push("[warn] Additional nested calls with truncated output: ${total_truncated - 5u64}.")
+    }
+    std.text.join(out, "\n")
+}
