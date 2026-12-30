@@ -1,0 +1,742 @@
+/// Native Blood SQLite WAL implementation of `apps/roam/plugins/subagents/`
+/// (`contract.ts`, `server.ts`, `agent-tools.ts`, `models.ts`, `worker.ts`).
+/// Stores `pi_subagent_switches`, `pi_subagent_locks`, `pi_subagent_rows`,
+/// `pi_subagent_delivered`, and `pi_subagent_messages` in real SQLite WAL.
+namespace marrow.ribod
+
+pub const SUBAGENTS_KIND_NAME: str = "pi.subagents.tools"
+pub const SUBAGENTS_CONTRACT_VERSION: u64 = 1u64
+
+@derive(Eq, Show)
+pub enum SubagentsError {
+    Forbidden { message: str }
+    Invalid { message: str }
+    Refused { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct SubagentSwitchRow {
+    pub enabled: bool
+    pub disabled: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SubagentModelSpec {
+    pub provider: str
+    pub model: str
+    pub thinking: str = "off"
+}
+
+@derive(Eq, Show)
+pub struct SubagentDbRow {
+    pub session: str
+    pub conversation: str
+    pub name: str
+    pub parent_conv: Option<str>
+    pub provider: str
+    pub model_id: str
+    pub archived: bool
+    pub is_main: bool
+    pub allowlist_json: Option<str>
+    pub forked_at: Option<u64>
+    pub status: str
+    pub last_text: str
+}
+
+@derive(Eq, Show)
+pub struct SubagentContractTick {
+    pub name: str
+    pub for_who: str
+    pub gives: Vec<str>
+    pub people_rung: str
+    pub agents_rung: str
+}
+
+@derive(Eq, Show)
+pub struct SubagentContractMeta {
+    pub version: u64
+    pub state: Vec<str>
+    pub methods: Vec<str>
+    pub events: Vec<str>
+    pub ticks: Vec<SubagentContractTick>
+    pub make_people: str
+    pub make_agents: str
+    pub make_for: str
+    pub overrides: bool
+    pub seed_name: str
+}
+
+/// Returns the authoritative declaration matching `apps/roam/plugins/subagents/contract.ts`.
+pub fn subagent_tools_contract_meta() -> SubagentContractMeta {
+    SubagentContractMeta {
+        version: SUBAGENTS_CONTRACT_VERSION,
+        state: ["enabled", "disabled", "name"],
+        methods: ["set", "switchTool"],
+        events: [],
+        ticks: [
+            SubagentContractTick {
+                name: "edit",
+                for_who: "all",
+                gives: ["read", "set", "switchTool"],
+                people_rung: "editor",
+                agents_rung: "admin",
+            },
+            SubagentContractTick {
+                name: "read",
+                for_who: "all",
+                gives: ["disabled", "enabled"],
+                people_rung: "viewer",
+                agents_rung: "viewer",
+            },
+            SubagentContractTick {
+                name: "use",
+                for_who: "agents",
+                gives: ["read"],
+                people_rung: "viewer",
+                agents_rung: "viewer",
+            },
+        ],
+        make_people: "editor",
+        make_agents: "admin",
+        make_for: "all",
+        overrides: true,
+        seed_name: "Subagent tools",
+    }
+}
+
+priv fn sa_sql_err(e: marrow.cyto_sqlite.SqlError) -> SubagentsError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn sa_esc(s: str) -> str {
+    s.replace("'", "''")
+}
+
+/// Ensures all subagents SQLite tables exist.
+pub fn subagents_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS pi_subagent_switches (
+            thing_id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL,
+            disabled_csv TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS pi_subagent_locks (
+            thing_id TEXT PRIMARY KEY,
+            locked_enabled INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pi_subagent_rows (
+            session TEXT NOT NULL,
+            conversation TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            parent_conv TEXT,
+            provider TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0,
+            is_main INTEGER NOT NULL DEFAULT 0,
+            allowlist_json TEXT,
+            forked_at INTEGER,
+            status TEXT NOT NULL DEFAULT 'idle',
+            last_text TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS pi_subagent_rows_by_session ON pi_subagent_rows (session, archived, name);
+        CREATE TABLE IF NOT EXISTS pi_subagent_delivered (
+            subagent_conv TEXT NOT NULL,
+            sender_key TEXT NOT NULL,
+            answer_entry INTEGER NOT NULL DEFAULT 0,
+            stops_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (subagent_conv, sender_key)
+        );
+        CREATE TABLE IF NOT EXISTS pi_subagent_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            to_conv TEXT NOT NULL,
+            from_conv TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            text TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+    "
+    match try db.exec(ddl) {
+        .Ok(_) => ()
+        .Err(e) => fail sa_sql_err(e)
+    }
+}
+
+priv fn sa_dedup_disabled(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let item = raw[i].trim()
+        if item.is_empty() { continue }
+        let seen = false
+        for j in 0..out.len() {
+            if out[j] == item {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn sa_parse_csv(csv: str) -> Vec<str> {
+    if csv.trim().is_empty() { return [] }
+    let parts = csv.split(",")
+    let raw: Vec<str> = []
+    for i in 0..parts.len() {
+        raw.push(parts[i].clone())
+    }
+    sa_dedup_disabled(raw.view_of())
+}
+
+priv fn sa_is_locked(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let tid = sa_esc(thing_id)
+    let stmt = match try db.prepare("SELECT locked_enabled FROM pi_subagent_locks WHERE thing_id = '$tid';") {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => .Some(stmt.col_i64(0) != 0)
+        .Ok(.Done) => .None
+        .Err(e) => fail sa_sql_err(e)
+    }
+}
+
+/// Reads the raw stored switch row (`None` if never written, matching Pi's seeded row).
+pub fn subagents_stored_switches(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<SubagentSwitchRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let tid = sa_esc(thing_id)
+    let stmt = match try db.prepare("SELECT enabled, disabled_csv FROM pi_subagent_switches WHERE thing_id = '$tid';") {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let enabled = stmt.col_i64(0) != 0
+            let csv = match try stmt.col_text(1) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+            .Some(SubagentSwitchRow { enabled, disabled: sa_parse_csv(csv) })
+        }
+        .Ok(.Done) => .None
+        .Err(e) => fail sa_sql_err(e)
+    }
+}
+
+/// Reads effective switch state (defaults to `enabled: true, disabled: []` if never written).
+pub fn subagents_effective_switches(db: marrow.cyto_sqlite.Db, thing_id: str) -> SubagentSwitchRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    match subagents_stored_switches(db, thing_id)? {
+        .Some(r) => r
+        .None => SubagentSwitchRow { enabled: true, disabled: [] }
+    }
+}
+
+/// Stores a newly created thing's switches only when non-default (`enabled: false` or non-empty `disabled`).
+pub fn subagents_record_make(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    enabled_opt: Option<bool>,
+    disabled_opt: Option<Vec<str>>,
+    parent_effective: SubagentSwitchRow
+) -> SubagentSwitchRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let enabled = enabled_opt ?? parent_effective.enabled
+    let disabled = match disabled_opt {
+        .Some(d) => sa_dedup_disabled(d.view_of())
+        .None => parent_effective.disabled.clone()
+    }
+    if enabled && disabled.is_empty() && enabled_opt.is_none() && disabled_opt.is_none() {
+        return SubagentSwitchRow { enabled: true, disabled: [] }
+    }
+    if enabled_opt.is_some() || disabled_opt.is_some() || !parent_effective.enabled || !parent_effective.disabled.is_empty() {
+        let tid = sa_esc(thing_id)
+        let en_i: i64 = if enabled { 1 } else { 0 }
+        let csv = sa_esc(std.text.join(disabled.clone(), ","))
+        let sql = "INSERT INTO pi_subagent_switches (thing_id, enabled, disabled_csv) VALUES ('$tid', $en_i, '$csv') ON CONFLICT(thing_id) DO UPDATE SET enabled = $en_i, disabled_csv = '$csv';"
+        match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    }
+    SubagentSwitchRow { enabled, disabled }
+}
+
+/// Sets `enabled` atomically in SQLite `BEGIN IMMEDIATE` (refuses when locked to another value).
+pub fn subagents_set_enabled(db: marrow.cyto_sqlite.Db, thing_id: str, enabled: bool) -> SubagentSwitchRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    match sa_is_locked(db, thing_id)? {
+        .Some(locked) if locked != enabled => {
+            fail .Forbidden { message: "subagents: locked by pi.json policy" }
+        }
+        _ => ()
+    }
+    match try db.exec("BEGIN IMMEDIATE;") { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    let cur = match try subagents_effective_switches(db, thing_id) {
+        .Ok(c) => c
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail e }
+    }
+    let tid = sa_esc(thing_id)
+    let en_i: i64 = if enabled { 1 } else { 0 }
+    let csv = sa_esc(std.text.join(cur.disabled.clone(), ","))
+    let sql = "INSERT INTO pi_subagent_switches (thing_id, enabled, disabled_csv) VALUES ('$tid', $en_i, '$csv') ON CONFLICT(thing_id) DO UPDATE SET enabled = $en_i;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail sa_sql_err(e) }
+    }
+    match try db.exec("COMMIT;") {
+        .Ok(_) => ()
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail sa_sql_err(e) }
+    }
+    SubagentSwitchRow { enabled, disabled: cur.disabled }
+}
+
+/// Flips a single tool switch (e.g. `manage`) atomically in SQLite `BEGIN IMMEDIATE`.
+pub fn subagents_switch_tool(db: marrow.cyto_sqlite.Db, thing_id: str, tool: str, on: bool) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    if tool != "manage" {
+        fail .Invalid { message: "subagents: unknown tool switch '$tool'" }
+    }
+    match try db.exec("BEGIN IMMEDIATE;") { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    let cur = match try subagents_effective_switches(db, thing_id) {
+        .Ok(c) => c
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail e }
+    }
+    let next: Vec<str> = []
+    for i in 0..cur.disabled.len() {
+        if cur.disabled[i] != tool {
+            next.push(cur.disabled[i].clone())
+        }
+    }
+    if !on {
+        next.push(tool.clone())
+    }
+    let tid = sa_esc(thing_id)
+    let en_i: i64 = if cur.enabled { 1 } else { 0 }
+    let csv = sa_esc(std.text.join(next.clone(), ","))
+    let sql = "INSERT INTO pi_subagent_switches (thing_id, enabled, disabled_csv) VALUES ('$tid', $en_i, '$csv') ON CONFLICT(thing_id) DO UPDATE SET disabled_csv = '$csv';"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail sa_sql_err(e) }
+    }
+    match try db.exec("COMMIT;") {
+        .Ok(_) => ()
+        .Err(e) => { let _ = try db.exec("ROLLBACK;"); fail sa_sql_err(e) }
+    }
+    next
+}
+
+/// Clears a deleted thing's switch row (idempotent).
+pub fn subagents_clear_thing(db: marrow.cyto_sqlite.Db, thing_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let tid = sa_esc(thing_id)
+    match try db.exec("DELETE FROM pi_subagent_switches WHERE thing_id = '$tid'; DELETE FROM pi_subagent_locks WHERE thing_id = '$tid';") {
+        .Ok(_) => ()
+        .Err(e) => fail sa_sql_err(e)
+    }
+}
+
+/// Applies a policy lock from `pi.json` (pushes the locked value and forbids edits to other values).
+pub fn subagents_apply_lock(db: marrow.cyto_sqlite.Db, thing_id: str, enabled: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let tid = sa_esc(thing_id)
+    let en_i: i64 = if enabled { 1 } else { 0 }
+    let sql = "INSERT INTO pi_subagent_locks (thing_id, locked_enabled) VALUES ('$tid', $en_i) ON CONFLICT(thing_id) DO UPDATE SET locked_enabled = $en_i;"
+    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    let _ = subagents_set_enabled(db, thing_id, enabled)?
+}
+
+/// Returns whether a principal can Edit `thing_id` (withheld from owner when locked by `pi.json`).
+pub fn subagents_can_edit(db: marrow.cyto_sqlite.Db, thing_id: str, role: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    if sa_is_locked(db, thing_id)?.is_some() {
+        return false
+    }
+    role == "editor" || role == "admin"
+}
+
+/// Returns managing tool names offered for `state`.
+pub fn subagents_managing_tools(state: SubagentSwitchRow) -> Vec<str> {
+    for i in 0..state.disabled.len() {
+        if state.disabled[i] == "manage" {
+            return []
+        }
+    }
+    ["pi__subagents__tools__config", "pi__subagents__tools__make", "pi__subagents__tools__switch"]
+}
+
+/// Spawns a subagent row in SQLite, validating name reservation, uniqueness among non-archived,
+/// subagent-cannot-spawn rule, and offered model list.
+pub fn subagents_spawn_row(
+    db: marrow.cyto_sqlite.Db,
+    session: str,
+    conversation: str,
+    name: str,
+    caller_is_subagent: bool,
+    parent_conv: Option<str>,
+    requested_model: Option<SubagentModelSpec>,
+    main_model: SubagentModelSpec,
+    offered_models: [SubagentModelSpec],
+    allowlist_json: Option<str>,
+    forked_at: Option<u64>
+) -> SubagentDbRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    if !subagent_can_spawn(caller_is_subagent) {
+        fail .Forbidden { message: "subagents start no subagents" }
+    }
+    if !is_valid_subagent_name(name) {
+        fail .Invalid { message: "the name 'main' is reserved for the main agent" }
+    }
+    let chosen = requested_model ?? main_model.clone()
+    let offered = false
+    for i in 0..offered_models.len() {
+        if offered_models[i].provider == chosen.provider && offered_models[i].model == chosen.model {
+            offered = true
+            break
+        }
+    }
+    if !offered {
+        fail .Refused { message: "model ${chosen.model} of ${chosen.provider} is not offered to session $session" }
+    }
+    let ses = sa_esc(session)
+    let nm = sa_esc(name.trim())
+    let chk = match try db.prepare("SELECT 1 FROM pi_subagent_rows WHERE session = '$ses' AND archived = 0 AND name = '$nm';") {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    let dup = false
+    match try chk.step() {
+        .Ok(.Row) => dup = true
+        .Ok(.Done) => ()
+        .Err(e) => { chk.finalize(); fail sa_sql_err(e) }
+    }
+    chk.finalize()
+    if dup {
+        fail .Invalid { message: "subagent '$name' already exists" }
+    }
+    let conv_e = sa_esc(conversation)
+    let par_sql = match parent_conv { .Some(p) => "'${sa_esc(p)}'", .None => "NULL" }
+    let prov_e = sa_esc(chosen.provider)
+    let mod_e = sa_esc(chosen.model)
+    let al_sql = match allowlist_json { .Some(a) => "'${sa_esc(a)}'", .None => "NULL" }
+    let fk_sql = match forked_at { .Some(f) => "${f.to_i64()}", .None => "NULL" }
+    let ins = "INSERT INTO pi_subagent_rows (session, conversation, name, parent_conv, provider, model_id, archived, is_main, allowlist_json, forked_at, status, last_text) VALUES ('$ses', '$conv_e', '$nm', $par_sql, '$prov_e', '$mod_e', 0, 0, $al_sql, $fk_sql, 'idle', '');"
+    match try db.exec(ins) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    SubagentDbRow {
+        session: session.clone(),
+        conversation: conversation.clone(),
+        name: name.trim().clone(),
+        parent_conv: parent_conv.clone(),
+        provider: chosen.provider.clone(),
+        model_id: chosen.model.clone(),
+        archived: false,
+        is_main: false,
+        allowlist_json: allowlist_json.clone(),
+        forked_at,
+        status: "idle",
+        last_text: "",
+    }
+}
+
+/// Lists all subagent rows for `session`.
+pub fn subagents_list_rows(db: marrow.cyto_sqlite.Db, session: str) -> Vec<SubagentDbRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let ses = sa_esc(session)
+    let sql = "SELECT session, conversation, name, COALESCE(parent_conv, ''), CASE WHEN parent_conv IS NULL THEN 1 ELSE 0 END, provider, model_id, archived, is_main, COALESCE(allowlist_json, ''), CASE WHEN allowlist_json IS NULL THEN 1 ELSE 0 END, COALESCE(forked_at, 0), CASE WHEN forked_at IS NULL THEN 1 ELSE 0 END, status, last_text FROM pi_subagent_rows WHERE session = '$ses' ORDER BY name ASC;"
+    let stmt = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    defer stmt.finalize()
+    let out: Vec<SubagentDbRow> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let s = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let c = match try stmt.col_text(1) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let n = match try stmt.col_text(2) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let p_txt = match try stmt.col_text(3) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let p_null = stmt.col_i64(4) != 0
+                let prov = match try stmt.col_text(5) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let mid = match try stmt.col_text(6) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let arch = stmt.col_i64(7) != 0
+                let main_f = stmt.col_i64(8) != 0
+                let al_txt = match try stmt.col_text(9) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let al_null = stmt.col_i64(10) != 0
+                let fk_val = stmt.col_i64(11)
+                let fk_null = stmt.col_i64(12) != 0
+                let st = match try stmt.col_text(13) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let lt = match try stmt.col_text(14) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                out.push(SubagentDbRow {
+                    session: s,
+                    conversation: c,
+                    name: n,
+                    parent_conv: if p_null { .None } else { .Some(p_txt) },
+                    provider: prov,
+                    model_id: mid,
+                    archived: arch,
+                    is_main: main_f,
+                    allowlist_json: if al_null { .None } else { .Some(al_txt) },
+                    forked_at: if fk_null { .None } else { .Some(fk_val.to_u64()) },
+                    status: st,
+                    last_text: lt,
+                })
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail sa_sql_err(e)
+        }
+    }
+    out
+}
+
+/// Archives or restores a subagent row in SQLite (allowing reuse of its name when archived).
+pub fn subagents_set_archived(db: marrow.cyto_sqlite.Db, conversation: str, archived: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let arch_i: i64 = if archived { 1 } else { 0 }
+    let sql = "UPDATE pi_subagent_rows SET archived = $arch_i WHERE conversation = '${sa_esc(conversation)}';"
+    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+}
+
+/// Updates a subagent's live status and last text (`working` returns working, never partial text).
+pub fn subagents_set_status(db: marrow.cyto_sqlite.Db, conversation: str, status: str, last_text: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let sql = "UPDATE pi_subagent_rows SET status = '${sa_esc(status)}', last_text = '${sa_esc(last_text)}' WHERE conversation = '${sa_esc(conversation)}';"
+    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+}
+
+/// Updates a subagent's configured model (`None` clears to caller's current model).
+pub fn subagents_configure_model(
+    db: marrow.cyto_sqlite.Db,
+    conversation: str,
+    model_opt: Option<SubagentModelSpec>,
+    caller_model: SubagentModelSpec
+) -> SubagentModelSpec
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let chosen = model_opt ?? caller_model.clone()
+    let sql = "UPDATE pi_subagent_rows SET provider = '${sa_esc(chosen.provider)}', model_id = '${sa_esc(chosen.model)}' WHERE conversation = '${sa_esc(conversation)}';"
+    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    chosen.clone()
+}
+
+/// Reads answer for a subagent: returns `"working"` while a tool step is running (never partial text).
+pub fn subagents_read_answer(db: marrow.cyto_sqlite.Db, conversation: str) -> (str, Option<str>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let sql = "SELECT status, last_text FROM pi_subagent_rows WHERE conversation = '${sa_esc(conversation)}';"
+    let stmt = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let status = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+            let last_text = match try stmt.col_text(1) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+            if status == "working" || status == "busy" {
+                return ("working", .None)
+            }
+            (status, if last_text.is_empty() { .None } else { .Some(last_text) })
+        }
+        .Ok(.Done) => ("missing", .None)
+        .Err(e) => fail sa_sql_err(e)
+    }
+}
+
+/// Records a message between agents (rejects `once` on send and self-wait).
+pub fn subagents_send_message(
+    db: marrow.cyto_sqlite.Db,
+    to_conv: str,
+    from_conv: str,
+    author_name: str,
+    text: str,
+    kind: str,
+    once: bool,
+    wait: bool,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    if once {
+        fail .Invalid { message: "once is for spawn" }
+    }
+    if wait && !subagent_can_wait_for(from_conv, to_conv) {
+        fail .Invalid { message: "a subagent cannot wait for itself" }
+    }
+    let sql = "INSERT INTO pi_subagent_messages (to_conv, from_conv, author_name, text, kind, created_at) VALUES ('${sa_esc(to_conv)}', '${sa_esc(from_conv)}', '${sa_esc(author_name)}', '${sa_esc(text)}', '${sa_esc(kind)}', $now_ms);"
+    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+}
+
+/// Counts messages delivered to `to_conv`.
+pub fn subagents_messages_for(db: marrow.cyto_sqlite.Db, to_conv: str) -> Vec<(str, str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let sql = "SELECT from_conv, author_name, text FROM pi_subagent_messages WHERE to_conv = '${sa_esc(to_conv)}' ORDER BY id ASC;"
+    let stmt = match try db.prepare(sql) { .Ok(s) => s, .Err(e) => fail sa_sql_err(e) }
+    defer stmt.finalize()
+    let out: Vec<(str, str, str)> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let f = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let a = match try stmt.col_text(1) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                let txt = match try stmt.col_text(2) { .Ok(t) => t, .Err(e) => fail sa_sql_err(e) }
+                out.push((f, a, txt))
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail sa_sql_err(e)
+        }
+    }
+    out
+}
+
+priv fn sa_json_opt_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn sa_json_opt_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+/// Dispatches `subagents.*` methods against the real SQLite WAL store.
+pub fn subagents_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    subagents_init_db(db)?
+    let thing_id = sa_json_opt_str(args_json, "thing") ?? "pi.subagents.default"
+    if method == "subagents.config" {
+        let cfg = subagents_effective_switches(db, thing_id)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("enabled", cfg.enabled)
+            w.field_array("disabled") { mut w =>
+                for i in 0..cfg.disabled.len() { w.str(cfg.disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.switch" {
+        let tool_opt = sa_json_opt_str(args_json, "tool")
+        let on = sa_json_opt_bool(args_json, "on") ?? true
+        match tool_opt {
+            .Some(tool) => {
+                let _ = subagents_switch_tool(db, thing_id, tool, on)?
+            }
+            .None => {
+                let _ = subagents_set_enabled(db, thing_id, on)?
+            }
+        }
+        let cfg = subagents_effective_switches(db, thing_id)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("enabled", cfg.enabled)
+            w.field_array("disabled") { mut w =>
+                for i in 0..cfg.disabled.len() { w.str(cfg.disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.list" {
+        let session = sa_json_opt_str(args_json, "session") ?? ""
+        let rows = subagents_list_rows(db, session)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("rows") { mut w =>
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    w.object { mut w =>
+                        w.field_str("conversation", r.conversation)
+                        w.field_str("name", r.name)
+                        w.field_str("provider", r.provider)
+                        w.field_str("model", r.model_id)
+                        w.field_bool("archived", r.archived)
+                        w.field_str("status", r.status)
+                        match r.allowlist_json {
+                            .Some(a) => w.field_str("tools", a)
+                            .None => w.field_null("tools")
+                        }
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.answer" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        let (status, ans) = subagents_read_answer(db, conv)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("status", status)
+            match ans {
+                .Some(a) => w.field_str("text", a)
+                .None => w.field_null("text")
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.send" {
+        let to_c = sa_json_opt_str(args_json, "to") ?? fail .Invalid { message: "to required" }
+        let from_c = sa_json_opt_str(args_json, "from") ?? "main"
+        let author = sa_json_opt_str(args_json, "author") ?? from_c
+        let text = sa_json_opt_str(args_json, "text") ?? ""
+        let once = sa_json_opt_bool(args_json, "once") ?? false
+        let wait = sa_json_opt_bool(args_json, "wait") ?? false
+        subagents_send_message(db, to_c, from_c, author, text, "message", once, wait, now_ms)?
+        return "{\"ok\":true}"
+    }
+    fail .Invalid { message: "unknown subagents method: $method" }
+}

@@ -1,0 +1,738 @@
+/// Native Blood SQLite WAL implementation of `apps/roam/plugins/context/`
+/// (`contract.ts`, `switches`, `history-tools.ts`, `handoff`).
+/// Manages `pi_context_switches` (atomic `BEGIN IMMEDIATE` switch flips, `search_limit`),
+/// `pi_context_entries` (append, compaction marker, handoff reset marker),
+/// and `context_history_search` / `context_history_read` backed by `SearchDb` FTS5.
+namespace marrow.ribod
+
+pub const CONTEXT_SEARCH_TOOL: str = "pi__context__tools__search"
+pub const CONTEXT_READ_TOOL: str = "pi__context__tools__read"
+pub const CONTEXT_HANDOFF_TOOL: str = "handoff"
+pub const CONTEXT_DEFAULT_SEARCH_LIMIT: u64 = 10u64
+pub const CONTEXT_HANDOFF_MAX_CHARS: u64 = 100_000u64
+pub const CONTEXT_RANGE_MAX_BYTES: u64 = 32_768u64
+
+@derive(Eq, Show)
+pub enum ContextError {
+    Forbidden { message: str }
+    Invalid { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub struct ContextSwitchState {
+    pub disabled: Vec<str>
+    pub search_limit: u64
+}
+
+@derive(Eq, Show)
+pub struct ContextEntry {
+    pub conversation: u64
+    pub entry_id: u64
+    pub kind: str
+    pub role: str
+    pub author: str
+    pub text: str
+    pub timestamp_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct ContextSearchResult {
+    pub before: u64
+    pub incomplete: bool
+    pub more: bool
+    pub hits: Vec<SearchHit>
+    pub notes: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ContextReadResult {
+    pub boundary: u64
+    pub entries: Vec<ContextEntry>
+    pub truncated: bool
+    pub next_cursor: Option<str>
+    pub notes: Vec<str>
+}
+
+priv fn ctx_sql_err(e: marrow.cyto_sqlite.SqlError) -> ContextError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn ctx_esc(s: str) -> str {
+    s.replace("'", "''")
+}
+
+/// Ensures context tables exist in SQLite WAL.
+pub fn context_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS pi_context_switches (
+            thing_id TEXT PRIMARY KEY,
+            disabled_csv TEXT NOT NULL DEFAULT '',
+            search_limit INTEGER NOT NULL DEFAULT 10
+        );
+        CREATE TABLE IF NOT EXISTS pi_context_entries (
+            conversation INTEGER NOT NULL,
+            entry_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            role TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            timestamp_ms INTEGER NOT NULL,
+            PRIMARY KEY (conversation, entry_id)
+        );
+        CREATE TABLE IF NOT EXISTS pi_context_markers (
+            conversation INTEGER NOT NULL,
+            marker_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            head_entry INTEGER NOT NULL,
+            text TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (conversation, marker_id)
+        );
+    "
+    match try db.exec(ddl) {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+}
+
+priv fn ctx_canonical_disabled(raw: [str]) -> Vec<str> {
+    let order = ["search", "handoff", "manage"]
+    let out: Vec<str> = []
+    for i in 0..order.len() {
+        let name = order[i]
+        let found = false
+        for j in 0..raw.len() {
+            if raw[j] == name {
+                found = true
+                break
+            }
+        }
+        if found {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn ctx_parse_csv(csv: str) -> Vec<str> {
+    if csv.trim().is_empty() {
+        return []
+    }
+    let parts = csv.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    ctx_canonical_disabled(out.view_of())
+}
+
+priv fn ctx_join_csv(items: Vec<str>) -> str {
+    std.text.join(items, ",")
+}
+
+priv fn ctx_contains(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads switch state for a context-tools thing id (defaults to all enabled, limit 10).
+pub fn context_read_config(db: marrow.cyto_sqlite.Db, thing_id: str) -> ContextSwitchState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let tid = ctx_esc(thing_id)
+    let stmt = match try db.prepare("SELECT disabled_csv, search_limit FROM pi_context_switches WHERE thing_id = '$tid';") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let csv = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail ctx_sql_err(e) }
+            let lim = stmt.col_i64(1)
+            let limit = if lim > 0 { lim.to_u64() } else { CONTEXT_DEFAULT_SEARCH_LIMIT }
+            ContextSwitchState { disabled: ctx_parse_csv(csv), search_limit: limit }
+        }
+        .Ok(.Done) => ContextSwitchState { disabled: [], search_limit: CONTEXT_DEFAULT_SEARCH_LIMIT }
+        .Err(e) => fail ctx_sql_err(e)
+    }
+}
+
+/// Creates/seeds a context-tools thing with explicit initial switches and search limit.
+pub fn context_make_thing(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    disabled_in: [str],
+    search_limit: u64
+) -> ContextSwitchState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let disabled = ctx_canonical_disabled(disabled_in)
+    let csv = ctx_esc(ctx_join_csv(disabled.clone()))
+    let lim = if search_limit > 0u64 { search_limit } else { CONTEXT_DEFAULT_SEARCH_LIMIT }
+    let tid = ctx_esc(thing_id)
+    let sql = "INSERT INTO pi_context_switches (thing_id, disabled_csv, search_limit) VALUES ('$tid', '$csv', ${lim.to_i64()}) ON CONFLICT(thing_id) DO UPDATE SET disabled_csv = '$csv', search_limit = ${lim.to_i64()};"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    ContextSwitchState { disabled, search_limit: lim }
+}
+
+/// Atomically flips one switch (`search`, `handoff`, or `manage`) in SQLite `BEGIN IMMEDIATE`
+/// so concurrent flips both hold.
+pub fn context_switch_tool(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    tool: str,
+    on: bool
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    if tool != "search" && tool != "handoff" && tool != "manage" {
+        fail .Invalid { message: "context: unknown switch '$tool'" }
+    }
+    match try db.exec("BEGIN IMMEDIATE;") {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    let cur = match try context_read_config(db, thing_id) {
+        .Ok(c) => c
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail e
+        }
+    }
+    let next_raw: Vec<str> = []
+    for i in 0..cur.disabled.len() {
+        if cur.disabled[i] != tool {
+            next_raw.push(cur.disabled[i].clone())
+        }
+    }
+    if !on {
+        next_raw.push(tool.clone())
+    }
+    let next = ctx_canonical_disabled(next_raw.view_of())
+    let csv = ctx_esc(ctx_join_csv(next.clone()))
+    let tid = ctx_esc(thing_id)
+    let sql = "INSERT INTO pi_context_switches (thing_id, disabled_csv, search_limit) VALUES ('$tid', '$csv', ${cur.search_limit.to_i64()}) ON CONFLICT(thing_id) DO UPDATE SET disabled_csv = '$csv';"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail ctx_sql_err(e)
+        }
+    }
+    match try db.exec("COMMIT;") {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail ctx_sql_err(e)
+        }
+    }
+    next
+}
+
+/// Updates `search_limit` on a context-tools thing.
+pub fn context_configure_limit(db: marrow.cyto_sqlite.Db, thing_id: str, search_limit: u64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    if search_limit == 0u64 {
+        fail .Invalid { message: "context: searchLimit must be >= 1" }
+    }
+    let cur = context_read_config(db, thing_id)?
+    let csv = ctx_esc(ctx_join_csv(cur.disabled))
+    let tid = ctx_esc(thing_id)
+    let sql = "INSERT INTO pi_context_switches (thing_id, disabled_csv, search_limit) VALUES ('$tid', '$csv', ${search_limit.to_i64()}) ON CONFLICT(thing_id) DO UPDATE SET search_limit = ${search_limit.to_i64()};"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    search_limit
+}
+
+/// Returns sorted list of offered context tools (`handoff`, `pi__context__tools__read`, `pi__context__tools__search`).
+pub fn context_offered_tools(state: ContextSwitchState) -> Vec<str> {
+    let out: Vec<str> = []
+    if !ctx_contains(state.disabled.view_of(), "handoff") {
+        out.push(CONTEXT_HANDOFF_TOOL.clone())
+    }
+    out.push(CONTEXT_READ_TOOL.clone())
+    if !ctx_contains(state.disabled.view_of(), "search") {
+        out.push(CONTEXT_SEARCH_TOOL.clone())
+    }
+    out
+}
+
+/// Returns sorted list of the kind's own management tools (empty while `manage` is off).
+pub fn context_managing_tools(state: ContextSwitchState) -> Vec<str> {
+    if ctx_contains(state.disabled.view_of(), "manage") {
+        return []
+    }
+    [
+        "pi__context__tools__config",
+        "pi__context__tools__configure",
+        "pi__context__tools__make",
+        "pi__context__tools__switch",
+    ]
+}
+
+/// Validates handoff note bounds (non-blank string, <= 100,000 characters; never echoes oversized note).
+pub fn context_validate_handoff(text_opt: Option<str>) -> str fails { ContextError } {
+    let text = text_opt ?? fail .Invalid { message: "handoff requires a non-blank string of at most 100,000 characters" }
+    if text.trim().is_empty() {
+        fail .Invalid { message: "handoff requires a non-blank string of at most 100,000 characters" }
+    }
+    if text.len() > CONTEXT_HANDOFF_MAX_CHARS {
+        fail .Invalid { message: "handoff requires a non-blank string of at most 100,000 characters" }
+    }
+    text.clone()
+}
+
+/// Appends a transcript entry to `pi_context_entries` and returns its entry id.
+pub fn context_append_entry(
+    db: marrow.cyto_sqlite.Db,
+    conversation: u64,
+    kind: str,
+    role: str,
+    author: str,
+    text: str,
+    timestamp_ms: i64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let conv_i = conversation.to_i64()
+    let max_id: i64 = 0
+    let stmt = match try db.prepare("SELECT COALESCE(MAX(entry_id), 0) FROM pi_context_entries WHERE conversation = $conv_i;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    match try stmt.step() {
+        .Ok(.Row) => max_id = stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            stmt.finalize()
+            fail ctx_sql_err(e)
+        }
+    }
+    stmt.finalize()
+    let m_stmt = match try db.prepare("SELECT COALESCE(MAX(marker_id), 0) FROM pi_context_markers WHERE conversation = $conv_i;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    let max_m: i64 = 0
+    match try m_stmt.step() {
+        .Ok(.Row) => max_m = m_stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            m_stmt.finalize()
+            fail ctx_sql_err(e)
+        }
+    }
+    m_stmt.finalize()
+    let next_id = (if max_id > max_m { max_id } else { max_m }) + 1
+    let sql = "INSERT INTO pi_context_entries (conversation, entry_id, kind, role, author, text, timestamp_ms) VALUES ($conv_i, $next_id, '${ctx_esc(kind)}', '${ctx_esc(role)}', '${ctx_esc(author)}', '${ctx_esc(text)}', $timestamp_ms);"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    next_id.to_u64()
+}
+
+/// Records a compaction or reset marker and returns its marker id.
+pub fn context_record_marker(
+    db: marrow.cyto_sqlite.Db,
+    conversation: u64,
+    kind: str,
+    head_entry: u64,
+    text: str
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let conv_i = conversation.to_i64()
+    let stmt = match try db.prepare("SELECT COALESCE(MAX(entry_id), 0) FROM pi_context_entries WHERE conversation = $conv_i;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    let max_e: i64 = 0
+    match try stmt.step() {
+        .Ok(.Row) => max_e = stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            stmt.finalize()
+            fail ctx_sql_err(e)
+        }
+    }
+    stmt.finalize()
+    let m_stmt = match try db.prepare("SELECT COALESCE(MAX(marker_id), 0) FROM pi_context_markers WHERE conversation = $conv_i;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    let max_m: i64 = 0
+    match try m_stmt.step() {
+        .Ok(.Row) => max_m = m_stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            m_stmt.finalize()
+            fail ctx_sql_err(e)
+        }
+    }
+    m_stmt.finalize()
+    let next_id = (if max_e > max_m { max_e } else { max_m }) + 1
+    let resolved_head = if head_entry > 0u64 { head_entry.to_i64() } else { next_id }
+    let sql = "INSERT INTO pi_context_markers (conversation, marker_id, kind, head_entry, text) VALUES ($conv_i, $next_id, '${ctx_esc(kind)}', $resolved_head, '${ctx_esc(text)}');"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    next_id.to_u64()
+}
+
+/// Returns the latest compaction/handoff boundary entry id for `conversation` (0 if none).
+pub fn context_latest_boundary(db: marrow.cyto_sqlite.Db, conversation: u64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let conv_i = conversation.to_i64()
+    let stmt = match try db.prepare("SELECT head_entry FROM pi_context_markers WHERE conversation = $conv_i ORDER BY marker_id DESC LIMIT 1;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => stmt.col_i64(0).to_u64()
+        .Ok(.Done) => 0u64
+        .Err(e) => fail ctx_sql_err(e)
+    }
+}
+
+/// Searches conversation history strictly before `before_opt` (or the latest boundary)
+/// against a real FTS5 `SearchDb`. Reports `incomplete: true` when indexing hasn't caught up.
+pub fn context_history_search(
+    db: marrow.cyto_sqlite.Db,
+    sdb: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    session: str,
+    conversation: u64,
+    query: str,
+    before_opt: Option<u64>,
+    limit_opt: Option<u64>
+) -> ContextSearchResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let cfg = context_read_config(db, thing_id)?
+    if ctx_contains(cfg.disabled.view_of(), "search") {
+        fail .Forbidden { message: "context search is switched off" }
+    }
+    let boundary = before_opt ?? context_latest_boundary(db, conversation)?
+    let limit = limit_opt ?? cfg.search_limit
+    let notes: Vec<str> = []
+    let (hits, more, indexed_through) = match try search_db_history_search(sdb, session, conversation, query, boundary, limit) {
+        .Ok(res) => res
+        .Err(e) => fail .Db { message: "search failed: $e" }
+    }
+    let incomplete = boundary > 0u64 && indexed_through + 1u64 < boundary
+    if incomplete {
+        notes.push("Search index is incomplete or unavailable: use mode 'items for a known entry ID'.")
+        notes.push("To scan recent unindexed history, try one bounded read.")
+        notes.push("For tail reads, omit count for 10 entries, or set count to at most 20.")
+    }
+    ContextSearchResult { before: boundary, incomplete, more, hits, notes }
+}
+
+/// Reports an incomplete search result when no search index is available (callers can still
+/// read original transcript entries via `context_history_read_items` / `context_history_read_tail`).
+pub fn context_history_search_unavailable(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    conversation: u64,
+    before_opt: Option<u64>
+) -> ContextSearchResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let cfg = context_read_config(db, thing_id)?
+    if ctx_contains(cfg.disabled.view_of(), "search") {
+        fail .Forbidden { message: "context search is switched off" }
+    }
+    let boundary = before_opt ?? context_latest_boundary(db, conversation)?
+    let notes: Vec<str> = [
+        "Search index is incomplete or unavailable: use mode 'items for a known entry ID'.",
+        "To scan recent unindexed history, try one bounded read.",
+        "For tail reads, omit count for 10 entries, or set count to at most 20.",
+    ]
+    ContextSearchResult { before: boundary, incomplete: true, more: false, hits: [], notes }
+}
+
+/// Reads original transcript entries directly from `pi_context_entries` (works even while indexing is unavailable).
+pub fn context_history_read_items(
+    db: marrow.cyto_sqlite.Db,
+    conversation: u64,
+    entry_ids: [u64]
+) -> ContextReadResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let boundary = context_latest_boundary(db, conversation)?
+    let out: Vec<ContextEntry> = []
+    let conv_i = conversation.to_i64()
+    for i in 0..entry_ids.len() {
+        let eid = entry_ids[i].to_i64()
+        let stmt = match try db.prepare("SELECT conversation, entry_id, kind, role, author, text, timestamp_ms FROM pi_context_entries WHERE conversation = $conv_i AND entry_id = $eid;") {
+            .Ok(s) => s
+            .Err(e) => fail ctx_sql_err(e)
+        }
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let c = stmt.col_i64(0).to_u64()
+                let e = stmt.col_i64(1).to_u64()
+                let k = match try stmt.col_text(2) { .Ok(t) => t, .Err(err) => { stmt.finalize(); fail ctx_sql_err(err) } }
+                let r = match try stmt.col_text(3) { .Ok(t) => t, .Err(err) => { stmt.finalize(); fail ctx_sql_err(err) } }
+                let a = match try stmt.col_text(4) { .Ok(t) => t, .Err(err) => { stmt.finalize(); fail ctx_sql_err(err) } }
+                let txt = match try stmt.col_text(5) { .Ok(t) => t, .Err(err) => { stmt.finalize(); fail ctx_sql_err(err) } }
+                let ts = stmt.col_i64(6)
+                out.push(ContextEntry { conversation: c, entry_id: e, kind: k, role: r, author: a, text: txt, timestamp_ms: ts })
+            }
+            .Ok(.Done) => ()
+            .Err(err) => {
+                stmt.finalize()
+                fail ctx_sql_err(err)
+            }
+        }
+        stmt.finalize()
+    }
+    ContextReadResult { boundary, entries: out, truncated: false, next_cursor: .None, notes: [] }
+}
+
+/// Reads the tail strictly before the latest boundary.
+pub fn context_history_read_tail(
+    db: marrow.cyto_sqlite.Db,
+    conversation: u64,
+    count_opt: Option<u64>
+) -> ContextReadResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let boundary = context_latest_boundary(db, conversation)?
+    if boundary == 0u64 {
+        return ContextReadResult {
+            boundary: 0u64,
+            entries: [],
+            truncated: false,
+            next_cursor: .None,
+            notes: ["No compaction or handoff yet: the whole conversation is in your context."],
+        }
+    }
+    let count = count_opt ?? 10u64
+    let bounded = if count > 20u64 { 20u64 } else { count }
+    let conv_i = conversation.to_i64()
+    let bef_i = boundary.to_i64()
+    let stmt = match try db.prepare("SELECT conversation, entry_id, kind, role, author, text, timestamp_ms FROM pi_context_entries WHERE conversation = $conv_i AND entry_id < $bef_i ORDER BY entry_id DESC LIMIT ${bounded.to_i64()};") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    defer stmt.finalize()
+    let rev: Vec<ContextEntry> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let c = stmt.col_i64(0).to_u64()
+                let e = stmt.col_i64(1).to_u64()
+                let k = match try stmt.col_text(2) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let r = match try stmt.col_text(3) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let a = match try stmt.col_text(4) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let txt = match try stmt.col_text(5) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let ts = stmt.col_i64(6)
+                rev.push(ContextEntry { conversation: c, entry_id: e, kind: k, role: r, author: a, text: txt, timestamp_ms: ts })
+            }
+            .Ok(.Done) => break
+            .Err(err) => fail ctx_sql_err(err)
+        }
+    }
+    let out: Vec<ContextEntry> = []
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i].clone())
+    }
+    ContextReadResult { boundary, entries: out, truncated: false, next_cursor: .None, notes: [] }
+}
+
+/// Reads an entry range `[from, to]` with byte truncation and cursor continuation.
+pub fn context_history_read_range(
+    db: marrow.cyto_sqlite.Db,
+    conversation: u64,
+    from_id: u64,
+    to_id: u64
+) -> ContextReadResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    let boundary = context_latest_boundary(db, conversation)?
+    let conv_i = conversation.to_i64()
+    let stmt = match try db.prepare("SELECT conversation, entry_id, kind, role, author, text, timestamp_ms FROM pi_context_entries WHERE conversation = $conv_i AND entry_id >= ${from_id.to_i64()} AND entry_id <= ${to_id.to_i64()} ORDER BY entry_id ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail ctx_sql_err(e)
+    }
+    defer stmt.finalize()
+    let out: Vec<ContextEntry> = []
+    let bytes_used: u64 = 0u64
+    let truncated = false
+    let next_cursor: Option<str> = .None
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let c = stmt.col_i64(0).to_u64()
+                let e = stmt.col_i64(1).to_u64()
+                let k = match try stmt.col_text(2) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let r = match try stmt.col_text(3) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let a = match try stmt.col_text(4) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let txt = match try stmt.col_text(5) { .Ok(t) => t, .Err(err) => fail ctx_sql_err(err) }
+                let ts = stmt.col_i64(6)
+                if !out.is_empty() && bytes_used + txt.len() > CONTEXT_RANGE_MAX_BYTES {
+                    truncated = true
+                    next_cursor = .Some("$e:$to_id")
+                    break
+                }
+                bytes_used += txt.len()
+                out.push(ContextEntry { conversation: c, entry_id: e, kind: k, role: r, author: a, text: txt, timestamp_ms: ts })
+            }
+            .Ok(.Done) => break
+            .Err(err) => fail ctx_sql_err(err)
+        }
+    }
+    ContextReadResult { boundary, entries: out, truncated, next_cursor, notes: [] }
+}
+
+priv fn ctx_json_opt_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn ctx_json_opt_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+priv fn ctx_json_opt_bool(args_json: str, field: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_bool()).ok()
+}
+
+/// Dispatches `context.*` methods against the real SQLite WAL context store (and optional FTS5 `search_db`).
+pub fn context_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ContextError }
+{
+    context_init_db(db)?
+    let thing_id = ctx_json_opt_str(args_json, "thing") ?? "pi.context.default"
+    if method == "context.config" {
+        let cfg = context_read_config(db, thing_id)?
+        if ctx_contains(cfg.disabled.view_of(), "manage") {
+            fail .Forbidden { message: "context manage tools are switched off" }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("disabled") { mut w =>
+                for i in 0..cfg.disabled.len() { w.str(cfg.disabled[i]) }
+            }
+            w.field_u64("searchLimit", cfg.search_limit)
+        }
+        return w.finish()
+    }
+    if method == "context.switch" {
+        let tool = ctx_json_opt_str(args_json, "tool") ?? fail .Invalid { message: "context.switch requires tool" }
+        let on = ctx_json_opt_bool(args_json, "on") ?? true
+        let disabled = context_switch_tool(db, thing_id, tool, on)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("disabled") { mut w =>
+                for i in 0..disabled.len() { w.str(disabled[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "context.configure" {
+        let lim = ctx_json_opt_u64(args_json, "searchLimit") ?? fail .Invalid { message: "context.configure requires searchLimit" }
+        let stored = context_configure_limit(db, thing_id, lim)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("searchLimit", stored)
+        }
+        return w.finish()
+    }
+    if method == "context.handoff" {
+        let cfg = context_read_config(db, thing_id)?
+        if ctx_contains(cfg.disabled.view_of(), "handoff") {
+            fail .Forbidden { message: "handoff is switched off" }
+        }
+        let note = context_validate_handoff(ctx_json_opt_str(args_json, "text"))?
+        let conv = ctx_json_opt_u64(args_json, "conversation") ?? 1u64
+        let marker = context_record_marker(db, conv, "pi.reset", 0u64, note)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_u64("boundary", marker)
+            w.field_str("message", "Handing off: a new context starts with your text.")
+        }
+        return w.finish()
+    }
+    if method == "context.search" {
+        let conv = ctx_json_opt_u64(args_json, "conversation") ?? 1u64
+        let before = ctx_json_opt_u64(args_json, "before")
+        let res = context_history_search_unavailable(db, thing_id, conv, before)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("before", res.before)
+            w.field_bool("incomplete", res.incomplete)
+            w.field_bool("more", res.more)
+            w.field_array("hits") { mut w =>
+                for i in 0..res.hits.len() {
+                    w.object { mut w =>
+                        w.field_u64("entry", res.hits[i].entry)
+                        w.field_str("snippet", res.hits[i].snippet)
+                    }
+                }
+            }
+            w.field_array("notes") { mut w =>
+                for i in 0..res.notes.len() { w.str(res.notes[i]) }
+            }
+        }
+        return w.finish()
+    }
+    fail .Invalid { message: "unknown context method: $method" }
+}

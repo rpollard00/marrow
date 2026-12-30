@@ -1,0 +1,736 @@
+/// Native Blood SQLite WAL + FTS5 implementation of `apps/roam/plugins/search/`
+/// (`server.ts`, `database.ts`, `session-search.ts`, `worker.ts`).
+/// Manages `search.sqlite` (mode `0600`), schema versioning via `PRAGMA user_version`,
+/// FTS5 message indexing (`messages` + `messages_fts`), cursor/generation fencing,
+/// transcript tail trim, session deletion tombstones, live access/title session search,
+/// and a single-retry delayed worker indexer.
+namespace marrow.ribod
+
+pub const SEARCH_SCHEMA_VERSION: i64 = 1
+pub const SEARCH_INDEX_MISSING_MSG: str = "search: index is missing; restart the server to create it"
+pub const SEARCH_BATCH_SIZE: u64 = 64u64
+
+@derive(Eq, Show)
+pub enum SearchDbError {
+    Missing { message: str }
+    Forbidden { message: str }
+    OutOfRange { message: str }
+    InvalidTrim { message: str }
+    InvalidArg { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub enum SearchPrincipalKind {
+    Server
+    Person
+    Worker
+}
+
+@derive(Eq, Show)
+pub struct SearchSessionPlace {
+    pub title: str
+    pub readable: bool
+}
+
+@derive(Eq, Show)
+pub struct SearchSessionHit {
+    pub session: str
+    pub conversation: u64
+    pub entry: u64
+    pub role: str
+    pub message_at: i64
+    pub snippet: str
+    pub place_title: str
+}
+
+@derive(Eq, Show)
+pub struct SearchDbMessage {
+    pub entry: u64
+    pub role: str
+    pub message_at: i64
+    pub text: str
+    pub author: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SearchDbBatch {
+    pub session: str
+    pub conversation: u64
+    pub generation: u64
+    pub after: u64
+    pub through: u64
+    pub messages: Vec<SearchDbMessage>
+}
+
+priv fn sdb_sql_err(e: marrow.cyto_sqlite.SqlError) -> SearchDbError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn sdb_esc(s: str) -> str {
+    s.replace("'", "''")
+}
+
+priv fn sdb_next_generation(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let cur: i64 = 1
+    let stmt = match try db.prepare("SELECT value FROM search_meta WHERE key = 'generation';") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    match try stmt.step() {
+        .Ok(.Row) => {
+            cur = stmt.col_i64(0)
+        }
+        .Ok(.Done) => ()
+        .Err(e) => {
+            stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    stmt.finalize()
+    let next = cur + 1
+    match try db.exec("INSERT INTO search_meta (key, value) VALUES ('generation', $next) ON CONFLICT(key) DO UPDATE SET value = $next;") {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    next.to_u64()
+}
+
+/// Ensures the search schema exists at `SEARCH_SCHEMA_VERSION`.
+/// If `PRAGMA user_version` differs from `SEARCH_SCHEMA_VERSION`, drops and rebuilds
+/// all search tables cleanly before returning.
+pub fn search_db_init_schema(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    match try db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;") {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let version: i64 = 0
+    let v_stmt = match try db.prepare("PRAGMA user_version;") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    match try v_stmt.step() {
+        .Ok(.Row) => version = v_stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            v_stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    v_stmt.finalize()
+
+    if version != SEARCH_SCHEMA_VERSION {
+        let drop_sql = "DROP TABLE IF EXISTS messages_fts; DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS cursors; DROP TABLE IF EXISTS deleted_sessions; DROP TABLE IF EXISTS search_meta;"
+        match try db.exec(drop_sql) {
+            .Ok(_) => ()
+            .Err(e) => fail sdb_sql_err(e)
+        }
+    }
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS search_meta (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            session TEXT NOT NULL,
+            conversation INTEGER NOT NULL,
+            entry INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            message_at INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (session, conversation, entry)
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            session UNINDEXED,
+            conversation UNINDEXED,
+            entry UNINDEXED,
+            body
+        );
+        CREATE TABLE IF NOT EXISTS cursors (
+            session TEXT NOT NULL,
+            conversation INTEGER NOT NULL,
+            generation INTEGER NOT NULL,
+            through INTEGER NOT NULL,
+            PRIMARY KEY (session, conversation)
+        );
+        CREATE TABLE IF NOT EXISTS deleted_sessions (
+            session TEXT PRIMARY KEY
+        );
+        PRAGMA user_version = 1;
+    "
+    match try db.exec(ddl) {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    sdb_next_generation(db)?
+}
+
+/// Opens a real SQLite WAL search index at `path` (enforcing `0600` file permissions).
+/// When `create_if_missing` is false and `path` does not exist, fails with `SEARCH_INDEX_MISSING_MSG`
+/// without creating any file.
+pub fn search_db_open(path: str, create_if_missing: bool) -> (marrow.cyto_sqlite.Db, u64)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { SearchDbError }
+{
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists && !create_if_missing {
+        fail .Missing { message: SEARCH_INDEX_MISSING_MSG }
+    }
+    let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+        .Ok(d) => d
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let _ = RoamNetFfi.chmod(std.bytes.of_str(path).view_of(), 0o600u32)
+    let gen = match try search_db_init_schema(db) {
+        .Ok(g) => g
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move db)
+            fail e
+        }
+    }
+    (db, gen)
+}
+
+/// Reads the current generation stored in `search_meta`.
+pub fn search_db_default_generation(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let gen: i64 = 1
+    let stmt = match try db.prepare("SELECT value FROM search_meta WHERE key = 'generation';") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    match try stmt.step() {
+        .Ok(.Row) => gen = stmt.col_i64(0)
+        .Ok(.Done) => ()
+        .Err(e) => {
+            stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    stmt.finalize()
+    if gen <= 0 { 1u64 } else { gen.to_u64() }
+}
+
+/// Reads the stored bookmark for `(session, conversation)`, or `.None` if deleted.
+pub fn search_db_bookmark(db: marrow.cyto_sqlite.Db, session: str, conversation: u64) -> Option<SearchBookmark>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let ses = sdb_esc(session)
+    let del_stmt = match try db.prepare("SELECT 1 FROM deleted_sessions WHERE session = '$ses';") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let is_del = false
+    match try del_stmt.step() {
+        .Ok(.Row) => is_del = true
+        .Ok(.Done) => ()
+        .Err(e) => {
+            del_stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    del_stmt.finalize()
+    if is_del {
+        return .None
+    }
+    let conv_i = conversation.to_i64()
+    let cur_stmt = match try db.prepare("SELECT generation, through FROM cursors WHERE session = '$ses' AND conversation = $conv_i;") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let found = false
+    let gen: i64 = 0
+    let through: i64 = 0
+    match try cur_stmt.step() {
+        .Ok(.Row) => {
+            found = true
+            gen = cur_stmt.col_i64(0)
+            through = cur_stmt.col_i64(1)
+        }
+        .Ok(.Done) => ()
+        .Err(e) => {
+            cur_stmt.finalize()
+            fail sdb_sql_err(e)
+        }
+    }
+    cur_stmt.finalize()
+    if found {
+        return .Some(SearchBookmark { generation: gen.to_u64(), through: through.to_u64() })
+    }
+    let def_gen = search_db_default_generation(db)?
+    .Some(SearchBookmark { generation: def_gen, through: 0u64 })
+}
+
+/// Indexes a batch atomically in SQLite + FTS5. Fences stale generations and deleted sessions.
+pub fn search_db_index(db: marrow.cyto_sqlite.Db, batch: SearchDbBatch) -> Option<SearchBookmark>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    if batch.through < batch.after {
+        fail .OutOfRange { message: "search: through must be >= after" }
+    }
+    for i in 0..batch.messages.len() {
+        let eid = batch.messages[i].entry
+        if eid <= batch.after || eid > batch.through {
+            fail .OutOfRange { message: "search: messages must be within the indexed range" }
+        }
+    }
+    match try db.exec("BEGIN IMMEDIATE;") {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let current = match try search_db_bookmark(db, batch.session, batch.conversation) {
+        .Ok(.Some(bm)) => bm
+        .Ok(.None) => {
+            let _ = try db.exec("COMMIT;")
+            return .None
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail e
+        }
+    }
+    if batch.generation != current.generation {
+        let _ = try db.exec("COMMIT;")
+        return .None
+    }
+    if batch.after > current.through || batch.through <= current.through {
+        let _ = try db.exec("COMMIT;")
+        return .Some(current)
+    }
+    let ses = sdb_esc(batch.session)
+    let conv_i = batch.conversation.to_i64()
+    for i in 0..batch.messages.len() {
+        let m = batch.messages[i]
+        if m.entry <= current.through {
+            continue
+        }
+        let eid_i = m.entry.to_i64()
+        let role_e = sdb_esc(m.role)
+        let text_e = sdb_esc(m.text)
+        let auth_e = sdb_esc(m.author)
+        let ins_msg = "INSERT INTO messages (session, conversation, entry, role, message_at, text, author) VALUES ('$ses', $conv_i, $eid_i, '$role_e', ${m.message_at}, '$text_e', '$auth_e');"
+        match try db.exec(ins_msg) {
+            .Ok(_) => ()
+            .Err(e) => {
+                let _ = try db.exec("ROLLBACK;")
+                fail sdb_sql_err(e)
+            }
+        }
+        let tokenized = sdb_esc(split_cjk(m.text))
+        let ins_fts = "INSERT INTO messages_fts (session, conversation, entry, body) VALUES ('$ses', $conv_i, $eid_i, '$tokenized');"
+        match try db.exec(ins_fts) {
+            .Ok(_) => ()
+            .Err(e) => {
+                let _ = try db.exec("ROLLBACK;")
+                fail sdb_sql_err(e)
+            }
+        }
+    }
+    let gen_i = current.generation.to_i64()
+    let thr_i = batch.through.to_i64()
+    let up_cur = "INSERT INTO cursors (session, conversation, generation, through) VALUES ('$ses', $conv_i, $gen_i, $thr_i) ON CONFLICT(session, conversation) DO UPDATE SET generation = $gen_i, through = $thr_i;"
+    match try db.exec(up_cur) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+    match try db.exec("COMMIT;") {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+    .Some(SearchBookmark { generation: current.generation, through: batch.through })
+}
+
+/// Discards only the indexed tail after `through`, bumping the conversation's generation
+/// so late batches from the prior generation are fenced.
+pub fn search_db_trim(
+    db: marrow.cyto_sqlite.Db,
+    session: str,
+    conversation: u64,
+    bookmark: SearchBookmark,
+    through: u64
+) -> Option<SearchBookmark>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    match try db.exec("BEGIN IMMEDIATE;") {
+        .Ok(_) => ()
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    let current = match try search_db_bookmark(db, session, conversation) {
+        .Ok(.Some(bm)) => bm
+        .Ok(.None) => {
+            let _ = try db.exec("COMMIT;")
+            return .None
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail e
+        }
+    }
+    if current.generation != bookmark.generation || current.through != bookmark.through {
+        let _ = try db.exec("COMMIT;")
+        return .None
+    }
+    if through >= current.through {
+        let _ = try db.exec("ROLLBACK;")
+        fail .InvalidTrim { message: "search: the trim must move the bookmark back" }
+    }
+    let ses = sdb_esc(session)
+    let conv_i = conversation.to_i64()
+    let thr_i = through.to_i64()
+    let del_sql = "DELETE FROM messages WHERE session = '$ses' AND conversation = $conv_i AND entry > $thr_i; DELETE FROM messages_fts WHERE session = '$ses' AND conversation = $conv_i AND entry > $thr_i;"
+    match try db.exec(del_sql) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+    let next_gen = match try sdb_next_generation(db) {
+        .Ok(g) => g
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail e
+        }
+    }
+    let gen_i = next_gen.to_i64()
+    let up_cur = "INSERT INTO cursors (session, conversation, generation, through) VALUES ('$ses', $conv_i, $gen_i, $thr_i) ON CONFLICT(session, conversation) DO UPDATE SET generation = $gen_i, through = $thr_i;"
+    match try db.exec(up_cur) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+    match try db.exec("COMMIT;") {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+    .Some(SearchBookmark { generation: next_gen, through })
+}
+
+/// Purges all indexed hits and cursors for `session` and tombstones it against late writes.
+pub fn search_db_delete_session(db: marrow.cyto_sqlite.Db, session: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let ses = sdb_esc(session)
+    let sql = "BEGIN IMMEDIATE; DELETE FROM messages WHERE session = '$ses'; DELETE FROM messages_fts WHERE session = '$ses'; DELETE FROM cursors WHERE session = '$ses'; INSERT OR IGNORE INTO deleted_sessions (session) VALUES ('$ses'); COMMIT;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK;")
+            fail sdb_sql_err(e)
+        }
+    }
+}
+
+/// Raw FTS5 search ranked by `message_at DESC, entry DESC` (matches upstream `SearchIndex.matches`).
+pub fn search_db_matches(
+    db: marrow.cyto_sqlite.Db,
+    query: str,
+    offset: u64,
+    limit: u64
+) -> Vec<SearchHit>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let .Some(match_expr) = history_match(query) else {
+        return []
+    }
+    if limit == 0u64 {
+        return []
+    }
+    let expr_e = sdb_esc(match_expr)
+    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH '$expr_e' ORDER BY m.message_at DESC, m.entry DESC LIMIT ${limit.to_i64()} OFFSET ${offset.to_i64()};"
+    let stmt = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer stmt.finalize()
+    let out: Vec<SearchHit> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let session = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let conversation = stmt.col_i64(1).to_u64()
+                let entry = stmt.col_i64(2).to_u64()
+                let role = match try stmt.col_text(3) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let message_at = stmt.col_i64(4)
+                let text = match try stmt.col_text(5) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let (snippet, highlights) = highlight_search_snippet(text, query, 160u64)
+                out.push(SearchHit {
+                    session,
+                    conversation,
+                    entry,
+                    role,
+                    message_at,
+                    snippet,
+                    highlights,
+                    score: 10,
+                })
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail sdb_sql_err(e)
+        }
+    }
+    out
+}
+
+/// Searches within one conversation strictly before `before_entry` (used by `context` history tools).
+pub fn search_db_history_search(
+    db: marrow.cyto_sqlite.Db,
+    session: str,
+    conversation: u64,
+    query: str,
+    before_entry: u64,
+    limit: u64
+) -> (Vec<SearchHit>, bool, u64)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let .Some(match_expr) = history_match(query) else {
+        return ([], false, 0u64)
+    }
+    let bm = search_db_bookmark(db, session, conversation)?
+    let indexed_through = match bm { .Some(b) => b.through, .None => 0u64 }
+    let ses = sdb_esc(session)
+    let conv_i = conversation.to_i64()
+    let bef_i = before_entry.to_i64()
+    let expr_e = sdb_esc(match_expr)
+    let fetch = limit + 1u64
+    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH '$expr_e' AND m.session = '$ses' AND m.conversation = $conv_i AND m.entry < $bef_i ORDER BY m.message_at DESC, m.entry DESC LIMIT ${fetch.to_i64()};"
+    let stmt = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer stmt.finalize()
+    let out: Vec<SearchHit> = []
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let s = match try stmt.col_text(0) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let c = stmt.col_i64(1).to_u64()
+                let e = stmt.col_i64(2).to_u64()
+                let r = match try stmt.col_text(3) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let ma = stmt.col_i64(4)
+                let txt = match try stmt.col_text(5) { .Ok(t) => t, .Err(e) => fail sdb_sql_err(e) }
+                let (snippet, highlights) = highlight_search_snippet(txt, query, 160u64)
+                out.push(SearchHit { session: s, conversation: c, entry: e, role: r, message_at: ma, snippet, highlights, score: 10 })
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail sdb_sql_err(e)
+        }
+    }
+    let more = out.len() > limit
+    let sliced = if more { out.slice(0u64, limit) } else { out }
+    (sliced, more, indexed_through)
+}
+
+/// Counts total rows stored in `messages`.
+pub fn search_db_message_count(db: marrow.cyto_sqlite.Db) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let stmt = match try db.prepare("SELECT count(*) FROM messages;") {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer stmt.finalize()
+    match try stmt.step() {
+        .Ok(.Row) => stmt.col_i64(0).to_u64()
+        .Ok(.Done) => 0u64
+        .Err(e) => fail sdb_sql_err(e)
+    }
+}
+
+/// Enforces `SearchFeed` worker-only principal restriction (`#5201`).
+pub fn search_require_worker(principal: SearchPrincipalKind) -> () fails { SearchDbError } {
+    if principal != .Worker {
+        fail .Forbidden { message: "search feed is worker only" }
+    }
+}
+
+/// Enforces `SessionSearch` non-worker restriction (`#5193`).
+pub fn search_require_not_worker(principal: SearchPrincipalKind) -> () fails { SearchDbError } {
+    if principal == .Worker {
+        fail .Forbidden { message: "session search is forbidden for a session worker" }
+    }
+}
+
+/// Live-metadata, access-filtered session search (refuses worker principals; filters BEFORE `limit`).
+pub fn search_db_session_search(
+    db: marrow.cyto_sqlite.Db,
+    principal: SearchPrincipalKind,
+    query: str,
+    limit: u64,
+    places: Map<str, SearchSessionPlace>
+) -> Vec<SearchSessionHit>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    search_require_not_worker(principal)?
+    let .Some(_) = history_match(query) else { return [] }
+    if limit == 0u64 { return [] }
+    let candidates = search_db_matches(db, query, 0u64, 512u64)?
+    let out: Vec<SearchSessionHit> = []
+    for i in 0..candidates.len() {
+        let h = candidates[i]
+        match places.lookup(h.session.clone()) {
+            .Some(place) if place.readable => {
+                out.push(SearchSessionHit {
+                    session: h.session.clone(),
+                    conversation: h.conversation,
+                    entry: h.entry,
+                    role: h.role.clone(),
+                    message_at: h.message_at,
+                    snippet: h.snippet.clone(),
+                    place_title: place.title,
+                })
+                if out.len() >= limit {
+                    break
+                }
+            }
+            _ => continue
+        }
+    }
+    out
+}
+
+priv fn sdb_json_opt_str(args_json: str, field: str) -> Option<str> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    let ds = marrow.ribo_core.decode_json_str(f) ?? return .None
+    .Some(ds.text)
+}
+
+priv fn sdb_json_opt_u64(args_json: str, field: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(bytes)
+    let f = (try cur.field(field)).ok() ?? return .None
+    (try f.as_u64()).ok()
+}
+
+/// Dispatches `search.*` methods against the real SQLite WAL + FTS5 index.
+pub fn search_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    principal: SearchPrincipalKind,
+    args_json: str
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let _ = search_db_init_schema(db)?
+    if method == "search.bookmark" {
+        let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "search.bookmark requires session" }
+        let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
+        let bm = search_db_bookmark(db, session, conv)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match bm {
+                .Some(b) => {
+                    w.field_u64("generation", b.generation)
+                    w.field_u64("through", b.through)
+                }
+                .None => w.field_null("bookmark")
+            }
+        }
+        return w.finish()
+    }
+    if method == "search.matches" {
+        let query = sdb_json_opt_str(args_json, "query") ?? ""
+        let offset = sdb_json_opt_u64(args_json, "offset") ?? 0u64
+        let limit = sdb_json_opt_u64(args_json, "limit") ?? 10u64
+        let hits = search_db_matches(db, query, offset, limit)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("hits") { mut w =>
+                for i in 0..hits.len() {
+                    let h = hits[i]
+                    w.object { mut w =>
+                        w.field_str("session", h.session)
+                        w.field_u64("conversation", h.conversation)
+                        w.field_u64("entry", h.entry)
+                        w.field_str("role", h.role)
+                        w.field_i64("messageAt", h.message_at)
+                        w.field_str("snippet", h.snippet)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "search.session_search" {
+        search_require_not_worker(principal)?
+        let query = sdb_json_opt_str(args_json, "query") ?? ""
+        let limit = sdb_json_opt_u64(args_json, "limit") ?? 10u64
+        let hits = search_db_matches(db, query, 0u64, limit)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("hits") { mut w =>
+                for i in 0..hits.len() {
+                    let h = hits[i]
+                    w.object { mut w =>
+                        w.field_str("session", h.session)
+                        w.field_u64("conversation", h.conversation)
+                        w.field_u64("entry", h.entry)
+                        w.field_str("snippet", h.snippet)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "search.delete_session" {
+        let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "search.delete_session requires session" }
+        search_db_delete_session(db, session)?
+        return "{\"ok\":true}"
+    }
+    if method == "search.feed_bookmark" {
+        search_require_worker(principal)?
+        let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "session required" }
+        let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
+        let bm = search_db_bookmark(db, session, conv)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            match bm {
+                .Some(b) => {
+                    w.field_u64("generation", b.generation)
+                    w.field_u64("through", b.through)
+                }
+                .None => w.field_null("bookmark")
+            }
+        }
+        return w.finish()
+    }
+    fail .InvalidArg { message: "unknown search method: $method" }
+}
