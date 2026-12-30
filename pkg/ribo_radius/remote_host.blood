@@ -1,0 +1,1054 @@
+/// Radius v6 host link (`remote-link.ts`), wire control/data protocol (`remote-protocol.ts`),
+/// pre-dialed TCP pool (`relay-dial.ts`), forward routing (`remote-forward.ts`), HTTP channel
+/// filtering & credit window (`remote-http.ts`), relayed identities (`remote-identities.ts`),
+/// WebSocket channel ticket/bearer negotiation (`remote-socket.ts`), access reporting
+/// (`access-report.ts`), and remote access controller (`remote.ts`).
+namespace marrow.ribo_radius
+
+pub const HOST_SUBPROTOCOL: str = "pi-server.host.v6"
+pub const CHANNEL_SUBPROTOCOL: str = "pi-server.channel.v1"
+pub const CONTROL_MAX_BYTES: u64 = 16u64 * 1024u64
+pub const HEADERS_MAX: u64 = 256u64
+pub const CHANNEL_TICKET_MAX_LEN: u64 = 256u64
+pub const VISITORS_WS_MAX: u64 = 8u64
+pub const VISITORS_HTTP_MAX: u64 = 32u64
+pub const HEARTBEAT_IDLE_MS: u64 = 20_000u64
+pub const HEARTBEAT_LOST_MS: u64 = 60_000u64
+pub const INVITE_PATH: str = "/_pi-roam/invite/"
+pub const SIGN_IN_ROUTE: str = "/_pi-roam/sign-in/radius/"
+pub const OLD_SIGN_IN_ROUTE: str = "/_p4/sign-in/radius/"
+pub const RELAY_LEAVE_PATH: str = "/__leave"
+pub const ADMITTED_TTL_MS: u64 = 60_000u64
+
+priv fn rh_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn rh_strip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn rh_is_origin_exact(text: str) -> bool {
+    let p = marrow.ribo_core.Origin.parse(text) ?? return false
+    p.serialized == text
+}
+
+// ============================================================================
+// Wire Protocol & Heartbeat (`remote-protocol.ts`, `remote-link.ts`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum HeartbeatAction {
+    Wait
+    Ping
+    Lost
+}
+
+pub fn heartbeat(now_ms: u64, heard_ms: u64, pinged_ms: u64) -> HeartbeatAction {
+    if now_ms >= heard_ms && now_ms - heard_ms >= HEARTBEAT_LOST_MS {
+        return .Lost
+    }
+    let last = if pinged_ms > heard_ms { pinged_ms } else { heard_ms }
+    if now_ms >= last && now_ms - last >= HEARTBEAT_IDLE_MS {
+        return .Ping
+    }
+    .Wait
+}
+
+pub fn encode_ping_control() -> str {
+    "{\"version\":2,\"type\":\"ping\"}"
+}
+
+pub fn check_control_text_size(json_text: str) -> Option<str> {
+    if json_text.len() < CONTROL_MAX_BYTES {
+        .Some(json_text.clone())
+    } else {
+        .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum RelayParseOutcome {
+    Ok { msg_type: str, connection_id: Option<str>, kind: Option<str>, ticket: Option<str> }
+    Invalid { reason: str }
+}
+
+/// Validates a relay v2 control JSON message without ever quoting a secret or channel ticket
+/// in error reasons. Enforces `channel_ticket.len() <= 256`.
+pub fn parse_relay_message(text: str) -> RelayParseOutcome {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = match (try c.kind()).ok() {
+        .Some(k) => k
+        .None => return .Invalid { reason: "invalid relay JSON" }
+    }
+    if kind != .Object {
+        return .Invalid { reason: "relay message must be object" }
+    }
+    let ver_f = match (try c.field("version")).ok() {
+        .Some(f) => f
+        .None => return .Invalid { reason: "missing version" }
+    }
+    let ver = match (try ver_f.as_u64()).ok() {
+        .Some(v) => v
+        .None => return .Invalid { reason: "invalid version" }
+    }
+    if ver != 2u64 {
+        return .Invalid { reason: "unsupported relay version" }
+    }
+    let ty_f = match (try c.field("type")).ok() {
+        .Some(f) => f
+        .None => return .Invalid { reason: "missing type" }
+    }
+    let msg_type = match (try ty_f.as_str()).ok() {
+        .Some(t) => t
+        .None => return .Invalid { reason: "invalid type" }
+    }
+    let cid: Option<str> = match (try c.field("connection_id")).ok() {
+        .Some(f) => (try f.as_str()).ok()
+        .None => .None
+    }
+    let ch_kind: Option<str> = match (try c.field("kind")).ok() {
+        .Some(f) => (try f.as_str()).ok()
+        .None => .None
+    }
+    let ticket: Option<str> = match (try c.field("channel_ticket")).ok() {
+        .Some(f) => {
+            let tv = match (try f.as_str()).ok() {
+                .Some(s) => s
+                .None => return .Invalid { reason: "invalid channel_ticket" }
+            }
+            if tv.len() > CHANNEL_TICKET_MAX_LEN {
+                return .Invalid { reason: "channel_ticket exceeds max length" }
+            }
+            .Some(tv)
+        }
+        .None => .None
+    }
+    .Ok { msg_type, connection_id: cid, kind: ch_kind, ticket }
+}
+
+// ============================================================================
+// Pre-Dialed TCP Pool (`relay-dial.ts`)
+// ============================================================================
+
+/// Pre-dials one loopback TCP connection to `(host, port)` for the next WebSocket channel.
+pub linear struct RelayDial {
+    host: str
+    port: u16
+    closed: bool
+    pre_dialed: Option<std.os.Fd>
+}
+
+pub fn RelayDial.new(host: str, port: u16) -> RelayDial {
+    RelayDial { host: host.clone(), port, closed: false, pre_dialed: .None }
+}
+
+priv fn rh_fd_closed_by_peer(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        return false
+    }
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    let got = try std.sys.Net.recv_upto(fd, mut probe, 1u64)
+    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+    match got {
+        .Ok(0u64) => true
+        .Ok(_) => false
+        .Err(e) => !(e.kind is .WouldBlock)
+    }
+}
+
+pub fn RelayDial.warm(mut d: RelayDial) -> () needs { std.sys.Net } {
+    if d.closed { return }
+    if d.pre_dialed.is_some() { return }
+    let sa = std.sys.SocketAddr.localhost(d.port)
+    let fd = (try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 }))).ok() ?? return
+    if std.mem.replace(mut d.pre_dialed, .Some(move fd)) is .Some(old) {
+        std.sys.Net.close_quiet(move old)
+    }
+}
+
+pub fn RelayDial.take(mut d: RelayDial) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { RadiusProblem }
+{
+    if d.closed {
+        fail radius_problem("remoteLost", "dial pool closed")
+    }
+    let taken: Option<std.os.Fd> = match std.mem.replace(mut d.pre_dialed, .None) {
+        .Some(fd) => {
+            if rh_fd_closed_by_peer(fd) {
+                std.sys.Net.close_quiet(move fd)
+                .None
+            } else {
+                .Some(move fd)
+            }
+        }
+        .None => .None
+    }
+    let out = match move taken {
+        .Some(fd) => move fd
+        .None => {
+            let sa = std.sys.SocketAddr.localhost(d.port)
+            (try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 }))).ok() ?? fail radius_problem("unreachable", "dial failed")
+        }
+    }
+    // Dial the next connection ahead.
+    d.warm()
+    out
+}
+
+pub fn RelayDial.close(move d: RelayDial) -> () needs { std.sys.Net } {
+    let RelayDial { host: _, port: _, closed: _, pre_dialed } = move d
+    match move pre_dialed {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+// ============================================================================
+// Forward Routing & Header Filtering (`remote-forward.ts`, `remote-http.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ForwardCaller {
+    Owner
+    Anonymous
+    Other
+}
+
+@derive(Eq, Show)
+pub struct ForwardRouteRequest {
+    pub kind: ForwardChannelKind
+    pub method: str
+    pub headers: Vec<(str, str)>
+    pub public_origin: str
+    pub caller: ForwardCaller
+    pub forward_port: Option<u16>
+    pub forward_public: bool
+    pub own_port: Option<u16>
+    pub open_visitors: u64
+}
+
+@derive(Eq, Show)
+pub enum ForwardRouteDecision {
+    Open { target_host: str, target_port: u16, headers: Vec<(str, str)>, visitor: bool }
+    Answer { status: u16, text: str }
+}
+
+priv fn rh_is_dropped_forward_hdr(lower: str) -> bool {
+    lower == "connection"
+        || lower == "keep-alive"
+        || lower == "proxy-authenticate"
+        || lower == "proxy-authorization"
+        || lower == "proxy-connection"
+        || lower == "te"
+        || lower == "trailer"
+        || lower == "transfer-encoding"
+        || lower == "upgrade"
+        || lower == "expect"
+        || lower == "host"
+        || lower == "sec-websocket-key"
+        || lower == "sec-websocket-version"
+        || lower == "sec-websocket-extensions"
+        || lower == "sec-websocket-protocol"
+        || lower == "forwarded"
+        || lower == "x-real-ip"
+        || lower.starts_with("x-forwarded-")
+        || lower.starts_with("x-pi-radius-")
+}
+
+pub fn forward_route(req: ForwardRouteRequest) -> ForwardRouteDecision {
+    let port = match req.forward_port {
+        .Some(p) => p
+        .None => return .Answer { status: 404u16, text: "This port forward does not exist (any more).\n" }
+    }
+    if req.own_port == .Some(port) || req.caller == .Other {
+        return .Answer { status: 404u16, text: "This port forward does not exist (any more).\n" }
+    }
+    if req.caller == .Anonymous && !req.forward_public {
+        return .Answer { status: 404u16, text: "This port forward does not exist (any more).\n" }
+    }
+    if req.caller == .Owner {
+        let origins: Vec<str> = []
+        for (k, v) in req.headers {
+            if rh_ascii_lower(k) == "origin" {
+                origins.push(v.clone())
+            }
+        }
+        if !owner_admitted(req.kind, req.method, origins, req.public_origin) {
+            return .Answer { status: 403u16, text: "This page may not send requests to this port forward.\n" }
+        }
+    }
+    let visitor = req.caller == .Anonymous
+    let limit = if req.kind == .Ws { VISITORS_WS_MAX } else { VISITORS_HTTP_MAX }
+    if visitor && req.open_visitors >= limit {
+        return .Answer { status: 503u16, text: "This port forward has too many visitors right now; try again later.\n" }
+    }
+    let own = "localhost:$port"
+    let out_hdrs: Vec<(str, str)> = [("host", own.clone())]
+    for (k, v) in req.headers {
+        let lower = rh_ascii_lower(k)
+        if rh_is_dropped_forward_hdr(lower) { continue }
+        let out_v = if lower == "origin" && v == req.public_origin {
+            "http://$own"
+        } else {
+            v.clone()
+        }
+        out_hdrs.push((lower, out_v))
+    }
+    let pub_parsed = marrow.ribo_core.Origin.parse(req.public_origin)
+    if pub_parsed is .Some(po) {
+        let fhost = if po.port is .Some(p) { "${po.host}:$p" } else { po.host.clone() }
+        out_hdrs.push(("x-forwarded-host", fhost))
+        out_hdrs.push(("x-forwarded-proto", po.scheme.clone()))
+    }
+    .Open { target_host: "localhost", target_port: port, headers: out_hdrs, visitor }
+}
+
+pub fn public_location(location: str, port: u16, public_origin: str) -> str {
+    let local1 = "http://localhost:$port"
+    let local2 = "http://127.0.0.1:$port"
+    for own in [local1, local2] {
+        if location.starts_with(own) {
+            let rest = location[own.len()..location.len()]
+            if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") {
+                return "$public_origin$rest"
+            }
+        }
+    }
+    location.clone()
+}
+
+pub fn forward_dead_port_answer(port: u16) -> (u16, str) {
+    (502u16, "Nothing is listening on port $port of this machine.\n")
+}
+
+/// Filters request headers for Pi Roam's own page (strips cookie, x-forwarded-*, x-pi-radius-*).
+pub fn filter_page_request_headers(
+    headers: Vec<(str, str)>,
+    host: str,
+    principal_mark: str,
+    public_origin: str
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("host", host.clone())]
+    for (k, v) in headers {
+        let lower = rh_ascii_lower(k)
+        if lower == "cookie"
+            || lower == "host"
+            || lower.starts_with("x-forwarded-")
+            || lower.starts_with("x-pi-radius-")
+        {
+            continue
+        }
+        out.push((lower, v.clone()))
+    }
+    out.push(("x-pi-radius-principal", principal_mark.clone()))
+    out.push(("x-pi-radius-origin", public_origin.clone()))
+    out
+}
+
+/// Filters response headers for Pi Roam's page or a forward.
+/// Returns `None` when the relay would refuse the response head (invalid status or >256 headers).
+pub fn filter_response_head(
+    status: u16,
+    raw_headers: Vec<(str, str)>,
+    is_forward: bool,
+    forward_port: u16,
+    public_origin: str,
+    expected_shell: Option<str>,
+    presented_shell: Option<str>,
+    admit_id: Option<str>
+) -> Option<(u16, Vec<(str, str)>)> {
+    if status < 200u16 || status > 599u16 { return .None }
+    let out: Vec<(str, str)> = []
+    for (name, val) in raw_headers {
+        let lower = rh_ascii_lower(name)
+        if lower == "connection"
+            || lower == "keep-alive"
+            || lower == "proxy-connection"
+            || lower == "transfer-encoding"
+            || lower == "trailer"
+            || lower == "upgrade"
+            || lower == "x-radius-admit"
+        {
+            continue
+        }
+        if !is_forward && lower == "set-cookie" {
+            continue
+        }
+        if !is_forward && lower == "content-security-policy" {
+            continue
+        }
+        let out_val = if is_forward && lower == "location" {
+            public_location(val, forward_port, public_origin)
+        } else {
+            val.clone()
+        }
+        out.push((lower, out_val))
+    }
+    if !is_forward {
+        let ancestor = match (expected_shell, presented_shell) {
+            (.Some(exp), .Some(got)) if exp == got => exp.clone()
+            _ => "'none'"
+        }
+        out.push(("content-security-policy", "frame-ancestors $ancestor"))
+    }
+    if admit_id is .Some(aid) {
+        out.push(("x-radius-admit", aid.clone()))
+    }
+    if out.len() > HEADERS_MAX {
+        return .None
+    }
+    .Some((status, out))
+}
+
+/// Computes credit-bounded chunk sizes for streaming a body through the relay window.
+pub fn chunk_sizes_within_window(total_bytes: u64, window: u64) -> (Vec<u64>, u64) {
+    let chunks: Vec<u64> = []
+    let rem = total_bytes
+    let max_outstanding: u64 = 0u64
+    let part_max = 256u64 * 1024u64
+    let step = if window < part_max { window } else { part_max }
+    if step == 0u64 { return (chunks, 0u64) }
+    while rem > 0u64 {
+        let n = if rem < step { rem } else { step }
+        chunks.push(n)
+        if n > max_outstanding { max_outstanding = n }
+        rem -= n
+    }
+    (chunks, max_outstanding)
+}
+
+// ============================================================================
+// Relayed Identities & Deep Link Safety (`remote-identities.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum RelayPrincipalKind {
+    None
+    User { id: str, org_id: str, joining: bool }
+    ServiceAccount { id: str, org_id: str }
+    Guest { id: str }
+    Joining { id: str }
+}
+
+@derive(Eq, Show)
+pub enum MarkedPrincipal {
+    Owner
+    User { user: str }
+    JoiningUser { user: str }
+    Admission { admission: str }
+    Joining { admission: str }
+}
+
+/// Decides whether a channel principal may open `path` on Pi Roam's own page.
+pub fn mark_of_principal(
+    principal: RelayPrincipalKind,
+    path: str,
+    owner_id: str,
+    owner_org: str
+) -> Option<MarkedPrincipal> {
+    match principal {
+        .None => .None
+        .ServiceAccount { id, org_id } => {
+            if id == owner_id && org_id == owner_org { .Some(.Owner) } else { .None }
+        }
+        .User { id, org_id, joining } => {
+            if !joining && id == owner_id && org_id == owner_org {
+                return .Some(.Owner)
+            }
+            if !joining {
+                return .Some(.User { user: id.clone() })
+            }
+            if path.starts_with(INVITE_PATH) {
+                .Some(.JoiningUser { user: id.clone() })
+            } else {
+                .None
+            }
+        }
+        .Guest { id } => .Some(.Admission { admission: id.clone() })
+        .Joining { id } => {
+            if path.starts_with(INVITE_PATH) {
+                .Some(.Joining { admission: id.clone() })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Validates a shell deep-link route hint: rejects protocol-relative, backslash, scheme,
+/// dot-segment traversal, fragment, or the sign-in route itself.
+pub fn safe_deep_link_route(route: str) -> str {
+    if route.is_empty() || !route.starts_with("/") { return "/" }
+    if route.starts_with("//") || route.starts_with("/\\") { return "/" }
+    if route.contains("#") { return "/" }
+    let lower = rh_ascii_lower(route)
+    if lower.contains("%2e%2e") || route.contains("..") { return "/" }
+    if route.starts_with(SIGN_IN_ROUTE) || route.starts_with(OLD_SIGN_IN_ROUTE) { return "/" }
+    route.clone()
+}
+
+pub fn is_sign_in_route(path: str) -> bool {
+    path == SIGN_IN_ROUTE || path == OLD_SIGN_IN_ROUTE
+}
+
+pub fn verify_relayed_request_secret(
+    has_relay_admission: bool,
+    provided_secret: Option<str>,
+    expected_secret: str
+) -> bool {
+    if has_relay_admission { return true }
+    match provided_secret {
+        .Some(s) => !expected_secret.is_empty() && s == expected_secret
+        .None => false
+    }
+}
+
+/// Checks whether a relayed bearer token matches the identity it was issued to.
+pub fn token_matches_relayed_identity(
+    issued_to: str,
+    relayed_caller: Option<str>
+) -> bool {
+    match relayed_caller {
+        .None => true // direct (non-relayed) request keeps its token
+        .Some(caller) => caller == issued_to
+    }
+}
+
+pub struct AdmittedTracker {
+    entries: Map<str, u64>
+}
+
+pub fn AdmittedTracker.new() -> AdmittedTracker {
+    AdmittedTracker { entries: Map.new() }
+}
+
+pub fn AdmittedTracker.record(mut t: AdmittedTracker, admission_id: str, now_ms: u64) -> () {
+    t.entries.insert(admission_id.clone(), now_ms)
+}
+
+pub fn AdmittedTracker.take(mut t: AdmittedTracker, admission_id: str, now_ms: u64) -> bool {
+    let at = match t.entries.remove(admission_id) {
+        .Some(ts) => ts
+        .None => return false
+    }
+    now_ms >= at && now_ms - at < ADMITTED_TTL_MS
+}
+
+// ============================================================================
+// Host Link Handshake & WebSocket Channel Auth (`remote-link.ts`, `remote-socket.ts`)
+// ============================================================================
+
+pub fn build_host_connect_url(
+    gateway: str,
+    server_id: str,
+    name: str,
+    replace: bool
+) -> str {
+    let base = rh_strip_slashes(gateway)
+    let ws_base = if base.starts_with("https://") {
+        "wss://${base[8..base.len()]}"
+    } else if base.starts_with("http://") {
+        "ws://${base[7..base.len()]}"
+    } else {
+        base
+    }
+    let url = "$ws_base/v1/servers/$server_id/connect"
+    let q = "bridge=pi-host&channel_tickets=1&join_prefix=${percent_encode(INVITE_PATH)}"
+    if !name.is_empty() {
+        q = "name=${percent_encode(name)}&$q"
+    }
+    if replace {
+        q = "$q&replace=1"
+    }
+    "$url?$q"
+}
+
+pub fn host_refusal_problem(http_status: u16) -> RadiusProblem {
+    let details = "Radius answered $http_status"
+    if http_status == 401u16 {
+        radius_problem("sessionEnded", details)
+    } else if http_status == 403u16 {
+        radius_problem("remoteNotEnabled", details)
+    } else if http_status == 409u16 {
+        radius_problem("remoteTaken", details)
+    } else if http_status == 429u16 {
+        radius_problem("remoteRateLimited", details)
+    } else {
+        radius_problem("remoteFailed", details)
+    }
+}
+
+pub fn retry_after_ms(header: Option<str>) -> u64 {
+    let raw = match header {
+        .Some(h) => h.trim()
+        .None => return 60_000u64
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(sec) => {
+            let capped = if sec > 3600u64 { 3600u64 } else { sec }
+            capped * 1000u64
+        }
+        .None => 60_000u64
+    }
+}
+
+pub fn next_claim_replace(close_code: u16, close_reason: str) -> bool {
+    !(close_code == 1012u16 && close_reason == "Server host replaced")
+}
+
+pub fn sendable_ws_close_code(code: u16) -> u16 {
+    if code == 1005u16 { return 1000u16 }
+    let valid = (code >= 1000u16 && code <= 1014u16 && code != 1004u16 && code != 1006u16)
+        || (code >= 3000u16 && code <= 4999u16)
+    if valid { code } else { 1011u16 }
+}
+
+pub fn is_valid_header_value(v: str) -> bool {
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 { return false }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub enum WsChannelAuthPlan {
+    TicketOnly { ticket: str }
+    BearerOnly
+    TicketThenBearer { ticket: str }
+    FailNoRetry { code: u16 }
+}
+
+/// Plans auth for a WebSocket channel pairing (`remote-socket.ts`).
+pub fn plan_ws_channel_auth(ticket: Option<str>, ticket_refused_401: bool) -> WsChannelAuthPlan {
+    match ticket {
+        .None => .BearerOnly
+        .Some(t) => {
+            if !is_valid_header_value(t) {
+                return .FailNoRetry { code: 1011u16 }
+            }
+            if ticket_refused_401 {
+                .BearerOnly
+            } else {
+                .TicketThenBearer { ticket: t.clone() }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Access Report Queue & Remote Host Controller (`access-report.ts`, `remote.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AccessReportRecord {
+    pub server_id: str
+    pub users: Vec<str>
+    pub admissions: Vec<str>
+    pub bearer: str
+}
+
+@derive(Eq, Show)
+pub struct LoginAttemptState {
+    pub id: str
+    pub remote: bool
+    pub outcome: str // "waiting" | "done" | "failed"
+    pub reason: Option<str>
+    pub user_code: str
+}
+
+pub struct RemoteHostController {
+    pub signed_in: bool
+    pub account_principal: str
+    pub account_org: str
+    pub current_sign_in_id: str
+    pub gateway: str
+    pub shell: Option<str>
+    pub device_name: str
+    pub chosen_name: Option<str>
+    pub remote_on: bool
+    pub lock: PolicyLockState
+    pub server_id: Option<str>
+    pub server_id_owner_key: str
+    pub server_id_seq: u64
+    pub status: RemoteStatus
+    pub addresses: Option<RadiusAddresses>
+    pub bearer_seq: u64
+    pub reports: Vec<AccessReportRecord>
+    pub report_in_flight: bool
+    pub pending_off_report: bool
+    pub watching_roles: bool
+    pub renames: Vec<(str, str)>
+    pub pending_rename_on_connect: bool
+    pub error_logs: Vec<str>
+    pub active_attempt: Option<LoginAttemptState>
+    pub active_host_links: u64
+    pub committed_users: Set<str>
+    pub roster_users: Vec<str>
+    pub admissions: Vec<str>
+}
+
+pub fn RemoteHostController.new(gateway: str, shell: Option<str>, device_name: str) -> RemoteHostController {
+    RemoteHostController {
+        signed_in: false,
+        account_principal: "",
+        account_org: "",
+        current_sign_in_id: "",
+        gateway: gateway.clone(),
+        shell: match shell { .Some(s) => .Some(s.clone()), .None => .None },
+        device_name: device_name.clone(),
+        chosen_name: .None,
+        remote_on: false,
+        lock: .Open,
+        server_id: .None,
+        server_id_owner_key: "",
+        server_id_seq: 0u64,
+        status: .Off,
+        addresses: .None,
+        bearer_seq: 0u64,
+        reports: [],
+        report_in_flight: false,
+        pending_off_report: false,
+        watching_roles: false,
+        renames: [],
+        pending_rename_on_connect: false,
+        error_logs: [],
+        active_attempt: .None,
+        active_host_links: 0u64,
+        committed_users: Set.new(),
+        roster_users: [],
+        admissions: [],
+    }
+}
+
+pub fn RemoteHostController.effective_name(c: RemoteHostController) -> str {
+    match c.chosen_name {
+        .Some(n) => n.clone()
+        .None => c.device_name.clone()
+    }
+}
+
+pub fn RemoteHostController.status_name(c: RemoteHostController) -> Option<str> {
+    match c.chosen_name {
+        .Some(n) => .Some(n.clone())
+        .None => .None
+    }
+}
+
+priv fn rh_ensure_server_id(mut c: RemoteHostController) -> str {
+    let key = "${c.gateway}|${c.account_principal}|${c.account_org}"
+    if c.server_id is .Some(existing) {
+        if c.server_id_owner_key == key {
+            return existing.clone()
+        }
+    }
+    c.server_id_seq += 1u64
+    let n = c.server_id_seq
+    let tail = if n < 10u64 { "00000000000$n" } else { "0000000000$n" }
+    let sid = "01941234-5678-7000-8000-$tail"
+    c.server_id = .Some(sid.clone())
+    c.server_id_owner_key = key
+    sid
+}
+
+priv fn rh_next_bearer(mut c: RemoteHostController) -> str {
+    c.bearer_seq += 1u64
+    "bearer-${c.bearer_seq}"
+}
+
+pub fn RemoteHostController.sign_in(
+    mut c: RemoteHostController,
+    principal: str,
+    org: str,
+    sign_in_id: str
+) -> () {
+    c.signed_in = true
+    c.account_principal = principal.clone()
+    c.account_org = org.clone()
+    c.current_sign_in_id = sign_in_id.clone()
+    if c.remote_on && c.lock != .HeldClosed {
+        let _ = c.connect()
+    }
+}
+
+pub fn RemoteHostController.sign_out(mut c: RemoteHostController) -> () {
+    c.signed_in = false
+    c.current_sign_in_id = ""
+    c.active_attempt = .None
+    c.disconnect(false)
+}
+
+pub fn RemoteHostController.set_remote(
+    mut c: RemoteHostController,
+    is_owner: bool,
+    on: bool,
+    expected_sign_in: Option<str>
+) -> () fails { RadiusProblem } {
+    if !is_owner {
+        fail radius_problem("ownerOnlyRemote", "only an owner may turn remote access on or off")
+    }
+    if expected_sign_in is .Some(exp) {
+        if exp != c.current_sign_in_id {
+            fail radius_problem("invalid", "sign-in mismatch")
+        }
+    }
+    if c.lock == .LockedOff && on {
+        fail radius_problem("forbidden", "remote access is locked off")
+    }
+    if c.lock == .LockedOn && !on {
+        fail radius_problem("forbidden", "remote access is locked on")
+    }
+    c.remote_on = on
+    if on && c.signed_in && c.lock != .HeldClosed {
+        let _ = c.connect()
+    } else if !on {
+        c.disconnect(true)
+    }
+}
+
+pub fn RemoteHostController.apply_policy(mut c: RemoteHostController, lock: PolicyLockState) -> () {
+    c.lock = lock
+    if lock == .HeldClosed {
+        c.active_host_links = 0u64
+        c.status = .Off
+        return
+    }
+    if lock == .LockedOff && c.remote_on {
+        c.remote_on = false
+        c.disconnect(true)
+    } else if c.remote_on && c.signed_in && c.active_host_links == 0u64 {
+        let _ = c.connect()
+    }
+}
+
+pub fn RemoteHostController.connect(mut c: RemoteHostController) -> str {
+    let sid = rh_ensure_server_id(mut c)
+    let _bearer = rh_next_bearer(mut c)
+    c.active_host_links = 1u64
+    c.watching_roles = true
+    c.pending_rename_on_connect = false
+    let url: Option<str> = match c.shell {
+        .Some(sh) => .Some(radius_shell_page_of(sh, c.account_org, sid))
+        .None => .None
+    }
+    c.status = .Online { url }
+    sid
+}
+
+pub fn RemoteHostController.disconnect(mut c: RemoteHostController, emit_empty_report: bool) -> () {
+    c.active_host_links = 0u64
+    c.watching_roles = false
+    c.status = .Off
+    c.addresses = .None
+    if emit_empty_report {
+        if c.report_in_flight {
+            c.pending_off_report = true
+        } else {
+            let sid = match c.server_id { .Some(s) => s.clone(), .None => "" }
+            c.reports.push(AccessReportRecord {
+                server_id: sid,
+                users: [],
+                admissions: [],
+                bearer: rh_next_bearer(mut c),
+            })
+        }
+    }
+}
+
+pub fn RemoteHostController.set_addresses(mut c: RemoteHostController, addrs: RadiusAddresses) -> () {
+    c.addresses = .Some(RadiusAddresses { origin: addrs.origin.clone(), join_url: addrs.join_url.clone() })
+}
+
+pub fn RemoteHostController.invite_url(c: RemoteHostController, token: str) -> str {
+    if !c.remote_on {
+        return "$INVITE_PATH#$token"
+    }
+    match c.addresses {
+        .Some(a) => "${a.join_url}/$token"
+        .None => "$INVITE_PATH#$token"
+    }
+}
+
+pub fn RemoteHostController.public_base_url(c: RemoteHostController) -> Option<str> {
+    if !c.remote_on { return .None }
+    match (c.shell, c.server_id) {
+        (.Some(sh), .Some(sid)) => .Some(radius_shell_page_of(sh, c.account_org, sid))
+        _ => .None
+    }
+}
+
+pub fn RemoteHostController.set_remote_name(
+    mut c: RemoteHostController,
+    is_owner: bool,
+    raw_name: Option<str>,
+    rename_http_status: u16
+) -> () fails { RadiusProblem } {
+    if !is_owner {
+        fail radius_problem("ownerOnlyName", "only an owner may rename the Pi")
+    }
+    c.chosen_name = match raw_name {
+        .Some(n) => normal_remote_name(n)
+        .None => .None
+    }
+    if c.active_host_links > 0u64 {
+        let sid = match c.server_id { .Some(s) => s.clone(), .None => "" }
+        let eff = c.effective_name()
+        c.renames.push((sid, eff))
+        if rename_http_status >= 400u16 {
+            c.error_logs.push("radius: sending the Pi's name failed ($rename_http_status)")
+            c.pending_rename_on_connect = true
+        }
+    }
+}
+
+pub fn RemoteHostController.push_access_report(
+    mut c: RemoteHostController,
+    users: Vec<str>,
+    admissions: Vec<str>,
+    http_status: u16
+) -> () {
+    if !c.watching_roles { return }
+    let sid = match c.server_id { .Some(s) => s.clone(), .None => "" }
+    // Exclude owner's roster identity.
+    let filtered: Vec<str> = []
+    for u in users {
+        if u != c.account_principal {
+            filtered.push(u.clone())
+        }
+    }
+    let bearer = rh_next_bearer(mut c)
+    c.reports.push(AccessReportRecord {
+        server_id: sid,
+        users: filtered.clone(),
+        admissions: admissions.clone(),
+        bearer,
+    })
+    if http_status >= 200u16 && http_status < 300u16 {
+        let next_set: Set<str> = Set.new()
+        for u in filtered {
+            next_set.insert(u.clone())
+        }
+        c.committed_users = next_set
+    } else {
+        c.error_logs.push("radius: reporting who may reach this Pi failed ($http_status)")
+    }
+}
+
+pub fn RemoteHostController.finish_in_flight_report(mut c: RemoteHostController) -> () {
+    c.report_in_flight = false
+    if c.pending_off_report {
+        c.pending_off_report = false
+        let sid = match c.server_id { .Some(s) => s.clone(), .None => "" }
+        c.reports.push(AccessReportRecord {
+            server_id: sid,
+            users: [],
+            admissions: [],
+            bearer: rh_next_bearer(mut c),
+        })
+    }
+}
+
+pub fn RemoteHostController.start_login(
+    mut c: RemoteHostController,
+    attempt_id: str,
+    remote: bool,
+    renews: Option<str>,
+    user_code: str
+) -> LoginAttemptState {
+    if renews is .Some(old_id) {
+        if c.active_attempt is .Some(cur) {
+            if cur.id != old_id {
+                return LoginAttemptState {
+                    id: cur.id.clone(),
+                    remote: cur.remote,
+                    outcome: cur.outcome.clone(),
+                    reason: match cur.reason { .Some(r) => .Some(r.clone()), .None => .None },
+                    user_code: cur.user_code.clone(),
+                }
+            }
+        }
+    }
+    let st = LoginAttemptState {
+        id: attempt_id.clone(),
+        remote,
+        outcome: "waiting",
+        reason: .None,
+        user_code: user_code.clone(),
+    }
+    c.active_attempt = .Some(LoginAttemptState {
+        id: st.id.clone(),
+        remote: st.remote,
+        outcome: st.outcome.clone(),
+        reason: .None,
+        user_code: st.user_code.clone(),
+    })
+    st
+}
+
+pub fn RemoteHostController.approve_login(
+    mut c: RemoteHostController,
+    attempt_id: str,
+    principal: str,
+    org: str,
+    sign_in_id: str
+) -> () {
+    let cur = match c.active_attempt {
+        .Some(a) => a
+        .None => return
+    }
+    if cur.id != attempt_id || cur.outcome != "waiting" { return }
+    c.sign_in(principal, org, sign_in_id)
+    let reason: Option<str> = .None
+    if cur.remote {
+        if c.lock == .LockedOff {
+            reason = .Some("remote access is locked off")
+        } else {
+            c.remote_on = true
+            let _ = c.connect()
+        }
+    }
+    c.active_attempt = .Some(LoginAttemptState {
+        id: cur.id.clone(),
+        remote: cur.remote,
+        outcome: "done",
+        reason,
+        user_code: cur.user_code.clone(),
+    })
+}
+
+pub fn RemoteHostController.deny_login(mut c: RemoteHostController, attempt_id: str, why: str) -> () {
+    let cur = match c.active_attempt {
+        .Some(a) => a
+        .None => return
+    }
+    if cur.id != attempt_id { return }
+    c.active_attempt = .Some(LoginAttemptState {
+        id: cur.id.clone(),
+        remote: cur.remote,
+        outcome: "failed",
+        reason: .Some(why.clone()),
+        user_code: cur.user_code.clone(),
+    })
+}
+
+/// Simulates a plugin reload: closes the old link, preserves device-policy lock and server id,
+/// and reconnects as the same server when `remote_on && signed_in`.
+pub fn RemoteHostController.reload_plugin(mut c: RemoteHostController) -> () {
+    c.active_host_links = 0u64
+    if c.remote_on && c.signed_in && c.lock != .HeldClosed && c.lock != .LockedOff {
+        let _ = c.connect()
+    }
+}

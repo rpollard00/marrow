@@ -1,0 +1,893 @@
+/// Kept-thing sync (`keepOne`), Radius MCP server sync (`McpSync` + `McpSignInSource`),
+/// Radius model provider sync (`ProviderSync` + `RadiusModels`), per-sign-in model lists
+/// (`ModelsLists`), typed gateway model catalog (`GatewayModelsService`), and Settings view.
+namespace marrow.ribo_radius
+
+pub const MCP_KEY: str = "pi.radius.mcp"
+pub const MCP_NAME: str = "radius"
+pub const MCP_SOURCE: str = "pi.radius"
+pub const MODELS_KEY: str = "models"
+pub const RADIUS_ACCOUNT_KIND: str = "pi.radius.account"
+pub const RADIUS_MODELS_KIND: str = "pi.radius.models"
+pub const MCP_SERVER_KIND: str = "pi.mcp.server"
+
+// ============================================================================
+// Device Policy & Kept-Thing State Machine (`kept-thing.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum KeptPlace {
+    None
+    Making
+    Made { thing: str }
+    Going { thing: str }
+}
+
+@derive(Eq, Show)
+pub struct KeptDoc {
+    pub on: bool
+    pub place: KeptPlace
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyLockState {
+    Open
+    LockedOn
+    LockedOff
+    HeldClosed
+}
+
+@derive(Eq, Show)
+pub struct LockedKeepEntry {
+    pub kind: str
+    pub key: str
+    pub lock_kind: str
+    pub lock_field: str
+}
+
+/// Returns the device policy `LockedKeeps` entries registered by the Radius plugin.
+pub fn radius_locked_keeps() -> Vec<LockedKeepEntry> {
+    [
+        LockedKeepEntry {
+            kind: RADIUS_MODELS_KIND,
+            key: MODELS_KEY,
+            lock_kind: RADIUS_ACCOUNT_KIND,
+            lock_field: "models",
+        },
+        LockedKeepEntry {
+            kind: MCP_SERVER_KIND,
+            key: MCP_KEY,
+            lock_kind: RADIUS_ACCOUNT_KIND,
+            lock_field: "tools",
+        },
+    ]
+}
+
+/// Derives a deterministic thing id from `(workspace, kind, key)`.
+pub fn kept_thing_id_for(workspace: str, kind: str, key: str) -> str {
+    "$workspace::$kind::$key"
+}
+
+pub fn radius_mcp_url(gateway: str) -> str {
+    let end = gateway.len()
+    while end > 0u64 && gateway.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    "${gateway[0..end]}/mcp"
+}
+
+@derive(Eq, Show)
+pub struct KeptThingRow {
+    pub thing: str
+    pub name: str
+    pub kind: str
+    pub workspace: str
+    pub made_by_plugin: str
+    pub transport_url: str
+    pub source: str
+    pub archived: bool
+}
+
+/// Real in-process kept-thing coordinator matching `kept-thing.ts`, `mcp-sync.ts`, and `provider-sync.ts`.
+pub struct KeptSyncEngine {
+    pub field: str
+    pub kind: str
+    pub key: str
+    pub name: str
+    pub pi_workspace: str
+    pub doc: KeptDoc
+    pub policy_lock: PolicyLockState
+    pub make_restricted: bool
+    pub signed_in: bool
+    pub gateway: str
+    pub bearer: str
+    pub things: Vec<KeptThingRow>
+    pub error_logs: Vec<str>
+    pub pass_in_flight: bool
+    pub queued_jobs: u64
+    pub removal_held: bool
+}
+
+pub fn KeptSyncEngine.new(field: str, kind: str, key: str, name: str, pi_workspace: str) -> KeptSyncEngine {
+    KeptSyncEngine {
+        field: field.clone(),
+        kind: kind.clone(),
+        key: key.clone(),
+        name: name.clone(),
+        pi_workspace: pi_workspace.clone(),
+        doc: KeptDoc { on: true, place: .None },
+        policy_lock: .Open,
+        make_restricted: false,
+        signed_in: false,
+        gateway: DEFAULT_GATEWAY.clone(),
+        bearer: "",
+        things: [],
+        error_logs: [],
+        pass_in_flight: false,
+        queued_jobs: 0u64,
+        removal_held: false,
+    }
+}
+
+pub fn KeptSyncEngine.effects_open(eng: KeptSyncEngine) -> bool {
+    eng.policy_lock != .HeldClosed
+}
+
+pub fn KeptSyncEngine.has_thing(eng: KeptSyncEngine, thing_id: str) -> bool {
+    for t in eng.things {
+        if t.thing == thing_id { return true }
+    }
+    false
+}
+
+pub fn KeptSyncEngine.find_thing(eng: KeptSyncEngine, thing_id: str) -> Option<KeptThingRow> {
+    for t in eng.things {
+        if t.thing == thing_id {
+            return .Some(KeptThingRow {
+                thing: t.thing.clone(),
+                name: t.name.clone(),
+                kind: t.kind.clone(),
+                workspace: t.workspace.clone(),
+                made_by_plugin: t.made_by_plugin.clone(),
+                transport_url: t.transport_url.clone(),
+                source: t.source.clone(),
+                archived: t.archived,
+            })
+        }
+    }
+    .None
+}
+
+priv fn ks_write_doc(
+    mut eng: KeptSyncEngine,
+    new_on: Option<bool>,
+    new_place: Option<KeptPlace>,
+    from_policy: bool
+) -> () fails { RadiusProblem } {
+    let from_on = eng.doc.on
+    let to_on = new_on ?? from_on
+    if !from_policy && to_on != from_on {
+        if eng.policy_lock == .LockedOn && !to_on {
+            fail radius_problem("policyLocked", "switch locked on by device policy")
+        }
+        if eng.policy_lock == .LockedOff && to_on {
+            fail radius_problem("policyLocked", "switch locked off by device policy")
+        }
+    }
+    eng.doc.on = to_on
+    if new_place is .Some(p) {
+        eng.doc.place = match p {
+            .None => .None
+            .Making => .Making
+            .Made { thing } => .Made { thing: thing.clone() }
+            .Going { thing } => .Going { thing: thing.clone() }
+        }
+    }
+}
+
+priv fn ks_remove_from_vec(mut eng: KeptSyncEngine, thing_id: str) -> () {
+    let next: Vec<KeptThingRow> = []
+    for t in eng.things {
+        if t.thing != thing_id {
+            next.push(KeptThingRow {
+                thing: t.thing.clone(),
+                name: t.name.clone(),
+                kind: t.kind.clone(),
+                workspace: t.workspace.clone(),
+                made_by_plugin: t.made_by_plugin.clone(),
+                transport_url: t.transport_url.clone(),
+                source: t.source.clone(),
+                archived: t.archived,
+            })
+        }
+    }
+    eng.things = next
+}
+
+priv fn ks_is_thing_kept(eng: KeptSyncEngine, thing_id: str) -> bool {
+    let expected = kept_thing_id_for(eng.pi_workspace, eng.kind, eng.key)
+    eng.policy_lock == .LockedOn && thing_id == expected
+}
+
+/// Checks if a caller (owner or workspace op) can remove a kept thing.
+pub fn KeptSyncEngine.remove_by_hand(
+    mut eng: KeptSyncEngine,
+    thing_id: str
+) -> () fails { RadiusProblem } {
+    if ks_is_thing_kept(eng, thing_id) {
+        fail radius_problem("policyKept", "kept on by device policy lock")
+    }
+    if eng.find_thing(thing_id) is .Some(row) {
+        if row.archived {
+            fail radius_problem("notHere", "thing is in an archived workspace")
+        }
+    }
+    ks_remove_from_vec(mut eng, thing_id)
+    eng.gone(thing_id)
+}
+
+pub fn KeptSyncEngine.archive_workspace(
+    mut eng: KeptSyncEngine,
+    workspace: str,
+    archived: bool,
+    by_server: bool
+) -> () fails { RadiusProblem } {
+    if archived && !by_server {
+        for t in eng.things {
+            if t.workspace == workspace && ks_is_thing_kept(eng, t.thing) {
+                fail radius_problem("policyKeptInside", "workspace holds a kept thing")
+            }
+        }
+    }
+    for i in 0..eng.things.len() {
+        if eng.things[i].workspace == workspace {
+            eng.things[i].archived = archived
+        }
+    }
+}
+
+pub fn KeptSyncEngine.remove_workspace(
+    mut eng: KeptSyncEngine,
+    workspace: str,
+    by_server: bool
+) -> () fails { RadiusProblem } {
+    if !by_server {
+        for t in eng.things {
+            if t.workspace == workspace && ks_is_thing_kept(eng, t.thing) {
+                fail radius_problem("policyKeptInside", "workspace holds a kept thing")
+            }
+        }
+    }
+    let removed: Vec<str> = []
+    let kept: Vec<KeptThingRow> = []
+    for t in eng.things {
+        if t.workspace == workspace {
+            removed.push(t.thing.clone())
+        } else {
+            kept.push(KeptThingRow {
+                thing: t.thing.clone(),
+                name: t.name.clone(),
+                kind: t.kind.clone(),
+                workspace: t.workspace.clone(),
+                made_by_plugin: t.made_by_plugin.clone(),
+                transport_url: t.transport_url.clone(),
+                source: t.source.clone(),
+                archived: t.archived,
+            })
+        }
+    }
+    eng.things = kept
+    for id in removed {
+        eng.gone(id)
+    }
+}
+
+pub fn KeptSyncEngine.move_to_workspace(
+    mut eng: KeptSyncEngine,
+    thing_id: str,
+    target_workspace: str
+) -> () {
+    for i in 0..eng.things.len() {
+        if eng.things[i].thing == thing_id {
+            eng.things[i].workspace = target_workspace.clone()
+            return
+        }
+    }
+}
+
+priv fn ks_forget(mut eng: KeptSyncEngine, thing_id: str) -> bool {
+    let res = try ks_write_doc(mut eng, .Some(false), .Some(.None), false)
+    match res {
+        .Ok(()) => false
+        .Err(_) => {
+            match eng.doc.place {
+                .Made { thing } if thing == thing_id => {
+                    eng.doc.place = .None
+                }
+                .Going { thing } if thing == thing_id => {
+                    eng.doc.place = .None
+                }
+                _ => {}
+            }
+            true
+        }
+    }
+}
+
+priv fn ks_keep_made(mut eng: KeptSyncEngine, thing_id: str) -> () {
+    if eng.doc.place is .Going { thing } {
+        if thing != thing_id { return }
+        let res = try ks_write_doc(mut eng, .Some(true), .Some(.Made { thing: thing_id.clone() }), false)
+        if res.is_err() {
+            eng.doc.place = .Made { thing: thing_id.clone() }
+        }
+    }
+}
+
+priv fn ks_remove_going(mut eng: KeptSyncEngine, thing_id: str) -> () fails { RadiusProblem } {
+    if ks_is_thing_kept(eng, thing_id) {
+        ks_keep_made(mut eng, thing_id)
+        fail radius_problem("policyKept", "lock kept thing during removal")
+    }
+    if eng.find_thing(thing_id) is .Some(row) {
+        if row.archived {
+            ks_keep_made(mut eng, thing_id)
+            fail radius_problem("notHere", "thing is in an archived workspace")
+        }
+    }
+    ks_remove_from_vec(mut eng, thing_id)
+    if eng.doc.place is .Going { thing } {
+        if thing == thing_id {
+            eng.doc.place = .None
+        }
+    }
+}
+
+/// Reconciles `doc.place` against the store (crash recovery for `going` and missing `made`).
+pub fn KeptSyncEngine.reconcile(mut eng: KeptSyncEngine) -> () fails { RadiusProblem } {
+    match eng.doc.place {
+        .None => {}
+        .Making => {}
+        .Made { thing } => {
+            let tid = thing.clone()
+            if !eng.has_thing(tid) {
+                let _ = ks_forget(mut eng, tid)
+            }
+        }
+        .Going { thing } => {
+            let tid = thing.clone()
+            if eng.has_thing(tid) {
+                ks_remove_going(mut eng, tid)?
+            } else {
+                eng.doc.place = .None
+            }
+        }
+    }
+}
+
+priv fn ks_make_one(mut eng: KeptSyncEngine) -> () fails { RadiusProblem } {
+    eng.doc.place = .Making
+    if eng.make_restricted {
+        eng.doc.place = .None
+        let what = if eng.kind == MCP_SERVER_KIND { "MCP server" } else { "model provider" }
+        eng.error_logs.push("radius: the $what was not made: restricted")
+        fail radius_problem("restricted", "the $what was not made")
+    }
+    let id = kept_thing_id_for(eng.pi_workspace, eng.kind, eng.key)
+    if !eng.has_thing(id) {
+        let url = if eng.kind == MCP_SERVER_KIND { radius_mcp_url(eng.gateway) } else { "" }
+        let src = if eng.kind == MCP_SERVER_KIND { MCP_SOURCE } else { "" }
+        eng.things.push(KeptThingRow {
+            thing: id.clone(),
+            name: eng.name.clone(),
+            kind: eng.kind.clone(),
+            workspace: eng.pi_workspace.clone(),
+            made_by_plugin: RADIUS_PLUGIN_NAME,
+            transport_url: url,
+            source: src,
+            archived: false,
+        })
+    }
+    eng.doc.place = .Made { thing: id.clone() }
+    eng.reconcile()?
+}
+
+/// Executes one serialized sync pass (`follow`).
+pub fn KeptSyncEngine.follow(mut eng: KeptSyncEngine) -> () fails { RadiusProblem } {
+    if !eng.effects_open() { return }
+    eng.reconcile()?
+    if !eng.doc.on {
+        let made_id: Option<str> = match eng.doc.place {
+            .Made { thing } => .Some(thing.clone())
+            _ => .None
+        }
+        if made_id is .Some(tid) {
+            eng.doc.place = .Going { thing: tid.clone() }
+            if eng.removal_held {
+                return
+            }
+            ks_remove_going(mut eng, tid)?
+        }
+        return
+    }
+    if eng.signed_in && (eng.doc.place is .None || eng.doc.place is .Making) {
+        ks_make_one(mut eng)?
+    }
+}
+
+/// Startup pass: runs `follow` and suppresses `policyKept` refusals from being logged as failures.
+pub fn KeptSyncEngine.start_pass(mut eng: KeptSyncEngine) -> () {
+    let res = try eng.follow()
+    if res is .Err(prob) {
+        if prob.key != "policyKept" && prob.key != "restricted" {
+            eng.error_logs.push(prob.format())
+        }
+    }
+}
+
+/// Resumes a held removal after a concurrent policy lock or archive arrived.
+pub fn KeptSyncEngine.finish_held_removal(mut eng: KeptSyncEngine) -> () fails { RadiusProblem } {
+    eng.removal_held = false
+    let held_id: Option<str> = match eng.doc.place {
+        .Going { thing } => .Some(thing.clone())
+        _ => .None
+    }
+    if held_id is .Some(tid) {
+        ks_remove_going(mut eng, tid)?
+    }
+}
+
+/// Owner switch write + pass (`setOn`).
+pub fn KeptSyncEngine.set_on(
+    mut eng: KeptSyncEngine,
+    is_owner: bool,
+    on: bool
+) -> () fails { RadiusProblem } {
+    if !is_owner {
+        let key = if eng.field == "tools" { "ownerOnlyTools" } else { "ownerOnlyModels" }
+        fail radius_problem(key, "only an owner may change this switch")
+    }
+    eng.queued_jobs += 1u64
+    ks_write_doc(mut eng, .Some(on), .None, false)?
+    eng.follow()?
+}
+
+/// Store-only switch write (`writeSwitch`), returning immediately before the pass runs.
+pub fn KeptSyncEngine.write_switch(mut eng: KeptSyncEngine, on: bool) -> () fails { RadiusProblem } {
+    ks_write_doc(mut eng, .Some(on), .None, false)?
+}
+
+/// Applies device policy (`pi.json`) update for this switch.
+pub fn KeptSyncEngine.apply_policy(
+    mut eng: KeptSyncEngine,
+    lock: PolicyLockState,
+    forced_value: Option<bool>,
+    restricted: bool
+) -> () {
+    let prev_restricted = eng.make_restricted
+    eng.policy_lock = lock
+    eng.make_restricted = restricted
+    if forced_value is .Some(v) {
+        eng.doc.on = v
+    }
+    if lock == .HeldClosed { return }
+    if prev_restricted && !restricted && eng.doc.on {
+        eng.start_pass()
+        return
+    }
+    eng.start_pass()
+}
+
+/// Handles deletion notification (`gone`).
+pub fn KeptSyncEngine.gone(mut eng: KeptSyncEngine, thing_id: str) -> () {
+    match eng.doc.place {
+        .Made { thing } if thing == thing_id => {
+            if ks_forget(mut eng, thing_id) {
+                eng.start_pass()
+            }
+        }
+        .Going { thing } if thing == thing_id => {
+            eng.doc.place = .None
+            if eng.doc.on {
+                eng.start_pass()
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Signs in and runs sync pass.
+pub fn KeptSyncEngine.sign_in(mut eng: KeptSyncEngine, gateway: str, bearer: str) -> () {
+    eng.signed_in = true
+    eng.gateway = gateway.clone()
+    eng.bearer = bearer.clone()
+    eng.start_pass()
+}
+
+/// Signs out (kept things stay in Pi).
+pub fn KeptSyncEngine.sign_out(mut eng: KeptSyncEngine) -> () {
+    eng.signed_in = false
+    eng.bearer = ""
+}
+
+/// Returns the MCP sign-in source URL (undefined while off, signed out, or held closed).
+pub fn KeptSyncEngine.mcp_source_url(eng: KeptSyncEngine) -> Option<str> {
+    if !eng.signed_in || !eng.doc.on || !eng.effects_open() { return .None }
+    .Some(radius_mcp_url(eng.gateway))
+}
+
+/// Returns the MCP sign-in source token (undefined while off, signed out, or held closed).
+pub fn KeptSyncEngine.mcp_source_token(eng: KeptSyncEngine) -> Option<str> {
+    if !eng.signed_in || !eng.doc.on || !eng.effects_open() { return .None }
+    .Some(eng.bearer.clone())
+}
+
+/// Refuses manual creation or transport edits using `pi.radius` MCP sign-in source.
+pub fn check_mcp_source_mutation(source: str) -> () fails { RadiusProblem } {
+    if source == MCP_SOURCE {
+        fail radius_problem("sourceFixed", "source is fixed to pi.radius")
+    }
+}
+
+/// Authorizes Radius models provider (`RadiusModels.authorize`).
+pub fn KeptSyncEngine.authorize_models(eng: KeptSyncEngine) -> str fails { RadiusProblem } {
+    if !eng.doc.on {
+        fail radius_problem("modelsOff", "Radius models are turned off")
+    }
+    if !eng.effects_open() {
+        fail radius_problem("accountPolicyApplying", "device policy is being applied")
+    }
+    if !eng.signed_in || eng.bearer.is_empty() {
+        fail radius_problem("notSignedIn", "not signed in")
+    }
+    eng.bearer.clone()
+}
+
+/// Refuses manual `signInAgain` on Radius managed models provider.
+pub fn radius_models_sign_in_again() -> () fails { RadiusProblem } {
+    fail radius_problem("modelsSignIn", "sign in under Global -> Radius connection")
+}
+
+/// Refuses manual creation of `RadiusModels`.
+pub fn radius_models_make_by_hand() -> () fails { RadiusProblem } {
+    fail radius_problem("forbidden", "Radius models cannot be made by hand")
+}
+
+// ============================================================================
+// Per-Sign-In Model Lists & Typed Catalog (`models-lists.ts` / `radius-models.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct GatewayModelDef {
+    pub id: str
+    pub name: str
+    pub model_type: str // "chat" | "image" | "classifier"
+    pub base_url: str
+    pub provider: str
+    pub has_complete_cost: bool
+}
+
+@derive(Eq, Show)
+pub struct StoredSignInList {
+    pub sign_in: str
+    pub models: Vec<GatewayModelDef>
+    pub checked_at_ms: u64
+    pub source: str
+    pub corrupt: bool
+}
+
+/// Filters usable models (complete cost, unique id preserving first occurrence).
+pub fn filter_usable_models(raw: Vec<GatewayModelDef>) -> Vec<GatewayModelDef> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<GatewayModelDef> = []
+    for m in raw {
+        if !m.has_complete_cost { continue }
+        if seen.contains(m.id) { continue }
+        seen.insert(m.id.clone())
+        out.push(GatewayModelDef {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            model_type: m.model_type.clone(),
+            base_url: m.base_url.clone(),
+            provider: m.provider.clone(),
+            has_complete_cost: true,
+        })
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ModelCatalogStatus {
+    Listed
+    Failed { key: str, details: str }
+}
+
+pub struct ModelsListsStore {
+    pub rows: Map<str, StoredSignInList>
+    pub current_sign_in: Option<str>
+    pub usable: bool
+    pub gateway_base_url: str
+    pub gateway_valid: bool
+    pub provider_load_count: u64
+    pub chat_rows: Vec<str>
+    pub typed_rows: Vec<(str, str)>
+    pub definitions: Map<str, GatewayModelDef>
+    pub catalog: ModelCatalogStatus
+    pub refreshed_at: ModelsRefreshedAt
+    pub next_due_ms: u64
+    pub in_flight_sign_in: Option<str>
+    pub reports: Vec<str>
+}
+
+pub fn ModelsListsStore.new(gateway_base_url: str, gateway_valid: bool) -> ModelsListsStore {
+    ModelsListsStore {
+        rows: Map.new(),
+        current_sign_in: .None,
+        usable: false,
+        gateway_base_url: gateway_base_url.clone(),
+        gateway_valid,
+        provider_load_count: 0u64,
+        chat_rows: [],
+        typed_rows: [],
+        definitions: Map.new(),
+        catalog: .Listed,
+        refreshed_at: .None,
+        next_due_ms: std.u64.MAX,
+        in_flight_sign_in: .None,
+        reports: [],
+    }
+}
+
+priv fn ks_apply_models_view(mut st: ModelsListsStore, models: Vec<GatewayModelDef>, checked_at: u64) -> () {
+    let chat: Vec<str> = []
+    let chat_ids: Set<str> = Set.new()
+    let defs: Map<str, GatewayModelDef> = Map.new()
+    for m in models {
+        if m.model_type == "chat" {
+            chat.push(m.id.clone())
+            chat_ids.insert(m.id.clone())
+            defs.insert(m.id.clone(), GatewayModelDef {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                model_type: m.model_type.clone(),
+                base_url: m.base_url.clone(),
+                provider: m.provider.clone(),
+                has_complete_cost: m.has_complete_cost,
+            })
+        }
+    }
+    let typed: Vec<(str, str)> = []
+    for m in models {
+        if (m.model_type == "image" || m.model_type == "classifier") && !chat_ids.contains(m.id) {
+            typed.push((m.model_type.clone(), m.id.clone()))
+            defs.insert(m.id.clone(), GatewayModelDef {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                model_type: m.model_type.clone(),
+                base_url: m.base_url.clone(),
+                provider: m.provider.clone(),
+                has_complete_cost: m.has_complete_cost,
+            })
+        }
+    }
+    st.chat_rows = chat
+    st.typed_rows = typed
+    st.definitions = defs
+    st.catalog = .Listed
+    st.refreshed_at = if checked_at == 0u64 { .Never } else { .Refreshed { at_ms: checked_at } }
+}
+
+/// Follows `sign_in` (`None`: signed out): deletes other sign-ins' rows, restores saved list offline.
+pub fn ModelsListsStore.follow(mut st: ModelsListsStore, sign_in: Option<str>) -> () {
+    st.in_flight_sign_in = .None
+    st.current_sign_in = match sign_in { .Some(s) => .Some(s.clone()), .None => .None }
+    st.chat_rows = []
+    st.typed_rows = []
+    st.definitions = Map.new()
+    st.next_due_ms = std.u64.MAX
+    if !st.gateway_valid {
+        st.usable = false
+        st.catalog = .Listed
+        st.refreshed_at = .None
+        return
+    }
+    match st.current_sign_in {
+        .None => {
+            st.rows = Map.new()
+            st.usable = false
+            st.refreshed_at = .None
+        }
+        .Some(sid) => {
+            // keepOnly(sid)
+            let saved = st.rows.lookup(sid)
+            let kept: Map<str, StoredSignInList> = Map.new()
+            if saved is .Some(row) {
+                kept.insert(sid.clone(), row)
+            }
+            st.rows = kept
+            st.usable = true
+            match st.rows.lookup(sid) {
+                .None => {
+                    st.catalog = .Listed
+                    st.refreshed_at = .Never
+                    st.next_due_ms = 0u64
+                }
+                .Some(row) => {
+                    if row.corrupt {
+                        st.catalog = .Failed { key: "modelsUnlisted", details: "saved list unreadable" }
+                        st.refreshed_at = .Never
+                        st.next_due_ms = MODELS_RETRY_MS
+                    } else {
+                        st.provider_load_count += 1u64
+                        ks_apply_models_view(mut st, row.models, row.checked_at_ms)
+                        st.next_due_ms = if row.checked_at_ms == 0u64 { 0u64 } else { row.checked_at_ms + MODELS_REFRESH_MS }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes a sign-in's catalog using the host clock (`save_now_ms`), never `pi_ai_checked_at`.
+pub fn ModelsListsStore.write_list(
+    mut st: ModelsListsStore,
+    sign_in: str,
+    raw_models: Vec<GatewayModelDef>,
+    _pi_ai_checked_at: u64,
+    save_now_ms: u64,
+    source: str
+) -> () fails { RadiusProblem } {
+    let usable = filter_usable_models(raw_models)
+    if !raw_models.is_empty() && usable.is_empty() {
+        fail radius_problem("refreshFailed", "the gateway's list holds no usable model")
+    }
+    st.rows.insert(sign_in.clone(), StoredSignInList {
+        sign_in: sign_in.clone(),
+        models: usable,
+        checked_at_ms: save_now_ms,
+        source: source.clone(),
+        corrupt: false,
+    })
+}
+
+pub fn ModelsListsStore.begin_refresh(mut st: ModelsListsStore) -> str fails { RadiusProblem } {
+    if !st.usable || st.current_sign_in.is_none() {
+        fail radius_problem("notSignedIn", "no usable sign-in")
+    }
+    let sid = match st.current_sign_in {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    st.in_flight_sign_in = .Some(sid.clone())
+    sid
+}
+
+/// Completes a refresh started under `started_sign_in`.
+pub fn ModelsListsStore.finish_refresh(
+    mut st: ModelsListsStore,
+    started_sign_in: str,
+    save_now_ms: u64,
+    bearer: str,
+    timed_out: bool,
+    background: bool,
+    result: Result<Vec<GatewayModelDef>, str>
+) -> CheckOutcome fails { RadiusProblem } {
+    if st.current_sign_in != .Some(started_sign_in.clone()) {
+        return .Superseded
+    }
+    st.in_flight_sign_in = .None
+    if timed_out {
+        let reason = "the check didn't finish in ${GATEWAY_MS / 1000u64} s"
+        st.next_due_ms = save_now_ms + MODELS_RETRY_MS
+        if background {
+            st.reports.push("radius: Radius's models were not refreshed: $reason")
+        }
+        return .Failed { reason }
+    }
+    match result {
+        .Err(err) => {
+            let safe = redact_secret(err, bearer)
+            st.next_due_ms = save_now_ms + MODELS_RETRY_MS
+            st.reports.push("radius: Radius's models were not refreshed: $safe")
+            .Failed { reason: safe }
+        }
+        .Ok(raw_models) => {
+            let usable = filter_usable_models(raw_models)
+            if !raw_models.is_empty() && usable.is_empty() {
+                let reason = "the gateway's list holds no usable model"
+                st.next_due_ms = save_now_ms + MODELS_RETRY_MS
+                return .Failed { reason }
+            }
+            st.rows.insert(started_sign_in.clone(), StoredSignInList {
+                sign_in: started_sign_in.clone(),
+                models: usable,
+                checked_at_ms: save_now_ms,
+                source: st.gateway_base_url.clone(),
+                corrupt: false,
+            })
+            let saved = (try st.rows.get(started_sign_in)).ok() ?? fail radius_problem("refreshFailed", "missing saved list")
+            ks_apply_models_view(mut st, saved.models, saved.checked_at_ms)
+            st.next_due_ms = save_now_ms + MODELS_REFRESH_MS
+            .Done
+        }
+    }
+}
+
+/// Aborts any in-flight refresh on object stop without draining.
+pub fn ModelsListsStore.stop(mut st: ModelsListsStore) -> () {
+    st.in_flight_sign_in = .None
+}
+
+// ============================================================================
+// Radius Models Settings Face (`models-settings.tsx`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ModelsSettingsFace {
+    pub status_text: str
+    pub show_account_link: bool
+    pub account_link_href: Option<str>
+    pub show_sign_in_again: bool
+    pub show_models_row: bool
+    pub show_unlisted_notice: bool
+    pub unlisted_details: Option<str>
+    pub show_refreshed_row: bool
+    pub refreshed_label: str
+    pub show_refresh_button: bool
+    pub refresh_error: Option<str>
+    pub prompt_cache_retention: str
+    pub prompt_cache_warm: bool
+    pub prompt_cache_editable: bool
+}
+
+pub fn models_settings_face(
+    signed_in: bool,
+    has_account_access: bool,
+    has_manage: bool,
+    pi_workspace: str,
+    account_thing: str,
+    catalog: ModelCatalogStatus,
+    refreshed_at: ModelsRefreshedAt,
+    refresh_error: Option<str>,
+    retention: str,
+    warm: bool
+) -> ModelsSettingsFace {
+    let status_text = if signed_in {
+        "Signed in through Global → Radius connection"
+    } else {
+        "Global → Radius connection needs a sign-in"
+    }
+    let show_account_link = has_account_access
+    let account_link_href: Option<str> = if has_account_access {
+        .Some("/at/w/$pi_workspace/t/$account_thing/settings")
+    } else {
+        .None
+    }
+    let (show_unlisted_notice, unlisted_details): (bool, Option<str>) = match catalog {
+        .Listed => (false, .None)
+        .Failed { details, .. } => (true, .Some(details.clone()))
+    }
+    let show_refreshed_row = signed_in && refreshed_at != .None
+    let refreshed_label = match refreshed_at {
+        .None => ""
+        .Never => "Not yet"
+        .Refreshed { at_ms } => "Refreshed at $at_ms"
+    }
+    let show_refresh_button = signed_in && has_manage && refreshed_at != .None
+    ModelsSettingsFace {
+        status_text,
+        show_account_link,
+        account_link_href,
+        show_sign_in_again: false,
+        show_models_row: true,
+        show_unlisted_notice,
+        unlisted_details,
+        show_refreshed_row,
+        refreshed_label,
+        show_refresh_button,
+        refresh_error: match refresh_error { .Some(e) => .Some(e.clone()), .None => .None },
+        prompt_cache_retention: retention.clone(),
+        prompt_cache_warm: warm,
+        prompt_cache_editable: has_manage,
+    }
+}
