@@ -632,6 +632,13 @@ pub shareable service EngineHooks default NoopEngineHooks {
         []
     }
     fn on_release_prompt_admission() -> () {}
+    fn on_before_provider_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+        headers.clone()
+    }
+    fn on_cache_warming_decision(decision: CacheWarmingDecision) -> Option<CacheWarmingAction> {
+        let _ = decision
+        .None
+    }
     fn begin_tool_update(
         tool_call_id: str,
         tool_name: str,
@@ -1144,6 +1151,12 @@ pub struct EngineConfig {
     pub retry_base_delay_ms: u64 = 1u64
     pub identity: Option<ClientIdentity> = .None
     pub enabled_models: Option<Vec<str>> = .None
+    pub http_idle_timeout_ms: Option<u64> = .None
+    pub websocket_connect_timeout_ms: Option<u64> = .None
+    pub provider_max_retries: Option<u32> = .None
+    pub cache_warming_mode: CacheWarmingMode = .Off
+    pub cache_retention: Option<str> = .None
+    pub request_headers: Vec<(str, str)> = []
 }
 
 pub struct SessionEngine {
@@ -1172,10 +1185,120 @@ pub struct SessionEngine {
     pub error_message: Option<str> = .None
     pub scoped_models: Vec<marrow.mito_ai.Model> = []
     pub routing_seq: u64 = 0u64
+    pub cache_warmer: CacheWarmer = CacheWarmer.new()
 }
 
 pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
     SessionEngine { config: config.clone(), store: store.clone() }
+}
+
+priv fn eng_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+priv fn merge_stream_headers(
+    provider_headers: Vec<(str, str)>,
+    model_headers: Vec<(str, str)>,
+    explicit_headers: Vec<(str, str)>
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let sources: Vec<Vec<(str, str)>> = [provider_headers.clone(), model_headers.clone(), explicit_headers.clone()]
+    for src in sources {
+        for kv in src {
+            let key_low = eng_lower(kv.0)
+            let replaced = false
+            for i in 0..out.len() {
+                if eng_lower(out[i].0) == key_low {
+                    out[i] = (kv.0.clone(), kv.1.clone())
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                out.push((kv.0.clone(), kv.1.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Builds a `StreamRequest` applying `EngineConfig` stream defaults (`http_idle_timeout_ms`,
+/// `websocket_connect_timeout_ms`, `provider_max_retries`), per-request overrides, header
+/// assembly (`provider` -> `model` -> `explicit`), and `EngineHooks.on_before_provider_headers`.
+pub fn SessionEngine.build_stream_request(
+    eng: SessionEngine,
+    model: marrow.mito_ai.Model,
+    system: marrow.mito_ai.SystemMessage,
+    messages: Vec<marrow.mito_ai.Message>,
+    request_timeout_ms: Option<u64> = .None,
+    request_ws_timeout_ms: Option<u64> = .None,
+    explicit_headers: Vec<(str, str)> = []
+) -> marrow.mito_ai.StreamRequest needs { EngineHooks } {
+    let eff_timeout: Option<u64> = match request_timeout_ms {
+        .Some(t) => .Some(t)
+        .None => eng.config.http_idle_timeout_ms
+    }
+    let eff_ws_timeout: Option<u64> = match request_ws_timeout_ms {
+        .Some(t) => .Some(t)
+        .None => eng.config.websocket_connect_timeout_ms
+    }
+    let merged = merge_stream_headers(eng.config.request_headers, model.headers, explicit_headers)
+    let final_headers = EngineHooks.on_before_provider_headers(merged)
+    marrow.mito_ai.StreamRequest {
+        model: model.clone(),
+        system: system.clone(),
+        messages: messages.clone(),
+        tools: eng.config.tools.clone(),
+        api_key: eng.config.api_key.clone(),
+        thinking: marrow.mito_ai.clamp_thinking_for_model(model, eng.config.thinking),
+        headers: final_headers,
+        timeout_ms: eff_timeout,
+        websocket_connect_timeout_ms: eff_ws_timeout,
+        max_retries: (eng.config.provider_max_retries ?? 0u32).to_u64(),
+        cache_retention: eng.config.cache_retention.clone(),
+        session_id: .Some(eng.store.header.id.clone()),
+    }
+}
+
+priv fn engine_context_fingerprint(eng: SessionEngine) -> str {
+    let msgs = eng.store.build_context_messages(.None)
+    let count = msgs.len()
+    let first_tag = if count > 0u64 {
+        match msgs[0u64] {
+            .User { msg } => {
+                let first_txt = if !msg.content.is_empty() && msg.content[0u64] is .Text { text, .. } {
+                    text.clone()
+                } else {
+                    ""
+                }
+                "u:${first_txt.len()}:$first_txt"
+            }
+            .Assistant { .. } => "a"
+            .ToolResult { .. } => "t"
+        }
+    } else {
+        "empty"
+    }
+    "${eng.config.model.provider}/${eng.config.model.id}:$count:$first_tag"
+}
+
+/// Returns current cache-warming status, marking the run inactive when the active context changed.
+pub fn SessionEngine.cache_warming_status(eng: SessionEngine) -> CacheWarmingStatus {
+    if eng.cache_warmer.active_run is .Some(run) {
+        let cur_fp = engine_context_fingerprint(eng)
+        if run.context_fingerprint != cur_fp {
+            return CacheWarmingStatus {
+                state: "inactive",
+                reason: .Some("conversation context changed"),
+            }
+        }
+    }
+    eng.cache_warmer.status.clone()
 }
 
 pub fn SessionEngine.request_abort(mut eng: SessionEngine) -> () {
@@ -2149,14 +2272,8 @@ priv fn SessionEngine.run_turn_loop(
         let eff_model = req_ov.model ?? eng.config.model.clone()
         let eff_thinking = req_ov.thinking ?? eng.config.thinking
         let eff_msgs = req_ov.messages ?? llm_msgs
-        let req = marrow.mito_ai.StreamRequest {
-            model: eff_model.clone(),
-            system: effective_system.clone(),
-            messages: eff_msgs,
-            tools: eng.config.tools.clone(),
-            api_key: eng.config.api_key.clone(),
-            thinking: marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking),
-        }
+        let req = eng.build_stream_request(eff_model, effective_system, eff_msgs)
+        req.thinking = marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking)
 
         let live_transport = marrow.mito_ai.LlmTransport.streams_live_to_observer()
         let ai_ch = std.sync.Channel.new<marrow.mito_ai.AiEvent>(256u64)
@@ -3320,6 +3437,7 @@ priv fn SessionEngine.run_actionable_run(
     let run_aborted = false
     let retry_attempt: u32 = 0u32
     let retry_in_flight = false
+    let overflow_recovery_attempted = false
     let pending_user_msgs: Vec<str> = []
     let settle_pending_continue = false
     eng.length_recovery_used = false
@@ -3426,14 +3544,8 @@ priv fn SessionEngine.run_actionable_run(
         let eff_thinking = req_ov.thinking ?? eng.config.thinking
         let eff_msgs = req_ov.messages ?? llm_msgs
 
-        let req = marrow.mito_ai.StreamRequest {
-            model: eff_model.clone(),
-            system: effective_system.clone(),
-            messages: eff_msgs,
-            tools: eng.config.tools.clone(),
-            api_key: eng.config.api_key.clone(),
-            thinking: marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking),
-        }
+        let req = eng.build_stream_request(eff_model, effective_system, eff_msgs)
+        req.thinking = marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking)
 
         let asst_start_msg = marrow.mito_ai.Message.Assistant {
             msg: marrow.mito_ai.AssistantMessage {
@@ -3526,11 +3638,20 @@ priv fn SessionEngine.run_actionable_run(
                         is_error: true,
                     }
                 } else {
-                    let upd_tok = EngineHooks.begin_tool_update(tc.0, tc.1, tc.2)
-                    let raw_res = ToolRunner.execute(tc.1, tc.2)
-                    let fin_res = finalize_tool_result(tc.0, tc.1, tc.2, raw_res)
-                    EngineHooks.settle_tool_update(upd_tok)
-                    fin_res
+                    let tc_hook = EngineHooks.before_tool_call(tc.0, tc.1, tc.2)
+                    if tc_hook.block {
+                        ToolDispatchResult {
+                            content: [.Text { text: if tc_hook.reason.is_empty() { "Tool call blocked" } else { tc_hook.reason.clone() } }],
+                            is_error: true,
+                        }
+                    } else {
+                        let eff_args = tc_hook.mutated_args_json ?? tc.2
+                        let upd_tok = EngineHooks.begin_tool_update(tc.0, tc.1, eff_args)
+                        let raw_res = ToolRunner.execute(tc.1, eff_args)
+                        let fin_res = finalize_tool_result(tc.0, tc.1, eff_args, raw_res)
+                        EngineHooks.settle_tool_update(upd_tok)
+                        fin_res
+                    }
                 }
                 emit_session_event_live(mut events, .ToolExecutionEnd {
                     tool_call_id: tc.0.clone(),
@@ -3602,9 +3723,10 @@ priv fn SessionEngine.run_actionable_run(
         // Refresh projection AFTER boundary drafts so usage checks see edited/omitted state.
         let post_boundary_proj = eng.store.build_session_projection(.None)
 
-        // Successful response resets length recovery budget.
+        // Successful response resets length & overflow recovery budgets.
         if assistant.stop_reason == .Stop || assistant.stop_reason == .ToolUse {
             eng.length_recovery_used = false
+            overflow_recovery_attempted = false
             if retry_in_flight {
                 let prev_attempt = retry_attempt
                 retry_in_flight = false
@@ -3613,10 +3735,55 @@ priv fn SessionEngine.run_actionable_run(
                 eng.is_retrying = false
                 EngineHooks.on_auto_retry_end(true, prev_attempt, .None)
             }
+            if assistant.stop_reason == .Stop && eng.config.cache_warming_mode != .Off {
+                let cw_tokens = if assistant.usage.cache_read > 0u64 {
+                    assistant.usage.cache_read
+                } else {
+                    calculate_context_tokens(assistant.usage)
+                }
+                let cw_req = CacheWarmRequest {
+                    provider: eff_model.provider.clone(),
+                    model_id: eff_model.id.clone(),
+                    cache_short_s: eff_model.prompt_cache_short_s,
+                    cache_long_s: eff_model.prompt_cache_long_s,
+                    cache_retention: eng.config.cache_retention.clone(),
+                    reasoning_active: eff_thinking != .Off,
+                    has_budget_thinking: eff_model.compat.supports_thinking_token_budget ?? false,
+                    session_id: .Some(eng.store.header.id.clone()),
+                    context_fingerprint: engine_context_fingerprint(eng),
+                }
+                let cw_pricing = CacheWarmPricing {
+                    input_per_m: eff_model.cost.input,
+                    output_per_m: eff_model.cost.output,
+                    cache_read_per_m: eff_model.cost.cache_read,
+                    cache_write_per_m: eff_model.cost.cache_write,
+                }
+                if eng.cache_warmer.start(
+                    cw_req,
+                    cw_pricing,
+                    cw_tokens,
+                    eng.config.cache_warming_mode,
+                    turn_ts_ms
+                ) {
+                    if eng.cache_warmer.status.decision is .Some(d) {
+                        if EngineHooks.on_cache_warming_decision(d) is .Some(.Stop) {
+                            eng.cache_warmer.cancel("stopped by extension")
+                        }
+                    }
+                }
+            }
         }
 
         // Explicit overflow error (even after retained boundary replacement) or StopReason.Length recovery!
         if (is_error_turn && is_explicit_overflow_error(assistant, eng.config.model.context_window)) {
+            if overflow_recovery_attempted {
+                emit_session_event_live(mut events, .CompactionEnd {
+                    summary: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+                    kept_entries: 0u64,
+                })
+                break
+            }
+            overflow_recovery_attempted = true
             if !asst_entry_id.is_empty() {
                 let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
             }
@@ -3695,6 +3862,10 @@ priv fn SessionEngine.run_actionable_run(
                 eng.is_retrying = false
                 retry_in_flight = false
                 EngineHooks.on_auto_retry_end(false, prev_attempt, assistant.error_message.clone())
+            }
+            // Trigger threshold compaction on non-retrying error turns using last valid post-compaction usage.
+            if eng.should_trigger_projected_threshold() {
+                let _ = attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events)
             }
             EngineHooks.on_agent_end_hook(run_messages, false)
             break

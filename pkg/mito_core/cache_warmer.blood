@@ -1,0 +1,482 @@
+/// Prompt cache warming scheduler & economic decision engine (upstream `cache-warmer.ts`).
+/// Wired directly into `SessionEngine` to schedule idle refreshes after completed requests,
+/// wait for the first live request on session restore, honor safe deadlines before and after
+/// extension decisions, abort replaced requests, and format status/usage summaries.
+namespace marrow.mito_core
+
+@derive(Eq, Show, Copy)
+pub enum CacheWarmingMode {
+    Off
+    Idle
+    Streaming
+}
+
+@derive(Eq, Show, Copy)
+pub enum CacheWarmingAction {
+    Warm
+    Stop
+}
+
+@derive(Eq, Show, Copy)
+pub struct CacheWarmingDecision {
+    pub phase: CacheWarmingMode = .Idle
+    pub warm_cost: f64 = 0.0
+    pub miss_cost: f64 = 0.0
+    pub continuation_probability: f64 = 1.0
+    pub expected_savings: f64 = 0.0
+    pub economics_available: bool = false
+    pub action: CacheWarmingAction = .Stop
+}
+
+@derive(Eq, Show)
+pub struct CacheWarmingStatus {
+    pub state: str = "inactive"
+    pub reason: Option<str> = .None
+    pub next_warm_at_ms: Option<i64> = .None
+    pub decision: Option<CacheWarmingDecision> = .None
+    pub extension_override: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CacheWarmRequest {
+    pub provider: str
+    pub model_id: str
+    pub cache_short_s: Option<u64> = .None
+    pub cache_long_s: Option<u64> = .None
+    pub cache_retention: Option<str> = .None
+    pub env_cache_retention: Option<str> = .None
+    pub reasoning_active: bool = false
+    pub has_budget_thinking: bool = false
+    pub session_id: Option<str> = .None
+    pub context_fingerprint: str = ""
+    pub has_transform_headers: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CacheWarmReplayOptions {
+    pub provider: str
+    pub model_id: str
+    pub reasoning_active: bool = false
+    pub session_id: Option<str> = .None
+    pub has_transform_headers: bool = false
+    pub max_tokens: u64 = 1u64
+    pub max_retries: u64 = 0u64
+    pub disable_continuation: bool = true
+    pub abort_token: u64 = 0u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct CacheWarmPricing {
+    pub input_per_m: f64 = 0.0
+    pub output_per_m: f64 = 0.0
+    pub cache_read_per_m: f64 = 0.0
+    pub cache_write_per_m: f64 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct ActiveCacheWarmRun {
+    pub request: CacheWarmRequest
+    pub pricing: CacheWarmPricing
+    pub prompt_tokens: u64
+    pub ttl_ms: u64
+    pub delay_ms: u64
+    pub started_at_ms: i64
+    pub next_warm_at_ms: i64
+    pub deadline_ms: i64
+    pub abort_token: u64
+    pub context_fingerprint: str
+}
+
+/// Manages active prompt cache-warming runs, economic decisions, deadlines, and aborts.
+pub struct CacheWarmer {
+    pub status: CacheWarmingStatus = CacheWarmingStatus {
+        state: "inactive",
+        reason: .Some("waiting for first request"),
+    }
+    pub active_run: Option<ActiveCacheWarmRun> = .None
+    pub next_abort_token: u64 = 1u64
+    pub aborted_tokens: Vec<u64> = []
+    pub replayed_options: Vec<CacheWarmReplayOptions> = []
+    pub recorded_warm_count: u64 = 0u64
+    pub last_warm_note: Option<str> = .None
+}
+
+pub fn CacheWarmer.new() -> CacheWarmer {
+    CacheWarmer {}
+}
+
+/// Minimum expected savings threshold (USD) required to justify a cache refresh.
+pub const CACHE_WARMING_MIN_SAVINGS: f64 = 0.05
+
+priv fn cw_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+/// Derives prompt cache TTL in milliseconds from model cache metadata, explicit retention,
+/// and `PI_CACHE_RETENTION` environment override.
+pub fn get_prompt_cache_ttl_ms(
+    short_s: Option<u64>,
+    long_s: Option<u64>,
+    cache_retention: Option<str> = .None,
+    env_cache_retention: Option<str> = .None
+) -> Option<u64> {
+    let eff_ret = match cache_retention {
+        .Some(r) if !r.trim().is_empty() => cw_lower(r.trim())
+        _ => match env_cache_retention {
+            .Some(er) if !er.trim().is_empty() => cw_lower(er.trim())
+            _ => "short"
+        }
+    }
+    if eff_ret == "none" {
+        return .None
+    }
+    if eff_ret == "long" {
+        if long_s is .Some(ls) && ls > 0u64 {
+            return .Some(ls * 1000u64)
+        }
+        return .None
+    }
+    if short_s is .Some(ss) && ss > 0u64 {
+        return .Some(ss * 1000u64)
+    }
+    .None
+}
+
+/// Computes safe refresh delay before cache expiry:
+/// - `>= 120s`: 30s safety margin (`300_000 -> 270_000`)
+/// - `30s..120s`: 10s safety margin (`60_000 -> 50_000`)
+/// - `< 30s`: ineligible (`.None`).
+pub fn get_cache_warming_delay_ms(ttl_ms: u64) -> Option<u64> {
+    if ttl_ms >= 120_000u64 {
+        return .Some(ttl_ms - 30_000u64)
+    }
+    if ttl_ms >= 30_000u64 {
+        return .Some(ttl_ms - 10_000u64)
+    }
+    .None
+}
+
+/// Returns `false` when budget-based thinking is active (non-replayable safely with `max_tokens: 1`).
+pub fn is_cache_warming_replayable(
+    reasoning_active: bool,
+    has_budget_thinking: bool
+) -> bool {
+    !(reasoning_active && has_budget_thinking)
+}
+
+/// Computes the economic decision for refreshing a prompt cache entry.
+pub fn evaluate_cache_warming_decision(
+    prompt_tokens: u64,
+    pricing: CacheWarmPricing,
+    phase: CacheWarmingMode = .Idle,
+    continuation_probability: f64 = 1.0
+) -> CacheWarmingDecision {
+    if prompt_tokens == 0u64 {
+        return CacheWarmingDecision {
+            phase,
+            continuation_probability,
+            economics_available: false,
+            action: .Stop,
+        }
+    }
+    let pt = prompt_tokens.to_f64() / 1_000_000.0
+    let warm_cost = pt * pricing.cache_read_per_m + (1.0 / 1_000_000.0) * pricing.output_per_m
+    let miss_cost = pt * (pricing.input_per_m + pricing.cache_write_per_m)
+    let expected_savings = continuation_probability * (miss_cost - warm_cost)
+    let action: CacheWarmingAction = if expected_savings >= CACHE_WARMING_MIN_SAVINGS { .Warm } else { .Stop }
+    CacheWarmingDecision {
+        phase,
+        warm_cost,
+        miss_cost,
+        continuation_probability,
+        expected_savings,
+        economics_available: true,
+        action,
+    }
+}
+
+/// Applies ordered extension overrides using last-override-wins semantics (upstream #19283).
+pub fn resolve_cache_warming_override(
+    overrides: Vec<Option<CacheWarmingAction>>,
+    default_action: CacheWarmingAction
+) -> (CacheWarmingAction, bool) {
+    let eff = default_action
+    let overridden = false
+    for ov in overrides {
+        if ov is .Some(a) {
+            eff = a
+            overridden = a != default_action
+        }
+    }
+    (eff, overridden)
+}
+
+priv fn fmt_fixed(val: f64, decimals: u64) -> str {
+    let neg = val < 0.0
+    let abs_v = if neg { 0.0 - val } else { val }
+    let scale: u64 = 1u64
+    for _ in 0..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5).to_i64().to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let frac_s = "$frac"
+    let padded = std.bytes.Bytes.with_capacity(decimals)
+    let pad_n = if decimals > frac_s.len() { decimals - frac_s.len() } else { 0u64 }
+    for _ in 0..pad_n {
+        padded.push_byte(48u8)
+    }
+    padded.push_str(frac_s)
+    let frac_out = (try std.text.from_utf8_slice(padded.view_of())).ok() ?? frac_s
+    let sign = if neg { "-" } else { "" }
+    "$sign$whole.$frac_out"
+}
+
+/// Formats a scheduled cache-warming status line matching upstream `formatCacheWarmingStatus`.
+pub fn format_cache_warming_status(status: CacheWarmingStatus, now_ms: i64) -> str {
+    if status.state == "scheduled" {
+        if status.next_warm_at_ms is .Some(target_ms) && status.decision is .Some(d) {
+            let rem_ms = if target_ms > now_ms { target_ms - now_ms } else { 0 }
+            let total_s = (rem_ms + 999) / 1000
+            let mins = total_s / 60
+            let secs = total_s % 60
+            let pct = (d.continuation_probability * 100.0 + 0.5).to_i64()
+            let sav = fmt_fixed(d.expected_savings, 3u64)
+            let thr = fmt_fixed(CACHE_WARMING_MIN_SAVINGS, 3u64)
+            let cmp = if d.expected_savings >= CACHE_WARMING_MIN_SAVINGS { ">=" } else { "<" }
+            let act = if d.action == .Warm { "warm" } else { "stop" }
+            let ds = "$"
+            return "Decision in ${mins}m ${secs}s (${pct}% continuation probability, expected savings ${ds}${sav} $cmp ${ds}${thr} -> $act)"
+        }
+    }
+    if status.reason is .Some(r) {
+        return "Inactive ($r)"
+    }
+    "Inactive"
+}
+
+/// Formats a recorded cache-warm usage entry matching upstream `formatCacheWarmingUsage`.
+pub fn format_cache_warming_usage(total_cost: f64, note: Option<str> = .None) -> str {
+    let cost_s = fmt_fixed(total_cost, 6u64)
+    let ds = "$"
+    match note {
+        .Some(n) if !n.trim().is_empty() => "Cache warmed ($n): ${ds}${cost_s}"
+        _ => "Cache warmed: ${ds}${cost_s}"
+    }
+}
+
+priv fn safe_deadline_for_ttl(started_at_ms: i64, ttl_ms: u64) -> i64 {
+    let margin_ms: u64 = if ttl_ms >= 120_000u64 { 15_000u64 } else { 5_000u64 }
+    started_at_ms + ttl_ms.to_i64() - margin_ms.to_i64()
+}
+
+priv fn abort_active_run(mut warmer: CacheWarmer) -> () {
+    if warmer.active_run is .Some(r) {
+        warmer.aborted_tokens.push(r.abort_token)
+    }
+    warmer.active_run = .None
+}
+
+/// Cancels any active cache-warming run and marks its abort token cancelled.
+pub fn CacheWarmer.cancel(mut warmer: CacheWarmer, reason: str = "cancelled") -> () {
+    abort_active_run(mut warmer)
+    warmer.status = CacheWarmingStatus {
+        state: "inactive",
+        reason: .Some(reason.clone()),
+    }
+}
+
+/// Stops warming when an agent run settles while in streaming mode.
+pub fn CacheWarmer.on_agent_settled(mut warmer: CacheWarmer) -> () {
+    if warmer.active_run.is_some() {
+        if warmer.status.decision is .Some(d) && d.phase == .Streaming {
+            warmer.cancel("agent run settled")
+        }
+    }
+}
+
+/// Invalidates the active run when the conversation context fingerprint changes.
+pub fn CacheWarmer.check_context(mut warmer: CacheWarmer, current_fingerprint: str) -> bool {
+    if warmer.active_run is .Some(r) {
+        if r.context_fingerprint != current_fingerprint {
+            warmer.cancel("conversation context changed")
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Starts or replaces a cache-warming schedule after verifying mode, TTL, replayability,
+/// and cache economics. Any previously active run has its abort token marked cancelled.
+pub fn CacheWarmer.start(
+    mut warmer: CacheWarmer,
+    req: CacheWarmRequest,
+    pricing: CacheWarmPricing,
+    prompt_tokens: u64,
+    mode: CacheWarmingMode,
+    now_ms: i64,
+    continuation_probability: f64 = 1.0
+) -> bool {
+    abort_active_run(mut warmer)
+    if mode == .Off {
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some("cache warming disabled"),
+        }
+        return false
+    }
+    let .Some(ttl_ms) = get_prompt_cache_ttl_ms(
+        req.cache_short_s,
+        req.cache_long_s,
+        req.cache_retention,
+        req.env_cache_retention
+    ) else {
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some("cache lifetime unavailable"),
+        }
+        return false
+    }
+    let .Some(delay_ms) = get_cache_warming_delay_ms(ttl_ms) else {
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some("cache lifetime unavailable"),
+        }
+        return false
+    }
+    if !is_cache_warming_replayable(req.reasoning_active, req.has_budget_thinking) {
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some("request cannot be replayed safely"),
+        }
+        return false
+    }
+    let decision = evaluate_cache_warming_decision(prompt_tokens, pricing, mode, continuation_probability)
+    if !decision.economics_available {
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some("cache economics unavailable"),
+            decision: .Some(decision),
+        }
+        return false
+    }
+    let tok = warmer.next_abort_token
+    warmer.next_abort_token = tok + 1u64
+    let next_at = now_ms + delay_ms.to_i64()
+    let deadline = safe_deadline_for_ttl(now_ms, ttl_ms)
+    warmer.active_run = .Some(ActiveCacheWarmRun {
+        request: req.clone(),
+        pricing,
+        prompt_tokens,
+        ttl_ms,
+        delay_ms,
+        started_at_ms: now_ms,
+        next_warm_at_ms: next_at,
+        deadline_ms: deadline,
+        abort_token: tok,
+        context_fingerprint: req.context_fingerprint.clone(),
+    })
+    warmer.status = CacheWarmingStatus {
+        state: "scheduled",
+        next_warm_at_ms: .Some(next_at),
+        decision: .Some(decision),
+    }
+    true
+}
+
+/// Evaluates whether a scheduled cache refresh should issue at `now_ms`, rechecking the
+/// safe deadline both BEFORE and AFTER an optional extension override decision (`#19277`, `#19278`).
+/// Returns `.Some(replay_options)` when a refresh should execute; `.None` when stopped.
+pub fn CacheWarmer.try_refresh(
+    mut warmer: CacheWarmer,
+    now_ms: i64,
+    mode: CacheWarmingMode,
+    current_fingerprint: str,
+    extension_override: Option<CacheWarmingAction> = .None,
+    now_after_decision_ms: Option<i64> = .None,
+    refresh_succeeded: bool = true
+) -> Option<CacheWarmReplayOptions> {
+    let .Some(run) = warmer.active_run.clone() else {
+        return .None
+    }
+    if mode == .Off {
+        warmer.cancel("cache warming disabled")
+        return .None
+    }
+    if run.context_fingerprint != current_fingerprint {
+        warmer.cancel("conversation context changed")
+        return .None
+    }
+    // Check safe deadline BEFORE invoking decision/override.
+    if now_ms > run.deadline_ms {
+        warmer.cancel("cache refresh deadline missed")
+        return .None
+    }
+    let base_decision = warmer.status.decision ?? evaluate_cache_warming_decision(
+        run.prompt_tokens,
+        run.pricing,
+        mode
+    )
+    let (eff_action, was_overridden) = resolve_cache_warming_override([extension_override], base_decision.action)
+    if eff_action != .Warm {
+        warmer.active_run = .None
+        warmer.status = CacheWarmingStatus {
+            state: "inactive",
+            reason: .Some(if was_overridden { "stopped by extension" } else { "cache refresh unprofitable" }),
+            decision: .Some(base_decision),
+            extension_override: was_overridden,
+        }
+        return .None
+    }
+    // Recheck safe deadline AFTER extension decision (#19278).
+    let post_ms = now_after_decision_ms ?? now_ms
+    if post_ms > run.deadline_ms {
+        warmer.cancel("cache refresh deadline missed")
+        return .None
+    }
+    let opts = CacheWarmReplayOptions {
+        provider: run.request.provider.clone(),
+        model_id: run.request.model_id.clone(),
+        reasoning_active: run.request.reasoning_active,
+        session_id: run.request.session_id.clone(),
+        has_transform_headers: run.request.has_transform_headers,
+        max_tokens: 1u64,
+        max_retries: 0u64,
+        disable_continuation: true,
+        abort_token: run.abort_token,
+    }
+    warmer.replayed_options.push(opts.clone())
+    if refresh_succeeded {
+        warmer.recorded_warm_count = warmer.recorded_warm_count + 1u64
+        warmer.last_warm_note = if was_overridden { .Some("extension override") } else { .None }
+        let next_at = post_ms + run.delay_ms.to_i64()
+        let next_deadline = safe_deadline_for_ttl(post_ms, run.ttl_ms)
+        let updated_run = run.clone()
+        updated_run.started_at_ms = post_ms
+        updated_run.next_warm_at_ms = next_at
+        updated_run.deadline_ms = next_deadline
+        warmer.active_run = .Some(updated_run)
+        warmer.status = CacheWarmingStatus {
+            state: "scheduled",
+            next_warm_at_ms: .Some(next_at),
+            decision: .Some(base_decision),
+            extension_override: was_overridden,
+        }
+    }
+    .Some(opts)
+}
+
+/// Checks whether a previously issued cache-warm abort token was cancelled by replacement or cancel().
+pub fn CacheWarmer.is_token_aborted(warmer: CacheWarmer, token: u64) -> bool {
+    for t in warmer.aborted_tokens {
+        if t == token { return true }
+    }
+    false
+}

@@ -3060,13 +3060,323 @@ pub fn write_models_store_file(path: str, entries: Vec<ModelsStoreEntry>) -> ()
         }
     }
     let json_text = w.finish()
+    let existing_mode: Option<u32> = if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        .Some((st.mode & 0o777u16).to_u32())
+    } else {
+        .None
+    }
+    let file_mode: u32 = existing_mode ?? 0o600u32
     let tmp_path = "$path.tmp"
-    let .Ok(()) = try std.sys.write_text(tmp_path, json_text) else {
+    let .Ok(tfd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .Truncate, file_mode) else {
+        fail .Config { detail: "failed to open models-store.json temp file" }
+    }
+    let wres = try std.sys.Fs.write_all(tfd, std.bytes.of_str(json_text).view_of())
+    let _ = (try std.sys.Fs.sync(tfd, .Stable)).ok()
+    let _ = (try std.sys.Fs.close(move tfd)).ok()
+    if wres.is_err() {
         fail .Config { detail: "failed to write models-store.json temp file" }
+    }
+    // Preserve the existing file's inode/mode if process umask masked bits on the temp file (e.g. 0660 -> 0640).
+    if existing_mode is .Some(want_mode) {
+        if (try std.sys.Fs.stat(tmp_path)) is .Ok(tst) {
+            if (tst.mode & 0o777u16).to_u32() != want_mode {
+                let .Ok(efd) = try std.sys.Fs.open(path, .Truncate) else {
+                    let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+                    fail .Config { detail: "failed to open existing models-store.json for mode-preserving write" }
+                }
+                let ew = try std.sys.Fs.write_all(efd, std.bytes.of_str(json_text).view_of())
+                let _ = (try std.sys.Fs.sync(efd, .Stable)).ok()
+                let _ = (try std.sys.Fs.close(move efd)).ok()
+                let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+                if ew.is_err() {
+                    fail .Config { detail: "failed to write models-store.json" }
+                }
+                return
+            }
+        }
     }
     let .Ok(()) = try std.sys.Fs.rename(tmp_path, path) else {
         fail .Config { detail: "failed to rename models-store.json temp file" }
     }
+}
+
+// ============================================================================
+// Provider Reference Matching (`provider-matching.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ProviderRef {
+    pub id: str
+    pub name: str
+    pub auth_type: str = ""
+}
+
+/// Matches providers whose `id` or display `name` equals `reference` case-insensitively
+/// after trimming surrounding whitespace. Preserves input order, never fuzzy-matches,
+/// and never matches an empty/whitespace-only reference.
+pub fn find_matching_providers(providers: Vec<ProviderRef>, reference: str) -> Vec<ProviderRef> {
+    let norm = reg_ascii_lower(reference.trim())
+    if norm.is_empty() {
+        return []
+    }
+    let out: Vec<ProviderRef> = []
+    for p in providers {
+        if reg_ascii_lower(p.id) == norm || reg_ascii_lower(p.name) == norm {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// FileModelsStore (`models-store.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ModelsStoreReloadCache {
+    pub canonical_path: str
+    pub cached_revision: str = ""
+    pub entries: Vec<ModelsStoreEntry> = []
+    pub lock_acquire_count: u64 = 0u64
+    pub reload_in_flight: bool = false
+    pub active_waiters: u64 = 0u64
+}
+
+/// Matches providers registered in `reg` by ID or display name (case-insensitive, trimmed).
+pub fn ModelRegistry.find_matching_providers(reg: ModelRegistry, reference: str) -> Vec<ProviderRef> {
+    let refs: Vec<ProviderRef> = []
+    for p in reg.providers {
+        refs.push(ProviderRef { id: p.name.clone(), name: p.display_name.clone() ?? p.name.clone() })
+    }
+    find_matching_providers(refs, reference)
+}
+
+/// File-backed `ModelsStore` with exclusive OS file locking, existing-mode preservation,
+/// coalesced reload caching across interleaved instances, and abortable lock waits.
+pub struct FileModelsStore {
+    pub path: str
+    pub cache: std.sync.Shared<std.sync.Mutex<ModelsStoreReloadCache>>
+}
+
+priv fn models_store_file_revision(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => "${st.len}:${st.modified.ns}"
+        .Err(_) => "missing"
+    }
+}
+
+pub fn FileModelsStore.create(path: str) -> FileModelsStore needs { std.sys.Fs } {
+    let real = match try std.sys.Fs.resolve(path) {
+        .Ok(r) if !r.is_empty() => r
+        _ => path.clone()
+    }
+    let rev = models_store_file_revision(path)
+    let initial = if ((try std.sys.Fs.exists(path)).ok() ?? false) {
+        (try load_models_store_file(path)).ok() ?? []
+    } else {
+        []
+    }
+    FileModelsStore {
+        path: path.clone(),
+        cache: std.sync.Shared.new_mutex<ModelsStoreReloadCache>(ModelsStoreReloadCache {
+            canonical_path: real,
+            cached_revision: rev,
+            entries: initial,
+        }),
+    }
+}
+
+/// Opens a second `FileModelsStore` view sharing the coalesced reload cache.
+pub fn FileModelsStore.share(store: FileModelsStore, path: str) -> FileModelsStore {
+    FileModelsStore {
+        path: path.clone(),
+        cache: store.cache.share(),
+    }
+}
+
+pub fn FileModelsStore.release(move store: FileModelsStore) -> () {
+    std.sync.Shared.release_mutex(move store.cache)
+}
+
+pub fn FileModelsStore.lock_acquire_count(store: FileModelsStore) -> u64 {
+    store.cache.with_mutex { c => c.lock_acquire_count }
+}
+
+priv fn fms_with_lock_entries(
+    path: str,
+    is_aborted: () -> bool,
+    update: Vec<ModelsStoreEntry> -> std.Result<(Vec<ModelsStoreEntry>, bool), str>
+) -> std.Result<Vec<ModelsStoreEntry>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if is_aborted() {
+        return .Err("AbortError")
+    }
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    }
+    let lp = auth_lock_path_for(path)
+    let .Ok(lk_fd) = try std.sys.Fs.open(lp, .ReadWriteCreate) else {
+        return .Err("failed to open models-store.json lock file")
+    }
+    defer { let _ = (try std.sys.Fs.close(move lk_fd)).ok() }
+    let .Ok(()) = try std.sys.Fs.lock(lk_fd, .Exclusive) else {
+        return .Err("ELOCKED: models-store.json lock held")
+    }
+    defer { let _ = (try std.sys.Fs.lock(lk_fd, .Unlock)).ok() }
+    if is_aborted() {
+        return .Err("AbortError")
+    }
+    let current = match try load_models_store_file(path) {
+        .Ok(entries) => entries
+        .Err(e) => return .Err(format_ai_error(e))
+    }
+    let (next_entries, should_write) = update(current)?
+    if is_aborted() {
+        return .Err("AbortError")
+    }
+    if should_write {
+        match try write_models_store_file(path, next_entries.clone()) {
+            .Ok(()) => ()
+            .Err(e) => return .Err(format_ai_error(e))
+        }
+    }
+    .Ok(next_entries)
+}
+
+pub fn FileModelsStore.read_with_abort(
+    store: FileModelsStore,
+    provider: str,
+    is_aborted: () -> bool
+) -> std.Result<Option<ModelsStoreEntry>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if is_aborted() {
+        return .Err("AbortError")
+    }
+    let rev = models_store_file_revision(store.path)
+    let (need_reload, wait_in_flight) = store.cache.with_mutex { mut c =>
+        if c.cached_revision == rev && !c.reload_in_flight {
+            (false, false)
+        } else {
+            c.active_waiters = c.active_waiters + 1u64
+            if !c.reload_in_flight {
+                c.reload_in_flight = true
+                (true, false)
+            } else {
+                (false, true)
+            }
+        }
+    }
+    if need_reload {
+        // Keep an in-flight reload alive even if this initiating reader aborts, so other waiters complete.
+        let loaded = fms_with_lock_entries(store.path, { => false }) { cur => .Ok((cur.clone(), false)) }
+        store.cache.with_mutex { mut c =>
+            c.reload_in_flight = false
+            c.lock_acquire_count = c.lock_acquire_count + 1u64
+            if loaded is .Ok(entries) {
+                c.entries = entries
+                c.cached_revision = rev
+            }
+        }
+    } else if wait_in_flight {
+        let spin = 0u64
+        while spin < 400u64 {
+            if is_aborted() {
+                store.cache.with_mutex { mut c =>
+                    if c.active_waiters > 0u64 { c.active_waiters = c.active_waiters - 1u64 }
+                }
+                return .Err("AbortError")
+            }
+            let still = store.cache.with_mutex { c => c.reload_in_flight }
+            if !still { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+            spin = spin + 1u64
+        }
+    }
+    store.cache.with_mutex { mut c =>
+        if (need_reload || wait_in_flight) && c.active_waiters > 0u64 {
+            c.active_waiters = c.active_waiters - 1u64
+        }
+        if is_aborted() {
+            return .Err("AbortError")
+        }
+        for e in c.entries {
+            if e.provider == provider {
+                return .Ok(.Some(e.clone()))
+            }
+        }
+        .Ok(.None)
+    }
+}
+
+pub fn FileModelsStore.read(
+    store: FileModelsStore,
+    provider: str
+) -> std.Result<Option<ModelsStoreEntry>, str> needs { std.sys.Fs, std.sys.Clock } {
+    store.read_with_abort(provider, { => false })
+}
+
+pub fn FileModelsStore.write_with_abort(
+    store: FileModelsStore,
+    provider: str,
+    entry: ModelsStoreEntry,
+    is_aborted: () -> bool
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let updated = fms_with_lock_entries(store.path, is_aborted) { cur =>
+        let next = cur.clone()
+        let to_store = entry.clone()
+        to_store.provider = provider.clone()
+        match find_store_entry_idx(next, provider) {
+            .Some(idx) => next[idx] = to_store
+            .None => next.push(to_store)
+        }
+        .Ok((next, true))
+    }?
+    let rev = models_store_file_revision(store.path)
+    store.cache.with_mutex { mut c =>
+        c.entries = updated
+        c.cached_revision = rev
+        c.lock_acquire_count = c.lock_acquire_count + 1u64
+    }
+    .Ok(())
+}
+
+pub fn FileModelsStore.write(
+    store: FileModelsStore,
+    provider: str,
+    entry: ModelsStoreEntry
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    store.write_with_abort(provider, entry, { => false })
+}
+
+pub fn FileModelsStore.delete_with_abort(
+    store: FileModelsStore,
+    provider: str,
+    is_aborted: () -> bool
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let updated = fms_with_lock_entries(store.path, is_aborted) { cur =>
+        let next: Vec<ModelsStoreEntry> = []
+        let changed = false
+        for e in cur {
+            if e.provider == provider {
+                changed = true
+            } else {
+                next.push(e.clone())
+            }
+        }
+        .Ok((next, changed))
+    }?
+    let rev = models_store_file_revision(store.path)
+    store.cache.with_mutex { mut c =>
+        c.entries = updated
+        c.cached_revision = rev
+        c.lock_acquire_count = c.lock_acquire_count + 1u64
+    }
+    .Ok(())
+}
+
+pub fn FileModelsStore.delete(
+    store: FileModelsStore,
+    provider: str
+) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    store.delete_with_abort(provider, { => false })
 }
 
 priv fn parse_remote_catalog_models(provider: str, raw: str) -> Vec<Model> fails { AiError } {

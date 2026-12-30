@@ -489,6 +489,13 @@ pub struct RuntimeProvider {
     pub auth_base_url_override: Option<str> = .None
     pub auth_headers_override: Vec<(str, str)> = []
     pub auth_env_override: Vec<(str, str)> = []
+    pub oauth_is_subscription: bool = false
+    pub api_key_method_name: str = "API key"
+    pub oauth_method_name: str = "OAuth"
+    pub default_model_id: Option<str> = .None
+    /// When `true` (extension OAuth providers), aborting the caller's request signal
+    /// does NOT cancel an already-started OAuth token refresh.
+    pub non_cancellable_oauth_refresh: bool = false
     pub stream_fn: Option<fn(Model, RuntimeStreamOptions) -> (Vec<AiEvent>, AssistantMessage)> = .None
 }
 
@@ -530,6 +537,10 @@ pub struct ModelsRuntime {
     pub provider_api_keys: Vec<(str, str)> = []
     pub runtime_api_keys: Vec<(str, str)> = []
     pub config_error: Option<str> = .None
+    pub last_availability_error: Option<str> = .None
+    pub available_snapshot_models: Vec<Model> = []
+    pub configured_auth_ids: Vec<str> = []
+    pub active_sync_providers: std.sync.Shared<std.sync.Mutex<Vec<str>>>
 }
 
 pub fn ModelsRuntime.new() -> ModelsRuntime {
@@ -537,6 +548,7 @@ pub fn ModelsRuntime.new() -> ModelsRuntime {
         credentials: InMemoryCredentialStore.new(),
         models_store: InMemoryModelsStore.new(),
         oauth_refresh_lock: std.sync.Shared.new_mutex<bool>(false),
+        active_sync_providers: std.sync.Shared.new_mutex<Vec<str>>([]),
         classifier_models: builtin_classifier_models(),
         image_models: builtin_image_models(),
         classifier_provider_apis: [
@@ -550,6 +562,7 @@ pub fn ModelsRuntime.new_empty() -> ModelsRuntime {
         credentials: InMemoryCredentialStore.new(),
         models_store: InMemoryModelsStore.new(),
         oauth_refresh_lock: std.sync.Shared.new_mutex<bool>(false),
+        active_sync_providers: std.sync.Shared.new_mutex<Vec<str>>([]),
         classifier_models: [],
         image_models: [],
         classifier_provider_apis: [],
@@ -560,6 +573,7 @@ pub fn ModelsRuntime.release(move rt: ModelsRuntime) -> () {
     rt.credentials.release()
     rt.models_store.release()
     std.sync.Shared.release_mutex(move rt.oauth_refresh_lock)
+    std.sync.Shared.release_mutex(move rt.active_sync_providers)
 }
 
 pub fn ModelsRuntime.find_provider_idx(rt: ModelsRuntime, id: str) -> Option<u64> {
@@ -729,7 +743,9 @@ priv fn mr_check_auth_impl(
     let stored = match rt.credentials.read(provider_id) {
         .Ok(v) => v
         .Err(err) => {
-            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err) })
+            let msg = "Credential store read failed for $provider_id: $err"
+            rt.last_availability_error = .Some("Availability refresh: $msg")
+            return .Err(ModelsError { code: "auth", message: msg, cause: .Some(err) })
         }
     }
     match stored {
@@ -811,6 +827,8 @@ pub fn ModelsRuntime.get_available(
             out.push(create_virtual_model(vd))
         }
     }
+    rt.last_availability_error = .None
+    rt.available_snapshot_models = out.clone()
     .Ok(out)
 }
 
@@ -942,7 +960,9 @@ priv fn mr_get_auth_impl(
     let stored = match rt.credentials.read(provider_id) {
         .Ok(v) => v
         .Err(err) => {
-            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err) })
+            let msg = "Credential store read failed for $provider_id: $err"
+            rt.last_availability_error = .Some("Availability refresh: $msg")
+            return .Err(ModelsError { code: "auth", message: msg, cause: .Some(err) })
         }
     }
     match stored {
@@ -955,7 +975,14 @@ priv fn mr_get_auth_impl(
                 StoredCredential.OAuth { access, refresh, expires_ms }
             } else {
                 rt.providers[idx].oauth_refresh_count = rt.providers[idx].oauth_refresh_count + 1u64
-                let sig_for_cb: Option<RuntimeSignal> = if sig_opt is .Some(s) { .Some(s.share()) } else { .None }
+                let decouple = rt.providers[idx].non_cancellable_oauth_refresh
+                let sig_for_cb: Option<RuntimeSignal> = if decouple {
+                    .Some(RuntimeSignal.new(signal_id ?? 0u64))
+                } else if sig_opt is .Some(s) {
+                    .Some(s.share())
+                } else {
+                    .None
+                }
                 let refreshed_res = mr_refresh_oauth_serialized(
                     rt.credentials,
                     provider_id,
@@ -965,7 +992,13 @@ priv fn mr_get_auth_impl(
                     rt.providers[idx].oauth_refresh_with_signal_fn,
                     move sig_for_cb
                 )
-                let aborted_after = if sig_opt is .Some(s) { s.is_aborted() } else { false }
+                let aborted_after = if decouple {
+                    false
+                } else if sig_opt is .Some(s) {
+                    s.is_aborted()
+                } else {
+                    false
+                }
                 let refreshed = refreshed_res?
                 if aborted_after {
                     return .Err(ModelsError { code: "abort", message: "AbortError" })
@@ -2013,5 +2046,577 @@ pub fn ModelsRuntime.classify_http(
             }
         }
         .Err(err) => ClassifierResult { stop_reason: .Error, error_message: .Some(format_ai_error_body(err)) }
+    }
+}
+
+// ============================================================================
+// Auth Options, Subscription Status, Credential Sync & Error Accessors
+// (`model-runtime-auth-options.test.ts`, `model-runtime-credential-sync.test.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RuntimeAuthMethodOption {
+    /// `"oauth"` | `"api_key"`
+    pub auth_type: str
+    pub provider_id: str
+    pub provider_name: str
+    pub method_name: str
+    pub is_subscription: bool = false
+    pub active_status: Option<RuntimeAuthCheckResult> = .None
+}
+
+/// Returns the latest availability refresh error (or `.None` after a successful refresh).
+pub fn ModelsRuntime.get_error(rt: ModelsRuntime) -> Option<str> {
+    rt.last_availability_error.clone()
+}
+
+/// Projects provider-owned auth methods (`oauth` / `api_key`) with active auth status.
+/// Never fabricates an API key method for an OAuth-only provider (`has_api_key_auth == false`).
+pub fn ModelsRuntime.auth_options(
+    mut rt: ModelsRuntime,
+    filter_type: Option<str> = .None
+) -> Vec<RuntimeAuthMethodOption> {
+    let out: Vec<RuntimeAuthMethodOption> = []
+    let snapshot = rt.providers.len()
+    for i in 0..snapshot {
+        let pid = rt.providers[i].id.clone()
+        let pname = rt.providers[i].name.clone()
+        let has_oauth = rt.providers[i].has_oauth_auth
+        let has_api_key = rt.providers[i].has_api_key_auth
+        let oauth_name = rt.providers[i].oauth_method_name.clone()
+        let api_key_name = rt.providers[i].api_key_method_name.clone()
+        let is_sub = rt.providers[i].oauth_is_subscription
+        let active = (rt.check_auth(pid)).ok() ?? .None
+
+        let include_oauth = match filter_type {
+            .None => true
+            .Some(ft) => ft == "oauth"
+        }
+        let include_api_key = match filter_type {
+            .None => true
+            .Some(ft) => ft == "api_key"
+        }
+        if has_oauth && include_oauth {
+            out.push(RuntimeAuthMethodOption {
+                auth_type: "oauth",
+                provider_id: pid.clone(),
+                provider_name: pname.clone(),
+                method_name: oauth_name,
+                is_subscription: is_sub,
+                active_status: active.clone(),
+            })
+        }
+        if has_api_key && include_api_key {
+            out.push(RuntimeAuthMethodOption {
+                auth_type: "api_key",
+                provider_id: pid.clone(),
+                provider_name: pname.clone(),
+                method_name: api_key_name,
+                is_subscription: false,
+                active_status: active.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Returns `true` when `provider_id` currently uses an OAuth credential.
+pub fn ModelsRuntime.is_using_oauth(rt: ModelsRuntime, provider_id: str) -> bool {
+    match rt.credentials.read(provider_id) {
+        .Ok(.Some(.OAuth { .. })) => true
+        _ => false
+    }
+}
+
+/// Returns `true` when `provider_id` currently uses a subscription OAuth credential
+/// (as opposed to generic OAuth API-key minting such as OpenRouter or Radius).
+pub fn ModelsRuntime.is_using_subscription(rt: ModelsRuntime, provider_id: str) -> bool {
+    if !rt.is_using_oauth(provider_id) {
+        return false
+    }
+    let .Some(idx) = rt.find_provider_idx(provider_id) else {
+        return false
+    }
+    rt.providers[idx].oauth_is_subscription
+}
+
+/// Returns `true` when `provider_id` has locally configured auth in the latest snapshot or store.
+pub fn ModelsRuntime.has_configured_auth(rt: ModelsRuntime, provider_id: str) -> bool {
+    for id in rt.configured_auth_ids {
+        if id == provider_id { return true }
+    }
+    match rt.credentials.read(provider_id) {
+        .Ok(.Some(_)) => return true
+        _ => ()
+    }
+    if rt.find_provider_idx(provider_id) is .Some(idx) {
+        if rt.providers[idx].ambient_api_key is .Some(k) && !k.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the cached locally available model snapshot (no network or unrelated provider waits).
+pub fn ModelsRuntime.get_available_snapshot(rt: ModelsRuntime) -> Vec<Model> {
+    rt.available_snapshot_models.clone()
+}
+
+/// Typed error reported when a credential mutation already committed but post-commit
+/// local availability synchronization failed or was cancelled.
+@derive(Eq, Show)
+pub struct CredentialSynchronizationError {
+    pub provider_id: str
+    /// `"login"` | `"logout"`
+    pub operation: str
+    pub credential: Option<StoredCredential> = .None
+    pub message: str
+}
+
+priv fn mr_rebuild_snapshot_for_provider(mut rt: ModelsRuntime, provider_id: str) -> () {
+    let next_snap: Vec<Model> = []
+    for m in rt.available_snapshot_models {
+        if m.provider != provider_id {
+            next_snap.push(m.clone())
+        }
+    }
+    let is_conf = match rt.credentials.read(provider_id) {
+        .Ok(.Some(_)) => true
+        _ => {
+            if rt.find_provider_idx(provider_id) is .Some(idx) {
+                rt.providers[idx].ambient_api_key is .Some(k) && !k.is_empty()
+            } else {
+                false
+            }
+        }
+    }
+    let next_ids: Vec<str> = []
+    for id in rt.configured_auth_ids {
+        if id != provider_id { next_ids.push(id.clone()) }
+    }
+    if is_conf {
+        next_ids.push(provider_id.clone())
+        if rt.find_provider_idx(provider_id) is .Some(idx) {
+            let allowed = rt.providers[idx].available_model_ids.clone()
+            for m in rt.providers[idx].cached_models {
+                if allowed is .Some(list) {
+                    let keep = for aid in list { if aid == m.id { break true } } else { false }
+                    if !keep { continue }
+                }
+                next_snap.push(m.clone())
+            }
+        }
+    }
+    rt.configured_auth_ids = next_ids
+    rt.available_snapshot_models = next_snap
+}
+
+/// Commits a login credential, updates local availability for ONLY `provider_id`
+/// (without network refresh or waiting on unrelated providers), and reports
+/// `CredentialSynchronizationError` if post-commit local synchronization fails or is cancelled.
+pub fn ModelsRuntime.login_synchronized(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    credential: StoredCredential,
+    sync_fn: () -> std.Result<(), str>,
+    is_aborted: () -> bool
+) -> std.Result<StoredCredential, CredentialSynchronizationError> needs { std.sys.Clock } {
+    let .Some(_idx) = rt.find_provider_idx(provider_id) else {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .None,
+            message: "Unknown provider: $provider_id",
+        })
+    }
+    let is_aborted_now = is_aborted()
+    let sync_handle = rt.provider_sync_handle()
+    acquire_provider_sync(sync_handle, provider_id)
+    rt.credentials.set(provider_id, credential.clone())
+    mr_rebuild_snapshot_for_provider(mut rt, provider_id)
+    let sync_res = sync_fn()
+    release_provider_sync(sync_handle, provider_id)
+    std.sync.Shared.release_mutex(move sync_handle)
+    if sync_res is .Err(msg) {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .Some(credential.clone()),
+            message: msg,
+        })
+    }
+    if is_aborted_now || is_aborted() {
+        return .Err(CredentialSynchronizationError {
+            provider_id: provider_id.clone(),
+            operation: "login",
+            credential: .Some(credential.clone()),
+            message: "AbortError",
+        })
+    }
+    .Ok(credential.clone())
+}
+
+/// Acquires the per-provider credential synchronization lock (different providers run concurrently;
+/// same-provider operations serialize cleanly).
+pub fn acquire_provider_sync(
+    active: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    provider_id: str
+) -> () needs { std.sys.Clock } {
+    loop {
+        let acquired = active.with_mutex { mut list =>
+            let held = for p in list { if p == provider_id { break true } } else { false }
+            if held {
+                false
+            } else {
+                list.push(provider_id.clone())
+                true
+            }
+        }
+        if acquired { return () }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Releases the per-provider credential synchronization lock.
+pub fn release_provider_sync(
+    active: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    provider_id: str
+) -> () {
+    active.with_mutex { mut list =>
+        let next: Vec<str> = []
+        for p in list {
+            if p != provider_id { next.push(p.clone()) }
+        }
+        list = next
+    }
+}
+
+/// Returns a shared handle to the runtime's per-provider synchronization lock set.
+pub fn ModelsRuntime.provider_sync_handle(
+    rt: ModelsRuntime
+) -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
+    rt.active_sync_providers.share()
+}
+
+/// Removes a credential and updates local availability for ONLY `provider_id`.
+pub fn ModelsRuntime.logout_synchronized(
+    mut rt: ModelsRuntime,
+    provider_id: str
+) -> () needs { std.sys.Clock } {
+    let sync_handle = rt.provider_sync_handle()
+    acquire_provider_sync(sync_handle, provider_id)
+    rt.credentials.delete(provider_id)
+    mr_rebuild_snapshot_for_provider(mut rt, provider_id)
+    release_provider_sync(sync_handle, provider_id)
+    std.sync.Shared.release_mutex(move sync_handle)
+}
+
+/// Composes `getDefaultModelId`: keeps `base_default` when the extension callback errors.
+pub fn compose_default_model_id(
+    base_default: Option<str>,
+    ext_get_default: () -> std.Result<Option<str>, str>
+) -> Option<str> {
+    match ext_get_default() {
+        .Ok(.Some(v)) if !v.is_empty() => .Some(v)
+        .Ok(.None) => base_default
+        .Err(_) => base_default
+        _ => base_default
+    }
+}
+
+// ============================================================================
+// RuntimeCredentials (`runtime-credentials.ts`)
+// ============================================================================
+
+pub struct RuntimeCredentialsState {
+    pub overrides: Vec<(str, str)> = []
+    pub pending_count: u64 = 0u64
+    pub signals_seen: Vec<(str, u64)> = []
+}
+
+/// Wraps a persistent `InMemoryCredentialStore` with non-persistent runtime API key
+/// overrides, operation signal forwarding, cancellation-safe deletes, and `settled()`.
+pub struct RuntimeCredentials {
+    pub persistent: InMemoryCredentialStore
+    pub state: std.sync.Shared<std.sync.Mutex<RuntimeCredentialsState>>
+}
+
+pub fn RuntimeCredentials.new(move persistent: InMemoryCredentialStore) -> RuntimeCredentials {
+    RuntimeCredentials {
+        persistent,
+        state: std.sync.Shared.new_mutex<RuntimeCredentialsState>(RuntimeCredentialsState {}),
+    }
+}
+
+pub fn RuntimeCredentials.share(rc: RuntimeCredentials) -> RuntimeCredentials {
+    RuntimeCredentials {
+        persistent: InMemoryCredentialStore { state: rc.persistent.state.share() },
+        state: rc.state.share(),
+    }
+}
+
+pub fn RuntimeCredentials.release(move rc: RuntimeCredentials) -> () {
+    rc.persistent.release()
+    std.sync.Shared.release_mutex(move rc.state)
+}
+
+pub fn RuntimeCredentials.set_runtime_api_key(rc: RuntimeCredentials, provider_id: str, key: str) -> () {
+    rc.state.with_mutex { mut st =>
+        for i in 0..st.overrides.len() {
+            if st.overrides[i].0 == provider_id {
+                st.overrides[i] = (provider_id.clone(), key.clone())
+                return ()
+            }
+        }
+        st.overrides.push((provider_id.clone(), key.clone()))
+    }
+}
+
+pub fn RuntimeCredentials.remove_runtime_api_key(rc: RuntimeCredentials, provider_id: str) -> () {
+    rc.state.with_mutex { mut st =>
+        let next: Vec<(str, str)> = []
+        for o in st.overrides {
+            if o.0 != provider_id {
+                next.push(o.clone())
+            }
+        }
+        st.overrides = next
+    }
+}
+
+pub fn RuntimeCredentials.signals_seen(rc: RuntimeCredentials) -> Vec<(str, u64)> {
+    rc.state.with_mutex { st => st.signals_seen.clone() }
+}
+
+pub fn RuntimeCredentials.read(
+    rc: RuntimeCredentials,
+    provider_id: str,
+    sig_id: Option<u64> = .None
+) -> std.Result<Option<StoredCredential>, str> {
+    if sig_id is .Some(sid) {
+        rc.state.with_mutex { mut st => st.signals_seen.push(("read", sid)) }
+    }
+    let ov: Option<str> = rc.state.with_mutex { st =>
+        for o in st.overrides {
+            if o.0 == provider_id {
+                return .Some(o.1.clone())
+            }
+        }
+        .None
+    }
+    if ov is .Some(key) {
+        return .Ok(.Some(.ApiKey { key, env: [] }))
+    }
+    rc.persistent.read(provider_id)
+}
+
+pub fn RuntimeCredentials.list(
+    rc: RuntimeCredentials,
+    sig_id: Option<u64> = .None
+) -> Vec<CredentialListEntry> {
+    if sig_id is .Some(sid) {
+        rc.state.with_mutex { mut st => st.signals_seen.push(("list", sid)) }
+    }
+    let base = rc.persistent.list()
+    let ovs = rc.state.with_mutex { st => st.overrides.clone() }
+    let out: Vec<CredentialListEntry> = []
+    for e in base {
+        let masked = for o in ovs {
+            if o.0 == e.provider_id { break true }
+        } else {
+            false
+        }
+        if masked {
+            out.push(CredentialListEntry { provider_id: e.provider_id.clone(), kind: "api_key" })
+        } else {
+            out.push(e.clone())
+        }
+    }
+    for o in ovs {
+        let exists = for e in out {
+            if e.provider_id == o.0 { break true }
+        } else {
+            false
+        }
+        if !exists {
+            out.push(CredentialListEntry { provider_id: o.0.clone(), kind: "api_key" })
+        }
+    }
+    out
+}
+
+pub fn RuntimeCredentials.modify(
+    rc: RuntimeCredentials,
+    provider_id: str,
+    sig_id: Option<u64>,
+    update_fn: Option<StoredCredential> -> std.Result<Option<StoredCredential>, str>
+) -> std.Result<Option<StoredCredential>, ModelsError> {
+    if sig_id is .Some(sid) {
+        rc.state.with_mutex { mut st => st.signals_seen.push(("modify", sid)) }
+    }
+    rc.state.with_mutex { mut st => st.pending_count = st.pending_count + 1u64 }
+    let res = rc.persistent.modify(provider_id, update_fn)
+    rc.state.with_mutex { mut st =>
+        if st.pending_count > 0u64 { st.pending_count = st.pending_count - 1u64 }
+    }
+    res
+}
+
+pub fn RuntimeCredentials.delete(
+    rc: RuntimeCredentials,
+    provider_id: str,
+    sig_id: Option<u64>,
+    is_aborted: () -> bool
+) -> std.Result<(), ModelsError> {
+    if sig_id is .Some(sid) {
+        rc.state.with_mutex { mut st => st.signals_seen.push(("delete", sid)) }
+    }
+    if is_aborted() {
+        return .Err(ModelsError { code: "abort", message: "AbortError" })
+    }
+    rc.persistent.delete(provider_id)
+    rc.remove_runtime_api_key(provider_id)
+    .Ok(())
+}
+
+/// Waits until all in-flight `modify` calls complete (whether they succeed or fail).
+pub fn RuntimeCredentials.settled(rc: RuntimeCredentials) -> () needs { std.sys.Clock } {
+    loop {
+        let pending = rc.state.with_mutex { st => st.pending_count }
+        if pending == 0u64 { return () }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+// ============================================================================
+// Shared Interactive Model Catalog Refresh (`model-catalog-refresh.ts`)
+// ============================================================================
+
+pub struct SharedCatalogRefreshState {
+    pub in_flight: bool = false
+    pub generation: u64 = 0u64
+    pub active_waiters: u64 = 0u64
+    pub refresh_calls: u64 = 0u64
+    pub last_result: Option<RuntimeRefreshResult> = .None
+}
+
+/// Coordinates concurrent callers so they share one in-flight model catalog refresh,
+/// keeping it alive while at least one caller waits and aborting it when abandoned.
+pub struct SharedCatalogRefresh {
+    pub state: std.sync.Shared<std.sync.Mutex<SharedCatalogRefreshState>>
+    pub shared_signal: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn SharedCatalogRefresh.new() -> SharedCatalogRefresh {
+    SharedCatalogRefresh {
+        state: std.sync.Shared.new_mutex<SharedCatalogRefreshState>(SharedCatalogRefreshState {}),
+        shared_signal: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+pub fn SharedCatalogRefresh.share(s: SharedCatalogRefresh) -> SharedCatalogRefresh {
+    SharedCatalogRefresh {
+        state: s.state.share(),
+        shared_signal: std.sync.Shared.share(s.shared_signal),
+    }
+}
+
+pub fn SharedCatalogRefresh.release(move s: SharedCatalogRefresh) -> () {
+    std.sync.Shared.release_mutex(move s.state)
+    std.sync.Shared.release_atomic(move s.shared_signal)
+}
+
+pub fn SharedCatalogRefresh.refresh_calls(s: SharedCatalogRefresh) -> u64 {
+    s.state.with_mutex { st => st.refresh_calls }
+}
+
+pub fn SharedCatalogRefresh.shared_signal_aborted(s: SharedCatalogRefresh) -> bool {
+    s.shared_signal.with { a => a.load(.Acquire) }
+}
+
+/// Joins an in-flight catalog refresh or starts a new one.
+/// Returns `(generation, is_leader)` where ONLY the leader should run the underlying
+/// refresh and call `complete(gen, result)`.
+pub fn SharedCatalogRefresh.begin(
+    s: SharedCatalogRefresh,
+    caller_sig: RuntimeSignal
+) -> Option<(u64, bool)> {
+    if caller_sig.is_aborted() {
+        return .None
+    }
+    let out = s.state.with_mutex { mut st =>
+        if st.in_flight {
+            st.active_waiters = st.active_waiters + 1u64
+            (st.generation, false)
+        } else {
+            st.in_flight = true
+            st.generation = st.generation + 1u64
+            st.active_waiters = 1u64
+            st.refresh_calls = st.refresh_calls + 1u64
+            st.last_result = .None
+            s.shared_signal.with { a => a.store(false, .Release) }
+            (st.generation, true)
+        }
+    }
+    .Some(out)
+}
+
+/// Finishes the leader's refresh for `gen` and wakes all remaining waiters.
+pub fn SharedCatalogRefresh.complete(
+    s: SharedCatalogRefresh,
+    gen: u64,
+    res: RuntimeRefreshResult
+) -> () {
+    s.state.with_mutex { mut st =>
+        if st.generation == gen {
+            st.in_flight = false
+            st.last_result = .Some(res.clone())
+        }
+    }
+}
+
+/// Waits for generation `gen` to complete or for `caller_sig` to abort.
+/// Aborting one caller decrements `active_waiters` and leaves the shared refresh alive
+/// while other callers remain; when the LAST waiter aborts, `shared_signal` is aborted
+/// and a subsequent `begin()` starts a new refresh.
+pub fn SharedCatalogRefresh.wait(
+    s: SharedCatalogRefresh,
+    gen: u64,
+    caller_sig: RuntimeSignal
+) -> RuntimeRefreshResult needs { std.sys.Clock } {
+    loop {
+        if caller_sig.is_aborted() {
+            let should_abort_shared = s.state.with_mutex { mut st =>
+                if st.generation == gen && st.active_waiters > 0u64 {
+                    st.active_waiters = st.active_waiters - 1u64
+                    if st.active_waiters == 0u64 && st.in_flight {
+                        st.in_flight = false
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            if should_abort_shared {
+                s.shared_signal.with { a => a.store(true, .Release) }
+            }
+            return RuntimeRefreshResult { aborted: true }
+        }
+        let done_opt: Option<RuntimeRefreshResult> = s.state.with_mutex { mut st =>
+            if st.generation != gen || !st.in_flight {
+                if st.generation == gen && st.active_waiters > 0u64 {
+                    st.active_waiters = st.active_waiters - 1u64
+                }
+                st.last_result.clone()
+            } else {
+                .None
+            }
+        }
+        if done_opt is .Some(res) {
+            return res
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }

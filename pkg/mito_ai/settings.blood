@@ -917,6 +917,7 @@ pub struct SettingsManager {
     pub merged: PiSettings = PiSettings {}
     pub errors: Vec<SettingsLoadError> = []
     pub modified_keys: Vec<str> = []
+    pub compaction_runtime_errors: Vec<(str, str)> = []
 }
 
 priv fn recompute_merged_settings(mut sm: SettingsManager) -> () {
@@ -1025,6 +1026,273 @@ pub fn SettingsManager.get_image_auto_resize(sm: SettingsManager) -> bool {
 /// Returns whether automatic compaction is enabled (`compaction.enabled`).
 pub fn SettingsManager.get_compaction_enabled(sm: SettingsManager) -> bool {
     sm.merged.auto_compact
+}
+
+pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384u64
+pub const DEFAULT_COMPACTION_KEEP_RECENT_TOKENS: u64 = 20_000u64
+pub const MAX_SAFE_JS_INT_U64: u64 = 9_007_199_254_740_991u64
+
+@derive(Eq, Show)
+pub struct CompactionSettings {
+    pub enabled: bool = true
+    pub reserve_tokens: u64 = 16_384u64
+    pub keep_recent_tokens: u64 = 20_000u64
+}
+
+@derive(Eq, Show)
+pub struct CompactionOverridePatch {
+    pub reserve_tokens_raw: Option<str> = .None
+    pub keep_recent_tokens_raw: Option<str> = .None
+    pub model_key: Option<str> = .None
+}
+
+priv fn compaction_json_raw_for(s: PiSettings) -> Option<str> {
+    for pair in s.extra_fields {
+        if pair.0 == "compaction" {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_compaction_token_cursor(c: std.json.Cursor, label: str) -> std.Result<u64, str> {
+    let raw = s_raw(c).trim()
+    let k = s_kind(c)
+    if k != .Number {
+        return .Err("Invalid $label setting: $raw. Expected a non-negative safe integer.")
+    }
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") || raw.starts_with("-") {
+        return .Err("Invalid $label setting: $raw. Expected a non-negative safe integer.")
+    }
+    match (try c.as_u64()).ok() {
+        .Some(v) => validate_compaction_token_f64(v.to_f64(), label)
+        .None => .Err("Invalid $label setting: $raw. Expected a non-negative safe integer.")
+    }
+}
+
+/// Validates a runtime floating-point compaction token value (rejecting NaN, ±Infinity,
+/// negative numbers, fractional values, and values above `Number.MAX_SAFE_INTEGER`).
+pub fn validate_compaction_token_f64(value: f64, label: str) -> std.Result<u64, str> {
+    if value != value {
+        return .Err("Invalid $label setting: NaN. Expected a non-negative safe integer.")
+    }
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    if value == pos_inf {
+        return .Err("Invalid $label setting: Infinity. Expected a non-negative safe integer.")
+    }
+    if value == neg_inf {
+        return .Err("Invalid $label setting: -Infinity. Expected a non-negative safe integer.")
+    }
+    if value < 0.0 {
+        return .Err("Invalid $label setting: $value. Expected a non-negative safe integer.")
+    }
+    let max_f = 9_007_199_254_740_991.0
+    if value > max_f {
+        return .Err("Invalid $label setting: $value. Expected a non-negative safe integer.")
+    }
+    let truncated = value.to_i64()
+    if truncated.to_f64() != value {
+        return .Err("Invalid $label setting: $value. Expected a non-negative safe integer.")
+    }
+    .Ok(truncated.to_u64())
+}
+
+priv fn extract_compaction_field_from_obj_raw(obj_raw: str, field: str, label: str) -> std.Result<Option<u64>, str> {
+    let bytes = std.bytes.of_str(obj_raw)
+    let cur = std.json.Cursor.new(bytes)
+    if s_kind(cur) != .Object {
+        return .Ok(.None)
+    }
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        if (f.key_str() ?? "") == field {
+            let v = validate_compaction_token_cursor(f.value, "$label.$field")?
+            return .Ok(.Some(v))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn extract_compaction_model_entry_raw(comp_raw: str, model_key: str) -> std.Result<Option<str>, str> {
+    let bytes = std.bytes.of_str(comp_raw)
+    let cur = std.json.Cursor.new(bytes)
+    if s_kind(cur) != .Object {
+        return .Ok(.None)
+    }
+    let iter = cur
+    while ((try iter.next_field()).ok() ?? .None) is .Some(f) {
+        if (f.key_str() ?? "") == "modelOverrides" && s_kind(f.value) == .Object {
+            let miter = f.value
+            while ((try miter.next_field()).ok() ?? .None) is .Some(mf) {
+                let mk = mf.key_str() ?? ""
+                if mk == model_key {
+                    let entry_raw = s_raw(mf.value)
+                    if s_kind(mf.value) != .Object {
+                        return .Err("Invalid compaction.modelOverrides[\"$model_key\"] setting: ${entry_raw.trim()}. Expected an object.")
+                    }
+                    return .Ok(.Some(entry_raw))
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn parse_and_validate_compaction_override_entry(
+    entry_raw: str,
+    model_key: str
+) -> std.Result<(Option<u64>, Option<u64>), str> {
+    let prefix = "compaction.modelOverrides[\"$model_key\"]"
+    let r = extract_compaction_field_from_obj_raw(entry_raw, "reserveTokens", prefix)?
+    let k = extract_compaction_field_from_obj_raw(entry_raw, "keepRecentTokens", prefix)?
+    .Ok((r, k))
+}
+
+/// Applies runtime compaction overrides (supporting raw JSON or `"NaN"`/`"Infinity"`/`"-Infinity"` strings
+/// so invalid runtime numbers are validated and reported by `get_compaction_settings`).
+pub fn SettingsManager.apply_compaction_overrides(
+    mut sm: SettingsManager,
+    patch: CompactionOverridePatch
+) -> () {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if patch.model_key is .Some(mk) && !mk.is_empty() {
+            w.field_object("modelOverrides") { mut w =>
+                w.field_object(mk) { mut w =>
+                    if patch.reserve_tokens_raw is .Some(rt) {
+                        let _ = (try w.field_raw("reserveTokens", rt)).ok()
+                    }
+                    if patch.keep_recent_tokens_raw is .Some(kt) {
+                        let _ = (try w.field_raw("keepRecentTokens", kt)).ok()
+                    }
+                }
+            }
+        } else {
+            if patch.reserve_tokens_raw is .Some(rt) {
+                let _ = (try w.field_raw("reserveTokens", rt)).ok()
+            }
+            if patch.keep_recent_tokens_raw is .Some(kt) {
+                let _ = (try w.field_raw("keepRecentTokens", kt)).ok()
+            }
+        }
+    }
+    let patch_json = w.finish()
+    let prev = compaction_json_raw_for(sm.merged) ?? "{}"
+    let merged_comp = deep_merge_json_objects(prev, patch_json)
+    let found = false
+    for i in 0..sm.merged.extra_fields.len() {
+        if sm.merged.extra_fields[i].0 == "compaction" {
+            sm.merged.extra_fields[i] = ("compaction", merged_comp.clone())
+            found = true
+            break
+        }
+    }
+    if !found {
+        sm.merged.extra_fields.push(("compaction", merged_comp.clone()))
+    }
+    // Keep any non-finite literal markers verbatim when `Writer.field_raw` could not serialize them.
+    if patch.model_key is .Some(mk) && !mk.is_empty() {
+        if patch.reserve_tokens_raw is .Some(rt) {
+            let t = rt.trim()
+            if t == "NaN" || t == "Infinity" || t == "-Infinity" {
+                sm.compaction_runtime_errors.push(("compaction.modelOverrides[\"$mk\"].reserveTokens", t.clone()))
+            }
+        }
+        if patch.keep_recent_tokens_raw is .Some(kt) {
+            let t = kt.trim()
+            if t == "NaN" || t == "Infinity" || t == "-Infinity" {
+                sm.compaction_runtime_errors.push(("compaction.modelOverrides[\"$mk\"].keepRecentTokens", t.clone()))
+            }
+        }
+    } else {
+        if patch.reserve_tokens_raw is .Some(rt) {
+            let t = rt.trim()
+            if t == "NaN" || t == "Infinity" || t == "-Infinity" {
+                sm.compaction_runtime_errors.push(("compaction.reserveTokens", t.clone()))
+            }
+        }
+        if patch.keep_recent_tokens_raw is .Some(kt) {
+            let t = kt.trim()
+            if t == "NaN" || t == "Infinity" || t == "-Infinity" {
+                sm.compaction_runtime_errors.push(("compaction.keepRecentTokens", t.clone()))
+            }
+        }
+    }
+}
+
+/// Sets global `compaction.enabled` while preserving `compaction.modelOverrides` and other fields.
+pub fn SettingsManager.set_compaction_enabled(mut sm: SettingsManager, enabled: bool) -> () {
+    sm.global_settings.auto_compact = enabled
+    sm.merged.auto_compact = enabled
+    sm_mark_modified(mut sm, "compaction")
+}
+
+/// Resolves effective compaction settings for `model` (`(provider, model_id)`), validating
+/// ordinary `compaction.*` fields and exact `compaction.modelOverrides["provider/model"]` entries.
+/// `enabled` is always global (model override `enabled` fields are ignored).
+pub fn SettingsManager.get_compaction_settings(
+    sm: SettingsManager,
+    model: Option<(str, str)> = .None
+) -> std.Result<CompactionSettings, str> {
+    let model_key: Option<str> = match model {
+        .Some((prov, mid)) => .Some("$prov/$mid")
+        .None => .None
+    }
+    for err_pair in sm.compaction_runtime_errors {
+        let ep = err_pair.0
+        let ev = err_pair.1
+        if ep == "compaction.reserveTokens" || ep == "compaction.keepRecentTokens" {
+            return .Err("Invalid $ep setting: $ev. Expected a non-negative safe integer.")
+        }
+        if model_key is .Some(mk) {
+            let prefix = "compaction.modelOverrides[\"$mk\"]."
+            if ep.starts_with(prefix) {
+                return .Err("Invalid $ep setting: $ev. Expected a non-negative safe integer.")
+            }
+        }
+    }
+
+    let global_reserve: Option<u64> = .None
+    let global_keep: Option<u64> = .None
+    let eff_reserve: Option<u64> = .None
+    let eff_keep: Option<u64> = .None
+
+    if compaction_json_raw_for(sm.merged) is .Some(comp_raw) {
+        global_reserve = extract_compaction_field_from_obj_raw(comp_raw, "reserveTokens", "compaction")?
+        global_keep = extract_compaction_field_from_obj_raw(comp_raw, "keepRecentTokens", "compaction")?
+        if model_key is .Some(mk) {
+            if extract_compaction_model_entry_raw(comp_raw, mk)? is .Some(entry_raw) {
+                let (ov_r, ov_k) = parse_and_validate_compaction_override_entry(entry_raw, mk)?
+                eff_reserve = ov_r
+                eff_keep = ov_k
+            }
+        }
+    }
+
+    let reserve_tokens = eff_reserve ?? (global_reserve ?? DEFAULT_COMPACTION_RESERVE_TOKENS)
+    let keep_recent_tokens = eff_keep ?? (global_keep ?? DEFAULT_COMPACTION_KEEP_RECENT_TOKENS)
+    .Ok(CompactionSettings {
+        enabled: sm.merged.auto_compact,
+        reserve_tokens,
+        keep_recent_tokens,
+    })
+}
+
+pub fn SettingsManager.get_compaction_reserve_tokens(
+    sm: SettingsManager,
+    model: Option<(str, str)> = .None
+) -> std.Result<u64, str> {
+    let s = sm.get_compaction_settings(model)?
+    .Ok(s.reserve_tokens)
+}
+
+pub fn SettingsManager.get_compaction_keep_recent_tokens(
+    sm: SettingsManager,
+    model: Option<(str, str)> = .None
+) -> std.Result<u64, str> {
+    let s = sm.get_compaction_settings(model)?
+    .Ok(s.keep_recent_tokens)
 }
 
 /// Returns a copy of the global settings layer.
@@ -1308,6 +1576,7 @@ pub fn SettingsManager.flush_global(mut sm: SettingsManager) -> () needs { std.s
         else if k == "fullscreenScrollbar" { base.fullscreen_scrollbar = sm.global_settings.fullscreen_scrollbar.clone() }
         else if k == "fullscreenCopyOnSelect" { base.fullscreen_copy_on_select = sm.global_settings.fullscreen_copy_on_select }
         else if k == "fullscreenWheelScrollLines" { base.fullscreen_wheel_scroll_lines = sm.global_settings.fullscreen_wheel_scroll_lines }
+        else if k == "compaction" { base.auto_compact = sm.global_settings.auto_compact }
         else if k == "notices" {
             for nk in sm.global_settings.explicit_notice_keys {
                 if nk == "cacheMisses" { base.notices.cache_misses = sm.global_settings.notices.cache_misses }
