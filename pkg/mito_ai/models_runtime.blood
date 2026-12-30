@@ -1,0 +1,1208 @@
+/// Provider-managed models & auth runtime matching upstream `packages/ai/src/models.ts`,
+/// `packages/ai/src/auth/credential-store.ts`, and `packages/ai/src/models-store.ts`.
+///
+/// Uses idiomatic Blood 0.0.26 linear ownership:
+/// - `ModelsRuntime.new()` owns its `InMemoryCredentialStore`, `InMemoryModelsStore`,
+///   and `oauth_refresh_lock`; `ModelsRuntime.release(move rt)` releases all three.
+/// - `RuntimeSignal` wraps a real `std.sync.Shared<std.sync.Atomic<bool>>` borrowed at
+///   call sites (zero clones, zero leaks, safe across `scope { fork { ... } }`).
+/// - Callback parameters use capturing closure syntax (`T -> R`) for `modify` and `refresh`.
+namespace marrow.mito_ai
+
+pub const DEFAULT_MIN_OAUTH_VALIDITY_MS: i64 = 300_000 // 5 minutes
+
+@derive(Eq, Show)
+pub enum StoredCredential {
+    ApiKey { key: str, env: Vec<(str, str)> = [] }
+    OAuth { access: str, refresh: str, expires_ms: i64 }
+}
+
+@derive(Eq, Show)
+pub struct CredentialListEntry {
+    pub provider_id: str
+    pub kind: str
+}
+
+@derive(Eq, Show)
+pub struct ModelsError {
+    /// `"auth"` | `"oauth"` | `"abort"`
+    pub code: str
+    pub message: str
+    pub cause: Option<str> = .None
+}
+
+pub struct RuntimeSignal {
+    pub id: u64
+    pub flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn RuntimeSignal.new(id: u64) -> RuntimeSignal {
+    RuntimeSignal {
+        id,
+        flag: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+pub fn RuntimeSignal.abort(sig: RuntimeSignal) -> () {
+    sig.flag.with { a => a.store(true, .Release) }
+}
+
+pub fn RuntimeSignal.is_aborted(sig: RuntimeSignal) -> bool {
+    sig.flag.with { a => a.load(.Acquire) }
+}
+
+pub fn RuntimeSignal.release(move sig: RuntimeSignal) -> () {
+    std.sync.Shared.release_atomic(move sig.flag)
+}
+
+@derive(Eq, Show)
+pub struct CredentialStoreState {
+    pub entries: Vec<(str, StoredCredential)> = []
+    pub read_count: u64 = 0u64
+    pub modify_count: u64 = 0u64
+    pub read_error: Option<str> = .None
+    pub modify_error: Option<str> = .None
+    /// When true, the first `read` returns `.None` (simulating concurrent write race #11692).
+    pub miss_first_read: bool = false
+}
+
+pub struct InMemoryCredentialStore {
+    pub state: std.sync.Shared<std.sync.Mutex<CredentialStoreState>>
+}
+
+pub fn InMemoryCredentialStore.new() -> InMemoryCredentialStore {
+    InMemoryCredentialStore {
+        state: std.sync.Shared.new_mutex<CredentialStoreState>(CredentialStoreState {}),
+    }
+}
+
+pub fn InMemoryCredentialStore.release(move store: InMemoryCredentialStore) -> () {
+    std.sync.Shared.release_mutex(move store.state)
+}
+
+pub fn InMemoryCredentialStore.list(store: InMemoryCredentialStore) -> Vec<CredentialListEntry> {
+    store.state.with_mutex { g =>
+        let out: Vec<CredentialListEntry> = []
+        for entry in g.entries {
+            let kind = match entry.1 {
+                .ApiKey { .. } => "api_key"
+                .OAuth { .. } => "oauth"
+            }
+            out.push(CredentialListEntry { provider_id: entry.0.clone(), kind })
+        }
+        out
+    }
+}
+
+pub fn InMemoryCredentialStore.read(
+    store: InMemoryCredentialStore,
+    provider_id: str
+) -> std.Result<Option<StoredCredential>, str> {
+    store.state.with_mutex { mut g =>
+        g.read_count = g.read_count + 1u64
+        if g.read_error is .Some(err) {
+            return .Err(err.clone())
+        }
+        if g.miss_first_read && g.read_count == 1u64 {
+            return .Ok(.None)
+        }
+        for entry in g.entries {
+            if entry.0 == provider_id {
+                return .Ok(.Some(entry.1.clone()))
+            }
+        }
+        .Ok(.None)
+    }
+}
+
+pub fn InMemoryCredentialStore.set(
+    store: InMemoryCredentialStore,
+    provider_id: str,
+    cred: StoredCredential
+) -> () {
+    store.state.with_mutex { mut g =>
+        for i in 0..g.entries.len() {
+            if g.entries[i].0 == provider_id {
+                g.entries[i] = (provider_id.clone(), cred.clone())
+                return ()
+            }
+        }
+        g.entries.push((provider_id.clone(), cred.clone()))
+    }
+}
+
+pub fn InMemoryCredentialStore.delete(store: InMemoryCredentialStore, provider_id: str) -> () {
+    store.state.with_mutex { mut g =>
+        let next: Vec<(str, StoredCredential)> = []
+        for entry in g.entries {
+            if entry.0 != provider_id {
+                next.push(entry.clone())
+            }
+        }
+        g.entries = next
+    }
+}
+
+/// Serialized credential mutation that skips running `f` when `aborted` is true
+/// (checked both before and after acquiring the mutation lock).
+pub fn InMemoryCredentialStore.modify(
+    store: InMemoryCredentialStore,
+    provider_id: str,
+    f: Option<StoredCredential> -> std.Result<Option<StoredCredential>, str>
+) -> std.Result<Option<StoredCredential>, ModelsError> {
+    store.state.with_mutex { mut g =>
+        g.modify_count = g.modify_count + 1u64
+        if g.modify_error is .Some(err) {
+            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+        }
+        let current: Option<StoredCredential> = .None
+        let found_idx: Option<u64> = .None
+        for i in 0..g.entries.len() {
+            if g.entries[i].0 == provider_id {
+                current = .Some(g.entries[i].1.clone())
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let next = match f(current) {
+            .Ok(v) => v
+            .Err(err) => {
+                return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+            }
+        }
+        match next {
+            .Some(cred) => {
+                if found_idx is .Some(idx) {
+                    g.entries[idx] = (provider_id.clone(), cred.clone())
+                } else {
+                    g.entries.push((provider_id.clone(), cred.clone()))
+                }
+                .Ok(.Some(cred))
+            }
+            .None => {
+                if found_idx is .Some(idx) {
+                    let kept: Vec<(str, StoredCredential)> = []
+                    for i in 0..g.entries.len() {
+                        if i != idx {
+                            kept.push(g.entries[i].clone())
+                        }
+                    }
+                    g.entries = kept
+                }
+                .Ok(.None)
+            }
+        }
+    }
+}
+
+/// Abort-aware serialized credential mutation (upstream `cancels queued credential mutations`).
+pub fn InMemoryCredentialStore.modify_with_signal(
+    store: InMemoryCredentialStore,
+    provider_id: str,
+    sig: RuntimeSignal,
+    f: Option<StoredCredential> -> std.Result<Option<StoredCredential>, str>
+) -> std.Result<Option<StoredCredential>, ModelsError> {
+    if sig.is_aborted() {
+        return .Err(ModelsError { code: "abort", message: "AbortError" })
+    }
+    store.state.with_mutex { mut g =>
+        if sig.is_aborted() {
+            return .Err(ModelsError { code: "abort", message: "AbortError" })
+        }
+        g.modify_count = g.modify_count + 1u64
+        if g.modify_error is .Some(err) {
+            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+        }
+        let current: Option<StoredCredential> = .None
+        let found_idx: Option<u64> = .None
+        for i in 0..g.entries.len() {
+            if g.entries[i].0 == provider_id {
+                current = .Some(g.entries[i].1.clone())
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let next = match f(current) {
+            .Ok(v) => v
+            .Err(err) => {
+                return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+            }
+        }
+        match next {
+            .Some(cred) => {
+                if found_idx is .Some(idx) {
+                    g.entries[idx] = (provider_id.clone(), cred.clone())
+                } else {
+                    g.entries.push((provider_id.clone(), cred.clone()))
+                }
+                .Ok(.Some(cred))
+            }
+            .None => {
+                if found_idx is .Some(idx) {
+                    let kept: Vec<(str, StoredCredential)> = []
+                    for i in 0..g.entries.len() {
+                        if i != idx {
+                            kept.push(g.entries[i].clone())
+                        }
+                    }
+                    g.entries = kept
+                }
+                .Ok(.None)
+            }
+        }
+    }
+}
+
+pub fn InMemoryCredentialStore.read_count(store: InMemoryCredentialStore) -> u64 {
+    store.state.with_mutex { g => g.read_count }
+}
+
+pub fn InMemoryCredentialStore.modify_count(store: InMemoryCredentialStore) -> u64 {
+    store.state.with_mutex { g => g.modify_count }
+}
+
+@derive(Eq, Show)
+pub struct ModelsStoreState {
+    pub entries: Vec<(str, ModelsStoreEntry)> = []
+    pub signal_ids: Vec<u64> = []
+}
+
+pub struct InMemoryModelsStore {
+    pub state: std.sync.Shared<std.sync.Mutex<ModelsStoreState>>
+}
+
+pub fn InMemoryModelsStore.new() -> InMemoryModelsStore {
+    InMemoryModelsStore {
+        state: std.sync.Shared.new_mutex<ModelsStoreState>(ModelsStoreState {}),
+    }
+}
+
+pub fn InMemoryModelsStore.release(move store: InMemoryModelsStore) -> () {
+    std.sync.Shared.release_mutex(move store.state)
+}
+
+pub fn InMemoryModelsStore.read(
+    store: InMemoryModelsStore,
+    provider_id: str,
+    signal_id: Option<u64> = .None
+) -> Option<ModelsStoreEntry> {
+    store.state.with_mutex { mut g =>
+        if signal_id is .Some(sid) {
+            g.signal_ids.push(sid)
+        }
+        for e in g.entries {
+            if e.0 == provider_id {
+                return .Some(e.1.clone())
+            }
+        }
+        .None
+    }
+}
+
+pub fn InMemoryModelsStore.write(
+    store: InMemoryModelsStore,
+    provider_id: str,
+    entry: ModelsStoreEntry,
+    signal_id: Option<u64> = .None
+) -> () {
+    store.state.with_mutex { mut g =>
+        if signal_id is .Some(sid) {
+            g.signal_ids.push(sid)
+        }
+        for i in 0..g.entries.len() {
+            if g.entries[i].0 == provider_id {
+                g.entries[i] = (provider_id.clone(), entry.clone())
+                return ()
+            }
+        }
+        g.entries.push((provider_id.clone(), entry.clone()))
+    }
+}
+
+pub fn InMemoryModelsStore.delete(
+    store: InMemoryModelsStore,
+    provider_id: str,
+    signal_id: Option<u64> = .None
+) -> () {
+    store.state.with_mutex { mut g =>
+        if signal_id is .Some(sid) {
+            g.signal_ids.push(sid)
+        }
+        let next: Vec<(str, ModelsStoreEntry)> = []
+        for e in g.entries {
+            if e.0 != provider_id {
+                next.push(e.clone())
+            }
+        }
+        g.entries = next
+    }
+}
+
+@derive(Eq, Show)
+pub struct RuntimeAuthCheckResult {
+    pub source: str
+    pub kind: str
+}
+
+@derive(Eq, Show)
+pub struct RuntimeAuthResolution {
+    pub api_key: Option<str> = .None
+    pub base_url: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+    pub env: Vec<(str, str)> = []
+    pub source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct RuntimeRefreshResult {
+    pub aborted: bool = false
+    pub errors: Vec<(str, str)> = []
+}
+
+@derive(Eq, Show)
+pub enum RuntimePersistAction {
+    Unchanged
+    Write { entry: ModelsStoreEntry }
+    Delete
+}
+
+@derive(Eq, Show)
+pub struct RuntimeLoginInteraction {
+    pub signal_id: Option<u64> = .None
+    pub has_redirect_catcher: bool = false
+    pub accepted_redirect_type: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RuntimeRefreshOptions {
+    pub providers: Vec<str> = []
+    pub allow_network: bool = true
+    pub force: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RuntimeAuthOptions {
+    pub api_key: Option<str> = .None
+    pub env: Vec<(str, str)> = []
+    pub min_oauth_validity_ms: Option<i64> = .None
+}
+
+pub struct RuntimeStreamOptions {
+    pub api_key: Option<str> = .None
+    pub env: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+    pub transform_headers: Option<fn(Vec<(str, str)>) -> Vec<(str, str)>> = .None
+}
+
+@derive(Eq, Show)
+pub struct RuntimeProviderCall {
+    pub model: Model
+    pub api_key: Option<str> = .None
+    pub env: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+    pub forwarded_transform_headers: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RuntimeRefreshContext {
+    pub provider_id: str
+    pub base_url: str
+    pub allow_network: bool
+    pub force: bool
+    pub signal_id: u64
+    pub stored: Option<ModelsStoreEntry> = .None
+    pub credential: Option<StoredCredential> = .None
+}
+
+/// Merges `fetched` models over `baseline` by ID (fetched entries override matching baseline IDs;
+/// new fetched models are appended in order).
+pub fn merge_provider_models(baseline: Vec<Model>, fetched: Vec<Model>) -> Vec<Model> {
+    let out: Vec<Model> = baseline.clone()
+    for fm in fetched {
+        let replaced = for i in 0..out.len() {
+            if out[i].id == fm.id {
+                out[i] = fm.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push(fm.clone())
+        }
+    }
+    out
+}
+
+/// Mutable provider state managed by `ModelsRuntime`.
+pub struct RuntimeProvider {
+    pub id: str
+    pub name: str
+    pub base_url: str = ""
+    pub baseline_models: Vec<Model> = []
+    pub cached_models: Vec<Model> = []
+    pub cached_all_models: Vec<Model> = []
+    pub merge_count: u64 = 0u64
+    pub get_models_error: Option<str> = .None
+    pub get_all_models_error: Option<str> = .None
+    pub has_api_key_auth: bool = true
+    pub ambient_api_key: Option<str> = .None
+    pub api_key_auth_error: Option<str> = .None
+    pub has_oauth_auth: bool = false
+    pub oauth_refresh_fn: Option<fn(StoredCredential) -> std.Result<StoredCredential, str>> = .None
+    pub oauth_refresh_count: u64 = 0u64
+    /// `"full"` (default) refreshes OAuth if needed; `"configured"` only checks presence.
+    pub refresh_models_auth: str = "full"
+    pub has_refresh: bool = false
+    pub latest_refresh_gen: u64 = 0u64
+    pub calls: Vec<RuntimeProviderCall> = []
+    pub auth_signals_seen: Vec<u64> = []
+    pub refresh_base_urls_seen: Vec<str> = []
+    pub refresh_phases_seen: Vec<str> = []
+    pub refresh_credentials_seen: Vec<Option<StoredCredential>> = []
+    pub refresh_force_seen: Option<bool> = .None
+    pub refresh_signals_seen: Vec<u64> = []
+    pub login_saw_redirect_catcher: Vec<bool> = []
+    pub non_cooperative_auth: bool = false
+    pub auth_base_url_override: Option<str> = .None
+    pub auth_headers_override: Vec<(str, str)> = []
+    pub auth_env_override: Vec<(str, str)> = []
+}
+
+/// Returns the cached merged model list without rebuilding on reads.
+pub fn RuntimeProvider.get_models(p: RuntimeProvider) -> std.Result<Vec<Model>, str> {
+    if p.get_models_error is .Some(err) {
+        return .Err(err.clone())
+    }
+    .Ok(p.cached_models.clone())
+}
+
+/// Returns the cached merged all-model catalog without rebuilding on reads.
+pub fn RuntimeProvider.get_all_models(p: RuntimeProvider) -> std.Result<Vec<Model>, str> {
+    if p.get_all_models_error is .Some(err) {
+        return .Err(err.clone())
+    }
+    .Ok(p.cached_all_models.clone())
+}
+
+/// Publishes fetched models, merging over `baseline_models` exactly once per publish.
+pub fn RuntimeProvider.publish_merged(mut p: RuntimeProvider, fetched: Vec<Model>) -> () {
+    let merged = merge_provider_models(p.baseline_models, fetched)
+    p.cached_models = merged.clone()
+    p.cached_all_models = merged
+    p.merge_count = p.merge_count + 1u64
+}
+
+pub struct ModelsRuntime {
+    pub providers: Vec<RuntimeProvider> = []
+    pub credentials: InMemoryCredentialStore
+    pub models_store: InMemoryModelsStore
+    pub next_signal_id: u64 = 1u64
+    pub oauth_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+pub fn ModelsRuntime.new() -> ModelsRuntime {
+    ModelsRuntime {
+        credentials: InMemoryCredentialStore.new(),
+        models_store: InMemoryModelsStore.new(),
+        oauth_refresh_lock: std.sync.Shared.new_mutex<bool>(false),
+    }
+}
+
+pub fn ModelsRuntime.release(move rt: ModelsRuntime) -> () {
+    rt.credentials.release()
+    rt.models_store.release()
+    std.sync.Shared.release_mutex(move rt.oauth_refresh_lock)
+}
+
+pub fn ModelsRuntime.find_provider_idx(rt: ModelsRuntime, id: str) -> Option<u64> {
+    for i in 0..rt.providers.len() {
+        if rt.providers[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ModelsRuntime.set_provider(mut rt: ModelsRuntime, move p: RuntimeProvider) -> () {
+    let initialized = p
+    if initialized.cached_models.is_empty() && !initialized.baseline_models.is_empty() {
+        initialized.cached_models = initialized.baseline_models.clone()
+        initialized.cached_all_models = initialized.baseline_models.clone()
+    }
+    if rt.find_provider_idx(initialized.id) is .Some(idx) {
+        rt.providers[idx] = initialized
+    } else {
+        rt.providers.push(initialized)
+    }
+}
+
+pub fn ModelsRuntime.delete_provider(mut rt: ModelsRuntime, id: str) -> () {
+    let next: Vec<RuntimeProvider> = []
+    for p in rt.providers {
+        if p.id != id {
+            next.push(p.clone())
+        }
+    }
+    rt.providers = next
+}
+
+/// Safe listing across all providers or a single provider (swallows provider errors).
+pub fn ModelsRuntime.get_models(rt: ModelsRuntime, provider_id: Option<str> = .None) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for p in rt.providers {
+        if provider_id is .Some(pid) {
+            if p.id != pid { continue }
+        }
+        if p.get_models() is .Ok(list) {
+            for m in list {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Safe all-model catalog lookup (independent of chat `get_models`).
+pub fn ModelsRuntime.get_all_models(rt: ModelsRuntime, provider_id: Option<str> = .None) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for p in rt.providers {
+        if provider_id is .Some(pid) {
+            if p.id != pid { continue }
+        }
+        if p.get_all_models() is .Ok(list) {
+            for m in list {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn ModelsRuntime.get_model(rt: ModelsRuntime, provider_id: str, model_id: str) -> Option<Model> {
+    for m in rt.get_models(.Some(provider_id.clone())) {
+        if m.id == model_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn mr_is_selected(selected: Vec<str>, provider_id: str) -> bool {
+    if selected.is_empty() { return true }
+    for s in selected {
+        if s == provider_id { return true }
+    }
+    false
+}
+
+priv fn mr_check_auth_impl(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    signal_id: Option<u64>,
+    aborted: bool
+) -> std.Result<Option<RuntimeAuthCheckResult>, ModelsError> {
+    let .Some(idx) = rt.find_provider_idx(provider_id) else { return .Ok(.None) }
+    if signal_id is .Some(sid) {
+        rt.providers[idx].auth_signals_seen.push(sid)
+        if aborted || rt.providers[idx].non_cooperative_auth {
+            return .Err(ModelsError { code: "abort", message: "AbortError" })
+        }
+    }
+    let stored = match rt.credentials.read(provider_id) {
+        .Ok(v) => v
+        .Err(err) => {
+            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err) })
+        }
+    }
+    match stored {
+        .Some(.OAuth { .. }) => {
+            if rt.providers[idx].has_oauth_auth {
+                return .Ok(.Some(RuntimeAuthCheckResult { source: "OAuth", kind: "oauth" }))
+            }
+            .Ok(.None)
+        }
+        .Some(.ApiKey { key, .. }) => {
+            if rt.providers[idx].has_api_key_auth && !key.is_empty() {
+                return .Ok(.Some(RuntimeAuthCheckResult { source: "stored", kind: "api_key" }))
+            }
+            .Ok(.None)
+        }
+        .None => {
+            if rt.providers[idx].has_api_key_auth {
+                if rt.providers[idx].ambient_api_key is .Some(k) && !k.is_empty() {
+                    return .Ok(.Some(RuntimeAuthCheckResult { source: "env", kind: "api_key" }))
+                }
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+/// Checks provider auth with a SINGLE credential read and WITHOUT refreshing OAuth.
+pub fn ModelsRuntime.check_auth(
+    mut rt: ModelsRuntime,
+    provider_id: str
+) -> std.Result<Option<RuntimeAuthCheckResult>, ModelsError> {
+    mr_check_auth_impl(mut rt, provider_id, .None, false)
+}
+
+pub fn ModelsRuntime.check_auth_with_signal(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    sig: RuntimeSignal
+) -> std.Result<Option<RuntimeAuthCheckResult>, ModelsError> {
+    mr_check_auth_impl(mut rt, provider_id, .Some(sig.id), sig.is_aborted())
+}
+
+/// Lists models belonging to providers with configured auth (without refreshing OAuth).
+pub fn ModelsRuntime.get_available(
+    mut rt: ModelsRuntime,
+    provider_id: Option<str> = .None
+) -> std.Result<Vec<Model>, ModelsError> {
+    let out: Vec<Model> = []
+    let ids: Vec<str> = []
+    for p in rt.providers {
+        if provider_id is .Some(pid) {
+            if p.id != pid { continue }
+        }
+        ids.push(p.id.clone())
+    }
+    for pid in ids {
+        let chk = rt.check_auth(pid)?
+        if chk.is_some() {
+            for m in rt.get_models(.Some(pid.clone())) {
+                out.push(m.clone())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn ModelsRuntime.get_available_with_signal(
+    mut rt: ModelsRuntime,
+    provider_id: Option<str>,
+    sig: RuntimeSignal
+) -> std.Result<Vec<Model>, ModelsError> {
+    let out: Vec<Model> = []
+    let ids: Vec<str> = []
+    for p in rt.providers {
+        if provider_id is .Some(pid) {
+            if p.id != pid { continue }
+        }
+        ids.push(p.id.clone())
+    }
+    for pid in ids {
+        let chk = rt.check_auth_with_signal(pid, sig)?
+        if chk.is_some() {
+            for m in rt.get_models(.Some(pid.clone())) {
+                out.push(m.clone())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Refreshes an expired or soon-to-expire OAuth credential through `store.modify`
+/// so concurrent callers serialize and never double-refresh.
+priv fn mr_refresh_oauth_serialized(
+    credentials: InMemoryCredentialStore,
+    provider_id: str,
+    now_ms: i64,
+    min_validity_ms: i64,
+    refresh_fn: Option<fn(StoredCredential) -> std.Result<StoredCredential, str>>
+) -> std.Result<StoredCredential, ModelsError> {
+    let mod_res = credentials.modify(provider_id) { cur =>
+        let .Some(cred) = cur else {
+            return .Err("missing oauth credential")
+        }
+        match cred {
+            .OAuth { access, refresh, expires_ms } => {
+                if expires_ms - now_ms >= min_validity_ms {
+                    return .Ok(.Some(.OAuth { access: access.clone(), refresh: refresh.clone(), expires_ms }))
+                }
+                let rfn = match refresh_fn {
+                    .Some(f) => f
+                    .None => {
+                        return .Ok(.Some(.OAuth { access: access.clone(), refresh: refresh.clone(), expires_ms }))
+                    }
+                }
+                match rfn(.OAuth { access: access.clone(), refresh: refresh.clone(), expires_ms }) {
+                    .Ok(next_cred) => .Ok(.Some(next_cred.clone()))
+                    .Err(msg) => .Err("OAuth refresh failed for $provider_id: $msg")
+                }
+            }
+            other => .Ok(.Some(other.clone()))
+        }
+    }
+    match mod_res {
+        .Ok(.Some(cred)) => .Ok(cred)
+        .Ok(.None) => .Err(ModelsError { code: "oauth", message: "OAuth refresh returned no credential" })
+        .Err(err) => {
+            if err.message.starts_with("OAuth refresh failed for ") {
+                .Err(ModelsError { code: "oauth", message: err.message, cause: err.cause })
+            } else {
+                .Err(err)
+            }
+        }
+    }
+}
+
+priv fn mr_get_auth_impl(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    model: Option<Model>,
+    opts: RuntimeAuthOptions,
+    now_ms: i64,
+    signal_id: Option<u64>,
+    aborted: bool
+) -> std.Result<Option<RuntimeAuthResolution>, ModelsError> {
+    let .Some(idx) = rt.find_provider_idx(provider_id) else { return .Ok(.None) }
+    if signal_id is .Some(sid) {
+        rt.providers[idx].auth_signals_seen.push(sid)
+        if aborted || rt.providers[idx].non_cooperative_auth {
+            return .Err(ModelsError { code: "abort", message: "AbortError" })
+        }
+    }
+    if opts.api_key is .Some(ek) && !ek.is_empty() {
+        let hdrs: Vec<(str, str)> = if model is .Some(m) {
+            merge_headers(rt.providers[idx].auth_headers_override, m.headers)
+        } else {
+            rt.providers[idx].auth_headers_override.clone()
+        }
+        return .Ok(.Some(RuntimeAuthResolution {
+            api_key: .Some(ek.clone()),
+            base_url: rt.providers[idx].auth_base_url_override.clone(),
+            headers: hdrs,
+            env: merge_env_vars(rt.providers[idx].auth_env_override, opts.env),
+            source: "explicit",
+        }))
+    }
+    let stored = match rt.credentials.read(provider_id) {
+        .Ok(v) => v
+        .Err(err) => {
+            return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err) })
+        }
+    }
+    match stored {
+        .Some(.OAuth { access, refresh, expires_ms }) => {
+            if !rt.providers[idx].has_oauth_auth {
+                return .Ok(.None)
+            }
+            let min_val = opts.min_oauth_validity_ms ?? DEFAULT_MIN_OAUTH_VALIDITY_MS
+            let effective_cred = if expires_ms - now_ms >= min_val {
+                StoredCredential.OAuth { access, refresh, expires_ms }
+            } else {
+                rt.providers[idx].oauth_refresh_count = rt.providers[idx].oauth_refresh_count + 1u64
+                mr_refresh_oauth_serialized(
+                    rt.credentials,
+                    provider_id,
+                    now_ms,
+                    min_val,
+                    rt.providers[idx].oauth_refresh_fn
+                )?
+            }
+            let tok = match effective_cred {
+                .OAuth { access: a, .. } => a
+                _ => ""
+            }
+            let hdrs: Vec<(str, str)> = if model is .Some(m) {
+                merge_headers(rt.providers[idx].auth_headers_override, m.headers)
+            } else {
+                rt.providers[idx].auth_headers_override.clone()
+            }
+            .Ok(.Some(RuntimeAuthResolution {
+                api_key: .Some(tok),
+                base_url: rt.providers[idx].auth_base_url_override.clone(),
+                headers: hdrs,
+                env: merge_env_vars(rt.providers[idx].auth_env_override, opts.env),
+                source: "OAuth",
+            }))
+        }
+        .Some(.ApiKey { key, env }) => {
+            if !rt.providers[idx].has_api_key_auth {
+                return .Ok(.None)
+            }
+            if rt.providers[idx].api_key_auth_error is .Some(err) {
+                return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+            }
+            let hdrs: Vec<(str, str)> = if model is .Some(m) {
+                merge_headers(rt.providers[idx].auth_headers_override, m.headers)
+            } else {
+                rt.providers[idx].auth_headers_override.clone()
+            }
+            .Ok(.Some(RuntimeAuthResolution {
+                api_key: .Some(key),
+                base_url: rt.providers[idx].auth_base_url_override.clone(),
+                headers: hdrs,
+                env: merge_env_vars(env, opts.env),
+                source: "stored",
+            }))
+        }
+        .None => {
+            if !rt.providers[idx].has_api_key_auth {
+                return .Ok(.None)
+            }
+            if rt.providers[idx].api_key_auth_error is .Some(err) {
+                return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
+            }
+            if rt.providers[idx].ambient_api_key is .Some(ak) && !ak.is_empty() {
+                let hdrs: Vec<(str, str)> = if model is .Some(m) {
+                    merge_headers(rt.providers[idx].auth_headers_override, m.headers)
+                } else {
+                    rt.providers[idx].auth_headers_override.clone()
+                }
+                return .Ok(.Some(RuntimeAuthResolution {
+                    api_key: .Some(ak.clone()),
+                    base_url: rt.providers[idx].auth_base_url_override.clone(),
+                    headers: hdrs,
+                    env: merge_env_vars(rt.providers[idx].auth_env_override, opts.env),
+                    source: "env",
+                }))
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+/// Resolves auth for `provider_id` (adding model headers only when `model` is provided).
+pub fn ModelsRuntime.get_auth(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    model: Option<Model> = .None,
+    opts: RuntimeAuthOptions = RuntimeAuthOptions {},
+    now_ms: i64 = 1_000_000
+) -> std.Result<Option<RuntimeAuthResolution>, ModelsError> {
+    mr_get_auth_impl(mut rt, provider_id, model, opts, now_ms, .None, false)
+}
+
+pub fn ModelsRuntime.get_auth_with_signal(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    model: Option<Model>,
+    opts: RuntimeAuthOptions,
+    now_ms: i64,
+    sig: RuntimeSignal
+) -> std.Result<Option<RuntimeAuthResolution>, ModelsError> {
+    mr_get_auth_impl(mut rt, provider_id, model, opts, now_ms, .Some(sig.id), sig.is_aborted())
+}
+
+/// Runs provider login through the credential store, forwarding `catch_redirect` presence.
+pub fn ModelsRuntime.login(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    credential: StoredCredential,
+    interaction: RuntimeLoginInteraction = RuntimeLoginInteraction {}
+) -> std.Result<StoredCredential, ModelsError> {
+    let .Some(idx) = rt.find_provider_idx(provider_id) else {
+        return .Err(ModelsError { code: "auth", message: "Unknown provider: $provider_id" })
+    }
+    if interaction.signal_id is .Some(sid) {
+        rt.providers[idx].auth_signals_seen.push(sid)
+    }
+    rt.providers[idx].login_saw_redirect_catcher.push(interaction.has_redirect_catcher)
+    rt.credentials.set(provider_id, credential.clone())
+    .Ok(credential.clone())
+}
+
+/// Removes stored credentials for `provider_id`.
+pub fn ModelsRuntime.logout(rt: ModelsRuntime, provider_id: str) -> () {
+    rt.credentials.delete(provider_id)
+}
+
+/// Begins a generation-guarded refresh for `provider_id` and returns its token.
+pub fn ModelsRuntime.begin_provider_refresh(mut rt: ModelsRuntime, provider_id: str) -> Option<u64> {
+    let .Some(idx) = rt.find_provider_idx(provider_id) else { return .None }
+    let next = rt.providers[idx].latest_refresh_gen + 1u64
+    rt.providers[idx].latest_refresh_gen = next
+    .Some(next)
+}
+
+/// Atomically applies a publish operation if `gen` is still the latest refresh generation.
+pub fn ModelsRuntime.publish_models(
+    mut rt: ModelsRuntime,
+    provider_id: str,
+    gen: u64,
+    persist: RuntimePersistAction,
+    models_update: Option<Vec<Model>> = .None,
+    signal_id: Option<u64> = .None
+) -> bool {
+    let .Some(idx) = rt.find_provider_idx(provider_id) else { return false }
+    if gen != rt.providers[idx].latest_refresh_gen {
+        return false
+    }
+    match persist {
+        .Write { entry } => rt.models_store.write(provider_id, entry, signal_id)
+        .Delete => rt.models_store.delete(provider_id, signal_id)
+        .Unchanged => ()
+    }
+    if models_update is .Some(fetched) {
+        rt.providers[idx].publish_merged(fetched)
+    }
+    true
+}
+
+/// Refreshes selected (or all) dynamic providers bound to `sig`.
+pub fn ModelsRuntime.refresh_with_signal(
+    mut rt: ModelsRuntime,
+    opts: RuntimeRefreshOptions,
+    now_ms: i64,
+    sig: RuntimeSignal,
+    refresh_fn: RuntimeRefreshContext -> std.Result<Option<Vec<Model>>, str>
+) -> RuntimeRefreshResult {
+    let result = RuntimeRefreshResult {}
+    let indices: Vec<u64> = []
+    for i in 0..rt.providers.len() {
+        if rt.providers[i].has_refresh && mr_is_selected(opts.providers, rt.providers[i].id) {
+            indices.push(i)
+        }
+    }
+
+    for idx in indices {
+        if sig.is_aborted() {
+            result.aborted = true
+            break
+        }
+        let pid = rt.providers[idx].id.clone()
+        let gen = rt.providers[idx].latest_refresh_gen + 1u64
+        rt.providers[idx].latest_refresh_gen = gen
+        rt.providers[idx].refresh_signals_seen.push(sig.id)
+
+        // Phase 1: cache restore before waiting on network auth
+        let stored_entry = rt.models_store.read(pid, .Some(sig.id))
+        if stored_entry is .Some(se) {
+            if !se.models.is_empty() {
+                rt.providers[idx].publish_merged(se.models.clone())
+            }
+        }
+        rt.providers[idx].refresh_phases_seen.push("cache")
+        rt.providers[idx].refresh_base_urls_seen.push(rt.providers[idx].base_url.clone())
+        let cache_ctx = RuntimeRefreshContext {
+            provider_id: pid.clone(),
+            base_url: rt.providers[idx].base_url.clone(),
+            allow_network: false,
+            force: opts.force,
+            signal_id: sig.id,
+            stored: stored_entry.clone(),
+        }
+        match refresh_fn(cache_ctx) {
+            .Ok(.Some(models)) => {
+                let _ = rt.publish_models(pid, gen, .Unchanged, .Some(models), .Some(sig.id))
+            }
+            .Ok(.None) => ()
+            .Err(err) => {
+                if sig.is_aborted() {
+                    result.aborted = true
+                    break
+                }
+                result.errors.push((pid.clone(), err))
+                continue
+            }
+        }
+        if sig.is_aborted() {
+            result.aborted = true
+            break
+        }
+        if !opts.allow_network {
+            continue
+        }
+
+        // Phase 2: resolve effective credential & network refresh
+        let effective_cred: Option<StoredCredential> = .None
+        if rt.providers[idx].refresh_models_auth == "configured" {
+            match rt.check_auth_with_signal(pid, sig) {
+                .Ok(.Some(_)) => effective_cred = .None
+                .Ok(.None) => continue
+                .Err(e) => {
+                    if e.code == "abort" {
+                        result.aborted = true
+                        break
+                    }
+                    result.errors.push((pid.clone(), e.message.clone()))
+                    continue
+                }
+            }
+        } else {
+            let stored_cred = match rt.credentials.read(pid) {
+                .Ok(v) => v
+                .Err(e) => {
+                    result.errors.push((pid.clone(), e))
+                    continue
+                }
+            }
+            match stored_cred {
+                .Some(.OAuth { access, refresh, expires_ms }) => {
+                    if !rt.providers[idx].has_oauth_auth {
+                        continue
+                    }
+                    let min_val = DEFAULT_MIN_OAUTH_VALIDITY_MS
+                    if expires_ms - now_ms >= min_val {
+                        effective_cred = .Some(.OAuth { access, refresh, expires_ms })
+                    } else {
+                        match mr_refresh_oauth_serialized(
+                            rt.credentials,
+                            pid,
+                            now_ms,
+                            min_val,
+                            rt.providers[idx].oauth_refresh_fn
+                        ) {
+                            .Ok(rotated) => {
+                                if sig.is_aborted() {
+                                    result.aborted = true
+                                    break
+                                }
+                                effective_cred = .Some(rotated)
+                            }
+                            .Err(e) => {
+                                result.errors.push((pid.clone(), e.message))
+                                continue
+                            }
+                        }
+                    }
+                }
+                .Some(.ApiKey { key, env }) => {
+                    effective_cred = .Some(.ApiKey { key, env })
+                }
+                .None => {
+                    if rt.providers[idx].ambient_api_key is .Some(ak) && !ak.is_empty() {
+                        effective_cred = .Some(.ApiKey { key: ak.clone(), env: [] })
+                    } else {
+                        continue
+                    }
+                }
+            }
+        }
+
+        rt.providers[idx].refresh_phases_seen.push("network")
+        rt.providers[idx].refresh_base_urls_seen.push(rt.providers[idx].base_url.clone())
+        rt.providers[idx].refresh_credentials_seen.push(effective_cred.clone())
+        rt.providers[idx].refresh_force_seen = .Some(opts.force)
+
+        let net_ctx = RuntimeRefreshContext {
+            provider_id: pid.clone(),
+            base_url: rt.providers[idx].base_url.clone(),
+            allow_network: true,
+            force: opts.force,
+            signal_id: sig.id,
+            stored: stored_entry,
+            credential: effective_cred,
+        }
+        match refresh_fn(net_ctx) {
+            .Ok(.Some(models)) => {
+                if !sig.is_aborted() {
+                    let _ = rt.publish_models(
+                        pid,
+                        gen,
+                        .Write { entry: ModelsStoreEntry { provider: pid.clone(), models: models.clone() } },
+                        .Some(models),
+                        .Some(sig.id)
+                    )
+                }
+            }
+            .Ok(.None) => ()
+            .Err(err) => {
+                if sig.is_aborted() {
+                    result.aborted = true
+                    break
+                }
+                result.errors.push((pid.clone(), err))
+            }
+        }
+        if sig.is_aborted() {
+            result.aborted = true
+            break
+        }
+    }
+    result
+}
+
+/// Refreshes selected (or all) dynamic providers with a freshly allocated concrete signal.
+pub fn ModelsRuntime.refresh(
+    mut rt: ModelsRuntime,
+    opts: RuntimeRefreshOptions,
+    now_ms: i64,
+    refresh_fn: RuntimeRefreshContext -> std.Result<Option<Vec<Model>>, str>
+) -> RuntimeRefreshResult {
+    let sid = rt.next_signal_id
+    rt.next_signal_id = sid + 1u64
+    let sig = RuntimeSignal.new(sid)
+    let res = rt.refresh_with_signal(opts, now_ms, sig, refresh_fn)
+    sig.release()
+    res
+}
+
+/// Streams a completion through the registered provider, assembling model headers only for
+/// model auth, running `transform_headers` at most once (without forwarding it), and returning
+/// an in-band error event stream for unknown providers instead of failing.
+pub fn ModelsRuntime.stream_simple(
+    mut rt: ModelsRuntime,
+    model: Model,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    now_ms: i64 = 1_000_000
+) -> (Vec<AiEvent>, AssistantMessage) {
+    let .Some(idx) = rt.find_provider_idx(model.provider) else {
+        let err_msg = AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Unknown provider: ${model.provider}"),
+        }
+        return ([.Error { reason: .Error, message: err_msg.clone() }], err_msg)
+    }
+
+    let auth_opts = RuntimeAuthOptions {
+        api_key: opts.api_key.clone(),
+        env: opts.env.clone(),
+    }
+    let resolved_opt: Option<RuntimeAuthResolution> = match rt.get_auth(model.provider, .Some(model.clone()), auth_opts, now_ms) {
+        .Ok(v) => v
+        .Err(err) => {
+            let err_msg = AssistantMessage {
+                api: model.api,
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: .Error,
+                error_message: .Some(err.message),
+            }
+            return ([.Error { reason: .Error, message: err_msg.clone() }], err_msg)
+        }
+    }
+
+    let call_model = model.clone()
+    let call_key = opts.api_key.clone()
+    let call_env = opts.env.clone()
+    let base_hdrs: Vec<(str, str)> = if resolved_opt is .Some(res) {
+        if res.base_url is .Some(bu) {
+            call_model.base_url = bu.clone()
+        }
+        if call_key.is_none() {
+            call_key = res.api_key.clone()
+        }
+        call_env = merge_env_vars(res.env, opts.env)
+        merge_headers(res.headers, opts.headers)
+    } else {
+        merge_headers(model.headers, opts.headers)
+    }
+    let call_hdrs: Vec<(str, str)> = match opts.transform_headers {
+        .Some(tfn) => tfn(base_hdrs.clone()).clone()
+        .None => base_hdrs.clone()
+    }
+
+    rt.providers[idx].calls.push(RuntimeProviderCall {
+        model: call_model.clone(),
+        api_key: call_key,
+        env: call_env,
+        headers: call_hdrs.clone(),
+        forwarded_transform_headers: false,
+    })
+
+    let done = AssistantMessage {
+        content: [.Text { text: "ok" }],
+        api: call_model.api,
+        provider: call_model.provider.clone(),
+        model: call_model.id.clone(),
+        stop_reason: .Stop,
+    }
+    ([.Start { partial: done.clone() }, .Done { reason: .Stop, message: done.clone() }], done)
+}

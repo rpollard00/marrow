@@ -940,6 +940,8 @@ pub struct TuiAltScreenEmu {
     pub had_iterm2_visible: bool = false
     pub kitty_cache: KittyImageCache = KittyImageCache.new()
     pub overlays: OverlayManager = OverlayManager.new(.Some(0u64), 80u16, 24u16)
+    pub overlay_invalidate_count: u64 = 0u64
+    pub has_layout_root: bool = false
     pub editor_inputs: Vec<str> = []
     pub last_click_count: u64 = 0u64
     pub last_click_row: u64 = 0u64
@@ -1015,6 +1017,84 @@ pub fn TuiAltScreenEmu.stop(mut t: TuiAltScreenEmu) {
     t.events.push(AltScreenEvent { kind: "write", data: restore })
     t.started = false
     t.kitty_active = false
+}
+
+/// Invalidates all visible overlays even when an explicit layout root is active.
+pub fn TuiAltScreenEmu.invalidate_all(mut t: TuiAltScreenEmu) -> u64 {
+    let count = t.overlays.invalidate_all()
+    t.overlay_invalidate_count += count
+    count
+}
+
+/// Dispatches an SGR wheel event against a horizontal layout of scroll views (`x..x+w`).
+/// Returns `true` when a scroll view under the pointer consumed the wheel event.
+pub fn TuiAltScreenEmu.dispatch_wheel_to_panes(
+    mut t: TuiAltScreenEmu,
+    seq: str,
+    mut panes: Vec<(u64, u64, ScrollViewState)>,
+) -> bool {
+    let .Some((btn, col1, _row1, is_press)) = as_parse_sgr_mouse(seq) else { return false }
+    if (btn & 64u64) == 0u64 || !is_press { return false }
+    let col0 = if col1 > 0u64 { col1 - 1u64 } else { 0u64 }
+    let step = if (btn & 8u64) != 0u64 { 5i64 } else { 1i64 }
+    let delta = if (btn & 1u64) != 0u64 { step } else { -step }
+    for i in 0..panes.len() {
+        let px = panes[i].0
+        let pw = panes[i].1
+        if col0 >= px && col0 < px + pw {
+            let _ = panes[i].2.scroll_by(delta)
+            return true
+        }
+    }
+    t.handle_wheel(btn)
+    false
+}
+
+/// Event flags for `TuiAltScreenEmu.handle_mouse_with_region`.
+@derive(Eq, Show, Copy)
+pub struct MouseRegionFlags {
+    pub consumes_wheel: bool = false
+    pub consumes_click: bool = false
+}
+
+/// Dispatches an SGR mouse event to a mouse-aware region or falls through to drag/selection.
+/// Wheel events consumed by the region do NOT scroll the viewport; clean clicks trigger the
+/// region while drags still highlight and copy via OSC 52 without firing click.
+pub fn TuiAltScreenEmu.handle_mouse_with_region(
+    mut t: TuiAltScreenEmu,
+    seq: str,
+    region_box: OverlayBounds,
+    mut mc: AltMouseControlState,
+    flags: MouseRegionFlags,
+) -> str {
+    let .Some((btn, col1, row1, is_press)) = as_parse_sgr_mouse(seq) else { return "" }
+    let col0 = if col1 > 0u64 { col1 - 1u64 } else { 0u64 }
+    let row0 = if row1 > 0u64 { row1 - 1u64 } else { 0u64 }
+    let rx = region_box.col.to_u64()
+    let ry = region_box.row.to_u64()
+    let inside = col0 >= rx && col0 < rx + region_box.width.to_u64()
+        && row0 >= ry && row0 < ry + region_box.height.to_u64()
+
+    // Wheel inside a wheel-consuming region stops before viewport scrolling.
+    if (btn & 64u64) != 0u64 {
+        if inside && flags.consumes_wheel && is_press {
+            let _ = mc.handle_wheel_consume()
+            return "wheel"
+        }
+        t.handle_mouse(seq)
+        return ""
+    }
+
+    // Track press/drag/release through normal selection engine so OSC 52 drag copy always works.
+    let was_dragging = t.selection_dragging
+    let was_pressed = t.selection_pressed
+    t.handle_mouse(seq)
+    let is_motion = (btn & 32u64) != 0u64
+    if !is_press && !is_motion && (was_pressed && !was_dragging) && inside && flags.consumes_click {
+        mc.handle_click()
+        return "click"
+    }
+    ""
 }
 
 pub fn TuiAltScreenEmu.scroll_to_top(mut t: TuiAltScreenEmu) {
@@ -1902,6 +1982,122 @@ pub fn AltScreenKittyCompositor.render_viewport(
     // Retain recently offscreen images in cache without emitting d=I unless quota exceeded
     for id in active_ids {
         let _ = c.cache.record_visible(id, 1024u64, active_ids)
+    }
+
+    c.last_lines = vp_lines
+    c.last_width = width
+    c.last_height = height
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Fullscreen Kitty viewport renderer with overlay-rect occlusion:
+/// - Images BESIDE an overlay sharing their rows are kept and re-placed (`a=p,q=2`).
+/// - Images COVERED by an overlay emit `\x1b_Ga=d,d=a,q=2\x1b\\` and skip placement while covered;
+///   once uncovered they re-place via `a=p,q=2` without re-uploading `a=T`.
+pub fn AltScreenKittyCompositor.render_viewport_with_overlays(
+    mut c: AltScreenKittyCompositor,
+    doc_lines: Vec<str>,
+    viewport_top: u64,
+    width: u64,
+    height: u64,
+    reg: KittyImageRegistry,
+    overlays: Vec<(OverlayBounds, Vec<str>)>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let vp_end = if viewport_top + height < doc_lines.len() { viewport_top + height } else { doc_lines.len() }
+
+    let vp_lines: Vec<str> = []
+    for r in viewport_top..vp_end {
+        vp_lines.push(doc_lines[r].clone())
+    }
+    if vp_lines.len() < height {
+        vp_lines.reserve(height - vp_lines.len())
+        while vp_lines.len() < height {
+            vp_lines.push("")
+        }
+    }
+
+    let kept_placements: Vec<(u64, u32, str)> = []
+    let any_occluded = false
+    let max_reach = reg.max_kitty_image_rows()
+    let scan_start = if viewport_top > max_reach { viewport_top - max_reach } else { 0u64 }
+    for doc_r in scan_start..vp_end {
+        let line = doc_lines[doc_r]
+        if !line.contains("\x1b_G") { continue }
+        let ext_opt = get_image_line_extent(line, reg)
+        let ids = extract_kitty_image_ids(line)
+        if ids.is_empty() { continue }
+        let id = ids[0u64]
+        let rel_r = doc_r.to_i64() - viewport_top.to_i64()
+        let covered = false
+        if ext_opt is .Some(ext) {
+            for ov in overlays {
+                let b = ov.0
+                if image_extent_overlaps_rect(ext, rel_r, b.row.to_i64(), b.height.to_u64(), b.col.to_u64(), b.width.to_u64()) {
+                    covered = true
+                    break
+                }
+            }
+        }
+        if covered {
+            any_occluded = true
+            continue
+        }
+        let already_up = ask_contains_u32(c.uploaded_ids, id)
+        if !already_up { c.uploaded_ids.push(id) }
+        if doc_r >= viewport_top {
+            let vr1 = (doc_r - viewport_top) + 1u64
+            let seq = if already_up {
+                if get_kitty_image_metadata(line, reg) is .Some(meta) {
+                    "\x1b_Ga=p,q=2,i=${meta.image_id},c=${meta.columns},r=${meta.rows}\x1b\\"
+                } else {
+                    "\x1b_Ga=p,q=2,i=${id}\x1b\\"
+                }
+            } else {
+                line.clone()
+            }
+            kept_placements.push((vr1, id, seq))
+        }
+    }
+
+    if any_occluded || !kept_placements.is_empty() {
+        out.push_str("\x1b_Ga=d,d=a,q=2\x1b\\")
+    }
+
+    // Write base text rows with overlays composited on top
+    for r in 0..vp_lines.len() {
+        let base = if vp_lines[r].contains("\x1b_G") {
+            strip_image_sequences(vp_lines[r])
+        } else {
+            vp_lines[r].clone()
+        }
+        let composited = base
+        for ov in overlays {
+            let b = ov.0
+            let ov_lines = ov.1
+            let br = b.row.to_u64()
+            let bh = b.height.to_u64()
+            if r >= br && r < br + bh {
+                let ov_idx = r - br
+                let ov_txt = if ov_idx < ov_lines.len() { ov_lines[ov_idx] } else { "" }
+                let bc = b.col.to_u64()
+                let bw = b.width.to_u64()
+                let left = slice_by_column(composited, 0u64, bc)
+                let pad_n = if visible_width(left) < bc { bc - visible_width(left) } else { 0u64 }
+                let pad_b = std.bytes.Bytes.new()
+                for _ in 0..pad_n { pad_b.push_byte(32u8) }
+                let pad = (try std.text.from_utf8_slice(pad_b.view_of())).ok() ?? ""
+                let seg = truncate_to_width(ov_txt, bw, "", false)
+                let right_start = bc + visible_width(seg)
+                let right = if right_start < width { slice_by_column(composited, right_start, width - right_start) } else { "" }
+                composited = "${left}${pad}${seg}${right}"
+            }
+        }
+        out.push_str("\x1b[${r + 1u64};1H\x1b[2K${composited}")
+    }
+
+    for pl in kept_placements {
+        out.push_str("\x1b[${pl.0};1H${pl.2}")
     }
 
     c.last_lines = vp_lines

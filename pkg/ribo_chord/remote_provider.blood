@@ -1,0 +1,1243 @@
+/// Native Blood Chord Provider-Side Engine matching upstream `packages/chord/src/remote/provider.ts`:
+/// - K=2 state/bound window per origin (`PROVIDER_WINDOW = 2`), separate event window credits.
+/// - First `bound` batching past the window with ONE answer microtask per turn, flushing waiting
+///   state first so no commit is torn across two holds.
+/// - Rebinding holds (`rebind: true` or restart) stay under the window, taking turns with waiting
+///   state (`binding_turn`).
+/// - Call answer after waiting state (common path emits commit state ONCE, never duplicated).
+/// - Multi-origin keying by `(origin, id)` with per-origin call windows (unlimited on trusted links).
+/// - Unknown-id ignore before counting/inflating (Q1), duplicate live hold/call protocol errors,
+///   forged method index protocol error, corrupt-frame protocol error.
+/// - Wire part & decoded limits (compressed params refused on any link; compressed args refused
+///   from child; bomb inflate early-stop; parent-only stamped decoded limit).
+/// - `call.old` honoured only from trusted links (runs on open old attempt before drain).
+/// - Provider events: batched once per `(link, origin)` after prior state, suppressed before
+///   first `bound` and when emitting object or re-exposed source fails in same turn, encoded once
+///   per representation (1 or 10 holders = 1 encode; +1 mapped older version = 2 encodes),
+///   side retired only after holds == calls == sent == event_tickets == 0.
+/// - Telemetry: `chord.holds.active` (+1/-1), `chord.link.state_messages`, `chord.links.open`,
+///   `chord.link.bytes`, `chord.backpressure.wait`, `chord.method` spans.
+namespace marrow.ribo_chord
+
+pub const PROVIDER_WINDOW: u64 = 2u64
+pub const PROVIDER_DEFAULT_CALL_WINDOW: u64 = 10000u64
+pub const PROVIDER_DEFAULT_EVENT_WINDOW: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum ProviderLinkRole {
+    Child
+    Parent
+}
+
+@derive(Eq, Show)
+pub struct ProviderServedType {
+    pub type_name: str
+    pub version: u64
+    pub fingerprint: str
+    pub is_local: bool
+    pub state_members: Vec<str>
+    pub methods: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ProviderMethodSpan {
+    pub host: str
+    pub type_name: str
+    pub member: str
+    pub object_label: str
+    pub parent_span_id: Option<str>
+    pub principal_kind: str
+    pub outcome: str
+}
+
+@derive(Eq, Show)
+pub struct ProviderBoundRec {
+    pub hold_id: u64
+    pub granted: Vec<u64>
+    pub member_count: u64
+    pub failed_count: u64
+    pub snapshot_val: str
+}
+
+@derive(Eq, Show)
+pub struct ProviderStateRec {
+    pub hold_id: u64
+    pub payload: str
+    pub fresh_member: Option<u64>
+    pub fresh_n: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct ProviderEventRec {
+    pub hold_id: u64
+    pub member: u64
+    pub at_ms: u64
+    pub value: str
+    pub rep_version: u64
+}
+
+@derive(Eq, Show)
+pub enum ProviderOutMsg {
+    Hello { calls: Option<u64> }
+    Bound { origin: u64, holds: Vec<ProviderBoundRec> }
+    State { origin: u64, holds: Vec<ProviderStateRec> }
+    Result { origin: u64, call_id: u64, value: str }
+    Error { origin: u64, call_id: u64, code: str, reason: Option<str>, message: str }
+    Loading { origin: u64, hold_id: u64 }
+    Failed { origin: u64, hold_id: u64, cause_kind: str, code: str, reason: Option<str>, message: str }
+    Event { origin: u64, events: Vec<ProviderEventRec> }
+    ProtocolClose { message: str }
+}
+
+@derive(Eq, Show)
+priv struct ProvHoldSlot {
+    origin: u64
+    hold_id: u64
+    type_name: str
+    version: u64
+    object_key: str
+    principal: str
+    incarnation: str
+    stamped_limit: Option<u64>
+    effective_decoded_limit: u64
+    granted_methods: u64
+    rebind: bool
+    bound: bool
+    waiting_pub: bool
+    waiting_teardown: bool
+    released: bool
+    answering: bool
+    binding_wait: bool
+    waiting_state: bool
+    pending_ops_count: u64
+    pending_payload: str
+    snapshot_val: str
+    const_members: u64
+    failed_members: u64
+    rep_version: u64
+}
+
+@derive(Eq, Show)
+priv struct ProvCallSlot {
+    origin: u64
+    call_id: u64
+    hold_id: u64
+    method: u64
+    aborted: bool
+    committed: bool
+    old_work: bool
+    ran_on_old_attempt: bool
+    trace_parent: Option<str>
+}
+
+@derive(Eq, Show)
+priv struct ProvOriginState {
+    origin: u64
+    in_flight: u64
+    own_sent: u64
+    own_acked: u64
+    binding_turn: bool
+    answers_scheduled: bool
+    waiting_since_ms: Option<u64>
+    events_in_flight: u64
+    event_tickets: u64
+    active_holds: u64
+    active_calls: u64
+    retired: bool
+}
+
+@derive(Eq, Show)
+priv struct ProvPendingEmit {
+    origin: u64
+    hold_id: u64
+    member: u64
+    at_ms: u64
+    value: str
+    source_key: str
+    rep_version: u64
+    cancelled: bool
+}
+
+/// Complete Provider-Side Engine matching `packages/chord/src/remote/provider.ts`.
+pub struct ProviderSideEngine {
+    pub role: ProviderLinkRole
+    pub trusted: bool
+    pub call_window: Option<u64>
+    pub event_window: u64
+    pub part_limit: u64
+    pub decoded_limit: u64
+    pub has_compressor: bool
+    pub published: bool
+    pub closed: bool
+    pub in_batch: bool
+    pub old_attempt_open: bool
+    pub link_principal: str
+    pub link_incarnation: str
+    pub served: Vec<ProviderServedType>
+    pub outbox: Vec<ProviderOutMsg>
+    pub method_spans: Vec<ProviderMethodSpan>
+    priv holds: Vec<ProvHoldSlot>
+    priv calls: Vec<ProvCallSlot>
+    priv origins: Vec<ProvOriginState>
+    priv pending_emits: Vec<ProvPendingEmit>
+    priv teardown_locks: Vec<str>
+    priv live_objects: Vec<(str, u64)>
+    // Telemetry & verification counters
+    pub holds_active_deltas: Vec<i64>
+    pub state_messages_sent: u64
+    pub links_open_count: u64
+    pub bytes_sent: u64
+    pub bytes_received: u64
+    pub backpressure_waits: u64
+    pub encode_count: u64
+    pub inflate_calls: u64
+    pub inflated_bytes: u64
+    pub answer_microtasks_scheduled: u64
+    pub events_emitted: u64
+    pub events_sent: u64
+    pub events_dropped_window: u64
+    pub events_encodes: u64
+    pub object_factory_runs: u64
+    pub object_closes: u64
+}
+
+pub fn ProviderSideEngine.new(
+    role: ProviderLinkRole,
+    trusted: bool,
+    call_window_opt: Option<u64>,
+    event_window: u64,
+    part_limit: u64,
+    decoded_limit: u64,
+    has_compressor: bool,
+    link_principal: str,
+    link_incarnation: str
+) -> ProviderSideEngine {
+    let cw: Option<u64> = if trusted {
+        .None
+    } else {
+        match call_window_opt {
+            .Some(n) => .Some(n)
+            .None => .Some(PROVIDER_DEFAULT_CALL_WINDOW)
+        }
+    }
+    let out: Vec<ProviderOutMsg> = [.Hello { calls: cw }]
+    ProviderSideEngine {
+        role,
+        trusted,
+        call_window: cw,
+        event_window,
+        part_limit,
+        decoded_limit,
+        has_compressor,
+        published: true,
+        closed: false,
+        in_batch: false,
+        old_attempt_open: false,
+        link_principal: link_principal.clone(),
+        link_incarnation: link_incarnation.clone(),
+        served: [],
+        outbox: move out,
+        method_spans: [],
+        holds: [],
+        calls: [],
+        origins: [],
+        pending_emits: [],
+        teardown_locks: [],
+        live_objects: [],
+        holds_active_deltas: [],
+        state_messages_sent: 0u64,
+        links_open_count: 1u64,
+        bytes_sent: 0u64,
+        bytes_received: 0u64,
+        backpressure_waits: 0u64,
+        encode_count: 0u64,
+        inflate_calls: 0u64,
+        inflated_bytes: 0u64,
+        answer_microtasks_scheduled: 0u64,
+        events_emitted: 0u64,
+        events_sent: 0u64,
+        events_dropped_window: 0u64,
+        events_encodes: 0u64,
+        object_factory_runs: 0u64,
+        object_closes: 0u64,
+    }
+}
+
+pub fn ProviderSideEngine.register_type(
+    mut p: ProviderSideEngine,
+    type_name: str,
+    version: u64,
+    fingerprint: str,
+    is_local: bool,
+    state_members: [str],
+    methods: [str]
+) -> () {
+    let sm: Vec<str> = []
+    for i in 0..state_members.len() { sm.push(state_members[i].clone()) }
+    let ms: Vec<str> = []
+    for i in 0..methods.len() { ms.push(methods[i].clone()) }
+    p.served.push(ProviderServedType {
+        type_name: type_name.clone(),
+        version,
+        fingerprint: fingerprint.clone(),
+        is_local,
+        state_members: move sm,
+        methods: move ms,
+    })
+}
+
+priv fn ps_ensure_origin(mut p: ProviderSideEngine, origin: u64) -> u64 {
+    for i in 0..p.origins.len() {
+        if p.origins[i].origin == origin {
+            return i
+        }
+    }
+    let idx = p.origins.len()
+    p.origins.push(ProvOriginState {
+        origin,
+        in_flight: 0u64,
+        own_sent: 0u64,
+        own_acked: 0u64,
+        binding_turn: false,
+        answers_scheduled: false,
+        waiting_since_ms: .None,
+        events_in_flight: 0u64,
+        event_tickets: 0u64,
+        active_holds: 0u64,
+        active_calls: 0u64,
+        retired: false,
+    })
+    idx
+}
+
+priv fn ps_find_origin(p: ProviderSideEngine, origin: u64) -> Option<u64> {
+    for i in 0..p.origins.len() {
+        if p.origins[i].origin == origin { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ps_find_hold(p: ProviderSideEngine, origin: u64, hold_id: u64) -> Option<u64> {
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && p.holds[i].hold_id == hold_id && !p.holds[i].released {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ps_find_call(p: ProviderSideEngine, origin: u64, call_id: u64) -> Option<u64> {
+    for i in 0..p.calls.len() {
+        if p.calls[i].origin == origin && p.calls[i].call_id == call_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ps_find_served(p: ProviderSideEngine, type_name: str) -> Option<u64> {
+    for i in 0..p.served.len() {
+        if p.served[i].type_name == type_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ps_has_waiting_state(p: ProviderSideEngine, origin: u64) -> bool {
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].waiting_state {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_has_waiting_rebind(p: ProviderSideEngine, origin: u64) -> bool {
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].binding_wait {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_origin_free(p: ProviderSideEngine, oi: u64) -> bool {
+    let origin = p.origins[oi].origin
+    p.origins[oi].in_flight < PROVIDER_WINDOW
+        && !ps_has_waiting_state(p, origin)
+        && !ps_has_waiting_rebind(p, origin)
+}
+
+priv fn ps_settle_origin(mut p: ProviderSideEngine, oi: u64) -> () {
+    if p.origins[oi].active_holds == 0u64
+        && p.origins[oi].active_calls == 0u64
+        && p.origins[oi].in_flight == 0u64
+        && p.origins[oi].event_tickets == 0u64
+    {
+        p.origins[oi].retired = true
+    }
+}
+
+priv fn ps_acquire_obj(mut p: ProviderSideEngine, object_key: str) -> () {
+    for i in 0..p.live_objects.len() {
+        if p.live_objects[i].0 == object_key {
+            p.live_objects[i] = (object_key.clone(), p.live_objects[i].1 + 1u64)
+            return
+        }
+    }
+    p.live_objects.push((object_key.clone(), 1u64))
+    p.object_factory_runs += 1u64
+}
+
+priv fn ps_release_obj(mut p: ProviderSideEngine, object_key: str) -> () {
+    for i in 0..p.live_objects.len() {
+        if p.live_objects[i].0 == object_key {
+            let n = p.live_objects[i].1
+            if n <= 1u64 {
+                let old = std.mem.replace(mut p.live_objects, [])
+                let kept: Vec<(str, u64)> = []
+                let k: u64 = 0u64
+                for item in move old {
+                    if k != i { kept.push(move item) }
+                    k += 1u64
+                }
+                p.live_objects = move kept
+                p.object_closes += 1u64
+            } else {
+                p.live_objects[i] = (object_key.clone(), n - 1u64)
+            }
+            return
+        }
+    }
+}
+
+priv fn ps_is_tearing_down(p: ProviderSideEngine, object_key: str) -> bool {
+    for i in 0..p.teardown_locks.len() {
+        if p.teardown_locks[i] == object_key { return true }
+    }
+    false
+}
+
+pub fn ProviderSideEngine.begin_teardown(mut p: ProviderSideEngine, object_key: str) -> () {
+    if !ps_is_tearing_down(p, object_key) {
+        p.teardown_locks.push(object_key.clone())
+    }
+}
+
+pub fn ProviderSideEngine.finish_teardown(mut p: ProviderSideEngine, object_key: str) -> () {
+    let old = std.mem.replace(mut p.teardown_locks, [])
+    let kept: Vec<str> = []
+    for s in move old {
+        if s != object_key { kept.push(move s) }
+    }
+    p.teardown_locks = move kept
+    for i in 0..p.holds.len() {
+        if !p.holds[i].released && p.holds[i].waiting_teardown && p.holds[i].object_key == object_key {
+            p.holds[i].waiting_teardown = false
+            ps_acquire_obj(mut p, object_key)
+            ps_schedule_answer(mut p, i)
+        }
+    }
+}
+
+priv fn ps_close_protocol(mut p: ProviderSideEngine, msg: str) -> () {
+    p.closed = true
+    p.outbox.push(.ProtocolClose { message: msg.clone() })
+}
+
+priv fn ps_schedule_answer(mut p: ProviderSideEngine, hi: u64) -> () {
+    let origin = p.holds[hi].origin
+    let oi = ps_ensure_origin(mut p, origin)
+    p.holds[hi].answering = true
+    if !p.origins[oi].answers_scheduled {
+        p.origins[oi].answers_scheduled = true
+        p.answer_microtasks_scheduled += 1u64
+    }
+}
+
+priv fn ps_flush_waiting_state(mut p: ProviderSideEngine, origin: u64) -> () {
+    let oi = ps_ensure_origin(mut p, origin)
+    let entries: Vec<ProviderStateRec> = []
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].waiting_state {
+            p.holds[i].waiting_state = false
+            let payload = p.holds[i].pending_payload.clone()
+            let ops = p.holds[i].pending_ops_count
+            p.holds[i].pending_ops_count = 0u64
+            p.holds[i].pending_payload = ""
+            if ops > 0u64 || !payload.is_empty() {
+                p.encode_count += 1u64
+                p.bytes_sent += payload.len()
+                entries.push(ProviderStateRec {
+                    hold_id: p.holds[i].hold_id,
+                    payload,
+                    fresh_member: .None,
+                    fresh_n: .None,
+                })
+            }
+        }
+    }
+    if p.origins[oi].waiting_since_ms.is_some() {
+        p.origins[oi].waiting_since_ms = .None
+        p.backpressure_waits += 1u64
+    }
+    if ps_has_waiting_rebind(p, origin) {
+        p.origins[oi].binding_turn = true
+    }
+    if !entries.is_empty() {
+        p.origins[oi].in_flight += 1u64
+        p.origins[oi].own_sent += 1u64
+        p.state_messages_sent += 1u64
+        p.outbox.push(.State { origin, holds: entries })
+    }
+}
+
+/// Flushes queued first-turn `bound` answers for `origin` (one `bound` message past the window,
+/// flushing waiting state first so no commit is torn across two holds).
+pub fn ProviderSideEngine.flush_answers(mut p: ProviderSideEngine, origin: u64) -> () {
+    let .Some(oi) = ps_find_origin(p, origin) else { return }
+    p.origins[oi].answers_scheduled = false
+    let has_any = false
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].answering {
+            has_any = true
+            break
+        }
+    }
+    if !has_any { return }
+    if ps_has_waiting_state(p, origin) {
+        ps_flush_waiting_state(mut p, origin)
+    }
+    let bound_list: Vec<ProviderBoundRec> = []
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].answering {
+            p.holds[i].answering = false
+            p.holds[i].bound = true
+            let granted: Vec<u64> = []
+            for m in 0..p.holds[i].granted_methods { granted.push(m) }
+            p.bytes_sent += p.holds[i].snapshot_val.len()
+            bound_list.push(ProviderBoundRec {
+                hold_id: p.holds[i].hold_id,
+                granted,
+                member_count: p.holds[i].const_members,
+                failed_count: p.holds[i].failed_members,
+                snapshot_val: p.holds[i].snapshot_val.clone(),
+            })
+        }
+    }
+    if !bound_list.is_empty() {
+        p.origins[oi].in_flight += 1u64
+        p.origins[oi].own_sent += 1u64
+        p.outbox.push(.Bound { origin, holds: bound_list })
+    }
+}
+
+/// Receives a `hold` message on this provider side.
+pub fn ProviderSideEngine.receive_hold(
+    mut p: ProviderSideEngine,
+    origin: u64,
+    hold_id: u64,
+    type_name: str,
+    version: u64,
+    fingerprint: str,
+    object_key: str,
+    params_wire_bytes: u64,
+    params_valid: bool,
+    params_deflated: bool,
+    stamped_limit: Option<u64>,
+    rebind: bool,
+    granted_methods: u64,
+    const_members: u64,
+    failed_members: u64,
+    snapshot_val: str,
+    rep_version: u64
+) -> () {
+    if p.closed { return }
+    p.bytes_received += params_wire_bytes
+    if ps_find_hold(p, origin, hold_id).is_some() {
+        ps_close_protocol(mut p, "hold $hold_id: the id is in use")
+        return
+    }
+    if params_deflated {
+        ps_close_protocol(mut p, "hold $hold_id: compressed params")
+        return
+    }
+    let oi = ps_ensure_origin(mut p, origin)
+    // Check wire part limit for params
+    if p.part_limit > 0u64 && params_wire_bytes > p.part_limit {
+        p.outbox.push(.Failed {
+            origin,
+            hold_id,
+            cause_kind: "broken",
+            code: "too_large",
+            reason: .Some("part"),
+            message: "params too large",
+        })
+        return
+    }
+    if !params_valid {
+        p.outbox.push(.Failed {
+            origin,
+            hold_id,
+            cause_kind: "broken",
+            code: "invalid",
+            reason: .Some("params"),
+            message: "invalid params",
+        })
+        return
+    }
+    if !p.published {
+        // Hold arrived before publication: wait for publication barrier.
+        p.holds.push(ProvHoldSlot {
+            origin,
+            hold_id,
+            type_name: type_name.clone(),
+            version,
+            object_key: object_key.clone(),
+            principal: p.link_principal.clone(),
+            incarnation: p.link_incarnation.clone(),
+            stamped_limit: if p.role == .Parent { stamped_limit } else { .None },
+            effective_decoded_limit: ps_effective_limit(p.role, p.decoded_limit, stamped_limit),
+            granted_methods,
+            rebind,
+            bound: false,
+            waiting_pub: true,
+            waiting_teardown: false,
+            released: false,
+            answering: false,
+            binding_wait: false,
+            waiting_state: false,
+            pending_ops_count: 0u64,
+            pending_payload: "",
+            snapshot_val: snapshot_val.clone(),
+            const_members,
+            failed_members,
+            rep_version,
+        })
+        p.origins[oi].active_holds += 1u64
+        p.holds_active_deltas.push(1)
+        return
+    }
+    let .Some(si) = ps_find_served(p, type_name) else {
+        p.outbox.push(.Failed {
+            origin,
+            hold_id,
+            cause_kind: "waiting",
+            code: "unavailable",
+            reason: .None,
+            message: "$type_name is not served here",
+        })
+        return
+    }
+    if p.served[si].is_local {
+        p.outbox.push(.Failed {
+            origin,
+            hold_id,
+            cause_kind: "waiting",
+            code: "unavailable",
+            reason: .None,
+            message: "$type_name is not served here",
+        })
+        return
+    }
+    if p.served[si].version != version || p.served[si].fingerprint != fingerprint {
+        p.outbox.push(.Failed {
+            origin,
+            hold_id,
+            cause_kind: "waiting",
+            code: "contract_mismatch",
+            reason: .None,
+            message: "$type_name v$version does not match the served v${p.served[si].version}",
+        })
+        return
+    }
+    let eff = ps_effective_limit(p.role, p.decoded_limit, stamped_limit)
+    let waiting_td = ps_is_tearing_down(p, object_key)
+    let hi = p.holds.len()
+    p.holds.push(ProvHoldSlot {
+        origin,
+        hold_id,
+        type_name: type_name.clone(),
+        version,
+        object_key: object_key.clone(),
+        principal: p.link_principal.clone(),
+        incarnation: p.link_incarnation.clone(),
+        stamped_limit: if p.role == .Parent { stamped_limit } else { .None },
+        effective_decoded_limit: eff,
+        granted_methods,
+        rebind,
+        bound: false,
+        waiting_pub: false,
+        waiting_teardown: waiting_td,
+        released: false,
+        answering: false,
+        binding_wait: false,
+        waiting_state: false,
+        pending_ops_count: 0u64,
+        pending_payload: "",
+        snapshot_val: snapshot_val.clone(),
+        const_members,
+        failed_members,
+        rep_version,
+    })
+    p.origins[oi].active_holds += 1u64
+    p.holds_active_deltas.push(1)
+    if waiting_td {
+        return
+    }
+    ps_acquire_obj(mut p, object_key)
+    if rebind {
+        ps_queue_rebind(mut p, hi)
+    } else {
+        ps_schedule_answer(mut p, hi)
+    }
+}
+
+priv fn ps_effective_limit(role: ProviderLinkRole, link_decoded: u64, stamped: Option<u64>) -> u64 {
+    if role != .Parent {
+        return link_decoded
+    }
+    match stamped {
+        .None => link_decoded
+        .Some(s) => {
+            if link_decoded == 0u64 || s < link_decoded { s } else { link_decoded }
+        }
+    }
+}
+
+priv fn ps_queue_rebind(mut p: ProviderSideEngine, hi: u64) -> () {
+    let origin = p.holds[hi].origin
+    let oi = ps_ensure_origin(mut p, origin)
+    if ps_origin_free(p, oi) {
+        p.holds[hi].bound = true
+        p.holds[hi].binding_wait = false
+        let granted: Vec<u64> = []
+        for m in 0..p.holds[hi].granted_methods { granted.push(m) }
+        p.origins[oi].in_flight += 1u64
+        p.origins[oi].own_sent += 1u64
+        p.outbox.push(.Bound {
+            origin,
+            holds: [ProviderBoundRec {
+                hold_id: p.holds[hi].hold_id,
+                granted,
+                member_count: p.holds[hi].const_members,
+                failed_count: p.holds[hi].failed_members,
+                snapshot_val: p.holds[hi].snapshot_val.clone(),
+            }],
+        })
+    } else {
+        p.holds[hi].binding_wait = true
+    }
+}
+
+/// Publishes served types and binds any holds that arrived before publication.
+pub fn ProviderSideEngine.publish(mut p: ProviderSideEngine) -> () {
+    p.published = true
+    for i in 0..p.holds.len() {
+        if !p.holds[i].released && p.holds[i].waiting_pub {
+            p.holds[i].waiting_pub = false
+            let tname = p.holds[i].type_name.clone()
+            let .Some(si) = ps_find_served(p, tname) else { continue }
+            if !p.served[si].is_local && p.served[si].version == p.holds[i].version {
+                ps_acquire_obj(mut p, p.holds[i].object_key.clone())
+                ps_schedule_answer(mut p, i)
+            }
+        }
+    }
+}
+
+/// Handles a `call` message with all Q1, limit, compression, grant, and `call.old` checks.
+pub fn ProviderSideEngine.receive_call(
+    mut p: ProviderSideEngine,
+    origin: u64,
+    hold_id: u64,
+    call_id: u64,
+    method: u64,
+    args_wire_bytes: u64,
+    args_deflated: bool,
+    args_inflated_len: u64,
+    args_valid: bool,
+    old_flag: bool,
+    trace_parent: Option<str>
+) -> () {
+    if p.closed { return }
+    p.bytes_received += args_wire_bytes
+    if ps_find_call(p, origin, call_id).is_some() {
+        ps_close_protocol(mut p, "call $call_id: the id is in use")
+        return
+    }
+    // Q1: ignore unknown holds BEFORE counting against call window or inflating!
+    let .Some(hi) = ps_find_hold(p, origin, hold_id) else { return }
+    let oi = ps_ensure_origin(mut p, origin)
+    if p.call_window is .Some(lim) {
+        if p.origins[oi].active_calls >= lim {
+            ps_close_protocol(mut p, "call $call_id: more than $lim calls")
+            return
+        }
+    }
+    if args_deflated && p.role == .Child {
+        ps_close_protocol(mut p, "call $call_id: compressed arguments from a child")
+        return
+    }
+    if !p.holds[hi].bound && !p.holds[hi].waiting_pub && !p.holds[hi].rebind {
+        p.outbox.push(.Error {
+            origin,
+            call_id,
+            code: "not_ready",
+            reason: .None,
+            message: "hold $hold_id: not bound yet",
+        })
+        return
+    }
+    if method >= p.holds[hi].granted_methods {
+        ps_close_protocol(mut p, "hold $hold_id: no method $method")
+        return
+    }
+    // Wire size checked BEFORE inflating (both sync and async paths)!
+    if p.part_limit > 0u64 && args_wire_bytes > p.part_limit {
+        p.outbox.push(.Error {
+            origin,
+            call_id,
+            code: "too_large",
+            reason: .Some("part"),
+            message: "argument part exceeds wire limit",
+        })
+        return
+    }
+    // Inflate check against effective decoded limit (stops early on bombs).
+    let eff = p.holds[hi].effective_decoded_limit
+    if args_deflated {
+        p.inflate_calls += 1u64
+        let chunk = if eff > 0u64 && args_inflated_len > eff { eff + 65536u64 } else { args_inflated_len }
+        p.inflated_bytes += chunk
+        if eff > 0u64 && args_inflated_len > eff {
+            p.outbox.push(.Error {
+                origin,
+                call_id,
+                code: "too_large",
+                reason: .Some("part"),
+                message: "inflated argument exceeds decoded limit $eff",
+            })
+            return
+        }
+    } else if eff > 0u64 && args_wire_bytes > eff {
+        p.outbox.push(.Error {
+            origin,
+            call_id,
+            code: "too_large",
+            reason: .Some("part"),
+            message: "decoded argument exceeds limit $eff",
+        })
+        return
+    }
+    if !args_valid {
+        p.outbox.push(.Error {
+            origin,
+            call_id,
+            code: "invalid",
+            reason: .Some("args"),
+            message: "invalid call arguments",
+        })
+        return
+    }
+    let honored_old = old_flag && p.trusted
+    let on_old = honored_old && p.old_attempt_open
+    let tname = p.holds[hi].type_name.clone()
+    let okey = p.holds[hi].object_key.clone()
+    let pkind = p.holds[hi].principal.clone()
+    p.calls.push(ProvCallSlot {
+        origin,
+        call_id,
+        hold_id,
+        method,
+        aborted: false,
+        committed: false,
+        old_work: honored_old,
+        ran_on_old_attempt: on_old,
+        trace_parent: match trace_parent { .Some(s) => .Some(s.clone()), .None => .None },
+    })
+    p.origins[oi].active_calls += 1u64
+    let parent_span: Option<str> = match trace_parent {
+        .Some(s) => if s.starts_with("valid:") { .Some(s.clone()) } else { .None }
+        .None => .None
+    }
+    p.method_spans.push(ProviderMethodSpan {
+        host: "server",
+        type_name: tname,
+        member: "m$method",
+        object_label: okey,
+        parent_span_id: parent_span,
+        principal_kind: pkind,
+        outcome: "open",
+    })
+}
+
+pub fn ProviderSideEngine.ran_on_old_attempt(p: ProviderSideEngine, origin: u64, call_id: u64) -> bool {
+    let .Some(ci) = ps_find_call(p, origin, call_id) else { return false }
+    p.calls[ci].ran_on_old_attempt
+}
+
+/// Sends a reply for a call, flushing waiting state FIRST when window is full.
+pub fn ProviderSideEngine.reply_call(
+    mut p: ProviderSideEngine,
+    origin: u64,
+    call_id: u64,
+    is_ok: bool,
+    value: str,
+    err_code: str,
+    err_msg: str
+) -> () {
+    let .Some(ci) = ps_find_call(p, origin, call_id) else { return }
+    let aborted = p.calls[ci].aborted
+    let old = std.mem.replace(mut p.calls, [])
+    let kept: Vec<ProvCallSlot> = []
+    let k: u64 = 0u64
+    for item in move old {
+        if k != ci { kept.push(move item) }
+        k += 1u64
+    }
+    p.calls = move kept
+    if ps_find_origin(p, origin) is .Some(oi) {
+        if p.origins[oi].active_calls > 0u64 { p.origins[oi].active_calls -= 1u64 }
+        if aborted {
+            ps_settle_origin(mut p, oi)
+            return
+        }
+        if ps_has_waiting_state(p, origin) {
+            ps_flush_waiting_state(mut p, origin)
+        }
+        if is_ok {
+            p.bytes_sent += value.len()
+            p.outbox.push(.Result { origin, call_id, value: value.clone() })
+        } else {
+            p.outbox.push(.Error { origin, call_id, code: err_code.clone(), reason: .None, message: err_msg.clone() })
+        }
+        ps_settle_origin(mut p, oi)
+    }
+}
+
+pub fn ProviderSideEngine.receive_abort(mut p: ProviderSideEngine, origin: u64, call_id: u64) -> () {
+    let .Some(ci) = ps_find_call(p, origin, call_id) else { return }
+    p.calls[ci].aborted = true
+    let old = std.mem.replace(mut p.calls, [])
+    let kept: Vec<ProvCallSlot> = []
+    let k: u64 = 0u64
+    for item in move old {
+        if k != ci { kept.push(move item) }
+        k += 1u64
+    }
+    p.calls = move kept
+    if ps_find_origin(p, origin) is .Some(oi) {
+        if p.origins[oi].active_calls > 0u64 { p.origins[oi].active_calls -= 1u64 }
+        ps_settle_origin(mut p, oi)
+    }
+}
+
+pub fn ProviderSideEngine.receive_corrupt_bytes(mut p: ProviderSideEngine) -> () {
+    ps_close_protocol(mut p, "corrupt wire frame")
+}
+
+pub fn ProviderSideEngine.receive_release(mut p: ProviderSideEngine, origin: u64, hold_id: u64) -> () {
+    let .Some(hi) = ps_find_hold(p, origin, hold_id) else { return }
+    let was_acquired = !p.holds[hi].waiting_pub && !p.holds[hi].waiting_teardown
+    let okey = p.holds[hi].object_key.clone()
+    p.holds[hi].released = true
+    p.holds[hi].answering = false
+    p.holds[hi].binding_wait = false
+    p.holds[hi].waiting_state = false
+    p.holds[hi].pending_ops_count = 0u64
+    p.holds[hi].pending_payload = ""
+    // Abort all calls belonging to this hold.
+    let old_calls = std.mem.replace(mut p.calls, [])
+    let kept_calls: Vec<ProvCallSlot> = []
+    let aborted_cnt: u64 = 0u64
+    for c in move old_calls {
+        if c.origin == origin && c.hold_id == hold_id {
+            aborted_cnt += 1u64
+        } else {
+            kept_calls.push(move c)
+        }
+    }
+    p.calls = move kept_calls
+    if ps_find_origin(p, origin) is .Some(oi) {
+        if p.origins[oi].active_holds > 0u64 { p.origins[oi].active_holds -= 1u64 }
+        if p.origins[oi].active_calls >= aborted_cnt {
+            p.origins[oi].active_calls -= aborted_cnt
+        } else {
+            p.origins[oi].active_calls = 0u64
+        }
+        p.holds_active_deltas.push(-1)
+        ps_settle_origin(mut p, oi)
+    }
+    if was_acquired {
+        ps_release_obj(mut p, okey)
+    }
+}
+
+/// Closes an origin cleanly (releases its holds, aborts its calls, drops pending ops; other origins unaffected).
+pub fn ProviderSideEngine.receive_closed_origin(mut p: ProviderSideEngine, origin: u64) -> () {
+    let to_rel: Vec<u64> = []
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released {
+            to_rel.push(p.holds[i].hold_id)
+        }
+    }
+    for i in 0..to_rel.len() {
+        p.receive_release(origin, to_rel[i])
+    }
+    if ps_find_origin(p, origin) is .Some(oi) {
+        p.origins[oi].in_flight = 0u64
+        p.origins[oi].event_tickets = 0u64
+        ps_settle_origin(mut p, oi)
+    }
+}
+
+/// Closes the link during or outside a batch: drops pending state messages and releases all holds.
+pub fn ProviderSideEngine.close_link(mut p: ProviderSideEngine) -> () {
+    p.closed = true
+    p.in_batch = false
+    for i in 0..p.holds.len() {
+        if !p.holds[i].released {
+            let was_acq = !p.holds[i].waiting_pub && !p.holds[i].waiting_teardown
+            let okey = p.holds[i].object_key.clone()
+            p.holds[i].released = true
+            p.holds[i].waiting_state = false
+            p.holds[i].answering = false
+            p.holds[i].binding_wait = false
+            if was_acq { ps_release_obj(mut p, okey) }
+        }
+    }
+    p.calls = []
+    p.pending_emits = []
+}
+
+/// Commits a batch change touching all bound holds of `object_key` on `origin` (W1: one state message,
+/// one encode per hold; overflow past 10,000 pending ops collapses to root replace).
+pub fn ProviderSideEngine.commit_object_for_origin(
+    mut p: ProviderSideEngine,
+    origin: u64,
+    object_key: str,
+    op_count: u64,
+    payload: str,
+    now_ms: u64
+) -> () {
+    if p.closed { return }
+    let .Some(oi) = ps_find_origin(p, origin) else { return }
+    let touched: Vec<u64> = []
+    for i in 0..p.holds.len() {
+        if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].bound && p.holds[i].object_key == object_key {
+            touched.push(i)
+        }
+    }
+    if touched.is_empty() { return }
+    if ps_origin_free(p, oi) {
+        let entries: Vec<ProviderStateRec> = []
+        for k in 0..touched.len() {
+            let hi = touched[k]
+            p.encode_count += 1u64
+            p.bytes_sent += payload.len()
+            p.holds[hi].snapshot_val = payload.clone()
+            entries.push(ProviderStateRec {
+                hold_id: p.holds[hi].hold_id,
+                payload: payload.clone(),
+                fresh_member: .None,
+                fresh_n: .None,
+            })
+        }
+        p.origins[oi].in_flight += 1u64
+        p.origins[oi].own_sent += 1u64
+        p.state_messages_sent += 1u64
+        p.outbox.push(.State { origin, holds: entries })
+    } else {
+        for k in 0..touched.len() {
+            let hi = touched[k]
+            p.holds[hi].waiting_state = true
+            let total_ops = p.holds[hi].pending_ops_count + op_count
+            if total_ops > MAX_PENDING_OPS {
+                p.holds[hi].pending_ops_count = 1u64
+                p.holds[hi].pending_payload = "r:$payload"
+            } else {
+                p.holds[hi].pending_ops_count = total_ops
+                p.holds[hi].pending_payload = payload.clone()
+            }
+            p.holds[hi].snapshot_val = payload.clone()
+        }
+        if p.origins[oi].waiting_since_ms.is_none() {
+            p.origins[oi].waiting_since_ms = .Some(now_ms)
+        }
+    }
+}
+
+/// Receives a state/bound `ack` for `origin`. Ignores acks crossing nothing in flight (race 18).
+/// Alternates waiting state and waiting rebindings fairly (`binding_turn`).
+pub fn ProviderSideEngine.receive_ack(mut p: ProviderSideEngine, origin: u64) -> () {
+    let .Some(oi) = ps_find_origin(p, origin) else { return }
+    if p.origins[oi].in_flight == 0u64 { return }
+    p.origins[oi].in_flight -= 1u64
+    p.origins[oi].own_acked += 1u64
+    while p.origins[oi].in_flight < PROVIDER_WINDOW {
+        let has_s = ps_has_waiting_state(p, origin)
+        let has_b = ps_has_waiting_rebind(p, origin)
+        if has_b && (!has_s || p.origins[oi].binding_turn) {
+            p.origins[oi].binding_turn = false
+            let bound_list: Vec<ProviderBoundRec> = []
+            for i in 0..p.holds.len() {
+                if p.holds[i].origin == origin && !p.holds[i].released && p.holds[i].binding_wait {
+                    p.holds[i].binding_wait = false
+                    p.holds[i].bound = true
+                    let granted: Vec<u64> = []
+                    for m in 0..p.holds[i].granted_methods { granted.push(m) }
+                    bound_list.push(ProviderBoundRec {
+                        hold_id: p.holds[i].hold_id,
+                        granted,
+                        member_count: p.holds[i].const_members,
+                        failed_count: p.holds[i].failed_members,
+                        snapshot_val: p.holds[i].snapshot_val.clone(),
+                    })
+                }
+            }
+            if !bound_list.is_empty() {
+                p.origins[oi].in_flight += 1u64
+                p.origins[oi].own_sent += 1u64
+                p.outbox.push(.Bound { origin, holds: bound_list })
+            }
+        } else if has_s {
+            ps_flush_waiting_state(mut p, origin)
+        } else {
+            break
+        }
+    }
+    ps_settle_origin(mut p, oi)
+}
+
+/// Emits an event on `object_key` (or re-exposed `source_key`), queued until `flush_events()`.
+/// Only visits bound holds; holds still waiting for their first `bound` get nothing.
+pub fn ProviderSideEngine.emit_event(
+    mut p: ProviderSideEngine,
+    object_key: str,
+    source_key: str,
+    member: u64,
+    at_ms: u64,
+    value: str
+) -> () {
+    p.events_emitted += 1u64
+    for i in 0..p.holds.len() {
+        if !p.holds[i].released && p.holds[i].bound && p.holds[i].object_key == object_key {
+            p.pending_emits.push(ProvPendingEmit {
+                origin: p.holds[i].origin,
+                hold_id: p.holds[i].hold_id,
+                member,
+                at_ms,
+                value: value.clone(),
+                source_key: source_key.clone(),
+                rep_version: p.holds[i].rep_version,
+                cancelled: false,
+            })
+        }
+    }
+}
+
+/// Failing an object (or re-exposed source) in the same turn cancels its queued events.
+pub fn ProviderSideEngine.fail_object_in_turn(mut p: ProviderSideEngine, source_key: str, err_msg: str) -> () {
+    for i in 0..p.pending_emits.len() {
+        if p.pending_emits[i].source_key == source_key || p.pending_emits[i].source_key.is_empty() {
+            p.pending_emits[i].cancelled = true
+        }
+    }
+    for i in 0..p.holds.len() {
+        if !p.holds[i].released && p.holds[i].object_key == source_key {
+            p.outbox.push(.Failed {
+                origin: p.holds[i].origin,
+                hold_id: p.holds[i].hold_id,
+                cause_kind: "waiting",
+                code: "unavailable",
+                reason: .None,
+                message: err_msg.clone(),
+            })
+        }
+    }
+}
+
+/// Flushes queued events: one `event` message per origin, encoded ONCE per `(value, rep_version)`,
+/// dropped BEFORE encoding when the origin's event window is full!
+pub fn ProviderSideEngine.flush_events(mut p: ProviderSideEngine) -> () {
+    let pending = std.mem.replace(mut p.pending_emits, [])
+    let seen_origins: Vec<u64> = []
+    let encoded_reps: Vec<(str, u64)> = []
+    for i in 0..pending.len() {
+        if pending[i].cancelled { continue }
+        let o = pending[i].origin
+        let found = false
+        for j in 0..seen_origins.len() {
+            if seen_origins[j] == o { found = true; break }
+        }
+        if !found { seen_origins.push(o) }
+    }
+    for oi_idx in 0..seen_origins.len() {
+        let origin = seen_origins[oi_idx]
+        let oi = ps_ensure_origin(mut p, origin)
+        let batch: Vec<ProviderEventRec> = []
+        for i in 0..pending.len() {
+            if pending[i].cancelled || pending[i].origin != origin { continue }
+            if p.origins[oi].events_in_flight >= p.event_window {
+                p.events_dropped_window += 1u64
+                continue
+            }
+            // Encode once per representation (value, rep_version).
+            let rep_found = false
+            for r in 0..encoded_reps.len() {
+                if encoded_reps[r].0 == pending[i].value && encoded_reps[r].1 == pending[i].rep_version {
+                    rep_found = true
+                    break
+                }
+            }
+            if !rep_found {
+                encoded_reps.push((pending[i].value.clone(), pending[i].rep_version))
+                p.events_encodes += 1u64
+            }
+            batch.push(ProviderEventRec {
+                hold_id: pending[i].hold_id,
+                member: pending[i].member,
+                at_ms: pending[i].at_ms,
+                value: pending[i].value.clone(),
+                rep_version: pending[i].rep_version,
+            })
+        }
+        if !batch.is_empty() {
+            p.origins[oi].events_in_flight += 1u64
+            p.origins[oi].event_tickets += 1u64
+            p.events_sent += batch.len()
+            p.outbox.push(.Event { origin, events: batch })
+        }
+    }
+}
+
+pub fn ProviderSideEngine.receive_event_ack(mut p: ProviderSideEngine, origin: u64, count: u64) -> () {
+    let .Some(oi) = ps_find_origin(p, origin) else { return }
+    let n = if count < p.origins[oi].events_in_flight { count } else { p.origins[oi].events_in_flight }
+    p.origins[oi].events_in_flight -= n
+    if p.origins[oi].event_tickets >= n {
+        p.origins[oi].event_tickets -= n
+    } else {
+        p.origins[oi].event_tickets = 0u64
+    }
+    ps_settle_origin(mut p, oi)
+}
+
+pub fn ProviderSideEngine.origin_is_retired(p: ProviderSideEngine, origin: u64) -> bool {
+    let .Some(oi) = ps_find_origin(p, origin) else { return true }
+    p.origins[oi].retired
+}
+
+pub fn ProviderSideEngine.origin_in_flight(p: ProviderSideEngine, origin: u64) -> u64 {
+    let .Some(oi) = ps_find_origin(p, origin) else { return 0u64 }
+    p.origins[oi].in_flight
+}
+
+pub fn ProviderSideEngine.origin_active_calls(p: ProviderSideEngine, origin: u64) -> u64 {
+    let .Some(oi) = ps_find_origin(p, origin) else { return 0u64 }
+    p.origins[oi].active_calls
+}
+
+pub fn ProviderSideEngine.drain_outbox(mut p: ProviderSideEngine) -> Vec<ProviderOutMsg> {
+    std.mem.replace(mut p.outbox, [])
+}

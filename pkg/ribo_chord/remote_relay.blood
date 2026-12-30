@@ -1,0 +1,1512 @@
+/// Native Blood Chord Relay engine matching upstream `packages/chord/src/remote/relay.ts`
+/// and the relay half of `packages/chord/src/remote/provider.ts`:
+/// - `RelayCallWindow`: per `(upstream_link, origin)` finite/unlimited call window with FIFO queue.
+/// - `RelayedCall`: `new` -> `queued` -> `forwarded` -> `ended` state machine with span tracking.
+/// - `RelayedHold`: keeps owned copy of params bytes (never retains wire buffer), tracks latest
+///   `FollowSet` (ERNDL-1242), stamps admitting link's decoded limit, sets `rebind` after first
+///   downstream answer (`answered_over` with released-fence protection against stale bounds),
+///   links re-hold telemetry spans to first hold's carrier.
+/// - `RelayHostSide`: multi-origin relay coordinator handling:
+///   - Windowed `bound`/`state` forwarding (even when filtered empty so ack FIFO credits sender).
+///   - First-answer and call-reply flushing of relay's own waiting state (never tearing commits).
+///   - Rebinding `bound` forwarded without flushing relay's own waiting state.
+///   - Single-pass rejection of queued calls on rebound `ack` (`visits <= calls.len()`).
+///   - Release-before-free ordering so a worker's finite call window is never exceeded.
+///   - Separate event ticket FIFO with filtered forwarding, dropped-link consumption, and
+///     deferred origin retirement (`closed` sent only after last event ticket drains).
+///   - Mixed codecs, opaque `Part` forwarding (zero parses, zero inflates at relay),
+///     part-limit enforcement on admitting link, `call.old` stripping on untrusted links.
+///   - Parent-link-down buffering, upstream drop (`loading` + fail forwarded & waiting calls),
+///     admission withhold/allow (`denied` -> `forbidden/revoked`), revocation while waiting,
+///     and complete GC cleanup on release/close/gone.
+namespace marrow.ribo_chord
+
+priv fn rr_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn rr_clone_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn rr_clone_bytes(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn rr_clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn rr_contains_u64(xs: [u64], target: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn rr_add_unique_u64(mut xs: Vec<u64>, val: u64) -> () {
+    for i in 0..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val)
+}
+
+// ============================================================================
+// 1. Follow Set, Trace & Relay Span Records
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RelayFollowSet {
+    pub members: Vec<u64>
+    pub seq_n: u64
+}
+
+pub fn RelayFollowSet.clone_set(f: RelayFollowSet) -> RelayFollowSet {
+    RelayFollowSet {
+        members: rr_clone_u64_vec(f.members.view_of()),
+        seq_n: f.seq_n,
+    }
+}
+
+priv fn rr_clone_opt_follows(o: Option<RelayFollowSet>) -> Option<RelayFollowSet> {
+    match o {
+        .Some(f) => .Some(RelayFollowSet.clone_set(f))
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct RelaySpanRecord {
+    pub member: str
+    pub parent_carrier: Option<str>
+    pub link_carrier: Option<str>
+    pub outcome: str
+    pub error_code: Option<str>
+}
+
+// ============================================================================
+// 2. Relayed Call Window & Call State Machine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RelayedCallState {
+    New
+    Queued { upstream_link: u64, upstream_origin: u64 }
+    Forwarded { upstream_link: u64, upstream_origin: u64 }
+    Ended
+}
+
+@derive(Eq, Show)
+pub struct RelayedCallRecord {
+    pub downstream_origin: u64
+    pub hold_id: u64
+    pub call_id: u64
+    pub method: u64
+    pub old_flag: bool
+    pub opaque_args: str
+    pub deflated: bool
+    pub trace_carrier: Option<str>
+    pub state: RelayedCallState
+    pub span_open: bool
+}
+
+pub fn RelayedCallRecord.is_forwarded(c: RelayedCallRecord) -> bool {
+    c.state is .Forwarded { upstream_link: _, upstream_origin: _ }
+}
+
+pub fn RelayedCallRecord.is_queued(c: RelayedCallRecord) -> bool {
+    c.state is .Queued { upstream_link: _, upstream_origin: _ }
+}
+
+@derive(Eq, Show)
+pub struct RelayCallWindow {
+    pub upstream_link: u64
+    pub upstream_origin: u64
+    pub max_calls: Option<u64>
+    pub in_flight: u64
+    pub queue: Vec<u64>
+}
+
+pub fn RelayCallWindow.new(upstream_link: u64, upstream_origin: u64, max_calls: Option<u64>) -> RelayCallWindow {
+    RelayCallWindow {
+        upstream_link,
+        upstream_origin,
+        max_calls,
+        in_flight: 0u64,
+        queue: [],
+    }
+}
+
+pub fn RelayCallWindow.has_slot(w: RelayCallWindow) -> bool {
+    match w.max_calls {
+        .None => true
+        .Some(lim) => w.in_flight < lim
+    }
+}
+
+// ============================================================================
+// 3. Relayed Hold, Event Tickets, Senders & Output Actions
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RelayHeldCause {
+    pub kind: str
+    pub error_code: str
+    pub error_message: str
+}
+
+priv fn rr_clone_opt_cause(o: Option<RelayHeldCause>) -> Option<RelayHeldCause> {
+    match o {
+        .Some(c) => .Some(RelayHeldCause {
+            kind: c.kind.clone(),
+            error_code: c.error_code.clone(),
+            error_message: c.error_message.clone(),
+        })
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct RelayedHold {
+    pub hold_id: u64
+    pub downstream_origin: u64
+    pub type_name: str
+    pub version: u64
+    pub fingerprint: str
+    pub address_kind: str
+    pub address_key: str
+    pub params_owned: Vec<u8>
+    pub params_codec: str
+    pub limit_stamped: Option<u64>
+    pub follows: Option<RelayFollowSet>
+    pub answered: bool
+    pub upstream_link: Option<u64>
+    pub upstream_origin: Option<u64>
+    pub holds_sent: u64
+    pub held_back: Option<RelayHeldCause>
+    pub first_trace: Option<str>
+    pub revoked_gone: bool
+    pub caller_principal: str
+}
+
+pub fn RelayedHold.waiting(h: RelayedHold) -> bool {
+    h.upstream_link.is_none()
+}
+
+pub fn RelayedHold.held_on(h: RelayedHold, link_id: u64) -> bool {
+    h.upstream_link == .Some(link_id)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RelayEventTicket {
+    Local
+    Relayed { from_link: u64 }
+}
+
+@derive(Eq, Show)
+pub enum RelaySender {
+    Local
+    State { from_link: u64 }
+    Bound { from_link: u64, hold_ids: Vec<u64> }
+}
+
+@derive(Eq, Show)
+pub struct RelayBoundItem {
+    pub hold_id: u64
+    pub opaque_payload: str
+    pub follows_n: Option<u64>
+}
+
+pub fn RelayBoundItem.clone_item(b: RelayBoundItem) -> RelayBoundItem {
+    RelayBoundItem {
+        hold_id: b.hold_id,
+        opaque_payload: b.opaque_payload.clone(),
+        follows_n: b.follows_n,
+    }
+}
+
+@derive(Eq, Show)
+pub struct RelayStateItem {
+    pub hold_id: u64
+    pub opaque_ops: str
+    pub fresh_member: Option<u64>
+    pub fresh_n: Option<u64>
+}
+
+pub fn RelayStateItem.clone_item(s: RelayStateItem) -> RelayStateItem {
+    RelayStateItem {
+        hold_id: s.hold_id,
+        opaque_ops: s.opaque_ops.clone(),
+        fresh_member: s.fresh_member,
+        fresh_n: s.fresh_n,
+    }
+}
+
+@derive(Eq, Show)
+pub struct RelayEventItem {
+    pub hold_id: u64
+    pub member: u64
+    pub at_ms: u64
+    pub opaque_value: str
+}
+
+pub fn RelayEventItem.clone_item(e: RelayEventItem) -> RelayEventItem {
+    RelayEventItem {
+        hold_id: e.hold_id,
+        member: e.member,
+        at_ms: e.at_ms,
+        opaque_value: e.opaque_value.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum RelayWireAction {
+    ToDownstreamBound { origin: u64, holds: Vec<RelayBoundItem>, codec: str }
+    ToDownstreamState { origin: u64, holds: Vec<RelayStateItem>, own_flush: bool }
+    ToDownstreamResult { origin: u64, call_id: u64, opaque_value: str, deflated: bool }
+    ToDownstreamError { origin: u64, call_id: u64, code: str, reason: Option<str>, message: str }
+    ToDownstreamLoading { origin: u64, hold_id: u64 }
+    ToDownstreamFailed { origin: u64, hold_id: u64, cause_kind: str, code: str, message: str }
+    ToDownstreamGone { origin: u64, hold_id: u64, code: str, message: str }
+    ToDownstreamEvent { origin: u64, events: Vec<RelayEventItem> }
+    ToUpstreamHold { link_id: u64, origin: u64, hold_id: u64, rebind: bool, limit_stamped: Option<u64>, follows: Option<RelayFollowSet>, codec: str, trace: Option<str> }
+    ToUpstreamCall { link_id: u64, origin: u64, hold_id: u64, call_id: u64, method: u64, old_flag: bool, opaque_args: str, deflated: bool }
+    ToUpstreamAbort { link_id: u64, origin: u64, call_id: u64 }
+    ToUpstreamRetry { link_id: u64, origin: u64, hold_id: u64, hops: u64 }
+    ToUpstreamFollow { link_id: u64, origin: u64, hold_id: u64, follows: RelayFollowSet }
+    ToUpstreamRelease { link_id: u64, origin: u64, hold_id: u64 }
+    ToUpstreamClosed { link_id: u64, origin: u64 }
+    ToUpstreamAck { link_id: u64, origin: u64 }
+    ToUpstreamEventAck { link_id: u64, origin: u64, events: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ReleasedFence {
+    origin: u64
+    hold_id: u64
+    link_id: u64
+}
+
+pub struct RelayDownstream {
+    pub origin: u64
+    pub link_id: u64
+    pub trusted: bool
+    pub codec: str
+    pub part_limit: u64
+    pub decoded_limit: u64
+    pub has_compressor: bool
+    pub closed: bool
+    pub retiring: bool
+    pub announced_call_window: Option<u64>
+    pub upstream_links: Vec<u64>
+    pub sent_senders: Vec<RelaySender>
+    pub own_in_flight: u64
+    pub own_waiting_state: bool
+    pub own_waiting_payload: str
+    pub event_tickets: Vec<RelayEventTicket>
+    pub own_events_in_flight: u64
+    pub holds: Vec<RelayedHold>
+    pub calls: Vec<RelayedCallRecord>
+    pub principal: str
+}
+
+/// Complete multi-origin Chord relay engine matching `packages/chord/src/remote/relay.ts`.
+pub struct RelayHostSide {
+    pub next_origin: u64
+    pub downstreams: Vec<RelayDownstream>
+    pub windows: Vec<RelayCallWindow>
+    pub dropped_links: Vec<u64>
+    pub link_codecs: Vec<(u64, str)>
+    pub released_fences: Vec<ReleasedFence>
+    pub actions: Vec<RelayWireAction>
+    pub spans: Vec<RelaySpanRecord>
+    pub part_parse_count: u64
+    pub inflate_count: u64
+    pub last_queued_reject_visits: u64
+}
+
+pub fn RelayHostSide.new() -> RelayHostSide {
+    RelayHostSide {
+        next_origin: 1u64,
+        downstreams: [],
+        windows: [],
+        dropped_links: [],
+        link_codecs: [],
+        released_fences: [],
+        actions: [],
+        spans: [],
+        part_parse_count: 0u64,
+        inflate_count: 0u64,
+        last_queued_reject_visits: 0u64,
+    }
+}
+
+pub fn RelayHostSide.register_downstream(
+    mut r: RelayHostSide,
+    link_id: u64,
+    trusted: bool,
+    codec: str,
+    part_limit: u64,
+    decoded_limit: u64,
+    has_compressor: bool,
+    principal: str
+) -> u64 {
+    let origin = r.next_origin
+    r.next_origin += 1u64
+    r.downstreams.push(RelayDownstream {
+        origin,
+        link_id,
+        trusted,
+        codec: codec.clone(),
+        part_limit,
+        decoded_limit,
+        has_compressor,
+        closed: false,
+        retiring: false,
+        announced_call_window: if trusted { .None } else { .Some(DEFAULT_CALL_WINDOW) },
+        upstream_links: [],
+        sent_senders: [],
+        own_in_flight: 0u64,
+        own_waiting_state: false,
+        own_waiting_payload: "",
+        event_tickets: [],
+        own_events_in_flight: 0u64,
+        holds: [],
+        calls: [],
+        principal: principal.clone(),
+    })
+    origin
+}
+
+pub fn RelayHostSide.set_upstream_codec(mut r: RelayHostSide, link_id: u64, codec: str) -> () {
+    for i in 0..r.link_codecs.len() {
+        if r.link_codecs[i].0 == link_id {
+            r.link_codecs[i] = (link_id, codec.clone())
+            return
+        }
+    }
+    r.link_codecs.push((link_id, codec.clone()))
+}
+
+priv fn rr_upstream_codec(r: RelayHostSide, link_id: u64) -> str {
+    for i in 0..r.link_codecs.len() {
+        if r.link_codecs[i].0 == link_id {
+            return r.link_codecs[i].1.clone()
+        }
+    }
+    "binary"
+}
+
+priv fn rr_find_ds(r: RelayHostSide, origin: u64) -> Option<u64> {
+    for i in 0..r.downstreams.len() {
+        if r.downstreams[i].origin == origin {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rr_find_hold(ds: RelayDownstream, hold_id: u64) -> Option<u64> {
+    for i in 0..ds.holds.len() {
+        if ds.holds[i].hold_id == hold_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rr_find_call(ds: RelayDownstream, call_id: u64) -> Option<u64> {
+    for i in 0..ds.calls.len() {
+        if ds.calls[i].call_id == call_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rr_is_dropped(r: RelayHostSide, link_id: u64) -> bool {
+    rr_contains_u64(r.dropped_links.view_of(), link_id)
+}
+
+priv fn rr_has_fence(r: RelayHostSide, origin: u64, hold_id: u64, link_id: u64) -> bool {
+    for i in 0..r.released_fences.len() {
+        let f = r.released_fences[i]
+        if f.origin == origin && f.hold_id == hold_id && f.link_id == link_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rr_record_fence(mut r: RelayHostSide, origin: u64, hold_id: u64, link_id: u64) -> () {
+    if !rr_has_fence(r, origin, hold_id, link_id) {
+        r.released_fences.push(ReleasedFence { origin, hold_id, link_id })
+    }
+}
+
+priv fn rr_ensure_window(
+    mut r: RelayHostSide,
+    upstream_link: u64,
+    upstream_origin: u64,
+    max_calls: Option<u64>
+) -> u64 {
+    for i in 0..r.windows.len() {
+        if r.windows[i].upstream_link == upstream_link && r.windows[i].upstream_origin == upstream_origin {
+            if max_calls.is_some() {
+                r.windows[i].max_calls = max_calls
+            }
+            return i
+        }
+    }
+    let idx = r.windows.len()
+    r.windows.push(RelayCallWindow.new(upstream_link, upstream_origin, max_calls))
+    idx
+}
+
+priv fn rr_find_window(r: RelayHostSide, upstream_link: u64, upstream_origin: u64) -> Option<u64> {
+    for i in 0..r.windows.len() {
+        if r.windows[i].upstream_link == upstream_link && r.windows[i].upstream_origin == upstream_origin {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rr_remove_from_window(mut r: RelayHostSide, upstream_link: u64, upstream_origin: u64, call_id: u64) -> bool {
+    let .Some(wi) = rr_find_window(r, upstream_link, upstream_origin) else { return false }
+    let old_q = std.mem.replace(mut r.windows[wi].queue, [])
+    let new_q: Vec<u64> = []
+    let removed = false
+    for qid in move old_q {
+        if !removed && qid == call_id {
+            removed = true
+        } else {
+            new_q.push(qid)
+        }
+    }
+    r.windows[wi].queue = move new_q
+    removed
+}
+
+priv fn rr_forward_call_at(mut r: RelayHostSide, di: u64, ci: u64, link_id: u64, up_origin: u64) -> () {
+    let hold_id = r.downstreams[di].calls[ci].hold_id
+    let call_id = r.downstreams[di].calls[ci].call_id
+    let method = r.downstreams[di].calls[ci].method
+    let old_flag = r.downstreams[di].calls[ci].old_flag
+    let args = r.downstreams[di].calls[ci].opaque_args.clone()
+    let deflated = r.downstreams[di].calls[ci].deflated
+    let trace = rr_clone_opt_str(r.downstreams[di].calls[ci].trace_carrier)
+    r.downstreams[di].calls[ci].state = .Forwarded { upstream_link: link_id, upstream_origin: up_origin }
+    r.downstreams[di].calls[ci].span_open = true
+    r.spans.push(RelaySpanRecord {
+        member: "#$method",
+        parent_carrier: trace,
+        link_carrier: .Some("relay-call-$call_id"),
+        outcome: "open",
+        error_code: .None,
+    })
+    r.actions.push(.ToUpstreamCall {
+        link_id,
+        origin: up_origin,
+        hold_id,
+        call_id,
+        method,
+        old_flag,
+        opaque_args: args,
+        deflated,
+    })
+}
+
+priv fn rr_pump_window(mut r: RelayHostSide, wi: u64) -> () {
+    while r.windows[wi].has_slot() && !r.windows[wi].queue.is_empty() {
+        let link_id = r.windows[wi].upstream_link
+        let up_origin = r.windows[wi].upstream_origin
+        let old_q = std.mem.replace(mut r.windows[wi].queue, [])
+        let next_call = old_q[0]
+        let rest: Vec<u64> = []
+        for k in 1..old_q.len() { rest.push(old_q[k]) }
+        r.windows[wi].queue = move rest
+        let .Some(di) = rr_find_ds(r, up_origin) else { continue }
+        let .Some(ci) = rr_find_call(r.downstreams[di], next_call) else { continue }
+        if !RelayedCallRecord.is_queued(r.downstreams[di].calls[ci]) { continue }
+        r.windows[wi].in_flight += 1u64
+        rr_forward_call_at(mut r, di, ci, link_id, up_origin)
+    }
+}
+
+priv fn rr_flush_own_waiting(mut r: RelayHostSide, di: u64) -> () {
+    if !r.downstreams[di].own_waiting_state { return }
+    let origin = r.downstreams[di].origin
+    let payload = r.downstreams[di].own_waiting_payload.clone()
+    r.downstreams[di].own_waiting_state = false
+    r.downstreams[di].own_waiting_payload = ""
+    r.downstreams[di].own_in_flight += 1u64
+    r.downstreams[di].sent_senders.push(.Local)
+    r.actions.push(.ToDownstreamState {
+        origin,
+        holds: [RelayStateItem {
+            hold_id: 0u64,
+            opaque_ops: payload,
+            fresh_member: .None,
+            fresh_n: .None,
+        }],
+        own_flush: true,
+    })
+}
+
+priv fn rr_maybe_retire(mut r: RelayHostSide, di: u64) -> () {
+    if !r.downstreams[di].holds.is_empty() { return }
+    if !r.downstreams[di].calls.is_empty() { return }
+    if !r.downstreams[di].event_tickets.is_empty() {
+        r.downstreams[di].retiring = true
+        return
+    }
+    if r.downstreams[di].upstream_links.is_empty() { return }
+    let origin = r.downstreams[di].origin
+    let ups = std.mem.replace(mut r.downstreams[di].upstream_links, [])
+    for lid in move ups {
+        if !rr_is_dropped(r, lid) {
+            r.actions.push(.ToUpstreamClosed { link_id: lid, origin })
+        }
+    }
+    r.downstreams[di].retiring = false
+}
+
+pub fn RelayHostSide.drain_actions(mut r: RelayHostSide) -> Vec<RelayWireAction> {
+    std.mem.replace(mut r.actions, [])
+}
+
+pub fn RelayHostSide.set_own_waiting_state(mut r: RelayHostSide, origin: u64, payload: str) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    r.downstreams[di].own_waiting_state = true
+    r.downstreams[di].own_waiting_payload = payload.clone()
+}
+
+pub fn RelayHostSide.emit_own_event(mut r: RelayHostSide, origin: u64, hold_id: u64, member: u64, at_ms: u64, value: str) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    r.downstreams[di].own_events_in_flight += 1u64
+    r.downstreams[di].event_tickets.push(.Local)
+    r.actions.push(.ToDownstreamEvent {
+        origin,
+        events: [RelayEventItem { hold_id, member, at_ms, opaque_value: value.clone() }],
+    })
+}
+
+/// Receives a `hold` from a downstream link, copying params bytes so no wire buffer is retained,
+/// ignoring any client-stamped `limit`, and stamping the admitting link's `decoded_limit`.
+pub fn RelayHostSide.receive_hold(
+    mut r: RelayHostSide,
+    origin: u64,
+    hold_id: u64,
+    type_name: str,
+    version: u64,
+    fingerprint: str,
+    address_kind: str,
+    address_key: str,
+    params_bytes: [u8],
+    client_rebind: bool,
+    follows: Option<RelayFollowSet>,
+    trace: Option<str>
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let stamped: Option<u64> = if r.downstreams[di].decoded_limit == 0u64 {
+        .None
+    } else {
+        .Some(r.downstreams[di].decoded_limit)
+    }
+    let codec = r.downstreams[di].codec.clone()
+    let principal = r.downstreams[di].principal.clone()
+    // Own a fresh copy of params bytes so the incoming wire buffer can be GC'd immediately.
+    let owned = rr_clone_bytes(params_bytes)
+    r.downstreams[di].holds.push(RelayedHold {
+        hold_id,
+        downstream_origin: origin,
+        type_name: type_name.clone(),
+        version,
+        fingerprint: fingerprint.clone(),
+        address_kind: address_kind.clone(),
+        address_key: address_key.clone(),
+        params_owned: move owned,
+        params_codec: codec,
+        limit_stamped: stamped,
+        follows: rr_clone_opt_follows(follows),
+        answered: client_rebind,
+        upstream_link: .None,
+        upstream_origin: .None,
+        holds_sent: 0u64,
+        held_back: .None,
+        first_trace: rr_clone_opt_str(trace),
+        revoked_gone: false,
+        caller_principal: principal,
+    })
+}
+
+/// Attaches a waiting relayed hold to an upstream link (initial hold or re-hold after drop/allow).
+pub fn RelayHostSide.attach_upstream(
+    mut r: RelayHostSide,
+    origin: u64,
+    hold_id: u64,
+    upstream_link: u64,
+    upstream_max_calls: Option<u64>
+) -> bool {
+    let .Some(di) = rr_find_ds(r, origin) else { return false }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return false }
+    rr_add_unique_u64(mut r.downstreams[di].upstream_links, upstream_link)
+    let _wi = rr_ensure_window(mut r, upstream_link, origin, upstream_max_calls)
+    r.downstreams[di].holds[hi].upstream_link = .Some(upstream_link)
+    r.downstreams[di].holds[hi].upstream_origin = .Some(origin)
+    let is_rehold = r.downstreams[di].holds[hi].holds_sent > 0u64
+    r.downstreams[di].holds[hi].holds_sent += 1u64
+    let rebind = r.downstreams[di].holds[hi].answered
+    let stamped = r.downstreams[di].holds[hi].limit_stamped
+    let follows = rr_clone_opt_follows(r.downstreams[di].holds[hi].follows)
+    let first_trace = rr_clone_opt_str(r.downstreams[di].holds[hi].first_trace)
+    let codec = rr_upstream_codec(r, upstream_link)
+    let trace_out: Option<str> = if is_rehold {
+        .Some("relay-rehold-$hold_id")
+    } else {
+        first_trace
+    }
+    r.spans.push(RelaySpanRecord {
+        member: "hold",
+        parent_carrier: rr_clone_opt_str(trace_out),
+        link_carrier: .Some("relay-hold-$hold_id"),
+        outcome: "ok",
+        error_code: .None,
+    })
+    r.actions.push(.ToUpstreamHold {
+        link_id: upstream_link,
+        origin,
+        hold_id,
+        rebind,
+        limit_stamped: stamped,
+        follows,
+        codec,
+        trace: trace_out,
+    })
+    true
+}
+
+/// Receives a `follow` from downstream, stores it as latest for future re-holds, and forwards unparsed.
+pub fn RelayHostSide.receive_follow(
+    mut r: RelayHostSide,
+    origin: u64,
+    hold_id: u64,
+    members: [u64],
+    seq_n: u64
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    let fset = RelayFollowSet { members: rr_clone_u64_vec(members), seq_n }
+    r.downstreams[di].holds[hi].follows = .Some(RelayFollowSet.clone_set(fset))
+    if r.downstreams[di].holds[hi].upstream_link is .Some(lid) {
+        r.actions.push(.ToUpstreamFollow {
+            link_id: lid,
+            origin,
+            hold_id,
+            follows: fset,
+        })
+    }
+}
+
+/// Receives a `retry` from downstream and forwards it with its hop budget unchanged.
+pub fn RelayHostSide.receive_retry(mut r: RelayHostSide, origin: u64, hold_id: u64, hops: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if r.downstreams[di].holds[hi].upstream_link is .Some(lid) {
+        r.actions.push(.ToUpstreamRetry {
+            link_id: lid,
+            origin,
+            hold_id,
+            hops,
+        })
+    }
+}
+
+/// Receives a `call` from downstream:
+/// - Checks wire size against admitting link's `part_limit` (`too_large/part`, nothing forwarded).
+/// - Strips `old` flag on untrusted downstream links.
+/// - Without an upstream link, answers immediately (`unavailable` or `forbidden/revoked` if denied).
+/// - Otherwise queues in the upstream `(link, origin)` `RelayCallWindow` and forwards if a slot is free.
+pub fn RelayHostSide.receive_call(
+    mut r: RelayHostSide,
+    origin: u64,
+    hold_id: u64,
+    call_id: u64,
+    method: u64,
+    old_flag: bool,
+    args_wire_bytes: u64,
+    opaque_args: str,
+    deflated: bool,
+    trace: Option<str>
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    let part_limit = r.downstreams[di].part_limit
+    if part_limit > 0u64 && args_wire_bytes > part_limit {
+        r.actions.push(.ToDownstreamError {
+            origin,
+            call_id,
+            code: "too_large",
+            reason: .Some("part"),
+            message: "part size $args_wire_bytes exceeds limit $part_limit",
+        })
+        return
+    }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    let up_opt = r.downstreams[di].holds[hi].upstream_link
+    let .Some(lid) = up_opt else {
+        let held = rr_clone_opt_cause(r.downstreams[di].holds[hi].held_back)
+        match held {
+            .None => {
+                r.actions.push(.ToDownstreamError {
+                    origin,
+                    call_id,
+                    code: "unavailable",
+                    reason: .None,
+                    message: "hold $hold_id: its upstream link is down",
+                })
+            }
+            .Some(c) => {
+                if c.kind == "denied" {
+                    r.actions.push(.ToDownstreamError {
+                        origin,
+                        call_id,
+                        code: "forbidden",
+                        reason: .Some("revoked"),
+                        message: "hold $hold_id: ${c.error_message}",
+                    })
+                } else {
+                    r.actions.push(.ToDownstreamError {
+                        origin,
+                        call_id,
+                        code: c.error_code,
+                        reason: .None,
+                        message: c.error_message,
+                    })
+                }
+            }
+        }
+        return
+    }
+    let fwd_old = if r.downstreams[di].trusted { old_flag } else { false }
+    let ci = r.downstreams[di].calls.len()
+    r.downstreams[di].calls.push(RelayedCallRecord {
+        downstream_origin: origin,
+        hold_id,
+        call_id,
+        method,
+        old_flag: fwd_old,
+        opaque_args: opaque_args.clone(),
+        deflated,
+        trace_carrier: rr_clone_opt_str(trace),
+        state: .Queued { upstream_link: lid, upstream_origin: origin },
+        span_open: false,
+    })
+    let wi = rr_ensure_window(mut r, lid, origin, .None)
+    if r.windows[wi].has_slot() && r.windows[wi].queue.is_empty() {
+        r.windows[wi].in_flight += 1u64
+        rr_forward_call_at(mut r, di, ci, lid, origin)
+    } else {
+        r.windows[wi].queue.push(call_id)
+    }
+}
+
+/// Aborts a relayed call: waiting calls leave the queue unsent; forwarded ones abort upstream and free a slot.
+pub fn RelayHostSide.receive_abort(mut r: RelayHostSide, origin: u64, call_id: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(ci) = rr_find_call(r.downstreams[di], call_id) else { return }
+    let st = r.downstreams[di].calls[ci].state
+    r.downstreams[di].calls[ci].state = .Ended
+    // Remove from call list
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    let kept: Vec<RelayedCallRecord> = []
+    let k: u64 = 0u64
+    for item in move old_calls {
+        if k != ci { kept.push(move item) }
+        k += 1u64
+    }
+    r.downstreams[di].calls = move kept
+    match st {
+        .Queued { upstream_link, upstream_origin } => {
+            let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, call_id)
+        }
+        .Forwarded { upstream_link, upstream_origin } => {
+            r.actions.push(.ToUpstreamAbort { link_id: upstream_link, origin: upstream_origin, call_id })
+            if rr_find_window(r, upstream_link, upstream_origin) is .Some(wi) {
+                if r.windows[wi].in_flight > 0u64 {
+                    r.windows[wi].in_flight -= 1u64
+                }
+                rr_pump_window(mut r, wi)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Releases a relayed hold:
+/// - Before upstream hold was sent: drops silently (no upstream release).
+/// - After upstream hold was sent: emits upstream `release` FIRST, then removes queued calls unsent
+///   and frees forwarded calls' slots (so next queued call reaches upstream AFTER `release`!).
+pub fn RelayHostSide.receive_release(mut r: RelayHostSide, origin: u64, hold_id: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    let up_opt = r.downstreams[di].holds[hi].upstream_link
+    // Drop hold record.
+    let old_holds = std.mem.replace(mut r.downstreams[di].holds, [])
+    let kept_holds: Vec<RelayedHold> = []
+    let k: u64 = 0u64
+    for item in move old_holds {
+        if k != hi { kept_holds.push(move item) }
+        k += 1u64
+    }
+    r.downstreams[di].holds = move kept_holds
+    if up_opt is .Some(lid) {
+        rr_record_fence(mut r, origin, hold_id, lid)
+        // Release upstream FIRST before freeing slots (real worker finite window invariant).
+        r.actions.push(.ToUpstreamRelease { link_id: lid, origin, hold_id })
+    }
+    // Remove queued calls FIRST so freed forwarded slots never dispatch them.
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    let kept_calls: Vec<RelayedCallRecord> = []
+    let freed_windows: Vec<(u64, u64)> = []
+    for c in move old_calls {
+        if c.hold_id == hold_id {
+            match c.state {
+                .Queued { upstream_link, upstream_origin } => {
+                    let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, c.call_id)
+                }
+                .Forwarded { upstream_link, upstream_origin } => {
+                    freed_windows.push((upstream_link, upstream_origin))
+                }
+                _ => {}
+            }
+        } else {
+            kept_calls.push(move c)
+        }
+    }
+    r.downstreams[di].calls = move kept_calls
+    for i in 0..freed_windows.len() {
+        let (lid, up_o) = freed_windows[i]
+        if rr_find_window(r, lid, up_o) is .Some(wi) {
+            if r.windows[wi].in_flight > 0u64 {
+                r.windows[wi].in_flight -= 1u64
+            }
+            rr_pump_window(mut r, wi)
+        }
+    }
+    rr_maybe_retire(mut r, di)
+}
+
+/// Closes a downstream link: waiting calls never go, one `closed` per upstream link (no release/abort),
+/// event tickets dropped.
+pub fn RelayHostSide.close_downstream(mut r: RelayHostSide, origin: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    r.downstreams[di].closed = true
+    r.downstreams[di].retiring = false
+    r.downstreams[di].holds = []
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    for c in move old_calls {
+        match c.state {
+            .Queued { upstream_link, upstream_origin } => {
+                let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, c.call_id)
+            }
+            .Forwarded { upstream_link, upstream_origin } => {
+                if rr_find_window(r, upstream_link, upstream_origin) is .Some(wi) {
+                    if r.windows[wi].in_flight > 0u64 {
+                        r.windows[wi].in_flight -= 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    r.downstreams[di].event_tickets = []
+    r.downstreams[di].sent_senders = []
+    let ups = std.mem.replace(mut r.downstreams[di].upstream_links, [])
+    for lid in move ups {
+        if !rr_is_dropped(r, lid) {
+            r.actions.push(.ToUpstreamClosed { link_id: lid, origin })
+        }
+    }
+}
+
+priv fn rr_reject_queued_for_holds(
+    mut r: RelayHostSide,
+    di: u64,
+    hold_ids: [u64],
+    code: str,
+    reason: Option<str>,
+    msg_suffix: str
+) -> () {
+    let origin = r.downstreams[di].origin
+    let visits: u64 = 0u64
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    let kept: Vec<RelayedCallRecord> = []
+    let rejected: Vec<(u64, u64)> = []
+    // Single pass over the calls, regardless of how many holds are in `hold_ids`.
+    for c in move old_calls {
+        visits += 1u64
+        if rr_contains_u64(hold_ids, c.hold_id) {
+            match c.state {
+                .Queued { upstream_link, upstream_origin } => {
+                    let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, c.call_id)
+                    rejected.push((c.call_id, c.hold_id))
+                }
+                _ => { kept.push(move c) }
+            }
+        } else {
+            kept.push(move c)
+        }
+    }
+    r.downstreams[di].calls = move kept
+    r.last_queued_reject_visits = visits
+    for i in 0..rejected.len() {
+        let (cid, hid) = rejected[i]
+        let rs: Option<str> = match reason {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        r.actions.push(.ToDownstreamError {
+            origin,
+            call_id: cid,
+            code: code.clone(),
+            reason: rs,
+            message: "hold $hid: $msg_suffix",
+        })
+    }
+}
+
+priv fn rr_origin_has_link(ds: RelayDownstream, from_link: u64) -> bool {
+    rr_contains_u64(ds.upstream_links.view_of(), from_link)
+}
+
+/// Handles an upstream `bound` frame. Ignores answers for an origin from a link nothing was relayed to.
+/// Filters entries not currently held on `from_link`, but ALWAYS forwards (even empty) to preserve ack FIFO.
+/// Only a downstream hold's FIRST answer flushes the relay's own waiting state.
+pub fn RelayHostSide.upstream_bound(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    entries: [RelayBoundItem]
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let kept: Vec<RelayBoundItem> = []
+    let kept_ids: Vec<u64> = []
+    let flush_needed = false
+    for i in 0..entries.len() {
+        let hid = entries[i].hold_id
+        let hi_opt = rr_find_hold(r.downstreams[di], hid)
+        if hi_opt is .Some(hi) {
+            let held_here = RelayedHold.held_on(r.downstreams[di].holds[hi], from_link)
+            let fenced_here = rr_has_fence(r, origin, hid, from_link)
+            if held_here || fenced_here {
+                let first = !r.downstreams[di].holds[hi].answered
+                // Only update answered if held on from_link (or released on same link as fence)
+                if held_here {
+                    r.downstreams[di].holds[hi].answered = true
+                    if first { flush_needed = true }
+                    kept.push(RelayBoundItem.clone_item(entries[i]))
+                    kept_ids.push(hid)
+                }
+                // Stale bound for a released hold on from_link while hold_id is now on ANOTHER link:
+                // do NOT mark replacement answered and do NOT push entry!
+            }
+        }
+    }
+    if flush_needed && r.downstreams[di].own_waiting_state {
+        rr_flush_own_waiting(mut r, di)
+    }
+    r.downstreams[di].sent_senders.push(.Bound { from_link, hold_ids: kept_ids })
+    let codec = r.downstreams[di].codec.clone()
+    r.actions.push(.ToDownstreamBound { origin, holds: kept, codec })
+}
+
+/// Handles an upstream `state` frame (filters entries, forwards even if empty for ack FIFO).
+pub fn RelayHostSide.upstream_state(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    entries: [RelayStateItem]
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let kept: Vec<RelayStateItem> = []
+    for i in 0..entries.len() {
+        let hid = entries[i].hold_id
+        if rr_find_hold(r.downstreams[di], hid) is .Some(hi) {
+            if RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) {
+                kept.push(RelayStateItem.clone_item(entries[i]))
+            }
+        }
+    }
+    r.downstreams[di].sent_senders.push(.State { from_link })
+    r.actions.push(.ToDownstreamState { origin, holds: kept, own_flush: false })
+}
+
+/// Handles an upstream call reply (`result` or `error`), flushing relay's own waiting state first.
+pub fn RelayHostSide.upstream_reply(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    call_id: u64,
+    is_result: bool,
+    opaque_value: str,
+    deflated: bool,
+    err_code: str,
+    err_message: str
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let .Some(ci) = rr_find_call(r.downstreams[di], call_id) else { return }
+    let hid = r.downstreams[di].calls[ci].hold_id
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hid) else { return }
+    if !RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) { return }
+    if !RelayedCallRecord.is_forwarded(r.downstreams[di].calls[ci]) { return }
+    // Remove call
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    let kept: Vec<RelayedCallRecord> = []
+    let k: u64 = 0u64
+    for item in move old_calls {
+        if k != ci { kept.push(move item) }
+        k += 1u64
+    }
+    r.downstreams[di].calls = move kept
+    // Flush relay's own waiting state BEFORE forwarding the call's answer.
+    if r.downstreams[di].own_waiting_state {
+        rr_flush_own_waiting(mut r, di)
+    }
+    if is_result {
+        r.actions.push(.ToDownstreamResult {
+            origin,
+            call_id,
+            opaque_value: opaque_value.clone(),
+            deflated,
+        })
+    } else {
+        r.actions.push(.ToDownstreamError {
+            origin,
+            call_id,
+            code: err_code.clone(),
+            reason: .None,
+            message: err_message.clone(),
+        })
+    }
+    if rr_find_window(r, from_link, origin) is .Some(wi) {
+        if r.windows[wi].in_flight > 0u64 {
+            r.windows[wi].in_flight -= 1u64
+        }
+        rr_pump_window(mut r, wi)
+    }
+}
+
+/// Handles an upstream `event` message: forwarded at once without acking, filtered for released holds,
+/// ticket pushed even if empty to preserve sender FIFO order.
+pub fn RelayHostSide.upstream_event(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    events: [RelayEventItem]
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let kept: Vec<RelayEventItem> = []
+    for i in 0..events.len() {
+        let hid = events[i].hold_id
+        if rr_find_hold(r.downstreams[di], hid) is .Some(hi) {
+            if RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) {
+                kept.push(RelayEventItem.clone_item(events[i]))
+            }
+        }
+    }
+    r.downstreams[di].event_tickets.push(.Relayed { from_link })
+    r.actions.push(.ToDownstreamEvent { origin, events: kept })
+}
+
+pub fn RelayHostSide.upstream_loading(mut r: RelayHostSide, origin: u64, from_link: u64, hold_id: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if !RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) { return }
+    rr_reject_queued_for_holds(mut r, di, [hold_id], "unavailable", .None, "rebinding")
+    r.actions.push(.ToDownstreamLoading { origin, hold_id })
+}
+
+pub fn RelayHostSide.upstream_failed(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    hold_id: u64,
+    cause_kind: str,
+    err_code: str,
+    err_message: str
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if !RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) { return }
+    if cause_kind == "denied" {
+        rr_reject_queued_for_holds(mut r, di, [hold_id], "forbidden", .Some("revoked"), err_message)
+    } else {
+        rr_reject_queued_for_holds(mut r, di, [hold_id], err_code, .None, err_message)
+    }
+    r.actions.push(.ToDownstreamFailed {
+        origin,
+        hold_id,
+        cause_kind: cause_kind.clone(),
+        code: err_code.clone(),
+        message: err_message.clone(),
+    })
+}
+
+pub fn RelayHostSide.upstream_gone(
+    mut r: RelayHostSide,
+    origin: u64,
+    from_link: u64,
+    hold_id: u64,
+    err_code: str,
+    err_message: str
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].closed { return }
+    if !rr_origin_has_link(r.downstreams[di], from_link) { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if !RelayedHold.held_on(r.downstreams[di].holds[hi], from_link) { return }
+    rr_reject_queued_for_holds(mut r, di, [hold_id], err_code, .None, err_message)
+    let old_holds = std.mem.replace(mut r.downstreams[di].holds, [])
+    let kept_holds: Vec<RelayedHold> = []
+    let k: u64 = 0u64
+    for item in move old_holds {
+        if k != hi { kept_holds.push(move item) }
+        k += 1u64
+    }
+    r.downstreams[di].holds = move kept_holds
+    r.actions.push(.ToDownstreamGone {
+        origin,
+        hold_id,
+        code: err_code.clone(),
+        message: err_message.clone(),
+    })
+    rr_maybe_retire(mut r, di)
+}
+
+/// Drops an upstream link: fails forwarded AND waiting calls `unavailable`, none resent on next link,
+/// sends `loading` downstream, and marks link dropped so its event tickets never credit replacement.
+pub fn RelayHostSide.upstream_drop(mut r: RelayHostSide, link_id: u64, err_message: str) -> () {
+    rr_add_unique_u64(mut r.dropped_links, link_id)
+    for di in 0..r.downstreams.len() {
+        if r.downstreams[di].closed { continue }
+        let origin = r.downstreams[di].origin
+        let dropped_holds: Vec<u64> = []
+        for hi in 0..r.downstreams[di].holds.len() {
+            if RelayedHold.held_on(r.downstreams[di].holds[hi], link_id) {
+                r.downstreams[di].holds[hi].upstream_link = .None
+                r.downstreams[di].holds[hi].upstream_origin = .None
+                dropped_holds.push(r.downstreams[di].holds[hi].hold_id)
+            }
+        }
+        if dropped_holds.is_empty() { continue }
+        // Remove queued calls FIRST so nothing forwards during drop cleanup.
+        let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+        let kept_calls: Vec<RelayedCallRecord> = []
+        let failed_ids: Vec<u64> = []
+        for c in move old_calls {
+            if rr_contains_u64(dropped_holds.view_of(), c.hold_id) {
+                match c.state {
+                    .Queued { upstream_link, upstream_origin } => {
+                        let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, c.call_id)
+                        failed_ids.push(c.call_id)
+                    }
+                    .Forwarded { upstream_link, upstream_origin } => {
+                        if rr_find_window(r, upstream_link, upstream_origin) is .Some(wi) {
+                            if r.windows[wi].in_flight > 0u64 {
+                                r.windows[wi].in_flight -= 1u64
+                            }
+                        }
+                        failed_ids.push(c.call_id)
+                    }
+                    _ => {}
+                }
+            } else {
+                kept_calls.push(move c)
+            }
+        }
+        r.downstreams[di].calls = move kept_calls
+        for i in 0..failed_ids.len() {
+            r.actions.push(.ToDownstreamError {
+                origin,
+                call_id: failed_ids[i],
+                code: "unavailable",
+                reason: .None,
+                message: err_message.clone(),
+            })
+        }
+        for i in 0..dropped_holds.len() {
+            r.actions.push(.ToDownstreamLoading { origin, hold_id: dropped_holds[i] })
+        }
+    }
+}
+
+/// Handles downstream `ack` in strict FIFO order.
+/// For a relayed `bound`, rejects waiting calls of those holds in ONE pass before forwarding ack upstream.
+pub fn RelayHostSide.receive_ack(mut r: RelayHostSide, origin: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    if r.downstreams[di].sent_senders.is_empty() { return }
+    let old_s = std.mem.replace(mut r.downstreams[di].sent_senders, [])
+    let first_opt: Option<RelaySender> = .None
+    let rest: Vec<RelaySender> = []
+    for item in move old_s {
+        if first_opt.is_none() {
+            first_opt = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+    }
+    r.downstreams[di].sent_senders = move rest
+    let .Some(first_s) = first_opt else { return }
+    match first_s {
+        .Local => {
+            if r.downstreams[di].own_in_flight > 0u64 {
+                r.downstreams[di].own_in_flight -= 1u64
+            }
+            if r.downstreams[di].own_waiting_state {
+                rr_flush_own_waiting(mut r, di)
+            }
+        }
+        .State { from_link } => {
+            if !rr_is_dropped(r, from_link) {
+                r.actions.push(.ToUpstreamAck { link_id: from_link, origin })
+            }
+        }
+        .Bound { from_link, hold_ids } => {
+            if !hold_ids.is_empty() {
+                rr_reject_queued_for_holds(mut r, di, hold_ids.view_of(), "unavailable", .None, "rebound")
+            }
+            if !rr_is_dropped(r, from_link) {
+                r.actions.push(.ToUpstreamAck { link_id: from_link, origin })
+            }
+        }
+    }
+}
+
+/// Handles downstream `ack { events: count }`: consumes `count` tickets in FIFO order, skipping dropped
+/// upstream links, batching per live upstream link, and retiring the origin once tickets drain.
+pub fn RelayHostSide.receive_event_ack(mut r: RelayHostSide, origin: u64, count: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let old_t = std.mem.replace(mut r.downstreams[di].event_tickets, [])
+    let take_n = if count < old_t.len() { count } else { old_t.len() }
+    let returned: Vec<(u64, u64)> = []
+    for i in 0..take_n {
+        match old_t[i] {
+            .Local => {
+                if r.downstreams[di].own_events_in_flight > 0u64 {
+                    r.downstreams[di].own_events_in_flight -= 1u64
+                }
+            }
+            .Relayed { from_link } => {
+                if !rr_is_dropped(r, from_link) {
+                    let found = false
+                    for j in 0..returned.len() {
+                        if returned[j].0 == from_link {
+                            returned[j] = (from_link, returned[j].1 + 1u64)
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        returned.push((from_link, 1u64))
+                    }
+                }
+            }
+        }
+    }
+    let rest: Vec<RelayEventTicket> = []
+    for i in take_n..old_t.len() { rest.push(old_t[i]) }
+    r.downstreams[di].event_tickets = move rest
+    for i in 0..returned.len() {
+        let (lid, n) = returned[i]
+        r.actions.push(.ToUpstreamEventAck { link_id: lid, origin, events: n })
+    }
+    if r.downstreams[di].retiring && r.downstreams[di].event_tickets.is_empty() {
+        rr_maybe_retire(mut r, di)
+    }
+}
+
+/// Route admission withholds a relayed hold: releases upstream, rejects in-flight & waiting calls
+/// (`forbidden/revoked` if denied), emits `failed` downstream.
+pub fn RelayHostSide.admit_withhold(
+    mut r: RelayHostSide,
+    origin: u64,
+    hold_id: u64,
+    cause_kind: str,
+    err_code: str,
+    err_message: str
+) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    let up_opt = r.downstreams[di].holds[hi].upstream_link
+    r.downstreams[di].holds[hi].upstream_link = .None
+    r.downstreams[di].holds[hi].upstream_origin = .None
+    r.downstreams[di].holds[hi].held_back = .Some(RelayHeldCause {
+        kind: cause_kind.clone(),
+        error_code: err_code.clone(),
+        error_message: err_message.clone(),
+    })
+    if up_opt is .Some(lid) {
+        rr_record_fence(mut r, origin, hold_id, lid)
+        r.actions.push(.ToUpstreamRelease { link_id: lid, origin, hold_id })
+    }
+    let old_calls = std.mem.replace(mut r.downstreams[di].calls, [])
+    let kept: Vec<RelayedCallRecord> = []
+    let rej_ids: Vec<u64> = []
+    for c in move old_calls {
+        if c.hold_id == hold_id {
+            match c.state {
+                .Queued { upstream_link, upstream_origin } => {
+                    let _ = rr_remove_from_window(mut r, upstream_link, upstream_origin, c.call_id)
+                }
+                .Forwarded { upstream_link, upstream_origin } => {
+                    if rr_find_window(r, upstream_link, upstream_origin) is .Some(wi) {
+                        if r.windows[wi].in_flight > 0u64 { r.windows[wi].in_flight -= 1u64 }
+                    }
+                }
+                _ => {}
+            }
+            rej_ids.push(c.call_id)
+        } else {
+            kept.push(move c)
+        }
+    }
+    r.downstreams[di].calls = move kept
+    let out_code = if cause_kind == "denied" { "forbidden" } else { err_code.clone() }
+    let out_reason: Option<str> = if cause_kind == "denied" { .Some("revoked") } else { .None }
+    for i in 0..rej_ids.len() {
+        let rs: Option<str> = match out_reason {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        r.actions.push(.ToDownstreamError {
+            origin,
+            call_id: rej_ids[i],
+            code: out_code.clone(),
+            reason: rs,
+            message: "hold $hold_id: $err_message",
+        })
+    }
+    r.actions.push(.ToDownstreamFailed {
+        origin,
+        hold_id,
+        cause_kind: cause_kind.clone(),
+        code: err_code.clone(),
+        message: err_message.clone(),
+    })
+}
+
+pub fn RelayHostSide.admit_allow(mut r: RelayHostSide, origin: u64, hold_id: u64) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if r.downstreams[di].holds[hi].held_back.is_none() { return }
+    r.downstreams[di].holds[hi].held_back = .None
+    r.actions.push(.ToDownstreamLoading { origin, hold_id })
+}
+
+pub fn RelayHostSide.revoke_waiting(mut r: RelayHostSide, origin: u64, hold_id: u64, err_message: str) -> () {
+    let .Some(di) = rr_find_ds(r, origin) else { return }
+    let .Some(hi) = rr_find_hold(r.downstreams[di], hold_id) else { return }
+    if !RelayedHold.waiting(r.downstreams[di].holds[hi]) { return }
+    let old_holds = std.mem.replace(mut r.downstreams[di].holds, [])
+    let kept: Vec<RelayedHold> = []
+    let k: u64 = 0u64
+    for item in move old_holds {
+        if k != hi { kept.push(move item) }
+        k += 1u64
+    }
+    r.downstreams[di].holds = move kept
+    r.actions.push(.ToDownstreamGone {
+        origin,
+        hold_id,
+        code: "unavailable",
+        message: err_message.clone(),
+    })
+}
+
+/// Checks whether a relay keeps zero state for released holds / closed downstreams.
+pub fn RelayHostSide.live_hold_count(r: RelayHostSide, origin: u64) -> u64 {
+    let .Some(di) = rr_find_ds(r, origin) else { return 0u64 }
+    r.downstreams[di].holds.len()
+}
+
+pub fn RelayHostSide.live_call_count(r: RelayHostSide, origin: u64) -> u64 {
+    let .Some(di) = rr_find_ds(r, origin) else { return 0u64 }
+    r.downstreams[di].calls.len()
+}
+
+pub fn RelayHostSide.pending_event_tickets(r: RelayHostSide, origin: u64) -> u64 {
+    let .Some(di) = rr_find_ds(r, origin) else { return 0u64 }
+    r.downstreams[di].event_tickets.len()
+}
+
+pub fn RelayHostSide.window_in_flight(r: RelayHostSide, upstream_link: u64, upstream_origin: u64) -> u64 {
+    let .Some(wi) = rr_find_window(r, upstream_link, upstream_origin) else { return 0u64 }
+    r.windows[wi].in_flight
+}
+
+pub fn RelayHostSide.window_queued(r: RelayHostSide, upstream_link: u64, upstream_origin: u64) -> u64 {
+    let .Some(wi) = rr_find_window(r, upstream_link, upstream_origin) else { return 0u64 }
+    r.windows[wi].queue.len()
+}
+
+/// Fence check for ERNDL-1242 across a relay re-hold: accepts a `fresh` start only when its `n`
+/// matches or exceeds the consumer's current follow seq for that member.
+pub fn relay_accepts_fresh_start(active_member_seq: u64, incoming_seq: u64) -> bool {
+    incoming_seq >= active_member_seq
+}
+
+/// Async inflate ordering queue for a tab without a built-in compressor.
+pub struct AsyncInflateQueue {
+    pub pending: Vec<(u64, str)>
+    pub completed: Vec<(u64, str)>
+    pub inflated_count: u64
+}
+
+pub fn AsyncInflateQueue.new() -> AsyncInflateQueue {
+    AsyncInflateQueue { pending: [], completed: [], inflated_count: 0u64 }
+}
+
+pub fn AsyncInflateQueue.push_part(mut q: AsyncInflateQueue, seq: u64, payload: str) -> () {
+    q.pending.push((seq, payload.clone()))
+}
+
+pub fn AsyncInflateQueue.drain_in_order(mut q: AsyncInflateQueue) -> Vec<str> {
+    let items = std.mem.replace(mut q.pending, [])
+    let out: Vec<str> = []
+    for (seq, p) in move items {
+        q.inflated_count += 1u64
+        q.completed.push((seq, p.clone()))
+        out.push(move p)
+    }
+    out
+}

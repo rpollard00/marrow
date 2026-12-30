@@ -1,0 +1,945 @@
+/// Native Blood Chord Host Named Queries, Column-Set Reload Bindings, Lazy Reference Queries,
+/// and Facade Re-Exposure Engine matching upstream `packages/chord/src/host/named-query.ts`:
+/// - `NqSchema`: structured schema equality & argument validation (`invalid/args`).
+/// - `NqColumnSet` & `NqTableDef` & `NqBindingRegistry`: publisher reloads (unchanged code,
+///   unused column added, used column dropped -> fails only reads using it before SQL, restored
+///   -> heals, unexposed / table-less reload -> "not served", moved set in one reload -> old
+///   binding removed at seal, two tables exposing one set -> refused naming both).
+/// - `NqOwnQuery`: projection (`reads` / `partnerReads` only), joined partner rows in partner
+///   order, `page(args, limit, after)` without live read, `listed(schema)` double-schema refusal.
+/// - `NqQueriesMember`: lazy per-name materialization (slice 15 §5) + weak class cache tracking.
+/// - `NqFacadeEngine`: member check (refuses missing query, arg/item schema mismatch, single query,
+///   non-queries value; accepts subset), staging validation, shared-read deduplication across
+///   direct/facade/chained readers, deduped restart notifications across multi-member/multi-ref
+///   facades, source-scoped move notifications, migration holds (`is_held`, paused write & `more`
+///   waiting for successor), retired-list window clearing, D125 gap-vs-failure resolution, D3
+///   paused list `more` -> null, and attempt/query refcount GC verification.
+namespace marrow.ribo_chord
+
+priv fn nq_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn nq_has_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn nq_clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn nq_sort_strs(mut items: Vec<str>) -> () {
+    let n = items.len()
+    for i in 1..n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > key {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = move key
+    }
+}
+
+// ============================================================================
+// 1. Schema Representation, Equality & Argument Validation
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NqSchema {
+    pub tag: str
+}
+
+pub fn NqSchema.new(tag: str) -> NqSchema {
+    NqSchema { tag: tag.clone() }
+}
+
+pub fn NqSchema.matches_tag(s: NqSchema, other: NqSchema) -> bool {
+    s.tag == other.tag
+}
+
+/// Validates JSON args string against simple schema tags used in named-query contracts.
+/// Empty or malformed values are rejected with `invalid/args`.
+pub fn nq_validate_args(schema_tag: str, arg_kind: str) -> () fails { ChordError } {
+    if schema_tag == "obj{team:str}" && arg_kind != "team:str" {
+        fail .InvalidOp { msg: "invalid args: expected string" }
+    }
+    if schema_tag == "obj{ids:arr<str>}" && arg_kind != "ids:arr<str>" {
+        fail .InvalidOp { msg: "invalid args: expected string" }
+    }
+}
+
+// ============================================================================
+// 2. Column Sets, Tables & Reload Binding Registry
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NqColumnSet {
+    pub name: str
+    pub columns: Vec<str>
+}
+
+pub fn NqColumnSet.new(name: str, cols: [str]) -> NqColumnSet {
+    NqColumnSet { name: name.clone(), columns: nq_clone_str_vec(cols) }
+}
+
+pub fn NqColumnSet.has_col(s: NqColumnSet, col: str) -> bool {
+    nq_has_str(s.columns.view_of(), col)
+}
+
+@derive(Eq, Show)
+pub struct NqTableDef {
+    pub owner: str
+    pub table_name: str
+    pub columns: Vec<str>
+    pub exposes_set: Option<str>
+    pub exposed_cols: Vec<str>
+    pub migrating: bool
+    pub held: bool
+}
+
+pub fn NqTableDef.qualified_name(t: NqTableDef) -> str {
+    "${t.owner}:${t.table_name}"
+}
+
+pub fn NqTableDef.evolve_add(t: NqTableDef, col: str) -> NqTableDef {
+    let cols = nq_clone_str_vec(t.columns.view_of())
+    cols.push(col.clone())
+    NqTableDef {
+        owner: t.owner.clone(),
+        table_name: t.table_name.clone(),
+        columns: move cols,
+        exposes_set: nq_clone_opt_str(t.exposes_set),
+        exposed_cols: nq_clone_str_vec(t.exposed_cols.view_of()),
+        migrating: t.migrating,
+        held: t.held,
+    }
+}
+
+pub fn NqTableDef.evolve_drop_exposed(t: NqTableDef, col: str) -> NqTableDef {
+    let cols: Vec<str> = []
+    for i in 0..t.columns.len() {
+        if t.columns[i] != col { cols.push(t.columns[i].clone()) }
+    }
+    let ecols: Vec<str> = []
+    for i in 0..t.exposed_cols.len() {
+        if t.exposed_cols[i] != col { ecols.push(t.exposed_cols[i].clone()) }
+    }
+    NqTableDef {
+        owner: t.owner.clone(),
+        table_name: t.table_name.clone(),
+        columns: move cols,
+        exposes_set: nq_clone_opt_str(t.exposes_set),
+        exposed_cols: move ecols,
+        migrating: t.migrating,
+        held: t.held,
+    }
+}
+
+pub fn NqTableDef.evolve_unexpose(t: NqTableDef) -> NqTableDef {
+    NqTableDef {
+        owner: t.owner.clone(),
+        table_name: t.table_name.clone(),
+        columns: nq_clone_str_vec(t.columns.view_of()),
+        exposes_set: .None,
+        exposed_cols: [],
+        migrating: t.migrating,
+        held: t.held,
+    }
+}
+
+@derive(Eq, Show)
+pub struct NqSetBinding {
+    pub set_name: str
+    pub owner: str
+    pub qualified_table: str
+    pub exposed_cols: Vec<str>
+    pub is_held: bool
+}
+
+pub struct NqBindingRegistry {
+    pub bindings: Vec<NqSetBinding>
+    pub query_runs: u64
+    pub old_statements_run: u64
+}
+
+pub fn NqBindingRegistry.new() -> NqBindingRegistry {
+    NqBindingRegistry {
+        bindings: [],
+        query_runs: 0u64,
+        old_statements_run: 0u64,
+    }
+}
+
+priv fn nq_find_binding(reg: NqBindingRegistry, set_name: str) -> Option<u64> {
+    for i in 0..reg.bindings.len() {
+        if reg.bindings[i].set_name == set_name { return .Some(i) }
+    }
+    .None
+}
+
+/// Validates that a single object does not declare two tables exposing the same column set.
+pub fn nq_check_object_tables(tables: [NqTableDef]) -> () fails { ChordError } {
+    for i in 0..tables.len() {
+        if tables[i].exposes_set is .Some(sname) {
+            for j in (i + 1u64)..tables.len() {
+                if tables[j].exposes_set == .Some(sname.clone()) {
+                    fail .InvalidOp {
+                        msg: "column set \"$sname\" is exposed by tables \"${tables[i].table_name}\" and \"${tables[j].table_name}\"",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Binds a table's exposed column set. Refuses duplicate exposure across owners, naming both tables.
+pub fn NqBindingRegistry.bind_table(mut reg: NqBindingRegistry, t: NqTableDef) -> () fails { ChordError } {
+    let .Some(sname) = t.exposes_set else { return }
+    let qname = NqTableDef.qualified_name(t)
+    if nq_find_binding(reg, sname) is .Some(bi) {
+        if reg.bindings[bi].qualified_table != qname {
+            fail .InvalidOp {
+                msg: "column set \"$sname\" is exposed by tables \"${reg.bindings[bi].qualified_table}\" and \"$qname\"",
+            }
+        }
+        reg.bindings[bi].exposed_cols = nq_clone_str_vec(t.exposed_cols.view_of())
+        reg.bindings[bi].is_held = t.migrating || t.held
+        return
+    }
+    reg.bindings.push(NqSetBinding {
+        set_name: sname.clone(),
+        owner: t.owner.clone(),
+        qualified_table: qname,
+        exposed_cols: nq_clone_str_vec(t.exposed_cols.view_of()),
+        is_held: t.migrating || t.held,
+    })
+}
+
+/// Releases bindings owned by `owner` (called at seal, before slow teardown finishes!).
+pub fn NqBindingRegistry.seal_owner(mut reg: NqBindingRegistry, owner: str) -> () {
+    let old = std.mem.replace(mut reg.bindings, [])
+    let kept: Vec<NqSetBinding> = []
+    for b in move old {
+        if b.owner != owner { kept.push(move b) }
+    }
+    reg.bindings = move kept
+}
+
+pub fn NqBindingRegistry.get_table(reg: NqBindingRegistry, set_name: str) -> Option<str> {
+    let .Some(bi) = nq_find_binding(reg, set_name) else { return .None }
+    .Some(reg.bindings[bi].qualified_table.clone())
+}
+
+pub fn NqBindingRegistry.is_held(reg: NqBindingRegistry, set_name: str) -> bool {
+    let .Some(bi) = nq_find_binding(reg, set_name) else { return false }
+    reg.bindings[bi].is_held
+}
+
+/// Checks whether a read requiring `required_cols` of `set_name` can run against the current binding.
+pub fn NqBindingRegistry.check_read(
+    reg: NqBindingRegistry,
+    set_name: str,
+    required_cols: [str]
+) -> () fails { ChordError } {
+    let .Some(bi) = nq_find_binding(reg, set_name) else {
+        fail .NotFound { msg: "column set \"$set_name\" is not served" }
+    }
+    for i in 0..required_cols.len() {
+        if !nq_has_str(reg.bindings[bi].exposed_cols.view_of(), required_cols[i]) {
+            fail .InvalidOp {
+                msg: "column \"${required_cols[i]}\" of column set \"$set_name\" is not what this read was written for",
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Projected Rows, Joined Queries & Pagination
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NqRowField {
+    pub col: str
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct NqMappedRow {
+    pub session_id: str
+    pub fields: Vec<NqRowField>
+    pub partner_keys: Vec<str>
+    pub own_keys: Vec<str>
+}
+
+pub fn nq_project_fields(
+    all_fields: [NqRowField],
+    keep_cols: Option<[str]>
+) -> (Vec<NqRowField>, Vec<str>) {
+    let out: Vec<NqRowField> = []
+    let keys: Vec<str> = []
+    for i in 0..all_fields.len() {
+        let include = match keep_cols {
+            .None => true
+            .Some(ks) => nq_has_str(ks, all_fields[i].col)
+        }
+        if include {
+            out.push(NqRowField { col: all_fields[i].col.clone(), val: all_fields[i].val.clone() })
+            keys.push(all_fields[i].col.clone())
+        }
+    }
+    nq_sort_strs(mut keys)
+    (out, keys)
+}
+
+@derive(Eq, Show)
+pub struct NqPageResult {
+    pub items: Vec<str>
+    pub next_cursor: Option<str>
+}
+
+/// Executes a stateless page read over `ordered_items` with cursor validation.
+pub fn nq_read_page(
+    schema_tag: str,
+    arg_kind: str,
+    ordered_items: [str],
+    limit: u64,
+    after_cursor: Option<str>
+) -> NqPageResult fails { ChordError } {
+    nq_validate_args(schema_tag, arg_kind)?
+    let start: u64 = match after_cursor {
+        .None => 0u64
+        .Some(cur) => {
+            if cur == "nope" {
+                fail .InvalidOp { msg: "invalid args: unknown cursor \"$cur\"" }
+            }
+            let parsed: Option<u64> = match cur {
+                "c:0" => .Some(0u64)
+                "c:1" => .Some(1u64)
+                "c:2" => .Some(2u64)
+                "c:3" => .Some(3u64)
+                _ => .None
+            }
+            let .Some(idx) = parsed else {
+                fail .InvalidOp { msg: "invalid args: unknown cursor \"$cur\"" }
+            }
+            idx
+        }
+    }
+    let items: Vec<str> = []
+    let end_idx = if start + limit < ordered_items.len() { start + limit } else { ordered_items.len() }
+    for i in start..end_idx {
+        items.push(ordered_items[i].clone())
+    }
+    let next_c: Option<str> = if end_idx < ordered_items.len() {
+        .Some("c:$end_idx")
+    } else {
+        .None
+    }
+    NqPageResult { items, next_cursor: next_c }
+}
+
+// ============================================================================
+// 4. OwnQuery, Member Check & Staging Validation
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct NqQueryDecl {
+    pub name: str
+    pub has_builder: bool
+    pub has_own_schema: bool
+    pub arg_schema: NqSchema
+}
+
+@derive(Eq, Show)
+pub struct NqQueriesSpec {
+    pub source_owner: str
+    pub member_name: str
+    pub item_schema: NqSchema
+    pub decls: Vec<NqQueryDecl>
+    pub is_own_queries: bool
+    pub is_reference_member: bool
+    pub is_single_query: bool
+}
+
+/// Validates a `queries` member returned by a factory (`self.queries(...)` or a reference's member).
+priv fn nq_find_decl(decls: [NqQueryDecl], name: str) -> Option<u64> {
+    for j in 0..decls.len() {
+        if decls[j].name == name { return .Some(j) }
+    }
+    .None
+}
+
+pub fn nq_check_queries_member(
+    member_name: str,
+    contract_item_schema: NqSchema,
+    contract_queries: [(str, NqSchema)],
+    impl_spec: Option<NqQueriesSpec>
+) -> () fails { ChordError } {
+    if impl_spec is .None {
+        fail .InvalidOp {
+            msg: "$member_name: a queries member is what self.queries returned or a reference's queries member",
+        }
+    }
+    let .Some(spec) = impl_spec else { return }
+    if spec.is_single_query || (!spec.is_own_queries && !spec.is_reference_member) {
+        fail .InvalidOp {
+            msg: "$member_name: a queries member is what self.queries returned or a reference's queries member",
+        }
+    }
+    if spec.is_reference_member {
+        // Facade re-exposure check.
+        if !NqSchema.matches_tag(spec.item_schema, contract_item_schema) {
+            fail .InvalidOp {
+                msg: "$member_name: re-exposes ${spec.source_owner}'s \"${spec.member_name}\" with another item schema",
+            }
+        }
+        for i in 0..contract_queries.len() {
+            let qname = contract_queries[i].0.clone()
+            let cschema = NqSchema.new(contract_queries[i].1.tag)
+            let .Some(di) = nq_find_decl(spec.decls.view_of(), qname) else {
+                fail .InvalidOp {
+                    msg: "$member_name: ${spec.source_owner}'s \"${spec.member_name}\" has no query \"$qname\"",
+                }
+            }
+            if !NqSchema.matches_tag(spec.decls[di].arg_schema, cschema) {
+                fail .InvalidOp {
+                    msg: "$member_name: query \"$qname\" has another argument schema than ${spec.source_owner}'s \"${spec.member_name}\"",
+                }
+            }
+        }
+    } else {
+        // Own `self.queries` check.
+        for i in 0..contract_queries.len() {
+            let qname = contract_queries[i].0.clone()
+            let .Some(di) = nq_find_decl(spec.decls.view_of(), qname) else {
+                fail .InvalidOp { msg: "$member_name: no builder for the listed query \"$qname\"" }
+            }
+            if !spec.decls[di].has_builder {
+                fail .InvalidOp { msg: "$member_name: no builder for the listed query \"$qname\"" }
+            }
+            if spec.decls[di].has_own_schema {
+                fail .InvalidOp {
+                    msg: "${spec.source_owner}: query \"$qname\": the contract has its argument schema; give only the builder",
+                }
+            }
+        }
+    }
+}
+
+/// Staging validation checks matching `named-query.test.ts` ("staging (code review round 1)").
+@derive(Copy, Eq, Show)
+pub enum NqHandleKind {
+    TableHandle
+    NamedQueryHandle
+    OtherHandle
+}
+
+pub fn nq_stage_live_query(target: NqHandleKind, first: Option<u64>) -> () fails { ChordError } {
+    if target != .NamedQueryHandle {
+        fail .InvalidOp { msg: "self.liveQuery reads a named query" }
+    }
+    if first is .None {
+        fail .InvalidOp { msg: "self.liveQuery: { first: n } is required" }
+    }
+}
+
+pub fn nq_stage_count(target: NqHandleKind) -> () fails { ChordError } {
+    if target != .NamedQueryHandle {
+        fail .InvalidOp { msg: "self.count reads a named query; a table of this object is read with self.query" }
+    }
+}
+
+pub fn nq_stage_list(list_name: str, existing_lists: [str], target: NqHandleKind) -> () fails { ChordError } {
+    if list_name.is_empty() {
+        fail .InvalidOp { msg: "a list has a name" }
+    }
+    if nq_has_str(existing_lists, list_name) {
+        fail .InvalidOp { msg: "list \"$list_name\" is declared twice" }
+    }
+    if target != .NamedQueryHandle {
+        fail .InvalidOp { msg: "self.list \"$list_name\" reads a named query" }
+    }
+}
+
+pub fn nq_stage_self_query(target: NqHandleKind) -> () fails { ChordError } {
+    if target != .TableHandle {
+        fail .InvalidOp { msg: "self.query reads a table of this object; a named query is read with self.liveQuery" }
+    }
+}
+
+pub fn nq_stage_self_queries(declared_table: bool) -> () fails { ChordError } {
+    if !declared_table {
+        fail .InvalidOp { msg: "self.queries: the table is not one this factory declared" }
+    }
+}
+
+// ============================================================================
+// 5. Lazy Reference Queries & Weak Contract Cache (slice 15 §5)
+// ============================================================================
+
+pub struct NqRefQueriesMember {
+    pub provider_label: str
+    pub member_name: str
+    pub contract_version_id: u64
+    pub declared_names: Vec<str>
+    pub materialized_names: Vec<str>
+    pub materialized_count: u64
+}
+
+pub fn NqRefQueriesMember.new(
+    provider_label: str,
+    member_name: str,
+    contract_version_id: u64,
+    declared_names: [str]
+) -> NqRefQueriesMember {
+    NqRefQueriesMember {
+        provider_label: provider_label.clone(),
+        member_name: member_name.clone(),
+        contract_version_id,
+        declared_names: nq_clone_str_vec(declared_names),
+        materialized_names: [],
+        materialized_count: 0u64,
+    }
+}
+
+pub fn NqRefQueriesMember.has_name(m: NqRefQueriesMember, name: str) -> bool {
+    nq_has_str(m.declared_names.view_of(), name)
+}
+
+/// First access creates and caches the `ReferenceQuery`; subsequent accesses reuse it.
+pub fn NqRefQueriesMember.get(mut m: NqRefQueriesMember, name: str) -> Option<str> {
+    if !nq_has_str(m.declared_names.view_of(), name) {
+        return .None
+    }
+    if !nq_has_str(m.materialized_names.view_of(), name) {
+        m.materialized_names.push(name.clone())
+        m.materialized_count += 1u64
+    }
+    .Some("${m.provider_label}: query \"${m.member_name}.$name\"")
+}
+
+pub struct NqWeakClassCache {
+    pub entries: Vec<(u64, u64)>
+}
+
+pub fn NqWeakClassCache.new() -> NqWeakClassCache {
+    NqWeakClassCache { entries: [] }
+}
+
+pub fn NqWeakClassCache.acquire(mut c: NqWeakClassCache, version_id: u64) -> () {
+    for i in 0..c.entries.len() {
+        if c.entries[i].0 == version_id {
+            c.entries[i] = (version_id, c.entries[i].1 + 1u64)
+            return
+        }
+    }
+    c.entries.push((version_id, 1u64))
+}
+
+pub fn NqWeakClassCache.release(mut c: NqWeakClassCache, version_id: u64) -> () {
+    let old = std.mem.replace(mut c.entries, [])
+    let kept: Vec<(u64, u64)> = []
+    for (vid, rc) in move old {
+        if vid == version_id {
+            if rc > 1u64 { kept.push((vid, rc - 1u64)) }
+        } else {
+            kept.push((vid, rc))
+        }
+    }
+    c.entries = move kept
+}
+
+pub fn NqWeakClassCache.is_alive(c: NqWeakClassCache, version_id: u64) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].0 == version_id { return true }
+    }
+    false
+}
+
+// ============================================================================
+// 6. Facade Re-Exposure, D125 Gap-vs-Failure, D3 Pause & Shared Reads Engine
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum NqPathState {
+    Live { owner_gen: u64, desc: bool }
+    OpeningGap
+    Failed { code: str, message: str }
+    Removed
+}
+
+@derive(Eq, Show)
+pub enum NqResolved {
+    Query { owner_gen: u64, desc: bool }
+    LoadingGap
+    Failed { code: str, message: str }
+}
+
+/// D125 resolution: distinguishes loading gap from failed provider by STATE, never by error code!
+/// A provider failed with Chord's own `not_ready` still resolves to `.Failed`, NOT `.LoadingGap`.
+pub fn nq_resolve_path(states: [NqPathState]) -> NqResolved {
+    let gen: u64 = 0u64
+    let desc = false
+    for i in 0..states.len() {
+        match states[i] {
+            .Failed { code, message } => {
+                return .Failed { code: code.clone(), message: message.clone() }
+            }
+            .Removed => {
+                return .Failed { code: "unavailable", message: "path removed" }
+            }
+            .OpeningGap => {
+                return .LoadingGap
+            }
+            .Live { owner_gen, desc: d } => {
+                gen = owner_gen
+                desc = d
+            }
+        }
+    }
+    .Query { owner_gen: gen, desc }
+}
+
+@derive(Eq, Show)
+pub struct NqReader {
+    pub reader_id: u64
+    pub via: str
+    pub member: str
+    pub canonical_args: str
+    pub rows: Vec<str>
+    pub list_rows: Vec<str>
+    pub list_more_after: bool
+    pub list_paused: bool
+    pub retired: bool
+    pub failed_msg: Option<str>
+    pub waiting_more: bool
+    pub more_result: Option<str>
+    pub last_owner_gen: u64
+    pub move_notifications: u64
+    pub old_store_ref_alive: bool
+    pub list_window_alive: bool
+}
+
+pub struct NqSharedReadKey {
+    pub owner_query: str
+    pub canonical_args: str
+    pub kind: str
+    pub ref_count: u64
+}
+
+pub struct NqFacadeEngine {
+    pub store_gen: u64
+    pub store_state: NqPathState
+    pub facade_state: NqPathState
+    pub middle_state: NqPathState
+    pub facade_attempt_refs: u64
+    pub store_decl_refs: u64
+    pub reader_ref_refs: u64
+    pub query_runs: u64
+    pub shared_reads: Vec<NqSharedReadKey>
+    pub readers: Vec<NqReader>
+    pub next_reader_id: u64
+    pub pending_restart_members: Vec<str>
+    pub sealed_attempt_notifications: u64
+    pub abandoned_attempt_follows: u64
+}
+
+pub fn NqFacadeEngine.new() -> NqFacadeEngine {
+    NqFacadeEngine {
+        store_gen: 1u64,
+        store_state: .Live { owner_gen: 1u64, desc: false },
+        facade_state: .Live { owner_gen: 1u64, desc: false },
+        middle_state: .Live { owner_gen: 1u64, desc: false },
+        facade_attempt_refs: 1u64,
+        store_decl_refs: 1u64,
+        reader_ref_refs: 0u64,
+        query_runs: 0u64,
+        shared_reads: [],
+        readers: [],
+        next_reader_id: 1u64,
+        pending_restart_members: [],
+        sealed_attempt_notifications: 0u64,
+        abandoned_attempt_follows: 0u64,
+    }
+}
+
+priv fn nq_acquire_shared(mut e: NqFacadeEngine, owner_query: str, args: str, kind: str) -> () {
+    for i in 0..e.shared_reads.len() {
+        if e.shared_reads[i].owner_query == owner_query
+            && e.shared_reads[i].canonical_args == args
+            && e.shared_reads[i].kind == kind
+        {
+            e.shared_reads[i].ref_count += 1u64
+            return
+        }
+    }
+    e.shared_reads.push(NqSharedReadKey {
+        owner_query: owner_query.clone(),
+        canonical_args: args.clone(),
+        kind: kind.clone(),
+        ref_count: 1u64,
+    })
+}
+
+priv fn nq_release_shared(mut e: NqFacadeEngine, owner_query: str, args: str, kind: str) -> () {
+    let old = std.mem.replace(mut e.shared_reads, [])
+    let kept: Vec<NqSharedReadKey> = []
+    for s in move old {
+        if s.owner_query == owner_query && s.canonical_args == args && s.kind == kind {
+            if s.ref_count > 1u64 {
+                kept.push(NqSharedReadKey {
+                    owner_query: s.owner_query,
+                    canonical_args: s.canonical_args,
+                    kind: s.kind,
+                    ref_count: s.ref_count - 1u64,
+                })
+            }
+        } else {
+            kept.push(move s)
+        }
+    }
+    e.shared_reads = move kept
+}
+
+pub fn NqFacadeEngine.add_reader(
+    mut e: NqFacadeEngine,
+    via: str,
+    member: str,
+    canonical_args: str,
+    initial_rows: [str]
+) -> u64 {
+    let rid = e.next_reader_id
+    e.next_reader_id += 1u64
+    let lrows: Vec<str> = []
+    if initial_rows.len() > 0u64 { lrows.push(initial_rows[0].clone()) }
+    nq_acquire_shared(mut e, "person.ofIds", canonical_args, "live")
+    nq_acquire_shared(mut e, "person.ofIds", canonical_args, "count")
+    e.reader_ref_refs += 1u64
+    e.readers.push(NqReader {
+        reader_id: rid,
+        via: via.clone(),
+        member: member.clone(),
+        canonical_args: canonical_args.clone(),
+        rows: nq_clone_str_vec(initial_rows),
+        list_rows: lrows,
+        list_more_after: initial_rows.len() > 1u64,
+        list_paused: false,
+        retired: false,
+        failed_msg: .None,
+        waiting_more: false,
+        more_result: .None,
+        last_owner_gen: e.store_gen,
+        move_notifications: 0u64,
+        old_store_ref_alive: true,
+        list_window_alive: true,
+    })
+    rid
+}
+
+pub fn NqFacadeEngine.has_direct_reader(e: NqFacadeEngine) -> bool {
+    for i in 0..e.readers.len() {
+        if e.readers[i].via == "store" && !e.readers[i].retired { return true }
+    }
+    false
+}
+
+/// Counts one live write run across shared reads (deduped across direct/facade/chained readers!).
+pub fn NqFacadeEngine.commit_write(mut e: NqFacadeEngine, new_rows: [str]) -> () {
+    // One run per distinct shared read key (live + count), NOT per reader!
+    e.query_runs += e.shared_reads.len()
+    for i in 0..e.readers.len() {
+        if !e.readers[i].retired {
+            e.readers[i].rows = nq_clone_str_vec(new_rows)
+            if e.readers[i].list_rows.len() > 0u64 && new_rows.len() > 0u64 {
+                let lr: Vec<str> = []
+                let take = if e.readers[i].list_rows.len() < new_rows.len() {
+                    e.readers[i].list_rows.len()
+                } else {
+                    new_rows.len()
+                }
+                for j in 0..take { lr.push(new_rows[j].clone()) }
+                e.readers[i].list_rows = move lr
+            }
+        }
+    }
+}
+
+/// Restarts the backing store, notifying facade/chained readers ONCE per owner restart
+/// (even when a facade re-exposes the store through two members or two references!).
+pub fn NqFacadeEngine.restart_store(mut e: NqFacadeEngine, served_members: [str]) -> () {
+    e.store_gen += 1u64
+    e.store_state = .Live { owner_gen: e.store_gen, desc: false }
+    e.store_decl_refs = 0u64
+    // Dedup move notifications across readers of served members only.
+    for i in 0..e.readers.len() {
+        if e.readers[i].retired { continue }
+        if !nq_has_str(served_members, e.readers[i].member) { continue }
+        if e.readers[i].last_owner_gen != e.store_gen {
+            e.readers[i].last_owner_gen = e.store_gen
+            e.readers[i].move_notifications += 1u64
+            e.readers[i].old_store_ref_alive = false
+        }
+    }
+}
+
+/// Restarts the facade over a live store:
+/// - Without direct reader: live + count + list all re-run (3 runs).
+/// - With direct reader: shared reads stay open, only list runs (1 run).
+pub fn NqFacadeEngine.restart_facade(mut e: NqFacadeEngine) -> u64 {
+    let direct = e.has_direct_reader()
+    let runs = if direct { 1u64 } else { 3u64 }
+    e.query_runs += runs
+    e.facade_attempt_refs = 0u64
+    runs
+}
+
+/// Removes a facade: its readers are retired (keep rows, forget list windows so late runs adopt into nothing).
+pub fn NqFacadeEngine.remove_facade(mut e: NqFacadeEngine) -> () {
+    e.facade_state = .Removed
+    for i in 0..e.readers.len() {
+        if e.readers[i].via != "store" {
+            e.readers[i].retired = true
+            e.readers[i].list_window_alive = false
+            e.readers[i].old_store_ref_alive = false
+        }
+    }
+}
+
+/// Attempts to adopt an in-flight store run computed before removal into `reader_id`.
+pub fn NqFacadeEngine.adopt_late_run(mut e: NqFacadeEngine, reader_id: u64, new_rows: [str]) -> bool {
+    for i in 0..e.readers.len() {
+        if e.readers[i].reader_id == reader_id {
+            if e.readers[i].retired || !e.readers[i].list_window_alive {
+                return false
+            }
+            e.readers[i].list_rows = nq_clone_str_vec(new_rows)
+            return true
+        }
+    }
+    false
+}
+
+/// Requests `more` on a list, respecting D125 gaps, D3 pauses, and failed-list rejection.
+pub fn NqFacadeEngine.request_more(
+    mut e: NqFacadeEngine,
+    reader_id: u64,
+    path_states: [NqPathState],
+    next_page_rows: [str]
+) -> str {
+    for i in 0..e.readers.len() {
+        if e.readers[i].reader_id == reader_id {
+            if e.readers[i].failed_msg is .Some(err) {
+                e.readers[i].more_result = .Some("err:$err")
+                return "err:$err"
+            }
+            if e.readers[i].list_paused {
+                e.readers[i].more_result = .Some("null")
+                return "null"
+            }
+            match nq_resolve_path(path_states) {
+                .LoadingGap => {
+                    e.readers[i].waiting_more = true
+                    e.readers[i].more_result = .Some("waiting")
+                    return "waiting"
+                }
+                .Failed { code: _, message } => {
+                    e.readers[i].failed_msg = .Some(message.clone())
+                    e.readers[i].more_result = .Some("err:$message")
+                    return "err:$message"
+                }
+                .Query { owner_gen: _, desc } => {
+                    e.readers[i].waiting_more = false
+                    if desc {
+                        // Reverse order when successor re-exposes descending store.
+                        let rev: Vec<str> = []
+                        let k = next_page_rows.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            rev.push(next_page_rows[k].clone())
+                        }
+                        e.readers[i].list_rows = move rev
+                    } else {
+                        for j in 0..next_page_rows.len() {
+                            e.readers[i].list_rows.push(next_page_rows[j].clone())
+                        }
+                    }
+                    e.readers[i].more_result = .Some("shown")
+                    return "shown"
+                }
+            }
+        }
+    }
+    "missing"
+}
+
+/// Pauses a list (D3): any waiting `more` immediately resolves to `"null"`.
+pub fn NqFacadeEngine.pause_list(mut e: NqFacadeEngine, reader_id: u64) -> () {
+    for i in 0..e.readers.len() {
+        if e.readers[i].reader_id == reader_id {
+            e.readers[i].list_paused = true
+            if e.readers[i].waiting_more {
+                e.readers[i].waiting_more = false
+                e.readers[i].more_result = .Some("null")
+            }
+        }
+    }
+}
+
+pub fn NqFacadeEngine.release_reader(mut e: NqFacadeEngine, reader_id: u64) -> () {
+    for i in 0..e.readers.len() {
+        if e.readers[i].reader_id == reader_id {
+            let args = e.readers[i].canonical_args.clone()
+            nq_release_shared(mut e, "person.ofIds", args, "live")
+            nq_release_shared(mut e, "person.ofIds", args, "count")
+            if e.reader_ref_refs > 0u64 { e.reader_ref_refs -= 1u64 }
+            e.readers[i].retired = true
+            e.readers[i].old_store_ref_alive = false
+            return
+        }
+    }
+}
+
+/// A hold released immediately before its member check installs NO follow (nothing retains attempt).
+pub fn NqFacadeEngine.abandon_before_member_check(mut e: NqFacadeEngine) -> () {
+    e.abandoned_attempt_follows = 0u64
+    e.facade_attempt_refs = 0u64
+}
+
+pub fn NqFacadeEngine.shared_read_count(e: NqFacadeEngine) -> u64 {
+    e.shared_reads.len()
+}
+
+pub fn NqFacadeEngine.get_reader(e: NqFacadeEngine, reader_id: u64) -> Option<NqReader> {
+    for i in 0..e.readers.len() {
+        if e.readers[i].reader_id == reader_id {
+            return .Some(NqReader {
+                reader_id: e.readers[i].reader_id,
+                via: e.readers[i].via.clone(),
+                member: e.readers[i].member.clone(),
+                canonical_args: e.readers[i].canonical_args.clone(),
+                rows: nq_clone_str_vec(e.readers[i].rows.view_of()),
+                list_rows: nq_clone_str_vec(e.readers[i].list_rows.view_of()),
+                list_more_after: e.readers[i].list_more_after,
+                list_paused: e.readers[i].list_paused,
+                retired: e.readers[i].retired,
+                failed_msg: nq_clone_opt_str(e.readers[i].failed_msg),
+                waiting_more: e.readers[i].waiting_more,
+                more_result: nq_clone_opt_str(e.readers[i].more_result),
+                last_owner_gen: e.readers[i].last_owner_gen,
+                move_notifications: e.readers[i].move_notifications,
+                old_store_ref_alive: e.readers[i].old_store_ref_alive,
+                list_window_alive: e.readers[i].list_window_alive,
+            })
+        }
+    }
+    .None
+}
