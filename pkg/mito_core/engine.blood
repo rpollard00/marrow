@@ -437,7 +437,11 @@ pub struct RequestOverride {
 
 @derive(Eq, Show)
 pub struct NextTurnSnapshot {
+    pub context_messages: Option<Vec<marrow.mito_ai.Message>> = .None
     pub injected_messages: Vec<marrow.mito_ai.Message> = []
+    pub system: Option<marrow.mito_ai.SystemMessage> = .None
+    pub model: Option<marrow.mito_ai.Model> = .None
+    pub thinking: Option<marrow.mito_ai.ThinkingLevel> = .None
 }
 
 /// Optional extension lifecycle hooks invoked by `SessionEngine` without depending on `pi_extensions`.
@@ -714,6 +718,13 @@ pub shareable service EngineHooks default NoopEngineHooks {
     }
     fn on_streaming_changed(is_streaming: bool) -> () {
         let _ = is_streaming
+    }
+    fn try_acquire_streaming() -> bool {
+        true
+    }
+    fn release_streaming() -> () {}
+    fn is_streaming_guard_active() -> bool {
+        false
     }
     fn drain_queued_custom_during_tools() -> Vec<(str, str, bool)> {
         []
@@ -1191,6 +1202,7 @@ pub enum EngineError {
     Store { err: StoreError }
     MaxTurnsReached { turns: u32 }
     NothingToCompact { detail: str }
+    AlreadyProcessing { detail: str }
 }
 
 pub fn format_engine_error(err: EngineError) -> str {
@@ -1210,6 +1222,7 @@ pub fn format_engine_error(err: EngineError) -> str {
         }
         .MaxTurnsReached { turns } => "maximum turns reached ($turns)"
         .NothingToCompact { detail } => detail.clone()
+        .AlreadyProcessing { detail } => detail.clone()
     }
 }
 
@@ -1319,8 +1332,56 @@ pub struct SessionEngine {
     pub projection_count: u64 = 0u64
 }
 
+/// Atomically acquires a shared `Atomic<bool>` streaming flag via `compare_exchange`.
+pub fn atomic_try_acquire_stream_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    let (_, acquired) = flag.with { a =>
+        a.compare_exchange(false, true, .AcqRel, .Acquire)
+    }
+    acquired
+}
+
+/// Releases a shared `Atomic<bool>` streaming flag with `.Release` ordering.
+pub fn atomic_release_stream_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> () {
+    flag.with { a => a.store(false, .Release) }
+}
+
+/// Reads a shared `Atomic<bool>` streaming flag with `.Acquire` ordering.
+pub fn atomic_is_stream_flag_active(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with { a => a.load(.Acquire) }
+}
+
 pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
-    SessionEngine { config: config.clone(), store: store.clone() }
+    SessionEngine {
+        config: config.clone(),
+        store: store.clone(),
+    }
+}
+
+/// Atomically claims the shared in-flight streaming guard via `EngineHooks.try_acquire_streaming`.
+pub fn SessionEngine.try_begin_streaming(mut eng: SessionEngine) -> bool needs { EngineHooks } {
+    if eng.is_streaming {
+        return false
+    }
+    if !EngineHooks.try_acquire_streaming() {
+        return false
+    }
+    eng.is_streaming = true
+    true
+}
+
+/// Releases the shared in-flight streaming guard via `EngineHooks.release_streaming`
+/// only when this handle currently owns it (`eng.is_streaming == true`).
+pub fn SessionEngine.end_streaming(mut eng: SessionEngine) -> () needs { EngineHooks } {
+    if !eng.is_streaming {
+        return
+    }
+    eng.is_streaming = false
+    EngineHooks.release_streaming()
+}
+
+/// Returns true if either this handle's local flag or the shared `EngineHooks` streaming guard is active.
+pub fn SessionEngine.is_streaming_active(eng: SessionEngine) -> bool needs { EngineHooks } {
+    eng.is_streaming || EngineHooks.is_streaming_guard_active()
 }
 
 priv fn eng_lower(s: str) -> str {
@@ -2756,6 +2817,15 @@ pub fn SessionEngine.prompt_live_with_hooks(
     }
     fails { EngineError }
 {
+    if eng.is_streaming || !eng.try_begin_streaming() {
+        fail .Ai {
+            err: .Config {
+                detail: "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
+            },
+        }
+    }
+    EngineHooks.on_streaming_changed(true)
+
     let ts_ms = resolve_epoch_ms(timestamp)
     let start_hook = EngineHooks.before_agent_start(
         prompt_text,
@@ -2804,6 +2874,8 @@ pub fn SessionEngine.prompt_live_with_hooks(
             system_timestamp_ms: run_system_ts,
             aborted: false,
         })
+        eng.end_streaming()
+        EngineHooks.on_streaming_changed(false)
         return .Some(blocked_msg)
     }
 
@@ -2817,6 +2889,8 @@ pub fn SessionEngine.prompt_live_with_hooks(
                 content: rendered_recorded_sys,
                 timestamp_ms: ts_ms,
             }) else {
+                eng.end_streaming()
+                EngineHooks.on_streaming_changed(false)
                 fail .Store { err: .Io { detail: "failed to append system message" } }
             }
         }
@@ -2841,6 +2915,8 @@ pub fn SessionEngine.prompt_live_with_hooks(
     }
     emit_session_event_live(mut events, .MessageStart { message: user_msg.clone() })
     let .Ok(_) = try eng.store.append(timestamp, .Message { message: user_msg.clone() }) else {
+        eng.end_streaming()
+        EngineHooks.on_streaming_changed(false)
         fail .Store { err: .Io { detail: "failed to append user message" } }
     }
     emit_session_event_live(mut events, .MessageEnd { message: user_msg.clone() })
@@ -2855,18 +2931,28 @@ pub fn SessionEngine.prompt_live_with_hooks(
         }
         emit_session_event_live(mut events, .MessageStart { message: im.clone() })
         let .Ok(_) = try eng.store.append(timestamp, .Message { message: im.clone() }) else {
+            eng.end_streaming()
+            EngineHooks.on_streaming_changed(false)
             fail .Store { err: .Io { detail: "failed to append injected hook message" } }
         }
         emit_session_event_live(mut events, .MessageEnd { message: im.clone() })
         run_messages.push(im)
     }
 
-    let (final_turns, final_last, final_aborted) = eng.run_turn_loop(
+    let loop_res = try eng.run_turn_loop(
         timestamp,
         effective_system,
         mut events,
         mut run_messages
-    )?
+    )
+    let (final_turns, final_last, final_aborted) = match loop_res {
+        .Ok(out) => out
+        .Err(err) => {
+            eng.end_streaming()
+            EngineHooks.on_streaming_changed(false)
+            fail err
+        }
+    }
     emit_session_event_live(mut events, .AgentEnd {
         turns: final_turns,
         last_message: final_last.clone(),
@@ -2875,7 +2961,20 @@ pub fn SessionEngine.prompt_live_with_hooks(
         system_timestamp_ms: run_system_ts,
         aborted: final_aborted,
     })
+    eng.end_streaming()
+    EngineHooks.on_streaming_changed(false)
     final_last
+}
+
+priv fn push_ctx_override(
+    mut ctx_override: Option<Vec<marrow.mito_ai.Message>>,
+    msg: marrow.mito_ai.Message
+) -> () {
+    if ctx_override is .Some(ov) {
+        let next_ov = ov.clone()
+        next_ov.push(msg.clone())
+        ctx_override = .Some(next_ov)
+    }
 }
 
 priv fn SessionEngine.run_turn_loop(
@@ -2902,6 +3001,12 @@ priv fn SessionEngine.run_turn_loop(
     let run_aborted = false
     let pending_user_msgs: Vec<str> = []
     let pending_snapshot_msgs: Vec<marrow.mito_ai.Message> = []
+    let cur_system = effective_system.clone()
+    let cur_model = eng.config.model.clone()
+    let cur_thinking = eng.config.thinking
+    let ctx_override: Option<Vec<marrow.mito_ai.Message>> = .None
+    let prev_fin_ctx: Vec<marrow.mito_ai.Message> = []
+    let need_prepare_next_turn = false
     if EngineHooks.wants_startup_steering_poll() {
         let init_steered = drain_live_steering(mut eng)
         for s in init_steered {
@@ -2913,11 +3018,54 @@ priv fn SessionEngine.run_turn_loop(
         if turn_index >= eng.config.max_turns {
             fail .MaxTurnsReached { turns: turn_index }
         }
-        if turn_index > 0u32 {
+        let turn_ts_ms = resolve_epoch_ms(timestamp)
+        if need_prepare_next_turn {
+            need_prepare_next_turn = false
+            // Upstream agent-loop.ts:192-217: invoke prepareNextTurn only when continuing into
+            // a next turn, apply its snapshot before processing pending messages, and only re-poll
+            // steering if no steering message is already queued (one-at-a-time parity).
+            let snap = EngineHooks.prepare_next_turn(turn_index, prev_fin_ctx)
+            if snap.context_messages is .Some(next_ctx) {
+                ctx_override = .Some(next_ctx.clone())
+            }
+            if snap.system is .Some(next_sys) {
+                cur_system = next_sys.clone()
+                let rendered_next_sys = marrow.mito_ai.SystemMessage.render(next_sys)
+                if !rendered_next_sys.is_empty() {
+                    emit_session_event_live(mut events, .SystemMessageStart {
+                        system: next_sys.clone(),
+                        timestamp_ms: turn_ts_ms,
+                    })
+                    let _ = (try eng.store.append(timestamp, .SystemMessage {
+                        content: rendered_next_sys,
+                        timestamp_ms: turn_ts_ms,
+                    })).ok()
+                    emit_session_event_live(mut events, .SystemMessageEnd {
+                        system: next_sys.clone(),
+                        timestamp_ms: turn_ts_ms,
+                    })
+                }
+            }
+            if snap.model is .Some(next_m) {
+                cur_model = next_m.clone()
+            }
+            if snap.thinking is .Some(next_t) {
+                cur_thinking = next_t
+            }
+            if !snap.injected_messages.is_empty() {
+                for sm in snap.injected_messages {
+                    pending_snapshot_msgs.push(sm.clone())
+                }
+            }
+            if pending_user_msgs.is_empty() {
+                let post_snap_steered = drain_live_steering(mut eng)
+                for s in post_snap_steered {
+                    pending_user_msgs.push(s.clone())
+                }
+            }
             emit_session_event_live(mut events, .TurnStart { turn_index })
         }
 
-        let turn_ts_ms = resolve_epoch_ms(timestamp)
         if !pending_snapshot_msgs.is_empty() {
             let to_snap = std.mem.take(mut pending_snapshot_msgs)
             for sm in to_snap {
@@ -2927,6 +3075,7 @@ priv fn SessionEngine.run_turn_loop(
                 }
                 emit_session_event_live(mut events, .MessageEnd { message: sm.clone() })
                 run_messages.push(sm.clone())
+                push_ctx_override(mut ctx_override, sm.clone())
             }
         }
         if !pending_user_msgs.is_empty() {
@@ -2944,7 +3093,8 @@ priv fn SessionEngine.run_turn_loop(
                     fail .Store { err: .Io { detail: "failed to append queued message" } }
                 }
                 emit_session_event_live(mut events, .MessageEnd { message: pm.clone() })
-                run_messages.push(pm)
+                run_messages.push(pm.clone())
+                push_ctx_override(mut ctx_override, pm)
             }
         }
 
@@ -2983,18 +3133,23 @@ priv fn SessionEngine.run_turn_loop(
             message: marrow.mito_ai.Message.Assistant { msg: partial_start },
         })
 
-        let raw_ctx_msgs = eng.store.build_context_messages(.None)
+        let raw_ctx_msgs = match ctx_override {
+            .Some(ov) => ov.clone()
+            .None => eng.store.build_context_messages(.None)
+        }
         let transformed_msgs = EngineHooks.transform_context(raw_ctx_msgs)
         let llm_msgs = EngineHooks.convert_to_llm(transformed_msgs)
         let req_ov = EngineHooks.prepare_request(
             llm_msgs,
-            eng.config.model,
-            eng.config.thinking
+            cur_model,
+            cur_thinking
         )
-        let eff_model = req_ov.model ?? eng.config.model.clone()
-        let eff_thinking = req_ov.thinking ?? eng.config.thinking
+        let eff_model = req_ov.model ?? cur_model.clone()
+        let eff_thinking = req_ov.thinking ?? cur_thinking
+        cur_model = eff_model.clone()
+        cur_thinking = eff_thinking
         let eff_msgs = req_ov.messages ?? llm_msgs
-        let req = eng.build_stream_request(eff_model, effective_system, eff_msgs)
+        let req = eng.build_stream_request(eff_model, cur_system, eff_msgs)
         req.thinking = marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking)
 
         let live_transport = marrow.mito_ai.LlmTransport.streams_live_to_observer()
@@ -3055,7 +3210,8 @@ priv fn SessionEngine.run_turn_loop(
             fail .Store { err: .Io { detail: "failed to append assistant message" } }
         }
         emit_session_event_live(mut events, .MessageEnd { message: asst_entry_msg.clone() })
-        run_messages.push(asst_entry_msg)
+        run_messages.push(asst_entry_msg.clone())
+        push_ctx_override(mut ctx_override, asst_entry_msg)
         last_assistant = .Some(assistant.clone())
 
         if assistant.stop_reason == .Aborted || assistant.stop_reason == .Error || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
@@ -3269,7 +3425,8 @@ priv fn SessionEngine.run_turn_loop(
                 }
                 emit_session_event_live(mut events, .MessageEnd { message: tr_msg.clone() })
                 turn_tool_results.push(tr_msg.clone())
-                run_messages.push(tr_msg)
+                run_messages.push(tr_msg.clone())
+                push_ctx_override(mut ctx_override, tr_msg)
             }
             // If abort was requested while a tool was executing (#8409, #9124), persist the aborted
             // assistant message BEFORE ending the turn/disconnecting!
@@ -3292,7 +3449,10 @@ priv fn SessionEngine.run_turn_loop(
             }
         }
 
-        let fin_ctx = eng.store.build_context_messages(.None)
+        let fin_ctx = match ctx_override {
+            .Some(ov) => ov.clone()
+            .None => eng.store.build_context_messages(.None)
+        }
         let fin_decision = EngineHooks.finish_turn(
             turn_index,
             assistant.clone(),
@@ -3305,6 +3465,7 @@ priv fn SessionEngine.run_turn_loop(
             tool_results: turn_tool_results,
         })
         turn_index = turn_index + 1u32
+        prev_fin_ctx = fin_ctx.clone()
 
         if run_aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
             run_aborted = true
@@ -3319,23 +3480,16 @@ priv fn SessionEngine.run_turn_loop(
             break
         }
 
-        // Run prepareNextTurn before draining steering so steering queued inside
-        // prepareNextTurn is picked up before the next request (upstream agent-loop parity).
-        let snap = EngineHooks.prepare_next_turn(turn_index, fin_ctx)
-        if !snap.injected_messages.is_empty() {
-            for sm in snap.injected_messages {
-                pending_snapshot_msgs.push(sm.clone())
-            }
-        }
-
         // Check queued steering messages after EVERY turn (both tool turns and plain turns — N12 parity!).
         let steered = drain_live_steering(mut eng)
         if !steered.is_empty() {
             pending_user_msgs = steered
+            need_prepare_next_turn = true
             continue
         }
 
         if !tool_calls.is_empty() {
+            need_prepare_next_turn = true
             continue
         }
 
@@ -3343,10 +3497,12 @@ priv fn SessionEngine.run_turn_loop(
         let follow_ups = drain_live_follow_up(mut eng)
         if !follow_ups.is_empty() {
             pending_user_msgs = follow_ups
+            need_prepare_next_turn = true
             continue
         }
 
-        if fin_decision.action == .Some(.Continue) || !pending_snapshot_msgs.is_empty() {
+        if fin_decision.action == .Some(.Continue) {
+            need_prepare_next_turn = true
             continue
         }
 
@@ -3374,19 +3530,36 @@ pub fn SessionEngine.continue_live_with_hooks(
     }
     fails { EngineError }
 {
+    if eng.is_streaming || !eng.try_begin_streaming() {
+        fail .Ai {
+            err: .Config {
+                detail: "Agent is already processing. Wait for completion before continuing.",
+            },
+        }
+    }
     if eng.store.build_context_messages(.None).is_empty() {
+        eng.end_streaming()
         fail .Ai { err: .Config { detail: "Cannot continue: no messages in context" } }
     }
+    EngineHooks.on_streaming_changed(true)
     emit_session_event_live(mut events, .AgentStart)
     emit_session_event_live(mut events, .TurnStart { turn_index: 0u32 })
 
     let run_messages: Vec<marrow.mito_ai.Message> = []
-    let (final_turns, final_last, final_aborted) = eng.run_turn_loop(
+    let loop_res = try eng.run_turn_loop(
         timestamp,
         eng.config.system.clone(),
         mut events,
         mut run_messages
-    )?
+    )
+    let (final_turns, final_last, final_aborted) = match loop_res {
+        .Ok(out) => out
+        .Err(err) => {
+            eng.end_streaming()
+            EngineHooks.on_streaming_changed(false)
+            fail err
+        }
+    }
     emit_session_event_live(mut events, .AgentEnd {
         turns: final_turns,
         last_message: final_last.clone(),
@@ -3395,6 +3568,8 @@ pub fn SessionEngine.continue_live_with_hooks(
         system_timestamp_ms: 0,
         aborted: final_aborted,
     })
+    eng.end_streaming()
+    EngineHooks.on_streaming_changed(false)
     final_last
 }
 
@@ -3961,17 +4136,26 @@ pub fn SessionEngine.prompt_with_options(
         SessionObserver
     }
 {
-    let reported_behavior: Option<StreamingBehavior> = if eng.is_streaming {
+    let reported_behavior: Option<StreamingBehavior> = if eng.is_streaming_active() {
         opts.streaming_behavior
     } else {
         .None
     }
 
     let hook_admit = EngineHooks.on_admit_prompt(prompt_text, opts.streaming_behavior)
+    let streaming_acquired = false
     let verdict = match hook_admit {
         .Some(.Ok(v)) => {
             EngineHooks.on_input(prompt_text, reported_behavior)
-            if v == .Started { eng.is_streaming = true }
+            if v == .Started {
+                if !eng.try_begin_streaming() {
+                    EngineHooks.on_release_prompt_admission()
+                    return .Err(.AlreadyProcessing {
+                        detail: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+                    })
+                }
+                streaming_acquired = true
+            }
             v
         }
         .Some(.Err(e)) => return .Err(e.clone())
@@ -4052,6 +4236,7 @@ pub fn SessionEngine.prompt_with_options(
         if parse_slash_command(prompt_text) is .Some((cmd_name, cmd_args)) {
             if EngineHooks.dispatch_extension_command(cmd_name, cmd_args) {
                 eng.sync_provider_overrides()
+                if streaming_acquired { eng.end_streaming() }
                 EngineHooks.on_release_prompt_admission()
                 return .Ok((.Started, .None))
             }
@@ -4069,7 +4254,14 @@ pub fn SessionEngine.prompt_with_options(
         prompt_text.clone()
     }
 
-    eng.is_streaming = true
+    if !streaming_acquired {
+        if !eng.try_begin_streaming() {
+            EngineHooks.on_release_prompt_admission()
+            return .Err(.AlreadyProcessing {
+                detail: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+            })
+        }
+    }
     EngineHooks.on_streaming_changed(true)
     let ts_ms = resolve_epoch_ms(timestamp)
     let start_hook = EngineHooks.on_before_agent_start_typed(
@@ -4111,12 +4303,12 @@ pub fn SessionEngine.prompt_with_options(
         start_hook.block_reason,
         mut events
     )
-    eng.is_streaming = false
     EngineHooks.on_streaming_changed(false)
     EngineHooks.on_release_prompt_admission()
     eng.flush_pending_bash_messages(timestamp)
     match res {
         .Ok(last) => .Ok((.Started, last))
+        .Err(.AlreadyProcessing { detail }) => .Err(.AlreadyProcessing { detail })
         .Err(e) => .Err(.Engine { err: e })
     }
 }
@@ -4182,7 +4374,7 @@ pub fn SessionEngine.send_custom_message(
 {
     if !trigger_turn {
         // #8537: never interleave a custom message between an active assistant tool call and its tool results.
-        if eng.is_streaming {
+        if eng.is_streaming_active() {
             eng.pending_custom_messages.push((custom_type.clone(), content.clone(), display))
             return .Ok(.None)
         }
@@ -4193,11 +4385,10 @@ pub fn SessionEngine.send_custom_message(
         })).ok()
         return .Ok(.None)
     }
-    if eng.is_streaming {
+    if !eng.try_begin_streaming() {
         eng.pending_custom_messages.push((custom_type.clone(), content.clone(), display))
         return .Ok(.None)
     }
-    eng.is_streaming = true
     let ts_ms = resolve_epoch_ms(timestamp)
     let start_hook = EngineHooks.on_before_agent_start_typed(
         "custom",
@@ -4229,10 +4420,10 @@ pub fn SessionEngine.send_custom_message(
         start_hook.block_reason,
         mut events
     )
-    eng.is_streaming = false
     eng.flush_pending_bash_messages(timestamp)
     match res {
         .Ok(last) => .Ok(last)
+        .Err(.AlreadyProcessing { detail }) => .Err(.AlreadyProcessing { detail })
         .Err(e) => .Err(.Engine { err: e })
     }
 }
@@ -4300,6 +4491,7 @@ priv fn SessionEngine.run_actionable_run(
             aborted: false,
         })
         EngineHooks.on_agent_end_hook(run_messages, false)
+        eng.end_streaming()
         EngineHooks.on_agent_settled(false)
         return .Some(blocked_msg)
     }
@@ -4393,6 +4585,7 @@ priv fn SessionEngine.run_actionable_run(
 
     loop {
         if turn_index >= eng.config.max_turns {
+            eng.end_streaming()
             fail .MaxTurnsReached { turns: turn_index }
         }
         if turn_index > 0u32 {
@@ -4634,7 +4827,10 @@ priv fn SessionEngine.run_actionable_run(
                 error_message: .Some("Operation aborted"),
                 timestamp_ms: resolve_epoch_ms(timestamp),
             }
-            .Err(err) => fail .Ai { err }
+            .Err(err) => {
+                eng.end_streaming()
+                fail .Ai { err }
+            }
         }
 
         // If abort was requested while streaming `MessageUpdate` events (#21545), persist as `.Aborted`.
@@ -5168,7 +5364,7 @@ priv fn SessionEngine.run_actionable_run(
         system_timestamp_ms: run_system_ts,
         aborted: run_aborted,
     })
-    eng.is_streaming = false
+    eng.end_streaming()
     EngineHooks.on_agent_settled(run_aborted)
 
     // #21330: runs triggered by agent_settled handlers are deferred until every settled handler completes.
@@ -5181,7 +5377,11 @@ priv fn SessionEngine.run_actionable_run(
                 display: dt.2,
             })).ok()
         }
-        eng.is_streaming = true
+        if !eng.try_begin_streaming() {
+            fail .AlreadyProcessing {
+                detail: "Agent is already processing. Deferred run could not acquire streaming lock.",
+            }
+        }
         let deferred_res = try eng.run_actionable_run(
             timestamp,
             ts_ms,
@@ -5193,10 +5393,10 @@ priv fn SessionEngine.run_actionable_run(
             "",
             mut events
         )
-        if deferred_res is .Ok(next_last) {
-            last_assistant = next_last
+        match deferred_res {
+            .Ok(next_last) => last_assistant = next_last
+            .Err(e) => fail e
         }
-        eng.is_streaming = false
     }
     last_assistant
 }

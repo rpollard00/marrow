@@ -375,6 +375,173 @@ test "parity(agent): [agent.test.ts] [#11903] [#11911] [#11915] reset baseline, 
     assert eng.state_messages.len() == 1u64
 }
 
+priv fn r7_wait_channel_bounded(
+    ch: std.sync.Channel<bool>,
+    max_polls: u64
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let i: u64 = 0u64
+    while i < max_polls {
+        if ch.try_recv() is .Ok(_) {
+            return true
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(5))).ok()
+        i = i + 1u64
+    }
+    false
+}
+
+priv layer R7BlockingLlm(
+    started_ch: std.sync.Channel<bool>,
+    release_ch: std.sync.Channel<bool>,
+    reply_text: str
+): marrow.mito_ai.LlmTransport needs { std.sys.Clock, std.tasks.Tasks } {
+    fn streams_live_to_observer() -> bool { false }
+    fn stream(
+        req: marrow.mito_ai.StreamRequest,
+        sink: std.sync.Sink<marrow.mito_ai.AiEvent>
+    ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
+        let _ = req
+        let _ = started_ch.try_send(true)
+        let _ = r7_wait_channel_bounded(release_ch, 400u64)
+        let msg = r7_asst_text(reply_text)
+        let _ = sink.try_send(.Done { reason: .Stop, message: msg.clone() })
+        msg
+    }
+}
+
+priv layer R7StreamingGuardHooks(
+    stream_flag: std.sync.Shared<std.sync.Atomic<bool>>
+): EngineHooks {
+    fn before_agent_start(prompt: str, system_prompt: str) -> BeforeAgentStartOutcome {
+        let _ = prompt
+        let _ = system_prompt
+        BeforeAgentStartOutcome {}
+    }
+    fn before_tool_call(tool_call_id: str, tool_name: str, args_json: str) -> ToolCallHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        ToolCallHookOutcome {}
+    }
+    fn after_tool_result(
+        tool_call_id: str,
+        tool_name: str,
+        args_json: str,
+        result: ToolDispatchResult
+    ) -> ToolResultHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        let _ = result
+        ToolResultHookOutcome {}
+    }
+    fn try_acquire_streaming() -> bool {
+        atomic_try_acquire_stream_flag(stream_flag)
+    }
+    fn release_streaming() -> () {
+        atomic_release_stream_flag(stream_flag)
+    }
+    fn is_streaming_guard_active() -> bool {
+        atomic_is_stream_flag_active(stream_flag)
+    }
+}
+
+test "parity(agent): [agent.test.ts] [#11916] rejects prompt() while streaming is actively in flight" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started_ch = std.sync.Channel.new<bool>(2u64)
+        let release_ch = std.sync.Channel.new<bool>(2u64)
+        defer std.sync.Channel.release(move release_ch)
+        defer std.sync.Channel.release(move started_ch)
+
+        let stream_flag = std.sync.Shared.new_atomic(false)
+        let sg_t1 = stream_flag.share()
+        let sg_t2 = stream_flag.share()
+        defer {
+            std.sync.Shared.release_atomic(move sg_t2)
+            std.sync.Shared.release_atomic(move sg_t1)
+            std.sync.Shared.release_atomic(move stream_flag)
+        }
+
+        let store = SessionStore.in_memory("r7-11916", "/tmp", "2026-12-30T00:00:00Z")
+        let init_eng = SessionEngine.new(EngineConfig { model: r7_model() }, store)
+        let e_t1 = init_eng.clone()
+        let e_t2 = init_eng.clone()
+
+        let (first_res, second_err, continue_err, was_streaming, started_ok) = scope {
+            let t1 = fork {
+                let local_e1 = e_t1.clone()
+                let evs: Vec<SessionEvent> = []
+                let out = provide {
+                    R7BlockingLlm(started_ch, release_ch, "First reply"),
+                    marrow.mito_ai.NoopAbortSignal,
+                    NoopQueueSource,
+                    R7StreamingGuardHooks(sg_t1),
+                    R7NoopToolRunner,
+                    NoopObserver
+                } {
+                    try local_e1.prompt_live_with_hooks("First message", "2026-12-30T00:00:01Z", mut evs)
+                }
+                (out, local_e1.store)
+            }
+
+            let got_start = r7_wait_channel_bounded(started_ch, 400u64)
+            let streaming_now = atomic_is_stream_flag_active(stream_flag)
+            let evs2: Vec<SessionEvent> = []
+            let evs3: Vec<SessionEvent> = []
+            let (p2_res, c_res) = provide {
+                R7BlockingLlm(started_ch, release_ch, "Should not run"),
+                marrow.mito_ai.NoopAbortSignal,
+                NoopQueueSource,
+                R7StreamingGuardHooks(sg_t2),
+                R7NoopToolRunner,
+                NoopObserver
+            } {
+                let p2 = try e_t2.prompt_live_with_hooks("Second message", "2026-12-30T00:00:02Z", mut evs2)
+                let cr = try e_t2.continue_live_with_hooks("2026-12-30T00:00:03Z", mut evs3)
+                (p2, cr)
+            }
+            let _ = release_ch.try_send(true)
+            let _ = release_ch.try_send(true)
+            let (r1, _final_store) = std.tasks.Task.join_ok(move t1)
+            (r1, p2_res, c_res, streaming_now, got_start)
+        }
+        assert started_ok
+        assert was_streaming
+        assert match second_err {
+            .Err(.Ai { err: .Config { detail } }) => detail.contains("Agent is already processing a prompt")
+            _ => false
+        }
+        assert match continue_err {
+            .Err(.Ai { err: .Config { detail } }) => detail.contains("Agent is already processing. Wait for completion before continuing.")
+            _ => false
+        }
+        assert match first_res {
+            .Ok(.Some(am)) => am.text_concat() == "First reply"
+            _ => false
+        }
+        assert !atomic_is_stream_flag_active(stream_flag)
+        // Subsequent prompt succeeds once streaming has completed
+        let evs_after: Vec<SessionEvent> = []
+        let _ = release_ch.try_send(true)
+        let sg_after = stream_flag.share()
+        defer std.sync.Shared.release_atomic(move sg_after)
+        let after_res = provide {
+            R7BlockingLlm(started_ch, release_ch, "After done"),
+            marrow.mito_ai.NoopAbortSignal,
+            NoopQueueSource,
+            R7StreamingGuardHooks(sg_after),
+            R7NoopToolRunner,
+            NoopObserver
+        } {
+            try e_t2.prompt_live_with_hooks("Third message", "2026-12-30T00:00:04Z", mut evs_after)
+        }
+        assert match after_res {
+            .Ok(.Some(am)) => am.text_concat() == "After done"
+            _ => false
+        }
+    }
+}
+
 test "parity(agent): [agent.test.ts] [#11919] [#11926] legacy prepareNextTurn callback and default client identity merging" {
     // #11919 prepareNextTurn invoked on tool continuation
     let saw_signal = std.sync.Shared.new_mutex<bool>(false)
@@ -1530,5 +1697,168 @@ test "parity(session): [custom-session-id.test.ts] [#21003]-[#21015]" {
     for i in 1..51u64 {
         assert wlines[i] == lines[i]
     }
+    }
+}
+
+priv layer R7SettledCompeteHooks(
+    stream_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    release_calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    compete_acquired: std.sync.Shared<std.sync.Mutex<bool>>,
+    deferred_sent: std.sync.Shared<std.sync.Mutex<bool>>,
+    queue_deferred: bool
+): EngineHooks {
+    fn before_agent_start(prompt: str, system_prompt: str) -> BeforeAgentStartOutcome {
+        let _ = prompt
+        let _ = system_prompt
+        BeforeAgentStartOutcome {}
+    }
+    fn before_tool_call(tool_call_id: str, tool_name: str, args_json: str) -> ToolCallHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        ToolCallHookOutcome {}
+    }
+    fn after_tool_result(
+        tool_call_id: str,
+        tool_name: str,
+        args_json: str,
+        result: ToolDispatchResult
+    ) -> ToolResultHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        let _ = result
+        ToolResultHookOutcome {}
+    }
+    fn try_acquire_streaming() -> bool {
+        atomic_try_acquire_stream_flag(stream_flag)
+    }
+    fn release_streaming() -> () {
+        release_calls.with_mutex { mut n => n = n + 1u64 }
+        atomic_release_stream_flag(stream_flag)
+    }
+    fn is_streaming_guard_active() -> bool {
+        atomic_is_stream_flag_active(stream_flag)
+    }
+    fn on_agent_settled(aborted: bool) -> () {
+        let _ = aborted
+        // Simulate a competing owner acquiring the lock right after run_actionable_run releases it.
+        let got = atomic_try_acquire_stream_flag(stream_flag)
+        if got {
+            compete_acquired.with_mutex { mut b => b = true }
+        }
+    }
+    fn drain_settled_triggers() -> Vec<(str, str, bool)> {
+        if !queue_deferred {
+            return []
+        }
+        let should_send = deferred_sent.with_mutex { mut s =>
+            if s { false } else { s = true; true }
+        }
+        if should_send {
+            [("ext", "deferred follow-up", true)]
+        } else {
+            []
+        }
+    }
+}
+
+test "parity(agent): single-owner streaming release preserves competing owner lock and deferred CAS contention returns AlreadyProcessing" {
+    provide { std.sys.Host } {
+        let stream_flag = std.sync.Shared.new_atomic(false)
+        let release_calls = std.sync.Shared.new_mutex<u64>(0u64)
+        let compete_acquired = std.sync.Shared.new_mutex<bool>(false)
+        let deferred_sent = std.sync.Shared.new_mutex<bool>(false)
+        let state = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+            turns: [
+                [.Done { reason: .Stop, message: r7_asst_text("first") }],
+                [.Done { reason: .Stop, message: r7_asst_text("second") }],
+                [.Done { reason: .Stop, message: r7_asst_text("third") }],
+            ],
+        })
+        defer {
+            std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.release_mutex(move deferred_sent)
+            std.sync.Shared.release_mutex(move compete_acquired)
+            std.sync.Shared.release_mutex(move release_calls)
+            std.sync.Shared.release_atomic(move stream_flag)
+        }
+
+        // 1. prompt_with_options: competing owner acquires during on_agent_settled; returning must NOT double-release it.
+        let sf1 = stream_flag.share()
+        let store1 = SessionStore.in_memory("r7-s2c-1", "/tmp", "2026-12-30T00:00:00Z")
+        let eng1 = SessionEngine.new(EngineConfig { model: r7_model() }, store1)
+        let evs1: Vec<SessionEvent> = []
+        provide {
+            marrow.mito_ai.ScriptedTransport(state),
+            marrow.mito_ai.NoopAbortSignal,
+            NoopQueueSource,
+            R7SettledCompeteHooks(sf1, release_calls, compete_acquired, deferred_sent, false),
+            R7NoopToolRunner,
+            NoopObserver,
+        } {
+            let p_res = eng1.prompt_with_options("hi", PromptOptions {}, [], [], "2026-12-30T00:00:01Z", mut evs1)
+            assert p_res is .Ok(_)
+            // Explicit duplicate end_streaming() on released handle must also be a no-op.
+            eng1.end_streaming()
+        }
+        std.sync.Shared.release_atomic(move sf1)
+        assert compete_acquired.with_mutex { b => b }
+        assert atomic_is_stream_flag_active(stream_flag)
+        assert release_calls.with_mutex { n => n } == 1u64
+
+        // Competing owner releases its own lock.
+        atomic_release_stream_flag(stream_flag)
+        compete_acquired.with_mutex { mut b => b = false }
+        release_calls.with_mutex { mut n => n = 0u64 }
+
+        // 2. send_custom_message: same single-owner invariant.
+        let sf2 = stream_flag.share()
+        let store2 = SessionStore.in_memory("r7-s2c-2", "/tmp", "2026-12-30T00:00:00Z")
+        let eng2 = SessionEngine.new(EngineConfig { model: r7_model() }, store2)
+        let evs2: Vec<SessionEvent> = []
+        provide {
+            marrow.mito_ai.ScriptedTransport(state),
+            marrow.mito_ai.NoopAbortSignal,
+            NoopQueueSource,
+            R7SettledCompeteHooks(sf2, release_calls, compete_acquired, deferred_sent, false),
+            R7NoopToolRunner,
+            NoopObserver,
+        } {
+            let c_res = eng2.send_custom_message("ext", "go", true, true, "2026-12-30T00:00:02Z", mut evs2)
+            assert c_res is .Ok(_)
+        }
+        std.sync.Shared.release_atomic(move sf2)
+        assert compete_acquired.with_mutex { b => b }
+        assert atomic_is_stream_flag_active(stream_flag)
+        assert release_calls.with_mutex { n => n } == 1u64
+
+        // Competing owner releases its own lock.
+        atomic_release_stream_flag(stream_flag)
+        compete_acquired.with_mutex { mut b => b = false }
+        release_calls.with_mutex { mut n => n = 0u64 }
+
+        // 3. Deferred CAS contention returns .Err(.AlreadyProcessing { .. }) and does NOT run deferred turn or clear lock.
+        let sf3 = stream_flag.share()
+        let store3 = SessionStore.in_memory("r7-s2c-3", "/tmp", "2026-12-30T00:00:00Z")
+        let eng3 = SessionEngine.new(EngineConfig { model: r7_model() }, store3)
+        let evs3: Vec<SessionEvent> = []
+        provide {
+            marrow.mito_ai.ScriptedTransport(state),
+            marrow.mito_ai.NoopAbortSignal,
+            NoopQueueSource,
+            R7SettledCompeteHooks(sf3, release_calls, compete_acquired, deferred_sent, true),
+            R7NoopToolRunner,
+            NoopObserver,
+        } {
+            let d_res = eng3.prompt_with_options("hi", PromptOptions {}, [], [], "2026-12-30T00:00:03Z", mut evs3)
+            assert d_res is .Err(.AlreadyProcessing { .. })
+        }
+        std.sync.Shared.release_atomic(move sf3)
+        assert compete_acquired.with_mutex { b => b }
+        assert atomic_is_stream_flag_active(stream_flag)
+        assert release_calls.with_mutex { n => n } == 1u64
+        // No extra scripted turn was consumed by a lockless deferred run.
+        assert state.with_mutex { s => s.cursor } == 3u64
     }
 }
