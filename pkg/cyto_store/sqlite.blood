@@ -487,15 +487,7 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
         stopped: false
         stopped_reason: ""
     }
-    let gate = std.sync.Shared.new_mutex(CloseGateState {
-        closed: false
-        admitted_reads: 0u64
-        admitted_writes: 0u64
-        writer_busy: false
-        exporting: false
-        drain_sent: false
-        claims: []
-    })
+    let gate = new_close_gate()
     SqliteDurableStore {
         inner: std.sync.Mutex.new(move inner)
         close_gate: move gate
@@ -891,9 +883,8 @@ priv fn end_export_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -
     }
 }
 
-/// Admits a multi-query read so a concurrent `request_close` waits until it finishes.
-pub fn SqliteDurableStore.begin_admitted_read(store: SqliteDurableStore) -> () fails { StoreError } {
-    let ok = std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+priv fn begin_admitted_read_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () fails { StoreError } {
+    let ok = std.sync.Shared.with_mutex(gate) { mut g =>
         if g.closed {
             false
         } else {
@@ -906,16 +897,25 @@ pub fn SqliteDurableStore.begin_admitted_read(store: SqliteDurableStore) -> () f
     }
 }
 
-/// Marks one admitted multi-query read finished; signals `drain_sent` when drained.
-pub fn SqliteDurableStore.end_admitted_read(store: SqliteDurableStore) -> () {
-    std.sync.Shared.with_mutex(store.close_gate) { mut g =>
+priv fn end_admitted_read_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
+    std.sync.Shared.with_mutex(gate) { mut g =>
         if g.admitted_reads > 0u64 {
             g.admitted_reads -= 1u64
         }
-        if g.closed && g.admitted_reads == 0u64 {
+        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting {
             g.drain_sent = true
         }
     }
+}
+
+/// Admits a multi-query read so a concurrent `request_close` waits until it finishes.
+pub fn SqliteDurableStore.begin_admitted_read(store: SqliteDurableStore) -> () fails { StoreError } {
+    begin_admitted_read_on_gate(store.close_gate)?
+}
+
+/// Marks one admitted multi-query read finished; signals `drain_sent` when drained.
+pub fn SqliteDurableStore.end_admitted_read(store: SqliteDurableStore) -> () {
+    end_admitted_read_on_gate(store.close_gate)
 }
 
 /// Marks storage closed and blocks until all admitted multi-query reads have finished.
@@ -1392,6 +1392,55 @@ priv fn register_record_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema, id: i64, 
     let _ = step_stmt(st)?
 }
 
+priv fn commit_or_stop(
+    db: marrow.cyto_sqlite.Db,
+    mut stopped: bool,
+    mut stopped_reason: str
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    match try exec_sql(db, "COMMIT;") {
+        .Ok(()) => ()
+        .Err(e) => {
+            stopped = true
+            stopped_reason = "COMMIT failed: $e"
+            db.rollback()
+            fail .Io { msg: "storage_failed: COMMIT failed: $e" }
+        }
+    }
+}
+
+priv fn bump_next_id_local(db: marrow.cyto_sqlite.Db, s: SqliteSchema, mut local_next: i64, min_next: i64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if min_next > local_next {
+        local_next = min_next
+    }
+    bump_next_id(db, s, min_next)?
+}
+
+/// Pre-scans every op across `plans` so `next_id` advances strictly past all explicit IDs
+/// before any earlier `PutMemo` allocates from `next_id`.
+priv fn plan_max_explicit_next_id(plans: Vec<marrow.cyto_core.CommitPlan>, current_next_id: i64) -> i64 {
+    let min_next = current_next_id
+    for p_idx in 0..plans.len() {
+        let plan = plans[p_idx].clone()
+        for o_idx in 0..plan.ops.len() {
+            let cand: i64 = match plan.ops[o_idx].clone() {
+                .PutConversation { conv } => conv.id.raw.to_i64() + 1
+                .AppendEntry { entry } => entry.id.raw.to_i64() + 1
+                .PutTask { task } => task.id.raw.to_i64() + 1
+                .PutSubmission { sub } => sub.id.raw.to_i64() + 1
+                .PutDocument { doc, .. } => doc.id.raw.to_i64() + 1
+                .EnqueueOutbox { event } => event.id.raw.to_i64() + 1
+                .RetireDocument { .. } => 0
+                .PutMemo { .. } => 0
+                .EmitSignal { .. } => 0
+            }
+            if cand > min_next {
+                min_next = cand
+            }
+        }
+    }
+    min_next
+}
+
 priv fn sql_acquire_lease(
     inner: std.sync.Mutex<SqliteInner>,
     owner_id: str,
@@ -1399,10 +1448,12 @@ priv fn sql_acquire_lease(
     ttl_ms: i64
 ) -> marrow.cyto_core.FenceToken needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
+        st.tx_count += 1u64
 
         let found = false
         let cur_fence: i64 = 0
@@ -1456,7 +1507,7 @@ priv fn sql_acquire_lease(
             nf
         }
 
-        exec_sql(db, "COMMIT;")?
+        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
         marrow.cyto_core.FenceToken.new(next_fence.to_u64())
     }
 }
@@ -1469,11 +1520,14 @@ priv fn sql_heartbeat_lease(
     ttl_ms: i64
 ) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         exec_sql(db, "BEGIN IMMEDIATE;")?
+        errdefer db.rollback()
+        st.tx_count += 1u64
         verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
-        exec_sql(db, "COMMIT;")?
+        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
     }
 }
 
@@ -1482,6 +1536,7 @@ priv fn sql_current_lease(inner: std.sync.Mutex<SqliteInner>) -> Option<marrow.c
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sel = prep_sql(
@@ -1508,10 +1563,12 @@ priv fn sql_allocate_id(inner: std.sync.Mutex<SqliteInner>, record_type: str) ->
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
+        st.tx_count += 1u64
 
         let next_id: i64 = 2
         {
@@ -1528,7 +1585,7 @@ priv fn sql_allocate_id(inner: std.sync.Mutex<SqliteInner>, record_type: str) ->
             let _ = step_stmt(upd)?
         }
         register_record_id(db, s, next_id, record_type)?
-        exec_sql(db, "COMMIT;")?
+        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
         next_id.to_u64()
     }
 }
@@ -1538,6 +1595,7 @@ priv fn sql_snapshot(inner: std.sync.Mutex<SqliteInner>) -> marrow.cyto_core.Sna
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let snap = marrow.cyto_core.SnapshotView.empty(st.memo_key)
@@ -1636,12 +1694,14 @@ priv fn sql_commit_batch(
     req: BatchCommitRequest
 ) -> BatchCommitResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
 
         exec_sql(db, "BEGIN IMMEDIATE;")?
-        verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms)?
         errdefer db.rollback()
+        st.tx_count += 1u64
+        verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms)?
 
         let cur_seq: i64 = 0
         let next_id: i64 = 2
@@ -1652,6 +1712,11 @@ priv fn sql_commit_batch(
                 next_id = sel.col_i64(0)
                 cur_seq = sel.col_i64(1)
             }
+        }
+        let pre_next_id = plan_max_explicit_next_id(req.plans, next_id)
+        if pre_next_id > next_id {
+            next_id = pre_next_id
+            bump_next_id(db, s, next_id)?
         }
         let new_seq_i64 = cur_seq + 1
         let new_seq = marrow.cyto_core.CommitSeq.new(new_seq_i64.to_u64())
@@ -1672,7 +1737,7 @@ priv fn sql_commit_batch(
                         let cid = conv.id
                         let rec_json = std.json.encode(conv)
                         register_record_id(db, s, cid.raw.to_i64(), "conversation")?
-                        bump_next_id(db, s, cid.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, cid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
                             "INSERT OR REPLACE INTO ${s.conversations} (id, owner_conversation_id, owner_task_id, run_epoch, record) VALUES (?1, ?2, ?3, ?4, ?5);"
@@ -1705,7 +1770,7 @@ priv fn sql_commit_batch(
                         }
                         let rec_json = std.json.encode(rec)
                         register_record_id(db, s, eid.raw.to_i64(), "entry")?
-                        bump_next_id(db, s, eid.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, eid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
                             "INSERT OR REPLACE INTO ${s.entries} (id, conversation_id, head, commit_seq, record) VALUES (?1, ?2, ?3, ?4, ?5);"
@@ -1729,7 +1794,7 @@ priv fn sql_commit_batch(
                         let rec_json = std.json.encode(task)
 
                         register_record_id(db, s, tid.raw.to_i64(), "task")?
-                        bump_next_id(db, s, tid.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, tid.raw.to_i64() + 1)?
                         {
                             let ins = prep_sql(
                                 db,
@@ -1807,7 +1872,7 @@ priv fn sql_commit_batch(
                         let sid = sub.id
                         let rec_json = std.json.encode(sub)
                         register_record_id(db, s, sid.raw.to_i64(), "submission")?
-                        bump_next_id(db, s, sid.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, sid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
                             "INSERT OR REPLACE INTO ${s.submissions} (id, conversation_id, request_id, run_epoch, status, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
@@ -1829,7 +1894,7 @@ priv fn sql_commit_batch(
                         let did = doc.id
                         let rec_json = std.json.encode(doc)
                         register_record_id(db, s, did.raw.to_i64(), "document")?
-                        bump_next_id(db, s, did.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, did.raw.to_i64() + 1)?
                         {
                             let ins = prep_sql(
                                 db,
@@ -1942,7 +2007,7 @@ priv fn sql_commit_batch(
                     .EnqueueOutbox { event } => {
                         let oid = event.id
                         register_record_id(db, s, oid.raw.to_i64(), "outbox")?
-                        bump_next_id(db, s, oid.raw.to_i64() + 1)?
+                        bump_next_id_local(db, s, mut next_id, oid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
                             "INSERT OR REPLACE INTO ${s.durable_outbox} (id, kind, conversation_id, payload, created_at_ms, delivered_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
@@ -1967,7 +2032,7 @@ priv fn sql_commit_batch(
             }
         }
 
-        exec_sql(db, "COMMIT;")?
+        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
         BatchCommitResult { delta, new_seq }
     }
 }
@@ -1977,6 +2042,7 @@ priv fn sql_due_wakes(inner: std.sync.Mutex<SqliteInner>, now_ms: i64, limit: u6
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sel = prep_sql(
@@ -2003,6 +2069,7 @@ priv fn sql_next_wake_ms(inner: std.sync.Mutex<SqliteInner>) -> Option<i64>
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sel = prep_sql(
@@ -2023,6 +2090,7 @@ priv fn sql_signal_waiters(inner: std.sync.Mutex<SqliteInner>, signal_key: str) 
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sel = prep_sql(
@@ -2054,6 +2122,7 @@ priv fn sql_pending_outbox(inner: std.sync.Mutex<SqliteInner>, limit: u64) -> Ve
     fails { StoreError }
 {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
         let sel = prep_sql(
@@ -2087,12 +2156,14 @@ priv fn sql_ack_outbox(
     ttl_ms: i64
 ) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     std.sync.Mutex.with(inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
 
         exec_sql(db, "BEGIN IMMEDIATE;")?
-        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
         errdefer db.rollback()
+        st.tx_count += 1u64
+        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
 
         for i in 0..ids.len() {
             let upd = prep_sql(db, "UPDATE ${s.durable_outbox} SET delivered_at_ms = ?1 WHERE id = ?2;")?
@@ -2101,7 +2172,7 @@ priv fn sql_ack_outbox(
             bind_i64(upd, 2, ids[i].raw.to_i64())?
             let _ = step_stmt(upd)?
         }
-        exec_sql(db, "COMMIT;")?
+        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
     }
 }
 
@@ -2111,6 +2182,8 @@ pub fn SqliteDurableStore.acquire_lease(
     now_ms: i64,
     ttl_ms: i64
 ) -> marrow.cyto_core.FenceToken needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     sql_acquire_lease(store.inner, owner_id, now_ms, ttl_ms)?
 }
 
@@ -2121,6 +2194,8 @@ pub fn SqliteDurableStore.heartbeat_lease(
     now_ms: i64,
     ttl_ms: i64
 ) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     sql_heartbeat_lease(store.inner, fence, owner_id, now_ms, ttl_ms)?
 }
 
@@ -2128,6 +2203,8 @@ pub fn SqliteDurableStore.current_lease(store: SqliteDurableStore) -> Option<mar
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_current_lease(store.inner)?
 }
 
@@ -2135,6 +2212,8 @@ pub fn SqliteDurableStore.allocate_id(store: SqliteDurableStore, record_type: st
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     invalidate_batch_host_meta(store.batch_host)
     let id = sql_allocate_id(store.inner, record_type)?
     invalidate_batch_host_meta(store.batch_host)
@@ -2145,6 +2224,8 @@ pub fn SqliteDurableStore.snapshot(store: SqliteDurableStore) -> marrow.cyto_cor
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_snapshot(store.inner)?
 }
 
@@ -2152,6 +2233,8 @@ pub fn SqliteDurableStore.commit_batch(
     store: SqliteDurableStore,
     req: BatchCommitRequest
 ) -> BatchCommitResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     invalidate_batch_host_meta(store.batch_host)
     let res = sql_commit_batch(store.inner, req)?
     invalidate_batch_host_meta(store.batch_host)
@@ -2162,6 +2245,8 @@ pub fn SqliteDurableStore.due_wakes(store: SqliteDurableStore, now_ms: i64, limi
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_due_wakes(store.inner, now_ms, limit)?
 }
 
@@ -2169,6 +2254,8 @@ pub fn SqliteDurableStore.next_wake_ms(store: SqliteDurableStore) -> Option<i64>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_next_wake_ms(store.inner)?
 }
 
@@ -2176,6 +2263,8 @@ pub fn SqliteDurableStore.signal_waiters(store: SqliteDurableStore, signal_key: 
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_signal_waiters(store.inner, signal_key)?
 }
 
@@ -2183,6 +2272,8 @@ pub fn SqliteDurableStore.pending_outbox(store: SqliteDurableStore, limit: u64) 
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     sql_pending_outbox(store.inner, limit)?
 }
 
@@ -2194,6 +2285,8 @@ pub fn SqliteDurableStore.ack_outbox(
     now_ms: i64,
     ttl_ms: i64
 ) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     sql_ack_outbox(store.inner, ids, fence, owner_id, now_ms, ttl_ms)?
 }
 
@@ -2219,6 +2312,18 @@ pub fn SqliteDurableStore.table_count(store: SqliteDurableStore) -> i64
     }
 }
 
+priv fn new_close_gate() -> std.sync.Shared<std.sync.Mutex<CloseGateState>> {
+    std.sync.Shared.new_mutex(CloseGateState {
+        closed: false
+        admitted_reads: 0u64
+        admitted_writes: 0u64
+        writer_busy: false
+        exporting: false
+        drain_sent: false
+        claims: []
+    })
+}
+
 priv fn open_sqlite_mutex(path: str, prefix: str, now_ms: i64) -> std.sync.Mutex<SqliteInner>
     needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
     fails { StoreError }
@@ -2230,49 +2335,85 @@ priv fn open_sqlite_mutex(path: str, prefix: str, now_ms: i64) -> std.sync.Mutex
     inner
 }
 
-priv fn close_sqlite_mutex(move inner: std.sync.Mutex<SqliteInner>) -> () needs { marrow.cyto_sqlite.SqlSys } {
+priv fn close_sqlite_parts(
+    move inner: std.sync.Mutex<SqliteInner>,
+    move close_gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>,
+    move batch_host: std.sync.Shared<std.sync.Mutex<PublishBatchState>>
+) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    request_close_on_gate(close_gate)
+    std.sync.Shared.release_mutex(move batch_host)
+    std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
     let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
     StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }
 
-/// Provides `DurableStore` backed by a SQLite WAL database opened at `(path, prefix)`.
+/// Provides `DurableStore` backed by a SQLite WAL database opened at `(path, prefix)`,
+/// preserving its live `close_gate` and `batch_host` across all effect operations.
 pub layer SqliteStoreLayer(path: str, prefix: str, now_ms: i64): DurableStore
     needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
     fails { StoreError }
 {
     let inner: std.sync.Mutex<SqliteInner> = open_sqlite_mutex(path, prefix, now_ms)?
-    defer close_sqlite_mutex(move inner)
+    let close_gate: std.sync.Shared<std.sync.Mutex<CloseGateState>> = new_close_gate()
+    let batch_host: std.sync.Shared<std.sync.Mutex<PublishBatchState>> = new_publish_batch_host()
+    defer close_sqlite_parts(move inner, move close_gate, move batch_host)
 
     fn acquire_lease(owner_id: str, now_ms: i64, ttl_ms: i64) -> marrow.cyto_core.FenceToken fails { StoreError } {
+        begin_admitted_write(close_gate)?
+        defer end_admitted_write(close_gate)
         sql_acquire_lease(inner, owner_id, now_ms, ttl_ms)?
     }
     fn heartbeat_lease(fence: marrow.cyto_core.FenceToken, owner_id: str, now_ms: i64, ttl_ms: i64) -> () fails { StoreError } {
+        begin_admitted_write(close_gate)?
+        defer end_admitted_write(close_gate)
         sql_heartbeat_lease(inner, fence, owner_id, now_ms, ttl_ms)?
     }
     fn current_lease() -> Option<marrow.cyto_core.LeaseInfo> fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_current_lease(inner)?
     }
     fn snapshot() -> marrow.cyto_core.SnapshotView fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_snapshot(inner)?
     }
     fn allocate_id(record_type: str) -> u64 fails { StoreError } {
-        sql_allocate_id(inner, record_type)?
+        begin_admitted_write(close_gate)?
+        defer end_admitted_write(close_gate)
+        invalidate_batch_host_meta(batch_host)
+        let id = sql_allocate_id(inner, record_type)?
+        invalidate_batch_host_meta(batch_host)
+        id
     }
     fn commit_batch(req: BatchCommitRequest) -> BatchCommitResult fails { StoreError } {
-        sql_commit_batch(inner, req)?
+        begin_admitted_write(close_gate)?
+        defer end_admitted_write(close_gate)
+        invalidate_batch_host_meta(batch_host)
+        let res = sql_commit_batch(inner, req)?
+        invalidate_batch_host_meta(batch_host)
+        res
     }
     fn due_wakes(now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry> fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_due_wakes(inner, now_ms, limit)?
     }
     fn next_wake_ms() -> Option<i64> fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_next_wake_ms(inner)?
     }
     fn signal_waiters(signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry> fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_signal_waiters(inner, signal_key)?
     }
     fn pending_outbox(limit: u64) -> Vec<marrow.cyto_core.OutboxEvent> fails { StoreError } {
+        begin_admitted_read_on_gate(close_gate)?
+        defer end_admitted_read_on_gate(close_gate)
         sql_pending_outbox(inner, limit)?
     }
     fn ack_outbox(
@@ -2282,6 +2423,8 @@ pub layer SqliteStoreLayer(path: str, prefix: str, now_ms: i64): DurableStore
         now_ms: i64,
         ttl_ms: i64
     ) -> () fails { StoreError } {
+        begin_admitted_write(close_gate)?
+        defer end_admitted_write(close_gate)
         sql_ack_outbox(inner, ids, fence, owner_id, now_ms, ttl_ms)?
     }
 }

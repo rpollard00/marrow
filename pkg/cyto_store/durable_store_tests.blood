@@ -427,3 +427,415 @@ test "SqliteStoreLayer provides DurableStore service cleanly with prefixed WAL t
         let _ = (try std.sys.Fs.remove("$path-shm")).ok()
     }
 }
+
+priv fn make_test_task(
+    tid: u64,
+    cid: u64,
+    parent: Option<marrow.cyto_core.TaskId>,
+    state: marrow.cyto_core.TaskState
+) -> marrow.cyto_core.TaskRecord {
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(tid)
+        conversation_id: marrow.cyto_core.ConversationId.new(cid)
+        parent_task_id: parent
+        kind: .Generation { model_id: "gpt-5", turn_index: 1u32, phase: .Preparing }
+        state: state.clone()
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: 1000
+        updated_at_ms: 1000
+    }
+}
+
+test "SqliteDurableStore PutMemo ID allocation never collides with earlier ops in same commit_batch or read_write_batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cs_int_") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "memo_ids.db")
+
+        let .Ok(store) = try SqliteDurableStore.open_migrated(path, "", 1000) else { assert false; return }
+        let .Ok(fence) = try store.acquire_lease("w1", 1000, 30_000) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let .Ok(ns) = try marrow.cyto_core.MemoNamespace.parse("plugin.state") else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let .Ok(s0) = try store.snapshot() else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let p0 = marrow.cyto_core.plan_commit(move s0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                id: marrow.cyto_core.ConversationId.new(2u64)
+                owner_conversation_id: .None
+                owner_task_id: .None
+                run_epoch: marrow.cyto_core.RunEpoch.new(1u64)
+                active_submission: .None
+                budget: marrow.cyto_core.TurnBudget.default()
+                usage: marrow.cyto_core.TurnUsage.zero()
+                meta_json: "{}"
+            })
+            wtx.put_task(make_test_task(3u64, 2u64, .None, .Pending))
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(4u64)
+                    kind: "pi.live"
+                    family: false
+                    key: "main"
+                    scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(2u64) }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                    retired_at: .None
+                    value_json: "{\"ok\":true}"
+                },
+                false,
+                "{\"ok\":true}"
+            )
+            wtx.put_memo(ns, "cursor", "{\"pos\":42}")
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let tx0 = store.tx_count()
+        let .Ok(r0) = try store.commit_batch(BatchCommitRequest {
+            fence_token: fence
+            owner_id: "w1"
+            now_ms: 1100
+            lease_ttl_ms: 30_000
+            plans: [p0]
+        }) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        assert r0.new_seq == marrow.cyto_core.CommitSeq.new(1u64)
+        assert store.tx_count() == tx0 + 1u64
+
+        // Now test the same non-collision guarantee through read_write_batch!
+        let .Ok(s1) = try store.snapshot() else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let p1 = marrow.cyto_core.plan_commit(move s1) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(10u64)
+                    kind: "pi.live"
+                    family: false
+                    key: "second"
+                    scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(2u64) }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(2u64)
+                    retired_at: .None
+                    value_json: "{\"two\":true}"
+                },
+                false,
+                "{\"two\":true}"
+            )
+            wtx.put_memo(ns, "second_key", "{\"v\":99}")
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(r1) = try store.read_write_batch(
+            BatchCommitRequest {
+                fence_token: fence
+                owner_id: "w1"
+                now_ms: 1200
+                lease_ttl_ms: 30_000
+                plans: [p1]
+            },
+            .Some(marrow.cyto_core.CommitSeq.new(1u64)),
+            true
+        ) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        assert r1.new_seq == marrow.cyto_core.CommitSeq.new(2u64)
+
+        let .Ok(cp) = try store.wal_checkpoint_truncate() else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        assert cp.busy == 0
+
+        let .Ok(exported) = try store.export_jsonl() else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        SqliteDurableStore.close(move store)
+
+        // Reopen fresh handle: both memos, docs, and next_id > 10 survive WAL checkpoint + reopen.
+        let .Ok(reopened) = try SqliteDurableStore.open_migrated(path, "", 2000) else { assert false; return }
+        defer SqliteDurableStore.close(move reopened)
+        let .Ok(mig2) = try reopened.migrate_schema(2001) else { assert false; return }
+        assert mig2.migrations_applied == 0u32
+        let .Ok(rs) = try reopened.snapshot() else { assert false; return }
+        assert rs.memos.get_cloned_str("plugin.state:cursor") == .Some("{\"pos\":42}")
+        assert rs.memos.get_cloned_str("plugin.state:second_key") == .Some("{\"v\":99}")
+        assert rs.documents.lookup(marrow.cyto_core.DocumentId.new(4u64)) is .Some(_)
+        assert rs.documents.lookup(marrow.cyto_core.DocumentId.new(10u64)) is .Some(_)
+        let .Ok(nid) = try reopened.allocate_id("task") else { assert false; return }
+        assert nid > 11u64
+        assert !exported.is_empty()
+
+        // PutMemo BEFORE PutDocument with explicit ID == current next_id must NOT collide
+        // in either commit_batch or read_write_batch!
+        let .Ok(rf) = try reopened.acquire_lease("w_ord", 40_000, 30_000) else { assert false; return }
+        let .Ok(s_ord0) = try reopened.snapshot() else { assert false; return }
+        let exp_doc_id_0 = s_ord0.next_record_id
+        let p_ord0 = marrow.cyto_core.plan_commit(move s_ord0) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_memo(ns, "before_doc_cb", "{\"m\":1}")
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(exp_doc_id_0)
+                    kind: "pi.live"
+                    family: false
+                    key: "after_memo_cb"
+                    scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(2u64) }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(3u64)
+                    retired_at: .None
+                    value_json: "{\"d\":1}"
+                },
+                false,
+                "{\"d\":1}"
+            )
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(_) = try reopened.commit_batch(BatchCommitRequest {
+            fence_token: rf
+            owner_id: "w_ord"
+            now_ms: 40_100
+            lease_ttl_ms: 30_000
+            plans: [p_ord0]
+        }) else { assert false; return }
+
+        let .Ok(s_ord1) = try reopened.snapshot() else { assert false; return }
+        assert s_ord1.memos.get_cloned_str("plugin.state:before_doc_cb") == .Some("{\"m\":1}")
+        assert s_ord1.documents.lookup(marrow.cyto_core.DocumentId.new(exp_doc_id_0)) is .Some(_)
+        let exp_doc_id_1 = s_ord1.next_record_id
+        assert exp_doc_id_1 > exp_doc_id_0
+        let p_ord1 = marrow.cyto_core.plan_commit(move s_ord1) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_memo(ns, "before_doc_rwb", "{\"m\":2}")
+            wtx.put_document(
+                marrow.cyto_core.DocumentRecord {
+                    id: marrow.cyto_core.DocumentId.new(exp_doc_id_1)
+                    kind: "pi.live"
+                    family: false
+                    key: "after_memo_rwb"
+                    scope: .Conversation { conversation_id: marrow.cyto_core.ConversationId.new(2u64) }
+                    version: 1u32
+                    created_at: marrow.cyto_core.CommitSeq.new(4u64)
+                    retired_at: .None
+                    value_json: "{\"d\":2}"
+                },
+                false,
+                "{\"d\":2}"
+            )
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let .Ok(_) = try reopened.read_write_batch(
+            BatchCommitRequest {
+                fence_token: rf
+                owner_id: "w_ord"
+                now_ms: 40_200
+                lease_ttl_ms: 30_000
+                plans: [p_ord1]
+            },
+            .Some(marrow.cyto_core.CommitSeq.new(3u64)),
+            true
+        ) else { assert false; return }
+        let .Ok(s_ord2) = try reopened.snapshot() else { assert false; return }
+        assert s_ord2.memos.get_cloned_str("plugin.state:before_doc_cb") == .Some("{\"m\":1}")
+        assert s_ord2.memos.get_cloned_str("plugin.state:before_doc_rwb") == .Some("{\"m\":2}")
+        assert s_ord2.documents.lookup(marrow.cyto_core.DocumentId.new(exp_doc_id_0)) is .Some(_)
+        assert s_ord2.documents.lookup(marrow.cyto_core.DocumentId.new(exp_doc_id_1)) is .Some(_)
+        assert s_ord2.next_record_id > exp_doc_id_1 + 1u64
+
+        // Induced failure paths must roll back BEGIN IMMEDIATE cleanly so subsequent writes succeed!
+        let bad_fence = marrow.cyto_core.FenceToken.new(999u64)
+        assert (try reopened.heartbeat_lease(bad_fence, "w_ord", 40_250, 30_000)) is .Err(.Fenced { .. })
+        assert (try reopened.ack_outbox([], bad_fence, "w_ord", 40_250, 30_000)) is .Err(.Fenced { .. })
+        let .Ok(s_fail) = try reopened.snapshot() else { assert false; return }
+        let p_fail = marrow.cyto_core.plan_commit(move s_fail) { move rtx =>
+            marrow.cyto_core.WriteTx.finish(marrow.cyto_core.ReadTx.into_write(move rtx))
+        }
+        assert (try reopened.read_write_batch(
+            BatchCommitRequest {
+                fence_token: rf
+                owner_id: "w_ord"
+                now_ms: 40_260
+                lease_ttl_ms: 30_000
+                plans: [p_fail]
+            },
+            .Some(marrow.cyto_core.CommitSeq.new(999u64)),
+            false
+        )) is .Err(.InvalidRequest { .. })
+        // Follow-up maintenance write must succeed and increment tx_count!
+        let tx_before_rec = reopened.tx_count()
+        let .Ok(_) = try reopened.reclaim_superseded_revisions(rf, "w_ord", 40_270, 30_000) else { assert false; return }
+        assert reopened.tx_count() == tx_before_rec + 1u64
+
+        // Concurrent draining close_gate: request_close waits for an active admitted read
+        // while immediately failing new read/write/maintenance calls closed.
+        let gate_h = reopened.close_gate_handle()
+        let read_entered: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        let release_read: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        let close_done: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+        let re_sink = read_entered.sink()
+        let rr_sink = release_read.sink()
+        let cd_sink = close_done.sink()
+        defer std.sync.Channel.release(move read_entered)
+        defer std.sync.Channel.release(move release_read)
+        defer std.sync.Channel.release(move close_done)
+        defer std.sync.Sink.release(move re_sink)
+        defer std.sync.Sink.release(move rr_sink)
+        defer std.sync.Sink.release(move cd_sink)
+        let g_reader = gate_h.share()
+        let g_closer = gate_h.share()
+        scope {
+            let p_reader = path.clone()
+            let t_reader = fork {
+                if (try SqliteDurableStore.open_with_gate(p_reader, "", 2300, g_reader)) is .Ok(rs_h) {
+                    if (try rs_h.begin_admitted_read()).is_ok() {
+                        let _ = re_sink.send(1u8)
+                        let _ = release_read.recv_timeout(5_000_000_000u64)
+                        rs_h.end_admitted_read()
+                    }
+                    SqliteDurableStore.close(move rs_h)
+                }
+            }
+            let .Ok(1u8) = read_entered.recv_timeout(5_000_000_000u64) else { assert false; return }
+            let t_closer = fork {
+                request_close_on_gate(g_closer)
+                let _ = cd_sink.send(1u8)
+            }
+            // Wait until close_gate flips closed, then assert close has NOT finished while read is active.
+            let saw_closed = false
+            for _ in 0u64..100u64 {
+                if reopened.is_closed() {
+                    saw_closed = true
+                    break
+                }
+                let p_wait: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+                let _ = p_wait.recv_timeout(1_000_000u64)
+                std.sync.Channel.release(move p_wait)
+            }
+            assert saw_closed
+            assert (try reopened.snapshot()) is .Err(.Io { .. })
+            assert (try reopened.allocate_id("task")) is .Err(.Io { .. })
+            assert (try reopened.wal_checkpoint_truncate()) is .Err(.Io { .. })
+            assert (try reopened.acquire_lease("w2", 3000, 30_000)) is .Err(.Io { .. })
+            assert (try reopened.reclaim_superseded_revisions(rf, "w_ord", 3000, 30_000)) is .Err(.Io { .. })
+            assert (try reopened.import_jsonl("", rf, "w_ord", 3000, 30_000)) is .Err(.Io { .. })
+            // Verify close is still blocked waiting on the in-flight reader BEFORE releasing it.
+            assert close_done.recv_timeout(10_000_000u64).is_err()
+            // Release in-flight read and confirm request_close now drains and completes.
+            let _ = rr_sink.send(1u8)
+            let .Ok(1u8) = close_done.recv_timeout(5_000_000_000u64) else { assert false; return }
+            let _ = std.tasks.Task.join(move t_reader)
+            let _ = std.tasks.Task.join(move t_closer)
+        }
+        std.sync.Shared.release_mutex(move g_reader)
+        std.sync.Shared.release_mutex(move g_closer)
+        std.sync.Shared.release_mutex(move gate_h)
+    }
+}
+
+test "SqliteDurableStore real multi-thread WAL allocate_id contention and corrupt DB rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cs_mt_") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "mt_wal.db")
+
+        let .Ok(seed) = try SqliteDurableStore.open_migrated(path, "", 1000) else { assert false; return }
+        let .Ok(cp0) = try seed.wal_checkpoint_truncate() else {
+            SqliteDurableStore.close(move seed); assert false; return
+        }
+        assert cp0.busy == 0
+        SqliteDurableStore.close(move seed)
+
+        // 4 concurrent forked threads allocating 5 IDs each over separate SQLite WAL handles.
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(32u64)
+        let sink = ch.sink()
+        defer std.sync.Channel.release(move ch)
+        defer std.sync.Sink.release(move sink)
+        scope {
+            let p0 = path.clone()
+            let p1 = path.clone()
+            let p2 = path.clone()
+            let p3 = path.clone()
+            let t0 = fork {
+                if (try SqliteDurableStore.open_migrated(p0, "", 1000)) is .Ok(s) {
+                    for _ in 0u64..5u64 {
+                        if (try s.allocate_id("task")).ok() is .Some(id) { let _ = sink.send(id) }
+                    }
+                    SqliteDurableStore.close(move s)
+                }
+            }
+            let t1 = fork {
+                if (try SqliteDurableStore.open_migrated(p1, "", 1000)) is .Ok(s) {
+                    for _ in 0u64..5u64 {
+                        if (try s.allocate_id("task")).ok() is .Some(id) { let _ = sink.send(id) }
+                    }
+                    SqliteDurableStore.close(move s)
+                }
+            }
+            let t2 = fork {
+                if (try SqliteDurableStore.open_migrated(p2, "", 1000)) is .Ok(s) {
+                    for _ in 0u64..5u64 {
+                        if (try s.allocate_id("task")).ok() is .Some(id) { let _ = sink.send(id) }
+                    }
+                    SqliteDurableStore.close(move s)
+                }
+            }
+            let t3 = fork {
+                if (try SqliteDurableStore.open_migrated(p3, "", 1000)) is .Ok(s) {
+                    for _ in 0u64..5u64 {
+                        if (try s.allocate_id("task")).ok() is .Some(id) { let _ = sink.send(id) }
+                    }
+                    SqliteDurableStore.close(move s)
+                }
+            }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+        }
+        let seen: Set<u64> = Set.new()
+        for _ in 0u64..20u64 {
+            let .Ok(id) = ch.recv_timeout(5_000_000_000u64) else {
+                assert false
+                return
+            }
+            assert !seen.contains(id)
+            seen.insert(id)
+        }
+        assert seen.len() == 20u64
+
+        // Corrupt/truncated database file must fail cleanly instead of panicking.
+        let bad_path = std.path.join(tmp.path(), "corrupt.db")
+        let .Ok(()) = try std.sys.write_text(bad_path, "not a sqlite database file — truncated tail") else {
+            assert false; return
+        }
+        match try SqliteDurableStore.open_migrated(bad_path, "", 1000) {
+            .Ok(s) => { SqliteDurableStore.close(move s); assert false; return }
+            .Err(_) => ()
+        }
+
+        // Newer schema version than CURRENT_SCHEMA_VERSION must be rejected.
+        let future_path = std.path.join(tmp.path(), "future.db")
+        let .Ok(fdb) = try marrow.cyto_sqlite.Db.open(future_path, marrow.cyto_sqlite.OPEN_READ_WRITE) else {
+            assert false; return
+        }
+        let .Ok(fstore) = try SqliteDurableStore.open(future_path, "", 1000) else {
+            marrow.cyto_sqlite.Db.close(move fdb); assert false; return
+        }
+        SqliteDurableStore.close(move fstore)
+        let .Ok(()) = try fdb.exec("INSERT INTO durable_schema (version, applied_at_ms) VALUES (99, 1000);") else {
+            marrow.cyto_sqlite.Db.close(move fdb); assert false; return
+        }
+        marrow.cyto_sqlite.Db.close(move fdb)
+        match try SqliteDurableStore.open_migrated(future_path, "", 1000) {
+            .Ok(s) => { SqliteDurableStore.close(move s); assert false; return }
+            .Err(.Corruption { .. }) => ()
+            .Err(_) => { assert false; return }
+        }
+    }
+}

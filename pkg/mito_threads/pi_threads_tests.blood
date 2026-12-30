@@ -696,3 +696,405 @@ test "6: launch_thread without active worker reports Queued/Idle instead of fals
         assert t_empty.work_state == .Idle
     }
 }
+
+test "7: SessionStore persistent monotonic ID allocator across reopens, deletions, and concurrent handles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mt_ss_") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "sessions.sqlite")
+
+        // Handle 1: seed root, create defaults + session, then close.
+        let m1_id = ""
+        let m1_agent = ""
+        let d1 = ""
+        {
+            let s1 = SessionStore.open(db_path)?
+            defer SessionStore.close(move s1)
+            s1.bootstrap_pi("home", "defaults")?
+            s1.register_machine("local", "Local", "home", tmp.path(), true, true)?
+            d1 = s1.make_defaults_thing("home", "D1", SessionDefaults {}, .Server)?
+            let m1 = s1.make_session(MakeSessionInput {
+                parent_id: "home",
+                name: "First",
+                by: .Server,
+                has_location: true,
+                location: .Some(.Scratch { machine: "local" }),
+            })?
+            m1_id = m1.session_id
+            m1_agent = m1.agent_thing_id
+        }
+
+        // Handle 2: fresh reopen with NO manual next_id hack!
+        let m2_id = ""
+        {
+            let s2 = SessionStore.open(db_path)?
+            defer SessionStore.close(move s2)
+            let d2 = s2.make_defaults_thing("home", "D2", SessionDefaults {}, .Server)?
+            let m2 = s2.make_session(MakeSessionInput {
+                parent_id: "home",
+                name: "Second",
+                by: .Server,
+                has_location: true,
+                location: .Some(.Scratch { machine: "local" }),
+            })?
+            assert d1 != d2
+            assert m1_id != m2.session_id
+            assert m1_agent != m2.agent_thing_id
+            assert trailing_num_after_underscore(m2.session_id) > trailing_num_after_underscore(m1_id)
+            assert trailing_num_after_underscore(m2.agent_thing_id) > trailing_num_after_underscore(m1_agent)
+            assert trailing_num_after_underscore(d2) > trailing_num_after_underscore(d1)
+            // Soft-delete m2 and reopen again: IDs must still move strictly forward.
+            s2.remove_workspace(m2.session_id)?
+            m2_id = m2.session_id
+        }
+
+        // Concurrent handles creating sessions simultaneously.
+        let ch: std.sync.Channel<str> = std.sync.Channel.new(16u64)
+        let sink = ch.sink()
+        defer std.sync.Channel.release(move ch)
+        defer std.sync.Sink.release(move sink)
+        scope {
+            let p0 = db_path.clone()
+            let p1 = db_path.clone()
+            let p2 = db_path.clone()
+            let p3 = db_path.clone()
+            let t0 = fork {
+                if (try SessionStore.open(p0)) is .Ok(s) {
+                    if (try s.make_session(MakeSessionInput { parent_id: "home", name: "C0", by: .Server, has_location: true, location: .Some(.Scratch { machine: "local" }) })) is .Ok(made) {
+                        let _ = sink.send(made.session_id)
+                    }
+                    SessionStore.close(move s)
+                }
+            }
+            let t1 = fork {
+                if (try SessionStore.open(p1)) is .Ok(s) {
+                    if (try s.make_session(MakeSessionInput { parent_id: "home", name: "C1", by: .Server, has_location: true, location: .Some(.Scratch { machine: "local" }) })) is .Ok(made) {
+                        let _ = sink.send(made.session_id)
+                    }
+                    SessionStore.close(move s)
+                }
+            }
+            let t2 = fork {
+                if (try SessionStore.open(p2)) is .Ok(s) {
+                    if (try s.make_session(MakeSessionInput { parent_id: "home", name: "C2", by: .Server, has_location: true, location: .Some(.Scratch { machine: "local" }) })) is .Ok(made) {
+                        let _ = sink.send(made.session_id)
+                    }
+                    SessionStore.close(move s)
+                }
+            }
+            let t3 = fork {
+                if (try SessionStore.open(p3)) is .Ok(s) {
+                    if (try s.make_session(MakeSessionInput { parent_id: "home", name: "C3", by: .Server, has_location: true, location: .Some(.Scratch { machine: "local" }) })) is .Ok(made) {
+                        let _ = sink.send(made.session_id)
+                    }
+                    SessionStore.close(move s)
+                }
+            }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+        }
+        let ids: Set<str> = Set.new()
+        let m2_num = trailing_num_after_underscore(m2_id)
+        ids.insert(m1_id)
+        ids.insert(m2_id)
+        for _ in 0u64..4u64 {
+            let .Ok(sid) = ch.recv_timeout(5_000_000_000u64) else {
+                assert false
+                return
+            }
+            assert !ids.contains(sid)
+            assert trailing_num_after_underscore(sid) > m2_num
+            ids.insert(sid)
+        }
+        assert ids.len() == 6u64
+    }
+}
+
+test "8: concurrent ThreadStore.append_message contention + cancellation non-overwrite + sender attribution" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mt_thr_") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "thr_int.sqlite")
+
+        let parent_id = ThreadId.new("")
+        let peer_id = ThreadId.new("")
+        {
+            let orch = ThreadOrchestrator.open(db_path, "env_local")?
+            defer ThreadOrchestrator.close(move orch)
+            let parent = orch.launch_thread(LaunchThreadRequest {
+                title: "Parent",
+                workspace_dir: tmp.path(),
+                access_level: .FullAccess,
+                initial_prompt: .Some("Start"),
+            })?
+            let peer = orch.launch_thread(LaunchThreadRequest {
+                title: "Peer",
+                workspace_dir: tmp.path(),
+                access_level: .FullAccess,
+            })?
+            let child_task = orch.delegate_task(DelegateTaskRequest {
+                parent_thread_id: parent.id.clone(),
+                title: "Child",
+                prompt: "Run task",
+            })?
+            let grand_task = orch.delegate_task(DelegateTaskRequest {
+                parent_thread_id: child_task.child_thread_id.clone(),
+                title: "Grand",
+                prompt: "Run deep task",
+            })?
+
+            // Sender attribution: XML omits main attribute (upstream own.ts:35), JSON preserves main=true/false.
+            let main_author = InputAuthor.Conversation { conversation: "1", name: "main", main: true }
+            let peer_author = InputAuthor.Conversation { conversation: "2", name: "helper", main: false }
+            assert format_sender_block(main_author) == "<sender kind=\"conversation\" conversation=\"1\" name=\"main\"/>"
+            assert format_sender_block(peer_author) == "<sender kind=\"conversation\" conversation=\"2\" name=\"helper\"/>"
+            let main_enc = std.json.encode(main_author)
+            let .Ok(main_dec) = try std.json.decode<InputAuthor>(main_enc) else { assert false; return }
+            assert main_dec == .Conversation { conversation: "1", name: "main", main: true }
+            // Legacy JSON without "main" field must decode cleanly with main == false.
+            let legacy_json = "{\"Conversation\":{\"conversation\":\"9\",\"name\":\"old\"}}"
+            let .Ok(legacy_dec) = try std.json.decode<InputAuthor>(legacy_json) else { assert false; return }
+            assert legacy_dec == .Conversation { conversation: "9", name: "old", main: false }
+
+            // Peer message records sender_thread_id; Queue keeps work_state == .Queued on Idle thread.
+            let q_res = orch.send_message(SendMessageRequest {
+                target_thread_id: peer.id.clone(),
+                sender_thread_id: .Some(parent.id.clone()),
+                mode: .Queue,
+                message: "queued peer note",
+            })?
+            assert q_res.thread_status == "queued"
+            let .Some(peer_after) = orch.store.get_thread(peer.id)? else { assert false; return }
+            assert peer_after.work_state == .Queued
+
+            // Cancel subtree: parent must settle to Idle/Idle (NOT Working!).
+            let _ = orch.cancel_task(child_task.task_id, "user stop")?
+            let .Some(parent_after_cancel) = orch.store.get_thread(parent.id)? else { assert false; return }
+            assert parent_after_cancel.status == .Idle
+            assert parent_after_cancel.work_state == .Idle
+
+            // Late complete_child_task must NEVER overwrite cancelled child or grandchild!
+            let signals_before = orch.emitted_signals.len()
+            let late_child = orch.complete_child_task(child_task.child_thread_id, "late bogus result", false)?
+            let late_grand = orch.complete_child_task(grand_task.child_thread_id, "late grand result", true)?
+            assert late_child.status == .Cancelled
+            assert late_child.work_state == .Cancelled
+            assert late_grand.status == .Cancelled
+            assert late_grand.work_state == .Cancelled
+            assert orch.emitted_signals.len() == signals_before
+            parent_id = parent.id
+            peer_id = peer.id
+        }
+
+        // 4 concurrent ThreadStore handles appending 5 messages each + duplicate client_request_id.
+        let ok_ch: std.sync.Channel<u8> = std.sync.Channel.new(8u64)
+        let ok_sink = ok_ch.sink()
+        defer std.sync.Channel.release(move ok_ch)
+        defer std.sync.Sink.release(move ok_sink)
+        scope {
+            let dp0 = db_path.clone()
+            let dp1 = db_path.clone()
+            let dp2 = db_path.clone()
+            let dp3 = db_path.clone()
+            let tid0 = peer_id.clone()
+            let tid1 = peer_id.clone()
+            let tid2 = peer_id.clone()
+            let tid3 = peer_id.clone()
+            let snd0 = parent_id.raw.clone()
+            let snd1 = parent_id.raw.clone()
+            let snd2 = parent_id.raw.clone()
+            let snd3 = parent_id.raw.clone()
+            let w0 = fork {
+                let good = append_batch_worker(dp0, tid0, snd0, 0u64)
+                let _ = ok_sink.send(if good { 1u8 } else { 0u8 })
+            }
+            let w1 = fork {
+                let good = append_batch_worker(dp1, tid1, snd1, 1u64)
+                let _ = ok_sink.send(if good { 1u8 } else { 0u8 })
+            }
+            let w2 = fork {
+                let good = append_batch_worker(dp2, tid2, snd2, 2u64)
+                let _ = ok_sink.send(if good { 1u8 } else { 0u8 })
+            }
+            let w3 = fork {
+                let good = append_batch_worker(dp3, tid3, snd3, 3u64)
+                let _ = ok_sink.send(if good { 1u8 } else { 0u8 })
+            }
+            let _ = std.tasks.Task.join(move w0)
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+            let _ = std.tasks.Task.join(move w3)
+        }
+        for _ in 0u64..4u64 {
+            let .Ok(v) = ok_ch.recv_timeout(5_000_000_000u64) else {
+                assert false
+                return
+            }
+            assert v == 1u8
+        }
+
+        // Reopen orchestrator and verify all messages, sender attribution, and dedup persisted cleanly.
+        let reopened = ThreadOrchestrator.open(db_path, "env_local")?
+        defer ThreadOrchestrator.close(move reopened)
+        let msgs = reopened.store.read_messages(peer_id.clone(), .Messages, .None, .None, 100u64)?
+        // 1 initial queued message + 20 concurrent + 1 deduped = 22 contiguous unique positions.
+        assert msgs.len() == 22u64
+        for i in 0u64..msgs.len() {
+            assert msgs[i].position == i.to_i64()
+            assert msgs[i].sender_thread_id == .Some(parent_id.raw.clone())
+        }
+    }
+}
+
+priv fn append_batch_worker(db_path: str, tid: ThreadId, sender: str, worker_id: u64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    match try ThreadStore.open(db_path) {
+        .Ok(ts) => {
+            let all_ok = true
+            for i in 0u64..5u64 {
+                if (try ts.append_message(
+                    tid,
+                    "user",
+                    "message",
+                    "w$worker_id-m$i",
+                    .Some(sender.clone()),
+                    .None,
+                    1000 + (worker_id * 10u64 + i).to_i64()
+                )).is_err() {
+                    all_ok = false
+                }
+            }
+            if (try ts.append_message(
+                tid,
+                "user",
+                "message",
+                "dedup payload",
+                .Some(sender.clone()),
+                .Some("shared-dedup-id"),
+                2000
+            )).is_err() {
+                all_ok = false
+            }
+            ThreadStore.close(move ts)
+            all_ok
+        }
+        .Err(_) => false
+    }
+}
+
+test "9: real git worktree rollback on failed worktree_handoff and clean persistence across reopen" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("mt_wt_") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_git_repo(repo)?
+        let db_path = std.path.join(tmp.path(), "wt.sqlite")
+
+        let t_id = ThreadId.new("")
+        let wt1 = std.path.join(tmp.path(), "wt1")
+        let wt2 = std.path.join(tmp.path(), "wt2")
+        {
+            let orch = ThreadOrchestrator.open(db_path, "env_local")?
+            defer ThreadOrchestrator.close(move orch)
+            let t = orch.launch_thread(LaunchThreadRequest {
+                title: "WT Thread",
+                workspace_dir: repo.clone(),
+                worktree_dest_dir: .Some(wt1.clone()),
+                isolation: .Worktree { branch: "feat/keep", base_ref: .Some("main") },
+                initial_prompt: .Some("Edit readme"),
+            })?
+            // Duplicate branch name must fail without changing workspace or leaking orphan dir.
+            let bad_dir = std.path.join(tmp.path(), "wt_bad")
+            let dup = try worktree_handoff(orch.store, t.id.clone(), "feat/keep", .Some("main"), bad_dir.clone(), "nope")
+            assert dup.is_err()
+            assert !((try std.sys.Fs.exists(bad_dir)).ok() ?? false)
+            // Pre-existing branch feat/keep must NOT be deleted when create_worktree fails.
+            let keep_br = run_git_test(repo, ["branch", "--list", "feat/keep"])?
+            assert keep_br.contains("feat/keep")
+
+            // Real edit before injected post-create DB failures.
+            std.sys.write_text(std.path.join(wt1, "README.md"), "hello bloodpie\nfrom wt1\n")?
+
+            // Inject post-create_worktree DB failure in worktree_handoff via SQLite trigger.
+            let raw_db = marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+            defer marrow.cyto_sqlite.Db.close(move raw_db)
+            raw_db.exec("CREATE TRIGGER fail_ws_upd BEFORE UPDATE OF workspace_dir ON pi_threads BEGIN SELECT RAISE(ABORT, 'inject handoff fail'); END;")?
+            raw_db.exec("CREATE TRIGGER fail_task_ins BEFORE INSERT ON pi_thread_tasks BEGIN SELECT RAISE(ABORT, 'inject task fail'); END;")?
+            let rb_dir = std.path.join(tmp.path(), "wt_rb")
+            let ho_fail = try worktree_handoff(orch.store, t.id, "feat/rollback", .Some("main"), rb_dir, "should rollback")
+            assert ho_fail.is_err()
+            assert !((try std.sys.Fs.exists(rb_dir)).ok() ?? false)
+            assert !(run_git_test(repo, ["worktree", "list"])?).contains("wt_rb")
+            assert (run_git_test(repo, ["branch", "--list", "feat/rollback"])?).trim().is_empty()
+            let .Some(after_ho_fail) = orch.store.get_thread(t.id)? else { assert false; return }
+            assert after_ho_fail.workspace_dir == wt1
+
+            // Inject post-create_worktree DB failure in delegate_task (task insert fails after child worktree creation).
+            let child_rb_dir = std.path.join(tmp.path(), "wt_child_rb")
+            let del_fail = try orch.delegate_task(DelegateTaskRequest {
+                parent_thread_id: t.id.clone(),
+                title: "Rollback Child",
+                prompt: "Should roll back",
+                workspace_dir: .Some(repo.clone()),
+                worktree_dest_dir: .Some(child_rb_dir.clone()),
+                isolation: .Worktree { branch: "feat/child-rb", base_ref: .Some("main") },
+            })
+            assert del_fail.is_err()
+            assert !((try std.sys.Fs.exists(child_rb_dir)).ok() ?? false)
+            assert !(run_git_test(repo, ["worktree", "list"])?).contains("wt_child_rb")
+            assert (run_git_test(repo, ["branch", "--list", "feat/child-rb"])?).trim().is_empty()
+            assert (orch.store.children_of(t.id)?).is_empty()
+            // Verify zero orphan messages or mailbox rows escaped the rolled-back delegation.
+            {
+                let m_st = raw_db.prepare("SELECT COUNT(*) FROM pi_thread_messages WHERE content = 'Should roll back';")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move m_st)
+                assert m_st.step()? == .Row && m_st.col_i64(0) == 0
+            }
+            {
+                let mb_st = raw_db.prepare("SELECT COUNT(*) FROM pi_thread_mailbox WHERE content LIKE '%Should roll back%';")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move mb_st)
+                assert mb_st.step()? == .Row && mb_st.col_i64(0) == 0
+            }
+
+            raw_db.exec("DROP TRIGGER fail_ws_upd;")?
+            raw_db.exec("DROP TRIGGER fail_task_ins;")?
+
+            // Valid worktree_handoff + reopen persistence check.
+            let moved = worktree_handoff(orch.store, t.id, "feat/moved", .Some("main"), wt2, "continue")?
+            assert moved.workspace_dir == wt2
+            t_id = t.id
+        }
+
+        let reopened = ThreadOrchestrator.open(db_path, "env_local")?
+        defer ThreadOrchestrator.close(move reopened)
+        let .Some(persisted) = reopened.store.get_thread(t_id)? else { assert false; return }
+        assert persisted.workspace_dir == wt2
+        let wt2_text = std.sys.Fs.read_text(std.path.join(wt2, "README.md"))?
+        assert wt2_text.contains("from wt1")
+
+        remove_worktree(repo, wt1)?
+        remove_worktree(repo, wt2)?
+        let wt_list = run_git_test(repo, ["worktree", "list"])?
+        assert !wt_list.contains("wt1")
+        assert !wt_list.contains("wt2")
+    }
+}

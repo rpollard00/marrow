@@ -586,7 +586,13 @@ pub fn ThreadStore.recompute_parent_work_state(s: ThreadStore, parent_id: Thread
         return .ResultAvailable
     }
     let next_status: ThreadStatus = if parent.status == .WaitingForChildren { .Idle } else { parent.status }
-    let next_ws: WorkState = if parent.status == .Completed { .ResultAvailable } else { .Working }
+    let next_ws: WorkState = if parent.status == .Completed {
+        .ResultAvailable
+    } else if next_status == .Idle {
+        .Idle
+    } else {
+        .Working
+    }
     s.update_thread_state(parent_id, next_status, next_ws, now_ms)?
     next_ws
 }
@@ -636,7 +642,7 @@ pub fn ThreadStore.find_message_by_client_request_id(
     }
 }
 
-pub fn ThreadStore.append_message(
+priv fn append_message_in_tx(
     s: ThreadStore,
     thread_id: ThreadId,
     role: str,
@@ -695,6 +701,208 @@ pub fn ThreadStore.append_message(
         client_request_id: client_request_id.clone(),
         created_at_ms: now_ms,
     }
+}
+
+pub fn ThreadStore.append_message(
+    s: ThreadStore,
+    thread_id: ThreadId,
+    role: str,
+    kind: str,
+    content: str,
+    sender_thread_id: Option<str>,
+    client_request_id: Option<str>,
+    now_ms: i64
+) -> ThreadMessage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+    let msg = append_message_in_tx(s, thread_id, role, kind, content, sender_thread_id, client_request_id, now_ms)?
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    msg
+}
+
+/// Atomically inserts a newly launched thread and its optional initial prompt message/mailbox entry.
+pub fn ThreadStore.commit_launch_thread(
+    s: ThreadStore,
+    rec: ThreadRecord,
+    initial_prompt: Option<str>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    s.insert_thread(rec.clone())?
+    if initial_prompt is .Some(p) && !p.trim().is_empty() {
+        let _ = append_message_in_tx(s, rec.id.clone(), "user", "message", p, .None, .None, now_ms)?
+        let _ = s.enqueue_mailbox(rec.id.clone(), .None, .Auto, p, .None, now_ms)?
+    }
+
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Atomically inserts a delegated child thread, its initial message/mailbox entry,
+/// task row, parent work-state update, and parent activity log inside one transaction.
+pub fn ThreadStore.commit_delegate_task(
+    s: ThreadStore,
+    child_rec: ThreadRecord,
+    task_rec: DelegatedTaskRecord,
+    parent_id: ThreadId,
+    prompt: str,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    let child_tid = child_rec.id.clone()
+    s.insert_thread(child_rec)?
+    let _ = append_message_in_tx(s, child_tid.clone(), "user", "message", prompt, .Some(parent_id.raw.clone()), .None, now_ms)?
+    let _ = s.enqueue_mailbox(child_tid.clone(), .Some(parent_id.clone()), .Auto, prompt, .None, now_ms)?
+    s.insert_task(task_rec.clone())?
+    let _ = s.recompute_parent_work_state(parent_id.clone(), now_ms)?
+    let _ = append_message_in_tx(
+        s,
+        parent_id,
+        "activity",
+        "activity",
+        "delegated task ${task_rec.task_id.raw} -> child ${child_tid.raw}",
+        .None,
+        .None,
+        now_ms
+    )?
+
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Atomically updates a thread's workspace to a new worktree and appends handoff activity/continuation rows.
+pub fn ThreadStore.commit_worktree_handoff(
+    s: ThreadStore,
+    thread_id: ThreadId,
+    workspace_dir: str,
+    isolation: WorkspaceIsolation,
+    branch: str,
+    continuation_prompt: str,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    s.update_thread_workspace(thread_id.clone(), workspace_dir.clone(), isolation, now_ms)?
+    let _ = append_message_in_tx(
+        s,
+        thread_id.clone(),
+        "activity",
+        "activity",
+        "worktree_handoff: moved workspace to $workspace_dir on branch $branch",
+        .None,
+        .None,
+        now_ms
+    )?
+    if !continuation_prompt.trim().is_empty() {
+        let _ = append_message_in_tx(s, thread_id.clone(), "user", "message", continuation_prompt, .None, .None, now_ms)?
+        let _ = s.enqueue_mailbox(thread_id.clone(), .None, .Auto, continuation_prompt, .None, now_ms)?
+    }
+
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Atomically checks terminal state on both task and child thread inside `BEGIN IMMEDIATE`
+/// and transitions the child task to completed/failed only if neither is already terminal.
+/// Returns `(task, did_update)`.
+pub fn ThreadStore.commit_complete_child_task(
+    s: ThreadStore,
+    child_thread_id: ThreadId,
+    summary: str,
+    failed: bool,
+    now_ms: i64
+) -> (DelegatedTaskRecord, bool)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    let .Some(task) = s.find_task_by_child_thread(child_thread_id.clone())? else {
+        fail .NotFound { entity: "delegated_task_for_child", id: child_thread_id.raw.clone() }
+    }
+    if task.status.is_terminal() {
+        match try s.db.commit() {
+            .Ok(()) => ()
+            .Err(e) => fail map_sql_err(e)
+        }
+        return (task, false)
+    }
+    if s.get_thread(child_thread_id.clone())? is .Some(child_rec) {
+        if child_rec.status.is_terminal() {
+            match try s.db.commit() {
+                .Ok(()) => ()
+                .Err(e) => fail map_sql_err(e)
+            }
+            return (task, false)
+        }
+    }
+
+    let final_status: ThreadStatus = if failed { .Failed } else { .Completed }
+    s.update_thread_state(child_thread_id.clone(), final_status, .ResultAvailable, now_ms)?
+    let _ = append_message_in_tx(s, child_thread_id.clone(), "assistant", "message", summary, .None, .None, now_ms)?
+    s.update_task_result(task.task_id.clone(), final_status, .ResultAvailable, .Some(summary.clone()), now_ms)?
+    let _ = s.recompute_parent_work_state(task.parent_thread_id.clone(), now_ms)?
+    let _ = append_message_in_tx(
+        s,
+        task.parent_thread_id.clone(),
+        "activity",
+        "activity",
+        "child task ${task.task_id.raw} finished (${final_status.as_str()})",
+        .Some(child_thread_id.raw.clone()),
+        .None,
+        now_ms
+    )?
+    let updated = match s.get_task(task.task_id.clone())? {
+        .Some(u) => u
+        .None => fail .NotFound { entity: "task", id: task.task_id.raw.clone() }
+    }
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    (updated, true)
 }
 
 pub fn ThreadStore.read_messages(
