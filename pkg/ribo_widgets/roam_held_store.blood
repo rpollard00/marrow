@@ -1,0 +1,579 @@
+/// Native Blood view-model & lifecycle engine for Roam's held-reference store,
+/// canonical read-set keying, linger queue with FIFO `HELD_LINGER_CAP` eviction,
+/// `ReadTracker` unused-member reporting, `TargetNames` resolution, `PageSlot`
+/// batch hydration, `ShownTracker` listener lifecycle, and scoped `FolderListing`.
+///
+/// Mirrors `apps/roam/src/api/v1/web/{held-store.ts,held.ts,read-tracker.ts,page-slot.ts}`,
+/// `apps/roam/src/things/target-names.ts`, and `apps/roam/plugins/transcript/shown.ts`.
+namespace marrow.ribo_widgets
+
+pub const HELD_LINGER_CAP: u64 = 256u64
+
+/// Canonical key for a member read set: deduplicates, sorts, and length-prefixes
+/// each member name so `[]` and `[""]` never collide and order does not matter.
+pub fn canonical_read_set_key(members: [str]) -> str {
+    let sorted: Vec<str> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        let found = false
+        for j in 0..sorted.len() {
+            if sorted[j] == m {
+                found = true
+                break
+            }
+        }
+        if !found {
+            sorted.push(m.clone())
+        }
+    }
+    sorted.sort()
+    let out = "${sorted.len()}:"
+    for i in 0..sorted.len() {
+        out = "$out${sorted[i].len()}:${sorted[i]};"
+    }
+    out
+}
+
+pub enum HeldRefState {
+    Loading
+    Ready { value: str, revision: u64 }
+    Unavailable
+    Failed { error: str }
+}
+
+pub fn HeldRefState.kind_name(s: view HeldRefState) -> str {
+    match s {
+        .Loading => "loading"
+        .Ready { .. } => "ready"
+        .Unavailable => "unavailable"
+        .Failed { .. } => "failed"
+    }
+}
+
+pub fn HeldRefState.clone_hs(s: view HeldRefState) -> HeldRefState {
+    match s {
+        .Loading => .Loading
+        .Ready { value, revision } => .Ready { value: value.clone(), revision }
+        .Unavailable => .Unavailable
+        .Failed { error } => .Failed { error: error.clone() }
+    }
+}
+
+pub struct HeldRefEntry {
+    pub key: str
+    pub contract: str
+    pub params: str
+    pub linger: bool
+    pub ref_count: u64
+    pub linger_seq: Option<u64>
+    pub state: HeldRefState
+    pub can_write: bool
+    pub read_snapshot_id: u64
+    pub read_sets: Set<str>
+    pub created_id: u64
+    pub attach_failed_once: bool
+}
+
+pub struct HeldStore {
+    pub host_id: str
+    pub cap: u64
+    pub next_created_id: u64
+    pub next_linger_seq: u64
+    pub entries: Map<str, HeldRefEntry>
+    pub order: Vec<str>
+    pub hold_calls: u64
+    pub errors: Vec<str>
+}
+
+pub fn HeldStore.new(host_id: str, cap: u64) -> HeldStore {
+    HeldStore {
+        host_id: host_id.clone()
+        cap
+        next_created_id: 1u64
+        next_linger_seq: 1u64
+        entries: Map.new()
+        order: []
+        hold_calls: 0u64
+        errors: []
+    }
+}
+
+pub fn held_ref_key(contract: str, params: str) -> str {
+    "${contract.len()}:$contract|${params.len()}:$params"
+}
+
+pub fn HeldStore.peek_id(s: view HeldStore, contract: str, params: str) -> Option<u64> {
+    let k = held_ref_key(contract, params)
+    match s.entries.get_view(k) {
+        .Some(e) => .Some(e.created_id)
+        .None => .None
+    }
+}
+
+pub fn HeldStore.lingering_count(s: view HeldStore) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..s.order.len() {
+        if s.entries.get_view(s.order[i]) is .Some(e) {
+            if e.ref_count == 0u64 && e.linger_seq is .Some(_) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Takes a reference to `(contract, params)` with `members`.
+/// If lingering, rescues it in place without incrementing `hold_calls`.
+pub fn HeldStore.take(
+    mut s: HeldStore,
+    contract: str,
+    params: str,
+    members: [str],
+    linger: bool
+) -> u64 {
+    let k = held_ref_key(contract, params)
+    let rs = canonical_read_set_key(members)
+    if s.entries.get_view(k) is .Some(_) {
+        let opt = s.entries.remove(k)
+        if opt is .Some(e) {
+            e.ref_count += 1u64
+            e.linger_seq = .None
+            e.read_sets.insert(rs)
+            let cid = e.created_id
+            s.entries.insert(k, e)
+            return cid
+        }
+    }
+    let cid = s.next_created_id
+    s.next_created_id += 1u64
+    s.hold_calls += 1u64
+    let rsets: Set<str> = Set.new()
+    rsets.insert(rs)
+    let entry = HeldRefEntry {
+        key: k.clone()
+        contract: contract.clone()
+        params: params.clone()
+        linger
+        ref_count: 1u64
+        linger_seq: .None
+        state: .Loading
+        can_write: true
+        read_snapshot_id: 1u64
+        read_sets: rsets
+        created_id: cid
+        attach_failed_once: false
+    }
+    s.order.push(k.clone())
+    s.entries.insert(k, entry)
+    cid
+}
+
+/// Takes a deduplicated batch for `useHeldEach`: duplicate params increment the
+/// same ref entry once per unique param while returning one status handle per slot.
+pub fn HeldStore.sync_each(
+    mut s: HeldStore,
+    contract: str,
+    prev_params: [str],
+    next_params: [str],
+    members: [str],
+    linger: bool
+) -> Vec<u64> {
+    let rs = canonical_read_set_key(members)
+    let prev_unique: Set<str> = Set.new()
+    for i in 0..prev_params.len() {
+        prev_unique.insert(prev_params[i].clone())
+    }
+    let next_unique: Set<str> = Set.new()
+    let ids: Vec<u64> = []
+    for i in 0..next_params.len() {
+        let p = next_params[i]
+        let already_in_next = next_unique.contains(p)
+        next_unique.insert(p.clone())
+        if already_in_next {
+            let id = s.peek_id(contract, p) ?? 0u64
+            ids.push(id)
+            continue
+        }
+        if prev_unique.contains(p) {
+            let k = held_ref_key(contract, p)
+            if s.entries.get_view(k) is .Some(e) {
+                let id = e.created_id
+                let removed = s.entries.remove(k)
+                if removed is .Some(ev) {
+                    ev.read_sets.insert(rs.clone())
+                    s.entries.insert(k, ev)
+                }
+                ids.push(id)
+                continue
+            }
+        }
+        ids.push(s.take(contract, p, members, linger))
+    }
+    let gave_back: Set<str> = Set.new()
+    for i in 0..prev_params.len() {
+        let p = prev_params[i]
+        if !next_unique.contains(p) && !gave_back.contains(p) {
+            let _ = gave_back.insert(p.clone())
+            s.give_back(contract, p)
+        }
+    }
+    ids
+}
+
+
+
+pub fn HeldStore.give_back(mut s: HeldStore, contract: str, params: str) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        if e.ref_count > 0u64 {
+            e.ref_count -= 1u64
+        }
+        if e.ref_count == 0u64 {
+            if !e.linger || e.state is .Failed {
+                s.remove_from_order(k)
+                return
+            }
+            let seq = s.next_linger_seq
+            s.next_linger_seq += 1u64
+            e.linger_seq = .Some(seq)
+        }
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.set_ready(mut s: HeldStore, contract: str, params: str, value: str, revision: u64) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        e.state = .Ready { value: value.clone(), revision }
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.set_unavailable(mut s: HeldStore, contract: str, params: str) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        e.state = .Unavailable
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.set_write_grant(mut s: HeldStore, contract: str, params: str, can_write: bool) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        // Withdrawing write leaves `read_snapshot_id` untouched so Read subscribers keep identity.
+        e.can_write = can_write
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.fail_attach_once(mut s: HeldStore, contract: str, params: str, err: str) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        if !e.attach_failed_once {
+            e.attach_failed_once = true
+            e.state = .Failed { error: err.clone() }
+            s.errors.push(err.clone())
+        }
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.retry_attach(mut s: HeldStore, contract: str, params: str, value: str) {
+    let k = held_ref_key(contract, params)
+    let opt = s.entries.remove(k)
+    if opt is .Some(e) {
+        e.state = .Ready { value: value.clone(), revision: 1u64 }
+        s.entries.insert(k, e)
+    }
+}
+
+pub fn HeldStore.flush_turn(mut s: HeldStore) {
+    // Evict oldest lingering references until count <= cap.
+    while s.lingering_count() > s.cap {
+        let oldest_key: Option<str> = .None
+        let oldest_seq: u64 = 0u64
+        for i in 0..s.order.len() {
+            let k = s.order[i]
+            if s.entries.get_view(k) is .Some(e) {
+                if e.ref_count == 0u64 && e.linger_seq is .Some(seq) {
+                    if oldest_key is .None || seq < oldest_seq {
+                        oldest_key = .Some(k.clone())
+                        oldest_seq = seq
+                    }
+                }
+            }
+        }
+        let .Some(drop_k) = oldest_key else { break }
+        let _ = s.entries.remove(drop_k)
+        s.remove_from_order(drop_k)
+    }
+}
+
+pub fn HeldStore.drain(mut s: HeldStore) {
+    let keep_order: Vec<str> = []
+    for i in 0..s.order.len() {
+        let k = s.order[i]
+        let is_linger = match s.entries.get_view(k) {
+            .Some(e) => e.ref_count == 0u64 && e.linger_seq is .Some(_)
+            .None => false
+        }
+        if is_linger {
+            let _ = s.entries.remove(k)
+        } else {
+            keep_order.push(k.clone())
+        }
+    }
+    s.order = keep_order
+}
+
+fn HeldStore.remove_from_order(mut s: HeldStore, key: str) {
+    let next: Vec<str> = []
+    for i in 0..s.order.len() {
+        if s.order[i] != key {
+            next.push(s.order[i].clone())
+        }
+    }
+    s.order = next
+}
+
+pub fn HeldStore.state_of(s: view HeldStore, contract: str, params: str) -> Option<HeldRefState> {
+    let k = held_ref_key(contract, params)
+    match s.entries.get_view(k) {
+        .Some(e) => .Some(HeldRefState.clone_hs(e.state))
+        .None => .None
+    }
+}
+
+pub fn HeldStore.read_snapshot_of(s: view HeldStore, contract: str, params: str) -> Option<u64> {
+    let k = held_ref_key(contract, params)
+    match s.entries.get_view(k) {
+        .Some(e) => .Some(e.read_snapshot_id)
+        .None => .None
+    }
+}
+
+pub fn HeldStore.can_write_of(s: view HeldStore, contract: str, params: str) -> Option<bool> {
+    let k = held_ref_key(contract, params)
+    match s.entries.get_view(k) {
+        .Some(e) => .Some(e.can_write)
+        .None => .None
+    }
+}
+
+/// Read-tracker: tracks declared members vs actually used members per component owner.
+/// Page holds (`is_page_hold == true`) never emit unused-member warnings.
+pub struct ReadTrackerEntry {
+    pub owner: str
+    pub is_page_hold: bool
+    pub declared: Vec<str>
+    pub used: Set<str>
+}
+
+pub struct ReadTracker {
+    pub entries: Vec<ReadTrackerEntry>
+}
+
+pub fn ReadTracker.new() -> ReadTracker {
+    ReadTracker { entries: [] }
+}
+
+pub fn ReadTracker.register(mut t: ReadTracker, owner: str, is_page_hold: bool, declared: [str]) -> u64 {
+    let dec: Vec<str> = []
+    for i in 0..declared.len() {
+        dec.push(declared[i].clone())
+    }
+    let idx = t.entries.len()
+    t.entries.push(ReadTrackerEntry {
+        owner: owner.clone()
+        is_page_hold
+        declared: dec
+        used: Set.new()
+    })
+    idx
+}
+
+
+pub fn ReadTracker.unused_warnings(t: view ReadTracker) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if e.is_page_hold { continue }
+        for j in 0..e.declared.len() {
+            let m = e.declared[j]
+            if !e.used.contains(m) {
+                out.push("${e.owner} read unused member $m")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Target name resolution (`useTargetNames`) enforcing access checks and rejecting
+/// IDs containing commas so composite strings cannot split into separate lookups.
+pub struct TargetPlaceRow {
+    pub workspace: str
+    pub name: str
+    pub present: bool
+    pub is_private: bool
+}
+
+pub struct TargetThingRow {
+    pub thing: str
+    pub workspace: str
+    pub name: str
+    pub allowed: bool
+}
+
+pub struct TargetNamesResult {
+    pub workspaces: Vec<str>
+    pub things: Vec<str>
+    pub asked_ids: Vec<str>
+}
+
+pub fn resolve_target_names(
+    req_workspaces: [str],
+    req_things: [str],
+    all_places: [TargetPlaceRow],
+    all_things: [TargetThingRow]
+) -> TargetNamesResult {
+    let ws_out: Vec<str> = []
+    let th_out: Vec<str> = []
+    let asked: Vec<str> = []
+    for i in 0..req_workspaces.len() {
+        let id = req_workspaces[i]
+        if id.contains(",") { continue }
+        asked.push(id.clone())
+        for j in 0..all_places.len() {
+            let p = all_places[j]
+            if p.workspace == id && !p.is_private {
+                let pr = if p.present { "true" } else { "false" }
+                ws_out.push("${p.workspace}=${p.name}:$pr")
+            }
+        }
+    }
+    ws_out.sort()
+    for i in 0..req_things.len() {
+        let id = req_things[i]
+        if id.contains(",") { continue }
+        for j in 0..all_things.len() {
+            let th = all_things[j]
+            if th.thing == id && th.allowed {
+                th_out.push("${th.thing}=${th.name}@${th.workspace}")
+            }
+        }
+    }
+    th_out.sort()
+    TargetNamesResult { workspaces: ws_out, things: th_out, asked_ids: asked }
+}
+
+/// Tracks target-name chunks per host so switching hosts starts clean.
+pub struct TargetNamesHostCache {
+    pub host_id: str
+    pub asked: Vec<str>
+}
+
+pub fn TargetNamesHostCache.new(host_id: str) -> TargetNamesHostCache {
+    TargetNamesHostCache { host_id: host_id.clone(), asked: [] }
+}
+
+pub fn TargetNamesHostCache.switch_host(mut c: TargetNamesHostCache, next_host_id: str) {
+    if c.host_id != next_host_id {
+        c.host_id = next_host_id.clone()
+        c.asked = []
+    }
+}
+
+pub fn TargetNamesHostCache.ask(mut c: TargetNamesHostCache, workspace: str) {
+    for i in 0..c.asked.len() {
+        if c.asked[i] == workspace { return }
+    }
+    c.asked.push(workspace.clone())
+}
+
+
+
+
+/// ShownTracker visibility-listener lifecycle (`apps/roam/plugins/transcript/shown.ts`).
+pub struct ShownTracker {
+    pub active_listeners: u64
+    pub next_token: u64
+    pub live_tokens: Set<u64>
+}
+
+pub fn ShownTracker.new() -> ShownTracker {
+    ShownTracker {
+        active_listeners: 0u64
+        next_token: 1u64
+        live_tokens: Set.new()
+    }
+}
+
+pub fn ShownTracker.listen(mut t: ShownTracker) -> u64 {
+    let tok = t.next_token
+    t.next_token += 1u64
+    t.live_tokens.insert(tok)
+    t.active_listeners += 1u64
+    tok
+}
+
+pub fn ShownTracker.stop(mut t: ShownTracker, tok: u64) {
+    if t.live_tokens.remove(tok) {
+        if t.active_listeners > 0u64 {
+            t.active_listeners -= 1u64
+        }
+    }
+}
+
+
+
+
+
+/// Workspace activity visibility rule: ancestor places on the path to the user's
+/// workspace do not expose activity facts.
+pub fn workspace_activity_facts(is_ancestor_path: bool, attention: str, touched_at: i64) -> Option<str> {
+    if is_ancestor_path {
+        return .None
+    }
+    .Some("$attention at $touched_at")
+}
+
+/// Independent agents picker search state per picker instance.
+pub struct AgentsPickerInstance {
+    pub workspace: str
+    pub query: str
+    pub all_names: Vec<str>
+}
+
+pub fn AgentsPickerInstance.new(workspace: str, all_names: [str]) -> AgentsPickerInstance {
+    let n: Vec<str> = []
+    for i in 0..all_names.len() { n.push(all_names[i].clone()) }
+    AgentsPickerInstance { workspace: workspace.clone(), query: "", all_names: n }
+}
+
+pub fn AgentsPickerInstance.set_query(mut p: AgentsPickerInstance, q: str) {
+    p.query = q.clone()
+}
+
+pub fn AgentsPickerInstance.matching_rows(p: view AgentsPickerInstance) -> Vec<str> {
+    let q = p.query.lower()
+    let out: Vec<str> = []
+    for i in 0..p.all_names.len() {
+        let name = p.all_names[i]
+        if q.is_empty() || name.lower().contains(q) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+
+
+
+
+
