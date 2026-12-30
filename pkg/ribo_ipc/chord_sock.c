@@ -29,6 +29,7 @@ static const uint8_t BP_IPC_FLAG_HAS_FD = 1u;
 static const size_t BP_IPC_HEADER_SIZE = 12u;
 static const uint32_t BP_IPC_MAX_FRAME_BYTES = 16u * 1024u * 1024u;
 static const size_t BP_IPC_CMSG_MAX_FDS = 4u;
+static const uint64_t BP_IPC_WRITE_TIMEOUT_MS = 2000u;
 
 typedef struct BpRxPartial {
     int32_t fd;
@@ -389,6 +390,7 @@ int32_t bp_chord_sock_send_frame(int32_t fd,
     size_t total = BP_IPC_HEADER_SIZE + (size_t)payload_len;
     size_t sent = 0u;
     bool attach_fd = (optional_fd >= 0);
+    uint64_t deadline_ms = monotonic_ms_now() + BP_IPC_WRITE_TIMEOUT_MS;
 
     union {
         uint8_t buf[CMSG_SPACE(sizeof(int))];
@@ -433,10 +435,23 @@ int32_t bp_chord_sock_send_frame(int32_t fd,
             msg.msg_controllen = cmsg->cmsg_len;
         }
 
-        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (monotonic_ms_now() >= deadline_ms) {
+            /* A stalled writer must never append a new header to a partial payload. */
+            (void)shutdown(fd, SHUT_RDWR);
+            return -ETIMEDOUT;
+        }
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
+            int err = errno;
+            if (err == EINTR) continue;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                int32_t rc = wait_fd_event(fd, POLLOUT, true, deadline_ms, false);
+                if (rc == 0) continue;
+                (void)shutdown(fd, SHUT_RDWR);
+                return rc;
+            }
+            if (sent != 0u) (void)shutdown(fd, SHUT_RDWR);
+            return -err;
         }
         if (n == 0) {
             return -EPIPE;
@@ -470,13 +485,13 @@ static BpRxPartial rx_partial_take(int32_t fd) {
     return cur;
 }
 
-static void rx_partial_save(BpRxPartial *cur) {
-    if (!cur || cur->fd < 0) return;
+static int32_t rx_partial_save(BpRxPartial *cur, int32_t result) {
+    if (!cur || cur->fd < 0) return result;
     if (cur->hdr_got == 0u && cur->pending_fd < 0 && !cur->hdr_validated && cur->payload_got == 0u) {
         free(cur->payload);
         cur->payload = NULL;
         cur->payload_cap = 0u;
-        return;
+        return result;
     }
     pthread_mutex_lock(&g_rx_mu);
     BpRxPartial *slot = rx_partial_get_locked(cur->fd);
@@ -488,11 +503,13 @@ static void rx_partial_save(BpRxPartial *cur) {
     } else {
         if (cur->pending_fd >= 0) close(cur->pending_fd);
         free(cur->payload);
+        result = -ENOMEM;
     }
     pthread_mutex_unlock(&g_rx_mu);
     memset(cur, 0, sizeof(*cur));
     cur->fd = -1;
     cur->pending_fd = -1;
+    return result;
 }
 
 static void rx_partial_discard(BpRxPartial *cur) {
@@ -599,12 +616,13 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
                                  uint32_t *out_msg_type,
                                  uint8_t *buf,
                                  uint64_t buf_cap,
+                                 uint64_t frame_limit,
                                  uint64_t *out_len,
                                  int32_t *out_fd) {
     if (out_msg_type) *out_msg_type = 0u;
     if (out_len) *out_len = 0u;
     if (out_fd) *out_fd = -1;
-    if (fd < 0 || !out_msg_type || !out_len || !out_fd) return -EINVAL;
+    if (fd < 0 || !out_msg_type || !out_len || !out_fd || (!buf && buf_cap != 0u)) return -EINVAL;
 
     bool nonblocking = (timeout_ms == 0);
     bool has_deadline = (timeout_ms > 0);
@@ -625,11 +643,8 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             deadline_ms,
             &cur.pending_fd);
         if (rc < 0) {
-            if (rc == -ETIMEDOUT) {
-                rx_partial_save(&cur);
-            } else {
-                rx_partial_discard(&cur);
-            }
+            if (rc == -ETIMEDOUT) return rx_partial_save(&cur, rc);
+            rx_partial_discard(&cur);
             return rc;
         }
 
@@ -663,22 +678,15 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
         cur.hdr_validated = true;
     }
 
-    if ((uint64_t)cur.payload_len > buf_cap) {
+    if ((uint64_t)cur.payload_len > frame_limit) {
         rx_partial_discard(&cur);
         return -EMSGSIZE;
     }
 
     if (cur.payload_len > 0u) {
-        if (!buf) {
-            rx_partial_save(&cur);
-            return -EINVAL;
-        }
         if (cur.payload_cap < (size_t)cur.payload_len) {
             uint8_t *next = (uint8_t *)realloc(cur.payload, (size_t)cur.payload_len);
-            if (!next) {
-                rx_partial_save(&cur);
-                return -ENOMEM;
-            }
+            if (!next) return rx_partial_save(&cur, -ENOMEM);
             cur.payload = next;
             cur.payload_cap = (size_t)cur.payload_len;
         }
@@ -694,12 +702,13 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             deadline_ms,
             NULL);
         if (rc < 0) {
-            if (rc == -ETIMEDOUT) {
-                rx_partial_save(&cur);
-            } else {
-                rx_partial_discard(&cur);
-            }
+            if (rc == -ETIMEDOUT) return rx_partial_save(&cur, rc);
+            rx_partial_discard(&cur);
             return rc;
+        }
+        if ((uint64_t)cur.payload_len > buf_cap) {
+            *out_len = (uint64_t)cur.payload_len;
+            return rx_partial_save(&cur, -ENOBUFS);
         }
         memcpy(buf, cur.payload, (size_t)cur.payload_len);
     }
