@@ -1,0 +1,397 @@
+/// Bounded, version-tracked task-record read cache layered over `DurableStore`
+/// (`packages/durable/src/session/cached-storage.ts`, `#23590`-`#23595`).
+///
+/// Design invariants:
+/// - Writes are applied to the cache ONLY on `published(writes)`, never on receipt of
+///   `commit_batch` so readers never observe unpublished state.
+/// - Every live task stays cached until it transitions to `Terminal`.
+/// - Ended (`Terminal`) tasks live in a bounded FIFO table (`MAX_CACHED_ENDED_TASKS = 256`).
+/// - Ended tasks currently awaited by a `Waiting` task (or resumed at the same phase key
+///   that entered the wait) are pinned in `awaited` until the waiter advances phase or ends.
+/// - Concurrent reads (`std.tasks.PoolTasks` `fork`) capture a per-task version token at
+///   start; `published` bumps versions for written records only, dropping overlapped reads
+///   without poisoning the cache while keeping unrelated concurrent reads valid.
+namespace marrow.cyto_runtime
+
+pub const MAX_CACHED_ENDED_TASKS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub struct CachedTaskSizes {
+    pub tasks: u64
+    pub live_tasks: u64
+    pub awaited: u64
+    pub waits: u64
+    pub reads_in_flight: u64
+}
+
+pub struct TaskWaitHold {
+    pub phase_key: str
+    pub on_ids: Vec<marrow.cyto_core.TaskId>
+}
+
+pub struct CachedTaskReadToken {
+    pub task_id: marrow.cyto_core.TaskId
+    pub start_version: u64
+    pub cache_hit: bool
+    pub cached_value: Option<marrow.cyto_core.TaskRecord>
+}
+
+/// Shared mutex-guarded state for `CachedTaskStorage` (safe across concurrent `fork` workers).
+pub struct CachedTaskInner {
+    pub live_tasks: Map<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord>
+    pub ended_tasks: Map<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord>
+    pub ended_order: Vec<marrow.cyto_core.TaskId>
+    pub awaited: Map<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord>
+    pub awaited_refs: Map<marrow.cyto_core.TaskId, u64>
+    pub waits: Map<marrow.cyto_core.TaskId, TaskWaitHold>
+    pub versions: Map<marrow.cyto_core.TaskId, u64>
+    pub in_flight_reads: Map<marrow.cyto_core.TaskId, u64>
+    pub reads_in_flight: u64
+    pub backend_task_reads: u64
+}
+
+pub fn CachedTaskInner.new() -> CachedTaskInner {
+    CachedTaskInner {
+        live_tasks: Map.new()
+        ended_tasks: Map.new()
+        ended_order: []
+        awaited: Map.new()
+        awaited_refs: Map.new()
+        waits: Map.new()
+        versions: Map.new()
+        in_flight_reads: Map.new()
+        reads_in_flight: 0u64
+        backend_task_reads: 0u64
+    }
+}
+
+priv fn ct_remove_order(mut order: Vec<marrow.cyto_core.TaskId>, tid: marrow.cyto_core.TaskId) -> () {
+    let keep: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..order.len() {
+        if order[i] != tid {
+            keep.push(order[i])
+        }
+    }
+    order = keep
+}
+
+priv fn ct_insert_ended(mut st: CachedTaskInner, rec: marrow.cyto_core.TaskRecord) -> () {
+    let tid = rec.id
+    if st.awaited_refs.lookup(tid) is .Some(rc) && rc > 0u64 {
+        st.awaited.insert(tid, rec.clone())
+        let _ = st.ended_tasks.remove(tid)
+        ct_remove_order(mut st.ended_order, tid)
+        return
+    }
+    if st.ended_tasks.contains(tid) {
+        ct_remove_order(mut st.ended_order, tid)
+    }
+    st.ended_tasks.insert(tid, rec.clone())
+    st.ended_order.push(tid)
+    while st.ended_order.len() > MAX_CACHED_ENDED_TASKS {
+        let evict_id = st.ended_order[0u64]
+        ct_remove_order(mut st.ended_order, evict_id)
+        let _ = st.ended_tasks.remove(evict_id)
+    }
+}
+
+priv fn ct_release_wait(mut st: CachedTaskInner, waiter_id: marrow.cyto_core.TaskId) -> () {
+    let .Some(hold) = st.waits.remove(waiter_id) else { return }
+    for i in 0..hold.on_ids.len() {
+        let target_id = hold.on_ids[i]
+        let prev = st.awaited_refs.lookup(target_id) ?? 0u64
+        if prev <= 1u64 {
+            let _ = st.awaited_refs.remove(target_id)
+            if st.awaited.remove(target_id) is .Some(rec) {
+                ct_insert_ended(mut st, rec)
+            }
+        } else {
+            st.awaited_refs.insert(target_id, prev - 1u64)
+        }
+    }
+}
+
+priv fn ct_register_wait(
+    mut st: CachedTaskInner,
+    waiter_id: marrow.cyto_core.TaskId,
+    phase_key: str,
+    on_ids: Vec<marrow.cyto_core.TaskId>
+) -> () {
+    ct_release_wait(mut st, waiter_id)
+    let dedup: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..on_ids.len() {
+        let tid = on_ids[i]
+        for j in 0..dedup.len() {
+            if dedup[j] == tid {
+                break
+            }
+        } else {
+            dedup.push(tid)
+            let prev = st.awaited_refs.lookup(tid) ?? 0u64
+            st.awaited_refs.insert(tid, prev + 1u64)
+            if st.ended_tasks.remove(tid) is .Some(rec) {
+                ct_remove_order(mut st.ended_order, tid)
+                st.awaited.insert(tid, rec)
+            }
+        }
+    }
+    st.waits.insert(waiter_id, TaskWaitHold { phase_key: phase_key.clone(), on_ids: dedup })
+}
+
+priv fn ct_lookup_cached(st: CachedTaskInner, tid: marrow.cyto_core.TaskId) -> Option<marrow.cyto_core.TaskRecord> {
+    if st.live_tasks.lookup(tid) is .Some(rec) {
+        return .Some(rec)
+    }
+    if st.awaited.lookup(tid) is .Some(rec) {
+        return .Some(rec)
+    }
+    st.ended_tasks.lookup(tid)
+}
+
+priv fn ct_apply_task_published(
+    mut st: CachedTaskInner,
+    rec: marrow.cyto_core.TaskRecord,
+    wait_spec: Option<(str, Vec<marrow.cyto_core.TaskId>)>,
+    current_phase_key: Option<str>
+) -> () {
+    let tid = rec.id
+    // Bump version ONLY while a read for this task is in flight; prune when idle.
+    if st.in_flight_reads.lookup(tid) is .Some(n) && n > 0u64 {
+        let ver = st.versions.lookup(tid) ?? 0u64
+        st.versions.insert(tid, ver + 1u64)
+    } else {
+        let _ = st.versions.remove(tid)
+    }
+
+    if rec.state.is_terminal() {
+        ct_release_wait(mut st, tid)
+        let _ = st.live_tasks.remove(tid)
+        ct_insert_ended(mut st, rec)
+    } else {
+        let _ = st.ended_tasks.remove(tid)
+        ct_remove_order(mut st.ended_order, tid)
+        let _ = st.awaited.remove(tid)
+        let _ = st.awaited_refs.remove(tid)
+        st.live_tasks.insert(tid, rec.clone())
+        if wait_spec is .Some((pk, on_ids)) {
+            ct_register_wait(mut st, tid, pk, on_ids)
+        } else if st.waits.lookup(tid) is .Some(hold) {
+            // Keep awaited holds while resumed on the same phase; release once phase advances.
+            match current_phase_key {
+                .Some(pk) if pk == hold.phase_key => {}
+                .Some(_) => ct_release_wait(mut st, tid)
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Linear wrapper owning a mutex-guarded `CachedTaskInner` handle.
+pub linear struct CachedTaskStorage {
+    priv inner: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>
+}
+
+pub fn CachedTaskStorage.new() -> CachedTaskStorage {
+    CachedTaskStorage {
+        inner: std.sync.Shared.new_mutex(CachedTaskInner.new())
+    }
+}
+
+pub fn CachedTaskStorage.handle(cache: CachedTaskStorage) -> std.sync.Shared<std.sync.Mutex<CachedTaskInner>> {
+    cache.inner.share()
+}
+
+pub fn CachedTaskStorage.close(move cache: CachedTaskStorage) -> () {
+    let CachedTaskStorage { inner } = move cache
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn CachedTaskStorage.sizes_shared(
+    state: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>
+) -> CachedTaskSizes {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        CachedTaskSizes {
+            tasks: st.ended_tasks.len()
+            live_tasks: st.live_tasks.len()
+            awaited: st.awaited.len()
+            waits: st.waits.len()
+            reads_in_flight: st.reads_in_flight
+        }
+    }
+}
+
+pub fn CachedTaskStorage.sizes(cache: CachedTaskStorage) -> CachedTaskSizes {
+    let h = cache.inner.share()
+    let sz = CachedTaskStorage.sizes_shared(h)
+    std.sync.Shared.release_mutex(move h)
+    sz
+}
+
+pub fn CachedTaskStorage.backend_task_reads(cache: CachedTaskStorage) -> u64 {
+    std.sync.Shared.with_mutex(cache.inner) { mut st =>
+        st.backend_task_reads
+    }
+}
+
+/// Opens a `CachedTaskStorage` view associated with `sess`.
+pub fn DurableSession.open_cached_task_storage(_sess: DurableSession) -> CachedTaskStorage {
+    CachedTaskStorage.new()
+}
+
+/// Publishes a batch of task writes into the cache AFTER storage commit/adoption.
+pub fn CachedTaskStorage.published_tasks_shared(
+    state: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>,
+    tasks: Vec<marrow.cyto_core.TaskRecord>
+) -> () {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        for i in 0..tasks.len() {
+            ct_apply_task_published(mut st, tasks[i].clone(), .None, .None)
+        }
+    }
+}
+
+/// Publishes a single task update with optional wait hold or active phase key.
+pub fn CachedTaskStorage.published_task_with_wait_shared(
+    state: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>,
+    rec: marrow.cyto_core.TaskRecord,
+    wait_spec: Option<(str, Vec<marrow.cyto_core.TaskId>)>,
+    current_phase_key: Option<str>
+) -> () {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        ct_apply_task_published(mut st, rec, wait_spec, current_phase_key)
+    }
+}
+
+/// Publishes all `WriteOp.PutTask` entries from a `CommitPlan` into the cache.
+pub fn CachedTaskStorage.published_plan(
+    cache: CachedTaskStorage,
+    plan: marrow.cyto_core.CommitPlan
+) -> () {
+    let tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    for i in 0..plan.ops.len() {
+        if plan.ops[i] is .PutTask { task } {
+            tasks.push(task.clone())
+        }
+    }
+    let h = cache.inner.share()
+    CachedTaskStorage.published_tasks_shared(h, tasks)
+    std.sync.Shared.release_mutex(move h)
+}
+
+/// Commits `plans` through `coord` (real `DurableStore` / SQLite WAL) and invokes `on_receipt`
+/// for each stored batch index WITHOUT publishing into the cache yet (`#23593`).
+pub fn CachedTaskStorage.commit_plans_with_receipts(
+    mut coord: CommitCoordinator,
+    plans: Vec<marrow.cyto_core.CommitPlan>,
+    now_ms: i64,
+    on_receipt: (u64, marrow.cyto_core.CommitSeq) -> ()
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let batches: Vec<Vec<marrow.cyto_core.CommitPlan>> = []
+    for i in 0..plans.len() {
+        batches.push([plans[i].clone()])
+    }
+    coord.flush_batches_with_receipts(batches, now_ms, on_receipt)
+}
+
+/// Starts a task read: returns cached value immediately on hit, or registers an in-flight
+/// read version token on miss so overlapping `published_*` calls drop stale results.
+pub fn CachedTaskStorage.begin_task_read_shared(
+    state: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>,
+    tid: marrow.cyto_core.TaskId
+) -> CachedTaskReadToken {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if ct_lookup_cached(st, tid) is .Some(rec) {
+            return CachedTaskReadToken {
+                task_id: tid
+                start_version: 0u64
+                cache_hit: true
+                cached_value: .Some(rec)
+            }
+        }
+        let ver = st.versions.lookup(tid) ?? 0u64
+        st.versions.insert(tid, ver)
+        let cur_in = st.in_flight_reads.lookup(tid) ?? 0u64
+        st.in_flight_reads.insert(tid, cur_in + 1u64)
+        st.reads_in_flight += 1u64
+        st.backend_task_reads += 1u64
+        CachedTaskReadToken {
+            task_id: tid
+            start_version: ver
+            cache_hit: false
+            cached_value: .None
+        }
+    }
+}
+
+/// Completes an in-flight backend task read. Populates the cache ONLY if no `published_*`
+/// call changed this task's version while the read was in flight, and prunes version entries
+/// once no reads remain in flight for that task.
+pub fn CachedTaskStorage.finish_task_read_shared(
+    state: std.sync.Shared<std.sync.Mutex<CachedTaskInner>>,
+    token: CachedTaskReadToken,
+    fetched: Option<marrow.cyto_core.TaskRecord>
+) -> Option<marrow.cyto_core.TaskRecord> {
+    if token.cache_hit {
+        return token.cached_value.clone()
+    }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let tid = token.task_id
+        let cur_ver = st.versions.lookup(tid) ?? 0u64
+        let overlapped = cur_ver != token.start_version
+        let cur_in = st.in_flight_reads.lookup(tid) ?? 0u64
+        if cur_in <= 1u64 {
+            let _ = st.in_flight_reads.remove(tid)
+            let _ = st.versions.remove(tid)
+        } else {
+            st.in_flight_reads.insert(tid, cur_in - 1u64)
+        }
+        if st.reads_in_flight > 0u64 {
+            st.reads_in_flight -= 1u64
+        }
+        if !overlapped {
+            if fetched is .Some(rec) {
+                if rec.state.is_terminal() {
+                    ct_insert_ended(mut st, rec.clone())
+                } else {
+                    st.live_tasks.insert(tid, rec.clone())
+                }
+            }
+        }
+        fetched.clone()
+    }
+}
+
+/// Reads a task through `CachedTaskStorage`, hitting the real `DurableStore` snapshot on miss.
+pub fn CachedTaskStorage.read_task(
+    cache: CachedTaskStorage,
+    tid: marrow.cyto_core.TaskId
+) -> Option<marrow.cyto_core.TaskRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let h = cache.inner.share()
+    defer std.sync.Shared.release_mutex(move h)
+    let tok = CachedTaskStorage.begin_task_read_shared(h, tid)
+    if tok.cache_hit {
+        return tok.cached_value
+    }
+    match try session_snapshot() {
+        .Ok(snap) => {
+            let fetched = snap.tasks.lookup(tid)
+            CachedTaskStorage.finish_task_read_shared(h, tok, fetched)
+        }
+        .Err(e) => {
+            let _ = CachedTaskStorage.finish_task_read_shared(h, tok, .None)
+            fail e
+        }
+    }
+}
+
+/// Returns how many version entries are currently retained (should be `0` when idle).
+pub fn CachedTaskStorage.version_entry_count(cache: CachedTaskStorage) -> u64 {
+    std.sync.Shared.with_mutex(cache.inner) { mut st =>
+        st.versions.len()
+    }
+}
