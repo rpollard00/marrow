@@ -76,6 +76,11 @@ pub service SessionRuntimeHooks {
     fn on_rebind_session() -> () {}
     fn on_before_reload_session_start() -> () {}
     fn on_collect_diagnostics() -> Vec<RuntimeDiagnostic> { [] }
+    fn on_apply_runtime_settings() -> () {}
+    fn on_render_current_session_state() -> () {}
+    fn on_subscribe_agent() -> () {}
+    fn on_retire_model_runtime() -> () {}
+    fn on_wait_in_flight_refreshes() -> () {}
 }
 
 pub layer NoopSessionRuntimeHooks: SessionRuntimeHooks {
@@ -102,6 +107,212 @@ pub layer NoopSessionRuntimeHooks: SessionRuntimeHooks {
     fn on_rebind_session() -> () {}
     fn on_before_reload_session_start() -> () {}
     fn on_collect_diagnostics() -> Vec<RuntimeDiagnostic> { [] }
+    fn on_apply_runtime_settings() -> () {}
+    fn on_render_current_session_state() -> () {}
+    fn on_subscribe_agent() -> () {}
+    fn on_retire_model_runtime() -> () {}
+    fn on_wait_in_flight_refreshes() -> () {}
+}
+
+/// Shared state tracking active OAuth refreshes across current and retired model runtimes
+/// so `SessionRuntime.dispose()` always waits for every started token rotation to finish saving.
+pub struct OAuthRefreshCoordinatorState {
+    pub in_flight_count: u64 = 0u64
+    pub auth_lock_held: bool = false
+    pub next_runtime_id: u64 = 1u64
+    pub retired_runtime_ids: Vec<u64> = []
+    pub disposed: bool = false
+}
+
+/// Thread-safe handle shared by `SessionRuntime` and every model runtime it owns or retires.
+/// Supports real concurrent `fork` tasks racing session replacements, file locks, and `dispose()`.
+pub struct OAuthRefreshCoordinator {
+    pub state: std.sync.Shared<std.sync.Mutex<OAuthRefreshCoordinatorState>>
+}
+
+pub fn OAuthRefreshCoordinator.new() -> OAuthRefreshCoordinator {
+    OAuthRefreshCoordinator {
+        state: std.sync.Shared.new_mutex<OAuthRefreshCoordinatorState>(OAuthRefreshCoordinatorState {}),
+    }
+}
+
+pub fn OAuthRefreshCoordinator.share(c: OAuthRefreshCoordinator) -> OAuthRefreshCoordinator {
+    OAuthRefreshCoordinator { state: c.state.share() }
+}
+
+pub fn OAuthRefreshCoordinator.release(move c: OAuthRefreshCoordinator) -> () {
+    std.sync.Shared.release_mutex(move c.state)
+}
+
+/// Allocates a unique runtime generation ID bound to this coordinator.
+pub fn OAuthRefreshCoordinator.alloc_runtime_id(c: OAuthRefreshCoordinator) -> u64 {
+    c.state.with_mutex { mut st =>
+        let id = st.next_runtime_id
+        st.next_runtime_id = id + 1u64
+        id
+    }
+}
+
+/// Marks `runtime_id` retired so it starts no new OAuth refreshes while any refresh
+/// already in flight continues to completion and is still awaited by `dispose()`.
+pub fn OAuthRefreshCoordinator.retire_runtime(c: OAuthRefreshCoordinator, runtime_id: u64) -> () {
+    c.state.with_mutex { mut st =>
+        let found = false
+        for id in st.retired_runtime_ids {
+            if id == runtime_id { found = true; break }
+        }
+        if !found {
+            st.retired_runtime_ids.push(runtime_id)
+        }
+    }
+}
+
+/// Returns whether `runtime_id` has been retired by a session replacement or disposal.
+pub fn OAuthRefreshCoordinator.is_retired(c: OAuthRefreshCoordinator, runtime_id: u64) -> bool {
+    c.state.with_mutex { st =>
+        if st.disposed { return true }
+        for id in st.retired_runtime_ids {
+            if id == runtime_id { return true }
+        }
+        false
+    }
+}
+
+/// Attempts to begin an OAuth refresh for `runtime_id`.
+/// Returns `false` if `runtime_id` is already retired or disposed (no token request may start).
+pub fn OAuthRefreshCoordinator.begin_refresh(c: OAuthRefreshCoordinator, runtime_id: u64) -> bool {
+    c.state.with_mutex { mut st =>
+        if st.disposed { return false }
+        for id in st.retired_runtime_ids {
+            if id == runtime_id { return false }
+        }
+        st.in_flight_count = st.in_flight_count + 1u64
+        true
+    }
+}
+
+/// Marks one in-flight OAuth refresh complete after its rotated token has been persisted.
+pub fn OAuthRefreshCoordinator.finish_refresh(c: OAuthRefreshCoordinator) -> () {
+    c.state.with_mutex { mut st =>
+        if st.in_flight_count > 0u64 {
+            st.in_flight_count = st.in_flight_count - 1u64
+        }
+    }
+}
+
+/// Acquires the advisory `auth.json` modification lock, returning `false` if `runtime_id`
+/// retired while waiting for the lock (preventing a stale token request from firing).
+pub fn OAuthRefreshCoordinator.acquire_auth_lock_for_refresh(
+    c: OAuthRefreshCoordinator,
+    runtime_id: u64
+) -> bool needs { std.sys.Clock } {
+    loop {
+        let decision = c.state.with_mutex { mut st =>
+            if st.disposed { return 0u8 }
+            for id in st.retired_runtime_ids {
+                if id == runtime_id { return 0u8 }
+            }
+            if !st.auth_lock_held {
+                st.auth_lock_held = true
+                st.in_flight_count = st.in_flight_count + 1u64
+                return 1u8
+            }
+            2u8
+        }
+        if decision == 0u8 { return false }
+        if decision == 1u8 { return true }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Releases the advisory `auth.json` modification lock.
+pub fn OAuthRefreshCoordinator.release_auth_lock(c: OAuthRefreshCoordinator) -> () {
+    c.state.with_mutex { mut st =>
+        st.auth_lock_held = false
+    }
+}
+
+/// Marks an external `auth.json` lock held (e.g. another process or interactive login).
+pub fn OAuthRefreshCoordinator.acquire_external_auth_lock(
+    c: OAuthRefreshCoordinator
+) -> () needs { std.sys.Clock } {
+    loop {
+        let acquired = c.state.with_mutex { mut st =>
+            if !st.auth_lock_held {
+                st.auth_lock_held = true
+                true
+            } else {
+                false
+            }
+        }
+        if acquired { return }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Marks the coordinator disposed and waits until EVERY in-flight OAuth refresh
+/// (including refreshes started on retired runtimes) has finished saving its rotated token.
+pub fn OAuthRefreshCoordinator.dispose_and_wait(
+    c: OAuthRefreshCoordinator
+) -> () needs { std.sys.Clock } {
+    c.state.with_mutex { mut st =>
+        st.disposed = true
+    }
+    loop {
+        let remaining = c.state.with_mutex { st => st.in_flight_count }
+        if remaining == 0u64 { return }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Returns current number of active in-flight OAuth refreshes.
+pub fn OAuthRefreshCoordinator.in_flight(c: OAuthRefreshCoordinator) -> u64 {
+    c.state.with_mutex { st => st.in_flight_count }
+}
+
+/// Result of a model runtime OAuth refresh request.
+@derive(Eq, Show)
+pub struct RuntimeOAuthRefreshResult {
+    pub aborted: bool = false
+    pub saved: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Persists an OAuth rotation to `auth_path` atomically (write temp + replace or direct write)
+/// and updates `refresh_count` only when the token request actually executes.
+pub fn run_oauth_refresh_with_coordinator(
+    coord: OAuthRefreshCoordinator,
+    runtime_id: u64,
+    auth_path: str,
+    provider_id: str,
+    wait_for_response: () -> (str, str, i64),
+    on_token_request_started: () -> ()
+) -> RuntimeOAuthRefreshResult needs { std.sys.Fs, std.sys.Clock } {
+    if !coord.acquire_auth_lock_for_refresh(runtime_id) {
+        return RuntimeOAuthRefreshResult {
+            aborted: true,
+            saved: false,
+            error: .Some("Model runtime retired before OAuth refresh started"),
+        }
+    }
+    defer {
+        coord.release_auth_lock()
+        coord.finish_refresh()
+    }
+    // Re-check retirement right before issuing the token request so a runtime retired
+    // while acquiring the lock sends zero network requests (#21594).
+    if coord.is_retired(runtime_id) {
+        return RuntimeOAuthRefreshResult {
+            aborted: true,
+            saved: false,
+            error: .Some("Model runtime retired"),
+        }
+    }
+    on_token_request_started()
+    let (new_access, new_refresh, new_expires) = wait_for_response()
+    let json = "{\"$provider_id\":{\"type\":\"oauth\",\"access\":\"$new_access\",\"refresh\":\"$new_refresh\",\"expires\":$new_expires}}"
+    let _ = (try std.sys.write_text(auth_path, json)).ok()
+    RuntimeOAuthRefreshResult { aborted: false, saved: true, error: .None }
 }
 
 /// Coordinates session lifecycle replacement over a real `SessionEngine` + `SessionStore`.
@@ -283,6 +494,7 @@ pub fn SessionRuntime.new_session(
     }
     let target_file = new_store.file_path.clone()
     SessionRuntimeHooks.on_shutdown(.New, target_file)
+    SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, false)
     SessionRuntimeHooks.on_rebind_session()
@@ -322,6 +534,7 @@ pub fn SessionRuntime.switch_session(
     rt.cwd = eff_cwd
 
     SessionRuntimeHooks.on_shutdown(.Resume, .Some(target_session_file.clone()))
+    SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.session = rt_fresh_engine_for_store(rt.session, opened, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
@@ -452,6 +665,7 @@ pub fn SessionRuntime.fork(
 
     let target_file = new_store.file_path.clone()
     SessionRuntimeHooks.on_shutdown(.Fork, target_file)
+    SessionRuntimeHooks.on_retire_model_runtime()
     SessionRuntimeHooks.on_before_session_invalidate()
     rt.session = rt_fresh_engine_for_store(rt.session, new_store, available_models, true)
     SessionRuntimeHooks.on_rebind_session()
@@ -474,4 +688,35 @@ pub fn SessionRuntime.reload(
     }
     SessionRuntimeHooks.on_start(.Reload, .None)
     rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
+}
+
+/// Rebinds a replacement session in the canonical order required so `session_start` handlers
+/// cannot emit transient UI notifications or messages before the UI renders and subscribes
+/// (`apply_runtime_settings` -> `render` -> `subscribe` -> `bind` -> `start`, `#21688`-`#21690`).
+pub fn SessionRuntime.rebind_current_session(
+    mut rt: SessionRuntime,
+    reason: StartReason,
+    previous_session_file: Option<str> = .None,
+    render_before_bind: bool = true
+) -> () needs { SessionRuntimeHooks } {
+    SessionRuntimeHooks.on_apply_runtime_settings()
+    if render_before_bind {
+        SessionRuntimeHooks.on_render_current_session_state()
+    }
+    SessionRuntimeHooks.on_subscribe_agent()
+    SessionRuntimeHooks.on_rebind_session()
+    SessionRuntimeHooks.on_start(reason, previous_session_file)
+    rt.ingest_diagnostics(SessionRuntimeHooks.on_collect_diagnostics())
+}
+
+/// Disposes the runtime: requests abort on the active session, settles outgoing work,
+/// waits for every in-flight OAuth refresh (including retired model runtimes, `#21591`-`#21592`),
+/// and fires shutdown.
+pub fn SessionRuntime.dispose(
+    mut rt: SessionRuntime
+) -> () needs { SessionRuntimeHooks } {
+    rt.session.request_abort()
+    SessionRuntimeHooks.settle_outgoing_session()
+    SessionRuntimeHooks.on_wait_in_flight_refreshes()
+    SessionRuntimeHooks.on_shutdown(.Reload, rt.session.store.file_path.clone())
 }

@@ -1,0 +1,452 @@
+/// Nested tool call execution, per-tool serialization for sequential tools,
+/// parent/child id hierarchy (`call/1`, `call/1/1`), usage accumulation across depths,
+/// and bounded call recording (`NestedCallRecorder` / `NestedToolCallRunner`).
+/// Mirrors upstream `packages/coding-agent/src/core/nested-tool-calls.ts`.
+namespace marrow.mito_core
+
+pub const NESTED_CALL_MAX_CALLS: u64 = 256u64
+pub const NESTED_CALL_MAX_ARG_BYTES_PER_CALL: u64 = 8_192u64
+pub const NESTED_CALL_MAX_TOTAL_ARG_BYTES: u64 = 32_768u64
+pub const NESTED_CALL_MAX_ERROR_CHARS: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct NestedCallLimits {
+    pub max_calls: u64 = NESTED_CALL_MAX_CALLS
+    pub max_argument_bytes_per_call: u64 = NESTED_CALL_MAX_ARG_BYTES_PER_CALL
+    pub max_total_argument_bytes: u64 = NESTED_CALL_MAX_TOTAL_ARG_BYTES
+    pub max_error_chars: u64 = NESTED_CALL_MAX_ERROR_CHARS
+}
+
+@derive(Eq, Show, Copy)
+pub enum NestedCallStatus {
+    Ok
+    Error
+    Unfinished
+}
+
+@derive(Eq, Show)
+pub struct NestedToolCallInput {
+    pub id: str
+    pub name: str
+    pub arguments_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct NestedCallEntry {
+    pub id: str
+    pub name: str
+    pub arguments_json: Option<str> = .None
+    pub arguments_bytes: Option<u64> = .None
+    pub status: NestedCallStatus = .Unfinished
+    pub duration_ms: Option<u64> = .None
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct NestedCallSnapshot {
+    pub calls: Vec<NestedCallEntry> = []
+    pub complete: bool = true
+}
+
+@derive(Eq, Show)
+pub struct NestedCallSummary {
+    pub calls: Option<NestedCallSnapshot> = .None
+    pub usage: Option<marrow.mito_ai.Usage> = .None
+}
+
+@derive(Eq, Show)
+pub struct NestedToolExecutionResult {
+    pub tool_call: NestedToolCallInput
+    pub result: ToolDispatchResult
+    pub is_error: bool = false
+    pub usage: Option<marrow.mito_ai.Usage> = .None
+}
+
+@derive(Eq, Show)
+pub enum NestedToolExecutionEvent {
+    Start {
+        tool_call_id: str
+        parent_tool_call_id: str
+        tool_name: str
+        args_json: str
+    }
+    Update {
+        tool_call_id: str
+        parent_tool_call_id: str
+        tool_name: str
+        partial: ToolDispatchResult
+    }
+    End {
+        tool_call_id: str
+        parent_tool_call_id: str
+        tool_name: str
+        result: ToolDispatchResult
+        is_error: bool
+    }
+}
+
+priv fn nested_truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    for ch in s.chars() {
+        if count >= max_chars {
+            break
+        }
+        let _ = ch
+        count = count + 1u64
+        let next = std.text.decode_char(s, byte_end)
+        byte_end = byte_end + next.len
+    }
+    if count < max_chars || byte_end >= s.len() {
+        return s.clone()
+    }
+    s[0u64..byte_end].clone()
+}
+
+priv fn nested_error_text(res: ToolDispatchResult) -> str {
+    for b in res.content {
+        if b is .Text { text, .. } && !text.is_empty() {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+priv struct RecorderEntryMeta {
+    pub entry: NestedCallEntry
+    pub started_ms: i64
+}
+
+/// Bounded recorder for nested tool calls invoked beneath a model-issued parent call.
+/// Omits oversized arguments, caps total retained argument bytes, caps error length,
+/// drops calls beyond `limits.max_calls`, and marks unfinished entries incomplete.
+pub struct NestedCallRecorder {
+    pub limits: NestedCallLimits = NestedCallLimits {}
+    pub entries: Vec<RecorderEntryMeta> = []
+    pub total_argument_bytes: u64 = 0u64
+    pub dropped: bool = false
+}
+
+pub fn NestedCallRecorder.new(limits: NestedCallLimits = NestedCallLimits {}) -> NestedCallRecorder {
+    NestedCallRecorder { limits: limits.clone() }
+}
+
+/// Starts recording `call` and returns its handle index (or `.None` when dropped past `max_calls`).
+pub fn NestedCallRecorder.start(
+    mut rec: NestedCallRecorder,
+    call: NestedToolCallInput,
+    now_ms: i64 = 0
+) -> Option<u64> {
+    if rec.entries.len() >= rec.limits.max_calls {
+        rec.dropped = true
+        return .None
+    }
+    let arg_bytes = call.arguments_json.len()
+    let keep_args = arg_bytes <= rec.limits.max_argument_bytes_per_call
+        && rec.total_argument_bytes + arg_bytes <= rec.limits.max_total_argument_bytes
+    let stored_args: Option<str> = if keep_args {
+        rec.total_argument_bytes = rec.total_argument_bytes + arg_bytes
+        .Some(call.arguments_json.clone())
+    } else {
+        rec.dropped = true
+        .None
+    }
+    let stored_bytes: Option<u64> = if keep_args { .None } else { .Some(arg_bytes) }
+    let idx = rec.entries.len()
+    rec.entries.push(RecorderEntryMeta {
+        entry: NestedCallEntry {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: stored_args,
+            arguments_bytes: stored_bytes,
+            status: .Unfinished,
+            duration_ms: .None,
+            error: .None,
+        },
+        started_ms: now_ms,
+    })
+    .Some(idx)
+}
+
+/// Finalizes a started call handle with status, elapsed duration, and truncated error message.
+pub fn NestedCallRecorder.finish(
+    mut rec: NestedCallRecorder,
+    handle: Option<u64>,
+    is_error: bool,
+    error_message: str,
+    now_ms: i64 = 0
+) -> () {
+    let .Some(idx) = handle else { return }
+    if idx >= rec.entries.len() { return }
+    let elapsed = if now_ms >= rec.entries[idx].started_ms {
+        (now_ms - rec.entries[idx].started_ms).to_u64()
+    } else {
+        0u64
+    }
+    rec.entries[idx].entry.status = if is_error { .Error } else { .Ok }
+    rec.entries[idx].entry.duration_ms = .Some(elapsed)
+    if is_error && !error_message.is_empty() {
+        rec.entries[idx].entry.error = .Some(nested_truncate_chars(error_message, rec.limits.max_error_chars))
+    }
+}
+
+/// Builds a snapshot of recorded calls, or `.None` when no calls were started and none were dropped.
+pub fn NestedCallRecorder.snapshot(rec: NestedCallRecorder) -> Option<NestedCallSnapshot> {
+    if rec.entries.is_empty() && !rec.dropped {
+        return .None
+    }
+    let calls: Vec<NestedCallEntry> = []
+    let complete = !rec.dropped
+    for meta in rec.entries {
+        if meta.entry.status == .Unfinished {
+            complete = false
+        }
+        calls.push(meta.entry.clone())
+    }
+    .Some(NestedCallSnapshot { calls, complete })
+}
+
+priv struct RootNestedState {
+    pub root_id: str
+    pub recorder: NestedCallRecorder
+    pub usage: Option<marrow.mito_ai.Usage> = .None
+}
+
+priv struct NestedChildSeq {
+    pub parent_id: str
+    pub next_idx: u64 = 1u64
+}
+
+pub struct NestedRunnerState {
+    pub roots: Vec<RootNestedState> = []
+    pub child_seqs: Vec<NestedChildSeq> = []
+    pub sequential_locks: Vec<(str, bool)> = []
+    pub events: Vec<NestedToolExecutionEvent> = []
+    pub limits: NestedCallLimits = NestedCallLimits {}
+}
+
+/// Resolves the top-level model-issued call id for a nested call id like `"call/1/2"` -> `"call"`.
+pub fn nested_root_call_id(parent_id: str) -> str {
+    if (try parent_id.find("/")) is .Ok(idx) {
+        return parent_id[0u64..idx].clone()
+    }
+    parent_id.clone()
+}
+
+priv fn nr_find_root_idx(st: NestedRunnerState, root_id: str) -> Option<u64> {
+    for i in 0..st.roots.len() {
+        if st.roots[i].root_id == root_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn nr_ensure_root(mut st: NestedRunnerState, root_id: str) -> u64 {
+    if nr_find_root_idx(st, root_id) is .Some(idx) {
+        return idx
+    }
+    let idx = st.roots.len()
+    st.roots.push(RootNestedState {
+        root_id: root_id.clone(),
+        recorder: NestedCallRecorder.new(st.limits.clone()),
+        usage: .None,
+    })
+    idx
+}
+
+priv fn nr_next_child_id(mut st: NestedRunnerState, parent_id: str) -> str {
+    for i in 0..st.child_seqs.len() {
+        if st.child_seqs[i].parent_id == parent_id {
+            let n = st.child_seqs[i].next_idx
+            st.child_seqs[i].next_idx = n + 1u64
+            return "$parent_id/$n"
+        }
+    }
+    st.child_seqs.push(NestedChildSeq { parent_id: parent_id.clone(), next_idx: 2u64 })
+    "$parent_id/1"
+}
+
+priv fn nr_try_acquire_tool(mut st: NestedRunnerState, tool_name: str) -> bool {
+    for i in 0..st.sequential_locks.len() {
+        if st.sequential_locks[i].0 == tool_name {
+            if st.sequential_locks[i].1 {
+                return false
+            }
+            st.sequential_locks[i].1 = true
+            return true
+        }
+    }
+    st.sequential_locks.push((tool_name.clone(), true))
+    true
+}
+
+priv fn nr_release_tool(mut st: NestedRunnerState, tool_name: str) -> () {
+    for i in 0..st.sequential_locks.len() {
+        if st.sequential_locks[i].0 == tool_name {
+            st.sequential_locks[i].1 = false
+            return
+        }
+    }
+}
+
+priv fn nr_add_usage(mut st: NestedRunnerState, root_id: str, u: marrow.mito_ai.Usage) -> () {
+    let idx = nr_ensure_root(mut st, root_id)
+    match st.roots[idx].usage {
+        .Some(prev) => {
+            let merged = prev
+            add_usage(mut merged, u)
+            st.roots[idx].usage = .Some(merged)
+        }
+        .None => {
+            let merged = marrow.mito_ai.Usage {}
+            add_usage(mut merged, u)
+            st.roots[idx].usage = .Some(merged)
+        }
+    }
+}
+
+/// Shareable runner coordinating nested tool executions across concurrent `fork` tasks,
+/// assigning hierarchical IDs (`call/1`, `call/1/1`), emitting parent-tagged lifecycle events,
+/// recording calls + summed usage on the root model-issued call, and serializing sequential tools.
+pub struct NestedToolCallRunner {
+    pub state: std.sync.Shared<std.sync.Mutex<NestedRunnerState>>
+}
+
+pub fn NestedToolCallRunner.new(limits: NestedCallLimits = NestedCallLimits {}) -> NestedToolCallRunner {
+    NestedToolCallRunner {
+        state: std.sync.Shared.new_mutex<NestedRunnerState>(NestedRunnerState { limits: limits.clone() }),
+    }
+}
+
+pub fn NestedToolCallRunner.share(r: NestedToolCallRunner) -> NestedToolCallRunner {
+    NestedToolCallRunner { state: r.state.share() }
+}
+
+pub fn NestedToolCallRunner.release(move r: NestedToolCallRunner) -> () {
+    std.sync.Shared.release_mutex(move r.state)
+}
+
+/// Emits a partial update event for an active nested tool call.
+pub fn NestedToolCallRunner.emit_update(
+    r: NestedToolCallRunner,
+    parent_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    partial: ToolDispatchResult
+) -> () {
+    r.state.with_mutex { mut st =>
+        st.events.push(.Update {
+            tool_call_id: tool_call_id.clone(),
+            parent_tool_call_id: parent_id.clone(),
+            tool_name: tool_name.clone(),
+            partial: partial.clone(),
+        })
+    }
+}
+
+/// Executes a nested tool call beneath `parent_id` using `run_fn`.
+/// - Assigns child id `<parent_id>/<seq>`.
+/// - Records the call and accumulates `usage` on the root model-issued call id.
+/// - Emits `Start` / `End` events tagged with `parent_tool_call_id` (tools emit updates via `emit_update`).
+/// - Serializes concurrent callers when `is_sequential` is true (using a real shared mutex lock).
+pub fn NestedToolCallRunner.execute(
+    r: NestedToolCallRunner,
+    parent_id: str,
+    tool_name: str,
+    args_json: str,
+    is_sequential: bool,
+    run_fn: NestedToolCallInput -> (ToolDispatchResult, Option<marrow.mito_ai.Usage>)
+) -> NestedToolExecutionResult needs { std.sys.Clock } {
+    if is_sequential {
+        loop {
+            let acquired = r.state.with_mutex { mut st => nr_try_acquire_tool(mut st, tool_name) }
+            if acquired { break }
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+    let root_id = nested_root_call_id(parent_id)
+    let now_start = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let (tool_call, rec_handle) = r.state.with_mutex { mut st =>
+        let child_id = nr_next_child_id(mut st, parent_id)
+        let tc = NestedToolCallInput {
+            id: child_id.clone(),
+            name: tool_name.clone(),
+            arguments_json: args_json.clone(),
+        }
+        let r_idx = nr_ensure_root(mut st, root_id)
+        let handle = st.roots[r_idx].recorder.start(tc.clone(), now_start)
+        st.events.push(.Start {
+            tool_call_id: child_id,
+            parent_tool_call_id: parent_id.clone(),
+            tool_name: tool_name.clone(),
+            args_json: args_json.clone(),
+        })
+        (tc, handle)
+    }
+
+    let (result, usage_opt) = run_fn(tool_call.clone())
+    let now_end = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let is_err = result.is_error
+    let err_txt = if is_err { nested_error_text(result) } else { "" }
+
+    r.state.with_mutex { mut st =>
+        if usage_opt is .Some(u) {
+            nr_add_usage(mut st, root_id, u)
+        }
+        if nr_find_root_idx(st, root_id) is .Some(r_idx) {
+            st.roots[r_idx].recorder.finish(rec_handle, is_err, err_txt, now_end)
+        }
+        st.events.push(.End {
+            tool_call_id: tool_call.id.clone(),
+            parent_tool_call_id: parent_id.clone(),
+            tool_name: tool_name.clone(),
+            result: result.clone(),
+            is_error: is_err,
+        })
+        if is_sequential {
+            nr_release_tool(mut st, tool_name)
+        }
+    }
+
+    NestedToolExecutionResult {
+        tool_call,
+        result,
+        is_error: is_err,
+        usage: usage_opt,
+    }
+}
+
+/// Drains and removes the recorded nested-call summary + accumulated usage for `root_call_id`.
+/// Calling a second time returns `.None`.
+pub fn NestedToolCallRunner.take_record(
+    r: NestedToolCallRunner,
+    root_call_id: str
+) -> Option<NestedCallSummary> {
+    r.state.with_mutex { mut st =>
+        let .Some(idx) = nr_find_root_idx(st, root_call_id) else {
+            return .None
+        }
+        let removed = try st.roots.remove(idx)
+        let .Ok(root) = removed else { return .None }
+        let snap = root.recorder.snapshot()
+        let out = NestedCallSummary {
+            calls: snap,
+            usage: root.usage,
+        }
+        let i = 0u64
+        while i < st.child_seqs.len() {
+            if nested_root_call_id(st.child_seqs[i].parent_id) == root_call_id {
+                let _ = (try st.child_seqs.remove(i)).ok()
+            } else {
+                i = i + 1u64
+            }
+        }
+        .Some(out)
+    }
+}
+
+/// Returns a snapshot of all emitted nested tool execution events.
+pub fn NestedToolCallRunner.events(r: NestedToolCallRunner) -> Vec<NestedToolExecutionEvent> {
+    r.state.with_mutex { st => st.events.clone() }
+}

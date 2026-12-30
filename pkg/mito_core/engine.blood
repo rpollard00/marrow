@@ -654,6 +654,71 @@ pub shareable service EngineHooks default NoopEngineHooks {
     fn settle_tool_update(token: ToolUpdateToken) -> () {
         let _ = token
     }
+    fn on_route_virtual_model(
+        provider: str,
+        model_id: str,
+        req: marrow.mito_ai.ModelRouteRequest,
+        state_json: Option<str>
+    ) -> Option<std.Result<VirtualRouteDecision, str>> {
+        let _ = provider
+        let _ = model_id
+        let _ = req
+        let _ = state_json
+        .None
+    }
+    fn on_compaction_auth() -> std.Result<Option<str>, str> {
+        .Ok(.None)
+    }
+    fn on_compaction_cancelled() -> bool {
+        false
+    }
+    fn on_compaction_started() -> () {}
+    fn on_apply_provider_overrides() -> Vec<ProviderOverride> {
+        []
+    }
+    fn on_register_dynamic_tools() -> Vec<RegisteredToolEntry> {
+        []
+    }
+    fn on_session_before_compact_cancel() -> bool {
+        false
+    }
+}
+
+/// Dynamic provider override applied via extension registration (`registerProvider`).
+@derive(Eq, Show)
+pub struct ProviderOverride {
+    pub provider: str
+    pub base_url: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+    pub native_models: Vec<marrow.mito_ai.Model> = []
+}
+
+/// Tool origin classification matching upstream `SourceInfo`.
+@derive(Eq, Show, Copy)
+pub enum ToolSourceKind {
+    Builtin
+    Sdk
+    Inline
+}
+
+/// Origin metadata attached to every registered tool entry.
+@derive(Eq, Show)
+pub struct ToolSourceInfo {
+    pub path: str
+    pub source: ToolSourceKind
+    pub scope: str = "temporary"
+    pub origin: str = "top-level"
+}
+
+/// Registered tool metadata including prompt snippet, guidelines, source info, and bash env opt-out.
+@derive(Eq, Show)
+pub struct RegisteredToolEntry {
+    pub def: marrow.mito_ai.ToolDef
+    pub label: str = ""
+    pub prompt_snippet: Option<str> = .None
+    pub prompt_guidelines: Vec<str> = []
+    pub source_info: ToolSourceInfo
+    pub expose_session_env: bool = true
 }
 
 /// Partial progress event emitted while a tool execution is still active.
@@ -1186,6 +1251,18 @@ pub struct SessionEngine {
     pub scoped_models: Vec<marrow.mito_ai.Model> = []
     pub routing_seq: u64 = 0u64
     pub cache_warmer: CacheWarmer = CacheWarmer.new()
+    pub virtual_models: Vec<marrow.mito_ai.Model> = []
+    pub routed_model: Option<ActiveRoutedModel> = .None
+    pub last_routed_response: Option<marrow.mito_ai.RoutedModelSnapshot> = .None
+    pub pending_model_change: Option<(str, str)> = .None
+    pub provider_overrides: Vec<ProviderOverride> = []
+    pub registered_tools: Vec<RegisteredToolEntry> = []
+    pub compaction_aborted: bool = false
+    pub expose_session_env: bool = true
+    pub last_prompt_was_user: bool = false
+    pub last_compaction_aborted: bool = false
+    pub last_compaction_reasons: Vec<str> = []
+    pub projection_count: u64 = 0u64
 }
 
 pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
@@ -1227,9 +1304,210 @@ priv fn merge_stream_headers(
     out
 }
 
+/// Converts `SessionEngine`'s identity configuration to `marrow.mito_ai.ClientIdentity`
+/// using CLI agent attribution defaults (`pi-coding-agent`, `detailed`, `pi_attribution()`).
+pub fn SessionEngine.effective_ai_identity(eng: SessionEngine) -> marrow.mito_ai.ClientIdentity {
+    let eff = merge_client_identity(eng.config.identity)
+    let attr = match eff.attribution {
+        .Some(a) => marrow.mito_ai.ClientAttribution {
+            name: a.name.clone(),
+            url: a.url.clone(),
+            categories: .Some(["cli-agent"]),
+        }
+        .None => marrow.mito_ai.pi_attribution()
+    }
+    let ua_mode: marrow.mito_ai.UserAgentMode = match eff.user_agent {
+        .Some(u) if u == "short" => .Short
+        .Some(u) if u == "detailed" || u.trim().is_empty() => .Detailed
+        .Some(u) => .Custom { value: u.clone() }
+        .None => .Detailed
+    }
+    marrow.mito_ai.ClientIdentity {
+        user_agent: .Some(ua_mode),
+        attribution: .Some(.Some(attr)),
+        version: .Some(marrow.mito_ai.PI_AI_VERSION),
+        client: .Some("pi-coding-agent"),
+    }
+}
+
+/// Applies dynamic `provider_overrides` to `model` (updating `base_url` and merging headers).
+pub fn SessionEngine.apply_provider_overrides_to_model(
+    eng: SessionEngine,
+    model: marrow.mito_ai.Model
+) -> marrow.mito_ai.Model {
+    let out = model.clone()
+    for ov in eng.provider_overrides {
+        if ov.provider == out.provider {
+            if ov.base_url is .Some(bu) && !bu.trim().is_empty() {
+                out.base_url = bu.clone()
+            }
+            if !ov.headers.is_empty() {
+                out.headers = merge_stream_headers(out.headers, ov.headers, [])
+            }
+        }
+    }
+    out
+}
+
+/// Registers (or replaces) a dynamic provider override and updates the active model in place
+/// without requiring a full session reload.
+pub fn SessionEngine.register_provider_override(
+    mut eng: SessionEngine,
+    ov: ProviderOverride
+) -> () {
+    let replaced = false
+    for i in 0..eng.provider_overrides.len() {
+        if eng.provider_overrides[i].provider == ov.provider {
+            eng.provider_overrides[i] = ov.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        eng.provider_overrides.push(ov.clone())
+    }
+    if eng.config.model.provider == ov.provider {
+        if ov.base_url is .Some(bu) && !bu.trim().is_empty() {
+            eng.config.model.base_url = bu.clone()
+        }
+        if !ov.headers.is_empty() {
+            eng.config.model.headers = merge_stream_headers(eng.config.model.headers, ov.headers, [])
+        }
+        for nm in ov.native_models {
+            if nm.provider == eng.config.model.provider && nm.id == eng.config.model.id {
+                eng.config.model = nm.clone()
+                if ov.base_url is .Some(bu) && !bu.trim().is_empty() {
+                    eng.config.model.base_url = bu.clone()
+                }
+            }
+        }
+    }
+    for nm in ov.native_models {
+        let found = false
+        for i in 0..eng.scoped_models.len() {
+            if eng.scoped_models[i].provider == nm.provider && eng.scoped_models[i].id == nm.id {
+                eng.scoped_models[i] = nm.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            eng.scoped_models.push(nm.clone())
+        }
+    }
+}
+
+/// Pulls any pending provider overrides from `EngineHooks.on_apply_provider_overrides`.
+pub fn SessionEngine.sync_provider_overrides(mut eng: SessionEngine) -> () needs { EngineHooks } {
+    for ov in EngineHooks.on_apply_provider_overrides() {
+        eng.register_provider_override(ov)
+    }
+}
+
+/// Registers a dynamic/SDK/builtin tool entry on `SessionEngine`, refreshing `eng.config.tools`.
+pub fn SessionEngine.register_tool(mut eng: SessionEngine, entry: RegisteredToolEntry) -> () {
+    let replaced = false
+    for i in 0..eng.registered_tools.len() {
+        if eng.registered_tools[i].def.name == entry.def.name {
+            eng.registered_tools[i] = entry.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        eng.registered_tools.push(entry.clone())
+    }
+    let def_replaced = false
+    for i in 0..eng.config.tools.len() {
+        if eng.config.tools[i].name == entry.def.name {
+            eng.config.tools[i] = entry.def.clone()
+            def_replaced = true
+            break
+        }
+    }
+    if !def_replaced {
+        eng.config.tools.push(entry.def.clone())
+    }
+}
+
+/// Refreshes the tool registry from `EngineHooks.on_register_dynamic_tools`.
+pub fn SessionEngine.refresh_tool_registry(mut eng: SessionEngine) -> () needs { EngineHooks } {
+    for entry in EngineHooks.on_register_dynamic_tools() {
+        eng.register_tool(entry)
+    }
+}
+
+/// Returns all registered tool entries (with `ToolSourceInfo` metadata).
+pub fn SessionEngine.get_all_tools(eng: SessionEngine) -> Vec<RegisteredToolEntry> {
+    eng.registered_tools.clone()
+}
+
+/// Returns the active tool names currently exposed on `eng.config.tools`.
+pub fn SessionEngine.get_active_tool_names(eng: SessionEngine) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in eng.config.tools {
+        out.push(t.name.clone())
+    }
+    out
+}
+
+/// Builds the session environment variables (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`,
+/// `PI_MODEL`, `PI_REASONING_LEVEL`) exposed to the bash tool when `expose_session_env` is true.
+pub fn SessionEngine.session_env_vars(
+    eng: SessionEngine,
+    expose_session_env: bool = true
+) -> Vec<(str, str)> {
+    if !expose_session_env || !eng.expose_session_env {
+        return []
+    }
+    let out: Vec<(str, str)> = [
+        ("PI_SESSION_ID", eng.store.header.id.clone()),
+    ]
+    if eng.store.file_path is .Some(fp) && !fp.is_empty() {
+        out.push(("PI_SESSION_FILE", fp.clone()))
+    }
+    out.push(("PI_PROVIDER", eng.config.model.provider.clone()))
+    out.push(("PI_MODEL", eng.config.model.id.clone()))
+    out.push(("PI_REASONING_LEVEL", marrow.mito_ai.ThinkingLevel.as_str(eng.config.thinking)))
+    out
+}
+
+/// Builds a `SystemMessage` incorporating registered dynamic tool snippets, guidelines,
+/// session `cwd`, and `PI_*` env notice.
+pub fn SessionEngine.build_system_message_with_tools(
+    eng: SessionEngine,
+    expose_session_env: bool = true
+) -> marrow.mito_ai.SystemMessage {
+    let tool_names = eng.get_active_tool_names()
+    let snippets: Map<str, str> = Map.new()
+    let tool_guides: Map<str, Vec<str>> = Map.new()
+    let extra_guidelines: Vec<str> = []
+    for entry in eng.registered_tools {
+        if entry.prompt_snippet is .Some(snip) && !snip.trim().is_empty() {
+            snippets.insert(entry.def.name.clone(), snip.clone())
+        }
+        if !entry.prompt_guidelines.is_empty() {
+            tool_guides.insert(entry.def.name.clone(), entry.prompt_guidelines.clone())
+            for g in entry.prompt_guidelines {
+                extra_guidelines.push(g.clone())
+            }
+        }
+    }
+    let opts = SystemPromptOptions {
+        selected_tools: tool_names,
+        tool_snippets: snippets,
+        tool_guidelines: tool_guides,
+        prompt_guidelines: extra_guidelines,
+        cwd: eng.store.header.cwd.clone(),
+        expose_session_env: expose_session_env && eng.expose_session_env,
+    }
+    (try build_system_message_checked(opts)).ok() ?? marrow.mito_ai.SystemMessage {}
+}
+
 /// Builds a `StreamRequest` applying `EngineConfig` stream defaults (`http_idle_timeout_ms`,
-/// `websocket_connect_timeout_ms`, `provider_max_retries`), per-request overrides, header
-/// assembly (`provider` -> `model` -> `explicit`), and `EngineHooks.on_before_provider_headers`.
+/// `websocket_connect_timeout_ms`, `provider_max_retries`), per-request overrides, client identity
+/// attribution & OpenCode session headers, header assembly (`provider` -> `model` -> `explicit`),
+/// and `EngineHooks.on_before_provider_headers`.
 pub fn SessionEngine.build_stream_request(
     eng: SessionEngine,
     model: marrow.mito_ai.Model,
@@ -1239,6 +1517,7 @@ pub fn SessionEngine.build_stream_request(
     request_ws_timeout_ms: Option<u64> = .None,
     explicit_headers: Vec<(str, str)> = []
 ) -> marrow.mito_ai.StreamRequest needs { EngineHooks } {
+    let eff_model = eng.apply_provider_overrides_to_model(model)
     let eff_timeout: Option<u64> = match request_timeout_ms {
         .Some(t) => .Some(t)
         .None => eng.config.http_idle_timeout_ms
@@ -1247,21 +1526,30 @@ pub fn SessionEngine.build_stream_request(
         .Some(t) => .Some(t)
         .None => eng.config.websocket_connect_timeout_ms
     }
-    let merged = merge_stream_headers(eng.config.request_headers, model.headers, explicit_headers)
+    let ai_id = eng.effective_ai_identity()
+    let target = marrow.mito_ai.ClientIdentityTarget {
+        provider: eff_model.provider.clone(),
+        base_url: eff_model.base_url.clone(),
+    }
+    let sid = eng.store.header.id.clone()
+    let base_headers = marrow.mito_ai.get_open_code_session_headers(target, .Some(sid.clone()))
+    let with_id_headers = merge_stream_headers(base_headers, eng.config.request_headers, eff_model.headers)
+    let merged = merge_stream_headers(with_id_headers, explicit_headers, [])
     let final_headers = EngineHooks.on_before_provider_headers(merged)
     marrow.mito_ai.StreamRequest {
-        model: model.clone(),
+        model: eff_model.clone(),
         system: system.clone(),
         messages: messages.clone(),
         tools: eng.config.tools.clone(),
         api_key: eng.config.api_key.clone(),
-        thinking: marrow.mito_ai.clamp_thinking_for_model(model, eng.config.thinking),
+        thinking: marrow.mito_ai.clamp_thinking_for_model(eff_model, eng.config.thinking),
         headers: final_headers,
         timeout_ms: eff_timeout,
         websocket_connect_timeout_ms: eff_ws_timeout,
         max_retries: (eng.config.provider_max_retries ?? 0u32).to_u64(),
         cache_retention: eng.config.cache_retention.clone(),
-        session_id: .Some(eng.store.header.id.clone()),
+        session_id: .Some(sid),
+        identity: .Some(ai_id),
     }
 }
 
@@ -1301,12 +1589,19 @@ pub fn SessionEngine.cache_warming_status(eng: SessionEngine) -> CacheWarmingSta
     eng.cache_warmer.status.clone()
 }
 
+/// Marks an in-flight compaction as aborted (used by `compaction_start` observers and abort paths).
+pub fn SessionEngine.abort_compaction(mut eng: SessionEngine) -> () {
+    eng.compaction_aborted = true
+}
+
 pub fn SessionEngine.request_abort(mut eng: SessionEngine) -> () {
     eng.aborted = true
+    eng.compaction_aborted = true
 }
 
 pub fn SessionEngine.clear_abort(mut eng: SessionEngine) -> () {
     eng.aborted = false
+    eng.compaction_aborted = false
 }
 
 pub fn SessionEngine.abort_retry(mut eng: SessionEngine) -> () {
@@ -2816,6 +3111,93 @@ pub fn SessionEngine.execute_bash(
     eng.finish_bash(id, command, raw, timestamp)
 }
 
+/// Runs a real shell command inside `eng.store.header.cwd` with session state environment
+/// variables (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`)
+/// exported when `expose_session_env` is true (and explicitly unset when opted out).
+pub fn SessionEngine.execute_bash_with_session_env(
+    eng: SessionEngine,
+    command: str,
+    expose_session_env: bool = true
+) -> BashRunResult needs { std.sys.Process } {
+    let cwd = eng.store.header.cwd.clone()
+    let env_vars = eng.session_env_vars(expose_session_env)
+    let cmd = std.sys.command("env")
+    if expose_session_env && eng.expose_session_env {
+        for kv in env_vars {
+            std.sys.arg(mut cmd, "${kv.0}=${kv.1}")
+        }
+    } else {
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "PI_SESSION_ID")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "PI_SESSION_FILE")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "PI_PROVIDER")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "PI_MODEL")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "PI_REASONING_LEVEL")
+    }
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    if !cwd.trim().is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    let out_opt = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code.to_i64()
+                .Signal { number } => -(number.to_i64())
+                .Unknown => 1
+            }
+            return BashRunResult {
+                output: if output.stdout.is_empty() { output.stderr.clone() } else { output.stdout.clone() },
+                exit_code: .Some(code),
+                cancelled: false,
+                truncated: false,
+            }
+        }
+        std.sys.IoError { .. } => {
+            return BashRunResult {
+                output: "io error",
+                exit_code: .Some(1),
+                cancelled: false,
+                truncated: false,
+            }
+        }
+    }
+    BashRunResult {
+        output: out_opt.stdout.clone(),
+        exit_code: .Some(0),
+        cancelled: false,
+        truncated: false,
+    }
+}
+
+/// Creates a `SessionEngine` with the default persisted session path under `agent_dir/sessions/<encoded-cwd>/`
+/// when `explicit_store` is `.None`, or keeps `explicit_store` verbatim (deriving `cwd` from it if omitted).
+pub fn SessionEngine.create_with_defaults(
+    config: EngineConfig,
+    agent_dir: str,
+    cwd: Option<str>,
+    explicit_store: Option<SessionStore>,
+    session_id: str,
+    timestamp: str
+) -> SessionEngine needs { std.sys.Fs } {
+    let store = match explicit_store {
+        .Some(s) => s.clone()
+        .None => {
+            let eff_cwd = cwd ?? "."
+            let sessions_dir = default_sessions_dir(agent_dir, eff_cwd)
+            let _ = (try std.sys.Fs.make_dir_all(sessions_dir)).ok()
+            let path = new_persisted_session_path(sessions_dir, timestamp, session_id)
+            SessionStore.with_file(path, session_id, eff_cwd, timestamp)
+        }
+    }
+    SessionEngine.new(config, store)
+}
+
 // ============================================================================
 // Slash Command Expansion, Prompt Preflight, Actionable Boundaries & Recovery
 // ============================================================================
@@ -2934,13 +3316,25 @@ priv fn attempt_recovery_compaction(
     timestamp: str,
     mut events: Vec<SessionEvent>
 ) -> bool needs { std.sys.Fs, marrow.mito_ai.LlmTransport, EngineHooks, SessionObserver } {
+    if eng.aborted || eng.compaction_aborted {
+        eng.last_compaction_aborted = true
+        return false
+    }
     let branch = eng.store.branch_entries(.None)
     let eff_keep_recent = eng.effective_compaction_keep_recent_tokens()
     let .Some(prep) = prepare_compaction(branch, eff_keep_recent) else {
         return false
     }
+    if EngineHooks.on_session_before_compact_cancel() {
+        eng.last_compaction_aborted = true
+        return false
+    }
+    eng.last_compaction_reasons.push(reason.clone())
     if EngineHooks.on_compaction_override(prep, reason) is .Some((cancelled, summary, first_kept)) {
-        if cancelled { return false }
+        if cancelled {
+            eng.last_compaction_aborted = true
+            return false
+        }
         emit_session_event_live(mut events, .CompactionStart)
         let kept_opt: Option<str> = if first_kept.is_empty() { .None } else { .Some(first_kept.clone()) }
         let _ = (try eng.store.append_compaction_checked(summary, kept_opt, 0u64, timestamp, true)).ok()
@@ -2964,6 +3358,11 @@ priv fn attempt_recovery_compaction(
     let transcript = marrow.mito_ai.join_strs(lines, "\n")
     if transcript.trim().is_empty() { return false }
     emit_session_event_live(mut events, .CompactionStart)
+    EngineHooks.on_compaction_started()
+    if eng.aborted || eng.compaction_aborted || EngineHooks.on_compaction_cancelled() {
+        eng.last_compaction_aborted = true
+        return false
+    }
     let .Some((llm_summary, usage)) = request_llm_summary(
         eng.config,
         "Summarize the earlier conversation concisely.",
@@ -2984,7 +3383,8 @@ priv fn attempt_recovery_compaction(
 }
 
 pub fn SessionEngine.should_trigger_projected_threshold(eng: SessionEngine) -> bool {
-    if !eng.config.auto_compaction || eng.config.model.context_window == 0u64 {
+    let lim = eng.effective_limits_model()
+    if !eng.config.auto_compaction || lim.context_window == 0u64 {
         return false
     }
     let branch = eng.store.branch_entries(.None)
@@ -2994,7 +3394,7 @@ pub fn SessionEngine.should_trigger_projected_threshold(eng: SessionEngine) -> b
     if est.usage_tokens == 0u64 && est.tokens == 0u64 {
         return false
     }
-    should_compact(est.tokens, eng.config.model.context_window, true, eng.effective_compaction_reserve_tokens())
+    should_compact(est.tokens, lim.context_window, true, eng.effective_compaction_reserve_tokens())
 }
 
 /// Checks prompt preconditions (compaction, model, auth, streaming/concurrency) before starting a run.
@@ -3122,10 +3522,16 @@ pub fn SessionEngine.prompt_with_options(
     if opts.expand_prompt_templates {
         if parse_slash_command(prompt_text) is .Some((cmd_name, cmd_args)) {
             if EngineHooks.dispatch_extension_command(cmd_name, cmd_args) {
+                eng.sync_provider_overrides()
                 return .Ok((.Started, .None))
             }
         }
     }
+
+    // Flush any explicit model override from resume/tree navigation on the next prompt (#22176, #22174).
+    eng.flush_pending_model_change(timestamp)
+    eng.sync_provider_overrides()
+    eng.last_prompt_was_user = true
 
     let expanded = if opts.expand_prompt_templates {
         expand_prompt_text_with_resources(prompt_text, templates, skills)
@@ -3437,6 +3843,8 @@ priv fn SessionEngine.run_actionable_run(
     let run_aborted = false
     let retry_attempt: u32 = 0u32
     let retry_in_flight = false
+    let length_retry_pending = false
+    let pending_failed_route: Option<marrow.mito_ai.FailedRouteSnapshot> = .None
     let overflow_recovery_attempted = false
     let pending_user_msgs: Vec<str> = []
     let settle_pending_continue = false
@@ -3536,6 +3944,7 @@ priv fn SessionEngine.run_actionable_run(
         }
 
         let proj_before_req = eng.store.build_session_projection(.None)
+        eng.projection_count = eng.projection_count + 1u64
         let raw_ctx_msgs = proj_before_req.messages
         let transformed_msgs = EngineHooks.transform_context(raw_ctx_msgs)
         let llm_msgs = EngineHooks.convert_to_llm(transformed_msgs)
@@ -3543,6 +3952,85 @@ priv fn SessionEngine.run_actionable_run(
         let eff_model = req_ov.model ?? eng.config.model.clone()
         let eff_thinking = req_ov.thinking ?? eng.config.thinking
         let eff_msgs = req_ov.messages ?? llm_msgs
+
+        if marrow.mito_ai.is_virtual_model(eff_model) && req_ov.model.is_none() {
+            let route_reason = if retry_in_flight || length_retry_pending {
+                "retry"
+            } else if eng.last_prompt_was_user {
+                "user"
+            } else {
+                "continuation"
+            }
+            eng.last_prompt_was_user = false
+            length_retry_pending = false
+            let route_failed_arg: Option<marrow.mito_ai.FailedRouteSnapshot> = if route_reason == "retry" {
+                pending_failed_route.clone()
+            } else {
+                .None
+            }
+            let route_res = eng.resolve_virtual_route_via_hooks(
+                route_reason,
+                eff_msgs,
+                route_failed_arg,
+                timestamp
+            )
+            match route_res {
+                .Ok(active) => {
+                    eff_model = active.model.clone()
+                    eff_thinking = active.thinking_level
+                    // Pre-request compaction check against the routed target model's window (#21822, #21823).
+                    if eng.config.auto_compaction && eff_model.context_window > 0u64 {
+                        let br_chk = eng.store.branch_entries(.None)
+                        let est_chk = estimate_projected_context_tokens(proj_before_req, br_chk)
+                        if (est_chk.usage_tokens > 0u64 || est_chk.tokens > 0u64)
+                            && should_compact(est_chk.tokens, eff_model.context_window, true, eng.effective_compaction_reserve_tokens())
+                        {
+                            if attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events) {
+                                let reproj = eng.store.build_session_projection(.None)
+                                eng.projection_count = eng.projection_count + 1u64
+                                let r_tr = EngineHooks.transform_context(reproj.messages)
+                                eff_msgs = EngineHooks.convert_to_llm(r_tr)
+                            }
+                        }
+                    }
+                }
+                .Err(route_err) => {
+                    let err_msg = marrow.mito_ai.AssistantMessage {
+                        api: eng.config.model.api,
+                        provider: eng.config.model.provider.clone(),
+                        model: eng.config.model.id.clone(),
+                        stop_reason: .Error,
+                        error_message: .Some(route_err),
+                        timestamp_ms: turn_ts_ms,
+                    }
+                    let err_asst = marrow.mito_ai.Message.Assistant { msg: err_msg.clone() }
+                    let err_id = (try eng.store.append(timestamp, .Message { message: err_asst.clone() })).ok() ?? ""
+                    emit_session_event_live(mut events, .MessageStart { message: err_asst.clone() })
+                    emit_session_event_live(mut events, .MessageEnd { message: err_asst.clone() })
+                    run_messages.push(err_asst)
+                    let bd = EngineHooks.on_turn_end_boundary(
+                        turn_index,
+                        err_id,
+                        [],
+                        "error",
+                        eng.store.branch_entries(.None)
+                    )
+                    commit_boundary_drafts(mut eng, bd.entries, timestamp)
+                    emit_session_event_live(mut events, .TurnEnd {
+                        turn_index,
+                        message: err_msg.clone(),
+                        tool_results: [],
+                    })
+                    last_assistant = .Some(err_msg)
+                    turn_index = turn_index + 1u32
+                    break
+                }
+            }
+        } else {
+            eng.last_prompt_was_user = false
+            length_retry_pending = false
+        }
+        eff_model = eng.apply_provider_overrides_to_model(eff_model)
 
         let req = eng.build_stream_request(eff_model, effective_system, eff_msgs)
         req.thinking = marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking)
@@ -3727,6 +4215,11 @@ priv fn SessionEngine.run_actionable_run(
         if assistant.stop_reason == .Stop || assistant.stop_reason == .ToolUse {
             eng.length_recovery_used = false
             overflow_recovery_attempted = false
+            pending_failed_route = .None
+            eng.last_routed_response = .Some(marrow.mito_ai.RoutedModelSnapshot {
+                model: eff_model.clone(),
+                thinking_level: .Some(eff_thinking),
+            })
             if retry_in_flight {
                 let prev_attempt = retry_attempt
                 retry_in_flight = false
@@ -3775,7 +4268,7 @@ priv fn SessionEngine.run_actionable_run(
         }
 
         // Explicit overflow error (even after retained boundary replacement) or StopReason.Length recovery!
-        if (is_error_turn && is_explicit_overflow_error(assistant, eng.config.model.context_window)) {
+        if (is_error_turn && is_explicit_overflow_error(assistant, eng.effective_limits_model().context_window)) {
             if overflow_recovery_attempted {
                 emit_session_event_live(mut events, .CompactionEnd {
                     summary: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
@@ -3784,10 +4277,16 @@ priv fn SessionEngine.run_actionable_run(
                 break
             }
             overflow_recovery_attempted = true
+            pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                model: eff_model.clone(),
+                thinking_level: .Some(eff_thinking),
+                message: assistant.clone(),
+            })
             if !asst_entry_id.is_empty() {
                 let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
             }
             if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events) {
+                length_retry_pending = true
                 continue
             }
             break
@@ -3805,10 +4304,16 @@ priv fn SessionEngine.run_actionable_run(
             }
             if !eng.length_recovery_used {
                 eng.length_recovery_used = true
+                pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                    model: eff_model.clone(),
+                    thinking_level: .Some(eff_thinking),
+                    message: assistant.clone(),
+                })
                 if !asst_entry_id.is_empty() {
                     let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
                 }
                 if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events) {
+                    length_retry_pending = true
                     continue
                 }
                 // Keep omission and do NOT retry when recovery compaction fails!
@@ -3819,6 +4324,11 @@ priv fn SessionEngine.run_actionable_run(
 
         // Automatic retry for retryable errors BEFORE consuming follow-up queue!
         if is_error_turn {
+            pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                model: eff_model.clone(),
+                thinking_level: .Some(eff_thinking),
+                message: assistant.clone(),
+            })
             let err_txt = assistant.error_message.clone() ?? ""
             if eng.config.retry_enabled && is_retryable_error_message(err_txt) && retry_attempt < eng.config.max_retries {
                 retry_attempt = retry_attempt + 1u32
@@ -3863,8 +4373,8 @@ priv fn SessionEngine.run_actionable_run(
                 retry_in_flight = false
                 EngineHooks.on_auto_retry_end(false, prev_attempt, assistant.error_message.clone())
             }
-            // Trigger threshold compaction on non-retrying error turns using last valid post-compaction usage.
-            if eng.should_trigger_projected_threshold() {
+            // Trigger threshold compaction on non-retrying error turns ONLY when not aborted (#9340).
+            if !is_aborted_turn && !eng.aborted && !marrow.mito_ai.AbortSignal.is_aborted() && eng.should_trigger_projected_threshold() {
                 let _ = attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events)
             }
             EngineHooks.on_agent_end_hook(run_messages, false)
@@ -4637,9 +5147,82 @@ pub fn compact_preparation(
     SummaryResult { text: history_summary ?? "", usage: total_usage }
 }
 
+/// Resolves a virtual model through `EngineHooks.on_route_virtual_model`, persisting changed
+/// router state on the branch (except for `"direct"` requests).
+pub fn SessionEngine.resolve_virtual_route_via_hooks(
+    mut eng: SessionEngine,
+    reason: str,
+    messages: Vec<marrow.mito_ai.Message>,
+    failed: Option<marrow.mito_ai.FailedRouteSnapshot>,
+    timestamp: str
+) -> std.Result<ActiveRoutedModel, str>
+    needs { std.sys.Fs, EngineHooks }
+{
+    let sel = eng.config.model.clone()
+    if !marrow.mito_ai.is_virtual_model(sel) {
+        let eff_think = marrow.mito_ai.clamp_thinking_for_model(sel, eng.config.thinking)
+        return .Ok(ActiveRoutedModel { model: sel, thinking_level: eff_think })
+    }
+    let is_direct = reason == "direct"
+    let branch = if is_direct { [] } else { eng.store.branch_entries(.None) }
+    let prev_state: Option<str> = if is_direct {
+        .None
+    } else {
+        find_branch_virtual_model_state(branch, sel.provider, sel.id)
+    }
+    let prev_snap: Option<marrow.mito_ai.RoutedModelSnapshot> = match eng.last_routed_response {
+        .Some(lr) => .Some(lr.clone())
+        .None => previous_routed_snapshot(messages, eng.scoped_models)
+    }
+    let req = marrow.mito_ai.ModelRouteRequest {
+        model: sel.clone(),
+        thinking_level: eng.config.thinking,
+        reason: reason.clone(),
+        previous: prev_snap,
+        failed: failed.clone(),
+        messages: messages.clone(),
+    }
+    let .Some(decision_res) = EngineHooks.on_route_virtual_model(sel.provider, sel.id, req, prev_state.clone()) else {
+        return .Err("Virtual model ${sel.provider}/${sel.id} is not registered")
+    }
+    let decision = decision_res?
+    if marrow.mito_ai.is_virtual_model(decision.model) {
+        return .Err("Virtual model ${sel.provider}/${sel.id} routed to ${decision.model.provider}/${decision.model.id}, which is not a physical model")
+    }
+    let eff_think = marrow.mito_ai.clamp_thinking_for_model(decision.model, decision.thinking_level)
+    if !is_direct {
+        if decision.state_json is .Some(next_st) {
+            let unchanged = match prev_state {
+                .Some(ps) => ps == next_st
+                .None => false
+            }
+            if !unchanged {
+                let encoded = encode_virtual_model_state_json(VirtualModelStateEntry {
+                    provider: sel.provider.clone(),
+                    model_id: sel.id.clone(),
+                    state_json: next_st,
+                })
+                let _ = (try eng.store.append(timestamp, .Custom {
+                    custom_type: marrow.mito_ai.VIRTUAL_MODEL_STATE_ENTRY,
+                    data_json: encoded,
+                })).ok()
+            }
+        }
+    }
+    let resolved = ActiveRoutedModel {
+        model: decision.model.clone(),
+        thinking_level: eff_think,
+    }
+    if !is_direct {
+        eng.routed_model = .Some(resolved.clone())
+    }
+    .Ok(resolved)
+}
+
 /// Runs `SessionEngine` compaction with `SummarizationOptions` retry policy, firing
-/// `EngineHooks.on_session_before_compact` before summarizing and `EngineHooks.on_session_compact`
-/// strictly AFTER the compaction entry is appended to `eng.store`.
+/// `EngineHooks.on_session_before_compact` before summarizing, honoring extension/auth/sync
+/// cancellation (`#9777`), routing virtual models with `reason: "direct"` (`#21826`, `#21827`),
+/// and emitting `EngineHooks.on_session_compact` strictly AFTER appending to `eng.store`.
 pub fn SessionEngine.compact_with_retry(
     mut eng: SessionEngine,
     timestamp: str,
@@ -4650,9 +5233,23 @@ pub fn SessionEngine.compact_with_retry(
     needs { std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, EngineHooks, CompactionEventSink }
     fails { EngineError }
 {
+    eng.last_compaction_aborted = false
+    eng.compaction_aborted = false
+    eng.is_compacting = true
+    defer { eng.is_compacting = false }
+
     let branch = eng.store.branch_entries(.None)
     let .Some(prep) = prepare_compaction(branch, keep_recent_tokens) else {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
+    }
+    if EngineHooks.on_session_before_compact_cancel() {
+        eng.last_compaction_aborted = true
+        CompactionEventSink.on_compaction_event(.CompactionEnded {
+            aborted: true,
+            summary: "",
+            error_message: .Some("Compaction cancelled"),
+        })
+        fail .Ai { err: .Cancelled }
     }
     let before_ev = SessionBeforeCompactEvent {
         preparation: prep.clone(),
@@ -4663,8 +5260,70 @@ pub fn SessionEngine.compact_with_retry(
     let (summary, first_kept, tokens_before, from_ext) = match custom_opt {
         .Some(cr) => (cr.summary, cr.first_kept_entry_id, cr.tokens_before, true)
         .None => {
+            emit_session_event(mut events, .CompactionStart)
+            EngineHooks.on_compaction_started()
+            if eng.aborted || eng.compaction_aborted || marrow.mito_ai.AbortSignal.is_aborted() || EngineHooks.on_compaction_cancelled() {
+                eng.last_compaction_aborted = true
+                CompactionEventSink.on_compaction_event(.CompactionEnded {
+                    aborted: true,
+                    summary: "",
+                    error_message: .Some("Operation aborted"),
+                })
+                fail .Ai { err: .Cancelled }
+            }
+            let eff_opts = opts.clone()
+            match EngineHooks.on_compaction_auth() {
+                .Ok(auth_key) => {
+                    if auth_key is .Some(ak) {
+                        eff_opts.api_key = .Some(ak)
+                    }
+                }
+                .Err(auth_err) => {
+                    if eng.aborted || eng.compaction_aborted || marrow.mito_ai.AbortSignal.is_aborted() || EngineHooks.on_compaction_cancelled() {
+                        eng.last_compaction_aborted = true
+                        CompactionEventSink.on_compaction_event(.CompactionEnded {
+                            aborted: true,
+                            summary: "",
+                            error_message: .Some(auth_err),
+                        })
+                        fail .Ai { err: .Cancelled }
+                    }
+                    CompactionEventSink.on_compaction_event(.CompactionEnded {
+                        aborted: false,
+                        summary: "",
+                        error_message: .Some(auth_err.clone()),
+                    })
+                    fail .NothingToCompact { detail: auth_err }
+                }
+            }
+            if eng.aborted || eng.compaction_aborted || marrow.mito_ai.AbortSignal.is_aborted() || EngineHooks.on_compaction_cancelled() {
+                eng.last_compaction_aborted = true
+                CompactionEventSink.on_compaction_event(.CompactionEnded {
+                    aborted: true,
+                    summary: "",
+                    error_message: .Some("Operation aborted"),
+                })
+                fail .Ai { err: .Cancelled }
+            }
+            let target_model = eng.config.model.clone()
+            if marrow.mito_ai.is_virtual_model(target_model) {
+                match eng.resolve_virtual_route_via_hooks("direct", [], .None, timestamp) {
+                    .Ok(active) => {
+                        target_model = active.model.clone()
+                        eff_opts.thinking_level = active.thinking_level
+                    }
+                    .Err(re) => {
+                        CompactionEventSink.on_compaction_event(.CompactionEnded {
+                            aborted: false,
+                            summary: "",
+                            error_message: .Some(re.clone()),
+                        })
+                        fail .NothingToCompact { detail: re }
+                    }
+                }
+            }
             eng.routing_seq = eng.routing_seq + 1u64
-            let res = compact_preparation(prep, eng.config.model.clone(), opts, mut eng.routing_seq)?
+            let res = compact_preparation(prep, target_model, eff_opts, mut eng.routing_seq)?
             add_usage(mut eng.total_usage, res.usage)
             (res.text, prep.first_kept_entry_id.clone(), eng.total_usage.total_tokens, false)
         }
