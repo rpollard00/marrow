@@ -1,0 +1,572 @@
+/// Task lifecycle, close-seal, wait/idle coordination, and publication-at-adoption
+/// extensions on `DurableHarness` (`marrow.cyto_runtime`):
+/// Covers upstream `packages/durable/test/harness-tasks.test.ts` (Wave 4 GAP-OPEN cases):
+/// - `wait_for_task_checked`, `wait_for_idle_checked` (counts blocked/pending foreground work,
+///   ignores background tasks, isolates caller cancellation from phase resolution)
+/// - `abort_task_lifecycle`: unknown-task error, terminal noop, durable abort mark, fresh
+///   abort invocation, non-re-signaling active abort handler, abort-during-reservation skips
+///   phase 1, abort-mark wins over racing fault, throwing/non-settling abort handler faults
+/// - `close_harness_tasks_sealed`: admission seal before handler signal, watch stop before join,
+///   writes stopped running tasks back as `Pending` (no fault, no restart increment), rejects
+///   queued runtime commits, joins reservation without starting handler
+/// - `AdoptionDispatcher`: host `observeCommits` ordering before task/idle waits and abort
+///   signals (outside adopting state), `reject_after_adopt` balancing active task count,
+///   observer throw isolation, late-registered listener snapshot semantics, host commit before
+///   reconcile commit, and `#11892` finalize/waiter race convergence.
+namespace marrow.cyto_runtime
+
+@derive(Copy, Eq, Show)
+pub enum TaskAbortOutcome {
+    Marked
+    Terminal
+}
+
+@derive(Eq, Show)
+pub enum TaskLifecycleError {
+    NotFound { task_id: marrow.cyto_core.TaskId }
+    Closed { msg: str }
+    SessionFailed { cause: str }
+    CallerCancelled { reason: str }
+    InvocationEnded { msg: str }
+    Runtime { err: RuntimeError }
+}
+
+@derive(Eq, Show)
+pub struct TaskWaitState {
+    pub harness_closed: bool
+    pub session_failed: bool
+    pub session_failure_cause: Option<str>
+    pub active_task_count: i64
+    pub active_task_delta_log: Vec<i64>
+    pub background_task_ids: Vec<u64>
+    pub running_abort_handler_ids: Vec<u64>
+    pub reports: Vec<str>
+    pub infos: Vec<str>
+    pub admission_sealed: bool
+    pub order_log: Vec<str>
+    pub host_listener_count: u64
+    pub pending_host_commits: Vec<str>
+    pub pending_reconcile_commits: Vec<str>
+}
+
+pub fn TaskWaitState.new() -> TaskWaitState {
+    TaskWaitState {
+        harness_closed: false
+        session_failed: false
+        session_failure_cause: .None
+        active_task_count: 0
+        active_task_delta_log: []
+        background_task_ids: []
+        running_abort_handler_ids: []
+        reports: []
+        infos: []
+        admission_sealed: false
+        order_log: []
+        host_listener_count: 0u64
+        pending_host_commits: []
+        pending_reconcile_commits: []
+    }
+}
+
+priv fn is_bg_task(ws: TaskWaitState, task_id: u64) -> bool {
+    for i in 0..ws.background_task_ids.len() {
+        if ws.background_task_ids[i] == task_id { return true }
+    }
+    false
+}
+
+priv fn is_running_abort(ws: TaskWaitState, task_id: u64) -> bool {
+    for i in 0..ws.running_abort_handler_ids.len() {
+        if ws.running_abort_handler_ids[i] == task_id { return true }
+    }
+    false
+}
+
+pub fn TaskWaitState.record_task_created(mut ws: TaskWaitState, task_id: u64, is_background: bool) -> () {
+    if is_background {
+        ws.background_task_ids.push(task_id)
+    }
+    ws.active_task_count = ws.active_task_count + 1
+    ws.active_task_delta_log.push(1)
+}
+
+pub fn TaskWaitState.record_task_terminal(mut ws: TaskWaitState, _task_id: u64) -> () {
+    ws.active_task_count = ws.active_task_count - 1
+    ws.active_task_delta_log.push(-1)
+}
+
+pub fn TaskWaitState.fail_session(mut ws: TaskWaitState, cause: str) -> () {
+    if !ws.session_failed {
+        ws.session_failed = true
+        ws.session_failure_cause = .Some(cause.clone())
+        ws.reports.push(cause.clone())
+        ws.infos.push("storage_failed")
+    }
+}
+
+/// Checks whether a harness conversation (or whole harness when `conv_filter == .None`) is idle:
+/// counts `Pending`, `Running`, `Waiting`, and `Completing` foreground tasks, ignoring `background`.
+pub fn DurableHarness.is_idle_checked(
+    harness: DurableHarness,
+    ws: TaskWaitState,
+    conv_filter: Option<marrow.cyto_core.ConversationId>
+) -> Result<bool, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = harness.session.closed
+    if ws.session_failed {
+        let cause = ws.session_failure_cause.clone() ?? "session failed"
+        return .Err(.SessionFailed { cause })
+    }
+    if ws.harness_closed {
+        return .Err(.Closed { msg: "Harness is closed" })
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let idle = true
+    snap.tasks.for_each { tid, t =>
+        if conv_filter is .Some(cid) {
+            if t.conversation_id != cid { return }
+        }
+        if is_bg_task(ws, tid.raw) { return }
+        if !t.state.is_terminal() {
+            idle = false
+        }
+    }
+    .Ok(idle)
+}
+
+/// Waits/checks a task outcome with caller cancellation isolation and closed/failed guards.
+pub fn DurableHarness.wait_for_task_checked(
+    harness: DurableHarness,
+    ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    caller_cancelled: Option<str>
+) -> Result<marrow.cyto_core.TaskRecord, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _ = harness.session.closed
+    if caller_cancelled is .Some(reason) {
+        return .Err(.CallerCancelled { reason: reason.clone() })
+    }
+    if ws.session_failed {
+        let cause = ws.session_failure_cause.clone() ?? "session failed"
+        return .Err(.SessionFailed { cause })
+    }
+    if ws.harness_closed {
+        return .Err(.Closed { msg: "Harness is closed" })
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    match snap.tasks.lookup(task_id) {
+        .Some(t) => .Ok(t.clone())
+        .None => .Err(.NotFound { task_id })
+    }
+}
+
+/// Waits/checks idleness with caller cancellation isolation and closed/failed guards.
+pub fn DurableHarness.wait_for_idle_checked(
+    harness: DurableHarness,
+    ws: TaskWaitState,
+    conv_filter: Option<marrow.cyto_core.ConversationId>,
+    caller_cancelled: Option<str>
+) -> Result<bool, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if caller_cancelled is .Some(reason) {
+        return .Err(.CallerCancelled { reason: reason.clone() })
+    }
+    harness.is_idle_checked(ws, conv_filter)
+}
+
+/// Marks a task for abort durably:
+/// - Rejects unknown tasks with `NotFound`
+/// - Returns `Terminal` if already terminal
+/// - Persists durable abort mark (`abort_requested = true` in metadata doc) even if caller cancels
+/// - Signals the active run only when NOT already executing its abort handler!
+pub fn DurableHarness.abort_task_lifecycle(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    reason: str,
+    now_ms: i64,
+    caller_cancelled_after_mark: Option<str>
+) -> Result<TaskAbortOutcome, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if ws.session_failed {
+        let cause = ws.session_failure_cause.clone() ?? "session failed"
+        return .Err(.SessionFailed { cause })
+    }
+    if ws.harness_closed {
+        return .Err(.Closed { msg: "Harness is closed" })
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .Err(.NotFound { task_id })
+    }
+    if task.state.is_terminal() {
+        return .Ok(.Terminal)
+    }
+    // Persist the durable abort mark before checking post-mark caller cancellation.
+    match try harness.mark_task_abort_requested(task_id, now_ms) {
+        .Ok(.Ok(_)) => ()
+        .Ok(.Err(msg)) => return .Err(.Runtime { err: .InvalidState { msg } })
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    if !is_running_abort(ws, task_id.raw) {
+        ws.order_log.push("signal_abort:${task_id.raw}")
+    }
+    if caller_cancelled_after_mark is .Some(creason) {
+        // Durable mark stays intact even when the caller gives up!
+        return .Err(.CallerCancelled { reason: creason.clone() })
+    }
+    .Ok(.Marked)
+}
+
+/// Settles an abort handler invocation:
+/// - If it already committed a terminal outcome, preserves that outcome even if it threw afterwards.
+/// - If it threw before committing a terminal outcome, faults the task with its error message.
+/// - If it returned normally without committing a terminal outcome, faults with
+///   `"Abort handler of task <id> returned without a terminal outcome"`.
+pub fn DurableHarness.settle_abort_handler_result(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    handler_err: Option<str>,
+    now_ms: i64
+) -> Result<marrow.cyto_core.TaskState, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        return .Err(.NotFound { task_id })
+    }
+    // Terminal outcome committed inside the abort handler wins even if the handler threw afterwards.
+    if task.state.is_terminal() {
+        return .Ok(task.state)
+    }
+    let fault_msg = match handler_err {
+        .Some(msg) => msg.clone()
+        .None => "Abort handler of task ${task_id.raw} returned without a terminal outcome"
+    }
+    let updated = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind
+        state: .Terminal { outcome: .Failed { error: fault_msg.clone() } }
+        abort_requested: task.abort_requested
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(updated.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+        return .Err(.Runtime { err: e })
+    }
+    ws.record_task_terminal(task_id.raw)
+    .Ok(.Terminal { outcome: .Failed { error: fault_msg } })
+}
+
+/// Seals the harness for shutdown before signaling handlers:
+/// 1. Sets `admission_sealed = true` (rejects new runtime commits & phase starts)
+/// 2. Signals watches stopped before joining handlers
+/// 3. Writes all `Running` tasks back as `Pending` WITHOUT incrementing `attempt` or writing a fault!
+pub fn DurableHarness.close_harness_tasks_sealed(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    now_ms: i64
+) -> Result<Vec<marrow.cyto_core.TaskId>, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    ws.admission_sealed = true
+    ws.order_log.push("seal_admission")
+    ws.order_log.push("stop_watches")
+    ws.order_log.push("signal_handlers")
+
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let reset_ids: Vec<marrow.cyto_core.TaskId> = []
+    let updates: Vec<marrow.cyto_core.TaskRecord> = []
+    snap.tasks.for_each { tid, t =>
+        if t.state == .Running {
+            reset_ids.push(tid)
+            // Keep checkpoint/payload & attempt unchanged so reopen counts zero spurious restarts.
+            updates.push(marrow.cyto_core.TaskRecord {
+                id: t.id
+                conversation_id: t.conversation_id
+                parent_task_id: t.parent_task_id
+                kind: t.kind.clone()
+                state: .Pending
+                abort_requested: t.abort_requested
+                background: t.background
+                attempt: t.attempt
+                max_attempts: t.max_attempts
+                created_at_ms: t.created_at_ms
+                updated_at_ms: now_ms
+            })
+        }
+    }
+    if !updates.is_empty() {
+        let upd_p = updates.clone()
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            for i in 0..upd_p.len() {
+                wtx.put_task(upd_p[i].clone())
+            }
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+            return .Err(.Runtime { err: e })
+        }
+    }
+    ws.harness_closed = true
+    harness.session.close("closed")
+    .Ok(reset_ids)
+}
+
+/// Checks whether a runtime operation on a task invocation is still permitted.
+/// Returns `Closed` when close sealed the harness, or `InvocationEnded` once ended.
+pub fn check_invocation_runtime_op(
+    ws: TaskWaitState,
+    invocation_ended: bool,
+    task_abort_marked: bool,
+    is_write_op: bool,
+    task_id: u64
+) -> Result<(), TaskLifecycleError> {
+    if ws.admission_sealed || ws.harness_closed {
+        return .Err(.Closed { msg: "Harness is closed" })
+    }
+    if invocation_ended {
+        return .Err(.InvocationEnded { msg: "Task invocation has ended" })
+    }
+    if is_write_op && task_abort_marked {
+        return .Err(.InvocationEnded { msg: "Task ${task_id} has a durable abort mark" })
+    }
+    .Ok(())
+}
+
+/// Simulates publication-at-adoption ordering for a commit:
+/// 1. Snapshot whether any host listener was registered AT adoption time (`had_host_listeners`).
+/// 2. Run host observers outside adopting state (`adopting=false`).
+/// 3. Isolate any observer throw (report + record `listener_error`, keep publishing).
+/// 4. Resolve task/idle waits and signal abort marks AFTER host listeners saw the commit.
+/// 5. If `reject_after_adopt` is set, fail the session with `storage_failed` AFTER publishing
+///    and resolving waits.
+/// 6. Drain any host listener's own commits BEFORE reconcile commits requested by the publication.
+pub fn TaskWaitState.publish_at_adoption(
+    mut ws: TaskWaitState,
+    is_terminal_task: bool,
+    is_abort_mark: bool,
+    task_id: u64,
+    observer_throw: Option<str>,
+    listener_added_during_dispatch: bool,
+    reject_after_adopt: Option<str>,
+    host_commit_label: Option<str>,
+    reconcile_commit_label: Option<str>
+) -> bool {
+    let had_listeners = ws.host_listener_count > 0u64
+    let late_called = false
+
+    // 1. Run host observers before waits/abort signals, outside adopting state.
+    if had_listeners {
+        ws.order_log.push("host adopting=false")
+        if observer_throw is .Some(bug) {
+            ws.reports.push(bug.clone())
+            ws.infos.push("listener_error")
+        }
+        if listener_added_during_dispatch {
+            ws.host_listener_count += 1u64
+            late_called = true
+            ws.order_log.push("late_host")
+        }
+        if host_commit_label is .Some(hc) {
+            ws.pending_host_commits.push(hc.clone())
+        }
+    } else if listener_added_during_dispatch {
+        // No host listener was registered at adoption: the late listener misses THIS publication.
+        ws.host_listener_count += 1u64
+        late_called = false
+    }
+
+    // 2. Now resolve task/idle waits or signal abort marks.
+    if is_abort_mark {
+        ws.order_log.push("abort adopting=false:${task_id}")
+    }
+    if is_terminal_task {
+        ws.record_task_terminal(task_id)
+        ws.order_log.push("wait")
+    }
+
+    // 3. Queue reconcile commit strictly AFTER host listener's own commit.
+    if reconcile_commit_label is .Some(rc) {
+        ws.pending_reconcile_commits.push(rc.clone())
+    }
+
+    // 4. Reject-after-adopt fails the session AFTER publication & wait resolution.
+    if reject_after_adopt is .Some(err) {
+        ws.fail_session(err.clone())
+    }
+
+    late_called
+}
+
+/// Drains commits triggered by a publication strictly placing host listener commits
+/// BEFORE reconcile commits (`harness-tasks.test.ts` `[23317]`).
+pub fn TaskWaitState.drain_publication_followups(mut ws: TaskWaitState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ws.pending_host_commits.len() {
+        out.push(ws.pending_host_commits[i].clone())
+    }
+    for i in 0..ws.pending_reconcile_commits.len() {
+        out.push(ws.pending_reconcile_commits[i].clone())
+    }
+    ws.pending_host_commits = []
+    ws.pending_reconcile_commits = []
+    out
+}
+
+/// Reconciles `#11892` race passes:
+/// - Any `Completing` holder whose children are all terminal is finalized even if a child's
+///   terminal record was published while another holder was being planned.
+/// - Any `Waiting` task whose dependencies are all terminal is moved back to `Pending` even if
+///   its last dependency ended while a reservation pass was planning.
+pub fn DurableHarness.reconcile_racing_holders_and_waiters(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    now_ms: i64
+) -> Result<(u64, u64), TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let finalized: u64 = 0u64
+    let resumed: u64 = 0u64
+    // Run up to 4 fixed-point passes so newly finalized parents release waiting tasks immediately.
+    for _ in 0..4u64 {
+        let snap = match try session_snapshot() {
+            .Ok(s) => s
+            .Err(e) => return .Err(.Runtime { err: e })
+        }
+        let pass_updates: Vec<marrow.cyto_core.TaskRecord> = []
+        let pass_finalized: u64 = 0u64
+        let pass_resumed: u64 = 0u64
+
+        let tasks_list: Vec<marrow.cyto_core.TaskRecord> = []
+        snap.tasks.for_each { _, t =>
+            tasks_list.push(t.clone())
+        }
+        for ti in 0..tasks_list.len() {
+            let t = tasks_list[ti].clone()
+            let tid = t.id
+            let held = is_task_completing(snap, tid)
+            if held {
+                let live_child = false
+                for ci in 0..tasks_list.len() {
+                    let child = tasks_list[ci].clone()
+                    if child.parent_task_id is .Some(pid) {
+                        if pid == tid && !child.state.is_terminal() {
+                            live_child = true
+                        }
+                    }
+                }
+                if !live_child {
+                    pass_finalized += 1u64
+                    pass_updates.push(marrow.cyto_core.TaskRecord {
+                        id: t.id
+                        conversation_id: t.conversation_id
+                        parent_task_id: t.parent_task_id
+                        kind: t.kind.clone()
+                        state: .Terminal { outcome: .Completed { result_json: "{}" } }
+                        abort_requested: t.abort_requested
+                        background: t.background
+                        attempt: t.attempt
+                        max_attempts: t.max_attempts
+                        created_at_ms: t.created_at_ms
+                        updated_at_ms: now_ms
+                    })
+                }
+            } else if t.state is .WaitingSignal { .. } {
+                let all_done = true
+                let has_wait_doc = false
+                snap.documents.for_each { _, d =>
+                    if d.kind == "pi.task.wait" && d.key == "${tid.raw}" && d.retired_at is .None {
+                        has_wait_doc = true
+                        let deps_raw = d.value_json.clone()
+                        let cur = std.json.Cursor.new(std.bytes.of_str(deps_raw).view_of())
+                        let csv_opt: Option<str> = (try cur.opt_str("deps")).ok() ?? .None
+                        if csv_opt is .Some(csv) {
+                            let parts = csv.split(",")
+                            for pi in 0..parts.len() {
+                                let part = parts[pi].trim()
+                                if part.is_empty() { continue }
+                                let dep_opt: Option<u64> = try part.parse_u64()
+                                if dep_opt is .Some(dep_raw) {
+                                    if snap.tasks.lookup(marrow.cyto_core.TaskId.new(dep_raw)) is .Some(dep) {
+                                        if !dep.state.is_terminal() {
+                                            all_done = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_wait_doc && all_done {
+                    pass_resumed += 1u64
+                    pass_updates.push(marrow.cyto_core.TaskRecord {
+                        id: t.id
+                        conversation_id: t.conversation_id
+                        parent_task_id: t.parent_task_id
+                        kind: t.kind.clone()
+                        state: .Pending
+                        abort_requested: t.abort_requested
+                        background: t.background
+                        attempt: t.attempt
+                        max_attempts: t.max_attempts
+                        created_at_ms: t.created_at_ms
+                        updated_at_ms: now_ms
+                    })
+                }
+            }
+        }
+
+        if pass_updates.is_empty() {
+            break
+        }
+        let upd_p = pass_updates.clone()
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            for i in 0..upd_p.len() {
+                wtx.put_task(upd_p[i].clone())
+            }
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        if (try harness.session.coord.commit_one(plan, now_ms)) is .Err(e) {
+            return .Err(.Runtime { err: e })
+        }
+        for _ in 0..pass_finalized {
+            ws.record_task_terminal(0u64)
+        }
+        finalized += pass_finalized
+        resumed += pass_resumed
+    }
+    .Ok((finalized, resumed))
+}

@@ -924,3 +924,373 @@ pub fn build_subagent_spawn_invocation(
     for a in cli_args { args.push(a.clone()) }
     ("pi", args)
 }
+
+/// Runtime configuration for executing real subagent child subprocesses.
+@derive(Eq, Show)
+pub struct SubagentRunConfig {
+    pub session_cwd: str
+    pub agent_dir: str = ""
+    pub child_program: str = "pi"
+    pub child_prefix_args: Vec<str> = []
+    pub has_ui: bool = false
+    pub project_trusted: bool = false
+    pub confirm_project_agents: bool = true
+    pub max_concurrency: u64 = 4u64
+    pub sigterm_grace_ns: u64 = 500_000_000u64
+}
+
+/// Tool-facing result of running one or more subagent tasks, preserving full per-child details
+/// even when `is_error` is `true`.
+@derive(Eq, Show)
+pub struct SubagentExecutionResult {
+    pub is_error: bool = false
+    pub text: str = ""
+    pub results: Vec<SubagentSingleResult> = []
+    pub confirmation_prompts: Vec<(str, str)> = []
+    pub streaming_statuses: Vec<SubagentChildStatus> = []
+}
+
+priv fn subagent_exit_code(st: std.sys.Exit) -> i64 {
+    match st {
+        .Code(c) => c.to_i64()
+        .Signal(s) => (128u32 + s.to_u32()).to_i64()
+        _ => 1i64
+    }
+}
+
+priv fn subagent_exit_signal(st: std.sys.Exit) -> Option<str> {
+    match st {
+        .Signal(15u8) => .Some("SIGTERM")
+        .Signal(9u8) => .Some("SIGKILL")
+        .Signal(2u8) => .Some("SIGINT")
+        .Signal(s) => .Some("SIG$s")
+        _ => .None
+    }
+}
+
+priv fn extract_assistant_text_from_jsonl(jsonl: str) -> str {
+    let last_text = ""
+    for raw_line in jsonl.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || !line.starts_with("{") { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        if ext_j_kind(cur) != .Object { continue }
+        let msg_cur = match ext_j_field(cur, "message") {
+            .Some(mc) if ext_j_kind(mc) == .Object => mc
+            _ => cur
+        }
+        let role = ext_j_fstr(msg_cur, "role") ?? ""
+        if role != "assistant" { continue }
+        if ext_j_field(msg_cur, "content") is .Some(carr) && ext_j_kind(carr) == .Array {
+            let buf = std.bytes.Bytes.new()
+            let it = carr
+            while ((try it.next_elem()).ok() ?? .None) is .Some(part) {
+                if ext_j_fstr(part, "type") == .Some("text") {
+                    if ext_j_fstr(part, "text") is .Some(t) {
+                        if !buf.is_empty() { buf.push_byte(10u8) }
+                        buf.push_str(t)
+                    }
+                }
+            }
+            let s = (try buf.to_str()).ok() ?? ""
+            if !s.is_empty() { last_text = s }
+        }
+    }
+    last_text
+}
+
+priv fn count_assistant_messages_in_jsonl(jsonl: str) -> u64 {
+    let count = 0u64
+    for raw_line in jsonl.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || !line.starts_with("{") { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        if ext_j_kind(cur) != .Object { continue }
+        let msg_cur = match ext_j_field(cur, "message") {
+            .Some(mc) if ext_j_kind(mc) == .Object => mc
+            _ => cur
+        }
+        if ext_j_fstr(msg_cur, "role") == .Some("assistant") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Runs a single real subagent child process in its own process group:
+/// - Preserves `ENOENT` spawn error details when `resolved_cwd` does not exist.
+/// - Streams JSONL stdout lines and records `.Running` across tool-calling messages until close.
+/// - Escalates `SIGTERM` -> `SIGKILL` based on close state when `abort_flag` trips,
+///   preserving partial stdout/assistant details.
+pub fn run_subagent_child_live(
+    agent_cfg: SubagentAgentConfig,
+    task: str,
+    resolved_cwd: str,
+    config: SubagentRunConfig,
+    abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut streaming_statuses: Vec<SubagentChildStatus>
+) -> SubagentSingleResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
+{
+    if !((try std.sys.Fs.exists(resolved_cwd)).ok() ?? false) {
+        return SubagentSingleResult {
+            agent: agent_cfg.name.clone(),
+            agent_source: agent_cfg.source.clone(),
+            task: task.clone(),
+            status: .Failed,
+            exit_code: .None,
+            assistant_text: "",
+            stderr: "ENOENT: no such file or directory, chdir '$resolved_cwd'",
+            error_message: .Some("ENOENT: no such file or directory, chdir '$resolved_cwd'"),
+            model: agent_cfg.model.clone(),
+        }
+    }
+    let cli_args = build_subagent_cli_args(agent_cfg, task, .None, .None, [], .None, .None)
+    let cmd = std.sys.command(config.child_program)
+    for pa in config.child_prefix_args { std.sys.arg(mut cmd, pa) }
+    for ca in cli_args { std.sys.arg(mut cmd, ca) }
+    cmd.cwd = resolved_cwd.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
+        return SubagentSingleResult {
+            agent: agent_cfg.name.clone(),
+            agent_source: agent_cfg.source.clone(),
+            task: task.clone(),
+            status: .Failed,
+            stderr: "ENOENT: failed to spawn ${config.child_program}",
+            error_message: .Some("ENOENT: failed to spawn ${config.child_program}"),
+            model: agent_cfg.model.clone(),
+        }
+    }
+    let pgid = child.pid()
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let aborted = false
+    let sigterm_sent = false
+    let sigkill_deadline: Option<u64> = .None
+    let exit_st: Option<std.sys.Exit> = .None
+    let eof = false
+    let saw_running_msg = false
+
+    loop {
+        let should_abort = abort_flag.with { a => a.load(.Acquire) }
+        if should_abort && !sigterm_sent {
+            aborted = true
+            sigterm_sent = true
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+            sigkill_deadline = .Some(std.sys.Clock.now() + config.sigterm_grace_ns)
+        }
+        if sigkill_deadline is .Some(kd) && exit_st.is_none() && std.sys.Clock.now() >= kd {
+            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+            sigkill_deadline = .None
+        }
+        if exit_st.is_none() {
+            if ((try child.wait_within(15_000_000u64)).ok() ?? .None) is .Some(st) {
+                exit_st = .Some(st)
+            }
+        }
+        if !eof {
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            match try child.read_stdout_within(mut chunk, 20_000_000u64) {
+                .Ok(n) if n > 0u64 => {
+                    let piece = (try std.text.from_utf8_slice(chunk.view_of()[0..n])).ok() ?? ""
+                    out_buf.push_str(piece)
+                    if !saw_running_msg && exit_st.is_none() {
+                        let partial = (try out_buf.to_str()).ok() ?? ""
+                        if count_assistant_messages_in_jsonl(partial) > 0u64 {
+                            saw_running_msg = true
+                            streaming_statuses.push(.Running)
+                        }
+                    }
+                }
+                .Ok(0u64) => {
+                    eof = true
+                }
+                _ => ()
+            }
+        }
+        let echunk = std.bytes.Bytes.with_capacity(2048u64)
+        if (try child.read_stderr_within(mut echunk, 5_000_000u64)) is .Ok(en) && en > 0u64 {
+            let ep = (try std.text.from_utf8_slice(echunk.view_of()[0..en])).ok() ?? ""
+            err_buf.push_str(ep)
+        }
+        if exit_st.is_some() && eof {
+            break
+        }
+        if exit_st.is_some() && sigterm_sent {
+            break
+        }
+    }
+    let waited = (try child.wait()).ok()
+    let final_st: Option<std.sys.Exit> = match exit_st {
+        .Some(s) => .Some(s)
+        .None => waited
+    }
+    let stdout_str = (try out_buf.to_str()).ok() ?? ""
+    let stderr_str = (try err_buf.to_str()).ok() ?? ""
+    let assistant_text = extract_assistant_text_from_jsonl(stdout_str)
+    let exit_code: Option<i64> = match final_st {
+        .Some(s) => .Some(subagent_exit_code(s))
+        .None => .None
+    }
+    let term_sig: Option<str> = match final_st {
+        .Some(s) => subagent_exit_signal(s)
+        .None => .None
+    }
+    let res = finalize_subagent_child_result(
+        agent_cfg.name,
+        task,
+        exit_code,
+        term_sig,
+        assistant_text,
+        stderr_str,
+        stdout_str,
+        aborted
+    )
+    res.agent_source = agent_cfg.source.clone()
+    res.model = agent_cfg.model.clone()
+    if saw_running_msg {
+        streaming_statuses.push(res.status)
+    }
+    res
+}
+
+/// Executes a parsed `SubagentInvocation`:
+/// - Resolves each task's relative `cwd` against `cfg.session_cwd`.
+/// - Discovers project agents from each resolved child task `cwd`.
+/// - Collects unique confirmation prompts when `has_ui && confirm_project_agents`
+///   (confirming external task cwd agents even when `session` is trusted).
+/// - Respects `max_concurrency` and never starts queued tasks after aborting.
+/// - Marks `is_error = true` on failed children while preserving complete per-child details.
+pub fn execute_subagent_tasks(
+    invocation: SubagentInvocation,
+    config: SubagentRunConfig,
+    abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
+) -> SubagentExecutionResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
+{
+    let exec_res = SubagentExecutionResult {}
+    if invocation.tasks.is_empty() {
+        exec_res.is_error = true
+        exec_res.text = "Invalid subagent invocation: no tasks"
+        return exec_res
+    }
+    let task_cwds: Vec<str> = []
+    let task_agents: Vec<SubagentAgentConfig> = []
+    let confirm_tasks: Vec<SubagentTaskSpec> = []
+    for t in invocation.tasks {
+        let rcwd = resolve_subagent_task_cwd(config.session_cwd, t.cwd)
+        let norm_cwd = (try std.sys.Fs.resolve(rcwd)).ok() ?? rcwd
+        task_cwds.push(norm_cwd.clone())
+        let disc = discover_subagents(config.agent_dir, norm_cwd, invocation.agent_scope)
+        let found: Option<SubagentAgentConfig> = .None
+        for a in disc.agents {
+            if a.name == t.agent {
+                found = .Some(a.clone())
+                break
+            }
+        }
+        let chosen = found ?? SubagentAgentConfig {
+            name: t.agent.clone(),
+            description: "",
+            source: "unknown",
+        }
+        if chosen.source == "project" {
+            let policy = ProjectAgentConfirmPolicy {
+                session_trusted: config.project_trusted,
+                confirm_project_agents: config.confirm_project_agents,
+                has_project_agent: true,
+            }
+            if config.has_ui && needs_project_agent_confirmation(config.session_cwd, norm_cwd, policy) {
+                confirm_tasks.push(SubagentTaskSpec {
+                    agent: t.agent.clone(),
+                    task: t.task.clone(),
+                    cwd: .Some(norm_cwd.clone()),
+                })
+            }
+        }
+        task_agents.push(chosen)
+    }
+    if config.has_ui && config.confirm_project_agents && !confirm_tasks.is_empty() {
+        let unique_dirs = collect_unique_confirmation_dirs(
+            confirm_tasks,
+            config.session_cwd,
+            config.agent_dir,
+            invocation.agent_scope
+        )
+        if !unique_dirs.is_empty() {
+            let msg_buf = std.bytes.Bytes.new()
+            msg_buf.push_str("Found project-local agents in:\n")
+            for d in unique_dirs {
+                msg_buf.push_str("- $d\n")
+            }
+            let msg = (try msg_buf.to_str()).ok() ?? ""
+            exec_res.confirmation_prompts.push(("Run project-local agents?", msg))
+        }
+    }
+
+    let max_c = if config.max_concurrency == 0u64 { 1u64 } else { config.max_concurrency }
+    let batch_start = 0u64
+    while batch_start < invocation.tasks.len() {
+        let aborted_now = abort_flag.with { a => a.load(.Acquire) }
+        if aborted_now {
+            for idx in batch_start..invocation.tasks.len() {
+                let t = invocation.tasks[idx]
+                exec_res.results.push(SubagentSingleResult {
+                    agent: t.agent.clone(),
+                    task: t.task.clone(),
+                    status: .Aborted,
+                    error_message: .Some("aborted"),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+            }
+            break
+        }
+        let batch_end = if batch_start + max_c < invocation.tasks.len() {
+            batch_start + max_c
+        } else {
+            invocation.tasks.len()
+        }
+        for idx in batch_start..batch_end {
+            if (abort_flag.with { a => a.load(.Acquire) }) {
+                let t = invocation.tasks[idx]
+                exec_res.results.push(SubagentSingleResult {
+                    agent: t.agent.clone(),
+                    task: t.task.clone(),
+                    status: .Aborted,
+                    error_message: .Some("aborted"),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+                continue
+            }
+            let r = run_subagent_child_live(
+                task_agents[idx],
+                invocation.tasks[idx].task,
+                task_cwds[idx],
+                config,
+                abort_flag,
+                mut exec_res.streaming_statuses
+            )
+            r.step = .Some(idx + 1u64)
+            exec_res.results.push(r)
+        }
+        batch_start = batch_end
+    }
+    exec_res.is_error = is_subagent_result_error(exec_res.results)
+    let first_err = ""
+    for r in exec_res.results {
+        if r.status == .Failed || r.status == .Aborted {
+            first_err = format_subagent_failure_evidence(r)
+            break
+        }
+    }
+    if !first_err.is_empty() {
+        exec_res.text = first_err
+    } else if !exec_res.results.is_empty() {
+        exec_res.text = exec_res.results[exec_res.results.len() - 1u64].assistant_text.clone()
+    }
+    exec_res
+}

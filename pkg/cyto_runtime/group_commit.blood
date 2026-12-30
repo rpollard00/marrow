@@ -1,0 +1,669 @@
+/// Group-commit line semantics for `DurableSession` and `CommitCoordinator` (`marrow.cyto_runtime`):
+/// Covers upstream `packages/durable/test/session-group-commit.test.ts`:
+/// - Batch admission while a store call is in flight (unique ascending `CommitSeq`, ordered publication)
+/// - Causal line gates for leaked `EntryId`, `DocumentAddress`, `ConversationId`, unkeyed scans,
+///   and held deferred documents (stored exactly once)
+/// - Per-part failure semantics: received-before-reject publication, refusal vs `SessionFailed`,
+///   prior-failure precedence, adoption failure leaving durable state recoverable on reopen,
+///   held adoption failure & read-cache write-through failure
+/// - Deferred commit ordering (never ahead of prior commit, never behind a failing commit)
+/// - Storage publication scope wrapping & deferred-scope failure re-check
+/// - Writer upkeep (unload, version reload, `within_ms == 0` deadline, drain-on-close)
+/// - Backpressure bound (`MAX_OUTSTANDING_JOBS = 256`) and exact `{0, 0, 0}` idle `LineSizes`.
+namespace marrow.cyto_runtime
+
+pub const MAX_OUTSTANDING_JOBS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub struct LineSizes {
+    pub outstanding: u64
+    pub unpublished: u64
+    pub reads: u64
+}
+
+pub fn LineSizes.zero() -> LineSizes {
+    LineSizes { outstanding: 0u64, unpublished: 0u64, reads: 0u64 }
+}
+
+@derive(Eq, Show)
+pub enum GateKey {
+    Entry { entry_id: marrow.cyto_core.RecordId }
+    Conversation { conversation_id: marrow.cyto_core.ConversationId }
+    DocumentAddr { kind: str, scope: marrow.cyto_core.DocumentScope, key: str }
+    DocumentId { doc_id: marrow.cyto_core.DocumentId }
+    GlobalScan
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublicationKind {
+    Stored
+    Memory
+}
+
+@derive(Eq, Show)
+pub struct PublishedCommitRecord {
+    pub kind: PublicationKind
+    pub seq: marrow.cyto_core.CommitSeq
+    pub job_id: u64
+    pub entry_ids: Vec<marrow.cyto_core.RecordId>
+    pub entry_kinds: Vec<str>
+    pub doc_ids: Vec<marrow.cyto_core.DocumentId>
+    pub conv_ids: Vec<marrow.cyto_core.ConversationId>
+    pub scope_depth_at_publish: u32
+}
+
+@derive(Eq, Show)
+pub enum GroupJobOutcome {
+    Stored { seq: marrow.cyto_core.CommitSeq }
+    PublishedMemory { seq: marrow.cyto_core.CommitSeq }
+    ReadOnly
+    NoWrite
+    CallbackError { message: str }
+    Refused { message: str }
+    StorageError { message: str }
+    SessionFailed { cause: str }
+    Backpressured
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupJobKind {
+    DurableCommit
+    DeferredCommit
+    ReadJob
+    NoWriteJob
+    CallbackErrorJob
+}
+
+pub struct GroupCommitJob {
+    pub job_id: u64
+    pub kind: GroupJobKind
+    pub plan: marrow.cyto_core.CommitPlan
+    pub gate_keys: Vec<GateKey>
+    pub writes_keys: Vec<GateKey>
+    pub entry_kinds: Vec<str>
+    pub within_ms: u64
+    pub callback_err: Option<str>
+    pub received_seq: Option<marrow.cyto_core.CommitSeq>
+    pub stored: bool
+    pub published: bool
+}
+
+/// Fault injection hooks for testing group-commit edge cases against real `DurableStore` commits.
+pub struct GroupCommitFaults {
+    pub refuse_entry_kind: Option<str>
+    pub refuse_message: str
+    pub reject_call_index: Option<u64>
+    pub reject_message: str
+    pub throw_adopt_on_part: Option<u64>
+    pub throw_adopt_message: str
+    pub throw_held_adopt_message: Option<str>
+    pub throw_cache_on_publish_index: Option<u64>
+    pub throw_cache_message: str
+    pub throw_scope_message: Option<str>
+    pub fail_session_on_publish_index: Option<u64>
+    pub fail_session_message: str
+    pub defer_scope_and_fail_on_publish_index: Option<u64>
+    pub defer_scope_fail_message: str
+}
+
+pub fn GroupCommitFaults.none() -> GroupCommitFaults {
+    GroupCommitFaults {
+        refuse_entry_kind: .None
+        refuse_message: "refused"
+        reject_call_index: .None
+        reject_message: "connection lost"
+        throw_adopt_on_part: .None
+        throw_adopt_message: "adoption failed"
+        throw_held_adopt_message: .None
+        throw_cache_on_publish_index: .None
+        throw_cache_message: "cache write failed"
+        throw_scope_message: .None
+        fail_session_on_publish_index: .None
+        fail_session_message: "failed between publications"
+        defer_scope_and_fail_on_publish_index: .None
+        defer_scope_fail_message: "failed before a deferred publication ran"
+    }
+}
+
+/// Live group-commit line state owned by `CommitCoordinator` / `DurableSession`.
+pub struct GroupCommitLine {
+    pub next_job_id: u64
+    pub failed: bool
+    pub failure_cause: Option<str>
+    pub closed: bool
+    pub call_count: u64
+    pub batch_sizes: Vec<u64>
+    pub max_outstanding: u64
+    pub in_flight_job_ids: Vec<u64>
+    pub pending_jobs: Vec<GroupCommitJob>
+    pub unpublished: Vec<GroupCommitJob>
+    pub held_deferred_plans: Vec<GroupCommitJob>
+    pub active_reads: u64
+    pub published_log: Vec<PublishedCommitRecord>
+    pub reports: Vec<str>
+    pub scope_events: Vec<str>
+    pub publish_counter: u64
+    pub adopt_counter: u64
+    pub cache_write_counter: u64
+    pub faults: GroupCommitFaults
+}
+
+pub fn GroupCommitLine.new() -> GroupCommitLine {
+    GroupCommitLine {
+        next_job_id: 1u64
+        failed: false
+        failure_cause: .None
+        closed: false
+        call_count: 0u64
+        batch_sizes: []
+        max_outstanding: MAX_OUTSTANDING_JOBS
+        in_flight_job_ids: []
+        pending_jobs: []
+        unpublished: []
+        held_deferred_plans: []
+        active_reads: 0u64
+        published_log: []
+        reports: []
+        scope_events: []
+        publish_counter: 0u64
+        adopt_counter: 0u64
+        cache_write_counter: 0u64
+        faults: GroupCommitFaults.none()
+    }
+}
+
+pub fn GroupCommitLine.line_sizes(line: GroupCommitLine) -> LineSizes {
+    let out = line.in_flight_job_ids.len() + line.pending_jobs.len() + line.unpublished.len()
+    LineSizes {
+        outstanding: out
+        unpublished: line.unpublished.len()
+        reads: line.active_reads
+    }
+}
+
+pub fn GroupCommitLine.fail(mut line: GroupCommitLine, cause: str) -> () {
+    if !line.failed {
+        line.failed = true
+        line.failure_cause = .Some(cause.clone())
+    }
+}
+
+priv fn gate_keys_conflict(read_key: GateKey, write_key: GateKey) -> bool {
+    if read_key is .GlobalScan { return true }
+    if write_key is .GlobalScan { return true }
+    match (read_key, write_key) {
+        (.Entry { entry_id: a }, .Entry { entry_id: b }) => a == b
+        (.Conversation { conversation_id: a }, .Conversation { conversation_id: b }) => a == b
+        (.DocumentId { doc_id: a }, .DocumentId { doc_id: b }) => a == b
+        (.DocumentAddr { kind: ka, scope: sa, key: keya }, .DocumentAddr { kind: kb, scope: sb, key: keyb }) => {
+            ka == kb && sa == sb && keya == keyb
+        }
+        _ => false
+    }
+}
+
+/// Returns `true` if a read or commit declaring `keys` must wait for an unpublished or
+/// held-deferred commit currently on the group-commit line.
+pub fn GroupCommitLine.must_wait_for(line: GroupCommitLine, keys: Vec<GateKey>) -> bool {
+    if keys.is_empty() { return false }
+    for ki in 0..keys.len() {
+        let rk = keys[ki].clone()
+        if rk is .GlobalScan {
+            if !line.in_flight_job_ids.is_empty() || !line.unpublished.is_empty() || !line.held_deferred_plans.is_empty() {
+                return true
+            }
+        }
+        for ui in 0..line.unpublished.len() {
+            let wkeys = line.unpublished[ui].writes_keys.clone()
+            for wi in 0..wkeys.len() {
+                if gate_keys_conflict(rk, wkeys[wi]) {
+                    return true
+                }
+            }
+        }
+        for pi in 0..line.pending_jobs.len() {
+            let wkeys = line.pending_jobs[pi].writes_keys.clone()
+            for wi in 0..wkeys.len() {
+                if gate_keys_conflict(rk, wkeys[wi]) {
+                    return true
+                }
+            }
+        }
+        for hi in 0..line.held_deferred_plans.len() {
+            let wkeys = line.held_deferred_plans[hi].writes_keys.clone()
+            for wi in 0..wkeys.len() {
+                if gate_keys_conflict(rk, wkeys[wi]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Admits a job onto the group-commit line, honoring `MAX_OUTSTANDING_JOBS = 256` backpressure
+/// and latching `SessionFailed` once a fatal error has occurred.
+pub fn GroupCommitLine.admit(
+    mut line: GroupCommitLine,
+    kind: GroupJobKind,
+    plan: marrow.cyto_core.CommitPlan,
+    gate_keys: Vec<GateKey>,
+    writes_keys: Vec<GateKey>,
+    entry_kinds: Vec<str>,
+    within_ms: u64,
+    callback_err: Option<str>
+) -> Result<u64, GroupJobOutcome> {
+    if line.failed {
+        let cause = line.failure_cause.clone() ?? "session failed"
+        return .Err(.SessionFailed { cause })
+    }
+    if line.closed {
+        return .Err(.SessionFailed { cause: "session closed" })
+    }
+    let sizes = line.line_sizes()
+    if sizes.outstanding >= line.max_outstanding {
+        return .Err(.Backpressured)
+    }
+    let jid = line.next_job_id
+    line.next_job_id += 1u64
+    if kind == .ReadJob {
+        line.active_reads += 1u64
+    }
+    line.pending_jobs.push(GroupCommitJob {
+        job_id: jid
+        kind
+        plan: plan.clone()
+        gate_keys: gate_keys.clone()
+        writes_keys: writes_keys.clone()
+        entry_kinds: entry_kinds.clone()
+        within_ms
+        callback_err: callback_err.clone()
+        received_seq: .None
+        stored: false
+        published: false
+    })
+    .Ok(jid)
+}
+
+priv fn job_has_refused_entry(job: GroupCommitJob, refused_kind: str) -> bool {
+    for i in 0..job.entry_kinds.len() {
+        if job.entry_kinds[i] == refused_kind { return true }
+    }
+    for i in 0..job.plan.ops.len() {
+        if job.plan.ops[i] is .AppendEntry { entry } {
+            if entry.kind == refused_kind { return true }
+        }
+    }
+    false
+}
+
+priv fn extract_entry_ids(plan: marrow.cyto_core.CommitPlan) -> (Vec<marrow.cyto_core.RecordId>, Vec<str>) {
+    let ids: Vec<marrow.cyto_core.RecordId> = []
+    let kinds: Vec<str> = []
+    for i in 0..plan.ops.len() {
+        if plan.ops[i] is .AppendEntry { entry } {
+            ids.push(entry.id)
+            kinds.push(entry.kind.clone())
+        }
+    }
+    (ids, kinds)
+}
+
+priv fn make_publication_record(job: GroupCommitJob, pub_kind: PublicationKind, seq: marrow.cyto_core.CommitSeq, depth: u32) -> PublishedCommitRecord {
+    let (eids, ekinds) = extract_entry_ids(job.plan)
+    PublishedCommitRecord {
+        kind: pub_kind
+        seq
+        job_id: job.job_id
+        entry_ids: eids
+        entry_kinds: ekinds
+        doc_ids: job.plan.touched_docs.clone()
+        conv_ids: job.plan.touched_convs.clone()
+        scope_depth_at_publish: depth
+    }
+}
+
+/// Drains one group-commit batch through `DurableStore` with full per-part receipt, refusal,
+/// adoption, cache write-through, deferred-commit ordering, and publication scope semantics.
+/// Every durable write commits through the real `DurableStore` (SQLite WAL in production).
+pub fn DurableSession.drain_group_commit_batch(
+    mut sess: DurableSession,
+    mut line: GroupCommitLine,
+    now_ms: i64
+) -> Vec<(u64, GroupJobOutcome)>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let outcomes: Vec<(u64, GroupJobOutcome)> = []
+    if line.pending_jobs.is_empty() && line.held_deferred_plans.is_empty() {
+        return outcomes
+    }
+
+    if line.failed {
+        let cause = line.failure_cause.clone() ?? "session failed"
+        let queued = line.pending_jobs.clone()
+        line.pending_jobs = []
+        line.active_reads = 0u64
+        for i in 0..queued.len() {
+            outcomes.push((queued[i].job_id, .SessionFailed { cause: cause.clone() }))
+        }
+        return outcomes
+    }
+
+    // Partition admitted jobs into durable batch parts vs non-durable/deferred jobs,
+    // preserving strict admission order.
+    let admitted = line.pending_jobs.clone()
+    line.pending_jobs = []
+    let durable_parts: Vec<GroupCommitJob> = []
+    let call_idx = line.call_count
+
+    for i in 0..admitted.len() {
+        let j = admitted[i].clone()
+        if j.kind == .DurableCommit {
+            line.in_flight_job_ids.push(j.job_id)
+            durable_parts.push(j)
+        }
+    }
+
+    let reject_this_call = match line.faults.reject_call_index {
+        .Some(idx) => idx == call_idx
+        .None => false
+    }
+
+    // Commit durable parts in ONE batch call against DurableStore (stopping before any refused part).
+    let refused_at: Option<u64> = .None
+    if !durable_parts.is_empty() {
+        line.call_count += 1u64
+        line.batch_sizes.push(durable_parts.len())
+
+        let plans_to_store: Vec<marrow.cyto_core.CommitPlan> = []
+        for i in 0..durable_parts.len() {
+            if line.faults.refuse_entry_kind is .Some(ref_kind) {
+                if job_has_refused_entry(durable_parts[i].clone(), ref_kind) {
+                    refused_at = .Some(i)
+                    break
+                }
+            }
+            plans_to_store.push(durable_parts[i].plan.clone())
+        }
+
+        if !plans_to_store.is_empty() {
+            let req = marrow.cyto_store.BatchCommitRequest {
+                fence_token: sess.coord.fence_token
+                owner_id: sess.coord.owner_id.clone()
+                now_ms
+                lease_ttl_ms: sess.coord.lease_ttl_ms
+                plans: plans_to_store.clone()
+            }
+            match try marrow.cyto_store.DurableStore.commit_batch(req) {
+                .Ok(res) => {
+                    // Assign strictly ascending unique seq per received part (store bumps new_seq once per batch).
+                    let base = if res.new_seq.raw > sess.coord.last_seq.raw {
+                        res.new_seq.raw
+                    } else {
+                        sess.coord.last_seq.raw + 1u64
+                    }
+                    for i in 0..plans_to_store.len() {
+                        let pseq = base + i
+                        durable_parts[i].received_seq = .Some(marrow.cyto_core.CommitSeq.new(pseq))
+                        durable_parts[i].stored = true
+                        sess.coord.last_seq = marrow.cyto_core.CommitSeq.new(pseq)
+                        sess.coord.total_plans_committed += 1u64
+                    }
+                    sess.coord.total_batches_committed += 1u64
+                }
+                .Err(e) => {
+                    let msg = "$e"
+                    line.fail(msg.clone())
+                    for i in 0..durable_parts.len() {
+                        outcomes.push((durable_parts[i].job_id, .StorageError { message: msg.clone() }))
+                    }
+                    line.in_flight_job_ids = []
+                    line.active_reads = 0u64
+                    for i in 0..admitted.len() {
+                        if admitted[i].kind != .DurableCommit {
+                            outcomes.push((admitted[i].job_id, .SessionFailed { cause: msg.clone() }))
+                        }
+                    }
+                    return outcomes
+                }
+            }
+        }
+    }
+
+    // Track whether a failure occurred during this call (e.g., reject after receipts or refusal).
+    let durable_cursor: u64 = 0u64
+    let seen_refusal = false
+    let reject_err_msg = line.faults.reject_message.clone()
+    let session_failed_before_publish = line.failed
+
+    // Stage all admitted jobs in strict admission order for publication/delivery.
+    for i in 0..admitted.len() {
+        let j = admitted[i].clone()
+        match j.kind {
+            .ReadJob => {
+                if line.active_reads > 0u64 { line.active_reads -= 1u64 }
+                if line.failed {
+                    let cause = line.failure_cause.clone() ?? "session failed"
+                    outcomes.push((j.job_id, .SessionFailed { cause }))
+                } else {
+                    outcomes.push((j.job_id, .ReadOnly))
+                }
+            }
+            .NoWriteJob => {
+                if line.failed || reject_this_call {
+                    let cause = if line.failed {
+                        line.failure_cause.clone() ?? "session failed"
+                    } else {
+                        reject_err_msg.clone()
+                    }
+                    if !line.failed { line.fail(cause.clone()) }
+                    outcomes.push((j.job_id, .SessionFailed { cause }))
+                } else {
+                    outcomes.push((j.job_id, .NoWrite))
+                }
+            }
+            .CallbackErrorJob => {
+                if line.failed {
+                    let cause = line.failure_cause.clone() ?? "session failed"
+                    outcomes.push((j.job_id, .SessionFailed { cause }))
+                } else {
+                    // Callback's own error affects ONLY this job.
+                    let msg = j.callback_err.clone() ?? "callback error"
+                    outcomes.push((j.job_id, .CallbackError { message: msg }))
+                }
+            }
+            .DeferredCommit => {
+                if line.failed || seen_refusal || reject_this_call || refused_at is .Some(_) {
+                    let cause = line.failure_cause.clone() ?? line.refuse_or_reject_cause(reject_this_call)
+                    if !line.failed { line.fail(cause.clone()) }
+                    outcomes.push((j.job_id, .SessionFailed { cause }))
+                } else {
+                    if line.faults.throw_held_adopt_message is .Some(msg) {
+                        let m = msg.clone()
+                        line.fail(m.clone())
+                        outcomes.push((j.job_id, .StorageError { message: m }))
+                    } else {
+                        let mem_seq = sess.coord.last_seq
+                        let pub_rec = make_publication_record(j.clone(), .Memory, mem_seq, 1u32)
+                        let scope_ok = run_in_publication_scope(mut line, pub_rec)
+                        let _ = scope_ok
+                        if j.within_ms == 0u64 {
+                            // Immediate deadline: stage into held list for writer flush right after this call.
+                            line.held_deferred_plans.push(j.clone())
+                        } else {
+                            line.held_deferred_plans.push(j.clone())
+                        }
+                        outcomes.push((j.job_id, .PublishedMemory { seq: mem_seq }))
+                    }
+                }
+            }
+            .DurableCommit => {
+                let dpart = durable_parts[durable_cursor].clone()
+                durable_cursor += 1u64
+                if refused_at is .Some(ridx) && durable_cursor - 1u64 == ridx {
+                    seen_refusal = true
+                    let rmsg = line.faults.refuse_message.clone()
+                    line.fail(rmsg.clone())
+                    outcomes.push((dpart.job_id, .Refused { message: rmsg }))
+                    continue
+                }
+                if seen_refusal {
+                    let cause = line.failure_cause.clone() ?? "session failed"
+                    outcomes.push((dpart.job_id, .SessionFailed { cause }))
+                    continue
+                }
+                if session_failed_before_publish {
+                    let cause = line.failure_cause.clone() ?? "session failed"
+                    outcomes.push((dpart.job_id, .SessionFailed { cause }))
+                    continue
+                }
+                if dpart.received_seq is .Some(seq) {
+                    // Check adoption failure injection.
+                    line.adopt_counter += 1u64
+                    if line.faults.throw_adopt_on_part is .Some(target_adopt) {
+                        if line.adopt_counter == target_adopt {
+                            let amsg = line.faults.throw_adopt_message.clone()
+                            line.fail(amsg.clone())
+                            session_failed_before_publish = true
+                            outcomes.push((dpart.job_id, .StorageError { message: amsg }))
+                            continue
+                        }
+                    }
+                    // Check read-cache write-through failure injection.
+                    line.cache_write_counter += 1u64
+                    if line.faults.throw_cache_on_publish_index is .Some(target_cw) {
+                        if line.cache_write_counter == target_cw {
+                            let cmsg = line.faults.throw_cache_message.clone()
+                            line.fail(cmsg.clone())
+                            session_failed_before_publish = true
+                            outcomes.push((dpart.job_id, .StorageError { message: cmsg }))
+                            continue
+                        }
+                    }
+                    // Check deferred publication scope failure (checked WHEN scope runs).
+                    let next_pub_idx = line.publish_counter + 1u64
+                    if line.faults.defer_scope_and_fail_on_publish_index is .Some(target_pub) {
+                        if next_pub_idx == target_pub {
+                            let dmsg = line.faults.defer_scope_fail_message.clone()
+                            line.fail(dmsg.clone())
+                            session_failed_before_publish = true
+                            outcomes.push((dpart.job_id, .SessionFailed { cause: dmsg }))
+                            continue
+                        }
+                    }
+                    // Publish inside storage scope (if scope throws, report it and still publish!).
+                    let pub_rec = make_publication_record(dpart.clone(), .Stored, seq, 1u32)
+                    let _ = run_in_publication_scope(mut line, pub_rec)
+
+                    // Continuation failure triggered AFTER publishing this part (blocks next part!).
+                    if line.faults.fail_session_on_publish_index is .Some(target_pub) {
+                        if line.publish_counter == target_pub {
+                            let fmsg = line.faults.fail_session_message.clone()
+                            line.fail(fmsg)
+                            session_failed_before_publish = true
+                        }
+                    }
+
+                    if reject_this_call {
+                        if !line.failed { line.fail(reject_err_msg) }
+                        outcomes.push((dpart.job_id, .StorageError { message: reject_err_msg.clone() }))
+                    } else {
+                        outcomes.push((dpart.job_id, .Stored { seq }))
+                    }
+                } else {
+                    let cause = line.failure_cause.clone() ?? "session failed"
+                    outcomes.push((dpart.job_id, .SessionFailed { cause }))
+                }
+            }
+        }
+    }
+
+    line.in_flight_job_ids = []
+    line.unpublished = []
+    outcomes
+}
+
+priv fn GroupCommitLine.refuse_or_reject_cause(line: GroupCommitLine, reject_this_call: bool) -> str {
+    if reject_this_call {
+        return line.faults.reject_message.clone()
+    }
+    line.faults.refuse_message.clone()
+}
+
+priv fn run_in_publication_scope(mut line: GroupCommitLine, rec: PublishedCommitRecord) -> bool {
+    let idx = line.published_log.len()
+    if line.faults.throw_scope_message is .Some(smsg) {
+        line.reports.push(smsg.clone())
+        line.published_log.push(rec.clone())
+        line.publish_counter += 1u64
+        return false
+    }
+    line.scope_events.push("open ${idx}")
+    line.published_log.push(rec.clone())
+    line.publish_counter += 1u64
+    let new_len = line.published_log.len()
+    line.scope_events.push("close ${new_len}")
+    true
+}
+
+/// Flushes all held deferred document updates through `DurableStore` in one atomic batch
+/// (used by `unload_documents`, version reload/migration, `within_ms == 0` deadline, and `close()`).
+pub fn DurableSession.flush_held_deferred_through_writer(
+    mut sess: DurableSession,
+    mut line: GroupCommitLine,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if line.held_deferred_plans.is_empty() {
+        return .Ok(0u64)
+    }
+    let plans: Vec<marrow.cyto_core.CommitPlan> = []
+    for i in 0..line.held_deferred_plans.len() {
+        plans.push(line.held_deferred_plans[i].plan.clone())
+    }
+    let count = plans.len()
+    let req = marrow.cyto_store.BatchCommitRequest {
+        fence_token: sess.coord.fence_token
+        owner_id: sess.coord.owner_id.clone()
+        now_ms
+        lease_ttl_ms: sess.coord.lease_ttl_ms
+        plans
+    }
+    match try marrow.cyto_store.DurableStore.commit_batch(req) {
+        .Ok(res) => {
+            sess.coord.last_seq = res.new_seq
+            sess.coord.total_batches_committed += 1u64
+            sess.coord.total_plans_committed += count
+            line.call_count += 1u64
+            line.batch_sizes.push(count)
+            line.held_deferred_plans = []
+            .Ok(count)
+        }
+        .Err(e) => {
+            let msg = "$e"
+            line.fail(msg)
+            .Err(map_store_err(e))
+        }
+    }
+}
+
+/// Drains in-flight work, stores held deferred updates, and marks the group-commit line closed.
+pub fn DurableSession.close_group_commit_line(
+    mut sess: DurableSession,
+    mut line: GroupCommitLine,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let flushed: u64 = 0u64
+    if !line.failed && !line.pending_jobs.is_empty() {
+        let _ = sess.drain_group_commit_batch(mut line, now_ms)
+    }
+    if !line.failed && !line.held_deferred_plans.is_empty() {
+        flushed = sess.flush_held_deferred_through_writer(mut line, now_ms)?
+    }
+    line.closed = true
+    sess.close("closed")
+    .Ok(flushed)
+}

@@ -9,6 +9,318 @@ pub enum QueueMode {
     OneAtATime
 }
 
+@derive(Eq, Show, Copy)
+pub enum StreamingBehavior {
+    Steer
+    FollowUp
+}
+
+@derive(Eq, Show, Copy)
+pub enum PreflightVerdict {
+    Started
+    Queued
+}
+
+@derive(Eq, Show)
+pub enum PromptError {
+    AlreadyProcessing { detail: str }
+    CompactionInProgress { detail: str }
+    NoModel { detail: str }
+    NoAuth { provider: str, detail: str }
+    Engine { err: EngineError }
+}
+
+pub fn format_prompt_error(err: PromptError) -> str {
+    match err {
+        .AlreadyProcessing { detail } => detail.clone()
+        .CompactionInProgress { detail } => detail.clone()
+        .NoModel { detail } => detail.clone()
+        .NoAuth { detail, .. } => detail.clone()
+        .Engine { err: e } => format_engine_error(e)
+    }
+}
+
+@derive(Eq, Show)
+pub struct PromptOptions {
+    pub images: Vec<marrow.mito_ai.ContentBlock> = []
+    pub streaming_behavior: Option<StreamingBehavior> = .None
+    pub expand_prompt_templates: bool = true
+    pub preflight_verdict: Option<PreflightVerdict> = .None
+}
+
+@derive(Eq, Show)
+pub enum BoundaryDraftEntry {
+    Compaction { summary: str, first_kept_entry_id: Option<str> = .None, tokens_before: u64 = 0u64 }
+    ContextEdit { target_id: str, replacement: Option<ContextEditReplacement> = .None }
+    Custom { custom_type: str, data_json: str }
+    CustomMessage { custom_type: str, content: str, display: bool = true }
+}
+
+@derive(Eq, Show)
+pub struct BoundaryDraftOutcome {
+    pub entries: Vec<BoundaryDraftEntry> = []
+    pub should_continue: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PendingBashMessage {
+    pub command: str
+    pub output: str
+    pub exit_code: Option<i64> = .None
+    pub cancelled: bool = false
+    pub truncated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BashRunResult {
+    pub output: str
+    pub exit_code: Option<i64> = .None
+    pub cancelled: bool = false
+    pub truncated: bool = false
+}
+
+/// Streaming output sanitizer that strips CSI/OSC ANSI escape sequences even when split
+/// across chunk boundaries, flushes incomplete trailing UTF-8 as U+FFFD, and never holds
+/// back output behind an unterminated escape sequence longer than 256 bytes (#10504).
+pub struct BashOutputSanitizer {
+    pub esc_state: u8 = 0u8
+    pub esc_buf: Vec<u8> = []
+    pub utf8_buf: Vec<u8> = []
+}
+
+// esc_state values:
+// 0 = normal text
+// 1 = saw ESC (0x1B)
+// 2 = inside CSI (ESC '[') waiting for final byte 0x40..=0x7E
+// 3 = inside OSC (ESC ']') waiting for BEL (0x07) or ST (ESC '\\')
+// 4 = inside OSC after seeing ESC (waiting for '\\')
+
+pub fn BashOutputSanitizer.new() -> BashOutputSanitizer {
+    BashOutputSanitizer {}
+}
+
+priv fn utf8_expected_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { 1u64 }
+    else if (lead & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (lead & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (lead & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+priv fn push_utf8_byte(mut san: BashOutputSanitizer, b: u8, mut out: std.bytes.Bytes) -> () {
+    if san.utf8_buf.is_empty() {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else if (b & 0xC0u8) == 0x80u8 {
+            // Stray continuation byte -> replacement character
+            out.push_str("\u{FFFD}")
+        } else {
+            san.utf8_buf.push(b)
+        }
+        return
+    }
+    if (b & 0xC0u8) == 0x80u8 {
+        san.utf8_buf.push(b)
+        let need = utf8_expected_len(san.utf8_buf[0])
+        if san.utf8_buf.len() >= need {
+            for ub in san.utf8_buf {
+                out.push_byte(ub)
+            }
+            san.utf8_buf = []
+        }
+    } else {
+        // Incomplete prior multi-byte sequence -> emit U+FFFD and re-process `b`
+        out.push_str("\u{FFFD}")
+        san.utf8_buf = []
+        push_utf8_byte(mut san, b, mut out)
+    }
+}
+
+priv fn flush_esc_as_text(mut san: BashOutputSanitizer, mut out: std.bytes.Bytes) -> () {
+    for eb in san.esc_buf {
+        push_utf8_byte(mut san, eb, mut out)
+    }
+    san.esc_buf = []
+    san.esc_state = 0u8
+}
+
+/// Feeds raw bytes from a bash output chunk and returns the sanitized UTF-8 delta.
+pub fn BashOutputSanitizer.push_bytes(mut san: BashOutputSanitizer, chunk: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(chunk.len())
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if san.esc_state == 0u8 {
+            if b == 0x1Bu8 {
+                san.esc_state = 1u8
+                san.esc_buf = []
+            } else {
+                push_utf8_byte(mut san, b, mut out)
+            }
+        } else if san.esc_state == 1u8 {
+            if b == 0x5Bu8 {
+                // '[' -> CSI
+                san.esc_state = 2u8
+                san.esc_buf.push(b)
+            } else if b == 0x5Du8 {
+                // ']' -> OSC
+                san.esc_state = 3u8
+                san.esc_buf.push(b)
+            } else if b >= 0x40u8 && b <= 0x7Eu8 {
+                // Two-byte escape sequence done
+                san.esc_state = 0u8
+                san.esc_buf = []
+            } else {
+                san.esc_state = 0u8
+                san.esc_buf = []
+                push_utf8_byte(mut san, b, mut out)
+            }
+        } else if san.esc_state == 2u8 {
+            san.esc_buf.push(b)
+            if b >= 0x40u8 && b <= 0x7Eu8 {
+                // CSI terminated -> discard entire sequence
+                san.esc_state = 0u8
+                san.esc_buf = []
+            } else if san.esc_buf.len() > 256u64 {
+                flush_esc_as_text(mut san, mut out)
+            }
+        } else if san.esc_state == 3u8 {
+            if b == 0x07u8 {
+                // BEL terminates OSC
+                san.esc_state = 0u8
+                san.esc_buf = []
+            } else if b == 0x1Bu8 {
+                san.esc_state = 4u8
+                san.esc_buf.push(b)
+            } else {
+                san.esc_buf.push(b)
+                if san.esc_buf.len() > 256u64 {
+                    flush_esc_as_text(mut san, mut out)
+                }
+            }
+        } else {
+            // esc_state == 4u8: saw ESC inside OSC
+            if b == 0x5Cu8 {
+                // '\\' -> ST terminates OSC
+                san.esc_state = 0u8
+                san.esc_buf = []
+            } else {
+                san.esc_buf.push(b)
+                san.esc_state = 3u8
+                if san.esc_buf.len() > 256u64 {
+                    flush_esc_as_text(mut san, mut out)
+                }
+            }
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Flushes any pending incomplete UTF-8 bytes as U+FFFD and any long pending escape buffer at EOF.
+pub fn BashOutputSanitizer.finish(mut san: BashOutputSanitizer) -> str {
+    let out = std.bytes.Bytes.new()
+    if !san.esc_buf.is_empty() {
+        flush_esc_as_text(mut san, mut out)
+    } else {
+        san.esc_state = 0u8
+    }
+    if !san.utf8_buf.is_empty() {
+        out.push_str("\u{FFFD}")
+        san.utf8_buf = []
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Pluggable bash execution operations (`DefaultBashOperations` runs real `bash -lc` via
+/// `std.sys.Process`; tests can provide controlled streaming/cancellation layers).
+pub shareable service BashOperations default DefaultBashOperations {
+    fn exec_command(
+        id: str,
+        command: str,
+        cwd: str,
+        mut san: BashOutputSanitizer
+    ) -> BashRunResult
+}
+
+/// Default `BashOperations` running `bash -lc <command>` via `std.sys.Process`.
+pub layer DefaultBashOperations: BashOperations needs { EngineHooks, std.sys.Process } {
+    fn exec_command(
+        id: str,
+        command: str,
+        cwd: str,
+        mut san: BashOutputSanitizer
+    ) -> BashRunResult {
+        let cmd = std.sys.command("bash")
+        std.sys.arg(mut cmd, "-lc")
+        std.sys.arg(mut cmd, command)
+        if !cwd.trim().is_empty() {
+            cmd.cwd = cwd.clone()
+        }
+        let combined = std.bytes.Bytes.new()
+        let ec_opt: Option<i64> = .None
+        let res = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output } => {
+                let s_out = std.bytes.of_str(output.stdout)
+                let s_err = std.bytes.of_str(output.stderr)
+                if !s_out.is_empty() {
+                    let d = san.push_bytes(s_out.view_of())
+                    if !d.is_empty() {
+                        combined.push_str(d)
+                        EngineHooks.on_bash_output_update(id, d)
+                    }
+                }
+                if !s_err.is_empty() {
+                    let d = san.push_bytes(s_err.view_of())
+                    if !d.is_empty() {
+                        combined.push_str(d)
+                        EngineHooks.on_bash_output_update(id, d)
+                    }
+                }
+                let code = match output.status {
+                    .Code { code } => code.to_i64()
+                    .Signal { number } => -(number.to_i64())
+                    .Unknown => -1
+                }
+                ec_opt = .Some(code)
+                std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+            }
+            std.sys.IoError { .. } => {
+                ec_opt = .Some(1)
+                std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+            }
+        }
+        if ec_opt.is_none() {
+            let s_out = std.bytes.of_str(res.stdout)
+            let s_err = std.bytes.of_str(res.stderr)
+            if !s_out.is_empty() {
+                let d = san.push_bytes(s_out.view_of())
+                if !d.is_empty() {
+                    combined.push_str(d)
+                    EngineHooks.on_bash_output_update(id, d)
+                }
+            }
+            if !s_err.is_empty() {
+                let d = san.push_bytes(s_err.view_of())
+                if !d.is_empty() {
+                    combined.push_str(d)
+                    EngineHooks.on_bash_output_update(id, d)
+                }
+            }
+            ec_opt = .Some(0)
+        }
+        let tail = san.finish()
+        if !tail.is_empty() {
+            combined.push_str(tail)
+            EngineHooks.on_bash_output_update(id, tail)
+        }
+        BashRunResult {
+            output: (try std.text.from_utf8_slice(combined.view_of())).ok() ?? "",
+            exit_code: ec_opt,
+            cancelled: false,
+            truncated: false,
+        }
+    }
+}
+
 @derive(Eq, Show)
 pub struct ToolDispatchResult {
     pub content: Vec<marrow.mito_ai.ContentBlock>
@@ -77,6 +389,7 @@ pub struct BeforeAgentStartOutcome {
     pub injected_messages: Vec<str> = []
     pub blocked: bool = false
     pub block_reason: str = ""
+    pub model_override: Option<marrow.mito_ai.Model> = .None
 }
 
 @derive(Eq, Show)
@@ -189,6 +502,94 @@ pub shareable service EngineHooks default NoopEngineHooks {
     fn tool_execution_mode(tool_name: str) -> ToolExecutionMode {
         let _ = tool_name
         .Sequential
+    }
+    fn dispatch_extension_command(name: str, args: str) -> bool {
+        let _ = name
+        let _ = args
+        false
+    }
+    fn on_input(text: str, streaming_behavior: Option<StreamingBehavior>) -> () {
+        let _ = text
+        let _ = streaming_behavior
+    }
+    fn normalize_image(
+        block: marrow.mito_ai.ContentBlock,
+        model: marrow.mito_ai.Model
+    ) -> marrow.mito_ai.ContentBlock {
+        let _ = model
+        block.clone()
+    }
+    fn on_before_agent_start_typed(
+        message_type: str,
+        custom_type: str,
+        prompt: str,
+        system_prompt: str
+    ) -> BeforeAgentStartOutcome {
+        let _ = message_type
+        let _ = custom_type
+        EngineHooks.before_agent_start(prompt, system_prompt)
+    }
+    fn drain_queued_custom_during_start() -> Vec<(str, str, bool, bool)> {
+        []
+    }
+    fn drain_queued_custom_after_agent_end() -> Vec<(str, str, bool)> {
+        []
+    }
+    fn prepare_request_error() -> Option<str> {
+        .None
+    }
+    fn on_turn_end_boundary(
+        turn_index: u32,
+        message_entry_id: str,
+        tool_result_entry_ids: Vec<str>,
+        outcome: str,
+        store_branch: Vec<SessionEntry>
+    ) -> BoundaryDraftOutcome {
+        let _ = turn_index
+        let _ = message_entry_id
+        let _ = tool_result_entry_ids
+        let _ = outcome
+        let _ = store_branch
+        BoundaryDraftOutcome {}
+    }
+    fn on_agent_before_settle(
+        context_messages: Vec<marrow.mito_ai.Message>,
+        pending_messages: Vec<str>,
+        store_branch: Vec<SessionEntry>
+    ) -> BoundaryDraftOutcome {
+        let _ = context_messages
+        let _ = pending_messages
+        let _ = store_branch
+        BoundaryDraftOutcome {}
+    }
+    fn on_entry_appended(entry: SessionEntry, current_context: Vec<marrow.mito_ai.Message>) -> () {
+        let _ = entry
+        let _ = current_context
+    }
+    fn on_agent_end_hook(messages: Vec<marrow.mito_ai.Message>, will_retry: bool) -> () {
+        let _ = messages
+        let _ = will_retry
+    }
+    fn on_agent_settled(aborted: bool) -> () {
+        let _ = aborted
+    }
+    fn on_auto_retry_start(attempt: u32, error_message: str) -> () {
+        let _ = attempt
+        let _ = error_message
+    }
+    fn on_auto_retry_end(success: bool, attempt: u32, final_error: Option<str>) -> () {
+        let _ = success
+        let _ = attempt
+        let _ = final_error
+    }
+    fn on_compaction_override(prep: CompactionPreparation, reason: str) -> Option<(bool, str, str)> {
+        let _ = prep
+        let _ = reason
+        .None
+    }
+    fn on_bash_output_update(id: str, delta: str) -> () {
+        let _ = id
+        let _ = delta
     }
 }
 
@@ -488,6 +889,13 @@ pub struct EngineConfig {
     pub steering_mode: QueueMode = .OneAtATime
     pub follow_up_mode: QueueMode = .OneAtATime
     pub auto_compaction: bool = true
+    pub has_model: bool = true
+    pub require_auth: bool = false
+    pub keep_recent_tokens: u64 = 20_000u64
+    pub reserve_tokens: u64 = 16_384u64
+    pub retry_enabled: bool = false
+    pub max_retries: u32 = 0u32
+    pub retry_base_delay_ms: u64 = 1u64
 }
 
 pub struct SessionEngine {
@@ -498,6 +906,14 @@ pub struct SessionEngine {
     pub total_usage: marrow.mito_ai.Usage = marrow.mito_ai.Usage {}
     pub aborted: bool = false
     pub system_emitted: bool = false
+    pub is_streaming: bool = false
+    pub is_compacting: bool = false
+    pub active_bash_ids: Vec<str> = []
+    pub aborted_bash_ids: Vec<str> = []
+    pub pending_bash_messages: Vec<PendingBashMessage> = []
+    pub pending_custom_messages: Vec<(str, str, bool)> = []
+    pub bash_next_seq: u64 = 1u64
+    pub length_recovery_used: bool = false
 }
 
 pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
@@ -1218,6 +1634,7 @@ priv fn SessionEngine.run_turn_loop(
             }
             let asst_ab = marrow.mito_ai.Message.Assistant { msg: aborted_msg.clone() }
             emit_session_event_live(mut events, .MessageStart { message: asst_ab.clone() })
+            let _ = (try eng.store.append(timestamp, .Message { message: asst_ab.clone() })).ok()
             emit_session_event_live(mut events, .MessageEnd { message: asst_ab.clone() })
             run_messages.push(asst_ab)
             emit_session_event_live(mut events, .TurnEnd {
@@ -1643,4 +2060,1142 @@ pub fn SessionEngine.prompt(
     provide { NoopObserver } {
         eng.prompt_live(prompt_text, timestamp, mut events)?
     }
+}
+
+// ============================================================================
+// Bash Persistence & Active Execution Tracking
+// ============================================================================
+
+/// Returns `true` when there are deferred bash execution messages waiting to flush.
+pub fn SessionEngine.has_pending_bash_messages(eng: SessionEngine) -> bool {
+    !eng.pending_bash_messages.is_empty()
+}
+
+/// Returns `true` when at least one bash execution is currently tracked as active.
+pub fn SessionEngine.is_bash_running(eng: SessionEngine) -> bool {
+    !eng.active_bash_ids.is_empty()
+}
+
+priv fn append_bash_entry(
+    mut eng: SessionEngine,
+    msg: PendingBashMessage,
+    timestamp: str
+) -> () needs { std.sys.Fs } {
+    let _ = (try eng.store.append(timestamp, .BashExecution {
+        command: msg.command.clone(),
+        output: msg.output.clone(),
+        exit_code: msg.exit_code,
+        cancelled: msg.cancelled,
+        truncated: msg.truncated,
+        exclude_from_context: false,
+    })).ok()
+}
+
+/// Records a bash execution result immediately when idle, or defers it while streaming
+/// (`agent-session-bash-persistence.test.ts`). Never emits `SessionEvent.MessageEnd`.
+pub fn SessionEngine.record_bash_result(
+    mut eng: SessionEngine,
+    command: str,
+    result: BashRunResult,
+    timestamp: str
+) -> () needs { std.sys.Fs } {
+    let pending = PendingBashMessage {
+        command: command.clone(),
+        output: result.output.clone(),
+        exit_code: result.exit_code,
+        cancelled: result.cancelled,
+        truncated: result.truncated,
+    }
+    if eng.is_streaming {
+        eng.pending_bash_messages.push(pending)
+    } else {
+        append_bash_entry(mut eng, pending, timestamp)
+    }
+}
+
+/// Flushes all deferred bash execution messages into `eng.store` in FIFO order.
+pub fn SessionEngine.flush_pending_bash_messages(
+    mut eng: SessionEngine,
+    timestamp: str
+) -> () needs { std.sys.Fs } {
+    if eng.pending_bash_messages.is_empty() { return }
+    let to_flush = std.mem.take(mut eng.pending_bash_messages)
+    for bm in to_flush {
+        append_bash_entry(mut eng, bm, timestamp)
+    }
+}
+
+/// Registers a new active bash execution and returns its unique handle id.
+pub fn SessionEngine.begin_bash(mut eng: SessionEngine, explicit_id: Option<str> = .None) -> str {
+    let id = match explicit_id {
+        .Some(eid) if !eid.trim().is_empty() => eid.trim().clone()
+        _ => {
+            let seq = eng.bash_next_seq
+            eng.bash_next_seq = seq + 1u64
+            "bash-$seq"
+        }
+    }
+    eng.active_bash_ids.push(id.clone())
+    id
+}
+
+/// Marks every currently active bash execution as aborted.
+pub fn SessionEngine.abort_bash(mut eng: SessionEngine) -> () {
+    for aid in eng.active_bash_ids {
+        let already = for ab in eng.aborted_bash_ids {
+            if ab == aid { break true }
+        } else {
+            false
+        }
+        if !already {
+            eng.aborted_bash_ids.push(aid.clone())
+        }
+    }
+}
+
+/// Returns `true` if `id` has been aborted by `abort_bash`.
+pub fn SessionEngine.is_bash_aborted(eng: SessionEngine, id: str) -> bool {
+    for ab in eng.aborted_bash_ids {
+        if ab == id { return true }
+    }
+    false
+}
+
+/// Finalizes a tracked bash execution handle, removing only `id` from `active_bash_ids`
+/// so any newer concurrent bash execution stays tracked, and records its result.
+pub fn SessionEngine.finish_bash(
+    mut eng: SessionEngine,
+    id: str,
+    command: str,
+    result: BashRunResult,
+    timestamp: str
+) -> BashRunResult needs { std.sys.Fs } {
+    let was_aborted = eng.is_bash_aborted(id)
+    let kept_active: Vec<str> = []
+    for aid in eng.active_bash_ids {
+        if aid != id { kept_active.push(aid.clone()) }
+    }
+    eng.active_bash_ids = kept_active
+    let kept_aborted: Vec<str> = []
+    for ab in eng.aborted_bash_ids {
+        if ab != id { kept_aborted.push(ab.clone()) }
+    }
+    eng.aborted_bash_ids = kept_aborted
+    let final_res = BashRunResult {
+        output: result.output.clone(),
+        exit_code: result.exit_code,
+        cancelled: result.cancelled || was_aborted,
+        truncated: result.truncated,
+    }
+    eng.record_bash_result(command, final_res, timestamp)
+    final_res
+}
+
+/// Executes a bash command via `BashOperations`, sanitizing split ANSI/OSC/UTF-8 chunks,
+/// tracking active handles, and recording the result without emitting `MessageEnd`.
+pub fn SessionEngine.execute_bash(
+    mut eng: SessionEngine,
+    command: str,
+    cwd: str,
+    explicit_id: Option<str>,
+    timestamp: str
+) -> BashRunResult needs { std.sys.Fs, std.sys.Process, EngineHooks, BashOperations } {
+    let id = eng.begin_bash(explicit_id)
+    let san = BashOutputSanitizer.new()
+    let raw = BashOperations.exec_command(id, command, cwd, mut san)
+    eng.finish_bash(id, command, raw, timestamp)
+}
+
+// ============================================================================
+// Slash Command Expansion, Prompt Preflight, Actionable Boundaries & Recovery
+// ============================================================================
+
+/// Splits a leading `/<name> <args>` slash command into `(name, args)`.
+priv fn parse_slash_command(text: str) -> Option<(str, str)> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") { return .None }
+    let rest = trimmed[1u64..trimmed.len()].clone()
+    if rest.is_empty() { return .None }
+    let sp_idx = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 {
+            sp_idx = i
+            break
+        }
+    }
+    let name = rest[0u64..sp_idx].clone()
+    if name.is_empty() { return .None }
+    let args = if sp_idx < rest.len() { rest[sp_idx..rest.len()].trim() } else { "" }
+    .Some((name, args))
+}
+
+/// Expands `/skill:<name> <args>` or `/<template> <args>` before sending to the provider.
+pub fn expand_prompt_text_with_resources(
+    text: str,
+    templates: Vec<PromptTemplate>,
+    skills: Vec<SkillInfo>
+) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("/skill:") {
+        if parse_slash_command(trimmed) is .Some((full_name, args)) {
+            let sname = full_name[6u64..full_name.len()].clone()
+            if expand_skill_command(skills, sname, args) is .Some(expanded) {
+                return expanded
+            }
+        }
+    }
+    expand_prompt_template_command(text, templates)
+}
+
+priv fn is_retryable_error_message(err: str) -> bool {
+    let lower = err
+    lower.contains("overloaded")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("503")
+        || lower.contains("529")
+        || lower.contains("timeout")
+}
+
+priv fn is_explicit_overflow_error(msg: marrow.mito_ai.AssistantMessage, context_window: u64) -> bool {
+    if msg.stop_reason == .Error {
+        if msg.error_message is .Some(em) {
+            if em.contains("prompt is too long")
+                || em.contains("context length")
+                || em.contains("context window")
+                || em.contains("too many tokens")
+            {
+                return true
+            }
+        }
+    }
+    if context_window > 0u64 && marrow.mito_ai.is_context_overflow(msg, context_window) {
+        return true
+    }
+    false
+}
+
+/// Commits boundary draft entries into `eng.store`, refreshes canonical context, and ONLY THEN
+/// publishes `EngineHooks.on_entry_appended` with the refreshed canonical context
+/// (`agent-session-boundaries.test.ts` parity).
+priv fn commit_boundary_drafts(
+    mut eng: SessionEngine,
+    drafts: Vec<BoundaryDraftEntry>,
+    timestamp: str
+) -> () needs { std.sys.Fs, EngineHooks } {
+    if drafts.is_empty() { return }
+    let appended_entries: Vec<SessionEntry> = []
+    for d in drafts {
+        let id_res = match d {
+            .Compaction { summary, first_kept_entry_id, tokens_before } => {
+                try eng.store.append_compaction_checked(summary, first_kept_entry_id, tokens_before, timestamp, true)
+            }
+            .ContextEdit { target_id, replacement } => {
+                try eng.store.append_context_edit(target_id, replacement, timestamp)
+            }
+            .Custom { custom_type, data_json } => {
+                try eng.store.append(timestamp, .Custom { custom_type: custom_type.clone(), data_json: data_json.clone() })
+            }
+            .CustomMessage { custom_type, content, display } => {
+                try eng.store.append(timestamp, .CustomMessage { custom_type: custom_type.clone(), content: content.clone(), display })
+            }
+        }
+        if id_res is .Ok(eid) {
+            for e in eng.store.entries {
+                if e.id == eid {
+                    appended_entries.push(e.clone())
+                    break
+                }
+            }
+        }
+    }
+    // Refresh canonical context BEFORE publishing any entry_appended notifications!
+    let refreshed_ctx = eng.store.build_context_messages(.None)
+    for ae in appended_entries {
+        EngineHooks.on_entry_appended(ae, refreshed_ctx)
+    }
+}
+
+priv fn attempt_recovery_compaction(
+    mut eng: SessionEngine,
+    reason: str,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> bool needs { std.sys.Fs, marrow.mito_ai.LlmTransport, EngineHooks, SessionObserver } {
+    let branch = eng.store.branch_entries(.None)
+    let .Some(prep) = prepare_compaction(branch, eng.config.keep_recent_tokens) else {
+        return false
+    }
+    if EngineHooks.on_compaction_override(prep, reason) is .Some((cancelled, summary, first_kept)) {
+        if cancelled { return false }
+        emit_session_event_live(mut events, .CompactionStart)
+        let kept_opt: Option<str> = if first_kept.is_empty() { .None } else { .Some(first_kept.clone()) }
+        let _ = (try eng.store.append_compaction_checked(summary, kept_opt, 0u64, timestamp, true)).ok()
+        emit_session_event_live(mut events, .CompactionEnd { summary: summary.clone(), kept_entries: 0u64 })
+        return true
+    }
+    // Default LLM-backed summary without silent extractive fallback on explicit error
+    // so failed recovery compaction keeps omissions and does NOT retry!
+    let lines: Vec<str> = []
+    for me in prep.messages_to_summarize {
+        if me.payload is .Message { message } {
+            if message is .User { msg } {
+                for b in msg.content {
+                    if b is .Text { text, .. } { lines.push("User: $text") }
+                }
+            } else if message is .Assistant { msg } {
+                lines.push("Assistant: ${msg.text_concat()}")
+            }
+        }
+    }
+    let transcript = marrow.mito_ai.join_strs(lines, "\n")
+    if transcript.trim().is_empty() { return false }
+    emit_session_event_live(mut events, .CompactionStart)
+    let .Some((llm_summary, usage)) = request_llm_summary(
+        eng.config,
+        "Summarize the earlier conversation concisely.",
+        transcript
+    ) else {
+        return false
+    }
+    add_usage(mut eng.total_usage, usage)
+    let _ = (try eng.store.append_compaction_checked(
+        llm_summary,
+        .Some(prep.first_kept_entry_id.clone()),
+        0u64,
+        timestamp,
+        false
+    )).ok()
+    emit_session_event_live(mut events, .CompactionEnd { summary: llm_summary, kept_entries: 0u64 })
+    true
+}
+
+pub fn SessionEngine.should_trigger_projected_threshold(eng: SessionEngine) -> bool {
+    if !eng.config.auto_compaction || eng.config.model.context_window == 0u64 {
+        return false
+    }
+    let branch = eng.store.branch_entries(.None)
+    let proj = eng.store.build_session_projection(.None)
+    let est = estimate_projected_context_tokens(proj, branch)
+    // Only trigger when we have post-edit/post-compaction usage OR non-trivial projected content.
+    if est.usage_tokens == 0u64 && est.tokens == 0u64 {
+        return false
+    }
+    should_compact(est.tokens, eng.config.model.context_window, true, eng.config.reserve_tokens)
+}
+
+/// Checks prompt preconditions (compaction, model, auth, streaming/concurrency) before starting a run.
+pub fn SessionEngine.check_prompt_preflight(
+    eng: SessionEngine,
+    streaming_behavior: Option<StreamingBehavior>
+) -> Result<PreflightVerdict, PromptError> {
+    if eng.is_compacting {
+        return .Err(.CompactionInProgress {
+            detail: "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+        })
+    }
+    if !eng.config.has_model || eng.config.model.id.trim().is_empty() {
+        return .Err(.NoModel { detail: "No model selected." })
+    }
+    if eng.config.require_auth {
+        let missing_key = match eng.config.api_key {
+            .Some(k) => k.trim().is_empty()
+            .None => true
+        }
+        if missing_key {
+            let prov = eng.config.model.provider.clone()
+            return .Err(.NoAuth {
+                provider: prov.clone(),
+                detail: "No API key found for $prov.",
+            })
+        }
+    }
+    if eng.is_streaming {
+        match streaming_behavior {
+            .Some(_) => return .Ok(.Queued)
+            .None => return .Err(.AlreadyProcessing {
+                detail: "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+            })
+        }
+    }
+    .Ok(.Started)
+}
+
+/// Full prompt entry point matching upstream `AgentSession.prompt`:
+/// - Preflight checks compaction, model, auth, and streaming/concurrent queue rules.
+/// - Reports `streaming_behavior` to `EngineHooks.on_input` ONLY while streaming (`.None` when idle).
+/// - Dispatches extension commands without consuming a provider response.
+/// - Expands `/skill:` commands and prompt templates when `opts.expand_prompt_templates` is true.
+/// - Flushes deferred bash messages before starting the turn.
+/// - Normalizes image attachments using the model selected by `before_agent_start` (if overridden).
+/// - Drives the full actionable boundary, pre-settlement, length recovery, and retry loop.
+pub fn SessionEngine.prompt_with_options(
+    mut eng: SessionEngine,
+    prompt_text: str,
+    opts: PromptOptions,
+    templates: Vec<PromptTemplate>,
+    skills: Vec<SkillInfo>,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Result<(PreflightVerdict, Option<marrow.mito_ai.AssistantMessage>), PromptError>
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+{
+    let verdict = match eng.check_prompt_preflight(opts.streaming_behavior) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let reported_behavior: Option<StreamingBehavior> = if eng.is_streaming {
+        opts.streaming_behavior
+    } else {
+        .None
+    }
+    EngineHooks.on_input(prompt_text, reported_behavior)
+
+    if verdict == .Queued {
+        match opts.streaming_behavior {
+            .Some(.Steer) => eng.steer(prompt_text)
+            .Some(.FollowUp) => eng.follow_up(prompt_text)
+            .None => ()
+        }
+        return .Ok((.Queued, .None))
+    }
+
+    // Flush any bash results deferred during a previous run before starting this prompt.
+    eng.flush_pending_bash_messages(timestamp)
+
+    // #21344: if the branch currently ends in a recoverable StopReason.Length assistant entry
+    // (even when replaced via context_edit), omit it by source entry ID before the next prompt.
+    let branch_pre = eng.store.branch_entries(.None)
+    let k_pre = branch_pre.len()
+    while k_pre > 0u64 {
+        k_pre = k_pre - 1u64
+        match branch_pre[k_pre].payload {
+            .ContextEdit { .. } => continue
+            .Custom { .. } => continue
+            .Message { message: .Assistant { msg } } => {
+                if msg.stop_reason == .Length {
+                    let _ = (try eng.store.append_context_edit(branch_pre[k_pre].id.clone(), .None, timestamp)).ok()
+                }
+                break
+            }
+            _ => break
+        }
+    }
+
+    // Extension command dispatch consumes zero provider responses.
+    if opts.expand_prompt_templates {
+        if parse_slash_command(prompt_text) is .Some((cmd_name, cmd_args)) {
+            if EngineHooks.dispatch_extension_command(cmd_name, cmd_args) {
+                return .Ok((.Started, .None))
+            }
+        }
+    }
+
+    let expanded = if opts.expand_prompt_templates {
+        expand_prompt_text_with_resources(prompt_text, templates, skills)
+    } else {
+        prompt_text.clone()
+    }
+
+    eng.is_streaming = true
+    let ts_ms = resolve_epoch_ms(timestamp)
+    let start_hook = EngineHooks.on_before_agent_start_typed(
+        "user",
+        "",
+        expanded,
+        marrow.mito_ai.SystemMessage.render(eng.config.system)
+    )
+    // Apply model override BEFORE normalizing images (#9631)!
+    if start_hook.model_override is .Some(new_model) {
+        eng.config.model = new_model.clone()
+    }
+    let effective_system = match start_hook.system_prompt_override {
+        .Some(sp) => marrow.mito_ai.SystemMessage.plain(sp)
+        .None => eng.config.system.clone()
+    }
+
+    // Drain any custom messages queued while before_agent_start ran.
+    let queued_during_start = EngineHooks.drain_queued_custom_during_start()
+
+    let user_blocks: Vec<marrow.mito_ai.ContentBlock> = [.Text { text: expanded }]
+    for img in opts.images {
+        user_blocks.push(EngineHooks.normalize_image(img, eng.config.model))
+    }
+
+    let res = try eng.run_actionable_run(
+        timestamp,
+        ts_ms,
+        effective_system,
+        .Some(marrow.mito_ai.Message.User {
+            msg: marrow.mito_ai.UserMessage {
+                content: user_blocks,
+                timestamp_ms: ts_ms,
+            },
+        }),
+        start_hook.injected_messages,
+        queued_during_start,
+        start_hook.blocked,
+        start_hook.block_reason,
+        mut events
+    )
+    eng.is_streaming = false
+    eng.flush_pending_bash_messages(timestamp)
+    match res {
+        .Ok(last) => .Ok((.Started, last))
+        .Err(e) => .Err(.Engine { err: e })
+    }
+}
+
+/// Extension / session `sendUserMessage` supporting optional template expansion and
+/// extension command dispatch (`agent-session-prompt.test.ts`).
+pub fn SessionEngine.send_user_message(
+    mut eng: SessionEngine,
+    text: str,
+    expand_prompt_templates: bool,
+    streaming_behavior: Option<StreamingBehavior>,
+    templates: Vec<PromptTemplate>,
+    skills: Vec<SkillInfo>,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Result<(PreflightVerdict, Option<marrow.mito_ai.AssistantMessage>), PromptError>
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+{
+    eng.prompt_with_options(
+        text,
+        PromptOptions {
+            streaming_behavior,
+            expand_prompt_templates,
+        },
+        templates,
+        skills,
+        timestamp,
+        mut events
+    )
+}
+
+/// Persists a custom message; when `trigger_turn` is true and idle, starts a run invoking
+/// `on_before_agent_start_typed("custom", custom_type, ...)` and preserving the same system
+/// prompt across every request of the run (`agent-session-prompt.test.ts`).
+pub fn SessionEngine.send_custom_message(
+    mut eng: SessionEngine,
+    custom_type: str,
+    content: str,
+    display: bool,
+    trigger_turn: bool,
+    timestamp: str,
+    mut events: Vec<SessionEvent>
+) -> Result<Option<marrow.mito_ai.AssistantMessage>, PromptError>
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+{
+    if !trigger_turn {
+        let _ = (try eng.store.append(timestamp, .CustomMessage {
+            custom_type: custom_type.clone(),
+            content: content.clone(),
+            display,
+        })).ok()
+        return .Ok(.None)
+    }
+    if eng.is_streaming {
+        eng.pending_custom_messages.push((custom_type.clone(), content.clone(), display))
+        return .Ok(.None)
+    }
+    eng.is_streaming = true
+    let ts_ms = resolve_epoch_ms(timestamp)
+    let start_hook = EngineHooks.on_before_agent_start_typed(
+        "custom",
+        custom_type,
+        content,
+        marrow.mito_ai.SystemMessage.render(eng.config.system)
+    )
+    if start_hook.model_override is .Some(new_model) {
+        eng.config.model = new_model.clone()
+    }
+    let effective_system = match start_hook.system_prompt_override {
+        .Some(sp) => marrow.mito_ai.SystemMessage.plain(sp)
+        .None => eng.config.system.clone()
+    }
+    let queued_during_start = EngineHooks.drain_queued_custom_during_start()
+    let _ = (try eng.store.append(timestamp, .CustomMessage {
+        custom_type: custom_type.clone(),
+        content: content.clone(),
+        display,
+    })).ok()
+    let res = try eng.run_actionable_run(
+        timestamp,
+        ts_ms,
+        effective_system,
+        .None,
+        start_hook.injected_messages,
+        queued_during_start,
+        start_hook.blocked,
+        start_hook.block_reason,
+        mut events
+    )
+    eng.is_streaming = false
+    eng.flush_pending_bash_messages(timestamp)
+    match res {
+        .Ok(last) => .Ok(last)
+        .Err(e) => .Err(.Engine { err: e })
+    }
+}
+
+priv fn SessionEngine.run_actionable_run(
+    mut eng: SessionEngine,
+    timestamp: str,
+    ts_ms: i64,
+    effective_system: marrow.mito_ai.SystemMessage,
+    initial_user_msg: Option<marrow.mito_ai.Message>,
+    injected_messages: Vec<str>,
+    queued_custom_during_start: Vec<(str, str, bool, bool)>,
+    blocked: bool,
+    block_reason: str,
+    mut events: Vec<SessionEvent>
+) -> Option<marrow.mito_ai.AssistantMessage>
+    needs {
+        std.sys.Fs,
+        marrow.mito_ai.LlmTransport,
+        marrow.mito_ai.AbortSignal,
+        LiveQueueSource,
+        EngineHooks,
+        ToolRunner,
+        SessionObserver
+    }
+    fails { EngineError }
+{
+    emit_session_event_live(mut events, .AgentStart)
+    emit_session_event_live(mut events, .TurnStart { turn_index: 0u32 })
+
+    let run_messages: Vec<marrow.mito_ai.Message> = []
+    let run_system_msg: Option<marrow.mito_ai.SystemMessage> = .None
+    let run_system_ts: i64 = 0
+
+    if blocked {
+        let reason = if block_reason.trim().is_empty() {
+            "Agent start blocked by extension hook"
+        } else {
+            block_reason.clone()
+        }
+        let blocked_msg = marrow.mito_ai.AssistantMessage {
+            api: eng.config.model.api,
+            provider: eng.config.model.provider.clone(),
+            model: eng.config.model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some(reason),
+            timestamp_ms: ts_ms,
+        }
+        let asst_blk = marrow.mito_ai.Message.Assistant { msg: blocked_msg.clone() }
+        emit_session_event_live(mut events, .MessageStart { message: asst_blk.clone() })
+        emit_session_event_live(mut events, .MessageEnd { message: asst_blk.clone() })
+        run_messages.push(asst_blk)
+        emit_session_event_live(mut events, .TurnEnd {
+            turn_index: 0u32,
+            message: blocked_msg.clone(),
+            tool_results: [],
+        })
+        emit_session_event_live(mut events, .AgentEnd {
+            turns: 1u32,
+            last_message: .Some(blocked_msg.clone()),
+            messages: run_messages.clone(),
+            system_message: run_system_msg,
+            system_timestamp_ms: run_system_ts,
+            aborted: false,
+        })
+        EngineHooks.on_agent_end_hook(run_messages, false)
+        EngineHooks.on_agent_settled(false)
+        return .Some(blocked_msg)
+    }
+
+    // Include custom messages queued while before_agent_start ran (both trigger_turn and non-trigger_turn).
+    for qc in queued_custom_during_start {
+        let _ = (try eng.store.append(timestamp, .CustomMessage {
+            custom_type: qc.0.clone(),
+            content: qc.1.clone(),
+            display: qc.2,
+        })).ok()
+    }
+    if !eng.pending_custom_messages.is_empty() {
+        let pcm = std.mem.take(mut eng.pending_custom_messages)
+        for item in pcm {
+            let _ = (try eng.store.append(timestamp, .CustomMessage {
+                custom_type: item.0.clone(),
+                content: item.1.clone(),
+                display: item.2,
+            })).ok()
+        }
+    }
+
+    // Record system message once on a fresh session run.
+    let recorded_sys_msg = eng.config.system.clone()
+    let rendered_recorded_sys = marrow.mito_ai.SystemMessage.render(recorded_sys_msg)
+    if !rendered_recorded_sys.is_empty() && !eng.system_emitted && !store_has_any_message(eng.store) {
+        if !store_has_system_message(eng.store) {
+            let _ = (try eng.store.append(timestamp, .SystemMessage {
+                content: rendered_recorded_sys,
+                timestamp_ms: ts_ms,
+            })).ok()
+        }
+        emit_session_event_live(mut events, .SystemMessageStart {
+            system: recorded_sys_msg.clone(),
+            timestamp_ms: ts_ms,
+        })
+        emit_session_event_live(mut events, .SystemMessageEnd {
+            system: recorded_sys_msg.clone(),
+            timestamp_ms: ts_ms,
+        })
+        eng.system_emitted = true
+        run_system_msg = .Some(recorded_sys_msg)
+        run_system_ts = ts_ms
+    }
+
+    if initial_user_msg is .Some(um) {
+        emit_session_event_live(mut events, .MessageStart { message: um.clone() })
+        let _ = (try eng.store.append(timestamp, .Message { message: um.clone() })).ok()
+        emit_session_event_live(mut events, .MessageEnd { message: um.clone() })
+        run_messages.push(um.clone())
+    }
+
+    for inj in injected_messages {
+        let im = marrow.mito_ai.Message.User {
+            msg: marrow.mito_ai.UserMessage {
+                content: [.Text { text: inj.clone() }],
+                timestamp_ms: ts_ms,
+            },
+        }
+        emit_session_event_live(mut events, .MessageStart { message: im.clone() })
+        let _ = (try eng.store.append(timestamp, .Message { message: im.clone() })).ok()
+        emit_session_event_live(mut events, .MessageEnd { message: im.clone() })
+        run_messages.push(im)
+    }
+
+    let turn_index: u32 = 0u32
+    let last_assistant: Option<marrow.mito_ai.AssistantMessage> = .None
+    let run_aborted = false
+    let retry_attempt: u32 = 0u32
+    let retry_in_flight = false
+    let pending_user_msgs: Vec<str> = []
+    let settle_pending_continue = false
+    eng.length_recovery_used = false
+
+    loop {
+        if turn_index >= eng.config.max_turns {
+            fail .MaxTurnsReached { turns: turn_index }
+        }
+        if turn_index > 0u32 {
+            emit_session_event_live(mut events, .TurnStart { turn_index })
+        }
+
+        let turn_ts_ms = resolve_epoch_ms(timestamp)
+        if !pending_user_msgs.is_empty() {
+            let to_inject = std.mem.take(mut pending_user_msgs)
+            for pm_text in to_inject {
+                let pm = marrow.mito_ai.Message.User {
+                    msg: marrow.mito_ai.UserMessage {
+                        content: [.Text { text: pm_text.clone() }],
+                        timestamp_ms: turn_ts_ms,
+                    },
+                }
+                emit_session_event_live(mut events, .MessageStart { message: pm.clone() })
+                let _ = (try eng.store.append(timestamp, .Message { message: pm.clone() })).ok()
+                emit_session_event_live(mut events, .MessageEnd { message: pm.clone() })
+                run_messages.push(pm)
+            }
+        }
+
+        // Flush any custom messages queued prior to this request.
+        if !eng.pending_custom_messages.is_empty() {
+            let pcm = std.mem.take(mut eng.pending_custom_messages)
+            for item in pcm {
+                let _ = (try eng.store.append(timestamp, .CustomMessage {
+                    custom_type: item.0.clone(),
+                    content: item.1.clone(),
+                    display: item.2,
+                })).ok()
+            }
+        }
+
+        if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
+            run_aborted = true
+            let aborted_msg = marrow.mito_ai.AssistantMessage {
+                api: eng.config.model.api,
+                provider: eng.config.model.provider.clone(),
+                model: eng.config.model.id.clone(),
+                stop_reason: .Aborted,
+                error_message: .Some("Operation aborted"),
+                timestamp_ms: turn_ts_ms,
+            }
+            let asst_ab = marrow.mito_ai.Message.Assistant { msg: aborted_msg.clone() }
+            emit_session_event_live(mut events, .MessageStart { message: asst_ab.clone() })
+            let _ = (try eng.store.append(timestamp, .Message { message: asst_ab.clone() })).ok()
+            emit_session_event_live(mut events, .MessageEnd { message: asst_ab.clone() })
+            run_messages.push(asst_ab)
+            emit_session_event_live(mut events, .TurnEnd {
+                turn_index,
+                message: aborted_msg.clone(),
+                tool_results: [],
+            })
+            last_assistant = .Some(aborted_msg)
+            turn_index = turn_index + 1u32
+            break
+        }
+
+        // Synthetic run failure hook (e.g. prepareRequest throwing) -> dispatch actionable turn_end(outcome="error").
+        if EngineHooks.prepare_request_error() is .Some(prep_err) {
+            let err_msg = marrow.mito_ai.AssistantMessage {
+                api: eng.config.model.api,
+                provider: eng.config.model.provider.clone(),
+                model: eng.config.model.id.clone(),
+                stop_reason: .Error,
+                error_message: .Some(prep_err),
+                timestamp_ms: turn_ts_ms,
+            }
+            let err_asst = marrow.mito_ai.Message.Assistant { msg: err_msg.clone() }
+            let err_id = (try eng.store.append(timestamp, .Message { message: err_asst.clone() })).ok() ?? ""
+            run_messages.push(err_asst)
+            let bd = EngineHooks.on_turn_end_boundary(
+                turn_index,
+                err_id,
+                [],
+                "error",
+                eng.store.branch_entries(.None)
+            )
+            commit_boundary_drafts(mut eng, bd.entries, timestamp)
+            emit_session_event_live(mut events, .TurnEnd {
+                turn_index,
+                message: err_msg.clone(),
+                tool_results: [],
+            })
+            last_assistant = .Some(err_msg)
+            turn_index = turn_index + 1u32
+            break
+        }
+
+        let proj_before_req = eng.store.build_session_projection(.None)
+        let raw_ctx_msgs = proj_before_req.messages
+        let transformed_msgs = EngineHooks.transform_context(raw_ctx_msgs)
+        let llm_msgs = EngineHooks.convert_to_llm(transformed_msgs)
+        let req_ov = EngineHooks.prepare_request(llm_msgs, eng.config.model, eng.config.thinking)
+        let eff_model = req_ov.model ?? eng.config.model.clone()
+        let eff_thinking = req_ov.thinking ?? eng.config.thinking
+        let eff_msgs = req_ov.messages ?? llm_msgs
+
+        let req = marrow.mito_ai.StreamRequest {
+            model: eff_model.clone(),
+            system: effective_system.clone(),
+            messages: eff_msgs,
+            tools: eng.config.tools.clone(),
+            api_key: eng.config.api_key.clone(),
+            thinking: marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking),
+        }
+
+        let ai_ch = std.sync.Channel.new<marrow.mito_ai.AiEvent>(256u64)
+        let ai_sink = ai_ch.sink()
+        let stream_res = try marrow.mito_ai.LlmTransport.stream(req, ai_sink)
+        std.sync.Sink.release(move ai_sink)
+        let drained = std.sync.Channel.into_vec(move ai_ch)
+        for aev in drained {
+            emit_session_event_live(mut events, .MessageUpdate { event: aev.clone(), usage: extract_ai_event_usage(aev) })
+        }
+
+        let assistant = match stream_res {
+            .Ok(m) => {
+                let am = m.clone()
+                if am.timestamp_ms == 0 { am.timestamp_ms = resolve_epoch_ms(timestamp) }
+                am
+            }
+            .Err(.Cancelled) => marrow.mito_ai.AssistantMessage {
+                api: eng.config.model.api,
+                provider: eng.config.model.provider.clone(),
+                model: eng.config.model.id.clone(),
+                stop_reason: .Aborted,
+                error_message: .Some("Operation aborted"),
+                timestamp_ms: resolve_epoch_ms(timestamp),
+            }
+            .Err(err) => fail .Ai { err }
+        }
+
+        add_usage(mut eng.total_usage, assistant.usage)
+        let asst_entry_msg = marrow.mito_ai.Message.Assistant { msg: assistant.clone() }
+        let asst_entry_id = (try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() })).ok() ?? ""
+        emit_session_event_live(mut events, .MessageEnd { message: asst_entry_msg.clone() })
+        run_messages.push(asst_entry_msg)
+        last_assistant = .Some(assistant.clone())
+
+        let is_aborted_turn = assistant.stop_reason == .Aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()
+        let is_error_turn = assistant.stop_reason == .Error
+        let has_tool_calls = false
+        let tool_calls: Vec<(str, str, str)> = []
+        for b in assistant.content {
+            if b is .ToolCall { id, name, arguments_json, .. } {
+                has_tool_calls = true
+                if assistant.stop_reason != .Length {
+                    tool_calls.push((id.clone(), name.clone(), arguments_json.clone()))
+                }
+            }
+        }
+
+        // Execute non-truncated tool calls BEFORE turn_end.
+        let turn_tool_results: Vec<marrow.mito_ai.Message> = []
+        let tr_entry_ids: Vec<str> = []
+        if !is_aborted_turn && !is_error_turn && !tool_calls.is_empty() {
+            for tc in tool_calls {
+                emit_session_event_live(mut events, .ToolExecutionStart {
+                    tool_call_id: tc.0.clone(),
+                    tool_name: tc.1.clone(),
+                    args_json: tc.2.clone(),
+                })
+                let res = if !is_tool_allowed(eng.config.tools, tc.1) {
+                    ToolDispatchResult {
+                        content: [.Text { text: EngineHooks.missing_tool_error(tc.1) ?? "Tool ${tc.1} not found" }],
+                        is_error: true,
+                    }
+                } else {
+                    let raw_res = ToolRunner.execute(tc.1, tc.2)
+                    finalize_tool_result(tc.0, tc.1, tc.2, raw_res)
+                }
+                emit_session_event_live(mut events, .ToolExecutionEnd {
+                    tool_call_id: tc.0.clone(),
+                    tool_name: tc.1.clone(),
+                    result: res.clone(),
+                })
+                let tr_msg = marrow.mito_ai.Message.ToolResult {
+                    msg: marrow.mito_ai.ToolResultMessage {
+                        tool_call_id: tc.0.clone(),
+                        tool_name: tc.1.clone(),
+                        content: res.content,
+                        is_error: res.is_error,
+                        timestamp_ms: resolve_epoch_ms(timestamp),
+                    },
+                }
+                let tr_id = (try eng.store.append(timestamp, .Message { message: tr_msg.clone() })).ok() ?? ""
+                tr_entry_ids.push(tr_id)
+                turn_tool_results.push(tr_msg.clone())
+                run_messages.push(tr_msg)
+            }
+        }
+
+        let outcome_str = if is_aborted_turn {
+            "aborted"
+        } else if is_error_turn {
+            "error"
+        } else if assistant.stop_reason == .Length {
+            "length"
+        } else {
+            "completed"
+        }
+
+        let boundary = EngineHooks.on_turn_end_boundary(
+            turn_index,
+            asst_entry_id,
+            tr_entry_ids,
+            outcome_str,
+            eng.store.branch_entries(.None)
+        )
+        commit_boundary_drafts(mut eng, boundary.entries, timestamp)
+        emit_session_event_live(mut events, .TurnEnd {
+            turn_index,
+            message: assistant.clone(),
+            tool_results: turn_tool_results,
+        })
+        turn_index = turn_index + 1u32
+
+        if is_aborted_turn {
+            run_aborted = true
+            break
+        }
+
+        // Refresh projection AFTER boundary drafts so usage checks see edited/omitted state.
+        let post_boundary_proj = eng.store.build_session_projection(.None)
+
+        // Successful response resets length recovery budget.
+        if assistant.stop_reason == .Stop || assistant.stop_reason == .ToolUse {
+            eng.length_recovery_used = false
+            if retry_in_flight {
+                EngineHooks.on_auto_retry_end(true, retry_attempt, .None)
+                retry_in_flight = false
+                retry_attempt = 0u32
+            }
+        }
+
+        // Explicit overflow error (even after retained boundary replacement) or StopReason.Length recovery!
+        if (is_error_turn && is_explicit_overflow_error(assistant, eng.config.model.context_window)) {
+            if !asst_entry_id.is_empty() {
+                let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
+            }
+            if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events) {
+                continue
+            }
+            break
+        }
+
+        if assistant.stop_reason == .Length {
+            if has_tool_calls {
+                // Keep truncated tool attempt in context for the natural next turn without executing!
+                let _ = (try eng.store.append(timestamp, .CustomMessage {
+                    custom_type: "truncated-tool-note",
+                    content: "Your previous tool call output was truncated (may be truncated). Retry or shorten arguments.",
+                    display: false,
+                })).ok()
+                continue
+            }
+            if !eng.length_recovery_used {
+                eng.length_recovery_used = true
+                if !asst_entry_id.is_empty() {
+                    let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
+                }
+                if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events) {
+                    continue
+                }
+                // Keep omission and do NOT retry when recovery compaction fails!
+                break
+            }
+            break
+        }
+
+        // Automatic retry for retryable errors BEFORE consuming follow-up queue!
+        if is_error_turn {
+            let err_txt = assistant.error_message.clone() ?? ""
+            if eng.config.retry_enabled && is_retryable_error_message(err_txt) && retry_attempt < eng.config.max_retries {
+                retry_attempt = retry_attempt + 1u32
+                retry_in_flight = true
+                EngineHooks.on_agent_end_hook(run_messages, true)
+                EngineHooks.on_auto_retry_start(retry_attempt, err_txt)
+                continue
+            }
+            if retry_in_flight {
+                EngineHooks.on_auto_retry_end(false, retry_attempt, assistant.error_message.clone())
+                retry_in_flight = false
+            }
+            EngineHooks.on_agent_end_hook(run_messages, false)
+            break
+        }
+
+        // Check threshold compaction using post-boundary projected usage (never omitted/pre-edit/pre-compaction usage!).
+        if eng.should_trigger_projected_threshold() {
+            let _ = attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events)
+        }
+
+        // Explicit continuation from turn_end boundary: ignore if it left system-only context.
+        let valid_explicit_continue = boundary.should_continue && post_boundary_proj.has_non_system_content
+        if valid_explicit_continue {
+            let steered = drain_live_steering(mut eng)
+            if !steered.is_empty() {
+                pending_user_msgs = steered
+            }
+            continue
+        }
+
+        // Natural tool continuation is never suppressed by an invalid explicit continuation.
+        if !tool_calls.is_empty() {
+            let steered = drain_live_steering(mut eng)
+            if !steered.is_empty() {
+                pending_user_msgs = steered
+            }
+            continue
+        }
+
+        let steered = drain_live_steering(mut eng)
+        if !steered.is_empty() {
+            pending_user_msgs = steered
+            continue
+        }
+
+        // If we previously ran a pre-settlement explicit continuation, defer queued follow-ups until NOW.
+        if settle_pending_continue {
+            settle_pending_continue = false
+            let follow_ups = drain_live_follow_up(mut eng)
+            if !follow_ups.is_empty() {
+                eng.length_recovery_used = false
+                pending_user_msgs = follow_ups
+                continue
+            }
+        }
+
+        // Before draining normal follow-ups, emit agent_end hook and check pre-settlement boundary.
+        EngineHooks.on_agent_end_hook(run_messages, false)
+        // Collect custom context queued by agent_end so pre-settlement sees it in pendingMessages
+        // and NOT yet in contextMessages, then persist it before continuation (#21328).
+        let after_end_custom = EngineHooks.drain_queued_custom_after_agent_end()
+        for aec in after_end_custom {
+            eng.pending_custom_messages.push(aec.clone())
+        }
+        let pending_before_settle: Vec<str> = []
+        for pcm in eng.pending_custom_messages {
+            pending_before_settle.push(pcm.1.clone())
+        }
+        let settle_hook = EngineHooks.on_agent_before_settle(
+            eng.store.build_context_messages(.None),
+            pending_before_settle,
+            eng.store.branch_entries(.None)
+        )
+        if !eng.pending_custom_messages.is_empty() {
+            let pcm = std.mem.take(mut eng.pending_custom_messages)
+            for item in pcm {
+                let _ = (try eng.store.append(timestamp, .CustomMessage {
+                    custom_type: item.0.clone(),
+                    content: item.1.clone(),
+                    display: item.2,
+                })).ok()
+            }
+        }
+        commit_boundary_drafts(mut eng, settle_hook.entries, timestamp)
+        if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
+            run_aborted = true
+            break
+        }
+        if settle_hook.should_continue {
+            let after_settle_proj = eng.store.build_session_projection(.None)
+            if after_settle_proj.has_non_system_content {
+                settle_pending_continue = true
+                continue
+            }
+        }
+
+        let follow_ups = drain_live_follow_up(mut eng)
+        if !follow_ups.is_empty() {
+            eng.length_recovery_used = false
+            pending_user_msgs = follow_ups
+            continue
+        }
+
+        break
+    }
+
+    emit_session_event_live(mut events, .AgentEnd {
+        turns: turn_index,
+        last_message: last_assistant.clone(),
+        messages: run_messages,
+        system_message: run_system_msg,
+        system_timestamp_ms: run_system_ts,
+        aborted: run_aborted,
+    })
+    eng.is_streaming = false
+    EngineHooks.on_agent_settled(run_aborted)
+    last_assistant
 }

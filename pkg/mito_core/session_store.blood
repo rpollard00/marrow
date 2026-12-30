@@ -15,6 +15,12 @@ pub struct SessionHeader {
 }
 
 @derive(Eq, Show)
+pub enum ContextEditReplacement {
+    Text { text: str }
+    Blocks { blocks: Vec<marrow.mito_ai.ContentBlock> }
+}
+
+@derive(Eq, Show)
 pub enum EntryPayload {
     Message { message: marrow.mito_ai.Message }
     ThinkingLevelChange { thinking_level: marrow.mito_ai.ThinkingLevel }
@@ -27,6 +33,15 @@ pub enum EntryPayload {
     Label { target_id: str, label: Option<str> = .None }
     SessionInfo { name: Option<str> = .None }
     SystemMessage { content: str, timestamp_ms: i64 = 0 }
+    ContextEdit { target_id: str, replacement: Option<ContextEditReplacement> = .None }
+    BashExecution {
+        command: str
+        output: str
+        exit_code: Option<i64> = .None
+        cancelled: bool = false
+        truncated: bool = false
+        exclude_from_context: bool = false
+    }
     Unknown { entry_type: str, raw_json: str }
 }
 
@@ -268,6 +283,46 @@ pub fn encode_entry_line(e: SessionEntry) -> str {
                     w.field_i64("timestamp", timestamp_ms)
                 }
             }
+            .ContextEdit { target_id, replacement } => {
+                w.field_str("type", "context_edit")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_str("targetId", target_id)
+                match replacement {
+                    .None => w.field_null("replacement")
+                    .Some(.Text { text }) => {
+                        w.field_object("replacement") { mut w =>
+                            w.field_str("content", text)
+                        }
+                    }
+                    .Some(.Blocks { blocks }) => {
+                        w.field_object("replacement") { mut w =>
+                            write_content_blocks(mut w, blocks)
+                        }
+                    }
+                }
+            }
+            .BashExecution { command, output, exit_code, cancelled, truncated, exclude_from_context } => {
+                w.field_str("type", "message")
+                w.field_str("id", e.id)
+                match e.parent_id { .Some(pid) => w.field_str("parentId", pid), .None => w.field_null("parentId") }
+                w.field_str("timestamp", e.timestamp)
+                w.field_object("message") { mut w =>
+                    w.field_str("role", "bashExecution")
+                    w.field_str("command", command)
+                    w.field_str("output", output)
+                    match exit_code {
+                        .Some(ec) => w.field_i64("exitCode", ec)
+                        .None => w.field_null("exitCode")
+                    }
+                    w.field_bool("cancelled", cancelled)
+                    w.field_bool("truncated", truncated)
+                    if exclude_from_context {
+                        w.field_bool("excludeFromContext", true)
+                    }
+                }
+            }
             .Unknown { .. } => ()
         }
     }
@@ -473,6 +528,20 @@ pub fn parse_entry_line(line: str, line_no: u64) -> SessionEntry fails { StoreEr
                 content: marrow.mito_ai.join_strs(sys_parts, "\n\n"),
                 timestamp_ms: ts,
             }
+        } else if role == "bashExecution" {
+            let ec_opt: Option<i64> = if j_field(mv, "exitCode") is .Some(ev) && j_kind(ev) == .Number {
+                (try ev.as_i64()).ok()
+            } else {
+                .None
+            }
+            .BashExecution {
+                command: j_fstr(mv, "command") ?? "",
+                output: j_fstr(mv, "output") ?? "",
+                exit_code: ec_opt,
+                cancelled: j_fbool(mv, "cancelled", false),
+                truncated: j_fbool(mv, "truncated", false),
+                exclude_from_context: j_fbool(mv, "excludeFromContext", false),
+            }
         } else {
             .Unknown { entry_type: etype, raw_json: line.clone() }
         }
@@ -527,6 +596,24 @@ pub fn parse_entry_line(line: str, line_no: u64) -> SessionEntry fails { StoreEr
         }
     } else if etype == "session_info" {
         .SessionInfo { name: j_fstr(cur, "name") }
+    } else if etype == "context_edit" {
+        let tid = j_fstr(cur, "targetId") ?? ""
+        let rep_opt: Option<ContextEditReplacement> = if j_field(cur, "replacement") is .Some(rv) && j_kind(rv) == .Object {
+            if j_field(rv, "content") is .Some(cv) {
+                if j_kind(cv) == .Str {
+                    .Some(.Text { text: j_str(cv) ?? "" })
+                } else if j_kind(cv) == .Array {
+                    .Some(.Blocks { blocks: parse_content_blocks(cv) })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        .ContextEdit { target_id: tid, replacement: rep_opt }
     } else {
         .Unknown { entry_type: etype, raw_json: line.clone() }
     }
@@ -603,6 +690,9 @@ pub fn SessionStore.open_file(path: str) -> SessionStore needs { std.sys.Fs } fa
 priv fn should_trigger_flush(payload: EntryPayload) -> bool {
     if payload is .Message { message } {
         return message is .User { .. } || message is .Assistant { .. }
+    }
+    if payload is .BashExecution { .. } {
+        return true
     }
     false
 }
@@ -787,9 +877,366 @@ pub fn SessionStore.get_label(store: SessionStore, target_id: str) -> Option<str
 }
 
 /// Reconstructs the LLM `Message` history along the active branch, respecting the latest
-/// `Compaction` boundary (`first_kept_entry_id`) and `BranchSummary` entries.
+/// `Compaction` boundary (`first_kept_entry_id`), `ContextEdit` entries, `BashExecution`
+/// entries (unless excluded from context), and `BranchSummary` entries.
 /// When `leaf` is `.Some(missing_id)` and not found, falls back to the last entry (upstream parity).
 pub fn SessionStore.build_context_messages(store: SessionStore, leaf: Option<str>) -> Vec<marrow.mito_ai.Message> {
+    let proj = store.build_session_projection(leaf)
+    proj.messages
+}
+
+/// Appends a `ContextEdit` entry targeting `target_id`.
+/// Normalizes `.Text` replacements into `.Blocks { blocks: [.Text { text }] }` when targeting
+/// array-only `Assistant` or `ToolResult` messages (`session-context-edit.test.ts` parity).
+pub fn SessionStore.append_context_edit(
+    mut store: SessionStore,
+    target_id: str,
+    replacement: Option<ContextEditReplacement>,
+    timestamp: str
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let normalized: Option<ContextEditReplacement> = match replacement {
+        .None => .None
+        .Some(.Blocks { blocks }) => .Some(.Blocks { blocks: blocks.clone() })
+        .Some(.Text { text }) => {
+            let needs_blocks = if find_entry(store.entries, target_id) is .Some(target) {
+                match target.payload {
+                    .Message { message: .Assistant { .. } } => true
+                    .Message { message: .ToolResult { .. } } => true
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if needs_blocks {
+                .Some(.Blocks { blocks: [.Text { text: text.clone() }] })
+            } else {
+                .Some(.Text { text: text.clone() })
+            }
+        }
+    }
+    store.append(timestamp, .ContextEdit {
+        target_id: target_id.clone(),
+        replacement: normalized,
+    })?
+}
+
+/// Appends a `Compaction` entry. When `first_kept_entry_id` is `.None` (or empty),
+/// creates a self-referencing compaction (`first_kept_entry_id == entry.id`) that retains
+/// no preceding entries (`session-context-edit.test.ts` parity).
+pub fn SessionStore.append_compaction_checked(
+    mut store: SessionStore,
+    summary: str,
+    first_kept_entry_id: Option<str>,
+    tokens_before: u64,
+    timestamp: str,
+    from_hook: bool = false
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let next_id = "e${store.next_seq}"
+    let resolved_kept = match first_kept_entry_id {
+        .Some(id) if !id.trim().is_empty() => id.trim().clone()
+        _ => next_id.clone()
+    }
+    store.append(timestamp, .Compaction {
+        summary: summary.clone(),
+        first_kept_entry_id: resolved_kept,
+        tokens_before,
+        from_hook,
+    })?
+}
+
+@derive(Eq, Show)
+pub struct ProjectedEntry {
+    pub source_entry_id: str
+    pub role: str
+    pub message: Option<marrow.mito_ai.Message> = .None
+    pub summary: Option<str> = .None
+    pub custom_content: Option<str> = .None
+    pub system_content: Option<str> = .None
+    pub is_edited: bool = false
+    pub compaction_index: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct SessionProjection {
+    pub messages: Vec<marrow.mito_ai.Message> = []
+    pub entries: Vec<ProjectedEntry> = []
+    pub latest_compaction_index: Option<u64> = .None
+    pub latest_context_edit_index: Option<u64> = .None
+    pub system_content: Option<str> = .None
+    pub has_non_system_content: bool = false
+    pub last_usage_entry_id: Option<str> = .None
+    pub last_usage_after_edit_and_compaction: Option<marrow.mito_ai.Usage> = .None
+}
+
+priv fn replacement_to_blocks(rep: ContextEditReplacement) -> Vec<marrow.mito_ai.ContentBlock> {
+    match rep {
+        .Text { text } => [.Text { text: text.clone() }]
+        .Blocks { blocks } => blocks.clone()
+    }
+}
+
+priv fn apply_context_edit_to_message(
+    msg: marrow.mito_ai.Message,
+    rep: ContextEditReplacement
+) -> marrow.mito_ai.Message {
+    let new_blocks = replacement_to_blocks(rep)
+    match msg {
+        .User { msg: um } => .User {
+            msg: marrow.mito_ai.UserMessage {
+                content: new_blocks,
+                timestamp_ms: um.timestamp_ms,
+            },
+        }
+        .Assistant { msg: am } => .Assistant {
+            msg: marrow.mito_ai.AssistantMessage {
+                content: new_blocks,
+                api: am.api,
+                provider: am.provider.clone(),
+                model: am.model.clone(),
+                response_id: am.response_id.clone(),
+                usage: am.usage,
+                stop_reason: am.stop_reason,
+                error_message: am.error_message.clone(),
+                timestamp_ms: am.timestamp_ms,
+            },
+        }
+        .ToolResult { msg: tm } => .ToolResult {
+            msg: marrow.mito_ai.ToolResultMessage {
+                tool_call_id: tm.tool_call_id.clone(),
+                tool_name: tm.tool_name.clone(),
+                content: new_blocks,
+                is_error: tm.is_error,
+                timestamp_ms: tm.timestamp_ms,
+            },
+        }
+    }
+}
+
+priv fn replacement_to_text(rep: ContextEditReplacement) -> str {
+    match rep {
+        .Text { text } => text.clone()
+        .Blocks { blocks } => {
+            let parts: Vec<str> = []
+            for b in blocks {
+                if b is .Text { text, .. } {
+                    parts.push(text.clone())
+                }
+            }
+            marrow.mito_ai.join_strs(parts, "")
+        }
+    }
+}
+
+priv fn build_branch_projection(path: Vec<SessionEntry>) -> SessionProjection {
+    let latest_comp_idx: Option<u64> = .None
+    let latest_edit_idx: Option<u64> = .None
+    let edit_map: Map<str, Option<ContextEditReplacement>> = Map.new()
+    let sys_content: Option<str> = .None
+
+    for i in 0..path.len() {
+        match path[i].payload {
+            .Compaction { .. } => {
+                latest_comp_idx = .Some(i)
+            }
+            .ContextEdit { target_id, replacement } => {
+                latest_edit_idx = .Some(i)
+                edit_map.insert(target_id.clone(), replacement.clone())
+            }
+            .SystemMessage { content, .. } => {
+                if !content.is_empty() {
+                    sys_content = .Some(content.clone())
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let proj_entries: Vec<ProjectedEntry> = []
+    let out_msgs: Vec<marrow.mito_ai.Message> = []
+    let has_non_sys = false
+
+    let start_idx: u64 = 0u64
+    if latest_comp_idx is .Some(ci) {
+        if path[ci].payload is .Compaction { summary, first_kept_entry_id, .. } {
+            start_idx = ci + 1u64
+            if !first_kept_entry_id.is_empty() && first_kept_entry_id != path[ci].id {
+                for k in 0..ci {
+                    if path[k].id == first_kept_entry_id {
+                        start_idx = k
+                        break
+                    }
+                }
+            }
+            proj_entries.push(ProjectedEntry {
+                source_entry_id: path[ci].id.clone(),
+                role: "compactionSummary",
+                summary: .Some(summary.clone()),
+                compaction_index: .Some(ci),
+            })
+            out_msgs.push(.User {
+                msg: marrow.mito_ai.UserMessage {
+                    content: [.Text { text: "[Compaction Summary]\n$summary" }],
+                },
+            })
+            has_non_sys = true
+        }
+    }
+
+    let last_usage_id: Option<str> = .None
+    let last_usage: Option<marrow.mito_ai.Usage> = .None
+    let edit_fence = match latest_edit_idx {
+        .Some(ei) => ei + 1u64
+        .None => 0u64
+    }
+    let comp_fence = match latest_comp_idx {
+        .Some(ci) => ci + 1u64
+        .None => 0u64
+    }
+    let usage_fence = if edit_fence > comp_fence { edit_fence } else { comp_fence }
+
+    for idx in start_idx..path.len() {
+        if latest_comp_idx is .Some(ci) && idx == ci { continue }
+        let e = path[idx]
+        let has_edit = edit_map.contains(e.id)
+        let edit_val: Option<ContextEditReplacement> = if has_edit {
+            edit_map.lookup(e.id) ?? .None
+        } else {
+            .None
+        }
+        // Omitted by context_edit
+        if has_edit && edit_val.is_none() {
+            continue
+        }
+        match e.payload {
+            .Message { message } => {
+                let eff_msg = if has_edit {
+                    if edit_val is .Some(rep) {
+                        apply_context_edit_to_message(message, rep)
+                    } else {
+                        message.clone()
+                    }
+                } else {
+                    message.clone()
+                }
+                let role_str = match eff_msg {
+                    .User { .. } => "user"
+                    .Assistant { .. } => "assistant"
+                    .ToolResult { .. } => "toolResult"
+                }
+                if idx >= usage_fence && eff_msg is .Assistant { msg } {
+                    if msg.stop_reason != .Aborted && is_non_zero_usage(msg.usage) {
+                        last_usage_id = .Some(e.id.clone())
+                        last_usage = .Some(msg.usage)
+                    }
+                }
+                proj_entries.push(ProjectedEntry {
+                    source_entry_id: e.id.clone(),
+                    role: role_str,
+                    message: .Some(eff_msg.clone()),
+                    is_edited: has_edit,
+                })
+                out_msgs.push(eff_msg)
+                has_non_sys = true
+            }
+            .BranchSummary { summary, .. } => {
+                let eff_sum = if has_edit {
+                    if edit_val is .Some(rep) { replacement_to_text(rep) } else { summary.clone() }
+                } else {
+                    summary.clone()
+                }
+                proj_entries.push(ProjectedEntry {
+                    source_entry_id: e.id.clone(),
+                    role: "branchSummary",
+                    summary: .Some(eff_sum.clone()),
+                    is_edited: has_edit,
+                })
+                out_msgs.push(.User {
+                    msg: marrow.mito_ai.UserMessage {
+                        content: [.Text { text: "[Branch Summary]\n$eff_sum" }],
+                    },
+                })
+                has_non_sys = true
+            }
+            .CustomMessage { content, .. } => {
+                let eff_content = if has_edit {
+                    if edit_val is .Some(rep) { replacement_to_text(rep) } else { content.clone() }
+                } else {
+                    content.clone()
+                }
+                proj_entries.push(ProjectedEntry {
+                    source_entry_id: e.id.clone(),
+                    role: "custom",
+                    custom_content: .Some(eff_content.clone()),
+                    is_edited: has_edit,
+                })
+                out_msgs.push(.User {
+                    msg: marrow.mito_ai.UserMessage {
+                        content: [.Text { text: eff_content }],
+                    },
+                })
+                has_non_sys = true
+            }
+            .BashExecution { command, output, exit_code, cancelled, truncated, exclude_from_context } => {
+                if exclude_from_context { continue }
+                let header = if cancelled {
+                    "Ran `$command` (cancelled)"
+                } else if exit_code is .Some(ec) && ec != 0 {
+                    "Ran `$command` (exit code $ec)"
+                } else {
+                    "Ran `$command`"
+                }
+                let body = if output.is_empty() {
+                    "(no output)"
+                } else if truncated {
+                    "$output\n[output truncated]"
+                } else {
+                    output.clone()
+                }
+                let formatted = "$header\n```\n$body\n```"
+                proj_entries.push(ProjectedEntry {
+                    source_entry_id: e.id.clone(),
+                    role: "bashExecution",
+                    custom_content: .Some(formatted.clone()),
+                    is_edited: has_edit,
+                })
+                out_msgs.push(.User {
+                    msg: marrow.mito_ai.UserMessage {
+                        content: [.Text { text: formatted }],
+                    },
+                })
+                has_non_sys = true
+            }
+            .SystemMessage { content, .. } => {
+                proj_entries.push(ProjectedEntry {
+                    source_entry_id: e.id.clone(),
+                    role: "system",
+                    system_content: .Some(content.clone()),
+                    is_edited: has_edit,
+                })
+            }
+            _ => ()
+        }
+    }
+
+    SessionProjection {
+        messages: out_msgs,
+        entries: proj_entries,
+        latest_compaction_index: latest_comp_idx,
+        latest_context_edit_index: latest_edit_idx,
+        system_content: sys_content,
+        has_non_system_content: has_non_sys,
+        last_usage_entry_id: last_usage_id,
+        last_usage_after_edit_and_compaction: last_usage,
+    }
+}
+
+/// Builds the full model projection along the active branch (or `leaf`),
+/// applying branch-relative `ContextEdit` entries, normalizing imported string replacements
+/// for array-only roles, and keeping only the newest `Compaction` summary.
+pub fn SessionStore.build_session_projection(
+    store: SessionStore,
+    leaf: Option<str> = .None
+) -> SessionProjection {
     let eff_leaf: Option<str> = match leaf {
         .Some(lid) => {
             if find_entry(store.entries, lid).is_some() {
@@ -803,60 +1250,64 @@ pub fn SessionStore.build_context_messages(store: SessionStore, leaf: Option<str
         .None => store.leaf_id.clone()
     }
     let path = store.branch_entries(eff_leaf)
-    let last_comp_idx: Option<u64> = .None
-    for i in 0..path.len() {
-        if path[i].payload is .Compaction { .. } {
-            last_comp_idx = .Some(i)
-        }
-    }
-
-    let out: Vec<marrow.mito_ai.Message> = []
-    if last_comp_idx is .Some(ci) {
-        if path[ci].payload is .Compaction { summary, first_kept_entry_id, .. } {
-            out.push(.User {
-                msg: marrow.mito_ai.UserMessage {
-                    content: [.Text { text: "[Compaction Summary]\n$summary" }],
-                },
-            })
-            let start_idx: u64 = ci + 1u64
-            for k in 0..ci {
-                if path[k].id == first_kept_entry_id {
-                    start_idx = k
-                    break
-                }
-            }
-            for idx in start_idx..path.len() {
-                if idx == ci { continue }
-                push_context_entry(mut out, path[idx])
-            }
-            return out
-        }
-    }
-
-    for e in path {
-        push_context_entry(mut out, e)
-    }
-    out
+    build_branch_projection(path)
 }
 
-priv fn push_context_entry(mut out: Vec<marrow.mito_ai.Message>, e: SessionEntry) -> () {
-    match e.payload {
-        .Message { message } => out.push(message.clone())
-        .BranchSummary { summary, .. } => {
-            out.push(.User {
-                msg: marrow.mito_ai.UserMessage {
-                    content: [.Text { text: "[Branch Summary]\n$summary" }],
-                },
-            })
+/// Estimates context tokens for a projected session branch:
+/// - Never trusts assistant usage captured before the latest `ContextEdit` or `Compaction`.
+/// - Includes effective `SystemMessage` content tokens when falling back to heuristic estimation.
+pub fn estimate_projected_context_tokens(
+    projection: SessionProjection,
+    branch: Vec<SessionEntry>
+) -> ContextTokenEstimate {
+    let _ = branch
+    if projection.last_usage_after_edit_and_compaction is .Some(u) {
+        if projection.last_usage_entry_id is .Some(uid) {
+            let ct = calculate_context_tokens(u)
+            let usage_tokens = if ct > 0u64 { ct } else { u.total_tokens }
+            let seen_anchor = false
+            let trailing: u64 = 0u64
+            for pe in projection.entries {
+                if !seen_anchor {
+                    if pe.source_entry_id == uid {
+                        seen_anchor = true
+                    }
+                    continue
+                }
+                if pe.message is .Some(m) {
+                    trailing = trailing + estimate_message_tokens(m)
+                } else if pe.custom_content is .Some(cc) {
+                    trailing = trailing + estimate_chars_tokens(cc.len())
+                } else if pe.summary is .Some(s) {
+                    trailing = trailing + estimate_chars_tokens(s.len())
+                }
+            }
+            return ContextTokenEstimate {
+                tokens: usage_tokens + trailing,
+                usage_tokens,
+                trailing_tokens: trailing,
+                last_usage_index: .Some(0u64),
+            }
         }
-        .CustomMessage { content, .. } => {
-            out.push(.User {
-                msg: marrow.mito_ai.UserMessage {
-                    content: [.Text { text: content.clone() }],
-                },
-            })
+    }
+    let total: u64 = 0u64
+    if projection.system_content is .Some(sc) {
+        total = total + estimate_chars_tokens(sc.len())
+    }
+    for pe in projection.entries {
+        if pe.message is .Some(m) {
+            total = total + estimate_message_tokens(m)
+        } else if pe.custom_content is .Some(cc) {
+            total = total + estimate_chars_tokens(cc.len())
+        } else if pe.summary is .Some(s) {
+            total = total + estimate_chars_tokens(s.len())
         }
-        _ => ()
+    }
+    ContextTokenEstimate {
+        tokens: total,
+        usage_tokens: 0u64,
+        trailing_tokens: total,
+        last_usage_index: .None,
     }
 }
 
@@ -1659,6 +2110,11 @@ priv fn entry_role_and_preview(e: SessionEntry) -> (str, str) {
         .Label { target_id, label } => ("label", "$target_id: ${label ?? ""}")
         .Custom { custom_type, .. } => ("custom", custom_type.clone())
         .CustomMessage { custom_type, content, .. } => ("custom_message", "$custom_type: $content")
+        .ContextEdit { target_id, replacement } => {
+            let kind = if replacement.is_none() { "omit" } else { "replace" }
+            ("context_edit", "$target_id: $kind")
+        }
+        .BashExecution { command, .. } => ("bashExecution", command.clone())
         .Usage { model, .. } => ("usage", model.clone())
         .Unknown { entry_type, .. } => (entry_type.clone(), "")
     }
@@ -1951,12 +2407,15 @@ pub fn estimate_message_tokens(msg: marrow.mito_ai.Message) -> u64 {
     }
 }
 
-/// Estimates token count for a `SessionEntry` (0 for metadata/label/system/compaction entries).
+/// Estimates token count for a `SessionEntry` (0 for metadata/label/system/compaction/context_edit entries).
 pub fn estimate_entry_tokens(entry: SessionEntry) -> u64 {
     match entry.payload {
         .Message { message } => estimate_message_tokens(message)
         .CustomMessage { content, .. } => estimate_chars_tokens(content.len())
         .BranchSummary { summary, .. } => estimate_chars_tokens(summary.len())
+        .BashExecution { command, output, exclude_from_context, .. } => {
+            if exclude_from_context { 0u64 } else { estimate_chars_tokens(command.len() + output.len()) }
+        }
         _ => 0u64
     }
 }
@@ -2193,6 +2652,12 @@ pub struct CompactionPreparation {
 /// Prepares a compaction boundary over `entries`:
 /// - Respects the latest `Compaction` entry (re-summarizing previously kept entries only if
 ///   the recent window moved past them, and skipping when kept messages still fit).
+/// - Applies branch-relative `ContextEdit` entries so omitted entries never appear in
+///   `messages_to_summarize` or `turn_prefix_messages`, and replaced entries use edited content.
+/// - Preserves boundary inputs verbatim (does not advance past a replaced candidate input or
+///   unsent `CustomMessage` when metadata follows).
+/// - Treats an omitted `CustomMessage` as non-recovery (not a recovery attempt), while advancing
+///   past input for an omitted `Assistant` recovery suffix with metadata.
 /// - Excludes `SystemMessage` entries from conversation history.
 /// - Tracks file read/modified operations across entries being summarized.
 pub fn prepare_compaction(
@@ -2204,18 +2669,25 @@ pub fn prepare_compaction(
     let last_comp_idx: Option<u64> = .None
     let prev_summary: Option<str> = .None
     let prev_first_kept = ""
+    let edit_map: Map<str, Option<ContextEditReplacement>> = Map.new()
     for i in 0..entries.len() {
-        if entries[i].payload is .Compaction { summary, first_kept_entry_id, .. } {
-            last_comp_idx = .Some(i)
-            prev_summary = .Some(summary.clone())
-            prev_first_kept = first_kept_entry_id.clone()
+        match entries[i].payload {
+            .Compaction { summary, first_kept_entry_id, .. } => {
+                last_comp_idx = .Some(i)
+                prev_summary = .Some(summary.clone())
+                prev_first_kept = first_kept_entry_id.clone()
+            }
+            .ContextEdit { target_id, replacement } => {
+                edit_map.insert(target_id.clone(), replacement.clone())
+            }
+            _ => ()
         }
     }
 
     let boundary_start: u64 = match last_comp_idx {
         .Some(ci) => {
             let found_idx = ci + 1u64
-            if !prev_first_kept.is_empty() {
+            if !prev_first_kept.is_empty() && prev_first_kept != entries[ci].id {
                 for k in 0..ci {
                     if entries[k].id == prev_first_kept {
                         found_idx = k
@@ -2228,34 +2700,180 @@ pub fn prepare_compaction(
         .None => 0u64
     }
 
-    // Build list of active entries skipping compaction/system metadata entries.
+    // Build list of active entries skipping compaction/system/context_edit metadata entries,
+    // recording whether each entry was omitted or edited by a context edit.
     let active: Vec<SessionEntry> = []
+    let active_omitted: Vec<bool> = []
+    let active_edited: Vec<bool> = []
+    let active_is_omitted_asst: Vec<bool> = []
     for i in boundary_start..entries.len() {
         if last_comp_idx is .Some(ci) && i == ci { continue }
-        if entries[i].payload is .SystemMessage { .. } { continue }
-        active.push(entries[i].clone())
+        match entries[i].payload {
+            .SystemMessage { .. } => continue
+            .Compaction { .. } => continue
+            .ContextEdit { .. } => continue
+            .Message { message } => {
+                let has_edit = edit_map.contains(entries[i].id)
+                let edit_val: Option<ContextEditReplacement> = if has_edit {
+                    edit_map.lookup(entries[i].id) ?? .None
+                } else {
+                    .None
+                }
+                if has_edit && edit_val.is_none() {
+                    let is_asst = message is .Assistant { .. }
+                    active.push(entries[i].clone())
+                    active_omitted.push(true)
+                    active_edited.push(true)
+                    active_is_omitted_asst.push(is_asst)
+                } else if has_edit {
+                    if edit_val is .Some(rep) {
+                        let edited_entry = SessionEntry {
+                            id: entries[i].id.clone(),
+                            parent_id: entries[i].parent_id.clone(),
+                            timestamp: entries[i].timestamp.clone(),
+                            payload: .Message { message: apply_context_edit_to_message(message, rep) },
+                        }
+                        active.push(edited_entry)
+                        active_omitted.push(false)
+                        active_edited.push(true)
+                        active_is_omitted_asst.push(false)
+                    }
+                } else {
+                    active.push(entries[i].clone())
+                    active_omitted.push(false)
+                    active_edited.push(false)
+                    active_is_omitted_asst.push(false)
+                }
+            }
+            .CustomMessage { custom_type, content, display } => {
+                let has_edit = edit_map.contains(entries[i].id)
+                let edit_val: Option<ContextEditReplacement> = if has_edit {
+                    edit_map.lookup(entries[i].id) ?? .None
+                } else {
+                    .None
+                }
+                if has_edit && edit_val.is_none() {
+                    // Omitted custom message is NOT a recovery attempt; skip entirely.
+                    continue
+                }
+                let eff_content = if has_edit {
+                    if edit_val is .Some(rep) { replacement_to_text(rep) } else { content.clone() }
+                } else {
+                    content.clone()
+                }
+                active.push(SessionEntry {
+                    id: entries[i].id.clone(),
+                    parent_id: entries[i].parent_id.clone(),
+                    timestamp: entries[i].timestamp.clone(),
+                    payload: .CustomMessage { custom_type: custom_type.clone(), content: eff_content, display },
+                })
+                active_omitted.push(false)
+                active_edited.push(has_edit)
+                active_is_omitted_asst.push(false)
+            }
+            _ => {
+                active.push(entries[i].clone())
+                active_omitted.push(false)
+                active_edited.push(false)
+                active_is_omitted_asst.push(false)
+            }
+        }
     }
     if active.is_empty() { return .None }
 
+    // Effective token counts treat omitted entries as 0 tokens.
+    let valid_cuts: Vec<u64> = []
+    for i in 0..active.len() {
+        let ok_cut = if active_is_omitted_asst[i] {
+            true
+        } else if active_omitted[i] {
+            false
+        } else {
+            is_valid_cut_point(active[i])
+        }
+        if ok_cut {
+            valid_cuts.push(i)
+        }
+    }
+    if valid_cuts.is_empty() { return .None }
+
     let cut = find_cut_point(active, 0u64, active.len(), keep_recent_tokens)
-    if cut.first_kept_entry_index == 0u64 && !cut.is_split_turn {
+    // Special handling for trailing unsent/edited boundary inputs and omitted assistant recovery suffixes.
+    let chosen_cut_idx = cut.first_kept_entry_index
+    let chosen_turn_start = cut.turn_start_index
+    let chosen_split = cut.is_split_turn
+
+    // Check if the last non-metadata entry is an omitted assistant message (recovery suffix).
+    let last_sig: Option<u64> = .None
+    let k_sig = active.len()
+    while k_sig > 0u64 {
+        k_sig = k_sig - 1u64
+        if active[k_sig].payload is .Message { .. } || active[k_sig].payload is .CustomMessage { .. } {
+            last_sig = .Some(k_sig)
+            break
+        }
+    }
+    if last_sig is .Some(ls) {
+        if active_is_omitted_asst[ls] {
+            // Find the turn-start input immediately preceding this omitted assistant recovery suffix.
+            let ts_opt: Option<u64> = .None
+            let j = ls
+            while j > 0u64 {
+                j = j - 1u64
+                if !active_omitted[j] && is_turn_start_entry(active[j]) {
+                    ts_opt = .Some(j)
+                    break
+                }
+            }
+            if ts_opt is .Some(ts) {
+                if active_edited[ts] {
+                    // Do NOT advance past a boundary replacement of the candidate input!
+                    chosen_cut_idx = ts
+                    chosen_turn_start = .None
+                    chosen_split = false
+                } else {
+                    // Advance past input for an omitted assistant recovery suffix (even with trailing metadata).
+                    chosen_cut_idx = ls
+                    chosen_turn_start = .Some(ts)
+                    chosen_split = true
+                }
+            }
+        } else if active[ls].payload is .CustomMessage { .. } && !active_omitted[ls] {
+            // Trailing unsent boundary custom message: keep it verbatim even if metadata follows.
+            if chosen_cut_idx > ls {
+                chosen_cut_idx = ls
+                chosen_turn_start = .None
+                chosen_split = false
+            }
+        } else if active_edited[ls] && is_turn_start_entry(active[ls]) {
+            if chosen_cut_idx > ls {
+                chosen_cut_idx = ls
+                chosen_turn_start = .None
+                chosen_split = false
+            }
+        }
+    }
+
+    if chosen_cut_idx == 0u64 && !chosen_split {
         return .None
     }
 
-    let sum_end = match cut.turn_start_index {
+    let sum_end = match chosen_turn_start {
         .Some(ts) => ts
-        .None => cut.first_kept_entry_index
+        .None => chosen_cut_idx
     }
     let to_summarize: Vec<SessionEntry> = []
     for i in 0..sum_end {
+        if active_omitted[i] { continue }
         if active[i].payload is .Message { .. } || active[i].payload is .CustomMessage { .. } {
             to_summarize.push(active[i].clone())
         }
     }
     let turn_prefix: Vec<SessionEntry> = []
-    if cut.is_split_turn {
-        if cut.turn_start_index is .Some(ts) {
-            for i in ts..cut.first_kept_entry_index {
+    if chosen_split {
+        if chosen_turn_start is .Some(ts) {
+            for i in ts..chosen_cut_idx {
+                if active_omitted[i] { continue }
                 if active[i].payload is .Message { .. } || active[i].payload is .CustomMessage { .. } {
                     turn_prefix.push(active[i].clone())
                 }
@@ -2271,10 +2889,10 @@ pub fn prepare_compaction(
     for e in turn_prefix { file_ops_input.push(e.clone()) }
 
     .Some(CompactionPreparation {
-        first_kept_entry_id: active[cut.first_kept_entry_index].id.clone(),
+        first_kept_entry_id: active[chosen_cut_idx].id.clone(),
         messages_to_summarize: to_summarize,
         turn_prefix_messages: turn_prefix,
-        is_split_turn: cut.is_split_turn,
+        is_split_turn: chosen_split,
         previous_summary: prev_summary,
         file_ops: extract_file_operations(file_ops_input),
     })

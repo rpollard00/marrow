@@ -1,0 +1,1485 @@
+/// Native Linux `NodeExecutionEnv` implementation (`marrow.cyto_runtime`):
+/// Covers upstream `packages/durable/test/env-node.test.ts`:
+/// - Filesystem operations backed by `std.sys.Fs` (no symlink-following on `file_info` / `list_dir`,
+///   `~/` and `file://` URL expansion, atomic rename reporting source path on missing source,
+///   byte-exact truncate/zero-extend with validation, `flush_file` via `fsync`, `flush_dir` via
+///   `O_NONBLOCK` open so FIFOs are refused immediately without blocking)
+/// - Streaming 64 KiB `TextLineReader` with incremental UTF-8 decoding across chunk boundaries,
+///   `\r` preservation, `terminated` flag, non-consuming abort checks, and idempotent close
+/// - Streaming shell `exec` via `std.sys.spawn_io` (`own_group = true`, `Stream.MergeStdout`)
+///   with env inheritance/shadowing/replacement, incremental UTF-8 output streaming, timeout
+///   process-group termination (`kill_process_group`), `128 + sig` exit code mapping,
+///   raw-byte spill files on byte/line thresholds (including on timeout), spill failure reporting,
+///   and best-effort `cleanup()` terminating tracked active shell process groups.
+namespace marrow.cyto_runtime
+
+pub const TEXT_LINE_READER_CHUNK_BYTES: u64 = 65_536u64
+pub const MAX_EXEC_TIMEOUT_SECS: f64 = 2_147_483.647
+pub const MAX_SAFE_TRUNCATE_SIZE: f64 = 9_007_199_254_740_991.0
+
+@derive(Copy, Eq, Show)
+pub enum EnvFileKind {
+    File
+    Directory
+    Symlink
+    Other
+}
+
+@derive(Eq, Show)
+pub struct EnvFileInfo {
+    pub name: str
+    pub path: str
+    pub kind: EnvFileKind
+    pub size: u64
+    pub mtime_ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileErrorCode {
+    NotFound
+    NotDirectory
+    IsDirectory
+    AlreadyExists
+    PermissionDenied
+    Invalid
+    Aborted
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct FileError {
+    pub code: FileErrorCode
+    pub path: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellErrorCode {
+    Aborted
+    Timeout
+    ShellUnavailable
+    SpawnError
+    CallbackError
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct ShellExitedBeforeTimeout {
+    pub exit_code: i32
+    pub after_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct ShellError {
+    pub code: ShellErrorCode
+    pub message: str
+    pub exited: Option<ShellExitedBeforeTimeout>
+    pub spill_path: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CreateDirOptions {
+    pub recursive: bool
+}
+
+pub fn CreateDirOptions.default() -> CreateDirOptions {
+    CreateDirOptions { recursive: true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RemoveOptions {
+    pub recursive: bool
+    pub force: bool
+}
+
+pub fn RemoveOptions.default() -> RemoveOptions {
+    RemoveOptions { recursive: false, force: false }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadLinesOptions {
+    pub max_lines: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct TempFileOptions {
+    pub prefix: str
+    pub suffix: str
+}
+
+pub fn TempFileOptions.default() -> TempFileOptions {
+    TempFileOptions { prefix: "pi-tmp-", suffix: "" }
+}
+
+@derive(Eq, Show)
+pub struct TextLine {
+    pub text: str
+    pub terminated: bool
+}
+
+/// Cooperative cancellation token passed to `NodeExecutionEnv` operations.
+pub struct EnvContext {
+    pub aborted: bool
+    pub reason: str
+}
+
+pub fn EnvContext.background() -> EnvContext {
+    EnvContext { aborted: false, reason: "" }
+}
+
+pub fn EnvContext.aborted(reason: str) -> EnvContext {
+    EnvContext { aborted: true, reason: reason.clone() }
+}
+
+pub fn EnvContext.abort(mut ctx: EnvContext, reason: str) -> () {
+    ctx.aborted = true
+    ctx.reason = reason.clone()
+}
+
+pub fn EnvContext.is_aborted(ctx: EnvContext) -> bool {
+    ctx.aborted
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpillOptions {
+    pub after_bytes: u64
+    pub after_lines: u64
+}
+
+pub struct EnvPair {
+    pub key: str
+    pub value: str
+}
+
+pub fn EnvPair.new(key: str, value: str) -> EnvPair {
+    EnvPair { key: key.clone(), value: value.clone() }
+}
+
+pub struct ShellExecOptions {
+    pub inherit_env: bool
+    pub env_overrides: Vec<EnvPair>
+    pub timeout_secs: Option<f64>
+    pub spill: Option<SpillOptions>
+}
+
+pub fn ShellExecOptions.default() -> ShellExecOptions {
+    ShellExecOptions {
+        inherit_env: true
+        env_overrides: []
+        timeout_secs: .None
+        spill: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShellExecResult {
+    pub exit_code: i32
+    pub spill_path: Option<str>
+}
+
+pub struct NodeExecutionEnv {
+    pub cwd: str
+    pub shell_path: str
+    pub shell_env: Vec<EnvPair>
+    pub spill_dir: str
+    pub temp_root: str
+    pub active_pgids: Vec<u32>
+    pub fail_spill_create: bool
+    pub fail_flush_message: Option<str>
+}
+
+pub fn NodeExecutionEnv.new(cwd: str) -> NodeExecutionEnv
+    needs { std.sys.Fs }
+{
+    let default_shell = if (try std.sys.Fs.exists("/bin/bash")).ok() ?? false {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    }
+    NodeExecutionEnv {
+        cwd: cwd.clone()
+        shell_path: default_shell
+        shell_env: []
+        spill_dir: "/tmp"
+        temp_root: "/tmp"
+        active_pgids: []
+        fail_spill_create: false
+        fail_flush_message: .None
+    }
+}
+
+pub fn NodeExecutionEnv.with_shell(cwd: str, shell_path: str) -> NodeExecutionEnv {
+    NodeExecutionEnv {
+        cwd: cwd.clone()
+        shell_path: shell_path.clone()
+        shell_env: []
+        spill_dir: "/tmp"
+        temp_root: "/tmp"
+        active_pgids: []
+        fail_spill_create: false
+        fail_flush_message: .None
+    }
+}
+
+pub fn NodeExecutionEnv.with_shell_env(cwd: str, shell_env: Vec<EnvPair>) -> NodeExecutionEnv
+    needs { std.sys.Fs }
+{
+    let env = NodeExecutionEnv.new(cwd)
+    env.shell_env = shell_env.clone()
+    env
+}
+
+// ===========================================================================
+// Internal Error & Path Helpers
+// ===========================================================================
+
+priv fn file_err(code: FileErrorCode, path: str, message: str) -> FileError {
+    FileError { code, path: path.clone(), message: message.clone() }
+}
+
+priv fn file_aborted(path: str, ctx: EnvContext) -> FileError {
+    let msg = if ctx.reason.is_empty() { "Operation aborted" } else { ctx.reason.clone() }
+    file_err(.Aborted, path, msg)
+}
+
+priv fn io_err_msg(e: std.sys.IoError) -> str {
+    "${e.kind} (${e.path})"
+}
+
+priv fn map_io_err(path: str, e: std.sys.IoError) -> FileError {
+    let code = match e.kind {
+        .NotFound => FileErrorCode.NotFound
+        .NotDir => FileErrorCode.NotDirectory
+        .IsDir => FileErrorCode.IsDirectory
+        .Exists => FileErrorCode.AlreadyExists
+        .Denied => FileErrorCode.PermissionDenied
+        .NotPermitted => FileErrorCode.PermissionDenied
+        .Invalid => FileErrorCode.Invalid
+        _ => FileErrorCode.Unknown
+    }
+    file_err(code, path, io_err_msg(e))
+}
+
+priv fn map_file_kind(k: std.sys.FileKind) -> EnvFileKind {
+    match k {
+        .File => .File
+        .Dir => .Directory
+        .Symlink => .Symlink
+        .Other => .Other
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == 37u8 && i + 2u64 < raw.len {
+            if hex_val(raw[i + 1u64]) is .Some(hi) && hex_val(raw[i + 2u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
+}
+
+priv fn env_resolve_path(env: NodeExecutionEnv, input: str) -> str
+    needs { std.sys.Env }
+{
+    if input.starts_with("file://") {
+        let rest = input[7u64..input.len()].clone()
+        let path_part = if rest.starts_with("localhost/") {
+            rest[9u64..rest.len()].clone()
+        } else {
+            rest
+        }
+        return percent_decode(path_part)
+    }
+    if input == "~" {
+        return std.sys.Env.var("HOME") ?? env.cwd.clone()
+    }
+    if input.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? env.cwd.clone()
+        return std.path.join(home, input[2u64..input.len()].clone())
+    }
+    if input.starts_with("/") {
+        return input.clone()
+    }
+    if input == "." {
+        return env.cwd.clone()
+    }
+    std.path.join(env.cwd, input)
+}
+
+priv fn env_parent_dir(path: str) -> Option<str> {
+    let raw: [u8] = path
+    if raw.len == 0u64 { return .None }
+    let end = raw.len
+    while end > 1u64 && raw[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    let idx = end
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if raw[idx] == 47u8 {
+            if idx == 0u64 { return .Some("/") }
+            return .Some(path[0u64..idx].clone())
+        }
+    }
+    .None
+}
+
+priv fn env_leaf_name(path: str) -> str {
+    let raw: [u8] = path
+    if raw.len == 0u64 { return "" }
+    let end = raw.len
+    while end > 1u64 && raw[end - 1u64] == 47u8 {
+        end = end - 1u64
+    }
+    let idx = end
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if raw[idx] == 47u8 {
+            return path[idx + 1u64..end].clone()
+        }
+    }
+    path[0u64..end].clone()
+}
+
+priv fn random_hex(n_bytes: u64) -> str
+    needs { marrow.sys.PiSysFfi }
+{
+    let digits: [u8] = "0123456789abcdef"
+    let rb = (try marrow.sys.random_bytes(n_bytes)).ok() ?? []
+    let out = std.bytes.Bytes.with_capacity(rb.len() * 2u64)
+    for i in 0..rb.len() {
+        let b = rb[i]
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "0000"
+}
+
+// ===========================================================================
+// Incremental Streaming UTF-8 Decoder
+// ===========================================================================
+
+/// Incremental UTF-8 decoder that buffers incomplete multi-byte sequences across chunk
+/// boundaries and replaces genuinely invalid byte sequences with U+FFFD (`\xEF\xBF\xBD`).
+pub struct StreamingUtf8Decoder {
+    priv pending: Vec<u8>
+}
+
+pub fn StreamingUtf8Decoder.new() -> StreamingUtf8Decoder {
+    StreamingUtf8Decoder { pending: [] }
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1u64 }
+    if lead >= 0xC2u8 && lead <= 0xDFu8 { return 2u64 }
+    if lead >= 0xE0u8 && lead <= 0xEFu8 { return 3u64 }
+    if lead >= 0xF0u8 && lead <= 0xF4u8 { return 4u64 }
+    0u64
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn is_valid_utf8_seq(seq: [u8], need: u64) -> bool {
+    if need == 1u64 { return seq[0u64] < 0x80u8 }
+    if need == 2u64 {
+        return seq[0u64] >= 0xC2u8 && seq[0u64] <= 0xDFu8 && is_utf8_cont(seq[1u64])
+    }
+    if need == 3u64 {
+        let b0 = seq[0u64]
+        let b1 = seq[1u64]
+        let b2 = seq[2u64]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) { return false }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+        return true
+    }
+    if need == 4u64 {
+        let b0 = seq[0u64]
+        let b1 = seq[1u64]
+        let b2 = seq[2u64]
+        let b3 = seq[3u64]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) || !is_utf8_cont(b3) { return false }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+        if b0 == 0xF4u8 && b1 >= 0x90u8 { return false }
+        return true
+    }
+    false
+}
+
+pub fn StreamingUtf8Decoder.push(mut dec: StreamingUtf8Decoder, chunk: [u8]) -> str {
+    let combined = std.bytes.Bytes.with_capacity(dec.pending.len() + chunk.len)
+    for i in 0..dec.pending.len() {
+        combined.push_byte(dec.pending[i])
+    }
+    combined.push_bytes(chunk)
+    dec.pending = []
+
+    let data = combined.view_of()
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b = data[i]
+        let need = utf8_seq_len(b)
+        if need == 0u64 {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            i = i + 1u64
+            continue
+        }
+        if i + need > data.len {
+            // Check whether available continuation bytes are still plausible; if not, emit U+FFFD.
+            let valid_prefix = true
+            for k in 1..data.len - i {
+                if !is_utf8_cont(data[i + k]) {
+                    valid_prefix = false
+                    break
+                }
+            }
+            if valid_prefix {
+                for k in i..data.len {
+                    dec.pending.push(data[k])
+                }
+                break
+            } else {
+                out.push_byte(0xEFu8)
+                out.push_byte(0xBFu8)
+                out.push_byte(0xBDu8)
+                i = i + 1u64
+                continue
+            }
+        }
+        let seq = data[i..i + need]
+        if is_valid_utf8_seq(seq, need) {
+            out.push_bytes(seq)
+            i = i + need
+        } else {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            i = i + 1u64
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+pub fn StreamingUtf8Decoder.flush(mut dec: StreamingUtf8Decoder) -> str {
+    if dec.pending.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(dec.pending.len() * 3u64)
+    for _ in 0..dec.pending.len() {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+    dec.pending = []
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+// ===========================================================================
+// NodeExecutionEnv Filesystem Operations
+// ===========================================================================
+
+pub fn NodeExecutionEnv.absolute_path(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<str, FileError>
+    needs { std.sys.Env }
+{
+    if ctx.aborted { return .Err(file_aborted(path, ctx)) }
+    .Ok(env_resolve_path(env, path))
+}
+
+pub fn NodeExecutionEnv.join_path(env: NodeExecutionEnv, parts: Vec<str>, ctx: EnvContext) -> Result<str, FileError> {
+    let _ = env
+    if ctx.aborted { return .Err(file_aborted("", ctx)) }
+    if parts.is_empty() { return .Ok("") }
+    let acc = parts[0u64].clone()
+    for i in 1..parts.len() {
+        acc = std.path.join(acc, parts[i])
+    }
+    .Ok(acc)
+}
+
+pub fn NodeExecutionEnv.canonical_path(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<str, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    match try std.sys.Fs.resolve(abs) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.file_info(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<EnvFileInfo, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    // `std.sys.Fs.stat` is `lstat` on POSIX — does not follow symlinks.
+    match try std.sys.Fs.stat(abs) {
+        .Ok(st) => {
+            .Ok(EnvFileInfo {
+                name: env_leaf_name(abs)
+                path: abs
+                kind: map_file_kind(st.kind)
+                size: st.len
+                mtime_ms: st.modified.ns / 1_000_000
+            })
+        }
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.exists(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<bool, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    match try std.sys.Fs.stat(abs) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => {
+            if e.kind == .NotFound { return .Ok(false) }
+            .Err(map_io_err(abs, e))
+        }
+    }
+}
+
+pub fn NodeExecutionEnv.list_dir(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<Vec<EnvFileInfo>, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    match try std.sys.Fs.stat(abs) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(file_err(.NotDirectory, abs, "Path is not a directory: ${abs}"))
+            }
+        }
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let entries = match try std.sys.Fs.list(abs) {
+        .Ok(es) => es
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let out: Vec<EnvFileInfo> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let child = std.path.join(abs, entry.name)
+        let (kind, size, mtime_ms) = match try std.sys.Fs.stat(child) {
+            .Ok(st) => (map_file_kind(st.kind), st.len, st.modified.ns / 1_000_000i64)
+            .Err(_) => (map_file_kind(entry.kind), 0u64, 0i64)
+        }
+        out.push(EnvFileInfo {
+            name: entry.name
+            path: child
+            kind
+            size
+            mtime_ms
+        })
+    }
+    .Ok(out)
+}
+
+pub fn NodeExecutionEnv.create_dir(
+    env: NodeExecutionEnv,
+    path: str,
+    opts: CreateDirOptions,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    if opts.recursive {
+        match try std.sys.Fs.make_dir_all(abs) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(map_io_err(abs, e))
+        }
+    } else {
+        match try std.sys.Fs.create_dir_mode(abs, 0o755u32) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(map_io_err(abs, e))
+        }
+    }
+}
+
+pub fn NodeExecutionEnv.remove(
+    env: NodeExecutionEnv,
+    path: str,
+    opts: RemoveOptions,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    let st_opt: Option<std.sys.Stat> = match try std.sys.Fs.stat(abs) {
+        .Ok(st) => .Some(st)
+        .Err(e) => {
+            if e.kind == .NotFound && opts.force { return .Ok(()) }
+            return .Err(map_io_err(abs, e))
+        }
+    }
+    if st_opt is .Some(st) && st.kind == .Dir {
+        if !opts.recursive {
+            return .Err(file_err(.IsDirectory, abs, "Cannot remove directory without recursive: ${abs}"))
+        }
+        match try std.sys.Fs.remove_tree(abs) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(map_io_err(abs, e))
+        }
+    } else {
+        match try std.sys.Fs.remove(abs) {
+            .Ok(_) => .Ok(())
+            .Err(e) => {
+                if e.kind == .NotFound && opts.force { return .Ok(()) }
+                .Err(map_io_err(abs, e))
+            }
+        }
+    }
+}
+
+pub fn NodeExecutionEnv.write_binary_file(
+    env: NodeExecutionEnv,
+    path: str,
+    bytes: [u8],
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    // Only pre-abort before creating/emptying the target file (issue #13228).
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    if env_parent_dir(abs) is .Some(par) {
+        if (try std.sys.Fs.make_dir_all(par)) is .Err(e) {
+            return .Err(map_io_err(abs, e))
+        }
+    }
+    let fd = match try std.sys.Fs.open(abs, .Truncate) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    // Once the file is opened/truncated, finish writing even if ctx aborts mid-write.
+    let write_res = try std.sys.Fs.write_all(fd, bytes)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match write_res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.write_file(
+    env: NodeExecutionEnv,
+    path: str,
+    text: str,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let raw: [u8] = text
+    env.write_binary_file(path, raw, ctx)
+}
+
+pub fn NodeExecutionEnv.append_file(
+    env: NodeExecutionEnv,
+    path: str,
+    text: str,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    if env_parent_dir(abs) is .Some(par) {
+        if (try std.sys.Fs.make_dir_all(par)) is .Err(e) {
+            return .Err(map_io_err(abs, e))
+        }
+    }
+    let fd = match try std.sys.Fs.open(abs, .Append) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let raw: [u8] = text
+    let write_res = try std.sys.Fs.write_all(fd, raw)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match write_res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.read_binary_file(
+    env: NodeExecutionEnv,
+    path: str,
+    ctx: EnvContext
+) -> Result<Vec<u8>, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    match try std.sys.Fs.read(abs) {
+        .Ok(bs) => .Ok(bs)
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.read_text_file(
+    env: NodeExecutionEnv,
+    path: str,
+    ctx: EnvContext
+) -> Result<str, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    let bytes = match try std.sys.Fs.read(abs) {
+        .Ok(bs) => bs
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let dec = StreamingUtf8Decoder.new()
+    let s1 = dec.push(bytes.view_of())
+    let s2 = dec.flush()
+    .Ok("${s1}${s2}")
+}
+
+pub fn NodeExecutionEnv.rename_file(
+    env: NodeExecutionEnv,
+    from_path: str,
+    to_path: str,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let src = env_resolve_path(env, from_path)
+    let dst = env_resolve_path(env, to_path)
+    if ctx.aborted { return .Err(file_aborted(src, ctx)) }
+    // Verify source exists first so errors report `src` clearly even across platforms.
+    if (try std.sys.Fs.stat(src)) is .Err(e) {
+        return .Err(map_io_err(src, e))
+    }
+    match try std.sys.Fs.rename(src, dst) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(map_io_err(src, e))
+    }
+}
+
+pub fn NodeExecutionEnv.create_temp_dir(
+    env: NodeExecutionEnv,
+    prefix: str,
+    ctx: EnvContext
+) -> Result<str, FileError>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let pfx = if prefix.is_empty() { "pi-tmp-" } else { prefix.clone() }
+    if ctx.aborted { return .Err(file_aborted(env.temp_root, ctx)) }
+    let _ = (try std.sys.Fs.make_dir_all(env.temp_root)).ok()
+    for _ in 0..16u64 {
+        let dir = std.path.join(env.temp_root, "${pfx}${random_hex(8u64)}")
+        match try std.sys.Fs.create_dir_mode(dir, 0o700u32) {
+            .Ok(_) => return .Ok(dir)
+            .Err(e) => {
+                if e.kind != .Exists {
+                    return .Err(map_io_err(dir, e))
+                }
+            }
+        }
+    }
+    .Err(file_err(.Unknown, env.temp_root, "Failed to create unique temp directory"))
+}
+
+pub fn NodeExecutionEnv.create_temp_file(
+    env: NodeExecutionEnv,
+    opts: TempFileOptions,
+    ctx: EnvContext
+) -> Result<str, FileError>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    if ctx.aborted { return .Err(file_aborted(env.temp_root, ctx)) }
+    let _ = (try std.sys.Fs.make_dir_all(env.temp_root)).ok()
+    let pfx = if opts.prefix.is_empty() { "pi-tmp-" } else { opts.prefix.clone() }
+    for _ in 0..16u64 {
+        let file = std.path.join(env.temp_root, "${pfx}${random_hex(8u64)}${opts.suffix}")
+        match try std.sys.Fs.open(file, .CreateNew) {
+            .Ok(fd) => {
+                let _ = (try std.sys.Fs.close(move fd)).ok()
+                return .Ok(file)
+            }
+            .Err(e) => {
+                if e.kind != .Exists {
+                    return .Err(map_io_err(file, e))
+                }
+            }
+        }
+    }
+    .Err(file_err(.Unknown, env.temp_root, "Failed to create unique temp file"))
+}
+
+/// Validates and truncates/zero-extends an existing file to an exact byte length.
+/// Rejects negative, fractional, NaN, infinite, or >MAX_SAFE_INTEGER sizes before touching disk.
+pub fn NodeExecutionEnv.truncate_file_f64(
+    env: NodeExecutionEnv,
+    path: str,
+    size_f64: f64,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    // NaN check: `size_f64 != size_f64`
+    if size_f64 != size_f64 || size_f64 < 0.0 || size_f64 > MAX_SAFE_TRUNCATE_SIZE {
+        return .Err(file_err(.Invalid, abs, "Invalid truncation size"))
+    }
+    let truncated_int = size_f64.to_u64()
+    if truncated_int.to_f64() != size_f64 {
+        return .Err(file_err(.Invalid, abs, "Truncation size must be an integer"))
+    }
+    // Never create missing files: open with WriteOnly (no O_CREAT).
+    let fd = match try std.sys.Fs.open(abs, .WriteOnly) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let res = try std.sys.Fs.truncate(fd, truncated_int)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+pub fn NodeExecutionEnv.truncate_file(
+    env: NodeExecutionEnv,
+    path: str,
+    size: u64,
+    ctx: EnvContext
+) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    let fd = match try std.sys.Fs.open(abs, .WriteOnly) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let res = try std.sys.Fs.truncate(fd, size)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(map_io_err(abs, e))
+    }
+}
+
+/// Flushes an existing regular file with `fsync`, refuses directories, reports missing paths,
+/// and always closes the opened handle even on sync failure.
+pub fn NodeExecutionEnv.flush_file(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    let fd = match try std.sys.Fs.open(abs, .ReadNonBlock) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                let _ = (try std.sys.Fs.close(move fd)).ok()
+                return .Err(file_err(.IsDirectory, abs, "Cannot flush directory as file: ${abs}"))
+            }
+        }
+        .Err(e) => {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+            return .Err(map_io_err(abs, e))
+        }
+    }
+    if env.fail_flush_message is .Some(msg) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        return .Err(file_err(.Unknown, abs, msg.clone()))
+    }
+    let sync_res = try std.sys.Fs.sync(fd, .Stable)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match sync_res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(file_err(.Unknown, abs, io_err_msg(e)))
+    }
+}
+
+/// Flushes a directory with `fsync`. Opens with `ReadNonBlock` so a FIFO is refused
+/// immediately instead of blocking, and refuses files and missing paths.
+pub fn NodeExecutionEnv.flush_dir(env: NodeExecutionEnv, path: str, ctx: EnvContext) -> Result<(), FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    // Open non-blocking so a writerless FIFO never hangs before stat_fd checks its kind.
+    let fd = match try std.sys.Fs.open(abs, .ReadNonBlock) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                let _ = (try std.sys.Fs.close(move fd)).ok()
+                return .Err(file_err(.NotDirectory, abs, "Path is not a directory: ${abs}"))
+            }
+        }
+        .Err(e) => {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+            return .Err(map_io_err(abs, e))
+        }
+    }
+    let sync_res = try std.sys.Fs.sync(fd, .Stable)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    match sync_res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(file_err(.Unknown, abs, io_err_msg(e)))
+    }
+}
+
+// ===========================================================================
+// Streaming 64 KiB TextLineReader
+// ===========================================================================
+
+pub struct TextLineReader {
+    pub path: str
+    priv fd: Option<std.os.Fd>
+    priv closed: bool
+    priv eof: bool
+    priv buf: std.bytes.Bytes
+    priv buf_pos: u64
+    priv line_bytes: std.bytes.Bytes
+    priv decoder: StreamingUtf8Decoder
+}
+
+pub fn NodeExecutionEnv.open_text_line_reader(
+    env: NodeExecutionEnv,
+    path: str,
+    ctx: EnvContext
+) -> Result<TextLineReader, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let abs = env_resolve_path(env, path)
+    if ctx.aborted { return .Err(file_aborted(abs, ctx)) }
+    let fd = match try std.sys.Fs.open(abs, .Read) {
+        .Ok(f) => f
+        .Err(e) => return .Err(map_io_err(abs, e))
+    }
+    .Ok(TextLineReader {
+        path: abs
+        fd: .Some(move fd)
+        closed: false
+        eof: false
+        buf: std.bytes.Bytes.with_capacity(TEXT_LINE_READER_CHUNK_BYTES)
+        buf_pos: 0u64
+        line_bytes: std.bytes.Bytes.with_capacity(256u64)
+        decoder: StreamingUtf8Decoder.new()
+    })
+}
+
+pub fn TextLineReader.read_line(
+    mut reader: TextLineReader,
+    ctx: EnvContext
+) -> Result<Option<TextLine>, FileError>
+    needs { std.sys.Fs }
+{
+    if reader.closed {
+        return .Err(file_err(.Invalid, reader.path, "TextLineReader is closed"))
+    }
+    // Check cancellation before consuming any bytes from the buffer or fd.
+    if ctx.aborted {
+        return .Err(file_aborted(reader.path, ctx))
+    }
+    loop {
+        let view = reader.buf.view_of()
+        while reader.buf_pos < view.len {
+            let b = view[reader.buf_pos]
+            reader.buf_pos = reader.buf_pos + 1u64
+            if b == 10u8 {
+                let s1 = reader.decoder.push(reader.line_bytes.view_of())
+                let s2 = reader.decoder.flush()
+                reader.line_bytes.clear()
+                return .Ok(.Some(TextLine { text: "${s1}${s2}", terminated: true }))
+            }
+            reader.line_bytes.push_byte(b)
+        }
+        if reader.eof {
+            if reader.line_bytes.len() > 0u64 {
+                let s1 = reader.decoder.push(reader.line_bytes.view_of())
+                let s2 = reader.decoder.flush()
+                reader.line_bytes.clear()
+                return .Ok(.Some(TextLine { text: "${s1}${s2}", terminated: false }))
+            }
+            return .Ok(.None)
+        }
+        // Refill 64 KiB chunk.
+        reader.buf.clear()
+        reader.buf_pos = 0u64
+        if reader.fd is .Some(fd) {
+            let n = match try std.sys.Fs.read_some(fd, mut reader.buf) {
+                .Ok(cnt) => cnt
+                .Err(e) => return .Err(map_io_err(reader.path, e))
+            }
+            if n == 0u64 {
+                reader.eof = true
+            }
+        } else {
+            reader.eof = true
+        }
+    }
+}
+
+pub fn TextLineReader.close(mut reader: TextLineReader, ctx: EnvContext) -> ()
+    needs { std.sys.Fs }
+{
+    let _ = ctx
+    if reader.closed { return }
+    reader.closed = true
+    reader.buf.clear()
+    reader.line_bytes.clear()
+    let prev = std.mem.replace(mut reader.fd, .None)
+    if move prev is .Some(fd) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+    }
+}
+
+/// Consumes a `TextLineReader` and closes its underlying file descriptor if still open.
+pub fn TextLineReader.dispose(move reader: TextLineReader) -> ()
+    needs { std.sys.Fs }
+{
+    if move reader.fd is .Some(fd) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+    }
+}
+
+pub fn NodeExecutionEnv.read_text_lines(
+    env: NodeExecutionEnv,
+    path: str,
+    opts: ReadLinesOptions,
+    ctx: EnvContext
+) -> Result<Vec<str>, FileError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let reader = match env.open_text_line_reader(path, ctx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<str> = []
+    loop {
+        if opts.max_lines is .Some(limit) {
+            if out.len() >= limit { break }
+        }
+        match reader.read_line(ctx) {
+            .Ok(.Some(line)) => out.push(line.text)
+            .Ok(.None) => break
+            .Err(e) => {
+                TextLineReader.dispose(move reader)
+                return .Err(e)
+            }
+        }
+    }
+    TextLineReader.dispose(move reader)
+    .Ok(out)
+}
+
+// ===========================================================================
+// Shell Environment Construction, Spill Helpers & Streaming Execution
+// ===========================================================================
+
+priv fn merge_env_entries(
+    inherit_env: bool,
+    base_env: Vec<EnvPair>,
+    overrides: Vec<EnvPair>
+) -> Vec<str>
+    needs { std.sys.Env }
+{
+    let entries: Map<str, str> = Map.new()
+    if inherit_env {
+        let host = std.sys.Env.vars_bytes()
+        for i in 0..host.len() {
+            let k = (try std.text.from_utf8_slice(host[i].key.view_of())).ok() ?? ""
+            let v = (try std.text.from_utf8_slice(host[i].value.view_of())).ok() ?? ""
+            if !k.is_empty() {
+                entries.insert(k, v)
+            }
+        }
+        for i in 0..base_env.len() {
+            entries.insert(base_env[i].key.clone(), base_env[i].value.clone())
+        }
+    }
+    // Per-call overrides: empty string shadows the base value; omitted keys preserve base.
+    for i in 0..overrides.len() {
+        entries.insert(overrides[i].key.clone(), overrides[i].value.clone())
+    }
+    let out: Vec<str> = []
+    entries.for_each { k, v =>
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+priv fn count_lf(bytes: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..bytes.len {
+        if bytes[i] == 10u8 { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn exit_to_code(ex: std.sys.Exit) -> i32 {
+    match ex {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => 1
+    }
+}
+
+priv fn open_env_spill(env: NodeExecutionEnv) -> Result<(str, std.os.Fd), str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    if env.fail_spill_create {
+        return .Err("Failed to preserve complete shell output: spill path unavailable")
+    }
+    let _ = (try std.sys.Fs.make_dir_all(env.spill_dir)).ok()
+    for _ in 0..16u64 {
+        let path = std.path.join(env.spill_dir, "pi-output-${random_hex(8u64)}.log")
+        match try std.sys.Fs.open(path, .CreateNew) {
+            .Ok(fd) => return .Ok((path, move fd))
+            .Err(e) => {
+                if e.kind != .Exists {
+                    return .Err("Failed to preserve complete shell output: ${io_err_msg(e)}")
+                }
+            }
+        }
+    }
+    .Err("Failed to preserve complete shell output: could not allocate spill file")
+}
+
+priv fn close_opt_fd(move fd_opt: Option<std.os.Fd>) -> () needs { std.sys.Fs } {
+    if move fd_opt is .Some(fd) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+    }
+}
+
+priv fn track_pgid(mut env: NodeExecutionEnv, pgid: u32) -> () {
+    if pgid > 0u32 {
+        env.active_pgids.push(pgid)
+    }
+}
+
+priv fn untrack_pgid(mut env: NodeExecutionEnv, pgid: u32) -> () {
+    let next: Vec<u32> = []
+    for i in 0..env.active_pgids.len() {
+        if env.active_pgids[i] != pgid {
+            next.push(env.active_pgids[i])
+        }
+    }
+    env.active_pgids = next
+}
+
+/// Validates a shell timeout in seconds and returns its nanosecond duration (0 = no timeout).
+pub fn validate_exec_timeout_ns(timeout_opt: Option<f64>) -> Result<u64, ShellError> {
+    let .Some(t) = timeout_opt else { return .Ok(0u64) }
+    if t != t || t <= 0.0 || t > MAX_EXEC_TIMEOUT_SECS {
+        return .Err(ShellError {
+            code: .Timeout
+            message: "Invalid timeout: must be a positive finite number <= 2147483.647 seconds"
+            exited: .None
+            spill_path: .None
+        })
+    }
+    let ms = (t * 1000.0).to_u64()
+    let clamped_ms = if ms == 0u64 { 1u64 } else { ms }
+    .Ok(clamped_ms * 1_000_000u64)
+}
+
+/// Executes a shell command in `env.cwd` with streaming UTF-8 output callback, combined
+/// stdout+stderr, env overrides/replacement, timeout/abort termination, `128+sig` exit codes,
+/// and raw-byte spill files.
+pub fn NodeExecutionEnv.exec(
+    mut env: NodeExecutionEnv,
+    command: str,
+    opts: ShellExecOptions,
+    ctx: EnvContext,
+    on_output: str -> Result<(), str>
+) -> Result<ShellExecResult, ShellError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    if ctx.aborted {
+        return .Err(ShellError {
+            code: .Aborted
+            message: if ctx.reason.is_empty() { "Command aborted" } else { ctx.reason.clone() }
+            exited: .None
+            spill_path: .None
+        })
+    }
+
+    let timeout_ns = match validate_exec_timeout_ns(opts.timeout_secs) {
+        .Ok(ns) => ns
+        .Err(e) => return .Err(e)
+    }
+
+    // Validate working directory before spawning.
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(env.cwd)) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(ShellError {
+                    code: .SpawnError
+                    message: "Working directory is not a directory: ${env.cwd}"
+                    exited: .None
+                    spill_path: .None
+                })
+            }
+        }
+        .Err(_) => {
+            return .Err(ShellError {
+                code: .SpawnError
+                message: "Working directory does not exist: ${env.cwd}"
+                exited: .None
+                spill_path: .None
+            })
+        }
+    }
+
+    // Validate shell exists and is executable before spawning.
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(env.shell_path)) {
+        .Ok(st) => {
+            if st.kind == .Dir || (st.mode & 0o111u16) == 0u16 {
+                return .Err(ShellError {
+                    code: .SpawnError
+                    message: "Shell is not executable: ${env.shell_path}"
+                    exited: .None
+                    spill_path: .None
+                })
+            }
+        }
+        .Err(_) => {
+            return .Err(ShellError {
+                code: .ShellUnavailable
+                message: "Shell is unavailable: ${env.shell_path}"
+                exited: .None
+                spill_path: .None
+            })
+        }
+    }
+
+    let cmd = std.sys.command(env.shell_path)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    cmd.cwd = env.cwd.clone()
+    let merged_env = merge_env_entries(opts.inherit_env, env.shell_env, opts.env_overrides)
+    cmd.env = .Some(merged_env)
+
+    let spawn_opts = std.sys.SpawnOptions.piped()
+    spawn_opts.stdin = .Null
+    spawn_opts.stdout = .Capture
+    spawn_opts.stderr = .MergeStdout
+    spawn_opts.own_group = true
+
+    let child = match try std.sys.spawn_io(cmd, spawn_opts) {
+        .Ok(c) => c
+        .Err(e) => {
+            return .Err(ShellError {
+                code: .SpawnError
+                message: "Failed to spawn shell: ${io_err_msg(e)}"
+                exited: .None
+                spill_path: .None
+            })
+        }
+    }
+    let pgid = child.pid()
+    track_pgid(mut env, pgid)
+
+    let start_ns = std.sys.Clock.now()
+    let has_timeout = timeout_ns > 0u64
+    let deadline_ns = start_ns + timeout_ns
+
+    let decoder = StreamingUtf8Decoder.new()
+    let raw_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let total_bytes: u64 = 0u64
+    let total_lines: u64 = 0u64
+    let spilled = false
+    let spill_path_opt: Option<str> = .None
+    let spill_fd_opt: Option<std.os.Fd> = .None
+    let timed_out = false
+    let aborted = false
+    let callback_err_opt: Option<str> = .None
+    let spill_err_opt: Option<str> = .None
+
+    loop {
+        if ctx.aborted {
+            aborted = true
+            break
+        }
+        let slice_ns: u64 = 50_000_000u64
+        if has_timeout {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                timed_out = true
+                break
+            }
+            let rem = deadline_ns - now
+            if rem < slice_ns { slice_ns = rem }
+        }
+        chunk.clear()
+        let rd = try child.read_stdout_within(mut chunk, slice_ns)
+        match rd {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let slice = chunk.view_of()[0..n]
+                total_bytes = total_bytes + n
+                total_lines = total_lines + count_lf(slice)
+
+                if opts.spill is .Some(sp) {
+                    if !spilled && (total_bytes >= sp.after_bytes || total_lines >= sp.after_lines) {
+                        match open_env_spill(env) {
+                            .Ok((sp_path, sp_fd)) => {
+                                if raw_buf.len() > 0u64 {
+                                    let _ = (try std.sys.Fs.write_all(sp_fd, raw_buf.view_of())).ok()
+                                }
+                                let _ = (try std.sys.Fs.write_all(sp_fd, slice)).ok()
+                                raw_buf.clear()
+                                spilled = true
+                                spill_path_opt = .Some(sp_path)
+                                let prev = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
+                                close_opt_fd(move prev)
+                            }
+                            .Err(msg) => {
+                                spill_err_opt = .Some(msg)
+                                break
+                            }
+                        }
+                    } else if spilled {
+                        if spill_fd_opt is .Some(sp_fd) {
+                            let _ = (try std.sys.Fs.write_all(sp_fd, slice)).ok()
+                        }
+                    } else {
+                        raw_buf.push_bytes(slice)
+                    }
+                }
+
+                let decoded = decoder.push(slice)
+                if !decoded.is_empty() {
+                    if on_output(decoded) is .Err(cb_msg) {
+                        callback_err_opt = .Some(cb_msg)
+                        break
+                    }
+                }
+            }
+            .Err(io_err) => {
+                if io_err.kind == .TimedOut {
+                    if has_timeout && std.sys.Clock.now() >= deadline_ns {
+                        timed_out = true
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let tail_text = decoder.flush()
+    if !tail_text.is_empty() && callback_err_opt is .None && spill_err_opt is .None && !aborted {
+        if on_output(tail_text) is .Err(cb_msg) {
+            callback_err_opt = .Some(cb_msg)
+        }
+    }
+
+    close_opt_fd(move spill_fd_opt)
+
+    if spill_err_opt is .Some(msg) {
+        let _ = (try marrow.sys.kill_process_group(pgid, 9)).ok()
+        let _ = (try child.wait()).ok()
+        untrack_pgid(mut env, pgid)
+        return .Err(ShellError {
+            code: .Unknown
+            message: msg
+            exited: .None
+            spill_path: spill_path_opt
+        })
+    }
+
+    if callback_err_opt is .Some(msg) {
+        let _ = (try marrow.sys.kill_process_group(pgid, 9)).ok()
+        let _ = (try child.wait()).ok()
+        untrack_pgid(mut env, pgid)
+        return .Err(ShellError {
+            code: .CallbackError
+            message: msg
+            exited: .None
+            spill_path: spill_path_opt
+        })
+    }
+
+    if aborted {
+        let _ = (try marrow.sys.kill_process_group(pgid, 9)).ok()
+        let _ = (try child.wait()).ok()
+        untrack_pgid(mut env, pgid)
+        return .Err(ShellError {
+            code: .Aborted
+            message: if ctx.reason.is_empty() { "Command aborted" } else { ctx.reason.clone() }
+            exited: .None
+            spill_path: spill_path_opt
+        })
+    }
+
+    if timed_out {
+        let exited_info: Option<ShellExitedBeforeTimeout> = match try child.try_wait() {
+            .Ok(.Some(ex)) => {
+                let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+                .Some(ShellExitedBeforeTimeout {
+                    exit_code: exit_to_code(ex)
+                    after_ms: elapsed_ms
+                })
+            }
+            _ => .None
+        }
+        let _ = (try marrow.sys.kill_process_group(pgid, 9)).ok()
+        let _ = (try child.wait()).ok()
+        untrack_pgid(mut env, pgid)
+        return .Err(ShellError {
+            code: .Timeout
+            message: "Command timed out"
+            exited: exited_info
+            spill_path: spill_path_opt
+        })
+    }
+
+    let exit_code = match try child.wait() {
+        .Ok(ex) => exit_to_code(ex)
+        .Err(_) => 1
+    }
+    untrack_pgid(mut env, pgid)
+    .Ok(ShellExecResult { exit_code, spill_path: spill_path_opt })
+}
+
+/// Best-effort cleanup terminating all active shell process groups owned by this environment.
+pub fn NodeExecutionEnv.cleanup(mut env: NodeExecutionEnv, ctx: EnvContext) -> ()
+    needs { marrow.sys.PiSysFfi }
+{
+    let _ = ctx
+    let pgids = env.active_pgids.clone()
+    env.active_pgids = []
+    for i in 0..pgids.len() {
+        let _ = (try marrow.sys.kill_process_group(pgids[i], 9)).ok()
+    }
+}

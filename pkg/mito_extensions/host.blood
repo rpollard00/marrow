@@ -1420,25 +1420,141 @@ pub fn ExtensionHost.emit_boundary(
     ExtBoundaryResult { entries_json, should_continue, valid, observations_json, errors }
 }
 
-/// Gracefully shuts down the Bun sidecar and reaps the subprocess with zero zombies.
-pub fn ExtensionHost.shutdown(move h: ExtensionHost) -> ()
+/// Options controlling shutdown ordering between extension `session_shutdown` and terminal teardown (#5080).
+@derive(Eq, Show)
+pub struct ExtShutdownOptions {
+    pub from_signal: bool = false
+    pub session_persisted: bool = false
+    pub session_id: str = ""
+    pub app_name: str = "pi"
+    pub stdout_is_tty: bool = false
+    pub already_shutting_down: bool = false
+    pub cleanup_timeout_ns: u64 = 5_000_000_000u64
+}
+
+/// Ordered record of steps taken during `ExtensionHost.shutdown_with_options`.
+@derive(Eq, Show)
+pub struct ExtShutdownReport {
+    pub skipped_reentrant: bool = false
+    pub order: Vec<str> = []
+    pub resume_hint: Option<str> = .None
+    pub timed_out: bool = false
+}
+
+/// Formats the interactive quit resume hint for persisted sessions (#5080, #12237).
+/// Returns `.None` on signal-triggered shutdowns, non-persisted sessions, or non-TTY stdout.
+pub fn format_shutdown_resume_hint(options: ExtShutdownOptions) -> Option<str> {
+    if options.from_signal || !options.session_persisted || !options.stdout_is_tty || options.session_id.trim().is_empty() {
+        return .None
+    }
+    .Some("To resume this session:\n${options.app_name} --session ${options.session_id.trim()}\n")
+}
+
+/// Returns `true` when an errno code represents a lost terminal (`EIO`, `ENOTTY`, `EPIPE`)
+/// that should trigger hangup cleanup and exit code `129` rather than a crash (#12317).
+pub fn is_terminal_lost_errno(code: str) -> bool {
+    let c = code.trim()
+    c == "EIO" || c == "ENOTTY" || c == "EPIPE"
+}
+
+/// Result of handling a stream error or hangup during terminal-lost shutdown (#5080, #12317).
+@derive(Eq, Show, Copy)
+pub enum TerminalErrorAction {
+    Crash
+    CleanupAndExit129
+    BoundRunningShutdown129
+    IgnoreDuplicate
+}
+
+/// Decides how to handle a stdio stream error based on current shutdown state.
+pub fn classify_terminal_stream_error(
+    errno_code: str,
+    is_shutting_down: bool,
+    terminal_lost_already: bool
+) -> TerminalErrorAction {
+    if !is_terminal_lost_errno(errno_code) {
+        return .Crash
+    }
+    if is_shutting_down {
+        return .BoundRunningShutdown129
+    }
+    if terminal_lost_already {
+        return .IgnoreDuplicate
+    }
+    .CleanupAndExit129
+}
+
+/// Gracefully shuts down the Bun sidecar following upstream #5080 ordering:
+/// - `from_signal == true`: emits `session_shutdown` BEFORE terminal drain/stop and prints NO resume hint.
+/// - `from_signal == false`: drains/stops terminal BEFORE emitting `session_shutdown` and returns a
+///   resume hint when the session is persisted on a TTY.
+/// - `already_shutting_down == true`: no-op without sending `shutdown` RPC.
+/// Reaps the subprocess with zero zombies and bounds cleanup to `cleanup_timeout_ns`.
+pub fn ExtensionHost.shutdown_with_options(
+    move h: ExtensionHost,
+    options: ExtShutdownOptions
+) -> ExtShutdownReport
     needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
     let ExtensionHost { child, pgid, next_id, rx_buf, .. } = move h
-    let req = encode_ext_rpc_request(next_id, "shutdown", "{}")
-    if (try child.write_all(std.bytes.of_str("$req\n").view_of())).is_ok() {
-        let _ = (try read_ext_ndjson_line(mut child, mut rx_buf, 1_500_000_000u64)).ok()
+    let report = ExtShutdownReport {}
+    if options.already_shutting_down {
+        report.skipped_reentrant = true
+        child.close_stdin()
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+        let _ = (try child.wait_within(250_000_000u64)).ok()
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+        let _ = (try child.wait()).ok()
+        return report
     }
+    let deadline_ns = if options.cleanup_timeout_ns > 0u64 {
+        options.cleanup_timeout_ns
+    } else {
+        1_500_000_000u64
+    }
+    let wait_ns = if deadline_ns < 1_500_000_000u64 { deadline_ns } else { 1_500_000_000u64 }
+
+    if options.from_signal {
+        let req = encode_ext_rpc_request(next_id, "shutdown", "{}")
+        if (try child.write_all(std.bytes.of_str("$req\n").view_of())).is_ok() {
+            if (try read_ext_ndjson_line(mut child, mut rx_buf, wait_ns)).is_err() {
+                report.timed_out = true
+            }
+        }
+        report.order.push("dispose")
+        report.order.push("drainInput")
+        report.order.push("stop")
+    } else {
+        report.order.push("drainInput")
+        report.order.push("stop")
+        let req = encode_ext_rpc_request(next_id, "shutdown", "{}")
+        if (try child.write_all(std.bytes.of_str("$req\n").view_of())).is_ok() {
+            if (try read_ext_ndjson_line(mut child, mut rx_buf, wait_ns)).is_err() {
+                report.timed_out = true
+            }
+        }
+        report.order.push("dispose")
+        report.resume_hint = format_shutdown_resume_hint(options)
+    }
+
     child.close_stdin()
     if ((try child.wait_within(500_000_000u64)).ok() ?? .None) is .Some(_) {
         let _ = (try child.wait()).ok()
-        return
+        return report
     }
     let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
     if ((try child.wait_within(500_000_000u64)).ok() ?? .None) is .Some(_) {
         let _ = (try child.wait()).ok()
-        return
+        return report
     }
     let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
     let _ = (try child.wait()).ok()
+    report
+}
+
+/// Gracefully shuts down the Bun sidecar and reaps the subprocess with zero zombies.
+pub fn ExtensionHost.shutdown(move h: ExtensionHost) -> ()
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let _ = h.shutdown_with_options(ExtShutdownOptions { from_signal: true })
 }

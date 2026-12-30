@@ -1,0 +1,2255 @@
+/// Layered config policy push engine, persistent SQLite push records (`roam_policy_pushed`),
+/// lock state machine (`applying` / `heldClosed` / `inForce` / `released`), lock deadlines,
+/// seed gating & freezing, plugin reload handoff, restore deferral & pending answer retention,
+/// removal tracking & GC, plugin custom messages, problem reporting, and `FilePolicy` view.
+/// Adapts upstream `apps/roam/test/things/policy-push.test.ts`.
+namespace marrow.ribo_things
+
+/// Default deadline window (ms) for a policy lock attempt (1 minute, matching upstream).
+pub const POLICY_LOCK_DEADLINE_MS: i64 = 60000
+
+/// Config layer ordering from strongest (`Admin` / device policy) to weakest (`Pi` / own file).
+@derive(Copy, Eq, Show)
+pub enum PolicyLayer {
+    /// Device policy directory (e.g. `/etc/pi/pi.json`); its locks hold closed on failure.
+    Admin
+    /// The Pi's own `pi.json`; its locks release on failure/deadline.
+    Pi
+}
+
+pub fn PolicyLayer.as_str(l: PolicyLayer) -> str {
+    match l {
+        .Admin => "admin"
+        .Pi => "pi"
+    }
+}
+
+pub fn PolicyLayer.strength(l: PolicyLayer) -> u8 {
+    match l {
+        .Admin => 2u8
+        .Pi => 1u8
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyLayerReadStatus {
+    Ok
+    Missing
+    Unreadable
+}
+
+/// Scalar/encoded value stored in a config file or seed store.
+@derive(Eq, Show)
+pub enum PolicyValue {
+    Bool { value: bool }
+    Str { value: str }
+    Int { value: i64 }
+}
+
+pub fn PolicyValue.clone_val(v: PolicyValue) -> PolicyValue {
+    match v {
+        .Bool { value } => .Bool { value }
+        .Str { value } => .Str { value: value.clone() }
+        .Int { value } => .Int { value }
+    }
+}
+
+pub fn PolicyValue.encode(v: PolicyValue) -> str {
+    match v {
+        .Bool { value } => if value { "b:true" } else { "b:false" }
+        .Str { value } => "s:$value"
+        .Int { value } => "i:$value"
+    }
+}
+
+pub fn PolicyValue.decode(raw: str) -> Option<PolicyValue> {
+    if raw == "b:true" { return .Some(.Bool { value: true }) }
+    if raw == "b:false" { return .Some(.Bool { value: false }) }
+    if raw.starts_with("s:") {
+        return .Some(.Str { value: raw[2..raw.len()].clone() })
+    }
+    if raw.starts_with("i:") {
+        let parsed: Option<i64> = try std.num.parse_i64(raw[2..raw.len()].clone())
+        if parsed is .Some(n) {
+            return .Some(.Int { value: n })
+        }
+    }
+    .None
+}
+
+pub fn PolicyValue.eq_val(a: PolicyValue, b: PolicyValue) -> bool {
+    a.encode() == b.encode()
+}
+
+@derive(Eq, Show)
+pub struct PolicyFieldValue {
+    pub field: str
+    pub value: PolicyValue
+}
+
+pub fn PolicyFieldValue.clone_fv(fv: PolicyFieldValue) -> PolicyFieldValue {
+    PolicyFieldValue { field: fv.field.clone(), value: PolicyValue.clone_val(fv.value) }
+}
+
+priv fn clone_fvs(xs: [PolicyFieldValue]) -> Vec<PolicyFieldValue> {
+    let out: Vec<PolicyFieldValue> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(PolicyFieldValue.clone_fv(xs[i]))
+    }
+    out
+}
+
+priv fn find_fv(xs: [PolicyFieldValue], field: str) -> Option<PolicyValue> {
+    for i in 0..xs.len() {
+        if xs[i].field == field {
+            return .Some(PolicyValue.clone_val(xs[i].value))
+        }
+    }
+    .None
+}
+
+/// Desired policy entry for one kind in one config layer.
+@derive(Eq, Show)
+pub struct PolicyKindEntry {
+    pub kind_name: str
+    pub layer: PolicyLayer
+    pub fields: Vec<PolicyFieldValue> = []
+    pub lock: bool = false
+}
+
+pub fn PolicyKindEntry.clone_entry(e: PolicyKindEntry) -> PolicyKindEntry {
+    PolicyKindEntry {
+        kind_name: e.kind_name.clone(),
+        layer: e.layer,
+        fields: clone_fvs(e.fields.view_of()),
+        lock: e.lock,
+    }
+}
+
+/// Plugin-provided field schema and message catalog for policy conversion & reporting.
+@derive(Eq, Show)
+pub struct PolicyMessage {
+    pub key: str
+    pub text: str
+}
+
+pub fn PolicyMessage.clone_msg(m: PolicyMessage) -> PolicyMessage {
+    PolicyMessage { key: m.key.clone(), text: m.text.clone() }
+}
+
+@derive(Eq, Show)
+pub struct PolicyReason {
+    pub key: str
+    pub params: Vec<str> = []
+    pub text: str = ""
+}
+
+pub fn PolicyReason.clone_reason(r: PolicyReason) -> PolicyReason {
+    PolicyReason {
+        key: r.key.clone(),
+        params: clone_str_vec(r.params.view_of()),
+        text: r.text.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct PolicyFieldSchema {
+    pub name: str
+    pub field_type: KindFieldType
+}
+
+pub fn PolicyFieldSchema.clone_fs(f: PolicyFieldSchema) -> PolicyFieldSchema {
+    PolicyFieldSchema { name: f.name.clone(), field_type: KindFieldType.clone_type(f.field_type) }
+}
+
+@derive(Eq, Show)
+pub struct PolicyKindRegistration {
+    pub kind_name: str
+    pub plugin_id: str
+    pub registration_id: u64
+    pub seed_name: str
+    pub is_workspace_kind: bool = false
+    pub fields: Vec<PolicyFieldSchema> = []
+    pub withheld_ticks: Vec<str> = []
+    pub messages: Vec<PolicyMessage> = []
+}
+
+pub fn PolicyKindRegistration.clone_reg(r: PolicyKindRegistration) -> PolicyKindRegistration {
+    let fs: Vec<PolicyFieldSchema> = Vec.with_capacity(r.fields.len())
+    for i in 0..r.fields.len() { fs.push(PolicyFieldSchema.clone_fs(r.fields[i])) }
+    let ms: Vec<PolicyMessage> = Vec.with_capacity(r.messages.len())
+    for i in 0..r.messages.len() { ms.push(PolicyMessage.clone_msg(r.messages[i])) }
+    PolicyKindRegistration {
+        kind_name: r.kind_name.clone(),
+        plugin_id: r.plugin_id.clone(),
+        registration_id: r.registration_id,
+        seed_name: r.seed_name.clone(),
+        is_workspace_kind: r.is_workspace_kind,
+        fields: move fs,
+        withheld_ticks: clone_str_vec(r.withheld_ticks.view_of()),
+        messages: move ms,
+    }
+}
+
+pub fn PolicyKindRegistration.lookup_message(r: PolicyKindRegistration, key: str) -> Option<str> {
+    for i in 0..r.messages.len() {
+        if r.messages[i].key == key {
+            return .Some(r.messages[i].text.clone())
+        }
+    }
+    .None
+}
+
+pub fn PolicyKindRegistration.has_field(r: PolicyKindRegistration, name: str) -> bool {
+    for i in 0..r.fields.len() {
+        if r.fields[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Outcome of converting a single policy field value via the kind's `convert` hook.
+@derive(Eq, Show)
+pub enum PolicyConvertResult {
+    Converted { value: PolicyValue }
+    LeftOut { reason: PolicyReason }
+    Waiting { on: str }
+}
+
+/// Outcome of applying a single field value in the kind's `apply` hook.
+@derive(Eq, Show)
+pub enum PolicyApplyOutcome {
+    Written
+    Failed { reason: PolicyReason, retry: bool }
+}
+
+/// Reported state of one field in `policy_values` / config reports.
+@derive(Eq, Show)
+pub enum PolicyFieldState {
+    Pushed
+    Waiting { on: str }
+    LeftOut { reason: PolicyReason }
+    Failed { reason: PolicyReason }
+    Applying
+}
+
+pub fn PolicyFieldState.kind_str(s: PolicyFieldState) -> str {
+    match s {
+        .Pushed => "pushed"
+        .Waiting { .. } => "waiting"
+        .LeftOut { .. } => "leftOut"
+        .Failed { .. } => "failed"
+        .Applying => "applying"
+    }
+}
+
+pub fn PolicyFieldState.clone_state(s: PolicyFieldState) -> PolicyFieldState {
+    match s {
+        .Pushed => .Pushed
+        .Waiting { on } => .Waiting { on: on.clone() }
+        .LeftOut { reason } => .LeftOut { reason: PolicyReason.clone_reason(reason) }
+        .Failed { reason } => .Failed { reason: PolicyReason.clone_reason(reason) }
+        .Applying => .Applying
+    }
+}
+
+@derive(Eq, Show)
+pub struct PolicyFieldReport {
+    pub field: str
+    pub known: bool
+    pub state: PolicyFieldState
+}
+
+pub fn PolicyFieldReport.clone_fr(r: PolicyFieldReport) -> PolicyFieldReport {
+    PolicyFieldReport {
+        field: r.field.clone(),
+        known: r.known,
+        state: PolicyFieldState.clone_state(r.state),
+    }
+}
+
+/// Reported state of a kind's lock.
+@derive(Eq, Show)
+pub enum PolicyLockReport {
+    Applying { by: PolicyLayer }
+    HeldClosed { by: PolicyLayer, why: PolicyReason }
+    InForce { by: PolicyLayer, fields: Vec<str> }
+    Released { by: PolicyLayer, why: PolicyReason }
+    LeftOut { why: PolicyReason }
+}
+
+pub fn PolicyLockReport.kind_str(r: PolicyLockReport) -> str {
+    match r {
+        .Applying { .. } => "applying"
+        .HeldClosed { .. } => "heldClosed"
+        .InForce { .. } => "inForce"
+        .Released { .. } => "released"
+        .LeftOut { .. } => "leftOut"
+    }
+}
+
+pub fn PolicyLockReport.clone_lr(r: PolicyLockReport) -> PolicyLockReport {
+    match r {
+        .Applying { by } => .Applying { by }
+        .HeldClosed { by, why } => .HeldClosed { by, why: PolicyReason.clone_reason(why) }
+        .InForce { by, fields } => .InForce { by, fields: clone_str_vec(fields.view_of()) }
+        .Released { by, why } => .Released { by, why: PolicyReason.clone_reason(why) }
+        .LeftOut { why } => .LeftOut { why: PolicyReason.clone_reason(why) }
+    }
+}
+
+@derive(Eq, Show)
+pub struct PolicyValueEntryReport {
+    pub generation: u64
+    pub layer: PolicyLayer
+    pub key: str
+    pub waiting_plugin: Option<str>
+    pub fields: Vec<PolicyFieldReport>
+    pub lock: Option<PolicyLockReport>
+}
+
+/// One config report entry corresponding to a `pi.json` JSON pointer.
+@derive(Eq, Show)
+pub struct PolicyConfigReportEntry {
+    pub reporter: str
+    pub at: str
+    pub status: str
+    pub text: str
+}
+
+/// `FilePolicy` view row describing a kind's seed, active lock, and non-locked defaults.
+@derive(Eq, Show)
+pub struct FilePolicyDefault {
+    pub field: str
+    pub by: PolicyLayer
+}
+
+@derive(Eq, Show)
+pub struct FilePolicyLockView {
+    pub by: PolicyLayer
+    pub fields: Vec<str>
+    pub state: str
+}
+
+@derive(Eq, Show)
+pub struct FilePolicyKindRow {
+    pub kind_name: str
+    pub seed: str
+    pub lock: Option<FilePolicyLockView>
+    pub defaults: Vec<FilePolicyDefault>
+}
+
+/// Active gate on a kind while its lock is applying or held closed.
+@derive(Eq, Show)
+pub struct PolicyGate {
+    pub kind_name: str
+    pub held_closed: bool
+    pub by: PolicyLayer
+    pub seed: str
+    pub registration_id: u64
+    pub deadline_ms: i64
+    pub waiting_on: Option<str>
+}
+
+pub fn PolicyGate.kind_str(g: PolicyGate) -> str {
+    if g.held_closed { "heldClosed" } else { "applying" }
+}
+
+pub fn PolicyGate.clone_gate(g: PolicyGate) -> PolicyGate {
+    PolicyGate {
+        kind_name: g.kind_name.clone(),
+        held_closed: g.held_closed,
+        by: g.by,
+        seed: g.seed.clone(),
+        registration_id: g.registration_id,
+        deadline_ms: g.deadline_ms,
+        waiting_on: match g.waiting_on {
+            .Some(w) => .Some(w.clone())
+            .None => .None
+        },
+    }
+}
+
+/// Active in-force lock binding a seed and freezing every field at its locked/read value.
+@derive(Eq, Show)
+pub struct PolicyActiveLock {
+    pub kind_name: str
+    pub by: PolicyLayer
+    pub seed: str
+    pub registration_id: u64
+    pub fields: Vec<PolicyFieldValue>
+    pub withheld_ticks: Vec<str>
+}
+
+pub fn PolicyActiveLock.clone_lock(l: PolicyActiveLock) -> PolicyActiveLock {
+    PolicyActiveLock {
+        kind_name: l.kind_name.clone(),
+        by: l.by,
+        seed: l.seed.clone(),
+        registration_id: l.registration_id,
+        fields: clone_fvs(l.fields.view_of()),
+        withheld_ticks: clone_str_vec(l.withheld_ticks.view_of()),
+    }
+}
+
+/// Immutable snapshot of installed policy locks and gates consumed by `check_locks`,
+/// `effects_open`, and `WorldAccessEngine`.
+@derive(Eq, Show)
+pub struct PolicyNowSnapshot {
+    pub generation: u64
+    pub gates: Vec<PolicyGate>
+    pub locked: Vec<PolicyActiveLock>
+}
+
+pub fn PolicyNowSnapshot.gate_for(s: PolicyNowSnapshot, kind_name: str) -> Option<PolicyGate> {
+    for i in 0..s.gates.len() {
+        if s.gates[i].kind_name == kind_name {
+            return .Some(PolicyGate.clone_gate(s.gates[i]))
+        }
+    }
+    .None
+}
+
+pub fn PolicyNowSnapshot.lock_for(s: PolicyNowSnapshot, kind_name: str) -> Option<PolicyActiveLock> {
+    for i in 0..s.locked.len() {
+        if s.locked[i].kind_name == kind_name {
+            return .Some(PolicyActiveLock.clone_lock(s.locked[i]))
+        }
+    }
+    .None
+}
+
+pub fn PolicyNowSnapshot.lock_state(s: PolicyNowSnapshot, kind_name: str) -> str {
+    if s.gate_for(kind_name) is .Some(g) {
+        return g.kind_str()
+    }
+    if s.lock_for(kind_name).is_some() {
+        return "inForce"
+    }
+    "released"
+}
+
+/// Whether effects may act on `kind_name` right now (`effectsOpen`).
+/// Closed while a lock gate is `heldClosed` (or `applying` with no seed yet is still allowed to wait,
+/// matching upstream: effects close while a lock is held closed, open once in force or gone).
+pub fn effects_open(snap: PolicyNowSnapshot, kind_name: str) -> bool {
+    if snap.gate_for(kind_name) is .Some(g) {
+        if g.held_closed {
+            return false
+        }
+    }
+    true
+}
+
+/// Field change proposed inside a store commit, validated by `check_locks`.
+@derive(Eq, Show)
+pub struct PolicyFieldChange {
+    pub field: str
+    pub from: PolicyValue
+    pub to: PolicyValue
+}
+
+/// Validates a commit's field changes against active locks and gates (`checkLocks`).
+/// - While gated (`applying` or `heldClosed`), ANY divergent change on the locked seed is forbidden.
+/// - While in force, ANY change whose target differs from the locked value (including fields frozen
+///   at read time) is forbidden — even for server code! Unchanged writes pass.
+pub fn check_locks(
+    snap: PolicyNowSnapshot,
+    kind_name: str,
+    thing_id: str,
+    changes: [PolicyFieldChange]
+) -> () fails { ThingsError } {
+    if snap.gate_for(kind_name) is .Some(g) {
+        if g.seed == thing_id {
+            for i in 0..changes.len() {
+                if !PolicyValue.eq_val(changes[i].from, changes[i].to) {
+                    fail .Forbidden { reason: "policy lock gate prevents modifying '${changes[i].field}' on '$thing_id'" }
+                }
+            }
+        }
+        return
+    }
+    if snap.lock_for(kind_name) is .Some(l) {
+        if l.seed == thing_id {
+            for i in 0..changes.len() {
+                let ch = changes[i]
+                if find_fv(l.fields.view_of(), ch.field) is .Some(locked_val) {
+                    if !PolicyValue.eq_val(ch.to, locked_val) {
+                        fail .Forbidden { reason: "policy lock forbids divergent value for '${ch.field}' on '$thing_id'" }
+                    }
+                } else if !PolicyValue.eq_val(ch.from, ch.to) {
+                    fail .Forbidden { reason: "policy lock freezes field '${ch.field}' on '$thing_id'" }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` if hiding `thing_id` (of `kind_name`) below Pi is allowed right now.
+/// Locked or gated seeds cannot be hidden below Pi.
+pub fn can_hide_seed(snap: PolicyNowSnapshot, kind_name: str, thing_id: str) -> bool {
+    if snap.gate_for(kind_name) is .Some(g) {
+        if g.seed == thing_id {
+            return false
+        }
+    }
+    if snap.lock_for(kind_name) is .Some(l) {
+        if l.seed == thing_id {
+            return false
+        }
+    }
+    true
+}
+
+/// Classification of what changed between two `PolicyNowSnapshot`s (used by `WorldAccessEngine`
+/// to avoid redundant view recomputes on bind-of-values or unchanged locks).
+@derive(Eq, Show)
+pub struct PolicyChangeSummary {
+    pub kinds: Vec<str>
+    pub things: Vec<str>
+    pub access: Vec<str>
+    pub catalog: bool
+}
+
+pub fn PolicyChangeSummary.is_empty(c: PolicyChangeSummary) -> bool {
+    c.kinds.is_empty() && c.things.is_empty() && c.access.is_empty() && !c.catalog
+}
+
+pub fn diff_policy_snapshots(prev: PolicyNowSnapshot, next: PolicyNowSnapshot) -> PolicyChangeSummary {
+    let kinds: Vec<str> = []
+    let things: Vec<str> = []
+    let access: Vec<str> = []
+    let catalog = false
+
+    // Check gates entering/leaving or changing held state, and locks entering/leaving.
+    let all_kinds: Vec<str> = []
+    for i in 0..prev.gates.len() {
+        if !all_kinds.contains(prev.gates[i].kind_name) { all_kinds.push(prev.gates[i].kind_name.clone()) }
+    }
+    for i in 0..prev.locked.len() {
+        if !all_kinds.contains(prev.locked[i].kind_name) { all_kinds.push(prev.locked[i].kind_name.clone()) }
+    }
+    for i in 0..next.gates.len() {
+        if !all_kinds.contains(next.gates[i].kind_name) { all_kinds.push(next.gates[i].kind_name.clone()) }
+    }
+    for i in 0..next.locked.len() {
+        if !all_kinds.contains(next.locked[i].kind_name) { all_kinds.push(next.locked[i].kind_name.clone()) }
+    }
+
+    for i in 0..all_kinds.len() {
+        let kn = all_kinds[i]
+        let pg = prev.gate_for(kn)
+        let ng = next.gate_for(kn)
+        let pl = prev.lock_for(kn)
+        let nl = next.lock_for(kn)
+        let p_in_set = pg.is_some() || pl.is_some()
+        let n_in_set = ng.is_some() || nl.is_some()
+        if p_in_set != n_in_set {
+            // Entering or leaving the locked set invalidates catalog, kinds, and access.
+            kinds.push(kn.clone())
+            access.push(kn.clone())
+            catalog = true
+        } else if pg.is_some() && nl.is_some() {
+            // Transition applying -> locked judges only the seed thing.
+            let .Some(lock) = nl else { continue }
+            if !lock.seed.is_empty() && !things.contains(lock.seed) {
+                things.push(lock.seed.clone())
+            }
+        } else if pl.is_some() && ng.is_some() {
+            // Transition locked -> applying (e.g. reload or new locked value): re-judge the seed.
+            let .Some(gate) = ng else { continue }
+            let seed = if !gate.seed.is_empty() {
+                gate.seed.clone()
+            } else {
+                match pl {
+                    .Some(old_l) => old_l.seed.clone()
+                    .None => ""
+                }
+            }
+            if !seed.is_empty() && !things.contains(seed) {
+                things.push(seed)
+            }
+        }
+    }
+
+    PolicyChangeSummary { kinds, things, access, catalog }
+}
+
+// ============================================================================
+// Persistent SQLite Push Records (`roam_policy_pushed`)
+// ============================================================================
+
+/// Stored record of a policy field pushed to a kind's store.
+@derive(Eq, Show)
+pub struct PushedRecord {
+    pub kind_name: str
+    pub field: str
+    pub encoded_value: str
+    pub generation: u64
+}
+
+/// Initializes the `roam_policy_pushed` SQLite table (and creates it empty when opening
+/// an older store without it, so the first start pushes every entry once).
+pub fn init_policy_push_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_policy_pushed (
+            kind_name TEXT NOT NULL,
+            field TEXT NOT NULL,
+            encoded_value TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            PRIMARY KEY(kind_name, field)
+        );"
+    match try db.exec(sql) {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn load_pushed_records(db: marrow.cyto_sqlite.Db) -> Vec<PushedRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<PushedRecord>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT kind_name, field, encoded_value, generation FROM roam_policy_pushed ORDER BY kind_name, field;"
+        )?
+        defer st.finalize()
+        let out: Vec<PushedRecord> = []
+        while st.step()? == .Row {
+            out.push(PushedRecord {
+                kind_name: st.col_text(0)?,
+                field: st.col_text(1)?,
+                encoded_value: st.col_text(2)?,
+                generation: st.col_i64(3).to_u64(),
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(xs) => xs
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn write_pushed_record(
+    db: marrow.cyto_sqlite.Db,
+    kind_name: str,
+    field: str,
+    encoded_value: str,
+    generation: u64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT INTO roam_policy_pushed (kind_name, field, encoded_value, generation)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind_name, field) DO UPDATE SET
+               encoded_value = excluded.encoded_value,
+               generation = excluded.generation;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, kind_name)?
+        st.bind_text(2, field)?
+        st.bind_text(3, encoded_value)?
+        st.bind_i64(4, generation.to_i64())?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn delete_pushed_record(
+    db: marrow.cyto_sqlite.Db,
+    kind_name: str,
+    field: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "DELETE FROM roam_policy_pushed WHERE kind_name = ?1 AND field = ?2;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, kind_name)?
+        st.bind_text(2, field)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+// ============================================================================
+// In-flight Push & Removal Tracking Structures
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct PendingRecordWrite {
+    pub kind_name: str
+    pub field: str
+    pub encoded_value: str
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub struct PendingRemoval {
+    pub kind_name: str
+    pub field: str
+    pub removed_at_seq: u64
+}
+
+@derive(Eq, Show)
+pub struct ActivePushToken {
+    pub push_id: u64
+    pub kind_name: str
+    pub registration_id: u64
+    pub started_at_seq: u64
+    pub generation: u64
+    pub fields: Vec<PolicyFieldValue>
+    pub is_lock_request: bool
+    pub deadline_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct PushPlanItem {
+    pub kind_name: str
+    pub seed: str
+    pub registration_id: u64
+    pub generation: u64
+    pub fields_to_push: Vec<PolicyFieldValue>
+    pub is_lock_request: bool
+    pub requires_read: bool
+}
+
+/// Validates a single field against a `PolicyKindRegistration` schema.
+priv fn convert_field_default(
+    reg: PolicyKindRegistration,
+    field: str,
+    val: PolicyValue
+) -> PolicyConvertResult {
+    // Typos containing a JSON pointer separator '/' are always left out, never applied.
+    if field.contains("/") {
+        return .LeftOut {
+            reason: PolicyReason { key: "invalidKey", params: [], text: "Invalid field key." },
+        }
+    }
+    let found_schema: Option<PolicyFieldSchema> = for i in 0..reg.fields.len() {
+        if reg.fields[i].name == field {
+            break .Some(PolicyFieldSchema.clone_fs(reg.fields[i]))
+        }
+    } else {
+        .None
+    }
+    let .Some(fs) = found_schema else {
+        // Unknown field: message text MUST NOT name the field or file value.
+        return .LeftOut {
+            reason: PolicyReason {
+                key: "unknownField",
+                params: [],
+                text: "This kind has no such field.",
+            },
+        }
+    }
+    match (fs.field_type, val) {
+        (.Bool, .Bool { value: b }) => .Converted { value: .Bool { value: b } }
+        (.Int, .Int { value: n }) => .Converted { value: .Int { value: n } }
+        (.Str, .Str { value: s }) => .Converted { value: .Str { value: s.clone() } }
+        (.OneOf { allowed }, .Str { value: s }) => {
+            if allowed.contains(s) {
+                .Converted { value: .Str { value: s.clone() } }
+            } else {
+                .LeftOut {
+                    reason: PolicyReason {
+                        key: "invalidValue",
+                        params: [],
+                        text: "This value is not allowed.",
+                    },
+                }
+            }
+        }
+        _ => .LeftOut {
+            reason: PolicyReason {
+                key: "invalidType",
+                params: [],
+                text: "This value has the wrong type.",
+            },
+        },
+    }
+}
+
+/// Persistent layered policy-push coordinator wired to SQLite (`roam_policy_pushed`).
+pub struct PolicyPushEngine {
+    pub generation: u64
+    pub seq: u64
+    pub restore_active: bool
+    pub layer_read_status: Vec<(PolicyLayer, PolicyLayerReadStatus)>
+    pub registrations: Vec<PolicyKindRegistration>
+    pub seeds: Vec<(str, str)>
+    pub admin_entries: Vec<PolicyKindEntry>
+    pub pi_entries: Vec<PolicyKindEntry>
+    pub pushed_cache: Vec<PushedRecord>
+    pub gates: Vec<PolicyGate>
+    pub locked: Vec<PolicyActiveLock>
+    pub active_pushes: Vec<ActivePushToken>
+    pub pending_record_writes: Vec<PendingRecordWrite>
+    pub pending_record_deletes: Vec<(str, str)>
+    pub removals: Vec<PendingRemoval>
+    pub retry_fields: Vec<(str, str)>
+    pub reports: Vec<PolicyValueEntryReport>
+    pub next_push_id: u64
+    pub conversions_count: u64
+    pub reads_count: u64
+    pub pending_steps: u64
+    pub fail_next_record_write: bool
+    pub last_errors: Vec<str>
+    /// Per-kind read-gate epoch: incremented on deadline release so an older in-flight read
+    /// cannot settle a newly gated lock.
+    priv read_epochs: Vec<(str, u64)>
+}
+
+pub fn PolicyPushEngine.new(db: marrow.cyto_sqlite.Db) -> PolicyPushEngine
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    init_policy_push_store(db)?
+    let recs = load_pushed_records(db)?
+    PolicyPushEngine {
+        generation: 0u64,
+        seq: 0u64,
+        restore_active: false,
+        layer_read_status: [(.Admin, .Missing), (.Pi, .Missing)],
+        registrations: [],
+        seeds: [],
+        admin_entries: [],
+        pi_entries: [],
+        pushed_cache: recs,
+        gates: [],
+        locked: [],
+        active_pushes: [],
+        pending_record_writes: [],
+        pending_record_deletes: [],
+        removals: [],
+        retry_fields: [],
+        reports: [],
+        next_push_id: 1u64,
+        conversions_count: 0u64,
+        reads_count: 0u64,
+        pending_steps: 0u64,
+        fail_next_record_write: false,
+        last_errors: [],
+        read_epochs: [],
+    }
+}
+
+priv fn get_read_epoch(eng: PolicyPushEngine, kind_name: str) -> u64 {
+    for i in 0..eng.read_epochs.len() {
+        if eng.read_epochs[i].0 == kind_name {
+            return eng.read_epochs[i].1
+        }
+    }
+    0u64
+}
+
+priv fn bump_read_epoch(mut eng: PolicyPushEngine, kind_name: str) -> u64 {
+    for i in 0..eng.read_epochs.len() {
+        if eng.read_epochs[i].0 == kind_name {
+            eng.read_epochs[i].1 += 1u64
+            return eng.read_epochs[i].1
+        }
+    }
+    eng.read_epochs.push((kind_name.clone(), 1u64))
+    1u64
+}
+
+pub fn PolicyPushEngine.snapshot(eng: PolicyPushEngine) -> PolicyNowSnapshot {
+    let gs: Vec<PolicyGate> = Vec.with_capacity(eng.gates.len())
+    for i in 0..eng.gates.len() {
+        gs.push(PolicyGate.clone_gate(eng.gates[i]))
+    }
+    let ls: Vec<PolicyActiveLock> = Vec.with_capacity(eng.locked.len())
+    for i in 0..eng.locked.len() {
+        ls.push(PolicyActiveLock.clone_lock(eng.locked[i]))
+    }
+    PolicyNowSnapshot { generation: eng.generation, gates: move gs, locked: move ls }
+}
+
+priv fn find_registration(eng: PolicyPushEngine, kind_name: str) -> Option<PolicyKindRegistration> {
+    for i in 0..eng.registrations.len() {
+        if eng.registrations[i].kind_name == kind_name {
+            return .Some(PolicyKindRegistration.clone_reg(eng.registrations[i]))
+        }
+    }
+    .None
+}
+
+priv fn find_seed(eng: PolicyPushEngine, kind_name: str) -> str {
+    for i in 0..eng.seeds.len() {
+        if eng.seeds[i].0 == kind_name {
+            return eng.seeds[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn find_pushed_value(eng: PolicyPushEngine, kind_name: str, field: str) -> Option<str> {
+    for i in 0..eng.pushed_cache.len() {
+        if eng.pushed_cache[i].kind_name == kind_name && eng.pushed_cache[i].field == field {
+            return .Some(eng.pushed_cache[i].encoded_value.clone())
+        }
+    }
+    .None
+}
+
+priv fn cache_upsert_pushed(
+    mut eng: PolicyPushEngine,
+    kind_name: str,
+    field: str,
+    encoded_value: str,
+    generation: u64
+) -> () {
+    for i in 0..eng.pushed_cache.len() {
+        if eng.pushed_cache[i].kind_name == kind_name && eng.pushed_cache[i].field == field {
+            eng.pushed_cache[i].encoded_value = encoded_value.clone()
+            eng.pushed_cache[i].generation = generation
+            return
+        }
+    }
+    eng.pushed_cache.push(PushedRecord {
+        kind_name: kind_name.clone(),
+        field: field.clone(),
+        encoded_value: encoded_value.clone(),
+        generation,
+    })
+}
+
+priv fn cache_delete_pushed(mut eng: PolicyPushEngine, kind_name: str, field: str) -> () {
+    let next: Vec<PushedRecord> = []
+    for i in 0..eng.pushed_cache.len() {
+        if !(eng.pushed_cache[i].kind_name == kind_name && eng.pushed_cache[i].field == field) {
+            next.push(PushedRecord {
+                kind_name: eng.pushed_cache[i].kind_name.clone(),
+                field: eng.pushed_cache[i].field.clone(),
+                encoded_value: eng.pushed_cache[i].encoded_value.clone(),
+                generation: eng.pushed_cache[i].generation,
+            })
+        }
+    }
+    eng.pushed_cache = move next
+}
+
+priv fn remove_gate(mut eng: PolicyPushEngine, kind_name: str) -> () {
+    let next: Vec<PolicyGate> = []
+    for i in 0..eng.gates.len() {
+        if eng.gates[i].kind_name != kind_name {
+            next.push(PolicyGate.clone_gate(eng.gates[i]))
+        }
+    }
+    eng.gates = move next
+}
+
+priv fn set_gate(mut eng: PolicyPushEngine, move gate: PolicyGate) -> () {
+    for i in 0..eng.gates.len() {
+        if eng.gates[i].kind_name == gate.kind_name {
+            eng.gates[i] = gate
+            return
+        }
+    }
+    eng.gates.push(gate)
+}
+
+priv fn remove_lock(mut eng: PolicyPushEngine, kind_name: str) -> () {
+    let next: Vec<PolicyActiveLock> = []
+    for i in 0..eng.locked.len() {
+        if eng.locked[i].kind_name != kind_name {
+            next.push(PolicyActiveLock.clone_lock(eng.locked[i]))
+        }
+    }
+    eng.locked = move next
+}
+
+priv fn set_lock(mut eng: PolicyPushEngine, move lock: PolicyActiveLock) -> () {
+    for i in 0..eng.locked.len() {
+        if eng.locked[i].kind_name == lock.kind_name {
+            eng.locked[i] = lock
+            return
+        }
+    }
+    eng.locked.push(lock)
+}
+
+priv fn find_entry(entries: [PolicyKindEntry], kind_name: str) -> Option<PolicyKindEntry> {
+    for i in 0..entries.len() {
+        if entries[i].kind_name == kind_name {
+            return .Some(PolicyKindEntry.clone_entry(entries[i]))
+        }
+    }
+    .None
+}
+
+priv fn any_layer_unreadable(eng: PolicyPushEngine) -> bool {
+    for i in 0..eng.layer_read_status.len() {
+        if eng.layer_read_status[i].1 == .Unreadable {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_field_named_anywhere(eng: PolicyPushEngine, kind_name: str, field: str) -> bool {
+    if find_entry(eng.admin_entries.view_of(), kind_name) is .Some(ae) {
+        if find_fv(ae.fields.view_of(), field).is_some() { return true }
+    }
+    if find_entry(eng.pi_entries.view_of(), kind_name) is .Some(pe) {
+        if find_fv(pe.fields.view_of(), field).is_some() { return true }
+    }
+    false
+}
+
+priv fn is_kind_locked_layer(eng: PolicyPushEngine, kind_name: str) -> Option<PolicyLayer> {
+    if find_entry(eng.admin_entries.view_of(), kind_name) is .Some(ae) {
+        if ae.lock { return .Some(.Admin) }
+    }
+    if find_entry(eng.pi_entries.view_of(), kind_name) is .Some(pe) {
+        if pe.lock { return .Some(.Pi) }
+    }
+    .None
+}
+
+priv fn record_removal(mut eng: PolicyPushEngine, kind_name: str, field: str) -> () {
+    eng.seq += 1u64
+    let seq = eng.seq
+    for i in 0..eng.removals.len() {
+        if eng.removals[i].kind_name == kind_name && eng.removals[i].field == field {
+            eng.removals[i].removed_at_seq = seq
+            return
+        }
+    }
+    eng.removals.push(PendingRemoval {
+        kind_name: kind_name.clone(),
+        field: field.clone(),
+        removed_at_seq: seq,
+    })
+}
+
+priv fn removal_seq_for(eng: PolicyPushEngine, kind_name: str, field: str) -> Option<u64> {
+    for i in 0..eng.removals.len() {
+        if eng.removals[i].kind_name == kind_name && eng.removals[i].field == field {
+            return .Some(eng.removals[i].removed_at_seq)
+        }
+    }
+    .None
+}
+
+/// Garbage-collects removals that are no longer older than any in-flight push.
+pub fn PolicyPushEngine.gc_removals(mut eng: PolicyPushEngine) -> () {
+    if eng.active_pushes.is_empty() {
+        eng.removals.clear()
+        return
+    }
+    let min_active_seq = eng.active_pushes[0].started_at_seq
+    for i in 1..eng.active_pushes.len() {
+        if eng.active_pushes[i].started_at_seq < min_active_seq {
+            min_active_seq = eng.active_pushes[i].started_at_seq
+        }
+    }
+    let kept: Vec<PendingRemoval> = []
+    for i in 0..eng.removals.len() {
+        // Keep removal only if at least one active push started before or at removed_at_seq.
+        if eng.removals[i].removed_at_seq >= min_active_seq {
+            kept.push(PendingRemoval {
+                kind_name: eng.removals[i].kind_name.clone(),
+                field: eng.removals[i].field.clone(),
+                removed_at_seq: eng.removals[i].removed_at_seq,
+            })
+        }
+    }
+    eng.removals = move kept
+}
+
+pub fn PolicyPushEngine.removals_of(eng: PolicyPushEngine, kind_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..eng.removals.len() {
+        if eng.removals[i].kind_name == kind_name {
+            out.push(eng.removals[i].field.clone())
+        }
+    }
+    out
+}
+
+/// Registers or reloads a kind's policy plugin registration.
+/// If a lock is requested for this kind, immediately gates it under the new registration ID
+/// while letting any older registration's in-flight push finish cleanly once.
+pub fn PolicyPushEngine.register_kind(
+    mut eng: PolicyPushEngine,
+    reg: PolicyKindRegistration,
+    now_ms: i64
+) -> () {
+    let kn = reg.kind_name.clone()
+    let rid = reg.registration_id
+    let replaced = for i in 0..eng.registrations.len() {
+        if eng.registrations[i].kind_name == kn {
+            eng.registrations[i] = PolicyKindRegistration.clone_reg(reg)
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        eng.registrations.push(PolicyKindRegistration.clone_reg(reg))
+    }
+    if is_kind_locked_layer(eng, kn) is .Some(lock_layer) {
+        let seed = find_seed(eng, kn)
+        remove_lock(mut eng, kn)
+        set_gate(mut eng, PolicyGate {
+            kind_name: kn.clone(),
+            held_closed: false,
+            by: lock_layer,
+            seed,
+            registration_id: rid,
+            deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+            waiting_on: .None,
+        })
+        eng.pending_steps += 1u64
+    }
+}
+
+/// Marks a kind's seeded thing as created and wakes any pending policy/lock step.
+pub fn PolicyPushEngine.bind_seed(
+    mut eng: PolicyPushEngine,
+    kind_name: str,
+    seed_id: str,
+    now_ms: i64
+) -> () {
+    let updated = for i in 0..eng.seeds.len() {
+        if eng.seeds[i].0 == kind_name {
+            eng.seeds[i].1 = seed_id.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        eng.seeds.push((kind_name.clone(), seed_id.clone()))
+    }
+    // Update gate binding immediately if gated.
+    for i in 0..eng.gates.len() {
+        if eng.gates[i].kind_name == kind_name {
+            eng.gates[i].seed = seed_id.clone()
+            eng.gates[i].waiting_on = .None
+            if eng.gates[i].held_closed {
+                eng.gates[i].held_closed = false
+                eng.gates[i].deadline_ms = now_ms + POLICY_LOCK_DEADLINE_MS
+            }
+        }
+    }
+    eng.pending_steps += 1u64
+}
+
+pub fn PolicyPushEngine.set_layer_read_status(
+    mut eng: PolicyPushEngine,
+    layer: PolicyLayer,
+    status: PolicyLayerReadStatus
+) -> () {
+    for i in 0..eng.layer_read_status.len() {
+        if eng.layer_read_status[i].0 == layer {
+            eng.layer_read_status[i].1 = status
+            return
+        }
+    }
+    eng.layer_read_status.push((layer, status))
+}
+
+priv fn upsert_report_entry(mut eng: PolicyPushEngine, move entry: PolicyValueEntryReport) -> () {
+    for i in 0..eng.reports.len() {
+        if eng.reports[i].layer == entry.layer && eng.reports[i].key == entry.key {
+            eng.reports[i] = entry
+            return
+        }
+    }
+    eng.reports.push(entry)
+}
+
+priv fn set_field_report(
+    mut eng: PolicyPushEngine,
+    layer: PolicyLayer,
+    kind_name: str,
+    field: str,
+    known: bool,
+    move state: PolicyFieldState
+) -> () {
+    for i in 0..eng.reports.len() {
+        if eng.reports[i].layer == layer && eng.reports[i].key == kind_name {
+            eng.reports[i].generation = eng.generation
+            for j in 0..eng.reports[i].fields.len() {
+                if eng.reports[i].fields[j].field == field {
+                    eng.reports[i].fields[j].known = known
+                    eng.reports[i].fields[j].state = state
+                    return
+                }
+            }
+            eng.reports[i].fields.push(PolicyFieldReport { field: field.clone(), known, state })
+            return
+        }
+    }
+    eng.reports.push(PolicyValueEntryReport {
+        generation: eng.generation,
+        layer,
+        key: kind_name.clone(),
+        waiting_plugin: .None,
+        fields: [PolicyFieldReport { field: field.clone(), known, state }],
+        lock: .None,
+    })
+}
+
+priv fn set_lock_report(
+    mut eng: PolicyPushEngine,
+    layer: PolicyLayer,
+    kind_name: str,
+    move lr: PolicyLockReport
+) -> () {
+    for i in 0..eng.reports.len() {
+        if eng.reports[i].layer == layer && eng.reports[i].key == kind_name {
+            eng.reports[i].generation = eng.generation
+            eng.reports[i].lock = .Some(lr)
+            return
+        }
+    }
+    eng.reports.push(PolicyValueEntryReport {
+        generation: eng.generation,
+        layer,
+        key: kind_name.clone(),
+        waiting_plugin: .None,
+        fields: [],
+        lock: .Some(lr),
+    })
+}
+
+priv fn winning_layer_for_kind(eng: PolicyPushEngine, kind_name: str) -> PolicyLayer {
+    if find_entry(eng.admin_entries.view_of(), kind_name) is .Some(ae) {
+        if ae.lock { return .Admin }
+    }
+    .Pi
+}
+
+/// Flushes any deferred record writes and deferred deletions into SQLite.
+/// Deferred writes are written FIRST so a person's edit after an answer stands.
+pub fn PolicyPushEngine.flush_pending_records(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if eng.restore_active {
+        return
+    }
+    if eng.pending_record_writes.is_empty() && eng.pending_record_deletes.is_empty() {
+        return
+    }
+    if eng.fail_next_record_write {
+        eng.fail_next_record_write = false
+        eng.last_errors.push("record write failed temporarily")
+        return
+    }
+    let writes = std.mem.take(mut eng.pending_record_writes)
+    for i in 0..writes.len() {
+        let w = writes[i]
+        // Only write if not superseded by a newer removal.
+        if removal_seq_for(eng, w.kind_name, w.field).is_none() {
+            write_pushed_record(db, w.kind_name, w.field, w.encoded_value, w.generation)?
+            cache_upsert_pushed(mut eng, w.kind_name, w.field, w.encoded_value, w.generation)
+        }
+    }
+    let dels = std.mem.take(mut eng.pending_record_deletes)
+    for i in 0..dels.len() {
+        let (kn, f) = dels[i]
+        if !is_field_named_anywhere(eng, kn, f) {
+            delete_pushed_record(db, kn, f)?
+            cache_delete_pushed(mut eng, kn, f)
+        }
+    }
+}
+
+/// Installs a new config generation for `layer`.
+/// - Drops records for removed fields (unless any layer is unreadable, or deferred if restore runs).
+/// - Freezes the existing seed immediately when a lock is requested, before conversion.
+/// - Releases locks removed from all layers without pushing matching records.
+pub fn PolicyPushEngine.install_layer(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db,
+    layer: PolicyLayer,
+    move entries: Vec<PolicyKindEntry>,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    eng.generation += 1u64
+    eng.seq += 1u64
+    eng.set_layer_read_status(layer, .Ok)
+
+    if layer == .Admin {
+        eng.admin_entries = entries
+    } else {
+        eng.pi_entries = entries
+    }
+
+    // Handle removals only when no layer failed to read.
+    if !any_layer_unreadable(eng) {
+        let to_remove: Vec<(str, str)> = []
+        for i in 0..eng.pushed_cache.len() {
+            let r = eng.pushed_cache[i]
+            if !is_field_named_anywhere(eng, r.kind_name, r.field) {
+                to_remove.push((r.kind_name.clone(), r.field.clone()))
+            }
+        }
+        for i in 0..to_remove.len() {
+            let (kn, f) = to_remove[i]
+            record_removal(mut eng, kn, f)
+            if eng.restore_active {
+                eng.pending_record_deletes.push((kn.clone(), f.clone()))
+            } else {
+                delete_pushed_record(db, kn, f)?
+                cache_delete_pushed(mut eng, kn, f)
+            }
+        }
+    }
+
+    // Immediately gate/freeze every kind with lock=true (or release unlocked kinds).
+    let all_kinds: Vec<str> = []
+    for i in 0..eng.admin_entries.len() {
+        if !all_kinds.contains(eng.admin_entries[i].kind_name) {
+            all_kinds.push(eng.admin_entries[i].kind_name.clone())
+        }
+    }
+    for i in 0..eng.pi_entries.len() {
+        if !all_kinds.contains(eng.pi_entries[i].kind_name) {
+            all_kinds.push(eng.pi_entries[i].kind_name.clone())
+        }
+    }
+    for i in 0..eng.gates.len() {
+        if !all_kinds.contains(eng.gates[i].kind_name) {
+            all_kinds.push(eng.gates[i].kind_name.clone())
+        }
+    }
+    for i in 0..eng.locked.len() {
+        if !all_kinds.contains(eng.locked[i].kind_name) {
+            all_kinds.push(eng.locked[i].kind_name.clone())
+        }
+    }
+
+    for i in 0..all_kinds.len() {
+        let kn = all_kinds[i]
+        match is_kind_locked_layer(eng, kn) {
+            .None => {
+                remove_gate(mut eng, kn)
+                remove_lock(mut eng, kn)
+            }
+            .Some(lock_layer) => {
+                // Only freeze/re-gate if not already in force with identical layer & unchanged fields.
+                let already_locked = for j in 0..eng.locked.len() {
+                    if eng.locked[j].kind_name == kn && eng.locked[j].by == lock_layer {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let reg_opt = find_registration(eng, kn)
+                if reg_opt is .Some(reg) {
+                    if !reg.is_workspace_kind {
+                        let need_gate = if !already_locked {
+                            true
+                        } else {
+                            // Re-gate if any locked field's desired value differs from what is locked.
+                            let eff_entry = if lock_layer == .Admin {
+                                find_entry(eng.admin_entries.view_of(), kn)
+                            } else {
+                                find_entry(eng.pi_entries.view_of(), kn)
+                            }
+                            match eff_entry {
+                                .None => false
+                                .Some(ee) => {
+                                    let existing_fields: Vec<PolicyFieldValue> = for k in 0..eng.locked.len() {
+                                        if eng.locked[k].kind_name == kn {
+                                            break clone_fvs(eng.locked[k].fields.view_of())
+                                        }
+                                    } else {
+                                        []
+                                    }
+                                    let changed = false
+                                    for fi in 0..ee.fields.len() {
+                                        let fv = ee.fields[fi]
+                                        if find_fv(existing_fields.view_of(), fv.field) is .Some(ev) {
+                                            if !PolicyValue.eq_val(ev, fv.value) {
+                                                changed = true
+                                            }
+                                        } else {
+                                            changed = true
+                                        }
+                                    }
+                                    changed
+                                }
+                            }
+                        }
+                        if need_gate {
+                            let seed = find_seed(eng, kn)
+                            // Give a fresh deadline even if an older non-lock push still runs.
+                            remove_lock(mut eng, kn)
+                            set_gate(mut eng, PolicyGate {
+                                kind_name: kn.clone(),
+                                held_closed: false,
+                                by: lock_layer,
+                                seed,
+                                registration_id: reg.registration_id,
+                                deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+                                waiting_on: .None,
+                            })
+                        }
+                    } else {
+                        remove_gate(mut eng, kn)
+                        remove_lock(mut eng, kn)
+                    }
+                } else {
+                    // Unregistered kind with lock: hold gated with empty seed until plugin registers.
+                    remove_lock(mut eng, kn)
+                    set_gate(mut eng, PolicyGate {
+                        kind_name: kn.clone(),
+                        held_closed: false,
+                        by: lock_layer,
+                        seed: "",
+                        registration_id: 0u64,
+                        deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+                        waiting_on: .None,
+                    })
+                }
+            }
+        }
+    }
+
+    if !eng.restore_active {
+        eng.flush_pending_records(db)?
+        eng.pending_steps += 1u64
+    }
+}
+
+/// Begins a restore: suppresses pushes, record writes, and record deletions until `end_restore`.
+pub fn PolicyPushEngine.begin_restore(mut eng: PolicyPushEngine) -> () {
+    eng.restore_active = true
+}
+
+/// Ends a restore: flushes pending record writes FIRST, then pending deletions, and wakes a step.
+pub fn PolicyPushEngine.end_restore(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    eng.restore_active = false
+    eng.flush_pending_records(db)?
+    eng.pending_steps += 1u64
+}
+
+/// Computes the winning fields for `kind_name` (Admin overrides Pi; invalid weaker-layer field
+/// never invalidates a stronger layer's lock).
+priv fn effective_fields_for_kind(
+    eng: PolicyPushEngine,
+    kind_name: str
+) -> (Vec<(PolicyLayer, PolicyFieldValue)>, Option<PolicyLayer>) {
+    let lock_layer = is_kind_locked_layer(eng, kind_name)
+    let out: Vec<(PolicyLayer, PolicyFieldValue)> = []
+    if find_entry(eng.pi_entries.view_of(), kind_name) is .Some(pe) {
+        for i in 0..pe.fields.len() {
+            out.push((.Pi, PolicyFieldValue.clone_fv(pe.fields[i])))
+        }
+    }
+    if find_entry(eng.admin_entries.view_of(), kind_name) is .Some(ae) {
+        for i in 0..ae.fields.len() {
+            let fv = ae.fields[i]
+            let replaced = for j in 0..out.len() {
+                if out[j].1.field == fv.field {
+                    out[j] = (.Admin, PolicyFieldValue.clone_fv(fv))
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                out.push((.Admin, PolicyFieldValue.clone_fv(fv)))
+            }
+        }
+    }
+    (out, lock_layer)
+}
+
+/// Evaluates one planning step across all configured kinds:
+/// - Writes reports for unknown plugins, workspace kinds, unknown fields, and slash keys.
+/// - Converts values (using optional per-field `override_waiting_on` or `override_reason_key`).
+/// - Returns `PushPlanItem`s for fields that need to be pushed (and marks lock gates ready for read/settle).
+/// - Clears each field's SQLite record BEFORE its push begins (crash safety).
+pub fn PolicyPushEngine.plan_step(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db,
+    now_ms: i64,
+    waiting_field: Option<(str, str, str)>,
+    leave_out_field: Option<(str, str, str)>
+) -> Vec<PushPlanItem>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if eng.restore_active {
+        return []
+    }
+    eng.flush_pending_records(db)?
+
+    let plans: Vec<PushPlanItem> = []
+    let all_kinds: Vec<str> = []
+    for i in 0..eng.admin_entries.len() {
+        if !all_kinds.contains(eng.admin_entries[i].kind_name) {
+            all_kinds.push(eng.admin_entries[i].kind_name.clone())
+        }
+    }
+    for i in 0..eng.pi_entries.len() {
+        if !all_kinds.contains(eng.pi_entries[i].kind_name) {
+            all_kinds.push(eng.pi_entries[i].kind_name.clone())
+        }
+    }
+
+    for ki in 0..all_kinds.len() {
+        let kn = all_kinds[ki]
+        let (eff_fields, lock_layer_opt) = effective_fields_for_kind(eng, kn)
+        let report_layer = lock_layer_opt ?? winning_layer_for_kind(eng, kn)
+        let reg_opt = find_registration(eng, kn)
+
+        let .Some(reg) = reg_opt else {
+            // Unregistered kind: report waiting for plugin prefix.
+            let parts = kn.split(".")
+            let plugin_guess = if parts.len() >= 2u64 {
+                "${parts[0]}.${parts[1]}"
+            } else {
+                kn.clone()
+            }
+            upsert_report_entry(mut eng, PolicyValueEntryReport {
+                generation: eng.generation,
+                layer: report_layer,
+                key: kn.clone(),
+                waiting_plugin: .Some(plugin_guess),
+                fields: [],
+                lock: .None,
+            })
+            continue
+        }
+
+        if reg.is_workspace_kind {
+            // Values and lock on a workspace kind are reported as leftOut problems, NOT waiting for a plugin.
+            let freps: Vec<PolicyFieldReport> = []
+            for fi in 0..eff_fields.len() {
+                freps.push(PolicyFieldReport {
+                    field: eff_fields[fi].1.field.clone(),
+                    known: false,
+                    state: .LeftOut {
+                        reason: PolicyReason {
+                            key: "workspaceKind",
+                            params: [],
+                            text: "Workspace kinds cannot receive policy values.",
+                        },
+                    },
+                })
+            }
+            let lr: Option<PolicyLockReport> = if lock_layer_opt.is_some() {
+                .Some(.LeftOut {
+                    why: PolicyReason {
+                        key: "workspaceKind",
+                        params: [],
+                        text: "Workspace kinds cannot be locked.",
+                    },
+                })
+            } else {
+                .None
+            }
+            upsert_report_entry(mut eng, PolicyValueEntryReport {
+                generation: eng.generation,
+                layer: report_layer,
+                key: kn.clone(),
+                waiting_plugin: .None,
+                fields: move freps,
+                lock: move lr,
+            })
+            remove_gate(mut eng, kn)
+            remove_lock(mut eng, kn)
+            continue
+        }
+
+        let seed = find_seed(eng, kn)
+        if seed.is_empty() {
+            // Seed not made yet: do NOT convert or push anything; keep gate waiting on seed_name.
+            if lock_layer_opt is .Some(ll) {
+                for gi in 0..eng.gates.len() {
+                    if eng.gates[gi].kind_name == kn {
+                        eng.gates[gi].waiting_on = .Some(reg.seed_name.clone())
+                    }
+                }
+                set_lock_report(mut eng, ll, kn, .Applying { by: ll })
+            }
+            continue
+        }
+
+        // Convert all fields once per step when seed exists.
+        eng.conversions_count += 1u64
+        let to_push: Vec<PolicyFieldValue> = []
+        let lock_invalid = false
+        let lock_waiting_on: Option<str> = .None
+
+        for fi in 0..eff_fields.len() {
+            let (flayer, fv) = eff_fields[fi]
+            let is_strong_lock_field = match lock_layer_opt {
+                .Some(ll) => flayer.strength() >= ll.strength()
+                .None => false
+            }
+            let conv: PolicyConvertResult = match leave_out_field {
+                .Some((lk, lf, msg_key)) => {
+                    if lk == kn && lf == fv.field {
+                        let text = reg.lookup_message(msg_key) ?? msg_key.clone()
+                        .LeftOut { reason: PolicyReason { key: msg_key.clone(), params: [], text } }
+                    } else {
+                        match waiting_field {
+                            .Some((wk, wf, won)) => {
+                                if wk == kn && wf == fv.field {
+                                    .Waiting { on: won.clone() }
+                                } else {
+                                    convert_field_default(reg, fv.field, fv.value)
+                                }
+                            }
+                            .None => convert_field_default(reg, fv.field, fv.value)
+                        }
+                    }
+                }
+                .None => match waiting_field {
+                    .Some((wk, wf, won)) => {
+                        if wk == kn && wf == fv.field {
+                            .Waiting { on: won.clone() }
+                        } else {
+                            convert_field_default(reg, fv.field, fv.value)
+                        }
+                    }
+                    .None => convert_field_default(reg, fv.field, fv.value)
+                }
+            }
+
+            match conv {
+                .LeftOut { reason } => {
+                    let known = reg.has_field(fv.field)
+                    set_field_report(mut eng, flayer, kn, fv.field, known, .LeftOut { reason })
+                    if is_strong_lock_field {
+                        lock_invalid = true
+                    }
+                }
+                .Waiting { on } => {
+                    set_field_report(mut eng, flayer, kn, fv.field, true, .Waiting { on: on.clone() })
+                    if is_strong_lock_field {
+                        lock_waiting_on = .Some(on)
+                    }
+                }
+                .Converted { value } => {
+                    let encoded = value.encode()
+                    let already_pushed = find_pushed_value(eng, kn, fv.field)
+                    let forced_retry = eng.has_retry_field(kn, fv.field)
+                    let matches_record = match already_pushed {
+                        .Some(prev_enc) => prev_enc == encoded && !forced_retry
+                        .None => false
+                    }
+                    if matches_record {
+                        set_field_report(mut eng, flayer, kn, fv.field, true, .Pushed)
+                    } else {
+                        // Record cleared BEFORE push so a crash/stop pushes it again next start.
+                        delete_pushed_record(db, kn, fv.field)?
+                        cache_delete_pushed(mut eng, kn, fv.field)
+                        eng.clear_retry_field(kn, fv.field)
+                        to_push.push(PolicyFieldValue { field: fv.field.clone(), value })
+                        set_field_report(mut eng, flayer, kn, fv.field, true, .Applying)
+                    }
+                }
+            }
+        }
+
+        if lock_layer_opt is .Some(ll) {
+            if lock_invalid {
+                let why = PolicyReason {
+                    key: "policyLockInvalid",
+                    params: [],
+                    text: "A locked field could not be applied.",
+                }
+                if ll == .Admin {
+                    set_gate(mut eng, PolicyGate {
+                        kind_name: kn.clone(),
+                        held_closed: true,
+                        by: .Admin,
+                        seed: seed.clone(),
+                        registration_id: reg.registration_id,
+                        deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+                        waiting_on: .None,
+                    })
+                    set_lock_report(mut eng, ll, kn, .HeldClosed { by: .Admin, why })
+                } else {
+                    remove_gate(mut eng, kn)
+                    remove_lock(mut eng, kn)
+                    set_lock_report(mut eng, ll, kn, .Released { by: .Pi, why })
+                }
+            } else {
+                if lock_waiting_on is .Some(won) {
+                    for gi in 0..eng.gates.len() {
+                        if eng.gates[gi].kind_name == kn {
+                            eng.gates[gi].waiting_on = .Some(won.clone())
+                        }
+                    }
+                }
+                let is_already_in_force = for li in 0..eng.locked.len() {
+                    if eng.locked[li].kind_name == kn { break true }
+                } else {
+                    false
+                }
+                if !to_push.is_empty() || !is_already_in_force {
+                    plans.push(PushPlanItem {
+                        kind_name: kn.clone(),
+                        seed: seed.clone(),
+                        registration_id: reg.registration_id,
+                        generation: eng.generation,
+                        fields_to_push: move to_push,
+                        is_lock_request: true,
+                        requires_read: true,
+                    })
+                }
+            }
+        } else if !to_push.is_empty() {
+            plans.push(PushPlanItem {
+                kind_name: kn.clone(),
+                seed: seed.clone(),
+                registration_id: reg.registration_id,
+                generation: eng.generation,
+                fields_to_push: move to_push,
+                is_lock_request: false,
+                requires_read: false,
+            })
+        }
+    }
+
+    if eng.pending_steps > 0u64 {
+        eng.pending_steps -= 1u64
+    }
+    plans
+}
+
+priv fn PolicyPushEngine.has_retry_field(eng: PolicyPushEngine, kind_name: str, field: str) -> bool {
+    for i in 0..eng.retry_fields.len() {
+        if eng.retry_fields[i].0 == kind_name && eng.retry_fields[i].1 == field {
+            return true
+        }
+    }
+    false
+}
+
+priv fn PolicyPushEngine.clear_retry_field(mut eng: PolicyPushEngine, kind_name: str, field: str) -> () {
+    let next: Vec<(str, str)> = []
+    for i in 0..eng.retry_fields.len() {
+        if !(eng.retry_fields[i].0 == kind_name && eng.retry_fields[i].1 == field) {
+            next.push((eng.retry_fields[i].0.clone(), eng.retry_fields[i].1.clone()))
+        }
+    }
+    eng.retry_fields = move next
+}
+
+/// Marks a planned push as in-flight, returning an `ActivePushToken` that tracks its
+/// registration ID, start sequence, and deadline.
+pub fn PolicyPushEngine.begin_push(
+    mut eng: PolicyPushEngine,
+    plan: PushPlanItem,
+    now_ms: i64
+) -> ActivePushToken {
+    eng.seq += 1u64
+    let pid = eng.next_push_id
+    eng.next_push_id += 1u64
+    let tok = ActivePushToken {
+        push_id: pid,
+        kind_name: plan.kind_name.clone(),
+        registration_id: plan.registration_id,
+        started_at_seq: eng.seq,
+        generation: plan.generation,
+        fields: clone_fvs(plan.fields_to_push.view_of()),
+        is_lock_request: plan.is_lock_request,
+        deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+    }
+    eng.active_pushes.push(ActivePushToken {
+        push_id: tok.push_id,
+        kind_name: tok.kind_name.clone(),
+        registration_id: tok.registration_id,
+        started_at_seq: tok.started_at_seq,
+        generation: tok.generation,
+        fields: clone_fvs(tok.fields.view_of()),
+        is_lock_request: tok.is_lock_request,
+        deadline_ms: tok.deadline_ms,
+    })
+    tok
+}
+
+/// Handles a lock attempt exceeding its deadline:
+/// - Releases Pi's own lock (recording why, e.g. `policyLockWaiting` on seed or field).
+/// - Holds Admin/device policy's lock closed (`heldClosed`).
+/// - Bumps read epoch so any older in-flight read cannot settle a newly gated lock.
+pub fn PolicyPushEngine.expire_lock_deadline(
+    mut eng: PolicyPushEngine,
+    kind_name: str
+) -> () {
+    let gate_opt: Option<PolicyGate> = for i in 0..eng.gates.len() {
+        if eng.gates[i].kind_name == kind_name {
+            break .Some(PolicyGate.clone_gate(eng.gates[i]))
+        }
+    } else {
+        .None
+    }
+    let .Some(g) = gate_opt else { return }
+    let _ = bump_read_epoch(mut eng, kind_name)
+    let why = match g.waiting_on {
+        .Some(won) => PolicyReason {
+            key: "policyLockWaiting",
+            params: [won.clone()],
+            text: "Waiting for $won.",
+        }
+        .None => PolicyReason {
+            key: "policyLockDeadline",
+            params: [],
+            text: "Lock deadline passed before applying.",
+        }
+    }
+    if g.by == .Admin {
+        set_gate(mut eng, PolicyGate {
+            kind_name: kind_name.clone(),
+            held_closed: true,
+            by: .Admin,
+            seed: g.seed.clone(),
+            registration_id: g.registration_id,
+            deadline_ms: g.deadline_ms,
+            waiting_on: g.waiting_on,
+        })
+        set_lock_report(mut eng, .Admin, kind_name, .HeldClosed { by: .Admin, why })
+    } else {
+        remove_gate(mut eng, kind_name)
+        remove_lock(mut eng, kind_name)
+        set_lock_report(mut eng, .Pi, kind_name, .Released { by: .Pi, why })
+    }
+}
+
+/// Completes an in-flight push token with per-field apply outcomes:
+/// - Refuses recording any field that was removed after `tok.started_at_seq`.
+/// - Retries only failed fields (with `retry = true`), leaving siblings untouched.
+/// - Defers record writes if restore is active or `fail_next_record_write` is set (keeping ALL fields).
+/// - Cleans up old removals no longer older than any remaining in-flight push.
+pub fn PolicyPushEngine.finish_push(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db,
+    tok: ActivePushToken,
+    outcomes: [(str, PolicyApplyOutcome)]
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    // Remove token from active_pushes.
+    let next_active: Vec<ActivePushToken> = []
+    for i in 0..eng.active_pushes.len() {
+        if eng.active_pushes[i].push_id != tok.push_id {
+            let a = eng.active_pushes[i]
+            next_active.push(ActivePushToken {
+                push_id: a.push_id,
+                kind_name: a.kind_name.clone(),
+                registration_id: a.registration_id,
+                started_at_seq: a.started_at_seq,
+                generation: a.generation,
+                fields: clone_fvs(a.fields.view_of()),
+                is_lock_request: a.is_lock_request,
+                deadline_ms: a.deadline_ms,
+            })
+        }
+    }
+    eng.active_pushes = move next_active
+
+    let report_layer = winning_layer_for_kind(eng, tok.kind_name)
+    let defer_writes = eng.restore_active || eng.fail_next_record_write
+    if eng.fail_next_record_write {
+        eng.fail_next_record_write = false
+        eng.last_errors.push("record write failed for ${tok.kind_name}")
+    }
+
+    for i in 0..outcomes.len() {
+        let (field, outcome) = outcomes[i]
+        // Check if this field was removed after the push started.
+        let stale_due_to_removal = match removal_seq_for(eng, tok.kind_name, field) {
+            .Some(rem_seq) => tok.started_at_seq <= rem_seq
+            .None => false
+        }
+        if stale_due_to_removal {
+            continue
+        }
+
+        match outcome {
+            .Failed { reason, retry } => {
+                set_field_report(mut eng, report_layer, tok.kind_name, field, true, .Failed { reason: PolicyReason.clone_reason(reason) })
+                if retry {
+                    eng.retry_fields.push((tok.kind_name.clone(), field.clone()))
+                }
+            }
+            .Written => {
+                let .Some(pushed_val) = find_fv(tok.fields.view_of(), field) else { continue }
+                let enc = pushed_val.encode()
+                set_field_report(mut eng, report_layer, tok.kind_name, field, true, .Pushed)
+                if defer_writes {
+                    eng.pending_record_writes.push(PendingRecordWrite {
+                        kind_name: tok.kind_name.clone(),
+                        field: field.clone(),
+                        encoded_value: enc,
+                        generation: tok.generation,
+                    })
+                } else {
+                    write_pushed_record(db, tok.kind_name, field, enc, tok.generation)?
+                    cache_upsert_pushed(mut eng, tok.kind_name, field, enc, tok.generation)
+                }
+            }
+        }
+    }
+
+    eng.gc_removals()
+}
+
+/// Captures the current read epoch for a lock read attempt so callers can verify freshness
+/// if a deadline expired while the read was in flight.
+pub fn PolicyPushEngine.begin_lock_read(mut eng: PolicyPushEngine, kind_name: str) -> u64 {
+    eng.reads_count += 1u64
+    get_read_epoch(eng, kind_name)
+}
+
+/// Handles a read that threw an error: releases Pi's lock (or holds Admin closed), marks
+/// locked fields as `failed`, and queues a retry step.
+pub fn PolicyPushEngine.fail_lock_read(
+    mut eng: PolicyPushEngine,
+    kind_name: str,
+    reason_text: str
+) -> () {
+    let lock_layer = is_kind_locked_layer(eng, kind_name) ?? .Pi
+    let (eff_fields, _) = effective_fields_for_kind(eng, kind_name)
+    for i in 0..eff_fields.len() {
+        let (flayer, fv) = eff_fields[i]
+        set_field_report(mut eng, flayer, kind_name, fv.field, true, .Failed {
+            reason: PolicyReason { key: "readFailed", params: [], text: reason_text.clone() },
+        })
+    }
+    let why = PolicyReason { key: "readFailed", params: [], text: reason_text.clone() }
+    if lock_layer == .Admin {
+        let seed = find_seed(eng, kind_name)
+        let reg_id = match find_registration(eng, kind_name) {
+            .Some(r) => r.registration_id
+            .None => 0u64
+        }
+        set_gate(mut eng, PolicyGate {
+            kind_name: kind_name.clone(),
+            held_closed: true,
+            by: .Admin,
+            seed,
+            registration_id: reg_id,
+            deadline_ms: 0,
+            waiting_on: .None,
+        })
+        set_lock_report(mut eng, .Admin, kind_name, .HeldClosed { by: .Admin, why })
+    } else {
+        remove_gate(mut eng, kind_name)
+        remove_lock(mut eng, kind_name)
+        set_lock_report(mut eng, .Pi, kind_name, .Released { by: .Pi, why })
+    }
+    eng.pending_steps += 1u64
+}
+
+/// Attempts to settle a lock from a store read snapshot:
+/// - Rejects stale reads whose `read_epoch` is older than the current epoch (re-gates with fresh deadline).
+/// - Requires matching registration ID (after a plugin reload, an old registration cannot settle).
+/// - Requires every desired locked field to match the read value; freezes ALL read fields (including
+///   unset fields, or every field when a lock has no values!).
+/// - Records matched fields in SQLite when settling with no push (one read, no push).
+/// Returns `true` if the lock is now in force.
+pub fn PolicyPushEngine.settle_lock_from_read(
+    mut eng: PolicyPushEngine,
+    db: marrow.cyto_sqlite.Db,
+    kind_name: str,
+    read_registration_id: u64,
+    read_epoch: u64,
+    store_values: [PolicyFieldValue],
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(lock_layer) = is_kind_locked_layer(eng, kind_name) else {
+        return false
+    }
+    let .Some(reg) = find_registration(eng, kind_name) else {
+        return false
+    }
+    if read_registration_id != reg.registration_id {
+        return false
+    }
+    let seed = find_seed(eng, kind_name)
+    if seed.is_empty() {
+        return false
+    }
+    // Stale read from before a deadline release: re-gate with a fresh minute so a fresh read runs!
+    if read_epoch != get_read_epoch(eng, kind_name) {
+        set_gate(mut eng, PolicyGate {
+            kind_name: kind_name.clone(),
+            held_closed: false,
+            by: lock_layer,
+            seed: seed.clone(),
+            registration_id: reg.registration_id,
+            deadline_ms: now_ms + POLICY_LOCK_DEADLINE_MS,
+            waiting_on: .None,
+        })
+        return false
+    }
+
+    let (eff_fields, _) = effective_fields_for_kind(eng, kind_name)
+    // Check every strong-layer locked field matches what was read.
+    for i in 0..eff_fields.len() {
+        let (flayer, fv) = eff_fields[i]
+        if flayer.strength() < lock_layer.strength() { continue }
+        if !reg.has_field(fv.field) { continue }
+        let .Some(actual) = find_fv(store_values, fv.field) else {
+            return false
+        }
+        if !PolicyValue.eq_val(actual, fv.value) {
+            return false
+        }
+    }
+
+    // All locked fields match! Record matched fields (no push needed if store already held them).
+    for i in 0..eff_fields.len() {
+        let (flayer, fv) = eff_fields[i]
+        if flayer.strength() < lock_layer.strength() { continue }
+        if !reg.has_field(fv.field) { continue }
+        let enc = fv.value.encode()
+        if !eng.restore_active {
+            write_pushed_record(db, kind_name, fv.field, enc, eng.generation)?
+            cache_upsert_pushed(mut eng, kind_name, fv.field, enc, eng.generation)
+        }
+        set_field_report(mut eng, flayer, kind_name, fv.field, true, .Pushed)
+    }
+
+    // Freeze EVERY field returned by the store read (including fields not specified in the file).
+    let frozen_fields = clone_fvs(store_values)
+    let field_names: Vec<str> = Vec.with_capacity(frozen_fields.len())
+    for i in 0..frozen_fields.len() {
+        field_names.push(frozen_fields[i].field.clone())
+    }
+    remove_gate(mut eng, kind_name)
+    set_lock(mut eng, PolicyActiveLock {
+        kind_name: kind_name.clone(),
+        by: lock_layer,
+        seed,
+        registration_id: reg.registration_id,
+        fields: move frozen_fields,
+        withheld_ticks: clone_str_vec(reg.withheld_ticks.view_of()),
+    })
+    set_lock_report(mut eng, lock_layer, kind_name, .InForce { by: lock_layer, fields: move field_names })
+    true
+}
+
+/// Builds the owner-visible `pi.json` config report entries (never leaking file values or
+/// naming unknown fields in the report text).
+pub fn PolicyPushEngine.config_report_entries(eng: PolicyPushEngine) -> Vec<PolicyConfigReportEntry> {
+    let out: Vec<PolicyConfigReportEntry> = []
+    for i in 0..eng.reports.len() {
+        let rep = eng.reports[i]
+        if rep.waiting_plugin is .Some(plug) {
+            out.push(PolicyConfigReportEntry {
+                reporter: "pi.things.policy-values",
+                at: "/kinds/${rep.key}",
+                status: "waiting",
+                text: "waiting for $plug",
+            })
+            continue
+        }
+        if rep.lock is .Some(lr) {
+            match lr {
+                .InForce { fields, .. } => {
+                    let joined = std.text.join(fields, ", ")
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/lock",
+                        status: "applied",
+                        text: "locked: $joined",
+                    })
+                }
+                .HeldClosed { why, .. } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/lock",
+                        status: "not-applied",
+                        text: why.text.clone(),
+                    })
+                }
+                .Released { why, .. } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/lock",
+                        status: "not-applied",
+                        text: why.text.clone(),
+                    })
+                }
+                .LeftOut { why } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/lock",
+                        status: "not-applied",
+                        text: why.text.clone(),
+                    })
+                }
+                .Applying { .. } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/lock",
+                        status: "waiting",
+                        text: "applying",
+                    })
+                }
+            }
+        }
+        for fi in 0..rep.fields.len() {
+            let fr = rep.fields[fi]
+            match fr.state {
+                .Pushed => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/value",
+                        status: "applied",
+                        text: "${fr.field}: pushed",
+                    })
+                }
+                .LeftOut { reason } => {
+                    let label_name = if fr.known { fr.field.clone() } else { "this field" }
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/value",
+                        status: "not-applied",
+                        text: "$label_name: ${reason.text}",
+                    })
+                }
+                .Waiting { on } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/value",
+                        status: "waiting",
+                        text: "${fr.field}: waiting for $on",
+                    })
+                }
+                .Failed { reason } => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/value",
+                        status: "not-applied",
+                        text: "${fr.field}: ${reason.text}",
+                    })
+                }
+                .Applying => {
+                    out.push(PolicyConfigReportEntry {
+                        reporter: "pi.things.policy-values",
+                        at: "/kinds/${rep.key}/value",
+                        status: "waiting",
+                        text: "${fr.field}: applying",
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the `FilePolicy` view rows naming each configured kind's seed, active lock, and defaults.
+pub fn PolicyPushEngine.file_policy_kinds(eng: PolicyPushEngine) -> Vec<FilePolicyKindRow> {
+    let out: Vec<FilePolicyKindRow> = []
+    let all_kinds: Vec<str> = []
+    for i in 0..eng.admin_entries.len() {
+        if !all_kinds.contains(eng.admin_entries[i].kind_name) {
+            all_kinds.push(eng.admin_entries[i].kind_name.clone())
+        }
+    }
+    for i in 0..eng.pi_entries.len() {
+        if !all_kinds.contains(eng.pi_entries[i].kind_name) {
+            all_kinds.push(eng.pi_entries[i].kind_name.clone())
+        }
+    }
+    for ki in 0..all_kinds.len() {
+        let kn = all_kinds[ki]
+        let seed = find_seed(eng, kn)
+        if seed.is_empty() { continue }
+        let snap = eng.snapshot()
+        let lock_view: Option<FilePolicyLockView> = if snap.lock_for(kn) is .Some(l) {
+            let fnames: Vec<str> = Vec.with_capacity(l.fields.len())
+            for fi in 0..l.fields.len() { fnames.push(l.fields[fi].field.clone()) }
+            .Some(FilePolicyLockView { by: l.by, fields: move fnames, state: "inForce" })
+        } else if snap.gate_for(kn) is .Some(g) {
+            .Some(FilePolicyLockView { by: g.by, fields: [], state: g.kind_str() })
+        } else {
+            .None
+        }
+        let defaults: Vec<FilePolicyDefault> = []
+        if lock_view.is_none() {
+            let (eff_fields, _) = effective_fields_for_kind(eng, kn)
+            for fi in 0..eff_fields.len() {
+                defaults.push(FilePolicyDefault {
+                    field: eff_fields[fi].1.field.clone(),
+                    by: eff_fields[fi].0,
+                })
+            }
+        }
+        out.push(FilePolicyKindRow {
+            kind_name: kn.clone(),
+            seed,
+            lock: move lock_view,
+            defaults: move defaults,
+        })
+    }
+    out
+}
+
+pub fn PolicyPushEngine.find_report_entry(
+    eng: PolicyPushEngine,
+    layer: PolicyLayer,
+    kind_name: str
+) -> Option<PolicyValueEntryReport> {
+    for i in 0..eng.reports.len() {
+        if eng.reports[i].layer == layer && eng.reports[i].key == kind_name {
+            let r = eng.reports[i]
+            let fs: Vec<PolicyFieldReport> = Vec.with_capacity(r.fields.len())
+            for fi in 0..r.fields.len() { fs.push(PolicyFieldReport.clone_fr(r.fields[fi])) }
+            return .Some(PolicyValueEntryReport {
+                generation: r.generation,
+                layer: r.layer,
+                key: r.key.clone(),
+                waiting_plugin: match r.waiting_plugin {
+                    .Some(w) => .Some(w.clone())
+                    .None => .None
+                },
+                fields: move fs,
+                lock: match r.lock {
+                    .Some(l) => .Some(PolicyLockReport.clone_lr(l))
+                    .None => .None
+                },
+            })
+        }
+    }
+    .None
+}

@@ -1,0 +1,311 @@
+/// FooterDataProvider (upstream `packages/coding-agent/src/core/footer-data-provider.ts`).
+/// Detects git branch directly from HEAD in regular repos, falls back to
+/// `git --no-optional-locks symbolic-ref --quiet --short HEAD` when HEAD points to
+/// `refs/heads/.invalid` (reftable backend / worktree), debounces rapid reftable
+/// refreshes (500ms), suppresses duplicate branch notifications, and retries watchers
+/// after 5000ms on fs.watch error.
+namespace marrow.mito_tui
+
+pub const FOOTER_WATCH_DEBOUNCE_MS: u64 = 500u64
+pub const FOOTER_FS_WATCH_RETRY_DELAY_MS: u64 = 5000u64
+
+@derive(Eq, Show)
+pub struct GitPaths {
+    pub repo_dir: str
+    pub common_git_dir: str
+    pub head_path: str
+}
+
+priv fn fdp_slice(s: str, start: u64, end: u64) -> str {
+    let lo = if start > s.len() { s.len() } else { start }
+    let hi = if end > s.len() { s.len() } else { end }
+    if hi <= lo { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn fdp_resolve_rel(base: str, rel: str) -> str {
+    if rel.starts_with("/") { return rel.clone() }
+    let cur = base.clone()
+    let i = 0u64
+    while i < rel.len() {
+        let j = i
+        while j < rel.len() && rel.byte(j) != 0x2fu8 {
+            j += 1u64
+        }
+        let seg = fdp_slice(rel, i, j)
+        if seg == ".." {
+            let p = std.path.parent(cur) ?? "/"
+            cur = p
+        } else if !seg.is_empty() && seg != "." {
+            cur = std.path.join(cur, seg)
+        }
+        i = j + 1u64
+    }
+    cur
+}
+
+priv fn fdp_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opt: Option<str> = try std.sys.Fs.read_text(path)
+    opt
+}
+
+priv fn fdp_parent_opt(path: str) -> Option<str> {
+    let opt: Option<str> = try std.path.parent(path)
+    opt
+}
+
+priv fn fdp_is_file(path: str) -> bool needs { std.sys.Fs } {
+    fdp_read_opt(path).is_some()
+}
+
+priv fn fdp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(path)).is_ok()
+}
+
+/// Walks up from `cwd` to locate `.git` (directory or worktree file) and resolves
+/// `repo_dir`, `common_git_dir`, and `head_path`.
+pub fn find_git_paths(cwd: str) -> Option<GitPaths> needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    loop {
+        let git_path = std.path.join(dir, ".git")
+        if fdp_is_dir(git_path) {
+            let head_path = std.path.join(git_path, "HEAD")
+            if !fdp_is_file(head_path) { return .None }
+            return .Some(GitPaths {
+                repo_dir: dir,
+                common_git_dir: git_path,
+                head_path: head_path,
+            })
+        }
+        if fdp_read_opt(git_path) is .Some(raw) {
+            let content = raw.trim()
+            if content.starts_with("gitdir: ") {
+                let raw_dir = fdp_slice(content, 8u64, content.len()).trim()
+                let git_dir = fdp_resolve_rel(dir, raw_dir)
+                let head_path = std.path.join(git_dir, "HEAD")
+                if !fdp_is_file(head_path) { return .None }
+                let common_dir_path = std.path.join(git_dir, "commondir")
+                let common_git_dir = match fdp_read_opt(common_dir_path) {
+                    .Some(cd) => fdp_resolve_rel(git_dir, cd.trim())
+                    .None => git_dir.clone()
+                }
+                return .Some(GitPaths {
+                    repo_dir: dir,
+                    common_git_dir: common_git_dir,
+                    head_path: head_path,
+                })
+            }
+            return .None
+        }
+        let .Some(parent) = fdp_parent_opt(dir) else { return .None }
+        if parent == dir || parent.is_empty() { return .None }
+        dir = parent
+    }
+}
+
+priv fn fdp_git_symbolic_ref(repo_dir: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", repo_dir.clone(), "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"]
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+@derive(Eq, Show)
+pub struct FooterDataProvider {
+    pub cwd: str
+    pub git_paths: Option<GitPaths> = .None
+    pub cached_branch: Option<str> = .None
+    pub has_cached_branch: bool = false
+    pub git_spawn_sync_calls: u64 = 0u64
+    pub git_exec_async_calls: u64 = 0u64
+    pub last_git_args: Vec<str> = []
+    pub last_git_cwd: str = ""
+    pub use_mock_git: bool = false
+    pub mock_resolved_branch: str = ""
+    pub head_watcher_active: bool = false
+    pub head_watcher_generation: u64 = 0u64
+    pub head_watcher_has_error_handler: bool = false
+    pub reftable_watcher_active: bool = false
+    pub reftable_tables_list_path: str = ""
+    pub reftable_tables_list_sig: str = ""
+    pub refresh_timer_active: bool = false
+    pub refresh_timer_elapsed_ms: u64 = 0u64
+    pub retry_timer_active: bool = false
+    pub retry_timer_elapsed_ms: u64 = 0u64
+    pub branch_change_count: u64 = 0u64
+    pub extension_statuses: Map<str, str> = Map.new()
+    pub available_provider_count: u64 = 0u64
+    pub disposed: bool = false
+}
+
+pub fn FooterDataProvider.new(cwd: str) -> FooterDataProvider needs { std.sys.Fs } {
+    let paths = find_git_paths(cwd)
+    let p = FooterDataProvider {
+        cwd: cwd.clone(),
+        git_paths: paths,
+    }
+    p.setup_git_watchers()
+    p
+}
+
+pub fn FooterDataProvider.with_mock_git(cwd: str, resolved_branch: str) -> FooterDataProvider needs { std.sys.Fs } {
+    let paths = find_git_paths(cwd)
+    let p = FooterDataProvider {
+        cwd: cwd.clone(),
+        git_paths: paths,
+        use_mock_git: true,
+        mock_resolved_branch: resolved_branch.clone(),
+    }
+    p.setup_git_watchers()
+    p
+}
+
+pub fn FooterDataProvider.set_mock_resolved_branch(mut p: FooterDataProvider, branch: str) {
+    p.mock_resolved_branch = branch.clone()
+}
+
+pub fn FooterDataProvider.setup_git_watchers(mut p: FooterDataProvider) needs { std.sys.Fs } {
+    p.clear_git_watchers()
+    let .Some(gp) = p.git_paths else { return }
+    p.head_watcher_active = true
+    p.head_watcher_generation += 1u64
+    p.head_watcher_has_error_handler = true
+    let reftable_dir = std.path.join(gp.common_git_dir, "reftable")
+    if fdp_is_dir(reftable_dir) {
+        p.reftable_watcher_active = true
+        let tables_path = std.path.join(reftable_dir, "tables.list")
+        if fdp_read_opt(tables_path) is .Some(content) {
+            p.reftable_tables_list_path = tables_path
+            p.reftable_tables_list_sig = content
+        }
+    }
+}
+
+pub fn FooterDataProvider.clear_git_watchers(mut p: FooterDataProvider) {
+    p.head_watcher_active = false
+    p.reftable_watcher_active = false
+    p.retry_timer_active = false
+    p.retry_timer_elapsed_ms = 0u64
+}
+
+priv fn fdp_resolve_via_git_sync(mut p: FooterDataProvider, repo_dir: str) -> Option<str> needs { std.sys.Process } {
+    p.git_spawn_sync_calls += 1u64
+    p.last_git_args = ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"]
+    p.last_git_cwd = repo_dir.clone()
+    if p.use_mock_git {
+        let b = p.mock_resolved_branch.trim()
+        return if b.is_empty() { .None } else { .Some(b) }
+    }
+    fdp_git_symbolic_ref(repo_dir)
+}
+
+priv fn fdp_resolve_via_git_async(mut p: FooterDataProvider, repo_dir: str) -> Option<str> needs { std.sys.Process } {
+    p.git_exec_async_calls += 1u64
+    p.last_git_args = ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"]
+    p.last_git_cwd = repo_dir.clone()
+    if p.use_mock_git {
+        let b = p.mock_resolved_branch.trim()
+        return if b.is_empty() { .None } else { .Some(b) }
+    }
+    fdp_git_symbolic_ref(repo_dir)
+}
+
+priv fn fdp_read_branch_sync(mut p: FooterDataProvider) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(gp) = p.git_paths else { return .None }
+    let .Some(raw) = fdp_read_opt(gp.head_path) else { return .None }
+    let content = raw.trim()
+    if content.starts_with("ref: refs/heads/") {
+        let branch = fdp_slice(content, 16u64, content.len())
+        if branch == ".invalid" {
+            return .Some(fdp_resolve_via_git_sync(mut p, gp.repo_dir) ?? "detached")
+        }
+        return .Some(branch)
+    }
+    .Some("detached")
+}
+
+priv fn fdp_read_branch_async(mut p: FooterDataProvider) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(gp) = p.git_paths else { return .None }
+    let .Some(raw) = fdp_read_opt(gp.head_path) else { return .None }
+    let content = raw.trim()
+    if content.starts_with("ref: refs/heads/") {
+        let branch = fdp_slice(content, 16u64, content.len())
+        if branch == ".invalid" {
+            return .Some(fdp_resolve_via_git_async(mut p, gp.repo_dir) ?? "detached")
+        }
+        return .Some(branch)
+    }
+    .Some("detached")
+}
+
+pub fn FooterDataProvider.get_git_branch(mut p: FooterDataProvider) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !p.has_cached_branch {
+        p.cached_branch = fdp_read_branch_sync(mut p)
+        p.has_cached_branch = true
+    }
+    p.cached_branch.clone()
+}
+
+pub fn FooterDataProvider.on_reftable_change(mut p: FooterDataProvider) {
+    if p.disposed || !p.reftable_watcher_active { return }
+    if !p.refresh_timer_active {
+        p.refresh_timer_active = true
+        p.refresh_timer_elapsed_ms = 0u64
+    }
+}
+
+pub fn FooterDataProvider.poll_reftable_changes(mut p: FooterDataProvider) needs { std.sys.Fs } {
+    if p.disposed || p.reftable_tables_list_path.is_empty() { return }
+    if fdp_read_opt(p.reftable_tables_list_path) is .Some(content) {
+        if content != p.reftable_tables_list_sig {
+            p.reftable_tables_list_sig = content
+            p.on_reftable_change()
+        }
+    }
+}
+
+pub fn FooterDataProvider.on_head_watch_error(mut p: FooterDataProvider) {
+    if p.disposed { return }
+    p.clear_git_watchers()
+    p.retry_timer_active = true
+    p.retry_timer_elapsed_ms = 0u64
+}
+
+pub fn FooterDataProvider.advance_ms(mut p: FooterDataProvider, ms: u64) needs { std.sys.Fs, std.sys.Process } {
+    if p.disposed { return }
+    if p.refresh_timer_active {
+        p.refresh_timer_elapsed_ms += ms
+        if p.refresh_timer_elapsed_ms >= FOOTER_WATCH_DEBOUNCE_MS {
+            p.refresh_timer_active = false
+            p.refresh_timer_elapsed_ms = 0u64
+            let next_branch = fdp_read_branch_async(mut p)
+            if p.has_cached_branch && p.cached_branch != next_branch {
+                p.cached_branch = next_branch
+                p.branch_change_count += 1u64
+            } else {
+                p.cached_branch = next_branch
+                p.has_cached_branch = true
+            }
+        }
+    }
+    if p.retry_timer_active {
+        p.retry_timer_elapsed_ms += ms
+        if p.retry_timer_elapsed_ms >= FOOTER_FS_WATCH_RETRY_DELAY_MS {
+            p.retry_timer_active = false
+            p.retry_timer_elapsed_ms = 0u64
+            p.setup_git_watchers()
+        }
+    }
+}
+
+pub fn FooterDataProvider.dispose(mut p: FooterDataProvider) {
+    p.disposed = true
+    p.refresh_timer_active = false
+    p.clear_git_watchers()
+}
