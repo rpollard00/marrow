@@ -907,3 +907,185 @@ int32_t bp_roam_net_sha256_hex(
     *out_len = 64u;
     return 0;
 }
+
+int32_t bp_roam_net_open_ro_nofollow_nonblock(
+    const uint8_t *path,
+    uint64_t path_len,
+    int32_t *out_fd
+) {
+    if (out_fd) *out_fd = -1;
+    if (!out_fd) return -EINVAL;
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    int fd = open(cpath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    *out_fd = (int32_t)fd;
+    return 0;
+}
+
+int32_t bp_roam_net_fstat_meta(
+    int32_t fd,
+    uint32_t *out_mode,
+    uint64_t *out_size,
+    int64_t *out_mtime_ms,
+    int32_t *out_is_reg
+) {
+    if (fd < 0) return -EBADF;
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) return -errno;
+    if (out_mode) *out_mode = (uint32_t)(st.st_mode & 07777u);
+    if (out_size) *out_size = st.st_size >= 0 ? (uint64_t)st.st_size : 0u;
+    if (out_mtime_ms) {
+        *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000LL);
+    }
+    if (out_is_reg) *out_is_reg = S_ISREG(st.st_mode) ? 1 : 0;
+    return 0;
+}
+
+int32_t bp_roam_net_read_fd_at_most(
+    int32_t fd,
+    uint8_t *out_buf,
+    uint64_t max_len,
+    uint64_t *out_read
+) {
+    if (out_read) *out_read = 0u;
+    if (fd < 0) return -EBADF;
+    if (!out_read) return -EINVAL;
+    if (max_len == 0u) return 0;
+    if (!out_buf) return -EINVAL;
+    ssize_t n;
+    do {
+        n = read((int)fd, out_buf, (size_t)max_len);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return -errno;
+    *out_read = (uint64_t)n;
+    return 0;
+}
+
+int32_t bp_roam_net_close_rc(int32_t fd) {
+    if (fd < 0) return -EBADF;
+    if (close((int)fd) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_realpath(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint8_t *out_buf,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap == 0u || !out_len) return -EINVAL;
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    char resolved[4096];
+    if (!realpath(cpath, resolved)) return -errno;
+    uint64_t n = (uint64_t)strlen(resolved);
+    if (n > out_cap) return -ENAMETOOLONG;
+    memcpy(out_buf, resolved, (size_t)n);
+    *out_len = n;
+    return 0;
+}
+
+int32_t bp_roam_net_mkfifo(const uint8_t *path, uint64_t path_len, uint32_t mode) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    if (mkfifo(cpath, (mode_t)mode) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_symlink(
+    const uint8_t *target,
+    uint64_t target_len,
+    const uint8_t *linkpath,
+    uint64_t linkpath_len
+) {
+    char ctarget[4096];
+    char clink[4096];
+    int32_t rc = copy_c_path(target, target_len, ctarget, sizeof(ctarget));
+    if (rc < 0) return rc;
+    rc = copy_c_path(linkpath, linkpath_len, clink, sizeof(clink));
+    if (rc < 0) return rc;
+    if (symlink(ctarget, clink) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_rename(
+    const uint8_t *oldpath,
+    uint64_t old_len,
+    const uint8_t *newpath,
+    uint64_t new_len
+) {
+    char cold[4096];
+    char cnew[4096];
+    int32_t rc = copy_c_path(oldpath, old_len, cold, sizeof(cold));
+    if (rc < 0) return rc;
+    rc = copy_c_path(newpath, new_len, cnew, sizeof(cnew));
+    if (rc < 0) return rc;
+    if (rename(cold, cnew) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_mkdir_mode(const uint8_t *path, uint64_t path_len, uint32_t mode) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    if (mkdir(cpath, (mode_t)mode) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_rmdir(const uint8_t *path, uint64_t path_len) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    if (rmdir(cpath) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_append_file(
+    const uint8_t *path,
+    uint64_t path_len,
+    const uint8_t *data,
+    uint64_t data_len
+) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    int fd = open(cpath, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    uint64_t off = 0u;
+    while (off < data_len) {
+        ssize_t n = write(fd, data + off, (size_t)(data_len - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            (void)close(fd);
+            return -err;
+        }
+        off += (uint64_t)n;
+    }
+    if (close(fd) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_errno_is_out_of_fds(int32_t rc) {
+    int e = rc < 0 ? -rc : rc;
+    return (e == EMFILE || e == ENFILE) ? 1 : 0;
+}
+
+int32_t bp_roam_net_errno_kind(int32_t rc) {
+    /* 0=ok, 1=ENOENT, 2=ENOTDIR, 3=EEXIST, 4=ENOTEMPTY, 5=EACCES/EPERM, 6=EMFILE/ENFILE, 7=other */
+    int e = rc < 0 ? -rc : rc;
+    if (e == 0) return 0;
+    if (e == ENOENT) return 1;
+    if (e == ENOTDIR) return 2;
+    if (e == EEXIST) return 3;
+    if (e == ENOTEMPTY) return 4;
+    if (e == EACCES || e == EPERM) return 5;
+    if (e == EMFILE || e == ENFILE) return 6;
+    return 7;
+}

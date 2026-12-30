@@ -1,0 +1,499 @@
+/// Pure-Blood port of `apps/roam/src/plugin-selection.ts`:
+/// judges discovered plugin folders in exact upstream rule order, enforces duplicate refusal
+/// regardless of order, retains `last_claim` across bad saves for adopted judgements only,
+/// implements owner `own`-over-`shared` specificity (never against `installed`), reports
+/// Chord-shadowed stack copies, matches roots by realpath, caches installed-root reads by
+/// record identity, and caps concurrent folder reads at `SELECTION_READS_AT_ONCE = 8`.
+namespace marrow.ribod
+
+pub const SELECTION_READS_AT_ONCE: u64 = 8u64
+
+@derive(Eq, Show)
+pub enum OwnerLayer {
+    Own
+    Shared
+}
+
+@derive(Eq, Show)
+pub struct SelectionRoot {
+    pub path: str
+    /// `"earendil"`, `"installed"`, `"yours"`, or `"per_plugin"`.
+    pub origin: str
+    pub required: bool = false
+    pub layer: Option<OwnerLayer> = .None
+    pub installed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ChordPluginRecord {
+    pub name: str
+    pub dir: str
+    pub root: str
+    pub is_single_file: bool = false
+    pub facet_server: Option<str> = .None
+    /// Unique record identity for installed-root once-per-record caching.
+    pub record_id: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ShadowedDiscoveryEntry {
+    pub plugin: ChordPluginRecord
+    pub by_dir: str
+}
+
+@derive(Eq, Show)
+pub struct PluginDiscoveryInput {
+    pub plugins: Vec<ChordPluginRecord> = []
+    pub shadowed: Vec<ShadowedDiscoveryEntry> = []
+}
+
+@derive(Eq, Show)
+pub enum CandidateManifest {
+    Read { manifest: PluginManifestData, warnings: Vec<str> }
+    Refused { error: str, name: Option<str> }
+    Missing
+    Unshown { why: UnshownWhy }
+}
+
+@derive(Eq, Show)
+pub enum CandidateMaker {
+    Name { name: str }
+    Declined { why: str }
+    Missing
+    TooLarge
+}
+
+@derive(Eq, Show)
+pub struct CandidateRead {
+    pub plugin: ChordPluginRecord
+    pub origin: str
+    pub root_required: bool = false
+    pub layer: Option<OwnerLayer> = .None
+    pub manifest: CandidateManifest
+    pub maker: CandidateMaker = .Missing
+    pub last_claim: Option<str> = .None
+    pub has_readme: bool = false
+    pub has_changelog: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ShadowedByRef {
+    Row { plugin: str, root: str }
+    Problem { path: str }
+}
+
+@derive(Eq, Show)
+pub enum SelectionVerdict {
+    Chosen
+    Refused { reason: str }
+    Shadowed { by: ShadowedByRef }
+}
+
+@derive(Eq, Show)
+pub struct FolderVerdict {
+    pub plugin_name: str
+    pub root: str
+    pub dir: str
+    pub origin: str
+    pub root_required: bool
+    pub manifest: Option<PluginManifestData>
+    pub warnings: Vec<str>
+    pub verdict: SelectionVerdict
+    pub claim: Option<str>
+    pub location: PluginLocation
+}
+
+@derive(Eq, Show)
+pub struct SelectionSnapshot {
+    pub verdicts: Vec<FolderVerdict>
+}
+
+priv fn folder_claim_key(root: str, dir: str) -> str {
+    "$root\n$dir"
+}
+
+priv fn candidate_name_of(c: CandidateRead) -> Option<str> {
+    match c.manifest {
+        .Read { manifest, .. } => .Some(manifest.name.clone())
+        .Refused { name, .. } => name.clone()
+        .Missing => .None
+        .Unshown { .. } => .None
+    }
+}
+
+priv fn candidate_warnings_of(c: CandidateRead) -> Vec<str> {
+    match c.manifest {
+        .Read { warnings, .. } => warnings.clone()
+        _ => []
+    }
+}
+
+priv fn candidate_manifest_data(c: CandidateRead) -> Option<PluginManifestData> {
+    match c.manifest {
+        .Read { manifest, .. } => .Some(manifest.clone())
+        _ => .None
+    }
+}
+
+priv fn manifest_unshown_reason(why: UnshownWhy) -> str {
+    match why {
+        .TooLarge => "plugin.json: larger than 16 KiB"
+        .NotUtf8 => "plugin.json: not UTF-8"
+        .NotAFile => "plugin.json: not a regular file"
+        .Outside => "plugin.json: outside the plugin folder"
+        .Unreadable => "plugin.json: unreadable"
+    }
+}
+
+priv fn reserved_refusal(name: str) -> str {
+    "plugin.json: \"$name\" is reserved for Pi Roam's shipped plugins: name it after yourself (acme.notes)"
+}
+
+/// Judges a list of `CandidateRead` entries in exact upstream rule order:
+/// 1. single file, 2. missing/unshown/nameless manifest, 3. reserved name (non-earendil, claims nothing),
+/// 4. owner `own` shadows `shared`, 5. duplicate claim across all remaining folders,
+/// 6. maker mismatch / too large (preserving manifest warnings), 7. other manifest refusal, 8. chosen.
+pub fn judge_folders(candidates: [CandidateRead]) -> Vec<FolderVerdict> {
+    let n = candidates.len()
+    // Step 1: determine claim for each candidate (reserved non-earendil copies claim nothing).
+    let claims: Vec<Option<str>> = []
+    let is_reserved_bad: Vec<bool> = []
+    for i in 0..n {
+        let c = candidates[i]
+        let nm_opt = candidate_name_of(c)
+        let reserved_bad = match nm_opt {
+            .Some(nm) => c.origin != "earendil" && reserved_plugin_name(nm)
+            .None => false
+        }
+        is_reserved_bad.push(reserved_bad)
+        if reserved_bad {
+            claims.push(.None)
+        } else {
+            let claim: Option<str> = match nm_opt {
+                .Some(nm) => .Some(nm)
+                .None => c.last_claim.clone()
+            }
+            claims.push(claim)
+        }
+    }
+
+    // Step 2: detect owner `own` copies so `shared` copies with the same name are shadowed.
+    let own_shadow_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let c = candidates[i]
+        if c.origin == "yours" && c.layer is .Some(.Own) {
+            if claims[i] is .Some(nm) {
+                if !own_shadow_idx.contains(nm) {
+                    own_shadow_idx.insert(nm.clone(), i)
+                }
+            }
+        }
+    }
+
+    let is_shadowed_by: Vec<Option<u64>> = []
+    for i in 0..n {
+        let c = candidates[i]
+        let sh: Option<u64> = if c.origin == "yours" && c.layer is .Some(.Shared) {
+            match claims[i] {
+                .Some(nm) => own_shadow_idx.lookup(nm)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        is_shadowed_by.push(sh)
+    }
+
+    // Step 3: count active (non-shadowed, non-reserved-bad) claimants per name.
+    let claim_dirs: Map<str, Vec<u64>> = Map.new()
+    for i in 0..n {
+        if is_shadowed_by[i].is_some() { continue }
+        if is_reserved_bad[i] { continue }
+        if claims[i] is .Some(nm) {
+            let lst = claim_dirs.lookup(nm) ?? []
+            lst.push(i)
+            claim_dirs.insert(nm.clone(), lst)
+        }
+    }
+
+    // Step 4: emit verdicts in exact rule order.
+    let out: Vec<FolderVerdict> = []
+    for i in 0..n {
+        let c = candidates[i]
+        let warnings = candidate_warnings_of(c)
+        let manifest_data = candidate_manifest_data(c)
+        let loc = folder_location(c.plugin.dir)
+        let verdict: SelectionVerdict = if c.plugin.is_single_file {
+            .Refused { reason: "a plugin needs a folder with plugin.json" }
+        } else if is_shadowed_by[i] is .Some(owner_i) {
+            let owner = candidates[owner_i]
+            .Shadowed { by: .Row { plugin: owner.plugin.name.clone(), root: owner.plugin.root.clone() } }
+        } else if is_reserved_bad[i] {
+            let nm = candidate_name_of(c) ?? ""
+            .Refused { reason: reserved_refusal(nm) }
+        } else {
+            match c.manifest {
+                .Missing => .Refused { reason: "no plugin.json: every plugin folder needs one (name, title, description)" }
+                .Unshown { why } => .Refused { reason: manifest_unshown_reason(why) }
+                .Refused { error, name: .None } => .Refused { reason: error.clone() }
+                _ => {
+                    let nm = candidate_name_of(c) ?? ""
+                    let dup_other: Option<str> = match claim_dirs.lookup(nm) {
+                        .Some(idxs) if idxs.len() > 1u64 => {
+                            let found: Option<str> = .None
+                            for j in 0..idxs.len() {
+                                let idx_j = idxs[j]
+                                if idx_j != i {
+                                    found = .Some(candidates[idx_j].plugin.dir.clone())
+                                    break
+                                }
+                            }
+                            found
+                        }
+                        _ => .None
+                    }
+                    if dup_other is .Some(other_dir) {
+                        .Refused { reason: "plugin.json: \"$nm\" is also claimed by $other_dir: remove or rename one of them" }
+                    } else {
+                        match c.maker {
+                            .TooLarge => .Refused { reason: "plugin.ts: larger than 16 KiB" }
+                            .Name { name: maker_nm } if maker_nm != nm => {
+                                let qm = quoted_manifest_value(maker_nm)
+                                .Refused { reason: "plugin.ts names $qm, plugin.json \"$nm\": make them the same" }
+                            }
+                            _ => match c.manifest {
+                                .Refused { error, .. } => .Refused { reason: error.clone() }
+                                _ => .Chosen
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(FolderVerdict {
+            plugin_name: c.plugin.name.clone(),
+            root: c.plugin.root.clone(),
+            dir: c.plugin.dir.clone(),
+            origin: c.origin.clone(),
+            root_required: c.root_required,
+            manifest: manifest_data,
+            warnings,
+            verdict,
+            claim: claims[i].clone(),
+            location: loc,
+        })
+    }
+    out
+}
+
+priv struct CachedInstalledRead {
+    record_id: u64
+    manifest: CandidateManifest
+    maker: CandidateMaker
+    has_readme: bool
+    has_changelog: bool
+    location: PluginLocation
+}
+
+/// Stateful plugin selector mirroring upstream `PluginSelection`:
+/// holds adopted `last_claim` map, installed-root cache, and per-plugin origin map.
+pub struct PluginSelection {
+    pub roots: Vec<SelectionRoot>
+    pub pi_roam_version: str
+    pub per_plugin_origins: Map<str, str> = Map.new()
+    pub claims: Map<str, str> = Map.new()
+    priv installed_cache: Map<str, CachedInstalledRead> = Map.new()
+    pub max_open_fds: u64 = 0u64
+}
+
+pub fn PluginSelection.new(
+    roots: Vec<SelectionRoot>,
+    pi_roam_version: str
+) -> PluginSelection {
+    PluginSelection { roots: roots.clone(), pi_roam_version: pi_roam_version.clone() }
+}
+
+pub fn PluginSelection.set_plugin_origin(mut sel: PluginSelection, chord_name: str, origin: str) -> () {
+    sel.per_plugin_origins.insert(chord_name.clone(), origin.clone())
+}
+
+pub fn PluginSelection.forget_installed_record(mut sel: PluginSelection, root: str, dir: str) -> () {
+    let _ = sel.installed_cache.remove(folder_claim_key(root, dir))
+}
+
+pub fn PluginSelection.cached_installed_count(sel: PluginSelection) -> u64 {
+    sel.installed_cache.len()
+}
+
+pub fn PluginSelection.adopt(mut sel: PluginSelection, snapshot: SelectionSnapshot) -> () {
+    let next: Map<str, str> = Map.new()
+    for i in 0..snapshot.verdicts.len() {
+        let v = snapshot.verdicts[i]
+        if v.claim is .Some(nm) {
+            next.insert(folder_claim_key(v.root, v.dir), nm.clone())
+        }
+    }
+    sel.claims = next
+}
+
+priv fn resolve_root_for_plugin(
+    sel: PluginSelection,
+    resolved_roots: [SelectionRoot],
+    plugin: ChordPluginRecord
+) -> (str, bool, Option<OwnerLayer>, bool) {
+    for i in 0..resolved_roots.len() {
+        let r = resolved_roots[i]
+        if r.path == plugin.root {
+            let orig = if r.origin == "per_plugin" {
+                sel.per_plugin_origins.lookup(plugin.name) ?? "yours"
+            } else {
+                r.origin.clone()
+            }
+            return (orig, r.required, r.layer.clone(), r.installed)
+        }
+    }
+    // Unknown root: always treated as "yours", never taken for shipped.
+    ("yours", false, .None, false)
+}
+
+priv fn read_candidate_files(
+    loc: PluginLocation,
+    origin: str,
+    pi_roam_version: str,
+    mut hooks: PluginFileHooks
+) -> Result<(CandidateManifest, CandidateMaker, bool, bool), PluginFileError> needs { RoamNetFfi } {
+    let m_res = read_plugin_file(loc, .Manifest, .None, mut hooks)?
+    let manifest: CandidateManifest = match m_res {
+        .Text { text } => match read_manifest(text, origin, pi_roam_version) {
+            .Read { manifest, warnings } => .Read { manifest, warnings }
+            .Refused { error, name } => .Refused { error, name }
+        }
+        .None => .Missing
+        .Unshown { why, .. } => .Unshown { why }
+    }
+    let mk_res = read_plugin_file(loc, .Maker, .None, mut hooks)?
+    let maker: CandidateMaker = match mk_res {
+        .Text { text } => match plugin_ts_name(text) {
+            .Name { name } => .Name { name }
+            .Declined { why } => .Declined { why }
+        }
+        .Unshown { why: .TooLarge, .. } => .TooLarge
+        _ => .Missing
+    }
+    let readme = stat_plugin_file(loc, .Readme, mut hooks)?
+    let changelog = stat_plugin_file(loc, .Changelog, mut hooks)?
+    let has_r = readme is .File { .. }
+    let has_c = changelog is .File { .. }
+    .Ok((manifest, maker, has_r, has_c))
+}
+
+/// Reads and judges a discovery snapshot sequentially (at most 1 descriptor open at a time).
+pub fn PluginSelection.judge(
+    mut sel: PluginSelection,
+    discovery: PluginDiscoveryInput
+) -> Result<SelectionSnapshot, PluginFileError> needs { RoamNetFfi } {
+    let resolved_roots: Vec<SelectionRoot> = []
+    for i in 0..sel.roots.len() {
+        let r = sel.roots[i]
+        let rpath = (posix_realpath(r.path)).ok() ?? r.path.clone()
+        resolved_roots.push(SelectionRoot {
+            path: rpath,
+            origin: r.origin.clone(),
+            required: r.required,
+            layer: r.layer.clone(),
+            installed: r.installed,
+        })
+    }
+
+    let hooks = PluginFileHooks.new()
+    let candidates: Vec<CandidateRead> = []
+    for i in 0..discovery.plugins.len() {
+        let p = discovery.plugins[i]
+        let (origin, root_req, layer, is_installed) = resolve_root_for_plugin(sel, resolved_roots.view_of(), p)
+        let key = folder_claim_key(p.root, p.dir)
+        let cached_opt: Option<CachedInstalledRead> = if is_installed { sel.installed_cache.lookup(key) } else { .None }
+        let (manifest, maker, has_r, has_c, _loc) = match cached_opt {
+            .Some(entry) if entry.record_id == p.record_id => {
+                (entry.manifest, entry.maker, entry.has_readme, entry.has_changelog, entry.location)
+            }
+            _ => {
+                let loc = plugin_location(p.dir, p.facet_server.clone(), p.is_single_file)?
+                let (m, mk, hr, hc) = read_candidate_files(loc, origin, sel.pi_roam_version, mut hooks)?
+                if is_installed {
+                    sel.installed_cache.insert(key.clone(), CachedInstalledRead {
+                        record_id: p.record_id,
+                        manifest: m.clone(),
+                        maker: mk.clone(),
+                        has_readme: hr,
+                        has_changelog: hc,
+                        location: loc.clone(),
+                    })
+                }
+                (m, mk, hr, hc, loc)
+            }
+        }
+        let open_now = if hooks.opened >= hooks.closed { hooks.opened - hooks.closed } else { 0u64 }
+        if open_now > sel.max_open_fds {
+            sel.max_open_fds = open_now
+        }
+        candidates.push(CandidateRead {
+            plugin: p.clone(),
+            origin,
+            root_required: root_req,
+            layer,
+            manifest,
+            maker,
+            last_claim: sel.claims.lookup(key),
+            has_readme: has_r,
+            has_changelog: has_c,
+        })
+    }
+
+    let verdicts = judge_folders(candidates.view_of())
+
+    // Chord-shadowed stack copies: read for their rows, claim nothing.
+    for i in 0..discovery.shadowed.len() {
+        let sh = discovery.shadowed[i]
+        let p = sh.plugin
+        let (origin, root_req, _, _) = resolve_root_for_plugin(sel, resolved_roots.view_of(), p)
+        let loc = plugin_location(p.dir, p.facet_server.clone(), p.is_single_file)?
+        let (manifest, _, _, _) = read_candidate_files(loc, origin, sel.pi_roam_version, mut hooks)?
+        let m_data: Option<PluginManifestData> = match manifest {
+            .Read { manifest: md, .. } => .Some(md)
+            _ => .None
+        }
+        let warnings: Vec<str> = []
+        let by_ref: ShadowedByRef = .Problem { path: sh.by_dir.clone() }
+        for j in 0..candidates.len() {
+            let win = candidates[j]
+            if win.plugin.dir == sh.by_dir {
+                by_ref = .Row { plugin: win.plugin.name.clone(), root: win.plugin.root.clone() }
+                let win_nm = candidate_name_of(win)
+                let sh_nm: Option<str> = match m_data {
+                    .Some(md) => .Some(md.name.clone())
+                    .None => .None
+                }
+                if win_nm is .Some(wn) && sh_nm is .Some(sn) {
+                    if wn != sn {
+                        warnings.push("shadowed by ${sh.by_dir}, which is another plugin: \"$wn\"")
+                    }
+                }
+                break
+            }
+        }
+        verdicts.push(FolderVerdict {
+            plugin_name: p.name.clone(),
+            root: p.root.clone(),
+            dir: p.dir.clone(),
+            origin,
+            root_required: root_req,
+            manifest: m_data,
+            warnings,
+            verdict: .Shadowed { by: by_ref },
+            claim: .None,
+            location: loc,
+        })
+    }
+
+    .Ok(SelectionSnapshot { verdicts })
+}

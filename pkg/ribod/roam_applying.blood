@@ -1,0 +1,469 @@
+/// Pure-Blood port of `apps/roam/src/applying.ts`:
+/// the base's single apply path (`RoamApplying`): records every apply with monotonic `seq`,
+/// strict rollout-order recording across pending base comparisons and pre-rollout cancellations,
+/// per-step host failure replacement (base steps only; workers never overwritten by base steps),
+/// per-apply page load failures snapshot, `page_errors` notification for web-step published
+/// plugins only, `accept_installs` on full `apply` only (never `apply_only`), `PAGE_BASE_CHANGED`
+/// guard holding the web step and leaving plugins dirty, `page_late` deadline guard, and
+/// requester-abort vs server-close lifecycle.
+namespace marrow.ribod
+
+pub const PAGE_BASE_CHANGED: str = "base code changed: restart first"
+pub const BASE_RECORD_MS: u64 = 10000u64
+
+@derive(Eq, Show)
+pub struct ApplyWaiting {
+    pub on: str
+    pub since_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct ApplyScope {
+    pub kind: str
+    pub plugins: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct BaseFailedItem {
+    pub base: str
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub enum BaseComparison {
+    Compared
+    NotCompared { failed: Vec<BaseFailedItem> }
+}
+
+@derive(Eq, Show)
+pub struct FailedPluginEntry {
+    pub plugin: str
+    pub lines: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum AppliedHostRecord {
+    Reloaded { host: str, failed: Vec<FailedPluginEntry> }
+    Failed { host: str, lines: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct AppliedStepRecord {
+    pub name: str
+    pub hosts: Vec<AppliedHostRecord> = []
+}
+
+@derive(Eq, Show)
+pub struct InstallsLeft {
+    pub waiting: Vec<str> = []
+    pub restart: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ApplyRecord {
+    pub seq: u64
+    pub scope: Option<ApplyScope> = .None
+    pub steps: Vec<AppliedStepRecord> = []
+    pub restart_needed: Vec<str> = []
+    pub comparison: BaseComparison = .Compared
+    pub installs: Option<InstallsLeft> = .None
+}
+
+@derive(Eq, Show)
+pub struct HostFailureRow {
+    /// `"server"`, `"web"`, or `"session"`.
+    pub host_kind: str
+    pub session_id: Option<str> = .None
+    pub failed: Vec<FailedPluginEntry> = []
+}
+
+/// Tracks complete failure lists per host (`server`, `web`, and individual `session` workers)
+/// with revision counting so unchanged base-step reports publish nothing.
+pub struct PluginFailuresTracker {
+    pub server_failed: Vec<FailedPluginEntry> = []
+    pub web_failed: Vec<FailedPluginEntry> = []
+    pub web_published: Vec<str> = []
+    pub page_load_failed: Vec<FailedPluginEntry> = []
+    pub worker_failed: Map<str, Vec<FailedPluginEntry>> = Map.new()
+    pub has_server: bool = false
+    pub has_web: bool = false
+    pub revision: u64 = 0u64
+}
+
+pub fn PluginFailuresTracker.new() -> PluginFailuresTracker {
+    PluginFailuresTracker {}
+}
+
+pub fn PluginFailuresTracker.server_started(mut t: PluginFailuresTracker, failed: Vec<FailedPluginEntry>) -> () {
+    t.has_server = true
+    t.server_failed = failed.clone()
+    t.revision += 1u64
+}
+
+pub fn PluginFailuresTracker.web_started(
+    mut t: PluginFailuresTracker,
+    published: Vec<str>,
+    failed: Vec<FailedPluginEntry>
+) -> () {
+    t.has_web = true
+    t.web_published = published.clone()
+    t.web_failed = failed.clone()
+    t.revision += 1u64
+}
+
+pub fn PluginFailuresTracker.worker_ready(
+    mut t: PluginFailuresTracker,
+    session_id: str,
+    failed: Vec<FailedPluginEntry>
+) -> () {
+    if failed.is_empty() {
+        let _ = t.worker_failed.remove(session_id)
+    } else {
+        t.worker_failed.insert(session_id.clone(), failed.clone())
+    }
+    t.revision += 1u64
+}
+
+pub fn PluginFailuresTracker.page_failed(mut t: PluginFailuresTracker, entries: Vec<FailedPluginEntry>) -> () {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let replaced = false
+        for j in 0..t.page_load_failed.len() {
+            if t.page_load_failed[j].plugin == e.plugin {
+                t.page_load_failed[j] = e.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            t.page_load_failed.push(e.clone())
+        }
+    }
+    t.revision += 1u64
+}
+
+priv fn failed_lists_equal(a: [FailedPluginEntry], b: [FailedPluginEntry]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].plugin != b[i].plugin || a[i].lines != b[i].lines {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_str_in_slice(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Replaces the `server` host's complete failure list (never touches workers);
+/// increments `revision` only when the list actually changed.
+pub fn PluginFailuresTracker.apply_server_report(
+    mut t: PluginFailuresTracker,
+    failed: Vec<FailedPluginEntry>
+) -> bool {
+    if t.has_server && failed_lists_equal(t.server_failed.view_of(), failed.view_of()) {
+        return false
+    }
+    t.has_server = true
+    t.server_failed = failed.clone()
+    t.revision += 1u64
+    true
+}
+
+/// Replaces the `web` host's failure list, dropping page load failures for plugins
+/// newly published in `published_changed`, returning the combined list recorded in the step.
+pub fn PluginFailuresTracker.apply_web_report(
+    mut t: PluginFailuresTracker,
+    published_changed: [str],
+    build_failed: [FailedPluginEntry]
+) -> Vec<FailedPluginEntry> {
+    // Drop page load failures whose plugin was published anew.
+    let kept_loads: Vec<FailedPluginEntry> = []
+    for i in 0..t.page_load_failed.len() {
+        let e = t.page_load_failed[i]
+        if !apply_str_in_slice(published_changed, e.plugin) {
+            kept_loads.push(e.clone())
+        }
+    }
+    t.page_load_failed = kept_loads
+
+    let combined: Vec<FailedPluginEntry> = []
+    for i in 0..build_failed.len() {
+        combined.push(build_failed[i].clone())
+    }
+    for i in 0..t.page_load_failed.len() {
+        combined.push(t.page_load_failed[i].clone())
+    }
+    let changed = !t.has_web || !failed_lists_equal(t.web_failed.view_of(), combined.view_of())
+    t.has_web = true
+    t.web_failed = combined.clone()
+    if changed {
+        t.revision += 1u64
+    }
+    combined
+}
+
+pub fn PluginFailuresTracker.snapshot(t: PluginFailuresTracker) -> Vec<HostFailureRow> {
+    let rows: Vec<HostFailureRow> = []
+    if t.has_server {
+        rows.push(HostFailureRow { host_kind: "server", session_id: .None, failed: t.server_failed.clone() })
+    }
+    if t.has_web {
+        rows.push(HostFailureRow { host_kind: "web", session_id: .None, failed: t.web_failed.clone() })
+    }
+    let wkeys = t.worker_failed.keys_view()
+    for i in 0..wkeys.len() {
+        let sid = wkeys[i]
+        rows.push(HostFailureRow {
+            host_kind: "session",
+            session_id: .Some(sid.clone()),
+            failed: t.worker_failed.lookup(sid) ?? [],
+        })
+    }
+    rows
+}
+
+/// Ordered log of `ApplyRecord` entries with monotonic `seq`.
+pub struct ApplyRecordsLog {
+    pub next_seq: u64 = 1u64
+    pub records: Vec<ApplyRecord> = []
+}
+
+pub fn ApplyRecordsLog.new() -> ApplyRecordsLog {
+    ApplyRecordsLog {}
+}
+
+pub fn ApplyRecordsLog.append(mut log: ApplyRecordsLog, rec: ApplyRecord) -> ApplyRecord {
+    let stored = rec.clone()
+    stored.seq = log.next_seq
+    log.next_seq += 1u64
+    log.records.push(stored.clone())
+    stored
+}
+
+pub fn ApplyRecordsLog.latest(log: ApplyRecordsLog) -> Option<ApplyRecord> {
+    if log.records.is_empty() { return .None }
+    .Some(log.records[log.records.len() - 1u64].clone())
+}
+
+@derive(Eq, Show)
+pub struct StepReloadInput {
+    pub name: str
+    pub host: str
+    pub changed: Vec<str> = []
+    pub failed: Vec<FailedPluginEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct ApplyRunSpec {
+    pub server_step: StepReloadInput
+    pub workers_step: StepReloadInput
+    pub web_step: StepReloadInput
+    /// Whether the rollout stops immediately after the server step.
+    pub stop_after_server: bool = false
+    /// Whether caller cancelled before rollout's first step.
+    pub requester_cancelled_before_start: bool = false
+    /// Whether caller cancelled after rollout's first step started.
+    pub requester_cancelled_during: bool = false
+    /// Whether the server itself closed during this rollout.
+    pub server_closed: bool = false
+    /// Base comparison outcome (`page_late` or `server` scan timeout).
+    pub base_comparison: BaseComparison = .Compared
+    /// If `Some(msg)`, the page base build is past its deadline and the web step fails without waiting.
+    pub page_late_error: Option<str> = .None
+    /// Changed base files returned by `changedBaseNow()`.
+    pub changed_base_files: Vec<str> = []
+    /// Subset of `changed_base_files` that the page base read.
+    pub page_read_changed_files: Vec<str> = []
+    /// Chord's raw `restartNeeded` list (must be ignored in favor of `changed_base_files`).
+    pub chord_restart_needed: Vec<str> = []
+    /// Plugins currently marked dirty for the web kind (cleared when web step reloads).
+    pub defer_record: bool = false
+}
+
+pub struct PendingDeferredRecord {
+    pub draft: ApplyRecord
+}
+
+/// Single apply coordinator enforcing upstream `Applying` semantics.
+pub struct RoamApplying {
+    pub records: ApplyRecordsLog = ApplyRecordsLog.new()
+    pub failures: PluginFailuresTracker = PluginFailuresTracker.new()
+    pub page_errors_published: Vec<Vec<str>> = []
+    pub waiting: Option<ApplyWaiting> = .None
+    pub waiting_log: Vec<str> = []
+    pub ran_steps: Vec<str> = []
+    pub base_compares: u64 = 0u64
+    pub accepts_count: u64 = 0u64
+    pub installs_left: InstallsLeft = InstallsLeft {}
+    pub dirty_web_plugins: Vec<str> = []
+    pub targeted_taken: Vec<Vec<str>> = []
+    pub server_is_closed: bool = false
+    priv deferred_queue: Vec<PendingDeferredRecord> = []
+    pub has_deferred_in_flight: bool = false
+}
+
+pub fn RoamApplying.new() -> RoamApplying {
+    RoamApplying {}
+}
+
+pub fn RoamApplying.tick_waiting(mut a: RoamApplying) -> () {
+    if a.waiting is .Some(w) {
+        a.waiting_log.push(w.on.clone())
+    }
+}
+
+pub fn RoamApplying.close_server(mut a: RoamApplying) -> () {
+    a.server_is_closed = true
+    a.waiting = .None
+}
+
+priv fn finalize_or_defer(
+    mut a: RoamApplying,
+    draft: ApplyRecord,
+    defer_now: bool
+) -> Option<ApplyRecord> {
+    if defer_now || a.has_deferred_in_flight {
+        a.has_deferred_in_flight = true
+        a.deferred_queue.push(PendingDeferredRecord { draft: draft.clone() })
+        return .None
+    }
+    .Some(a.records.append(draft.clone()))
+}
+
+/// Releases deferred records in strict rollout order once an earlier pending base comparison completes.
+pub fn RoamApplying.flush_deferred_records(mut a: RoamApplying) -> Vec<ApplyRecord> {
+    let flushed: Vec<ApplyRecord> = []
+    let q = a.deferred_queue.clone()
+    a.deferred_queue = []
+    a.has_deferred_in_flight = false
+    for i in 0..q.len() {
+        flushed.push(a.records.append(q[i].draft.clone()))
+    }
+    flushed
+}
+
+priv fn run_apply_internal(
+    mut a: RoamApplying,
+    scope: Option<ApplyScope>,
+    targeted_plugins: [str],
+    spec: ApplyRunSpec,
+    now_ms: i64
+) -> Result<Option<ApplyRecord>, str> {
+    if a.server_is_closed || spec.server_closed {
+        a.waiting = .None
+        return .Err("the server closed")
+    }
+    if spec.requester_cancelled_before_start {
+        a.waiting = .None
+        return .Err("the requester left")
+    }
+
+    let installs_recorded: Option<InstallsLeft> = if scope.is_none() {
+        a.accepts_count += 1u64
+        .Some(a.installs_left.clone())
+    } else {
+        let taken: Vec<str> = []
+        for i in 0..targeted_plugins.len() {
+            taken.push(targeted_plugins[i].clone())
+        }
+        a.targeted_taken.push(taken)
+        .None
+    }
+
+    let steps_out: Vec<AppliedStepRecord> = []
+    // Server step
+    a.waiting = .Some(ApplyWaiting { on: "rollout: ${spec.server_step.name}", since_ms: now_ms })
+    a.ran_steps.push(spec.server_step.name.clone())
+    let _ = a.failures.apply_server_report(spec.server_step.failed.clone())
+    steps_out.push(AppliedStepRecord {
+        name: spec.server_step.name.clone(),
+        hosts: [.Reloaded { host: spec.server_step.host.clone(), failed: spec.server_step.failed.clone() }],
+    })
+
+    // Note: requester_cancelled_during does NOT abort rollout once first step started.
+    let restart_needed: Vec<str> = []
+    if spec.stop_after_server {
+        a.base_compares += 1u64
+        restart_needed = spec.changed_base_files.clone()
+        a.waiting = .None
+        let draft = ApplyRecord {
+            seq: 0u64,
+            scope: scope.clone(),
+            steps: steps_out,
+            restart_needed,
+            comparison: spec.base_comparison.clone(),
+            installs: installs_recorded,
+        }
+        return .Ok(finalize_or_defer(mut a, draft, spec.defer_record))
+    }
+
+    // Workers step (never overwrites server/web failures; session named "server" stays its own host).
+    a.waiting = .Some(ApplyWaiting { on: "rollout: ${spec.workers_step.name}", since_ms: now_ms })
+    a.ran_steps.push(spec.workers_step.name.clone())
+    steps_out.push(AppliedStepRecord {
+        name: spec.workers_step.name.clone(),
+        hosts: [.Reloaded { host: spec.workers_step.host.clone(), failed: spec.workers_step.failed.clone() }],
+    })
+
+    // Web step
+    a.waiting = .Some(ApplyWaiting { on: "rollout: ${spec.web_step.name}", since_ms: now_ms })
+    a.ran_steps.push(spec.web_step.name.clone())
+    let web_host_rec: AppliedHostRecord = if spec.page_late_error is .Some(late_msg) {
+        .Failed { host: spec.web_step.host.clone(), lines: [late_msg.clone()] }
+    } else {
+        a.base_compares += 1u64
+        restart_needed = spec.changed_base_files.clone()
+        if !spec.page_read_changed_files.is_empty() {
+            let lines: Vec<str> = [PAGE_BASE_CHANGED]
+            for i in 0..spec.page_read_changed_files.len() {
+                lines.push(spec.page_read_changed_files[i].clone())
+            }
+            .Failed { host: spec.web_step.host.clone(), lines }
+        } else {
+            let combined_web = a.failures.apply_web_report(
+                spec.web_step.changed.view_of(),
+                spec.web_step.failed.view_of()
+            )
+            a.page_errors_published.push(spec.web_step.changed.clone())
+            a.dirty_web_plugins = []
+            .Reloaded { host: spec.web_step.host.clone(), failed: combined_web }
+        }
+    }
+    steps_out.push(AppliedStepRecord {
+        name: spec.web_step.name.clone(),
+        hosts: [web_host_rec],
+    })
+    a.waiting = .None
+    let draft = ApplyRecord {
+        seq: 0u64,
+        scope: scope.clone(),
+        steps: steps_out,
+        restart_needed,
+        comparison: spec.base_comparison.clone(),
+        installs: installs_recorded,
+    }
+    .Ok(finalize_or_defer(mut a, draft, spec.defer_record))
+}
+
+pub fn RoamApplying.apply(
+    mut a: RoamApplying,
+    spec: ApplyRunSpec,
+    now_ms: i64
+) -> Result<Option<ApplyRecord>, str> {
+    run_apply_internal(mut a, .None, [], spec, now_ms)
+}
+
+pub fn RoamApplying.apply_only(
+    mut a: RoamApplying,
+    scope: ApplyScope,
+    taken_plugins: [str],
+    spec: ApplyRunSpec,
+    now_ms: i64
+) -> Result<Option<ApplyRecord>, str> {
+    run_apply_internal(mut a, .Some(scope.clone()), taken_plugins, spec, now_ms)
+}

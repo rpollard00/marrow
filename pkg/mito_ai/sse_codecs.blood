@@ -35,10 +35,20 @@ priv fn c_bool(c: std.json.Cursor) -> Option<bool> {
     (try c.as_bool()).ok()
 }
 
+pub const CHATGPT_USAGE_LIMIT_URL: str = "https://chatgpt.com/settings/usage"
+
+/// Appends the ChatGPT usage link when an OpenAI error reports `subscription_sharing_usage_limit_exceeded`.
+pub fn format_chatgpt_usage_limit_error(msg: str) -> str {
+    if msg.contains("subscription_sharing_usage_limit_exceeded") && !msg.contains(CHATGPT_USAGE_LIMIT_URL) {
+        return "$msg Check your ChatGPT usage: $CHATGPT_USAGE_LIMIT_URL"
+    }
+    msg.clone()
+}
+
 priv fn extract_sse_error_text(err_val: std.json.Cursor) -> str {
     let k = c_kind(err_val)
     if k == .Str {
-        return c_str(err_val) ?? "Provider stream error"
+        return format_chatgpt_usage_limit_error(c_str(err_val) ?? "Provider stream error")
     }
     if k == .Object {
         let msg = if obj_field(err_val, "message") is .Some(mv) { c_str(mv) ?? "" } else { "" }
@@ -50,15 +60,17 @@ priv fn extract_sse_error_text(err_val: std.json.Cursor) -> str {
         } else { "" }
         let typ = if obj_field(err_val, "type") is .Some(tv) { c_str(tv) ?? "" } else { "" }
         if !msg.is_empty() {
-            if !code.is_empty() && !msg.contains(code) { return "$code: $msg" }
-            return msg
+            if !code.is_empty() && !msg.contains(code) {
+                return format_chatgpt_usage_limit_error("$code: $msg")
+            }
+            return format_chatgpt_usage_limit_error(msg)
         }
-        if !code.is_empty() { return code }
-        if !typ.is_empty() { return typ }
+        if !code.is_empty() { return format_chatgpt_usage_limit_error(code) }
+        if !typ.is_empty() { return format_chatgpt_usage_limit_error(typ) }
     }
     let raw_b = (try err_val.raw()).ok() ?? []
     if !raw_b.is_empty() {
-        return (try std.text.from_utf8_slice(raw_b)).ok() ?? "Provider stream error"
+        return format_chatgpt_usage_limit_error((try std.text.from_utf8_slice(raw_b)).ok() ?? "Provider stream error")
     }
     "Provider stream error"
 }
@@ -414,20 +426,65 @@ priv fn sc_has_raw_entry(entries: Vec<(str, str)>, key: str) -> bool {
     false
 }
 
-/// Estimates prompt input tokens for clamping `max_tokens` to remaining context window.
-/// Anchors on the most recent valid (non-error, non-aborted, `> 0`) assistant usage when present,
-/// matching upstream `packages/ai/src/utils/estimate.ts`.
-pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
+/// Structured context token estimate matching upstream `packages/ai/src/utils/estimate.ts`.
+@derive(Eq, Show, Copy)
+pub struct ContextUsageEstimate {
+    pub tokens: u64 = 0u64
+    pub usage_tokens: u64 = 0u64
+    pub trailing_tokens: u64 = 0u64
+    pub last_usage_index: Option<u64> = .None
+}
+
+priv fn estimate_chars_to_tokens(chars: u64) -> u64 {
+    if chars == 0u64 { return 0u64 }
+    // Math.ceil(chars / 3.5) == (chars * 2 + 6) / 7
+    (chars * 2u64 + 6u64) / 7u64
+}
+
+priv fn estimate_content_tokens(blocks: Vec<ContentBlock>) -> u64 {
+    let chars: u64 = 0u64
+    for b in blocks {
+        match b {
+            .Text { text, .. } => chars = chars + text.len()
+            .Image { .. } => chars = chars + 4800u64
+            _ => ()
+        }
+    }
+    estimate_chars_to_tokens(chars)
+}
+
+priv fn estimate_message_tokens(m: Message) -> u64 {
+    match m {
+        .User { msg } => estimate_content_tokens(msg.content)
+        .ToolResult { msg } => estimate_content_tokens(msg.content)
+        .Assistant { msg } => {
+            let chars: u64 = 0u64
+            for b in msg.content {
+                match b {
+                    .Text { text, .. } => chars = chars + text.len()
+                    .Thinking { thinking, .. } => chars = chars + thinking.len()
+                    .ToolCall { arguments_json, name, .. } => chars = chars + name.len() + arguments_json.len()
+                    _ => ()
+                }
+            }
+            estimate_chars_to_tokens(chars)
+        }
+    }
+}
+
+/// Estimates context tokens reserving 3.5 chars/token for new text (`#10497`), ignoring stale
+/// assistant usage after a newer message is inserted before it.
+pub fn estimate_context_tokens(system: SystemMessage, messages: Vec<Message>) -> ContextUsageEstimate {
     let latest_prefix_ts: i64 = -9_000_000_000_000_000_000
     let usage_idx: Option<u64> = .None
     let usage_tokens: u64 = 0u64
-    for i in 0..req.messages.len() {
-        let msg_ts: i64 = match req.messages[i] {
+    for i in 0..messages.len() {
+        let msg_ts: i64 = match messages[i] {
             .User { msg } => msg.timestamp_ms
             .Assistant { msg } => msg.timestamp_ms
             .ToolResult { msg } => msg.timestamp_ms
         }
-        if req.messages[i] is .Assistant { msg } {
+        if messages[i] is .Assistant { msg } {
             let total = if msg.usage.total_tokens > 0u64 {
                 msg.usage.total_tokens
             } else {
@@ -445,60 +502,32 @@ pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
         if msg_ts > latest_prefix_ts { latest_prefix_ts = msg_ts }
     }
     if usage_idx is .Some(last_idx) {
-        let trailing_chars: u64 = 0u64
-        for i in (last_idx + 1u64)..req.messages.len() {
-            match req.messages[i] {
-                .User { msg } => {
-                    for b in msg.content {
-                        if b is .Text { text, .. } { trailing_chars = trailing_chars + text.len() }
-                    }
-                }
-                .Assistant { msg } => {
-                    for b in msg.content {
-                        match b {
-                            .Text { text, .. } => trailing_chars = trailing_chars + text.len()
-                            .Thinking { thinking, .. } => trailing_chars = trailing_chars + thinking.len()
-                            .ToolCall { arguments_json, name, .. } => trailing_chars = trailing_chars + name.len() + arguments_json.len()
-                            _ => ()
-                        }
-                    }
-                }
-                .ToolResult { msg } => {
-                    for b in msg.content {
-                        if b is .Text { text, .. } { trailing_chars = trailing_chars + text.len() }
-                    }
-                }
-            }
+        let trailing: u64 = 0u64
+        for i in (last_idx + 1u64)..messages.len() {
+            trailing = trailing + estimate_message_tokens(messages[i])
         }
-        let trailing_toks = if trailing_chars == 0u64 { 0u64 } else { (trailing_chars + 3u64) / 4u64 }
-        return usage_tokens + trailing_toks
-    }
-    let chars: u64 = SystemMessage.render(req.system).len()
-    for m in req.messages {
-        match m {
-            .User { msg } => {
-                for b in msg.content {
-                    if b is .Text { text, .. } { chars = chars + text.len() }
-                }
-            }
-            .Assistant { msg } => {
-                for b in msg.content {
-                    match b {
-                        .Text { text, .. } => chars = chars + text.len()
-                        .Thinking { thinking, .. } => chars = chars + thinking.len()
-                        .ToolCall { arguments_json, name, .. } => chars = chars + name.len() + arguments_json.len()
-                        _ => ()
-                    }
-                }
-            }
-            .ToolResult { msg } => {
-                for b in msg.content {
-                    if b is .Text { text, .. } { chars = chars + text.len() }
-                }
-            }
+        return ContextUsageEstimate {
+            tokens: usage_tokens + trailing,
+            usage_tokens,
+            trailing_tokens: trailing,
+            last_usage_index: .Some(last_idx),
         }
     }
-    (chars + 3u64) / 4u64
+    let tokens: u64 = estimate_chars_to_tokens(SystemMessage.render(system).len())
+    for m in messages {
+        tokens = tokens + estimate_message_tokens(m)
+    }
+    ContextUsageEstimate {
+        tokens,
+        usage_tokens: 0u64,
+        trailing_tokens: tokens,
+        last_usage_index: .None,
+    }
+}
+
+/// Estimates prompt input tokens for clamping `max_tokens` to remaining context window.
+pub fn estimate_request_input_tokens(req: StreamRequest) -> u64 {
+    estimate_context_tokens(req.system, req.messages).tokens
 }
 
 /// Clamps `desired` output tokens to fit inside the model's context window, matching
@@ -659,11 +688,23 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
     let max_tok_field = effective_max_tokens_field(req.model)
     let req_tool_name = req.model.compat.requires_tool_result_name ?? false
     let req_reasoning_replay = req.model.compat.requires_reasoning_content_on_assistant_messages ?? false
+    let req_non_null_assistant = req.model.compat.requires_non_null_assistant_content ?? false
+    let req_assistant_after_tool = req.model.compat.requires_assistant_after_tool_result ?? false
+    let req_thinking_as_text = req.model.compat.requires_thinking_as_text ?? false
     let strict_supported = req.model.compat.supports_strict_mode ?? false
     let thinking_fmt = req.model.compat.thinking_format ?? "openai"
     let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
     let eff_effort = resolve_thinking_effort(req.model, req.thinking)
     let cache_retention = resolve_cache_retention(req.cache_retention, req.env)
+    let use_anthropic_cache_ctrl = (req.model.compat.cache_control_format ?? "") == "anthropic" && cache_retention != "none"
+    let last_conv_marker_idx: Option<u64> = .None
+    if use_anthropic_cache_ctrl {
+        for ci in 0..clean_msgs.len() {
+            if clean_msgs[ci] is .User { .. } || clean_msgs[ci] is .ToolResult { .. } {
+                last_conv_marker_idx = .Some(ci)
+            }
+        }
+    }
     let supports_long_cache = effective_supports_long_cache_retention(req.model)
     let cache_key_mode = req.model.compat.prompt_cache_key_mode ?? "auto"
     let is_openai_direct = pa_ascii_lower(req.model.base_url).contains("api.openai.com")
@@ -700,6 +741,9 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
         if req.max_tokens is .Some(mt) {
             let clamped_mt = clamp_max_tokens_to_context(req.model.clone(), req.clone(), mt)
             w.field_u64(max_tok_field, clamped_mt)
+        }
+        if req.model.compat.vllm_priority is .Some(vp) {
+            w.field_i64("priority", vp)
         }
         if req.temperature is .Some(t) && !sc_has_raw_entry(sampling_entries.clone(), "temperature") {
             w.field_f64("temperature", t)
@@ -801,13 +845,26 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
             if !sys_text.is_empty() {
                 w.object { mut w =>
                     w.field_str("role", sys_role)
-                    w.field_str("content", sanitize_surrogates(sys_text))
+                    if use_anthropic_cache_ctrl {
+                        w.field_array("content") { mut w =>
+                            w.object { mut w =>
+                                w.field_str("type", "text")
+                                w.field_str("text", sanitize_surrogates(sys_text))
+                                w.field_object("cache_control") { mut w =>
+                                    w.field_str("type", "ephemeral")
+                                }
+                            }
+                        }
+                    } else {
+                        w.field_str("content", sanitize_surrogates(sys_text))
+                    }
                 }
             }
             let mi: u64 = 0u64
             while mi < clean_msgs.len() {
                 match clean_msgs[mi] {
                     .User { msg } => {
+                        let mark_here = last_conv_marker_idx == .Some(mi)
                         w.object { mut w =>
                             w.field_str("role", "user")
                             let has_img = false
@@ -819,15 +876,31 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                 for b in msg.content {
                                     if b is .Text { text, .. } { parts.push(text.clone()) }
                                 }
-                                w.field_str("content", sanitize_surrogates(join_strs(parts, "")))
+                                let joined = sanitize_surrogates(join_strs(parts, ""))
+                                if mark_here {
+                                    w.field_array("content") { mut w =>
+                                        w.object { mut w =>
+                                            w.field_str("type", "text")
+                                            w.field_str("text", joined)
+                                            w.field_object("cache_control") { mut w =>
+                                                w.field_str("type", "ephemeral")
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    w.field_str("content", joined)
+                                }
                             } else {
                                 w.field_array("content") { mut w =>
                                     for b in msg.content {
                                         match b {
                                             .Text { text, .. } => {
-                                                w.object { mut w =>
-                                                    w.field_str("type", "text")
-                                                    w.field_str("text", sanitize_surrogates(text))
+                                                // Omit empty text parts from user messages with images (#9797).
+                                                if !text.is_empty() {
+                                                    w.object { mut w =>
+                                                        w.field_str("type", "text")
+                                                        w.field_str("text", sanitize_surrogates(text))
+                                                    }
                                                 }
                                             }
                                             .Image { data_base64, mime_type } => {
@@ -891,9 +964,24 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                 }
                             }
                             let txt = sanitize_surrogates(join_strs(txt_parts, ""))
-                            if !txt.is_empty() {
+                            if req_thinking_as_text && !think_parts.is_empty() {
+                                w.field_array("content") { mut w =>
+                                    for tp in think_parts {
+                                        w.object { mut w =>
+                                            w.field_str("type", "text")
+                                            w.field_str("text", sanitize_surrogates(tp))
+                                        }
+                                    }
+                                    if !txt.is_empty() {
+                                        w.object { mut w =>
+                                            w.field_str("type", "text")
+                                            w.field_str("text", txt)
+                                        }
+                                    }
+                                }
+                            } else if !txt.is_empty() {
                                 w.field_str("content", txt)
-                            } else if calls.is_empty() {
+                            } else if calls.is_empty() || req_non_null_assistant || req_assistant_after_tool {
                                 w.field_str("content", "")
                             } else {
                                 w.field_null("content")
@@ -910,7 +998,7 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                         w.field_str(opaque_field, joined_think)
                                     }
                                 }
-                            } else if !think_parts.is_empty() {
+                            } else if !req_thinking_as_text && !think_parts.is_empty() {
                                 let joined_think = sanitize_surrogates(join_strs(think_parts, "\n"))
                                 let field_name = if req.model.provider == "opencode-go" || req_reasoning_replay {
                                     "reasoning_content"
@@ -964,17 +1052,36 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                                 } else {
                                     "(no tool output)"
                                 }
+                                let mark_here = last_conv_marker_idx == .Some(mi)
                                 w.object { mut w =>
                                     w.field_str("role", "tool")
                                     w.field_str("tool_call_id", msg.tool_call_id)
                                     if req_tool_name && !msg.tool_name.is_empty() {
                                         w.field_str("name", msg.tool_name)
                                     }
-                                    w.field_str("content", tool_txt)
+                                    if mark_here {
+                                        w.field_array("content") { mut w =>
+                                            w.object { mut w =>
+                                                w.field_str("type", "text")
+                                                w.field_str("text", tool_txt)
+                                                w.field_object("cache_control") { mut w =>
+                                                    w.field_str("type", "ephemeral")
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        w.field_str("content", tool_txt)
+                                    }
                                 }
                                 mi = mi + 1u64
                             } else {
                                 break
+                            }
+                        }
+                        if req_assistant_after_tool && mi < clean_msgs.len() && clean_msgs[mi] is .User { .. } {
+                            w.object { mut w =>
+                                w.field_str("role", "assistant")
+                                w.field_str("content", "I have processed the tool results.")
                             }
                         }
                         if !attached_images.is_empty() {
@@ -1001,8 +1108,10 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
             }
         }
         if !req.tools.is_empty() {
+            let tool_count = req.tools.len()
             w.field_array("tools") { mut w =>
-                for td in req.tools {
+                for ti in 0..tool_count {
+                    let td = req.tools[ti]
                     w.object { mut w =>
                         w.field_str("type", "function")
                         w.field_object("function") { mut w =>
@@ -1011,6 +1120,11 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
                             write_raw_field(mut w, "parameters", td.parameters_schema_json)
                             if strict_supported && td.strict == .Some(true) {
                                 w.field_bool("strict", true)
+                            }
+                        }
+                        if use_anthropic_cache_ctrl && ti + 1u64 == tool_count {
+                            w.field_object("cache_control") { mut w =>
+                                w.field_str("type", "ephemeral")
                             }
                         }
                     }
@@ -1060,6 +1174,7 @@ pub struct OpenAiCompletionsAcc {
     pub reasoning_details_json: str = ""
     pub reasoning_opaque: Option<str> = .None
     pub reasoning_field: str = "reasoning_content"
+    pub on_provider_stream_event: Option<fn(str, Model)> = .None
 }
 
 /// Builds default OpenAI Chat Completions headers with Marrow's `User-Agent`,
@@ -1111,6 +1226,22 @@ pub fn OpenAiCompletionsAcc.new(model: Model) -> OpenAiCompletionsAcc {
     }
 }
 
+pub fn OpenAiCompletionsAcc.new_with_provider_events(
+    model: Model,
+    cb: fn(str, Model)
+) -> OpenAiCompletionsAcc {
+    OpenAiCompletionsAcc {
+        msg: AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Stop,
+        },
+        supports_finish_reason: model.compat.supports_finish_reason ?? true,
+        on_provider_stream_event: .Some(cb),
+    }
+}
+
 priv fn apply_openai_usage_cursor(mut msg: AssistantMessage, uval: std.json.Cursor, model: Model) -> () {
     let raw_prompt = msg.usage.input + msg.usage.cache_read + msg.usage.cache_write
     if obj_field(uval, "prompt_tokens") is .Some(v) {
@@ -1148,6 +1279,41 @@ priv fn apply_openai_usage_cursor(mut msg: AssistantMessage, uval: std.json.Curs
     let deducted = cached + cache_write
     msg.usage.input = if raw_prompt >= deducted { raw_prompt - deducted } else { 0u64 }
     msg.usage.cost = calculate_cost(model, msg.usage)
+    if is_openrouter_model(model.provider, model.base_url) {
+        let or_cost: Option<f64> = match obj_field(uval, "cost") {
+            .Some(v) => (try v.as_f64()).ok()
+            .None => .None
+        }
+        let or_byok: Option<bool> = match obj_field(uval, "is_byok") {
+            .Some(v) => c_bool(v)
+            .None => .None
+        }
+        let or_details: Option<OpenRouterCostDetails> = match obj_field(uval, "cost_details") {
+            .Some(cd) if c_kind(cd) == .Object => {
+                let uic: Option<f64> = match obj_field(cd, "upstream_inference_cost") { .Some(v) => (try v.as_f64()).ok(), .None => .None }
+                let uip: Option<f64> = match obj_field(cd, "upstream_inference_prompt_cost") { .Some(v) => (try v.as_f64()).ok(), .None => .None }
+                let uicom: Option<f64> = match obj_field(cd, "upstream_inference_completions_cost") { .Some(v) => (try v.as_f64()).ok(), .None => .None }
+                let stc: Option<f64> = match obj_field(cd, "server_tool_cost") { .Some(v) => (try v.as_f64()).ok(), .None => .None }
+                .Some(OpenRouterCostDetails {
+                    upstream_inference_cost: uic,
+                    upstream_inference_prompt_cost: uip,
+                    upstream_inference_completions_cost: uicom,
+                    server_tool_cost: stc,
+                })
+            }
+            _ => .None
+        }
+        let applied = apply_openrouter_reported_cost(
+            msg.usage,
+            OpenRouterUsageAccounting {
+                cost: or_cost,
+                is_byok: or_byok,
+                cost_details: or_details,
+            },
+            msg.usage.cost.total_from_provider
+        )
+        msg.usage = applied.usage
+    }
 }
 
 /// Processes one SSE `data:` payload from an OpenAI Chat Completions stream.
@@ -1162,6 +1328,9 @@ pub fn OpenAiCompletionsAcc.feed(
     let bytes = std.bytes.of_str(trimmed)
     let cur = std.json.Cursor.new(bytes)
     if c_kind(cur) != .Object { return }
+    if acc.on_provider_stream_event is .Some(cb) {
+        cb(trimmed.clone(), model.clone())
+    }
 
     if obj_field(cur, "error") is .Some(ev) && c_kind(ev) != .Null {
         acc.msg.stop_reason = .Error
@@ -1171,6 +1340,11 @@ pub fn OpenAiCompletionsAcc.feed(
     if obj_field(cur, "id") is .Some(idv) {
         if c_str(idv) is .Some(rid) && acc.msg.response_id is .None {
             acc.msg.response_id = .Some(rid)
+        }
+    }
+    if obj_field(cur, "model") is .Some(mv) {
+        if c_str(mv) is .Some(rm) && !rm.is_empty() && rm != model.id {
+            acc.msg.response_model = .Some(rm)
         }
     }
     let saw_top_usage = false
@@ -2055,6 +2229,47 @@ pub fn build_openai_responses_body(req: StreamRequest) -> str {
     build_openai_responses_body_with_grammar(req, grammar_props)
 }
 
+priv fn sc_u32_base36(val: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if val == 0u32 { return "0" }
+    let rev: Vec<u8> = []
+    let n = val
+    while n > 0u32 {
+        let rem = (n % 36u32).to_u64()
+        rev.push(digits.byte(rem))
+        n = n / 36u32
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(rev[i])
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "0"
+}
+
+/// Deterministic short base36 hash matching upstream `packages/ai/src/utils/hash.ts` `shortHash`.
+@overflow(wrap)
+pub fn short_hash(s: str) -> str {
+    let h1: u32 = 0xdeadbeefu32
+    let h2: u32 = 0x41c6ce57u32
+    for i in 0..s.len() {
+        let ch = s.byte(i).to_u32()
+        h1 = (h1 ^ ch) * 2654435761u32
+        h2 = (h2 ^ ch) * 1597334677u32
+    }
+    h1 = ((h1 ^ (h1 >> 16u32)) * 2246822507u32) ^ ((h2 ^ (h2 >> 13u32)) * 3266489909u32)
+    h2 = ((h2 ^ (h2 >> 16u32)) * 2246822507u32) ^ ((h1 ^ (h1 >> 13u32)) * 3266489909u32)
+    "${sc_u32_base36(h2)}${sc_u32_base36(h1)}"
+}
+
+/// Returns true for Sign-in-with-ChatGPT bearer tokens hitting `api.openai.com` (not `sk-...` API keys).
+pub fn is_chatgpt_sign_in_request(model: Model, api_key: Option<str>) -> bool {
+    let .Some(key) = api_key else { return false }
+    if key.is_empty() || key.starts_with("sk-") { return false }
+    pa_ascii_lower(model.base_url).contains("api.openai.com")
+}
+
 pub fn build_openai_responses_body_with_grammar(
     req: StreamRequest,
     grammar_props: Vec<(str, str)>
@@ -2062,13 +2277,18 @@ pub fn build_openai_responses_body_with_grammar(
     let clean_msgs = transform_messages(req.messages, req.model)
     let sys_text = SystemMessage.render(req.system)
     let is_codex = req.model.api == .OpenAiCodexResponses
+    let is_chatgpt_sign_in = !is_codex && is_chatgpt_sign_in_request(req.model, req.api_key)
     let sys_as_developer = is_codex && req.model.id.starts_with("gpt-6")
-    let allow_max_output = req.model.compat.supports_max_output_tokens ?? true
+    let allow_max_output = !is_chatgpt_sign_in && (req.model.compat.supports_max_output_tokens ?? true)
     let use_additional_tools = (req.model.compat.supports_additional_tools ?? false)
         && (req.model.compat.supports_mid_convo_system_messages ?? false)
-    let omit_cache = (req.cache_retention ?? "") == "none"
+    let omit_cache = is_chatgpt_sign_in
+        || (req.cache_retention ?? "") == "none"
         || (req.model.compat.prompt_cache_key_mode ?? "") == "disabled"
     let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
+    let use_mid_convo_effort = !is_chatgpt_sign_in
+        && eff_thinking != .Off
+        && (req.model.compat.supports_mid_convo_effort ?? false)
     let sampling_entries = resolve_effective_sampling_params(req.clone(), eff_thinking)
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -2087,8 +2307,10 @@ pub fn build_openai_responses_body_with_grammar(
                 w.field_u64("max_output_tokens", out_mt)
             }
         }
-        if req.temperature is .Some(t) && !sc_has_raw_entry(sampling_entries.clone(), "temperature") {
-            w.field_f64("temperature", t)
+        if !is_chatgpt_sign_in {
+            if req.temperature is .Some(t) && !sc_has_raw_entry(sampling_entries.clone(), "temperature") {
+                w.field_f64("temperature", t)
+            }
         }
         for kv in sampling_entries {
             let _ = (try w.field_raw(kv.0, kv.1)).ok()
@@ -2097,9 +2319,21 @@ pub fn build_openai_responses_body_with_grammar(
             if req.session_id is .Some(sid) && !sid.is_empty() {
                 w.field_str("prompt_cache_key", clamp_codex_cache_key(sid))
             }
+            if (req.cache_retention ?? "") == "long" {
+                w.field_str("prompt_cache_retention", "24h")
+                if (req.model.compat.prompt_cache_key_mode ?? "") == "explicit" {
+                    w.field_object("prompt_cache_options") { mut w =>
+                        w.field_str("ttl", "30m")
+                    }
+                }
+            }
         }
         let eff_thinking_r = clamp_thinking_for_model(req.model, req.thinking)
-        if eff_thinking_r != .Off {
+        if use_mid_convo_effort {
+            w.field_object("reasoning") { mut w =>
+                w.field_str("effort", "medium")
+            }
+        } else if eff_thinking_r != .Off {
             if resolve_thinking_effort(req.model, req.thinking) is .Some(ef) {
                 w.field_object("reasoning") { mut w =>
                     w.field_str("effort", ef)
@@ -2131,7 +2365,8 @@ pub fn build_openai_responses_body_with_grammar(
                     w.field_str("content", sanitize_surrogates(sys_text))
                 }
             }
-            for m in clean_msgs {
+            for msg_idx in 0..clean_msgs.len() {
+                let m = clean_msgs[msg_idx]
                 match m {
                     .User { msg } => {
                         let has_img = false
@@ -2174,6 +2409,20 @@ pub fn build_openai_responses_body_with_grammar(
                         }
                     }
                     .Assistant { msg } => {
+                        if use_mid_convo_effort
+                            && msg.provider == req.model.provider
+                            && msg.model == req.model.id
+                        {
+                            if msg.provider_thinking_level is .Some(ptl) && !ptl.is_empty() {
+                                w.object { mut w =>
+                                    w.field_str("type", "configuration_update")
+                                    w.field_object("reasoning") { mut w =>
+                                        w.field_str("effort", ptl)
+                                    }
+                                }
+                            }
+                        }
+                        let text_block_idx: u64 = 0u64
                         for b in msg.content {
                             match b {
                                 .Thinking { thinking_signature, .. } => {
@@ -2184,9 +2433,20 @@ pub fn build_openai_responses_body_with_grammar(
                                         }
                                     }
                                 }
-                                .Text { text, .. } => {
+                                .Text { text, text_signature } => {
+                                    let fallback_id = if text_block_idx == 0u64 {
+                                        "msg_pi_$msg_idx"
+                                    } else {
+                                        "msg_pi_${msg_idx}_${text_block_idx}"
+                                    }
+                                    text_block_idx = text_block_idx + 1u64
+                                    let msg_id = match text_signature {
+                                        .Some(sig) if !sig.is_empty() && msg.provider == req.model.provider => sig.clone()
+                                        _ => fallback_id
+                                    }
                                     w.object { mut w =>
                                         w.field_str("type", "message")
+                                        w.field_str("id", msg_id)
                                         w.field_str("role", "assistant")
                                         w.field_array("content") { mut w =>
                                             w.object { mut w =>
@@ -2203,13 +2463,51 @@ pub fn build_openai_responses_body_with_grammar(
                                         && req.model.id != "gpt-5.2"
                                         && !req.model.id.contains("codex-spark")
                                     let (cid, maybe_iid) = split_responses_tool_call_id(id.clone())
+                                    // Recover raw foreign `|<item_id>` from pre-normalized req.messages so Copilot IDs hash deterministically (#13158).
+                                    let raw_iid: Option<str> = match maybe_iid {
+                                        .Some(v) => .Some(v)
+                                        .None => {
+                                            if !same_provider {
+                                                let found_raw: Option<str> = .None
+                                                for rm in req.messages {
+                                                    if rm is .Assistant { msg: amsg } {
+                                                        for rb in amsg.content {
+                                                            if rb is .ToolCall { id: rid, name: rname, .. } && rname == name {
+                                                                let (rcid, riid) = split_responses_tool_call_id(rid.clone())
+                                                                if rcid == cid && riid.is_some() {
+                                                                    found_raw = riid
+                                                                    break
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                found_raw
+                                            } else {
+                                                .None
+                                            }
+                                        }
+                                    }
+                                    let resolved_iid: Option<str> = match raw_iid {
+                                        .Some(iid) => {
+                                            if same_provider && iid.len() <= 64u64 {
+                                                .Some(iid)
+                                            } else if !same_provider && iid.len() > 64u64 {
+                                                // Hash foreign long tool item IDs (e.g. Copilot) into bounded fc_<hash>.
+                                                .Some("fc_${short_hash(iid)}")
+                                            } else if same_provider {
+                                                .Some("fc_${short_hash(iid)}")
+                                            } else {
+                                                .None
+                                            }
+                                        }
+                                        .None => .None
+                                    }
                                     if lookup_grammar_input_property(grammar_props.clone(), name.clone()) is .Some(input_prop) {
                                         let g_input = (get_grammar_tool_input(name.clone(), arguments_json.clone(), input_prop)).ok() ?? ""
                                         w.object { mut w =>
                                             w.field_str("type", "custom_tool_call")
-                                            if same_provider {
-                                                if maybe_iid is .Some(iid) { w.field_str("id", iid) }
-                                            }
+                                            if resolved_iid is .Some(iid) { w.field_str("id", iid) }
                                             w.field_str("call_id", cid)
                                             w.field_str("name", name)
                                             w.field_str("input", sanitize_surrogates(g_input))
@@ -2223,9 +2521,7 @@ pub fn build_openai_responses_body_with_grammar(
                                     } else {
                                         w.object { mut w =>
                                             w.field_str("type", "function_call")
-                                            if same_provider {
-                                                if maybe_iid is .Some(iid) { w.field_str("id", iid) }
-                                            }
+                                            if resolved_iid is .Some(iid) { w.field_str("id", iid) }
                                             w.field_str("call_id", cid)
                                             w.field_str("name", name)
                                             w.field_str("arguments", sanitize_surrogates(arguments_json))
@@ -2234,6 +2530,7 @@ pub fn build_openai_responses_body_with_grammar(
                                                     w.field_str("namespace", ns)
                                                 }
                                             }
+                                            w.field_str("status", "completed")
                                         }
                                     }
                                 }
@@ -2294,6 +2591,16 @@ pub fn build_openai_responses_body_with_grammar(
                     }
                 }
             }
+        if use_mid_convo_effort {
+            if resolve_thinking_effort(req.model, req.thinking) is .Some(ef) {
+                w.object { mut w =>
+                    w.field_str("type", "configuration_update")
+                    w.field_object("reasoning") { mut w =>
+                        w.field_str("effort", ef)
+                    }
+                }
+            }
+        }
         }
         if !req.tools.is_empty() && !use_additional_tools {
             let strict_supported = req.model.compat.supports_strict_mode ?? true
@@ -2357,6 +2664,8 @@ pub struct OpenAiResponsesAcc {
     pub grammar_props: Vec<(str, str)> = []
     /// Per-content-index grammar input streaming buffers (`(ci, input_property, buf)`).
     pub grammar_buffers: Vec<(u64, str, GrammarToolInputJsonBuffer)> = []
+    /// Per-content-index final tool call argument parse errors (`(ci, error_message)`).
+    pub tool_call_arg_errors: Vec<(u64, str)> = []
 }
 
 pub fn OpenAiResponsesAcc.new(model: Model) -> OpenAiResponsesAcc {
@@ -2640,7 +2949,14 @@ pub fn OpenAiResponsesAcc.feed(
                 if obj_field(item, "arguments") is .Some(av) {
                     if c_str(av) is .Some(full_args) && !full_args.is_empty() {
                         if responses_find_tool_ci(acc, item_id) is .Some(ci) {
-                            set_tool_args_block(mut acc.msg, ci, full_args)
+                            match parse_tool_call_arguments_json(full_args.clone()) {
+                                .Ok(clean_json) => set_tool_args_block(mut acc.msg, ci, clean_json)
+                                .Err(parse_err) => {
+                                    // Mark malformed final arguments instead of keeping parsed prefix (#10897).
+                                    set_tool_args_block(mut acc.msg, ci, "{}")
+                                    acc.tool_call_arg_errors.push((ci, "$parse_err\nReceived arguments:\n$full_args"))
+                                }
+                            }
                         }
                     }
                 }
@@ -2779,6 +3095,31 @@ pub fn OpenAiResponsesAcc.feed(
             if obj_field(resp, "id") is .Some(v) { acc.msg.response_id = c_str(v) }
             if obj_field(resp, "end_turn") is .Some(etv) {
                 acc.msg.end_turn = c_bool(etv)
+            }
+            // Backfill missing encrypted_content from response.completed output reasoning items (#12145/#12146).
+            if obj_field(resp, "output") is .Some(out_arr) && c_kind(out_arr) == .Array {
+                let oiter = out_arr
+                while ((try oiter.next_elem()).ok() ?? .None) is .Some(oitem) {
+                    if c_kind(oitem) != .Object { continue }
+                    let otype = if obj_field(oitem, "type") is .Some(v) { c_str(v) ?? "" } else { "" }
+                    if otype != "reasoning" { continue }
+                    if obj_field(oitem, "encrypted_content") is .Some(ecv) {
+                        if c_str(ecv) is .Some(enc) && !enc.is_empty() {
+                            if acc.think_idx is .Some(ti) {
+                                let cur_b = acc.msg.content[ti].clone()
+                                if cur_b is .Thinking { thinking, thinking_signature, redacted } {
+                                    let missing = match thinking_signature {
+                                        .Some(existing) => existing.is_empty()
+                                        .None => true
+                                    }
+                                    if missing {
+                                        acc.msg.content[ti] = .Thinking { thinking, thinking_signature: .Some(enc), redacted }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if obj_field(resp, "input_transformations") is .Some(itv) && c_kind(itv) == .Array {
                 let kept: Vec<OpenAiInputTransformation> = []
@@ -3603,7 +3944,7 @@ pub fn GoogleGenAiAcc.feed(
     if finish_reason_raw is .Some(fr) {
         if fr == "STOP" {
             acc.msg.stop_reason = if has_tool_call { .ToolUse } else { .Stop }
-        } else if fr == "MAX_TOKENS" {
+        } else if fr == "MAX_TOKENS" || fr == "CONTINUATION" {
             acc.msg.stop_reason = .Length
         } else {
             acc.msg.stop_reason = .Error
@@ -3798,6 +4139,7 @@ pub fn build_mistral_conversations_body(req: StreamRequest) -> str {
             }
         }
         if !req.tools.is_empty() {
+            let mistral_strict = req.model.compat.supports_strict_mode ?? false
             w.field_array("tools") { mut w =>
                 for td in req.tools {
                     w.object { mut w =>
@@ -3806,6 +4148,7 @@ pub fn build_mistral_conversations_body(req: StreamRequest) -> str {
                             w.field_str("name", td.name)
                             w.field_str("description", td.description)
                             write_raw_field(mut w, "parameters", td.parameters_schema_json)
+                            w.field_bool("strict", mistral_strict && td.strict == .Some(true))
                         }
                     }
                 }
@@ -4179,6 +4522,21 @@ pub fn BedrockConverseAcc.feed(
             if obj_field(uv, "totalTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.total_tokens = n } }
             if obj_field(uv, "cacheReadInputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.cache_read = n } }
             if obj_field(uv, "cacheWriteInputTokens") is .Some(v) { if c_u64(v) is .Some(n) { acc.msg.usage.cache_write = n } }
+            if obj_field(uv, "cacheDetails") is .Some(cd_arr) && c_kind(cd_arr) == .Array {
+                let cw_1h: u64 = 0u64
+                let cd_iter = cd_arr
+                while ((try cd_iter.next_elem()).ok() ?? .None) is .Some(cd) {
+                    if c_kind(cd) == .Object {
+                        let ttl = if obj_field(cd, "ttl") is .Some(tv) { c_str(tv) ?? "" } else { "" }
+                        if ttl == "1h" {
+                            if obj_field(cd, "inputTokens") is .Some(iv) {
+                                cw_1h = cw_1h + (c_u64(iv) ?? 0u64)
+                            }
+                        }
+                    }
+                }
+                acc.msg.usage.cache_write_1h = cw_1h
+            }
             if acc.msg.usage.total_tokens == 0u64 {
                 acc.msg.usage.total_tokens = acc.msg.usage.input + acc.msg.usage.output + acc.msg.usage.cache_read + acc.msg.usage.cache_write
             }
@@ -4434,6 +4792,7 @@ priv fn run_http_stream(
     let url = build_request_url(req)
     let body = build_request_body(req)
     let is_codex = req.model.api == .OpenAiCodexResponses
+    let is_mistral = req.model.api == .MistralConversations
     let use_zstd = is_codex && req.compress_zstd
 
     let hreq = if use_zstd {
@@ -4453,6 +4812,9 @@ priv fn run_http_stream(
     }
     if is_codex && req.timeout_ms is .Some(tms) && tms > 0u64 {
         hreq = hreq.with_timeout(http.ClientTimeout { connect_ms: tms, headers_ms: tms, total_ms: 0u64, idle_ms: tms })
+    } else if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+        // Apply request timeout strictly to response headers; never cut off an active stream (#10609).
+        hreq = hreq.with_timeout(http.ClientTimeout { connect_ms: tms, headers_ms: tms, total_ms: 0u64, idle_ms: 0u64 })
     }
 
     let cfg = marrow.sys.user_endpoint_stream_config(url.clone())
@@ -4464,6 +4826,9 @@ priv fn run_http_stream(
         .Err(err) => {
             if is_codex && req.timeout_ms is .Some(tms) && tms > 0u64 {
                 fail .Network { detail: "Codex SSE response headers timed out after ${tms}ms" }
+            }
+            if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+                fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
             }
             fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
         }
@@ -4478,7 +4843,39 @@ priv fn run_http_stream(
 
     let parser = http.SseParser.new()
     match req.model.api {
-        .OpenAiCompletions | .MistralConversations | .Custom => {
+        .MistralConversations => {
+            let acc = MistralStreamAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                if AbortSignal.is_aborted() {
+                    return finish_aborted_stream(mut stream, sink, acc.msg)
+                }
+                let .Ok(ev_opt) = try stream.next_sse(mut parser) else {
+                    fail .Network { detail: "SSE read error" }
+                }
+                match ev_opt {
+                    .Some(ev) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed_events(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .None => break
+                }
+            }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed_events(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
+            let final_msg = acc.finish()
+            if final_msg.stop_reason == .Error {
+                emit_one(sink, .Error { reason: .Error, message: final_msg.clone() })
+            } else {
+                emit_one(sink, .Done { reason: final_msg.stop_reason, message: final_msg.clone() })
+            }
+            final_msg
+        }
+        .OpenAiCompletions | .Custom => {
             let acc = OpenAiCompletionsAcc.new(req.model)
             emit_one(sink, .Start { partial: acc.msg.clone() })
             loop {
@@ -4679,6 +5076,10 @@ priv fn run_http_stream_cancellable(
     for h in build_request_headers(req) {
         hreq = (try hreq.with_header(h.0, h.1)).ok() ?? fail .Protocol { detail: "invalid request header" }
     }
+    let is_mistral = req.model.api == .MistralConversations
+    if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+        hreq = hreq.with_timeout(http.ClientTimeout { connect_ms: tms, headers_ms: tms, total_ms: 0u64, idle_ms: 0u64 })
+    }
 
     let cfg = marrow.sys.user_endpoint_stream_config(url)
     if req.allow_http {
@@ -4691,6 +5092,9 @@ priv fn run_http_stream_cancellable(
                 let ab = make_aborted_message(req.model)
                 emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
                 return ab
+            }
+            if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+                fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
             }
             fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
         }
@@ -4705,7 +5109,42 @@ priv fn run_http_stream_cancellable(
 
     let parser = http.SseParser.new()
     match req.model.api {
-        .OpenAiCompletions | .MistralConversations | .Custom => {
+        .MistralConversations => {
+            let acc = MistralStreamAcc.new(req.model)
+            emit_one(sink, .Start { partial: acc.msg.clone() })
+            loop {
+                if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                    return finish_aborted_stream(mut stream, sink, acc.msg)
+                }
+                match try stream.next_sse_with_cancel(mut parser, tok) {
+                    .Ok(.Some(ev)) => {
+                        let batch: Vec<AiEvent> = []
+                        acc.feed_events(ev.data, req.model, mut batch)
+                        emit_events(sink, batch)
+                    }
+                    .Ok(.None) => break
+                    .Err(_) => {
+                        if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                            return finish_aborted_stream(mut stream, sink, acc.msg)
+                        }
+                        fail .Network { detail: "SSE read error" }
+                    }
+                }
+            }
+            if flush_sse_eof(mut parser) is .Some(ev) {
+                let batch: Vec<AiEvent> = []
+                acc.feed_events(ev.data, req.model, mut batch)
+                emit_events(sink, batch)
+            }
+            let final_msg = acc.finish()
+            if final_msg.stop_reason == .Error {
+                emit_one(sink, .Error { reason: .Error, message: final_msg.clone() })
+            } else {
+                emit_one(sink, .Done { reason: final_msg.stop_reason, message: final_msg.clone() })
+            }
+            final_msg
+        }
+        .OpenAiCompletions | .Custom => {
             let acc = OpenAiCompletionsAcc.new(req.model)
             emit_one(sink, .Start { partial: acc.msg.clone() })
             loop {

@@ -16,6 +16,38 @@ pub fn supports_google_strict_tool_sampling(model: Model) -> bool {
     }
 }
 
+/// Applies Gemini/Vertex family rules matching upstream `catalog/families/google.ts`:
+/// - `thinking_config`: `"level"` when the model has a `thinking_level_map` or `uses_thinking_level_by_id`, else `"budget"`.
+/// - `requires_tool_call_id` / `supports_strict_mode`: true for Gemini 3+ IDs or any Gemini model with a `thinking_level_map`.
+/// - Flags already set on `model.compat` win.
+pub fn apply_google_family_rules(model: Model) -> Model {
+    let out = model.clone()
+    if out.api != .GoogleGenerativeAi && out.api != .GoogleVertex {
+        return out
+    }
+    let has_levels = !out.thinking_level_map.is_empty()
+    let low = gs_ascii_lower(out.id)
+    let gemini3_or_later = is_gemini_3_or_later_by_id(out.id) || (has_levels && low.contains("gemini"))
+    let derived_tc = if has_levels || google_uses_thinking_level_by_id(out.id) { "level" } else { "budget" }
+    let flags = ModelCompat {
+        thinking_config: .Some(derived_tc),
+        requires_tool_call_id: .Some(gemini3_or_later),
+        supports_strict_mode: .Some(gemini3_or_later),
+    }
+    out.compat = merge_model_compat(flags, out.compat)
+    out
+}
+
+/// Retries a Google SDK/HTTP request using `retry_provider_request`, reporting headers-less
+/// status errors to `ProviderErrorObserver` with empty headers (`#12376`).
+pub fn retry_google_request(
+    options: ProviderRetryOptions
+) -> std.Result<str, ProviderHttpError>
+    needs { ProviderRequester, AbortSignal, RetrySleeper, ProviderErrorObserver }
+{
+    retry_provider_request(options)
+}
+
 pub const GS_META_KEYS: Vec<str> = [
     "$$schema", "$$id", "$$anchor", "$$dynamicAnchor", "$$vocabulary", "$$comment", "$$defs", "definitions",
 ]
@@ -509,24 +541,43 @@ pub fn is_valid_thought_signature(sig: str) -> bool {
 /// - Never adds `skip_thought_signature_validator` for unsigned tool calls.
 /// - Never adds synthetic "Historical context" text parts.
 /// - Preserves valid standard and URL-safe base64 `thoughtSignature` for the same provider and model.
+/// - Keeps signed empty thinking/text blocks for the same provider/model so signatures echo back;
+///   drops unsigned empty blocks and signed empty blocks from a different provider/model.
+/// - Routes tool-result images: Gemini 3+ nests `inlineData` inside `functionResponse.parts`;
+///   Gemini 2.x emits a separate synthetic user turn `"Tool result image:"` + `inlineData`.
+/// - Treats whitespace-only tool result text as empty (or `"(see attached image)"` when images exist).
 /// - Omits `functionCall.id` / `functionResponse.id` and `thoughtSignature` when `!requires_tool_call_id(model)`.
 pub fn google_convert_messages_json(model: Model, messages: Vec<Message>) -> str {
     let need_ids = requires_tool_call_id(model.clone())
+    let nest_tool_images = is_gemini_3_or_later_by_id(model.id)
     let w = std.json.Writer.new()
     w.array { mut w =>
-        for m in messages {
-            match m {
+        let i: u64 = 0u64
+        while i < messages.len() {
+            match messages[i] {
                 .User { msg } => {
                     w.object { mut w =>
                         w.field_str("role", "user")
                         w.field_array("parts") { mut w =>
                             for b in msg.content {
-                                if b is .Text { text, .. } {
-                                    w.object { mut w => w.field_str("text", text) }
+                                match b {
+                                    .Text { text, .. } => {
+                                        w.object { mut w => w.field_str("text", text) }
+                                    }
+                                    .Image { data_base64, mime_type } => {
+                                        w.object { mut w =>
+                                            w.field_object("inlineData") { mut w =>
+                                                w.field_str("mimeType", mime_type)
+                                                w.field_str("data", data_base64)
+                                            }
+                                        }
+                                    }
+                                    _ => ()
                                 }
                             }
                         }
                     }
+                    i = i + 1u64
                 }
                 .Assistant { msg } => {
                     let same_model = msg.provider == model.provider && msg.model == model.id && msg.api == model.api
@@ -535,9 +586,43 @@ pub fn google_convert_messages_json(model: Model, messages: Vec<Message>) -> str
                         w.field_array("parts") { mut w =>
                             for b in msg.content {
                                 match b {
-                                    .Text { text, .. } => {
-                                        if !text.is_empty() {
-                                            w.object { mut w => w.field_str("text", text) }
+                                    .Thinking { thinking, thinking_signature, .. } => {
+                                        let sig_opt: Option<str> = if same_model {
+                                            match thinking_signature {
+                                                .Some(s) if is_valid_thought_signature(s) => .Some(s.clone())
+                                                _ => .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                        if thinking.trim().is_empty() && sig_opt.is_none() {
+                                            continue
+                                        }
+                                        w.object { mut w =>
+                                            w.field_bool("thought", true)
+                                            w.field_str("text", thinking)
+                                            if sig_opt is .Some(sig) {
+                                                w.field_str("thoughtSignature", sig)
+                                            }
+                                        }
+                                    }
+                                    .Text { text, text_signature } => {
+                                        let sig_opt: Option<str> = if same_model {
+                                            match text_signature {
+                                                .Some(s) if is_valid_thought_signature(s) => .Some(s.clone())
+                                                _ => .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                        if text.trim().is_empty() && sig_opt.is_none() {
+                                            continue
+                                        }
+                                        w.object { mut w =>
+                                            w.field_str("text", text)
+                                            if sig_opt is .Some(sig) {
+                                                w.field_str("thoughtSignature", sig)
+                                            }
                                         }
                                     }
                                     .ToolCall { id, name, arguments_json, thought_signature, .. } => {
@@ -562,20 +647,109 @@ pub fn google_convert_messages_json(model: Model, messages: Vec<Message>) -> str
                             }
                         }
                     }
+                    i = i + 1u64
                 }
-                .ToolResult { msg } => {
-                    let text = content_text(msg.content, "\n")
-                    w.object { mut w =>
-                        w.field_str("role", "user")
-                        w.field_array("parts") { mut w =>
-                            w.object { mut w =>
-                                w.field_object("functionResponse") { mut w =>
-                                    if need_ids && !msg.tool_call_id.is_empty() {
-                                        w.field_str("id", msg.tool_call_id)
+                .ToolResult { .. } => {
+                    // Collect consecutive tool results so Gemini 3+ batches them in one user turn,
+                    // while Gemini 2.x splits out a synthetic image turn after each image result.
+                    let pending_fr: Vec<ToolResultMessage> = []
+                    while i < messages.len() {
+                        if messages[i] is .ToolResult { msg } {
+                            if nest_tool_images {
+                                pending_fr.push(msg.clone())
+                                i = i + 1u64
+                            } else {
+                                let imgs: Vec<(str, str)> = []
+                                for b in msg.content {
+                                    if b is .Image { data_base64, mime_type } {
+                                        imgs.push((mime_type.clone(), data_base64.clone()))
                                     }
-                                    w.field_str("name", msg.tool_name)
-                                    w.field_object("response") { mut w =>
-                                        w.field_str("output", text)
+                                }
+                                pending_fr.push(msg.clone())
+                                i = i + 1u64
+                                if !imgs.is_empty() {
+                                    gs_write_tool_result_turn(mut w, pending_fr, need_ids, false)
+                                    pending_fr = []
+                                    w.object { mut w =>
+                                        w.field_str("role", "user")
+                                        w.field_array("parts") { mut w =>
+                                            w.object { mut w => w.field_str("text", "Tool result image:") }
+                                            for img in imgs {
+                                                w.object { mut w =>
+                                                    w.field_object("inlineData") { mut w =>
+                                                        w.field_str("mimeType", img.0)
+                                                        w.field_str("data", img.1)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    if !pending_fr.is_empty() {
+                        gs_write_tool_result_turn(mut w, pending_fr, need_ids, nest_tool_images)
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn gs_write_tool_result_turn(
+    mut w: std.json.Writer,
+    results: Vec<ToolResultMessage>,
+    need_ids: bool,
+    nest_images: bool
+) -> () {
+    w.object { mut w =>
+        w.field_str("role", "user")
+        w.field_array("parts") { mut w =>
+            for msg in results {
+                let text_parts: Vec<str> = []
+                let imgs: Vec<(str, str)> = []
+                for b in msg.content {
+                    match b {
+                        .Text { text, .. } => {
+                            if !text.trim().is_empty() {
+                                text_parts.push(text.clone())
+                            }
+                        }
+                        .Image { data_base64, mime_type } => {
+                            imgs.push((mime_type.clone(), data_base64.clone()))
+                        }
+                        _ => ()
+                    }
+                }
+                let joined = join_strs(text_parts, "\n")
+                let output_text = if !joined.is_empty() {
+                    joined
+                } else if !imgs.is_empty() {
+                    "(see attached image)"
+                } else {
+                    ""
+                }
+                w.object { mut w =>
+                    w.field_object("functionResponse") { mut w =>
+                        if need_ids && !msg.tool_call_id.is_empty() {
+                            w.field_str("id", msg.tool_call_id)
+                        }
+                        w.field_str("name", msg.tool_name)
+                        w.field_object("response") { mut w =>
+                            w.field_str("output", output_text)
+                        }
+                        if nest_images && !imgs.is_empty() {
+                            w.field_array("parts") { mut w =>
+                                for img in imgs {
+                                    w.object { mut w =>
+                                        w.field_object("inlineData") { mut w =>
+                                            w.field_str("mimeType", img.0)
+                                            w.field_str("data", img.1)
+                                        }
                                     }
                                 }
                             }
@@ -585,5 +759,4 @@ pub fn google_convert_messages_json(model: Model, messages: Vec<Message>) -> str
             }
         }
     }
-    w.finish()
 }

@@ -2172,3 +2172,266 @@ pub fn openrouter_resolve_oauth_key(store: InMemoryAuthStore) -> Option<str> {
         _ => .None
     }
 }
+
+/// Returns true only for subscription-backed OAuth flows (`oauth-auth.test.ts` #12900).
+pub fn oauth_provider_is_subscription(provider_id: str) -> bool {
+    provider_id == "openai-chatgpt"
+        || provider_id == "openai-codex"
+        || provider_id == "github-copilot"
+        || provider_id == "kimi-coding"
+        || provider_id == "xai"
+}
+
+/// Outcome of racing a real loopback `OAuthCallbackListener` against a manual prompt channel.
+@derive(Eq, Show)
+pub enum OAuthWaitOutcome {
+    Callback { payload: OAuthCallbackPayload }
+    Manual { input: str }
+}
+
+/// Waits purely on a manual prompt channel (used when no loopback callback server is active).
+pub fn wait_for_manual_input_only(
+    manual_rx: std.sync.Channel<std.Result<str, str>>,
+    timeout_ms: u64 = 300_000u64
+) -> OAuthWaitOutcome
+    needs { std.sys.Clock, AbortSignal }
+    fails { OAuthCallbackError }
+{
+    let timer = std.time.Timer.start()
+    loop {
+        if AbortSignal.is_aborted() {
+            fail .Cancelled
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail .TimedOut
+        }
+        if manual_rx.try_recv() is .Ok(res) {
+            match res {
+                .Ok(input) => return .Manual { input }
+                .Err(msg) => fail .ProviderError { error: "manual_prompt_failed", description: .Some(msg) }
+            }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Races a real non-blocking loopback `OAuthCallbackListener` against a real manual prompt
+/// channel (`oauth-callback-server.test.ts`). Signals `manual_cancel_tx` when the browser wins.
+pub fn wait_for_callback_or_manual_input(
+    s: OAuthCallbackListener,
+    manual_rx: std.sync.Channel<std.Result<str, str>>,
+    manual_cancel_tx: std.sync.Channel<bool>,
+    expected_state: Option<str> = .None,
+    timeout_ms: u64 = 300_000u64
+) -> OAuthWaitOutcome
+    needs { std.sys.Net, std.sys.Clock, AbortSignal }
+    fails { OAuthCallbackError }
+{
+    let timer = std.time.Timer.start()
+    loop {
+        if AbortSignal.is_aborted() {
+            let _ = manual_cancel_tx.try_send(true)
+            fail .Cancelled
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            let _ = manual_cancel_tx.try_send(true)
+            fail .TimedOut
+        }
+        if manual_rx.try_recv() is .Ok(res) {
+            match res {
+                .Ok(input) => return .Manual { input }
+                .Err(msg) => fail .ProviderError { error: "manual_prompt_failed", description: .Some(msg) }
+            }
+        }
+        match try std.sys.Net.accept(s.fd) {
+            .Ok(client_fd) => {
+                let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
+                let req_line_opt = read_http_request_line(client_fd)
+                let .Some(req_line) = req_line_opt else {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let parts = req_line.split(" ")
+                if parts.len() < 2u64 {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let method = parts[0]
+                let target = parts[1]
+                let (req_path, req_query): (str, str) = match try target.find("?") {
+                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
+                    .Err(_) => (target.clone(), "")
+                }
+                if method != "GET" || req_path != s.path {
+                    send_http_html_response(client_fd, 404u16, "Not Found", oauth_error_html("Callback route not found."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let params = parse_query_params(req_query)
+                let state_opt = query_get(params, "state")
+                if expected_state is .Some(exp) && !exp.is_empty() && state_opt != .Some(exp.clone()) {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let code_opt = query_get(params, "code")
+                let .Some(code) = code_opt else {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                if code.is_empty() {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                send_http_html_response(
+                    client_fd,
+                    200u16,
+                    "OK",
+                    oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
+                )
+                std.sys.Net.close_quiet(move client_fd)
+                let _ = manual_cancel_tx.try_send(true)
+                return .Callback {
+                    payload: OAuthCallbackPayload {
+                        code,
+                        state: state_opt,
+                        client_id: query_get(params, "client_id"),
+                    },
+                }
+            }
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
+/// Runs OpenRouter PKCE login over a real one-shot loopback `OAuthCallbackListener` and
+/// real HTTP key exchange (`openrouter-oauth.test.ts`). Reports exchange errors to both
+/// the browser callback page (HTTP 502) and the returned error.
+pub fn openrouter_login_pkce_loopback(
+    token_url: str,
+    callback_host: str,
+    manual_rx: std.sync.Channel<std.Result<str, str>>,
+    manual_cancel_tx: std.sync.Channel<bool>,
+    callback_url_tx: std.sync.Channel<str>,
+    timeout_ms: u64 = 30_000u64
+) -> std.Result<AuthCredential, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.Tls, http.HostLookup, AbortSignal }
+{
+    if AbortSignal.is_aborted() {
+        return .Err("Login cancelled")
+    }
+    let pkce = (try generate_pkce()).ok() ?? PkcePair { verifier: "fallback", challenge: "fallback" }
+    let nonce = (try generate_oauth_state(8u64)).ok() ?? "cb"
+    let cb_path = "/oauth/callback/$nonce"
+    let listener = match try OAuthCallbackListener.bind("OpenRouter", callback_host, 0u16, cb_path, callback_host) {
+        .Ok(l) => l
+        .Err(_) => return .Err("Failed to bind OpenRouter OAuth callback server")
+    }
+    let redirect = OAuthCallbackListener.redirect_uri(listener)
+    let _ = callback_url_tx.try_send(redirect.clone())
+    let timer = std.time.Timer.start()
+    let outcome: std.Result<AuthCredential, str> = loop {
+        if AbortSignal.is_aborted() {
+            let _ = manual_cancel_tx.try_send(true)
+            break .Err("Login cancelled")
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            let _ = manual_cancel_tx.try_send(true)
+            break .Err("OpenRouter OAuth timed out")
+        }
+        if manual_rx.try_recv() is .Ok(mres) {
+            match mres {
+                .Err(msg) => break .Err(msg)
+                .Ok(raw_input) => {
+                    let code = match openrouter_parse_manual_input(raw_input) {
+                        .Ok(c) => c
+                        .Err(e) => break .Err(e)
+                    }
+                    let w = std.json.Writer.new()
+                    w.object { mut w =>
+                        w.field_str("code", code)
+                        w.field_str("code_verifier", pkce.verifier)
+                        w.field_str("code_challenge_method", "S256")
+                    }
+                    let ex_body = w.finish()
+                    match try oauth_http_post(token_url, "application/json", ex_body) {
+                        .Ok((st, resp)) => break openrouter_parse_key_response(st, resp)
+                        .Err(_) => break .Err("OpenRouter OAuth key exchange failed")
+                    }
+                }
+            }
+        }
+        match try std.sys.Net.accept(listener.fd) {
+            .Ok(client_fd) => {
+                let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
+                let req_line_opt = read_http_request_line(client_fd)
+                let .Some(req_line) = req_line_opt else {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let parts = req_line.split(" ")
+                if parts.len() < 2u64 {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let target = parts[1]
+                let (_, req_query): (str, str) = match try target.find("?") {
+                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
+                    .Err(_) => (target.clone(), "")
+                }
+                let params = parse_query_params(req_query)
+                let .Some(code) = query_get(params, "code") else {
+                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("code", code)
+                    w.field_str("code_verifier", pkce.verifier)
+                    w.field_str("code_challenge_method", "S256")
+                }
+                let ex_body = w.finish()
+                let ex_res: std.Result<AuthCredential, str> = match try oauth_http_post(token_url, "application/json", ex_body) {
+                    .Ok((st, resp)) => openrouter_parse_key_response(st, resp)
+                    .Err(_) => .Err("OpenRouter OAuth key exchange failed")
+                }
+                match ex_res {
+                    .Ok(cred) => {
+                        send_http_html_response(
+                            client_fd,
+                            200u16,
+                            "OK",
+                            oauth_success_html("Signed in to OpenRouter. You may now close this page.")
+                        )
+                        std.sys.Net.close_quiet(move client_fd)
+                        let _ = manual_cancel_tx.try_send(true)
+                        break .Ok(cred)
+                    }
+                    .Err(err_msg) => {
+                        send_http_html_response(
+                            client_fd,
+                            502u16,
+                            "Bad Gateway",
+                            oauth_error_html("OpenRouter login failed.", .Some(err_msg.clone()))
+                        )
+                        std.sys.Net.close_quiet(move client_fd)
+                        let _ = manual_cancel_tx.try_send(true)
+                        break .Err(err_msg)
+                    }
+                }
+            }
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+    OAuthCallbackListener.close(move listener)
+    outcome
+}

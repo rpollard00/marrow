@@ -818,11 +818,19 @@ pub fn BedrockStrictSessionCache.is_rejected(c: BedrockStrictSessionCache, sessi
     false
 }
 
+pub const BEDROCK_STRICT_SESSION_CACHE_LIMIT: u64 = 10_000u64
+
 pub fn BedrockStrictSessionCache.mark_rejected(mut c: BedrockStrictSessionCache, session_id: str) -> () {
     if session_id.is_empty() { return }
-    if !BedrockStrictSessionCache.is_rejected(c, session_id) {
-        c.rejected_sessions.push(session_id.clone())
+    if BedrockStrictSessionCache.is_rejected(c, session_id) { return }
+    if c.rejected_sessions.len() >= BEDROCK_STRICT_SESSION_CACHE_LIMIT {
+        let kept: Vec<str> = Vec.with_capacity(BEDROCK_STRICT_SESSION_CACHE_LIMIT)
+        for i in 1u64..c.rejected_sessions.len() {
+            kept.push(c.rejected_sessions[i].clone())
+        }
+        c.rejected_sessions = kept
     }
+    c.rejected_sessions.push(session_id.clone())
 }
 
 pub fn BedrockStrictSessionCache.cleanup(mut c: BedrockStrictSessionCache, session_id: Option<str>) -> () {
@@ -1972,7 +1980,11 @@ pub fn build_cloudflare_system_one_body_json(
     if ctx.images.len() > model.max_images_per_request {
         return .Err("Cloudflare Workers AI accepts at most ${model.max_images_per_request} images for ${model.id}, got ${ctx.images.len()}")
     }
-    let use_assets = model.image_input == "assets"
+    let image_form = match model.compat_image_input {
+        .Some(s) if !s.is_empty() => s,
+        _ => model.image_input,
+    }
+    let use_assets = image_form == "assets"
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("model", model.id)
@@ -5484,6 +5496,390 @@ pub struct RadiusCatcherLoginResult {
 /// Coordinates Radius browser OAuth redirect handling with an optional app redirect catcher:
 /// uses the catcher when accepted, validates `state`, falls back to local listener when declined,
 /// and stops the catcher on cancellation or completion.
+/// Formats the AWS SDK `customUserAgent` value for Bedrock requests:
+/// - Custom user-agent string passes through unchanged.
+/// - Short mode returns `[("pi", .None)]`.
+/// - Default/detailed mode returns `[("pi", .Some(version))]` (never the client token).
+@derive(Eq, Show)
+pub enum BedrockCustomUserAgent {
+    Custom { value: str }
+    Tokens { pairs: Vec<(str, Option<str>)> }
+}
+
+pub fn bedrock_custom_user_agent(identity: Option<ClientIdentity>) -> BedrockCustomUserAgent {
+    if identity is .Some(id) {
+        match id.user_agent {
+            .Some(.Custom { value }) => return .Custom { value: value.clone() }
+            .Some(.Short) => return .Tokens { pairs: [("pi", .None)] }
+            _ => ()
+        }
+        let ver = id.version.clone() ?? PI_AI_VERSION
+        return .Tokens { pairs: [("pi", .Some(ver))] }
+    }
+    .Tokens { pairs: [("pi", .Some(PI_AI_VERSION))] }
+}
+
+pub fn BedrockMiddlewareRegistration.is_empty_headers(headers: Vec<(str, str)>) -> bool {
+    headers.is_empty()
+}
+
+/// Converts OpenRouter pricing override entries into long-context cost tiers,
+/// skipping time-of-day/weekday overrides (`utc_start`, `utc_end`, `utc_days`).
+@derive(Eq, Show)
+pub struct OpenRouterPricingOverride {
+    pub min_prompt_tokens: Option<u64> = .None
+    pub utc_start: Option<u64> = .None
+    pub utc_end: Option<u64> = .None
+    pub utc_days: Vec<str> = []
+    pub prompt: Option<f64> = .None
+    pub completion: Option<f64> = .None
+    pub input_cache_read: Option<f64> = .None
+    pub input_cache_write: Option<f64> = .None
+}
+
+pub fn openrouter_pricing_tiers_from_overrides(
+    base: ModelCost,
+    overrides: Vec<OpenRouterPricingOverride>
+) -> Vec<ModelCostTier> {
+    let tiers: Vec<ModelCostTier> = []
+    for ov in overrides {
+        if ov.utc_start.is_some() || ov.utc_end.is_some() || !ov.utc_days.is_empty() {
+            continue
+        }
+        let .Some(threshold) = ov.min_prompt_tokens else { continue }
+        tiers.push(ModelCostTier {
+            input_tokens_above: threshold,
+            input: match ov.prompt { .Some(p) => p * 1_000_000.0, .None => base.input },
+            output: match ov.completion { .Some(c) => c * 1_000_000.0, .None => base.output },
+            cache_read: match ov.input_cache_read { .Some(cr) => cr * 1_000_000.0, .None => base.cache_read },
+            cache_write: match ov.input_cache_write { .Some(cw) => cw * 1_000_000.0, .None => base.cache_write },
+        })
+    }
+    tiers
+}
+
+/// Personalizes an OpenRouter catalog from a `/models/user` JSON payload:
+/// - Keeps only chat models listed for the API key, updating context/max_tokens/cost when provided.
+/// - Missing or `0` limits keep the catalog values.
+/// - Negative (`-1`) router prices map to zero cost.
+/// - Returns the original catalog unchanged on HTTP 401/403/404.
+pub fn personalize_openrouter_catalog(
+    catalog: Vec<Model>,
+    status: u16,
+    raw_json: str
+) -> Vec<Model> {
+    if status == 401u16 || status == 403u16 || status == 404u16 {
+        return catalog.clone()
+    }
+    if status < 200u16 || status >= 300u16 {
+        return catalog.clone()
+    }
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if pa_c_kind(cur) != .Object { return catalog.clone() }
+    let .Some(data_arr) = pa_obj_field(cur, "data") else { return catalog.clone() }
+    if pa_c_kind(data_arr) != .Array { return catalog.clone() }
+    let allowed: Vec<(str, Option<u64>, Option<u64>, Option<ModelCost>)> = []
+    let iter = data_arr
+    while ((try iter.next_elem()).ok() ?? .None) is .Some(item) {
+        if pa_c_kind(item) != .Object { continue }
+        let id = match pa_obj_field(item, "id") { .Some(v) => pa_c_str(v) ?? "", .None => "" }
+        if id.is_empty() { continue }
+        let ctx_win: Option<u64> = .None
+        let max_tok: Option<u64> = .None
+        if pa_obj_field(item, "top_provider") is .Some(tp) && pa_c_kind(tp) == .Object {
+            if pa_obj_field(tp, "context_length") is .Some(cv) {
+                if pa_c_u64(cv) is .Some(n) && n > 0u64 { ctx_win = .Some(n) }
+            }
+            if pa_obj_field(tp, "max_completion_tokens") is .Some(mv) {
+                if pa_c_u64(mv) is .Some(n) && n > 0u64 { max_tok = .Some(n) }
+            }
+        }
+        if ctx_win.is_none() {
+            if pa_obj_field(item, "context_length") is .Some(cv) {
+                if pa_c_u64(cv) is .Some(n) && n > 0u64 { ctx_win = .Some(n) }
+            }
+        }
+        let cost_opt: Option<ModelCost> = .None
+        if pa_obj_field(item, "pricing") is .Some(pr) && pa_c_kind(pr) == .Object {
+            let p_raw: Option<f64> = match pa_obj_field(pr, "prompt") {
+                .Some(v) => match pa_c_str(v) { .Some(s) => (try std.num.parse_f64(s)).ok(), .None => (try v.as_f64()).ok() }
+                .None => .None
+            }
+            let c_raw: Option<f64> = match pa_obj_field(pr, "completion") {
+                .Some(v) => match pa_c_str(v) { .Some(s) => (try std.num.parse_f64(s)).ok(), .None => (try v.as_f64()).ok() }
+                .None => .None
+            }
+            if p_raw is .Some(pv) && c_raw is .Some(cv) {
+                if pv < 0.0 || cv < 0.0 {
+                    cost_opt = .Some(ModelCost {})
+                } else {
+                    cost_opt = .Some(ModelCost {
+                        input: pv * 1_000_000.0,
+                        output: cv * 1_000_000.0,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    })
+                }
+            }
+        }
+        allowed.push((id, ctx_win, max_tok, cost_opt))
+    }
+    let out: Vec<Model> = []
+    for m in catalog {
+        let matched: Option<(Option<u64>, Option<u64>, Option<ModelCost>)> = .None
+        for a in allowed {
+            if a.0 == m.id {
+                matched = .Some((a.1, a.2, a.3))
+                break
+            }
+        }
+        if matched is .Some(upd) {
+            let nm = m.clone()
+            if upd.0 is .Some(cw) { nm.context_window = cw }
+            if upd.1 is .Some(mt) { nm.max_tokens = mt }
+            if upd.2 is .Some(co) { nm.cost = co }
+            out.push(nm)
+        }
+    }
+    out
+}
+
+/// Request parameters for OpenRouter `POST /api/v1/images` (`openrouter-images.test.ts`).
+@derive(Eq, Show)
+pub struct OpenRouterImagesRequest {
+    pub model_id: str
+    pub base_url: str = "https://openrouter.ai/api/v1"
+    pub prompt: str
+    pub aspect_ratio: Option<str> = .None
+    pub resolution: Option<str> = .None
+    pub input_references: Vec<(str, str)> = [] // (mime_type, data_base64)
+}
+
+@derive(Eq, Show)
+pub struct OpenRouterImagesOutput {
+    pub stop_reason: StopReason
+    pub images: Vec<(str, str)> = [] // (mime_type, data_base64)
+    pub usage: Option<Usage> = .None
+    pub error_message: Option<str> = .None
+}
+
+pub fn build_openrouter_images_url(base_url: str) -> str {
+    "${pa_strip_trailing_slashes(base_url)}/images"
+}
+
+pub fn build_openrouter_images_body(req: OpenRouterImagesRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("model", req.model_id)
+        w.field_str("prompt", req.prompt)
+        w.field_str("response_format", "b64_json")
+        if req.aspect_ratio is .Some(ar) && !ar.is_empty() {
+            w.field_str("aspect_ratio", ar)
+        }
+        if req.resolution is .Some(res) && !res.is_empty() {
+            w.field_str("resolution", res)
+        }
+        if !req.input_references.is_empty() {
+            w.field_array("input_references") { mut w =>
+                for im in req.input_references {
+                    w.object { mut w =>
+                        w.field_str("type", "image_url")
+                        w.field_object("image_url") { mut w =>
+                            w.field_str("url", "data:${im.0};base64,${im.1}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn parse_openrouter_images_response(status: u16, raw_json: str) -> OpenRouterImagesOutput {
+    if status < 200u16 || status >= 300u16 {
+        let reason = raw_json.clone()
+        let bytes = std.bytes.of_str(raw_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if pa_c_kind(cur) == .Object {
+            if pa_obj_field(cur, "error") is .Some(ev) {
+                if pa_c_kind(ev) == .Object {
+                    if pa_obj_field(ev, "message") is .Some(mv) {
+                        if pa_c_str(mv) is .Some(ms) { reason = ms }
+                    }
+                } else if pa_c_str(ev) is .Some(es) {
+                    reason = es
+                }
+            }
+        }
+        return OpenRouterImagesOutput {
+            stop_reason: .Error,
+            error_message: .Some("OpenRouter images API error ($status): $reason"),
+        }
+    }
+    let bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if pa_c_kind(cur) != .Object {
+        return OpenRouterImagesOutput {
+            stop_reason: .Error,
+            error_message: .Some("Provider returned no images"),
+        }
+    }
+    let .Some(data_arr) = pa_obj_field(cur, "data") else {
+        return OpenRouterImagesOutput {
+            stop_reason: .Error,
+            error_message: .Some("Provider returned no images"),
+        }
+    }
+    if pa_c_kind(data_arr) != .Array {
+        return OpenRouterImagesOutput {
+            stop_reason: .Error,
+            error_message: .Some("Provider returned no images"),
+        }
+    }
+    let images: Vec<(str, str)> = []
+    let iter = data_arr
+    while ((try iter.next_elem()).ok() ?? .None) is .Some(entry) {
+        if pa_c_kind(entry) != .Object { continue }
+        let b64 = match pa_obj_field(entry, "b64_json") { .Some(v) => pa_c_str(v) ?? "", .None => "" }
+        let mt = match pa_obj_field(entry, "media_type") { .Some(v) => pa_c_str(v) ?? "", .None => "" }
+        if mt.is_empty() {
+            return OpenRouterImagesOutput {
+                stop_reason: .Error,
+                images: [],
+                error_message: .Some("Provider returned an image without a media type"),
+            }
+        }
+        if !b64.is_empty() {
+            images.push((mt, b64))
+        }
+    }
+    if images.is_empty() {
+        return OpenRouterImagesOutput {
+            stop_reason: .Error,
+            error_message: .Some("Provider returned no images"),
+        }
+    }
+    let usage_opt: Option<Usage> = .None
+    if pa_obj_field(cur, "usage") is .Some(uv) && pa_c_kind(uv) == .Object {
+        let inp = match pa_obj_field(uv, "prompt_tokens") { .Some(v) => pa_c_u64(v) ?? 0u64, .None => 0u64 }
+        let outp = match pa_obj_field(uv, "completion_tokens") { .Some(v) => pa_c_u64(v) ?? 0u64, .None => 0u64 }
+        let tot = match pa_obj_field(uv, "total_tokens") { .Some(v) => pa_c_u64(v) ?? 0u64, .None => inp + outp }
+        let cost_total: f64 = match pa_obj_field(uv, "cost") { .Some(v) => (try v.as_f64()).ok() ?? 0.0, .None => 0.0 }
+        usage_opt = .Some(Usage {
+            input: inp,
+            output: outp,
+            total_tokens: tot,
+            cost: Cost { total: cost_total, total_from_provider: cost_total > 0.0 },
+        })
+    }
+    OpenRouterImagesOutput {
+        stop_reason: .Stop,
+        images,
+        usage: usage_opt,
+    }
+}
+
+/// Dispatches an OpenRouter `POST /api/v1/images` call using `marrow.sys.user_endpoint_stream_config(url)`.
+pub fn generate_openrouter_images(
+    req: OpenRouterImagesRequest,
+    api_key: str
+) -> OpenRouterImagesOutput
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AbortSignal }
+{
+    if AbortSignal.is_aborted() {
+        return OpenRouterImagesOutput {
+            stop_reason: .Aborted,
+            error_message: .Some("Request aborted"),
+        }
+    }
+    let url = build_openrouter_images_url(req.base_url)
+    let body = build_openrouter_images_body(req)
+    let hdrs: Vec<(str, str)> = [("Authorization", "Bearer $api_key")]
+    let res = try r2_http_post_json(url, hdrs, body)
+    match res {
+        .Ok((status, resp_body)) => parse_openrouter_images_response(status, resp_body)
+        .Err(err) => {
+            if AbortSignal.is_aborted() || err is .Cancelled {
+                OpenRouterImagesOutput {
+                    stop_reason: .Aborted,
+                    error_message: .Some("Request aborted"),
+                }
+            } else {
+                OpenRouterImagesOutput {
+                    stop_reason: .Error,
+                    error_message: .Some("OpenRouter images request failed"),
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 17. Meta OAuth Device Flow + Key Minting (`meta-oauth.test.ts`)
+// ============================================================================
+
+pub const META_OAUTH_CLIENT_ID: str = "1031625952748946"
+pub const META_DEVICE_AUTH_URL: str = "https://auth.meta.com/oidc/device/authorization/"
+pub const META_DEVICE_TOKEN_URL: str = "https://auth.meta.com/oidc/device/token/"
+pub const META_MINT_KEY_URL: str = "https://api.meta.ai/muse-code/key"
+pub const META_KEY_TTL_MS: i64 = 24 * 60 * 60 * 1000
+
+/// Parses a Meta `/muse-code/key` response, returning setup URL guidance when no key is issued.
+pub fn meta_parse_mint_response(
+    status: u16,
+    raw: str,
+    identity_token: str,
+    now_ms: i64
+) -> std.Result<AuthCredential, str> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if status < 200u16 || status >= 300u16 {
+        return .Err("Meta key mint failed (HTTP $status): $raw")
+    }
+    if pa_c_kind(cur) != .Object {
+        return .Err("Meta key mint returned invalid JSON")
+    }
+    if pa_obj_field(cur, "api_key") is .Some(akv) {
+        if pa_c_str(akv) is .Some(ak) && !ak.is_empty() {
+            return .Ok(AuthCredential {
+                provider: "meta",
+                kind: "oauth",
+                key: ak,
+                refresh_token: .Some(identity_token.clone()),
+                expires_at_ms: now_ms + META_KEY_TTL_MS,
+            })
+        }
+    }
+    if pa_obj_field(cur, "action_url") is .Some(auv) {
+        if pa_c_str(auv) is .Some(au) && !au.is_empty() {
+            return .Err("Complete setup at $au")
+        }
+    }
+    .Err("Meta did not issue an API key")
+}
+
+/// Derives the request API key from a Meta OAuth credential.
+pub fn meta_to_auth_api_key(cred: AuthCredential) -> str {
+    cred.key.clone()
+}
+
+/// Re-mints a Meta Model API key from the stored identity token via HTTP POST.
+pub fn meta_mint_api_key_http(
+    mint_url: str,
+    identity_token: str,
+    now_ms: i64
+) -> std.Result<AuthCredential, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let hdrs: Vec<(str, str)> = [("Authorization", "Bearer $identity_token")]
+    let res = try r2_http_post_json(mint_url, hdrs, "{}")
+    match res {
+        .Ok((status, body)) => meta_parse_mint_response(status, body, identity_token, now_ms)
+        .Err(_) => .Err("Meta key mint HTTP request failed")
+    }
+}
+
 pub fn radius_browser_login_with_catcher(
     config: RadiusOAuthConfig,
     expected_state: str,

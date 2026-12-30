@@ -1,0 +1,567 @@
+/// Pure-Blood port of `apps/roam/src/plugin-files.ts`:
+/// reads a plugin's own files (`plugin.json`, `plugin.ts`, `README.md`, `CHANGELOG.md`, `docs/<topic>.md`)
+/// confined to its captured real directory, opened with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`,
+/// checked via `fstat` to be a regular file, read within bounds (or head with streaming UTF-8 tail trim),
+/// and closing every descriptor on every path.
+namespace marrow.ribod
+
+pub const PLUGIN_TEXT_MAX: u64 = 1048576u64
+pub const PLUGIN_READ_STEP: u64 = 65536u64
+
+@derive(Eq, Show)
+pub struct PluginLocation {
+    pub dir: str
+    pub maker_dir: str
+    pub is_single_file: bool = false
+}
+
+@derive(Eq, Show)
+pub enum PluginFileKind {
+    Manifest
+    Maker
+    Readme
+    Changelog
+    Topic { topic: str }
+}
+
+@derive(Eq, Show)
+pub enum UnshownWhy {
+    Outside
+    NotAFile
+    NotUtf8
+    TooLarge
+    Unreadable
+}
+
+@derive(Eq, Show)
+pub enum PluginFileStat {
+    None
+    Unshown { why: UnshownWhy, bytes: Option<u64> }
+    File { size: u64, mtime_ms: i64, path: str }
+}
+
+@derive(Eq, Show)
+pub enum PluginTextResult {
+    None
+    Unshown { why: UnshownWhy, bytes: Option<u64> }
+    Text { text: str }
+}
+
+@derive(Eq, Show)
+pub struct PluginTopicEntry {
+    pub topic: str
+    pub stat: PluginFileStat
+}
+
+@derive(Eq, Show)
+pub enum PluginFileError {
+    OutOfDescriptors
+    Cancelled { reason: str }
+}
+
+/// Optional instrumentation & fault-injection hooks exercised by tests on the real fd path.
+pub struct PluginFileHooks {
+    pub opened: u64 = 0u64
+    pub closed: u64 = 0u64
+    pub reads: u64 = 0u64
+    pub bytes_read: u64 = 0u64
+    pub fail_close_on_open_num: Option<u64> = .None
+    pub cancel_after_first_read: Option<str> = .None
+    pub already_cancelled: Option<str> = .None
+    pub force_emfile: bool = false
+    pub append_after_fstat_path: Option<str> = .None
+    pub append_after_fstat_bytes: u64 = 0u64
+}
+
+pub fn PluginFileHooks.new() -> PluginFileHooks {
+    PluginFileHooks {}
+}
+
+pub fn folder_location(real_dir: str) -> PluginLocation {
+    PluginLocation {
+        dir: real_dir.clone(),
+        maker_dir: real_dir.clone(),
+        is_single_file: false,
+    }
+}
+
+/// Computes a plugin's captured location from its discovery directory and facet path.
+/// Resolves `maker_dir` symlinks once; keeps the resolved path if inside `dir`, else keeps as-found.
+pub fn plugin_location(
+    plugin_dir: str,
+    facet_path: Option<str>,
+    is_single_file: bool
+) -> Result<PluginLocation, PluginFileError> needs { RoamNetFfi } {
+    let found = match facet_path {
+        .Some(fp) => {
+            match (try std.path.parent(fp)) {
+                .Ok(p) => p
+                .Err(_) => plugin_dir.clone()
+            }
+        }
+        .None => plugin_dir.clone()
+    }
+    if found == plugin_dir {
+        return .Ok(PluginLocation { dir: plugin_dir.clone(), maker_dir: found, is_single_file })
+    }
+    let maker_dir = match posix_realpath(found) {
+        .Ok(real) => {
+            if real == plugin_dir || path_inside_dir(plugin_dir, real) {
+                real
+            } else {
+                found
+            }
+        }
+        .Err(rc) => {
+            if RoamNetFfi.errno_is_out_of_fds(rc) != 0 {
+                return .Err(.OutOfDescriptors)
+            }
+            found
+        }
+    }
+    .Ok(PluginLocation { dir: plugin_dir.clone(), maker_dir, is_single_file })
+}
+
+/// Strictly validates a docs topic name (`[a-z0-9]+(-[a-z0-9]+)*`).
+pub fn is_valid_topic_name(topic: str) -> bool {
+    if topic.is_empty() { return false }
+    let prev_dash = true
+    for i in 0..topic.len() {
+        let b = topic.byte(i)
+        let is_ad = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if b == 45u8 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if is_ad {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+/// Returns whether `path` lies strictly inside `dir` (not equal to `dir`, no `..` escape).
+pub fn path_inside_dir(dir: str, path: str) -> bool {
+    let d = if dir.ends_with("/") && dir.len() > 1u64 {
+        dir[0u64..(dir.len() - 1u64)].clone()
+    } else {
+        dir.clone()
+    }
+    if path == d { return false }
+    let prefix = if d == "/" { "/" } else { "$d/" }
+    path.starts_with(prefix)
+}
+
+priv fn file_bound_of(file: PluginFileKind) -> u64 {
+    match file {
+        .Manifest => MANIFEST_BOUND_FILE
+        .Maker => MANIFEST_BOUND_FILE
+        _ => PLUGIN_TEXT_MAX
+    }
+}
+
+priv fn contained_real_path(folder: str, target: str) -> Result<Result<str, PluginTextResult>, PluginFileError> needs { RoamNetFfi } {
+    match posix_realpath(target) {
+        .Ok(real) => {
+            if path_inside_dir(folder, real) {
+                .Ok(.Ok(real))
+            } else {
+                .Ok(.Err(.Unshown { why: .Outside, bytes: .None }))
+            }
+        }
+        .Err(rc) => {
+            if RoamNetFfi.errno_is_out_of_fds(rc) != 0 {
+                return .Err(.OutOfDescriptors)
+            }
+            let kind = RoamNetFfi.errno_kind(rc)
+            if kind == 1 || kind == 2 {
+                .Ok(.Err(.None))
+            } else {
+                .Ok(.Err(.Unshown { why: .Unreadable, bytes: .None }))
+            }
+        }
+    }
+}
+
+priv fn checked_plugin_path(
+    loc: PluginLocation,
+    file: PluginFileKind
+) -> Result<Result<str, PluginTextResult>, PluginFileError> needs { RoamNetFfi } {
+    if loc.is_single_file {
+        return .Ok(.Err(.None))
+    }
+    match file {
+        .Manifest => contained_real_path(loc.dir, std.path.join(loc.dir, "plugin.json"))
+        .Maker => contained_real_path(loc.maker_dir, std.path.join(loc.maker_dir, "plugin.ts"))
+        .Readme => contained_real_path(loc.dir, std.path.join(loc.dir, "README.md"))
+        .Changelog => contained_real_path(loc.dir, std.path.join(loc.dir, "CHANGELOG.md"))
+        .Topic { topic } => {
+            if !is_valid_topic_name(topic) {
+                return .Ok(.Err(.None))
+            }
+            let docs = contained_real_path(loc.dir, std.path.join(loc.dir, "docs"))?
+            match docs {
+                .Err(unshown) => .Ok(.Err(unshown))
+                .Ok(docs_real) => {
+                    contained_real_path(loc.dir, std.path.join(docs_real, "$topic.md"))
+                }
+            }
+        }
+    }
+}
+
+priv fn not_shown_to_stat(ns: PluginTextResult) -> PluginFileStat {
+    match ns {
+        .None => .None
+        .Unshown { why, bytes } => .Unshown { why, bytes }
+        .Text { .. } => .None
+    }
+}
+
+/// Validates UTF-8 strictly. When `cut == true`, drops a valid incomplete trailing sequence;
+/// invalid bytes or overlong/surrogate sequences always return `None`.
+pub fn decode_utf8_streaming(bytes: [u8], cut: bool) -> Option<str> {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let valid_end: u64 = n
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return .None }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 1u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return .None }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return .None }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return .None }
+            if i + 2u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b2 = bytes[i + 2u64]
+            if (b2 & 0xC0u8) != 0x80u8 { return .None }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 1u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return .None }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return .None }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 { return .None }
+            if i + 2u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b2 = bytes[i + 2u64]
+            if (b2 & 0xC0u8) != 0x80u8 { return .None }
+            if i + 3u64 >= n {
+                if cut {
+                    valid_end = i
+                    break
+                }
+                return .None
+            }
+            let b3 = bytes[i + 3u64]
+            if (b3 & 0xC0u8) != 0x80u8 { return .None }
+            i += 4u64
+        } else {
+            return .None
+        }
+    }
+    (try std.text.from_utf8_slice(bytes[0u64..valid_end])).ok()
+}
+
+priv fn read_fd_up_to(
+    fd: i32,
+    limit: u64,
+    stat_size: u64,
+    mut hooks: PluginFileHooks
+) -> Result<Result<Vec<u8>, i32>, PluginFileError> needs { RoamNetFfi } {
+    let buf: Vec<u8> = []
+    let cap: u64 = if stat_size + 1u64 < limit { stat_size + 1u64 } else { limit }
+    if cap == 0u64 { cap = 1u64 }
+    let chunk_cap: u64 = if cap < PLUGIN_READ_STEP { cap } else { PLUGIN_READ_STEP }
+    let chunk = Vec.filled(chunk_cap, 0u8)
+    let total: u64 = 0u64
+    let first_read = true
+    while total < limit {
+        let want = limit - total
+        if want > chunk_cap { want = chunk_cap }
+        let out_read: Vec<u64> = [0u64]
+        hooks.reads += 1u64
+        let rc = RoamNetFfi.read_fd_at_most(
+            fd,
+            mut chunk.items.slice_mut(0u64, want),
+            mut out_read.items.slice_mut(0u64, 1u64)
+        )
+        if rc < 0 {
+            return .Ok(.Err(rc))
+        }
+        let n = out_read[0]
+        if n == 0u64 { break }
+        hooks.bytes_read += n
+        for k in 0..n {
+            buf.push(chunk[k])
+        }
+        total += n
+        if first_read {
+            first_read = false
+            if hooks.cancel_after_first_read is .Some(reason) {
+                return .Err(.Cancelled { reason: reason.clone() })
+            }
+        }
+        if total == stat_size && total < limit {
+            // Confirm EOF only if file wasn't grown; for small files do one read if short read covered stat_size.
+            if n < want {
+                break
+            }
+        }
+    }
+    .Ok(.Ok(buf))
+}
+
+priv fn open_checked_fd(
+    path: str,
+    mut hooks: PluginFileHooks
+) -> Result<Result<(i32, u64, i64, bool), PluginTextResult>, PluginFileError> needs { RoamNetFfi } {
+    if hooks.already_cancelled is .Some(reason) {
+        return .Err(.Cancelled { reason: reason.clone() })
+    }
+    if hooks.force_emfile {
+        return .Err(.OutOfDescriptors)
+    }
+    let out_fd: Vec<i32> = [-1]
+    let orc = RoamNetFfi.open_ro_nofollow_nonblock(
+        std.bytes.of_str(path).view_of(),
+        mut out_fd.items.slice_mut(0u64, 1u64)
+    )
+    if orc < 0 {
+        if RoamNetFfi.errno_is_out_of_fds(orc) != 0 {
+            return .Err(.OutOfDescriptors)
+        }
+        let k = RoamNetFfi.errno_kind(orc)
+        if k == 1 || k == 2 {
+            return .Ok(.Err(.None))
+        }
+        return .Ok(.Err(.Unshown { why: .Unreadable, bytes: .None }))
+    }
+    let fd = out_fd[0]
+    hooks.opened += 1u64
+    let out_mode: Vec<u32> = [0u32]
+    let out_size: Vec<u64> = [0u64]
+    let out_mtime: Vec<i64> = [0i64]
+    let out_reg: Vec<i32> = [0]
+    let frc = RoamNetFfi.fstat_meta(
+        fd,
+        mut out_mode.items.slice_mut(0u64, 1u64),
+        mut out_size.items.slice_mut(0u64, 1u64),
+        mut out_mtime.items.slice_mut(0u64, 1u64),
+        mut out_reg.items.slice_mut(0u64, 1u64)
+    )
+    if frc < 0 {
+        let _ = RoamNetFfi.close_rc(fd)
+        hooks.closed += 1u64
+        if RoamNetFfi.errno_is_out_of_fds(frc) != 0 {
+            return .Err(.OutOfDescriptors)
+        }
+        return .Ok(.Err(.Unshown { why: .Unreadable, bytes: .None }))
+    }
+    .Ok(.Ok((fd, out_size[0], out_mtime[0], out_reg[0] != 0)))
+}
+
+priv fn close_checked_fd(fd: i32, mut hooks: PluginFileHooks) -> bool needs { RoamNetFfi } {
+    let crc = RoamNetFfi.close_rc(fd)
+    hooks.closed += 1u64
+    let inject_fail = match hooks.fail_close_on_open_num {
+        .Some(target) => hooks.opened == target
+        .None => false
+    }
+    crc == 0 && !inject_fail
+}
+
+/// Stats a plugin file via its own descriptor (nonblocking, nofollow).
+pub fn stat_plugin_file(
+    loc: PluginLocation,
+    file: PluginFileKind,
+    mut hooks: PluginFileHooks
+) -> Result<PluginFileStat, PluginFileError> needs { RoamNetFfi } {
+    let checked = checked_plugin_path(loc, file)?
+    let .Ok(real) = checked else {
+        let .Err(ns) = checked else { return .Ok(.None) }
+        return .Ok(not_shown_to_stat(ns))
+    }
+    let opened = open_checked_fd(real, mut hooks)?
+    let .Ok((fd, size, mtime_ms, is_reg)) = opened else {
+        let .Err(ns) = opened else { return .Ok(.None) }
+        return .Ok(not_shown_to_stat(ns))
+    }
+    let close_ok = close_checked_fd(fd, mut hooks)
+    if !close_ok {
+        return .Ok(.Unshown { why: .Unreadable, bytes: .None })
+    }
+    if !is_reg {
+        return .Ok(.Unshown { why: .NotAFile, bytes: .Some(size) })
+    }
+    .Ok(.File { size, mtime_ms, path: real.clone() })
+}
+
+/// Reads a plugin file whole (bounded) or its first `head` bytes (`Some(head)`).
+pub fn read_plugin_file(
+    loc: PluginLocation,
+    file: PluginFileKind,
+    head: Option<u64>,
+    mut hooks: PluginFileHooks
+) -> Result<PluginTextResult, PluginFileError> needs { RoamNetFfi } {
+    let checked = checked_plugin_path(loc, file)?
+    let .Ok(real) = checked else {
+        let .Err(ns) = checked else { return .Ok(.None) }
+        return .Ok(ns)
+    }
+    let opened = open_checked_fd(real, mut hooks)?
+    let .Ok((fd, size, _, is_reg)) = opened else {
+        let .Err(ns) = opened else { return .Ok(.None) }
+        return .Ok(ns)
+    }
+    if !is_reg {
+        let close_ok = close_checked_fd(fd, mut hooks)
+        if !close_ok {
+            return .Ok(.Unshown { why: .Unreadable, bytes: .None })
+        }
+        return .Ok(.Unshown { why: .NotAFile, bytes: .Some(size) })
+    }
+    // Optional test hook: grow the file between fstat() and the first read().
+    if hooks.append_after_fstat_path is .Some(gpath) {
+        if hooks.append_after_fstat_bytes > 0u64 {
+            let extra = Vec.filled(hooks.append_after_fstat_bytes, 97u8)
+            let _ = posix_append_file(gpath, extra.view_of())
+        }
+        hooks.append_after_fstat_path = .None
+    }
+    let bound = match head {
+        .Some(h) => h
+        .None => file_bound_of(file)
+    }
+    let read_res = match read_fd_up_to(fd, bound + 1u64, size, mut hooks) {
+        .Ok(r) => r
+        .Err(err) => {
+            let _ = close_checked_fd(fd, mut hooks)
+            return .Err(err)
+        }
+    }
+    let data = match read_res {
+        .Ok(bytes) => bytes
+        .Err(rc) => {
+            let _ = close_checked_fd(fd, mut hooks)
+            if RoamNetFfi.errno_is_out_of_fds(rc) != 0 {
+                return .Err(.OutOfDescriptors)
+            }
+            return .Ok(.Unshown { why: .Unreadable, bytes: .None })
+        }
+    }
+    let actual_size = size
+    if data.len() > bound && head.is_none() && data.len() > size {
+        let out_m: Vec<u32> = [0u32]
+        let out_s: Vec<u64> = [0u64]
+        let out_t: Vec<i64> = [0i64]
+        let out_r: Vec<i32> = [0]
+        if RoamNetFfi.fstat_meta(
+            fd,
+            mut out_m.items.slice_mut(0u64, 1u64),
+            mut out_s.items.slice_mut(0u64, 1u64),
+            mut out_t.items.slice_mut(0u64, 1u64),
+            mut out_r.items.slice_mut(0u64, 1u64)
+        ) == 0 {
+            actual_size = out_s[0]
+        }
+    }
+    let close_ok = close_checked_fd(fd, mut hooks)
+    if !close_ok {
+        return .Ok(.Unshown { why: .Unreadable, bytes: .None })
+    }
+    match head {
+        .Some(h) => {
+            let was_cut = data.len() > h
+            let slice_len = if was_cut { h } else { data.len() }
+            match decode_utf8_streaming(data[0u64..slice_len], was_cut) {
+                .Some(text) => .Ok(.Text { text })
+                .None => .Ok(.Unshown { why: .NotUtf8, bytes: .None })
+            }
+        }
+        .None => {
+            if data.len() > bound {
+                return .Ok(.Unshown { why: .TooLarge, bytes: .Some(actual_size) })
+            }
+            match decode_utf8_streaming(data.view_of(), false) {
+                .Some(text) => .Ok(.Text { text })
+                .None => .Ok(.Unshown { why: .NotUtf8, bytes: .None })
+            }
+        }
+    }
+}
+
+/// Lists sorted valid topic names inside `docs/` without opening individual topic files.
+pub fn plugin_topic_names(loc: PluginLocation) -> Result<Vec<str>, PluginFileError> needs { std.sys.Fs, RoamNetFfi } {
+    if loc.is_single_file { return .Ok([]) }
+    let docs_chk = contained_real_path(loc.dir, std.path.join(loc.dir, "docs"))?
+    let .Ok(docs_real) = docs_chk else { return .Ok([]) }
+    let entries = match try std.sys.Fs.list(docs_real) {
+        .Ok(es) => es
+        .Err(_) => return .Ok([])
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".md") && nm.len() > 3u64 {
+            let stem = nm[0u64..(nm.len() - 3u64)].clone()
+            if is_valid_topic_name(stem) {
+                names.push(stem)
+            }
+        }
+    }
+    names.sort()
+    .Ok(names)
+}
+
+/// Lists valid topics of `docs/`, sorted, each with its `stat_plugin_file` result.
+pub fn list_plugin_topics(
+    loc: PluginLocation,
+    mut hooks: PluginFileHooks
+) -> Result<Vec<PluginTopicEntry>, PluginFileError> needs { std.sys.Fs, RoamNetFfi } {
+    let names = plugin_topic_names(loc)?
+    let out: Vec<PluginTopicEntry> = []
+    for i in 0..names.len() {
+        let t = names[i]
+        let st = stat_plugin_file(loc, .Topic { topic: t.clone() }, mut hooks)?
+        out.push(PluginTopicEntry { topic: t.clone(), stat: st })
+    }
+    .Ok(out)
+}

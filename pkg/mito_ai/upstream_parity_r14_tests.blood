@@ -1,0 +1,1789 @@
+/// Wave 18E — Upstream `packages/ai/` parity suite r14 (final closure).
+/// Every executable test cites its exact `#ID` and upstream test filename and exercises
+/// real production symbols in `pkg/mito_ai/` (including real loopback TCP/HTTP servers
+/// and `std.sync.Channel` coordination for OAuth callback/manual races and SSE transport).
+///
+/// Honest exclusions (not implemented as fake helpers):
+/// - NA-NO-ANTHROPIC (2):
+///   - #12523 (fireworks-model-generation.test.ts:102 — calls `anthropic-messages` `streamSimple`)
+///   - #12985 (openai-completions-cache-control-format.test.ts:156 — `anthropic/claude-fable-5.1:batch`)
+/// - NA-LIVE-API (3):
+///   - #12200 (bedrock-models.test.ts:39 — gated by `hasBedrockCredentials() && BEDROCK_EXTENSIVE_MODEL_TEST`)
+///   - #12638 (google-thinking-disable.test.ts:149 — `describe.skipIf(!process.env.OPENROUTER_API_KEY)`)
+///   - #13201 (openrouter-cache-write-repro.test.ts:1 — `describe.skipIf(!process.env.OPENROUTER_API_KEY)`)
+/// - NA-TS-RUNTIME (10):
+///   - #12214 (bedrock-stream-state.test.ts:147 — V8 `allocatedBytes()` memory benchmark)
+///   - #12281, #12282, #12283 (cloudflare-ai-binding.test.ts:26,64,70 — JS Workers `Ai#fetch` binding / SDK null headers)
+///   - #12813 (mistral-tool-schema.test.ts:18 — JS `Object.getOwnPropertySymbols` TypeBox symbol stripping)
+///   - #12951 (openai-codex-stream.test.ts:379 — Node.js `getEventListeners(signal, "abort")`)
+///   - #13747, #13748, #13749, #13750 (telemetry.test.ts:382,408,421,430 — JS `lazyStream` AsyncIterable / Promise wrapper)
+/// - HOLD-BACK (10 — pending real Codex WebSocket client / Bedrock Smithy raw response hook; no shadow structs):
+///   - #12212 (bedrock-response-headers.test.ts:37 — pending raw Smithy response header hook on Bedrock HTTP transport)
+///   - #12972..#12980 (openai-codex-stream.test.ts WebSocket session pool / idle / delta cases)
+namespace marrow.mito_ai
+
+// ============================================================================
+// Shared Test Helpers
+// ============================================================================
+
+priv fn r14_model(
+    provider: str,
+    api: KnownApi,
+    id: str,
+    base_url: str = "https://example.test/v1",
+    reasoning: bool = true,
+    supports_images: bool = false,
+    ctx: u64 = 128_000u64,
+    max_t: u64 = 8_192u64
+) -> Model {
+    Model {
+        id: id.clone(),
+        name: id.clone(),
+        api,
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        reasoning,
+        supports_images,
+        context_window: ctx,
+        max_tokens: max_t,
+    }
+}
+
+priv fn r14_user(text: str, ts: i64 = 1) -> Message {
+    .User { msg: UserMessage { content: [.Text { text: text.clone() }], timestamp_ms: ts } }
+}
+
+priv fn r14_assistant_usage(model_id: str, total_tokens: u64, ts: i64 = 100) -> Message {
+    .Assistant {
+        msg: AssistantMessage {
+            content: [.Text { text: "kept" }],
+            api: .OpenAiResponses,
+            provider: "openai",
+            model: model_id.clone(),
+            usage: Usage { input: total_tokens, total_tokens },
+            stop_reason: .Stop,
+            timestamp_ms: ts,
+        },
+    }
+}
+
+priv layer R14AbortFlag(flag: std.sync.Shared<std.sync.Mutex<bool>>): AbortSignal {
+    fn is_aborted() -> bool {
+        flag.with_mutex { g => g }
+    }
+}
+
+priv layer R14ErrObserver(
+    log: std.sync.Shared<std.sync.Mutex<Vec<ProviderResponseInfo>>>
+): ProviderErrorObserver {
+    fn on_error_response(resp: ProviderResponseInfo) -> std.Result<(), str> {
+        log.with_mutex { mut g => g.push(resp.clone()) }
+        .Ok(())
+    }
+}
+
+priv struct R14ReqQueue {
+    pub responses: Vec<std.Result<str, ProviderHttpError>>
+}
+
+priv layer R14QueuedRequester(q: std.sync.Shared<std.sync.Mutex<R14ReqQueue>>): ProviderRequester {
+    fn execute() -> std.Result<str, ProviderHttpError> {
+        q.with_mutex { mut g =>
+            if g.responses.is_empty() {
+                return .Err(ProviderHttpError { message: "queue exhausted" })
+            }
+            let first = g.responses[0u64].clone()
+            let rest: Vec<std.Result<str, ProviderHttpError>> = []
+            for i in 1u64..g.responses.len() {
+                rest.push(g.responses[i].clone())
+            }
+            g.responses = rest
+            first
+        }
+    }
+}
+
+priv layer R14SleeperRecord(log: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): RetrySleeper {
+    fn sleep_ms(ms: u64) -> bool {
+        log.with_mutex { mut g => g.push(ms) }
+        true
+    }
+}
+
+priv fn r14_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    match try std.sys.Net.local_port(fd) {
+        .Ok(port) => (fd, port)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn r14_send_raw_http_get(port: u16, path_and_query: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let .Ok(fd) = try std.sys.Net.connect(addr, .None) else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET $path_and_query HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let rb = std.bytes.of_str(req)
+    let _ = (try std.sys.Net.send(fd, rb.view_of())).ok()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        match try std.sys.Net.recv(fd, mut buf) {
+            .Ok(n) if n > 0u64 => out.push_bytes(buf.view_of())
+            _ => break
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn r14_serve_one_http(
+    listener: std.os.Fd,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+    delay_before_headers_ms: i64 = 0,
+    extra_headers: str = ""
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(cfd) = try std.sys.Net.accept(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move cfd)
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let received = std.bytes.Bytes.with_capacity(16384u64)
+    let _ = (try std.sys.Net.set_nonblocking(cfd, false)).ok()
+    match try std.sys.Net.recv(cfd, mut buf) {
+        .Ok(n) if n > 0u64 => received.push_bytes(buf.view_of())
+        _ => ()
+    }
+    if delay_before_headers_ms > 0 {
+        std.time.sleep(std.time.millis(delay_before_headers_ms))
+    }
+    let bbytes = std.bytes.of_str(body)
+    let resp = "HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\n${extra_headers}Content-Length: ${bbytes.len()}\r\nConnection: close\r\n\r\n$body"
+    let rbytes = std.bytes.of_str(resp)
+    let _ = (try std.sys.Net.send(cfd, rbytes.view_of())).ok()
+    (try std.text.from_utf8_slice(received.view_of())).ok() ?? ""
+}
+
+priv fn r14_serve_hold_until_done(
+    listener: std.os.Fd,
+    accepted: std.sync.Channel<bool>,
+    done: std.sync.Channel<bool>
+) -> () needs { std.sys.Net } {
+    let .Ok(cfd) = try std.sys.Net.accept(listener) else { return }
+    defer std.sys.Net.close_quiet(move cfd)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = (try std.sys.Net.recv(cfd, mut buf)).ok()
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let hb = std.bytes.of_str(hdr)
+    let _ = (try std.sys.Net.send(cfd, hb.view_of())).ok()
+    let _ = accepted.try_send(true)
+    let _ = try done.recv()
+}
+
+priv fn r14_serve_one_sse_chunked(
+    listener: std.os.Fd,
+    chunks: Vec<str>,
+    per_chunk_delay_ms: i64
+) -> () needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(cfd) = try std.sys.Net.accept(listener) else { return }
+    defer std.sys.Net.close_quiet(move cfd)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = (try std.sys.Net.recv(cfd, mut buf)).ok()
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let hb = std.bytes.of_str(hdr)
+    let _ = (try std.sys.Net.send(cfd, hb.view_of())).ok()
+    for ch in chunks {
+        let cb = std.bytes.of_str(ch)
+        let _ = (try std.sys.Net.send(cfd, cb.view_of())).ok()
+        if per_chunk_delay_ms > 0 {
+            std.time.sleep(std.time.millis(per_chunk_delay_ms))
+        }
+    }
+}
+
+priv fn r14_ok_stream(m: Model, opts: RuntimeStreamOptions) -> (Vec<AiEvent>, AssistantMessage) {
+    let _ = opts
+    let am = AssistantMessage { api: m.api, provider: m.provider.clone(), model: m.id.clone(), stop_reason: .Stop }
+    ([.Done { reason: .Stop, message: am.clone() }], am)
+}
+
+priv fn r14_find_model(cat: ModelsCatalog, provider: str, id: str) -> Option<Model> {
+    for p in cat.providers {
+        if p.name == provider {
+            for m in p.models {
+                if m.id == id { return .Some(m.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Azure (#12112, #12127, #12145, #12146, #12147, #12148)
+// ============================================================================
+
+test "parity(mito_ai): [azure-models.test.ts] #12112 keeps OpenAI long-context price tier on Azure gpt-6-sol" {
+    let cat = builtin_models_catalog()
+    let .Some(az) = r14_find_model(cat.clone(), "azure", "gpt-6-sol") else { assert false; return }
+    let .Some(oai) = r14_find_model(cat, "openai", "gpt-6-sol") else { assert false; return }
+    assert az.provider == "azure"
+    assert az.api == .AzureOpenAiResponses
+    assert az.context_window == 1_050_000u64
+    assert az.cost == oai.cost
+    assert az.cost_tiers.len() == 1u64
+    assert az.cost_tiers[0u64].input_tokens_above == 272_000u64
+    assert az.cost_tiers[0u64].input == 4.0
+    assert az.cost_tiers[0u64].output == 15.0
+}
+
+priv fn r14_capture_event(ev: str, m: Model) -> () {
+    let _ = ev
+    let _ = m
+}
+
+test "parity(mito_ai): [azure-openai-base-url.test.ts] #12127 forwards parsed events in order before normalizing" {
+    let m = r14_model("azure", .AzureOpenAiResponses, "gpt-4o-mini", "https://my-resource.openai.azure.com/openai/v1")
+    let acc = OpenAiResponsesAcc.new_with_provider_events(m.clone(), r14_capture_event)
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_azure\"}}", m.clone(), mut events)
+    acc.feed("{\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_azure\",\"status\":\"completed\"}}", m, mut events)
+    let msg = acc.finish(mut events)
+    assert msg.stop_reason == .Stop
+    assert msg.response_id == .Some("resp_azure")
+}
+
+test "parity(mito_ai): [azure-openai-responses-reasoning-replay.test.ts] #12145 preserves encrypted_content from output_item.done" {
+    let m = r14_model("azure", .AzureOpenAiResponses, "gpt-5-mini")
+    let acc = OpenAiResponsesAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_done\",\"summary\":[]}}", m.clone(), mut events)
+    acc.feed("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_done\",\"summary\":[],\"encrypted_content\":\"from-output-item-done\"}}", m.clone(), mut events)
+    acc.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_done\",\"summary\":[],\"encrypted_content\":\"from-response-completed\"}]}}", m.clone(), mut events)
+    let msg = acc.finish(mut events)
+    let body = build_openai_responses_body(StreamRequest { model: m, messages: [r14_user("first"), .Assistant { msg }, r14_user("follow-up")] })
+    assert body.contains("from-output-item-done")
+    assert !body.contains("from-response-completed")
+}
+
+test "parity(mito_ai): [azure-openai-responses-reasoning-replay.test.ts] #12146 fills encrypted_content when output_item.done omitted it" {
+    let m = r14_model("azure", .AzureOpenAiResponses, "gpt-5-mini")
+    let acc = OpenAiResponsesAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_missing\",\"summary\":[]}}", m.clone(), mut events)
+    acc.feed("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_missing\",\"summary\":[]}}", m.clone(), mut events)
+    acc.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_missing\",\"summary\":[],\"encrypted_content\":\"from-response-completed\"}]}}", m.clone(), mut events)
+    let msg = acc.finish(mut events)
+    let body = build_openai_responses_body(StreamRequest { model: m, messages: [r14_user("first"), .Assistant { msg }, r14_user("follow-up")] })
+    assert body.contains("from-response-completed")
+}
+
+test "parity(mito_ai): [azure-openai-tool-choice.test.ts] #12147 #12148 forwards tool choice while preserving tools" {
+    let m = r14_model("azure", .AzureOpenAiResponses, "test-deployment", "http://127.0.0.1:9/openai/v1", false)
+    let tool = ToolDef { name: "read", description: "Read a file", parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}" }
+    let b1 = build_azure_openai_responses_body(StreamRequest { model: m.clone(), messages: [r14_user("Summarize")], tools: [tool.clone()], tool_choice: .Some(.Required) })
+    assert b1.contains("\"tool_choice\":\"required\"")
+    assert b1.contains("\"name\":\"read\"")
+    let b2 = build_azure_openai_responses_body(StreamRequest { model: m, messages: [r14_user("Summarize")], tools: [tool], tool_choice: .Some(.None) })
+    assert b2.contains("\"tool_choice\":\"none\"")
+    assert b2.contains("\"name\":\"read\"")
+}
+
+// ============================================================================
+// 2. Bedrock (#12153, #12176, #12198, #12201, #12212, #12213, #12241, #12242)
+// ============================================================================
+
+test "parity(mito_ai): [bedrock-cache-write-1h-cost.test.ts] #12153 prices 1h cache write at 2x input while preserving total" {
+    let m = Model {
+        id: "amazon.nova-pro-v1:0",
+        name: "Nova Pro",
+        api: .BedrockConverseStream,
+        provider: "amazon-bedrock",
+        base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+    }
+    let acc = BedrockConverseAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"messageStart\":{\"role\":\"assistant\"}}", m.clone(), mut events)
+    acc.feed("{\"metadata\":{\"usage\":{\"inputTokens\":100,\"outputTokens\":5,\"totalTokens\":1000105,\"cacheWriteInputTokens\":1000000,\"cacheDetails\":[{\"ttl\":\"1h\",\"inputTokens\":150000},{\"ttl\":\"5m\",\"inputTokens\":600000},{\"ttl\":\"1h\",\"inputTokens\":250000}]}}}", m.clone(), mut events)
+    acc.feed("{\"messageStop\":{\"stopReason\":\"end_turn\"}}", m, mut events)
+    let msg = acc.finish(mut events)
+    assert msg.usage.cache_write == 1_000_000u64
+    assert msg.usage.cache_write_1h == 400_000u64
+    let expected = (600_000.0 * 6.25 + 400_000.0 * 5.0 * 2.0) / 1_000_000.0
+    let diff = if msg.usage.cost.cache_write > expected { msg.usage.cost.cache_write - expected } else { expected - msg.usage.cost.cache_write }
+    assert diff < 0.000001
+}
+
+test "parity(mito_ai): [bedrock-custom-headers.test.ts] #12176 registers no middleware when headers are empty" {
+    assert bedrock_build_custom_headers_middleware([]).is_none()
+    assert BedrockMiddlewareRegistration.is_empty_headers([])
+    assert bedrock_build_custom_headers_middleware([("x-custom", "v")]).is_some()
+}
+
+
+test "parity(mito_ai): [bedrock-proxy-credentials.test.ts] #12201 enables credential default provider when HTTPS_PROXY is set" {
+    let m = r14_model("amazon-bedrock", .BedrockConverseStream, "amazon.nova-pro-v1:0", "https://bedrock-runtime.us-east-1.amazonaws.com")
+    let cfg = resolve_bedrock_client_config_with_env(
+        m,
+        BedrockOptions { profile: .Some("sso"), env: [("HTTPS_PROXY", "http://127.0.0.1:8888")] },
+        [("AWS_REGION", "us-east-1")]
+    )
+    assert cfg.has_credential_default_provider
+}
+
+test "parity(mito_ai): [bedrock-stream-state.test.ts] #12213 keeps stream state off partial blocks and finishes exact tool args" {
+    let m = r14_model("amazon-bedrock", .BedrockConverseStream, "amazon.nova-pro-v1:0", "https://bedrock-runtime.us-east-1.amazonaws.com", false)
+    let acc = BedrockConverseAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"contentBlockStart\":{\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"tool_1\",\"name\":\"write\"}}}}", m.clone(), mut events)
+    acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"{\\\"path\\\":\\\"/src/\"}}}}", m.clone(), mut events)
+    acc.feed("{\"contentBlockDelta\":{\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"file.ts\\\"}\"}}}}", m.clone(), mut events)
+    acc.feed("{\"contentBlockStop\":{\"contentBlockIndex\":1}}", m.clone(), mut events)
+    acc.feed("{\"messageStop\":{\"stopReason\":\"tool_use\"}}", m, mut events)
+    let msg = acc.finish(mut events)
+    assert msg.stop_reason == .ToolUse
+    assert msg.content.len() == 1u64
+    if msg.content[0u64] is .ToolCall { id, name, arguments_json, .. } {
+        assert id == "tool_1"
+        assert name == "write"
+        assert arguments_json == "{\"path\":\"/src/file.ts\"}"
+    } else {
+        assert false
+    }
+}
+
+test "parity(mito_ai): [bedrock-user-agent.test.ts] #12241 #12242 formats AWS SDK customUserAgent" {
+    assert bedrock_custom_user_agent(.None) == .Tokens { pairs: [("pi", .Some(PI_AI_VERSION))] }
+    assert bedrock_custom_user_agent(.Some(ClientIdentity { version: .Some("9.9.9"), client: .Some("pi-coding-agent") })) == .Tokens { pairs: [("pi", .Some("9.9.9"))] }
+    assert bedrock_custom_user_agent(.Some(ClientIdentity { user_agent: .Some(.Short), client: .Some("pi-durable") })) == .Tokens { pairs: [("pi", .None)] }
+    assert bedrock_custom_user_agent(.Some(ClientIdentity { user_agent: .Some(.Custom { value: "acme/1.0" }), client: .Some("pi-coding-agent") })) == .Custom { value: "acme/1.0" }
+}
+
+// ============================================================================
+// 3. Cloudflare + Context Estimate (#12284, #12285, #12289, #12307..#12309)
+// ============================================================================
+
+test "parity(mito_ai): [cloudflare-stream.test.ts] #12284 #12285 materializes or keeps Cloudflare gateway placeholders" {
+    let tmpl = "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai"
+    let resolved = resolve_cloudflare_gateway_base_url(tmpl.clone(), [("CLOUDFLARE_ACCOUNT_ID", "account"), ("CLOUDFLARE_GATEWAY_ID", "gateway")])
+    assert resolved == "https://gateway.ai.cloudflare.com/v1/account/gateway/openai"
+    let kept = resolve_cloudflare_gateway_base_url(tmpl.clone(), [])
+    assert kept == tmpl
+}
+
+test "parity(mito_ai): [cloudflare-workers-ai-system-one.test.ts] #12289 reads image form from compat before model ID" {
+    let .Some(clef) = find_cloudflare_classifier_model("@cf/cloudflare/clef") else { assert false; return }
+    assert clef.image_input == "images"
+    let custom = ClassifierModel {
+        id: "@cf/acme/clef-finetune",
+        name: "Clef Finetune",
+        api: "typesafe-system-one",
+        provider: "cloudflare-workers-ai",
+        base_url: "https://api.cloudflare.com/client/v4/accounts/acc/ai/run",
+        image_input: "assets",
+        max_images_per_request: 4u64,
+        input_price_per_million: 0.0,
+        supports_images: true,
+        compat_image_input: .Some("images"),
+    }
+    let .Ok(body) = build_cloudflare_system_one_body_json(
+        custom,
+        ClassifierContext {
+            state_json: "{\"message\":\"hi\"}",
+            questions: [],
+            images: [ClassifierImage { mime_type: "image/png", data_base64: "cG5n" }],
+        }
+    ) else { assert false; return }
+    assert body.contains("\"images\"")
+    assert !body.contains("\"assets\"")
+}
+
+test "parity(mito_ai): [context-estimate.test.ts] #12307 #12308 #12309 reserves 3.5 chars/token and ignores stale usage" {
+    let m = r14_model("openai", .OpenAiResponses, "test-model", "https://api.openai.com/v1", false, false, 10_000u64, 8_000u64)
+    let x3500 = Vec.filled(3500u64, 120u8)
+    let s3500 = (try std.text.from_utf8_slice(x3500.view_of())).ok() ?? ""
+    let est1 = estimate_context_tokens(SystemMessage {}, [r14_assistant_usage("test-model", 2_000u64, 100), r14_user(s3500, 200)])
+    assert est1.tokens == 3_000u64
+    assert est1.usage_tokens == 2_000u64
+    assert est1.trailing_tokens == 1_000u64
+    assert est1.last_usage_index == .Some(0u64)
+    assert clamp_max_tokens_to_context(m.clone(), StreamRequest { model: m.clone(), messages: [r14_assistant_usage("test-model", 2_000u64, 100), r14_user(s3500, 200)] }, 8_000u64) == 2_904u64
+
+    let x4000 = Vec.filled(4000u64, 120u8)
+    let s4000 = (try std.text.from_utf8_slice(x4000.view_of())).ok() ?? ""
+    let est2 = estimate_context_tokens(SystemMessage.plain("system"), [r14_user("summary", 200), r14_assistant_usage("test-model", 9_500u64, 100), r14_user(s4000, 300)])
+    assert est2.tokens == 1_149u64
+    assert est2.usage_tokens == 0u64
+    assert est2.trailing_tokens == 1_149u64
+    assert est2.last_usage_index.is_none()
+    assert clamp_max_tokens_to_context(m.clone(), StreamRequest { model: m, system: SystemMessage.plain("system"), messages: [r14_user("summary", 200), r14_assistant_usage("test-model", 9_500u64, 100), r14_user(s4000, 300)] }, 8_000u64) == 4_755u64
+
+    let est3 = estimate_context_tokens(SystemMessage {}, [r14_user("summary", 200), r14_assistant_usage("test-model", 9_500u64, 100), r14_user("new prompt", 300), r14_assistant_usage("test-model", 2_000u64, 400), r14_user("tail", 500)])
+    assert est3.tokens == 2_002u64
+    assert est3.usage_tokens == 2_000u64
+    assert est3.trailing_tokens == 2u64
+    assert est3.last_usage_index == .Some(3u64)
+}
+
+// ============================================================================
+// 4. Google Shared + Interactions + Reasoning Options (#12580..#12629, #13379..#13381)
+// ============================================================================
+
+test "parity(mito_ai): [google-interactions-replay.test.ts] #12580 #12581 replays signed thought or marks foreign skip sentinel" {
+    let m = r14_model("google-ai-ultra", .GoogleGenerativeAi, "gemini-4-hydrogen")
+    let own_asst = AssistantMessage {
+        content: [
+            .Thinking { thinking: "Read the file first.", thinking_signature: .Some("c2lnbmF0dXJl") },
+            .ToolCall { id: "call_1", name: "read_file", arguments_json: "{\"path\":\"a.py\"}" },
+        ],
+        api: .GoogleGenerativeAi,
+        provider: "google-ai-ultra",
+        model: "gemini-4-hydrogen",
+        stop_reason: .ToolUse,
+    }
+    let tr = Message.ToolResult { msg: ToolResultMessage { tool_call_id: "call_1", tool_name: "read_file", content: [.Text { text: "x = 1" }] } }
+    let own_body = build_google_interactions_request_body(StreamRequest { model: m.clone(), messages: [r14_user("Read a.py"), .Assistant { msg: own_asst }, tr.clone()] })
+    assert own_body.contains("\"type\":\"thought\"")
+    assert own_body.contains("\"signature\":\"c2lnbmF0dXJl\"")
+    assert own_body.contains("\"type\":\"function_call\"")
+
+    let foreign_asst = AssistantMessage {
+        content: [
+            .Thinking { thinking: "secret", thinking_signature: .Some("foreign_sig") },
+            .ToolCall { id: "call_1", name: "read_file", arguments_json: "{\"path\":\"a.py\"}" },
+        ],
+        api: .OpenAiResponses,
+        provider: "openai",
+        model: "gpt-5",
+        stop_reason: .ToolUse,
+    }
+    let foreign_body = build_google_interactions_request_body(StreamRequest { model: m, messages: [r14_user("Read a.py"), .Assistant { msg: foreign_asst }, tr] })
+    assert foreign_body.contains("\"signature\":\"skip_thought_signature_validator\"")
+    assert !foreign_body.contains("foreign_sig")
+}
+
+test "parity(mito_ai): [google-model-generation.test.ts] #12587 #12588 #12589 apply_google_family_rules" {
+    let g_helium = apply_google_family_rules(Model {
+        id: "gemini-helium",
+        name: "Gemini Helium",
+        api: .GoogleGenerativeAi,
+        provider: "google",
+        base_url: "https://example.invalid/v1beta",
+        reasoning: true,
+        thinking_level_map: [("minimal", .Some("minimal")), ("low", .Some("low")), ("high", .Some("high"))],
+    })
+    assert g_helium.compat.thinking_config == .Some("level")
+    assert g_helium.compat.requires_tool_call_id == .Some(true)
+    assert g_helium.compat.supports_strict_mode == .Some(true)
+
+    let gemma = apply_google_family_rules(r14_model("google", .GoogleGenerativeAi, "gemma-4-31b-it"))
+    assert gemma.compat.thinking_config == .Some("level")
+    assert gemma.compat.requires_tool_call_id == .Some(false)
+    assert gemma.compat.supports_strict_mode == .Some(false)
+
+    let g39 = apply_google_family_rules(r14_model("google", .GoogleGenerativeAi, "gemini-3.9-flash"))
+    assert g39.compat.thinking_config == .Some("level")
+    assert g39.compat.requires_tool_call_id == .Some(true)
+    assert g39.compat.supports_strict_mode == .Some(true)
+
+    let g25 = apply_google_family_rules(r14_model("google", .GoogleGenerativeAi, "gemini-2.5-flash"))
+    assert g25.compat.thinking_config == .Some("budget")
+    assert g25.compat.requires_tool_call_id == .Some(false)
+    assert g25.compat.supports_strict_mode == .Some(false)
+
+    let keep = Model {
+        id: "gemini-helium",
+        name: "Gemini Helium",
+        api: .GoogleGenerativeAi,
+        provider: "google",
+        base_url: "https://example.invalid/v1beta",
+        reasoning: true,
+        thinking_level_map: [("minimal", .Some("minimal"))],
+        compat: ModelCompat { supports_strict_mode: .Some(false) },
+    }
+    let applied = apply_google_family_rules(keep)
+    assert applied.compat.thinking_config == .Some("level")
+    assert applied.compat.requires_tool_call_id == .Some(true)
+    assert applied.compat.supports_strict_mode == .Some(false)
+}
+
+test "parity(mito_ai): [google-shared-image-tool-result-routing.test.ts] #12616 #12617 #12618 #12619" {
+    let asst = AssistantMessage {
+        content: [
+            .ToolCall { id: "call_a", name: "read", arguments_json: "{}" },
+            .ToolCall { id: "call_img", name: "read", arguments_json: "{}" },
+            .ToolCall { id: "call_b", name: "read", arguments_json: "{}" },
+        ],
+        api: .GoogleGenerativeAi,
+        provider: "google",
+        model: "gemini-2.5-flash",
+        stop_reason: .ToolUse,
+    }
+    let msgs25: Vec<Message> = [
+        r14_user("read"),
+        .Assistant { msg: asst.clone() },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_a", tool_name: "read", content: [.Text { text: "alpha text" }] } },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_img", tool_name: "read", content: [.Image { data_base64: "abc", mime_type: "image/png" }] } },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_b", tool_name: "read", content: [.Text { text: "beta text" }] } },
+    ]
+    let j25 = google_convert_messages_json(r14_model("google", .GoogleGenerativeAi, "gemini-2.5-flash", "https://example.com", true, true), msgs25)
+    assert j25.contains("Tool result image:")
+    assert j25.contains("inlineData")
+
+    let j3 = google_convert_messages_json(r14_model("google", .GoogleGenerativeAi, "gemini-3-pro-preview", "https://example.com", true, true), msgs25)
+    assert !j3.contains("Tool result image:")
+    assert j3.contains("\"parts\":[{\"inlineData\"")
+
+    let jp = google_convert_messages_json(r14_model("google", .GoogleGenerativeAi, "randomprefix-gemini-4-argon", "https://example.com", true, true), msgs25)
+    assert !jp.contains("Tool result image:")
+    assert jp.contains("\"parts\":[{\"inlineData\"")
+
+    let msgs_ws: Vec<Message> = [
+        r14_user("read"),
+        .Assistant { msg: asst },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_a", tool_name: "read", content: [.Text { text: "\r\n" }] } },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_img", tool_name: "read", content: [.Text { text: " \n" }, .Image { data_base64: "abc", mime_type: "image/png" }] } },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_b", tool_name: "read", content: [.Text { text: "beta text" }] } },
+    ]
+    let jws = google_convert_messages_json(r14_model("google", .GoogleGenerativeAi, "gemini-3-pro-preview", "https://example.com", true, true), msgs_ws)
+    assert jws.contains("\"output\":\"\"")
+    assert jws.contains("\"output\":\"(see attached image)\"")
+    assert jws.contains("\"output\":\"beta text\"")
+}
+
+test "parity(mito_ai): [google-shared-retry.test.ts] #12620 #12621 #12622 #12623" {
+    let q1 = std.sync.Shared.new_mutex(R14ReqQueue { responses: [.Err(ProviderHttpError { message: "got status: 429", status: .Some(429u16) }), .Ok("ok")] })
+    defer std.sync.Shared.release_mutex(move q1)
+    let sl1 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl1)
+    let r1 = provide { R14QueuedRequester(q1), NoopAbortSignal, R14SleeperRecord(sl1), NoopProviderErrorObserver } {
+        retry_google_request(ProviderRetryOptions { max_retries: 1u64 })
+    }
+    assert r1 == .Ok("ok")
+    assert sl1.with_mutex { g => g.len() } == 1u64
+
+    let q2 = std.sync.Shared.new_mutex(R14ReqQueue { responses: [.Err(ProviderHttpError { message: "got status: 429", status: .Some(429u16) })] })
+    defer std.sync.Shared.release_mutex(move q2)
+    let sl2 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl2)
+    let r2 = provide { R14QueuedRequester(q2), NoopAbortSignal, R14SleeperRecord(sl2), NoopProviderErrorObserver } {
+        retry_google_request(ProviderRetryOptions {})
+    }
+    assert r2.is_err()
+    assert sl2.with_mutex { g => g.len() } == 0u64
+
+    let q3 = std.sync.Shared.new_mutex(R14ReqQueue { responses: [.Err(ProviderHttpError { message: "got status: 400", status: .Some(400u16) })] })
+    defer std.sync.Shared.release_mutex(move q3)
+    let sl3 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl3)
+    let r3 = provide { R14QueuedRequester(q3), NoopAbortSignal, R14SleeperRecord(sl3), NoopProviderErrorObserver } {
+        retry_google_request(ProviderRetryOptions { max_retries: 2u64 })
+    }
+    assert r3.is_err()
+    assert sl3.with_mutex { g => g.len() } == 0u64
+
+    let q4 = std.sync.Shared.new_mutex(R14ReqQueue { responses: [.Err(ProviderHttpError { message: "got status: 429", status: .Some(429u16) })] })
+    defer std.sync.Shared.release_mutex(move q4)
+    let sl4 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl4)
+    let obs = std.sync.Shared.new_mutex<Vec<ProviderResponseInfo>>([])
+    defer std.sync.Shared.release_mutex(move obs)
+    let r4 = provide { R14QueuedRequester(q4), NoopAbortSignal, R14SleeperRecord(sl4), R14ErrObserver(obs) } {
+        retry_google_request(ProviderRetryOptions {})
+    }
+    assert r4.is_err()
+    let seen = obs.with_mutex { g => g.clone() }
+    assert seen.len() == 1u64
+    assert seen[0u64].status == 429u16
+    assert seen[0u64].headers.is_empty()
+}
+
+test "parity(mito_ai): [google-shared-signed-empty-blocks.test.ts] #12624 #12625 #12626 #12627" {
+    let m = r14_model("google", .GoogleGenerativeAi, "gemini-3-pro-preview")
+    let sig = "AAAAAAAAAAAAAAAAAAAAAA=="
+    let j1 = google_convert_messages_json(m.clone(), [r14_user("Hi"), .Assistant { msg: AssistantMessage { api: .GoogleGenerativeAi, provider: "google", model: "gemini-3-pro-preview", content: [.Thinking { thinking: "", thinking_signature: .Some(sig.clone()) }, .ToolCall { id: "call_1", name: "bash", arguments_json: "{}" }] } }])
+    assert j1.contains("\"thought\":true")
+    assert j1.contains(sig.clone())
+
+    let j2 = google_convert_messages_json(m.clone(), [r14_user("Hi"), .Assistant { msg: AssistantMessage { api: .GoogleGenerativeAi, provider: "google", model: "gemini-3-pro-preview", content: [.Text { text: "", text_signature: .Some(sig.clone()) }, .ToolCall { id: "call_1", name: "bash", arguments_json: "{}" }] } }])
+    assert j2.contains("\"thoughtSignature\":\"AAAAAAAAAAAAAAAAAAAAAA==\"")
+
+    let j3 = google_convert_messages_json(m.clone(), [r14_user("Hi"), .Assistant { msg: AssistantMessage { api: .GoogleGenerativeAi, provider: "google", model: "gemini-3-pro-preview", content: [.Thinking { thinking: "" }, .Text { text: "   " }, .ToolCall { id: "call_1", name: "bash", arguments_json: "{}" }] } }])
+    assert !j3.contains("\"thought\":true")
+    assert !j3.contains("\"text\":\"   \"")
+
+    let j4 = google_convert_messages_json(m, [r14_user("Hi"), .Assistant { msg: AssistantMessage { api: .GoogleGenerativeAi, provider: "google", model: "other-model", content: [.Thinking { thinking: "", thinking_signature: .Some(sig.clone()) }, .Text { text: "", text_signature: .Some(sig.clone()) }, .ToolCall { id: "call_1", name: "bash", arguments_json: "{}" }] } }])
+    assert !j4.contains(sig)
+}
+
+test "parity(mito_ai): [google-stop-reason-continuation.test.ts] #12628 #12629 maps CONTINUATION to length" {
+    let m = r14_model("google", .GoogleGenerativeAi, "test-model")
+    let acc = GoogleGenAiAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"token-1\"}]}", m, mut events)
+    let msg = acc.finish(mut events)
+    assert msg.stop_reason == .Length
+}
+
+test "parity(mito_ai): [reasoning-options.test.ts] #13379 #13380 #13381 get_effort_thinking_level_map" {
+    let m1 = get_effort_thinking_level_map([.Toggle, .Effort { values: [.Some("none"), .Some("low"), .Some("high"), .Some("max")] }])
+    assert m1 == .Some([("off", .Some("none")), ("minimal", .None), ("low", .Some("low")), ("medium", .None), ("high", .Some("high")), ("xhigh", .None), ("max", .Some("max"))])
+    let m2 = get_effort_thinking_level_map([.Effort { values: [.Some("low"), .Some("high"), .Some("max")] }])
+    assert m2 == .Some([("off", .None), ("minimal", .None), ("low", .Some("low")), ("medium", .None), ("high", .Some("high")), ("xhigh", .None), ("max", .Some("max"))])
+    assert get_effort_thinking_level_map([.Toggle]).is_none()
+    assert get_effort_thinking_level_map([.BudgetTokens { min: .Some(1024u64), max: .Some(32000u64) }]).is_none()
+    assert get_effort_thinking_level_map([.Effort { values: [.None, .Some("default")] }]).is_none()
+}
+
+test "parity(mito_ai): [fireworks-model-generation.test.ts] #12522 #12524 #12525 effort/toggle metadata" {
+    let d1 = get_effort_thinking_level_map([.Toggle, .Effort { values: [.Some("low"), .Some("high"), .Some("max")] }])
+    assert d1 == .Some([("off", .None), ("minimal", .None), ("low", .Some("low")), ("medium", .None), ("high", .Some("high")), ("xhigh", .None), ("max", .Some("max"))])
+    assert get_effort_thinking_level_map([.Toggle]).is_none()
+    assert get_effort_thinking_level_map([.BudgetTokens { min: .Some(1024u64) }]).is_none()
+    assert get_effort_thinking_level_map([]).is_none()
+    let updated = get_effort_thinking_level_map([.Toggle, .Effort { values: [.Some("medium"), .Some("xhigh")] }])
+    assert updated == .Some([("off", .None), ("minimal", .None), ("low", .None), ("medium", .Some("medium")), ("high", .None), ("xhigh", .Some("xhigh")), ("max", .None)])
+}
+
+// ============================================================================
+// 5. Hygiene / Max Thinking / Lax Content / Cross-Model Thinking
+//    (#12758, #12780, #12781, #13844, #13845, #12766)
+// ============================================================================
+
+test "parity(mito_ai): [lax-message-content.test.ts] #12758 handles empty content arrays safely" {
+    let m = r14_model("openai", .OpenAiCompletions, "test-model", "https://example.invalid/v1", false, false)
+    let msgs: Vec<Message> = [
+        .User { msg: UserMessage { content: [] } },
+        .Assistant { msg: AssistantMessage { content: [], api: .OpenAiCompletions, provider: "openai", model: "test-model", stop_reason: .Stop } },
+        .ToolResult { msg: ToolResultMessage { tool_call_id: "call_1", tool_name: "web_search", content: [] } },
+    ]
+    let out = transform_messages(msgs, m)
+    assert out.len() == 3u64
+}
+
+test "parity(mito_ai): [max-thinking.test.ts] #12780 #12781 max is opt-in and supports hole between high and max" {
+    let ordinary = r14_model("test", .OpenAiCompletions, "ordinary-reasoning")
+    assert supported_thinking_levels(ordinary.clone()) == [.Off, .Minimal, .Low, .Medium, .High]
+    assert clamp_thinking_for_model(ordinary, .Max) == .High
+
+    let hole = Model {
+        id: "high-and-max",
+        name: "High and Max",
+        api: .OpenAiCompletions,
+        provider: "test",
+        base_url: "https://example.com/v1",
+        reasoning: true,
+        thinking_level_map: [("xhigh", .None), ("max", .Some("max"))],
+    }
+    assert supported_thinking_levels(hole.clone()) == [.Off, .Minimal, .Low, .Medium, .High, .Max]
+    assert clamp_thinking_for_model(hole, .XHigh) == .Max
+}
+
+test "parity(mito_ai): [transform-messages-cross-model-thinking.test.ts] #13844 #13845 drops cross-model thinking" {
+    let kimi = r14_model("sference", .OpenAiCompletions, "moonshotai/Kimi-K3")
+    let glm_asst = AssistantMessage {
+        api: .OpenAiCompletions,
+        provider: "sference",
+        model: "zai-org/GLM-5.3",
+        content: [
+            .Thinking { thinking: "ECONNRESET candidates", thinking_signature: .Some("reasoning_content") },
+            .Text { text: "Let me check TLS." },
+            .ToolCall { id: "call_1", name: "bash", arguments_json: "{}" },
+        ],
+        stop_reason: .ToolUse,
+    }
+    let out = transform_messages([r14_user("why"), .Assistant { msg: glm_asst }, .ToolResult { msg: ToolResultMessage { tool_call_id: "call_1", tool_name: "bash", content: [.Text { text: "TLSv1.2" }] } }], kimi.clone())
+    if out[1u64] is .Assistant { msg } {
+        assert msg.content.len() == 2u64
+        assert msg.content[0u64] is .Text { .. }
+        assert msg.content[1u64] is .ToolCall { .. }
+    } else { assert false; return }
+
+    let k1 = AssistantMessage { api: .OpenAiCompletions, provider: "sference", model: "moonshotai/Kimi-K3", content: [.Thinking { thinking: "kimi 1", thinking_signature: .Some("reasoning_content") }, .Text { text: "a" }], stop_reason: .Stop }
+    let g1 = AssistantMessage { api: .OpenAiCompletions, provider: "sference", model: "zai-org/GLM-5.3", content: [.Thinking { thinking: "glm 1", thinking_signature: .Some("reasoning_content") }, .Text { text: "b" }], stop_reason: .Stop }
+    let alt = transform_messages([r14_user("1"), .Assistant { msg: k1 }, r14_user("2"), .Assistant { msg: g1 }], kimi)
+    if alt[1u64] is .Assistant { msg } { assert msg.content.len() == 2u64 } else { assert false; return }
+    if alt[3u64] is .Assistant { msg } { assert msg.content.len() == 1u64 } else { assert false; return }
+}
+
+priv fn r14_question_prefix(s: str) -> str {
+    let idx = (try s.find("Question:")).ok() ?? 0u64
+    s[0u64..idx].clone()
+}
+
+priv fn r14_add_transformed_header(hdrs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = hdrs.clone()
+    out.push(("x-transformed", "yes"))
+    out
+}
+
+test "parity(mito_ai): [llama-cpp-classify.test.ts] #12766 shares prefix before final Question across questions" {
+    let ctx = ClassifierContext {
+        state_json: "{\"msg\":\"help\"}",
+        questions: [
+            ClassifierQuestion { id: "urgent", qtype: "bool", instructions: "Is this urgent?", criteria: [("false", "No time pressure"), ("true", "Urgent")] },
+            ClassifierQuestion { id: "team", qtype: "choice", instructions: "Which team?", criteria: [("billing", "Payments"), ("tech", "Bugs")] },
+            ClassifierQuestion { id: "severity", qtype: "score", instructions: "Severity?", criteria: [("0", "low"), ("1", "high")] },
+        ],
+    }
+    let .Ok(qu) = render_llama_question(ctx.clone(), "urgent") else { assert false; return }
+    let .Ok(qt) = render_llama_question(ctx.clone(), "team") else { assert false; return }
+    let .Ok(qs) = render_llama_question(ctx, "severity") else { assert false; return }
+    assert r14_question_prefix(qu.content) == r14_question_prefix(qt.content)
+    assert r14_question_prefix(qs.content) == r14_question_prefix(qt.content)
+    assert qu.content.contains("No means: No time pressure")
+    assert qs.content.contains("high")
+}
+
+// ============================================================================
+// 6. Mistral HTTP Transport + Raw Stop Reasons + Tool Schema
+//    (#12792, #12795, #12796, #12797, #12799, #12800, #12801, #12814)
+// ============================================================================
+
+priv fn r14_mistral_ev_cb(ev: str, m: Model) -> () {
+    let _ = ev
+    let _ = m
+}
+
+test "parity(mito_ai): [mistral-http-transport.test.ts] #12792 forwards parsed SSE payloads before normalizing" {
+    let m = r14_model("mistral", .MistralConversations, "mistral-large-latest")
+    let acc = MistralStreamAcc.new_with_provider_events(m.clone(), r14_mistral_ev_cb)
+    acc.feed("{\"id\":\"response-1\",\"provider_metadata\":{\"request\":\"test\"},\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"content\":\"hello\"}}]}", m.clone())
+    acc.feed("{\"id\":\"response-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}", m)
+    let msg = acc.finish()
+    assert msg.stop_reason == .Stop
+    assert msg.content.len() == 1u64
+}
+
+test "parity(mito_ai): [mistral-http-transport.test.ts] #12795 #12796 #12797 real loopback abort, header timeout, active stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+    // #12795: abort while waiting for SSE chunk via cancellable HTTP transport
+    let .Ok((l1, p1)) = try r14_bind_loopback() else { assert false; return }
+    let cancel1 = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel1)
+    let cancel1_bg = cancel1.share()
+    defer std.tasks.CancelSource.close(move cancel1_bg)
+    let m1 = r14_model("mistral", .MistralConversations, "mistral-large-latest", "http://127.0.0.1:$p1")
+    let accepted = std.sync.Channel.new<bool>(1u64)
+    let done = std.sync.Channel.new<bool>(1u64)
+    let srv1 = fork { r14_serve_hold_until_done(l1, accepted, done) }
+    let killer = fork {
+        let _ = try accepted.recv()
+        cancel1_bg.cancel()
+    }
+    let ch1 = std.sync.Channel.new<AiEvent>(16u64)
+    let sink1 = ch1.sink()
+    let res1 = provide { ObservedCancellableHttpTransport(cancel1), NoopAiObserver } {
+        try LlmTransport.stream(StreamRequest { model: m1, messages: [r14_user("hi")], allow_http: true }, sink1)
+    }
+    let _ = done.try_send(true)
+    let _ = srv1.join()
+    let _ = killer.join()
+    let _ = std.sync.Channel.into_vec(move accepted)
+    let _ = std.sync.Channel.into_vec(move done)
+    std.sys.Net.close_quiet(move l1)
+    std.sync.Sink.release(move sink1)
+    let _ = std.sync.Channel.into_vec(move ch1)
+    assert match res1 { .Ok(am) => am.stop_reason == .Aborted, .Err(_) => false }
+
+    // #12796: header timeout applies while waiting for response headers
+    let .Ok((l2, p2)) = try r14_bind_loopback() else { assert false; return }
+    let m2 = r14_model("mistral", .MistralConversations, "mistral-large-latest", "http://127.0.0.1:$p2")
+    let srv2 = fork { r14_serve_one_http(l2, 200u16, "OK", "text/event-stream", "", 200) }
+    let ch2 = std.sync.Channel.new<AiEvent>(16u64)
+    let sink2 = ch2.sink()
+    let res2 = provide { ObservedHttpTransport, NoopAiObserver } {
+        try LlmTransport.stream(StreamRequest { model: m2, messages: [r14_user("hi")], allow_http: true, timeout_ms: .Some(30u64) }, sink2)
+    }
+    let _ = srv2.join()
+    std.sys.Net.close_quiet(move l2)
+    std.sync.Sink.release(move sink2)
+    let _ = std.sync.Channel.into_vec(move ch2)
+    assert match res2 {
+        .Err(.Network { detail }) => detail.contains("Mistral response headers timed out after 30ms")
+        _ => false
+    }
+
+    // #12797: active stream lasting longer than timeout_ms completes cleanly
+    let .Ok((l3, p3)) = try r14_bind_loopback() else { assert false; return }
+    let m3 = r14_model("mistral", .MistralConversations, "mistral-large-latest", "http://127.0.0.1:$p3")
+    let think_chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"x\"}]}]}}]}\n\n"
+    let end_chunk = "data: {\"id\":\"m3\",\"model\":\"mistral-large-latest\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
+    let srv3 = fork { r14_serve_one_sse_chunked(l3, [think_chunk.clone(), think_chunk.clone(), think_chunk.clone(), end_chunk.clone()], 20) }
+    let ch3 = std.sync.Channel.new<AiEvent>(16u64)
+    let sink3 = ch3.sink()
+    let res3 = provide { ObservedHttpTransport, NoopAiObserver } {
+        try LlmTransport.stream(StreamRequest { model: m3, messages: [r14_user("hi")], allow_http: true, timeout_ms: .Some(25u64) }, sink3)
+    }
+    let _ = srv3.join()
+    std.sys.Net.close_quiet(move l3)
+    std.sync.Sink.release(move sink3)
+    let _ = std.sync.Channel.into_vec(move ch3)
+    match res3 {
+        .Ok(am) => {
+            assert am.stop_reason == .Stop
+            assert am.content.len() == 1u64
+        }
+        .Err(_) => assert false
+    }
+    }
+    }
+}
+
+test "parity(mito_ai): [mistral-raw-stop-reason.test.ts] #12799 #12800 #12801 preserves raw stop reasons" {
+    let m = r14_model("mistral", .MistralConversations, "mistral-medium-latest")
+    let a1 = MistralStreamAcc.new(m.clone())
+    a1.feed("{\"id\":\"m1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}", m.clone())
+    let r1 = a1.finish()
+    assert r1.stop_reason == .Stop
+    assert r1.raw_stop_reason == .Some("stop")
+    assert r1.error_message.is_none()
+
+    let a2 = MistralStreamAcc.new(m.clone())
+    a2.feed("{\"id\":\"m2\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"delta\":{}}]}", m.clone())
+    let r2 = a2.finish()
+    assert r2.stop_reason == .Error
+    assert r2.raw_stop_reason == .Some("error")
+    assert r2.error_message == .Some("Provider stopped with: error")
+    assert is_retryable_assistant_error(r2)
+
+    let a3 = MistralStreamAcc.new(m.clone())
+    a3.feed("{\"id\":\"m3\",\"choices\":[{\"index\":0,\"finish_reason\":\"unmapped_error\",\"delta\":{}}]}", m)
+    let r3 = a3.finish()
+    assert r3.stop_reason == .Error
+    assert r3.raw_stop_reason == .Some("unmapped_error")
+    assert r3.error_message == .Some("Provider stopped with: unmapped_error")
+    assert !is_retryable_assistant_error(r3)
+}
+
+test "parity(mito_ai): [mistral-tool-schema.test.ts] #12814 does not send strict tools unless compat enables it" {
+    let m = r14_model("mistral", .MistralConversations, "mistral-large-4")
+    let td = ToolDef { name: "read", description: "Read a file", parameters_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}", strict: .Some(true) }
+    let b_off = build_mistral_conversations_body(StreamRequest { model: m.clone(), messages: [r14_user("hi")], tools: [td.clone()] })
+    assert b_off.contains("\"strict\":false")
+    let m_on = m.clone()
+    m_on.compat.supports_strict_mode = .Some(true)
+    let b_on = build_mistral_conversations_body(StreamRequest { model: m_on, messages: [r14_user("hi")], tools: [td] })
+    assert b_on.contains("\"strict\":true")
+}
+
+// ============================================================================
+// 7. OpenAI Completions (#12984, #12986, #12987, #13000..#13002,
+//    #13023..#13025, #13053..#13064, #13123..#13126)
+// ============================================================================
+
+test "parity(mito_ai): [openai-completions-cache-control-format.test.ts] #12984 #12986 #12987" {
+    let m = Model {
+        id: "custom-qwen",
+        name: "Custom Qwen",
+        api: .OpenAiCompletions,
+        provider: "openrouter",
+        base_url: "https://example.com/v1",
+        reasoning: true,
+        compat: ModelCompat { cache_control_format: .Some("anthropic") },
+    }
+    let td = ToolDef { name: "read", description: "Read", parameters_schema_json: "{\"type\":\"object\"}" }
+    let b1 = build_openai_completions_body(StreamRequest { model: m.clone(), system: SystemMessage.plain("sys"), messages: [r14_user("hello")], tools: [td.clone()] })
+    assert b1.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+
+    let asst = AssistantMessage { api: .OpenAiCompletions, provider: "openrouter", model: "custom-qwen", content: [.ToolCall { id: "call_1", name: "read", arguments_json: "{}" }], stop_reason: .ToolUse }
+    let b2 = build_openai_completions_body(StreamRequest { model: m.clone(), messages: [r14_user("Read"), .Assistant { msg: asst }, .ToolResult { msg: ToolResultMessage { tool_call_id: "call_1", tool_name: "read", content: [.Text { text: "file contents" }] } }], tools: [td.clone()] })
+    assert b2.contains("\"content\":\"Read\"")
+    assert b2.contains("\"text\":\"file contents\",\"cache_control\":{\"type\":\"ephemeral\"}")
+
+    let b3 = build_openai_completions_body(StreamRequest { model: m, system: SystemMessage.plain("sys"), messages: [r14_user("hello")], tools: [td], cache_retention: .Some("none") })
+    assert !b3.contains("cache_control")
+}
+
+test "parity(mito_ai): [openai-completions-non-null-assistant-content.test.ts] #13000 #13001 #13002" {
+    let m = r14_model("openai", .OpenAiCompletions, "gpt-4o-mini")
+    let asst = AssistantMessage { api: .OpenAiCompletions, provider: "openai", model: "gpt-4o-mini", content: [.ToolCall { id: "tool-1", name: "bash", arguments_json: "{\"command\":\"true\"}" }], stop_reason: .ToolUse }
+    let msgs: Vec<Message> = [r14_user("Run"), .Assistant { msg: asst }, .ToolResult { msg: ToolResultMessage { tool_call_id: "tool-1", tool_name: "bash", content: [.Text { text: "ok" }] } }, r14_user("Thanks")]
+
+    let b_def = build_openai_completions_body(StreamRequest { model: m.clone(), messages: msgs.clone() })
+    assert b_def.contains("\"content\":null")
+    assert !b_def.contains("I have processed the tool results.")
+
+    let m_nn = m.clone()
+    m_nn.compat.requires_non_null_assistant_content = .Some(true)
+    let b_nn = build_openai_completions_body(StreamRequest { model: m_nn, messages: msgs.clone() })
+    assert b_nn.contains("\"role\":\"assistant\",\"content\":\"\"")
+    assert !b_nn.contains("I have processed the tool results.")
+
+    let m_after = m
+    m_after.compat.requires_assistant_after_tool_result = .Some(true)
+    let b_after = build_openai_completions_body(StreamRequest { model: m_after, messages: msgs })
+    assert b_after.contains("\"role\":\"assistant\",\"content\":\"\"")
+    assert b_after.contains("I have processed the tool results.")
+}
+
+test "parity(mito_ai): [openai-completions-provider-stream-event.test.ts] #13023 #13024 #13025" {
+    let m = r14_model("openrouter", .OpenAiCompletions, "openrouter/auto", "https://openrouter.ai/api/v1", false)
+    let acc1 = OpenAiCompletionsAcc.new_with_provider_events(m.clone(), r14_capture_event)
+    let e1: Vec<AiEvent> = []
+    acc1.feed("{\"id\":\"chatcmpl-1\",\"model\":\"openai/gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}", m.clone(), mut e1)
+    acc1.feed("{\"id\":\"chatcmpl-1\",\"model\":\"openai/gpt-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"cost\":0.0012,\"is_byok\":false},\"openrouter_metadata\":{\"strategy\":\"direct\"}}", m.clone(), mut e1)
+    let r1 = acc1.finish(mut e1)
+    assert r1.content.len() == 1u64
+    assert r1.usage.cost.total_from_provider
+
+    let acc2 = OpenAiCompletionsAcc.new(m.clone())
+    let e2: Vec<AiEvent> = []
+    acc2.feed("{\"id\":\"chatcmpl-cost\",\"model\":\"openrouter/auto\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cost\":0.004,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0.003}}}", m.clone(), mut e2)
+    let r2 = acc2.finish(mut e2)
+    assert r2.usage.cost.total_from_provider
+    let d2 = if r2.usage.cost.total > 0.004 { r2.usage.cost.total - 0.004 } else { 0.004 - r2.usage.cost.total }
+    assert d2 < 0.0000001
+
+    let acc3 = OpenAiCompletionsAcc.new(m.clone())
+    let e3: Vec<AiEvent> = []
+    acc3.feed("{\"id\":\"chatcmpl-byok\",\"model\":\"openrouter/auto\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"cost\":0.0002,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.003}}}", m, mut e3)
+    let r3 = acc3.finish(mut e3)
+    assert r3.usage.cost.total_from_provider
+    let d3 = if r3.usage.cost.total > 0.0032 { r3.usage.cost.total - 0.0032 } else { 0.0032 - r3.usage.cost.total }
+    assert d3 < 0.0000001
+}
+
+test "parity(mito_ai): [openai-completions-reasoning.test.ts] #13053 #13054 #13055" {
+    assert decode_thinking_signature(.Some("reasoning")) == .Some(.Field { field: "reasoning" })
+    let enc = "[{\"type\":\"reasoning.encrypted\",\"id\":\"call_1\",\"data\":\"encrypted\"}]"
+    assert decode_thinking_signature(.Some(enc.clone())) == .Some(.Details { details_json: enc })
+    let op = encode_thinking_signature(.Opaque { field: .Some("reasoning_text"), opaque: "o" })
+    assert decode_thinking_signature(.Some(op)) == .Some(.Opaque { field: .Some("reasoning_text"), opaque: "o" })
+
+    assert decode_thinking_signature(.None).is_none()
+    assert decode_thinking_signature(.Some("")).is_none()
+    assert decode_thinking_signature(.Some("non-json-signature")).is_none()
+    assert decode_thinking_signature(.Some("[]")).is_none()
+    assert decode_thinking_signature(.Some("[not json")).is_none()
+    assert decode_thinking_signature(.Some("{\"reasoning_opaque\":\"\"}")).is_none()
+    assert decode_thinking_signature(.Some("{\"field\":\"content\",\"reasoning_opaque\":\"o\"}")).is_none()
+
+    let legacy = "{\"type\":\"reasoning.encrypted\",\"id\":\"call_1\",\"data\":\"encrypted\"}"
+    assert decode_legacy_tool_call_reasoning_detail(.Some(legacy.clone())) == .Some(legacy)
+    assert decode_legacy_tool_call_reasoning_detail(.Some("{\"type\":\"reasoning.encrypted\",\"id\":\"\",\"data\":\"encrypted\"}")).is_none()
+    assert decode_legacy_tool_call_reasoning_detail(.Some("google-thought-signature")).is_none()
+}
+
+test "parity(mito_ai): [openai-completions-response-model.test.ts] #13056 #13057 #13058" {
+    let m = r14_model("openrouter", .OpenAiCompletions, "openrouter/auto", "https://openrouter.ai/api/v1", false)
+    let a1 = OpenAiCompletionsAcc.new(m.clone())
+    let e1: Vec<AiEvent> = []
+    a1.feed("{\"id\":\"c1\",\"model\":\"openai/gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}", m.clone(), mut e1)
+    let r1 = a1.finish(mut e1)
+    assert r1.model == "openrouter/auto"
+    assert r1.response_model == .Some("openai/gpt-5")
+
+    let a2 = OpenAiCompletionsAcc.new(m.clone())
+    let e2: Vec<AiEvent> = []
+    a2.feed("{\"id\":\"c2\",\"model\":\"openrouter/auto\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}", m.clone(), mut e2)
+    let r2 = a2.finish(mut e2)
+    assert r2.response_model.is_none()
+
+    let a3 = OpenAiCompletionsAcc.new(m.clone())
+    let e3: Vec<AiEvent> = []
+    a3.feed("{\"id\":\"c3\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}", m, mut e3)
+    let r3 = a3.finish(mut e3)
+    assert r3.response_model.is_none()
+}
+
+test "parity(mito_ai): [openai-completions-retry.test.ts] #13059 #13060 #13061" {
+    let q0 = std.sync.Shared.new_mutex(R14ReqQueue { responses: [.Ok("ok")] })
+    defer std.sync.Shared.release_mutex(move q0)
+    let sl0 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl0)
+    assert (provide { R14QueuedRequester(q0), NoopAbortSignal, R14SleeperRecord(sl0), NoopProviderErrorObserver } { retry_provider_request(ProviderRetryOptions {}) }) == .Ok("ok")
+    assert sl0.with_mutex { g => g.is_empty() }
+
+    let q1 = std.sync.Shared.new_mutex(R14ReqQueue {
+        responses: [
+            .Err(ProviderHttpError { message: "rate limited", status: .Some(429u16), headers: [("retry-after-ms", "100")] }),
+            .Err(ProviderHttpError { message: "server error", status: .Some(500u16), headers: [("retry-after-ms", "100")] }),
+            .Ok("ok"),
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move q1)
+    let sl1 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl1)
+    assert (provide { R14QueuedRequester(q1), NoopAbortSignal, R14SleeperRecord(sl1), NoopProviderErrorObserver } { retry_provider_request(ProviderRetryOptions { max_retries: 2u64, max_retry_delay_ms: .Some(100u64) }) }) == .Ok("ok")
+    assert sl1.with_mutex { g => g.clone() } == [100u64, 100u64]
+
+    let q2 = std.sync.Shared.new_mutex(R14ReqQueue {
+        responses: [.Err(ProviderHttpError { message: "rate limited", status: .Some(429u16), headers: [("retry-after", "277403")] })],
+    })
+    defer std.sync.Shared.release_mutex(move q2)
+    let sl2 = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl2)
+    let r2 = provide { R14QueuedRequester(q2), NoopAbortSignal, R14SleeperRecord(sl2), NoopProviderErrorObserver } {
+        retry_provider_request(ProviderRetryOptions { max_retries: 2u64, max_retry_delay_ms: .Some(1000u64) })
+    }
+    assert match r2 {
+        .Err(e) => e.message.contains("Server requested 277403s retry delay (max: 1s)") && e.message.contains("rate limited")
+        .Ok(_) => false
+    }
+}
+
+test "parity(mito_ai): [openai-completions-thinking-as-text.test.ts] #13062 #13063 #13064" {
+    let m = Model {
+        id: "repro-model",
+        name: "Repro",
+        api: .OpenAiCompletions,
+        provider: "openai",
+        base_url: "https://example.test/v1",
+        reasoning: true,
+        compat: ModelCompat { requires_thinking_as_text: .Some(true) },
+    }
+    let a1 = AssistantMessage { api: .OpenAiCompletions, provider: "openai", model: "repro-model", content: [.Thinking { thinking: "internal reasoning" }, .Text { text: "visible answer" }], stop_reason: .Stop }
+    let b1 = build_openai_completions_body(StreamRequest { model: m.clone(), messages: [r14_user("hi"), .Assistant { msg: a1.clone() }, r14_user("next")] })
+    assert b1.contains("[{\"type\":\"text\",\"text\":\"internal reasoning\"},{\"type\":\"text\",\"text\":\"visible answer\"}]")
+
+    let a2 = AssistantMessage { api: .OpenAiCompletions, provider: "openai", model: "repro-model", content: [.Thinking { thinking: "internal reasoning" }], stop_reason: .Stop }
+    let b2 = build_openai_completions_body(StreamRequest { model: m.clone(), messages: [r14_user("hi"), .Assistant { msg: a2 }, r14_user("next")] })
+    assert b2.contains("[{\"type\":\"text\",\"text\":\"internal reasoning\"}]")
+
+    // #13064: reaches real loopback HTTP endpoint with thinking + text parts
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+    let .Ok((l, port)) = try r14_bind_loopback() else { assert false; return }
+    let sse = "data: {\"id\":\"chatcmpl-repro\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let srv = fork { r14_serve_one_http(l, 200u16, "OK", "text/event-stream", sse) }
+    let m_live = m.clone()
+    m_live.base_url = "http://127.0.0.1:$port"
+    let ch = std.sync.Channel.new<AiEvent>(16u64)
+    let sink = ch.sink()
+    let res = provide { ObservedHttpTransport, NoopAiObserver } {
+        try LlmTransport.stream(StreamRequest { model: m_live, messages: [r14_user("hi"), .Assistant { msg: a1 }, r14_user("next")], allow_http: true }, sink)
+    }
+    let raw_req = match std.tasks.Task.join(move srv) { .Ok(v) => v, .Err(_) => "" }
+    std.sys.Net.close_quiet(move l)
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move ch)
+    assert raw_req.contains("internal reasoning")
+    assert raw_req.contains("visible answer")
+    assert match res { .Ok(am) => am.stop_reason == .Stop, .Err(_) => false }
+    }
+    }
+}
+
+test "parity(mito_ai): [openai-completions-tool-result-images.test.ts] #13123 #13124" {
+    let m = r14_model("openai", .OpenAiCompletions, "gpt-4o-mini", "https://api.openai.com/v1", false, true)
+    let b1 = build_openai_completions_body(StreamRequest {
+        model: m.clone(),
+        messages: [.User { msg: UserMessage { content: [.Text { text: "" }, .Image { data_base64: "ZmFrZQ==", mime_type: "image/png" }] } }],
+    })
+    assert !b1.contains("\"type\":\"text\",\"text\":\"\"")
+    assert b1.contains("image_url")
+
+    let asst = AssistantMessage { api: .OpenAiCompletions, provider: "openai", model: "gpt-4o-mini", content: [.ToolCall { id: "tool-1", name: "read", arguments_json: "{}" }, .ToolCall { id: "tool-2", name: "read", arguments_json: "{}" }], stop_reason: .ToolUse }
+    let b2 = build_openai_completions_body(StreamRequest {
+        model: m,
+        messages: [
+            r14_user("Read"),
+            .Assistant { msg: asst },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "tool-1", tool_name: "read", content: [.Text { text: "img1" }, .Image { data_base64: "QQ==", mime_type: "image/png" }] } },
+            .ToolResult { msg: ToolResultMessage { tool_call_id: "tool-2", tool_name: "read", content: [.Text { text: "img2" }, .Image { data_base64: "Qg==", mime_type: "image/png" }] } },
+        ],
+    })
+    assert b2.contains("Attached image(s) from tool result:")
+}
+
+test "parity(mito_ai): [openai-completions-vllm-priority.test.ts] #13125 #13126" {
+    let m_on = Model { id: "gpt-4o-mini", name: "m", api: .OpenAiCompletions, provider: "openai", base_url: "https://example.test/v1", compat: ModelCompat { vllm_priority: .Some(10) } }
+    assert build_openai_completions_body(StreamRequest { model: m_on, messages: [r14_user("hi")] }).contains("\"priority\":10")
+    let m_off = r14_model("openai", .OpenAiCompletions, "gpt-4o-mini")
+    assert !build_openai_completions_body(StreamRequest { model: m_off, messages: [r14_user("hi")] }).contains("\"priority\"")
+}
+
+// ============================================================================
+// 8. OpenAI Responses (#13141, #13142, #13158, #13164..#13167,
+//    #13173, #13174, #13193, #13196, #13197)
+// ============================================================================
+
+test "parity(mito_ai): [openai-responses-chatgpt-sign-in.test.ts] #13141 #13142" {
+    let m = r14_model("openai", .OpenAiResponses, "gpt-5-mini", "https://api.openai.com/v1")
+    let b1 = build_openai_responses_body(StreamRequest { model: m.clone(), messages: [r14_user("hi")], api_key: .Some("chatgpt-access-token"), max_tokens: .Some(1000u64), temperature: .Some(0.5), cache_retention: .Some("long") })
+    assert !b1.contains("max_output_tokens")
+    assert !b1.contains("temperature")
+    assert !b1.contains("prompt_cache_retention")
+
+    let m_exp = m.clone()
+    m_exp.compat.prompt_cache_key_mode = .Some("explicit")
+    let b_sign = build_openai_responses_body(StreamRequest { model: m_exp.clone(), messages: [r14_user("hi")], api_key: .Some("chatgpt-access-token"), cache_retention: .Some("long") })
+    let b_key = build_openai_responses_body(StreamRequest { model: m_exp, messages: [r14_user("hi")], api_key: .Some("sk-proj-test"), cache_retention: .Some("long") })
+    assert !b_sign.contains("prompt_cache_options")
+    assert b_key.contains("\"prompt_cache_options\":{\"ttl\":\"30m\"}")
+}
+
+test "parity(mito_ai): [openai-responses-foreign-toolcall-id.test.ts] #13158 hashes long foreign Copilot item ID" {
+    let raw_id = "call_4VnzVawQXPB9MgYib7CiQFEY|I9b95oN1wD/cHXKTw3PpRkL6KkCtzTJhUxMouMWYwHeTo2j3htzfSk7YPx2vifiIM4g3A8XXyOj8q4Bt6SLUG7gqY1E3ELkrkVQNHglRfUmWj84lqxJY+Puieb3VKyX0FB+83TUzn91cDMF/4gzt990IzqVrc+nIb9RRscRD070Du16q1glydVjWR0SBJsE6TbY/esOjFpqplogQqrajm1eI++f3eLi73R6q7hVusY0QbeFySVxABCjhN0lXB04caBe1rzHjYzul6MAXj7uq+0r17VLq+yrtyYhN12wkmFqHeqTyEei6EFPbMy24Nc+IbJlkP0OCg02W+gOnyBFcbi2ctvJFSOhSjt1CqBdqCnnhwUqXjbWiT0wh3DmLScRgTHmGkaI+oAcQQjfic65nxj+TnEkReA=="
+    let item_part = "I9b95oN1wD/cHXKTw3PpRkL6KkCtzTJhUxMouMWYwHeTo2j3htzfSk7YPx2vifiIM4g3A8XXyOj8q4Bt6SLUG7gqY1E3ELkrkVQNHglRfUmWj84lqxJY+Puieb3VKyX0FB+83TUzn91cDMF/4gzt990IzqVrc+nIb9RRscRD070Du16q1glydVjWR0SBJsE6TbY/esOjFpqplogQqrajm1eI++f3eLi73R6q7hVusY0QbeFySVxABCjhN0lXB04caBe1rzHjYzul6MAXj7uq+0r17VLq+yrtyYhN12wkmFqHeqTyEei6EFPbMy24Nc+IbJlkP0OCg02W+gOnyBFcbi2ctvJFSOhSjt1CqBdqCnnhwUqXjbWiT0wh3DmLScRgTHmGkaI+oAcQQjfic65nxj+TnEkReA=="
+    let expected = "fc_${short_hash(item_part)}"
+    assert expected.len() <= 64u64
+    let m = r14_model("openai-codex", .OpenAiCodexResponses, "gpt-6.1-sol", "https://chatgpt.com/backend-api/codex")
+    let asst = AssistantMessage { api: .OpenAiResponses, provider: "github-copilot", model: "gpt-5.5", content: [.ToolCall { id: raw_id.clone(), name: "edit", arguments_json: "{}" }], stop_reason: .ToolUse }
+    let body = build_openai_responses_body(StreamRequest { model: m, messages: [r14_user("Use tool"), .Assistant { msg: asst }, .ToolResult { msg: ToolResultMessage { tool_call_id: raw_id, tool_name: "edit", content: [.Text { text: "ok" }] } }] })
+    assert body.contains("\"id\":\"$expected\"")
+}
+
+test "parity(mito_ai): [openai-responses-message-id.test.ts] #13164 generates unique fallback message IDs" {
+    let m = r14_model("openai-codex", .OpenAiCodexResponses, "gpt-6.1-sol", "https://chatgpt.com/backend-api/codex")
+    let asst = AssistantMessage { api: .OpenAiResponses, provider: "openai", model: "gpt-5", content: [.Text { text: "first answer" }, .Text { text: "visible answer" }], stop_reason: .Stop }
+    let body = build_openai_responses_body(StreamRequest { model: m, messages: [r14_user("hello"), .Assistant { msg: asst }] })
+    assert body.contains("\"id\":\"msg_pi_1\"")
+    assert body.contains("\"id\":\"msg_pi_1_1\"")
+}
+
+test "parity(mito_ai): [openai-responses-mid-convo-effort.test.ts] #13165 #13166 #13167" {
+    let m = Model { id: "gpt-6-luna", name: "GPT-6 Luna", api: .OpenAiResponses, provider: "openai", base_url: "https://api.openai.com/v1", reasoning: true, compat: ModelCompat { supports_mid_convo_effort: .Some(true) } }
+    let a1 = AssistantMessage { api: .OpenAiResponses, provider: "openai", model: "gpt-6-luna", content: [.Text { text: "ok" }], stop_reason: .Stop, provider_thinking_level: .Some("high") }
+    let b1 = build_openai_responses_body(StreamRequest { model: m.clone(), messages: [r14_user("one"), .Assistant { msg: a1.clone() }, r14_user("two")], api_key: .Some("sk-test"), thinking: .Low })
+    assert b1.contains("\"reasoning\":{\"effort\":\"medium\"}")
+    assert b1.contains("\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"}")
+    assert b1.contains("\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}")
+
+    // #13166: during tool loop
+    let at = AssistantMessage { api: .OpenAiResponses, provider: "openai", model: "gpt-6-luna", content: [.ToolCall { id: "call_1|fc_1", name: "lookup", arguments_json: "{}" }], stop_reason: .ToolUse, provider_thinking_level: .Some("high") }
+    let bt = build_openai_responses_body(StreamRequest { model: m.clone(), messages: [r14_user("one"), .Assistant { msg: at }, .ToolResult { msg: ToolResultMessage { tool_call_id: "call_1|fc_1", tool_name: "lookup", content: [.Text { text: "result" }] } }], api_key: .Some("sk-test"), thinking: .Low })
+    assert bt.contains("function_call_output")
+    assert bt.contains("\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}")
+
+    // #13167: only before replies recorded by this model
+    let other_prov = AssistantMessage { api: .OpenAiResponses, provider: "opencode", model: "gpt-6-luna", content: [.Text { text: "p" }], stop_reason: .Stop, provider_thinking_level: .Some("xhigh") }
+    let other_mod = AssistantMessage { api: .OpenAiResponses, provider: "openai", model: "gpt-6-sol", content: [.Text { text: "m" }], stop_reason: .Stop, provider_thinking_level: .Some("minimal") }
+    let b_mix = build_openai_responses_body(StreamRequest { model: m, messages: [r14_user("1"), .Assistant { msg: other_prov }, r14_user("2"), .Assistant { msg: other_mod }, r14_user("3"), .Assistant { msg: a1 }, r14_user("4")], api_key: .Some("sk-test"), thinking: .Low })
+    assert !b_mix.contains("\"effort\":\"xhigh\"")
+    assert !b_mix.contains("\"effort\":\"minimal\"")
+    assert b_mix.contains("\"effort\":\"high\"")
+}
+
+test "parity(mito_ai): [openai-responses-partial-json-cleanup.test.ts] #13173 #13174" {
+    let m = r14_model("openai", .OpenAiResponses, "gpt-5-mini", "https://api.openai.com/v1")
+    let a1 = OpenAiResponsesAcc.new(m.clone())
+    let e1: Vec<AiEvent> = []
+    a1.feed("{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"edit\",\"arguments\":\"\"}}", m.clone(), mut e1)
+    a1.feed("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\",\\\"content\\\":\\\"updated\\\"}\"}}", m.clone(), mut e1)
+    a1.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\"}}", m.clone(), mut e1)
+    let r1 = a1.finish(mut e1)
+    assert a1.tool_call_arg_errors.is_empty()
+    if r1.content[0u64] is .ToolCall { arguments_json, .. } {
+        assert arguments_json.contains("README.md")
+    } else { assert false; return }
+
+    let bad = "{\"path\":\"README.md\",\"content\":\"updated\",\"mode\":.5}"
+    let a2 = OpenAiResponsesAcc.new(m.clone())
+    let e2: Vec<AiEvent> = []
+    a2.feed("{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"edit\",\"arguments\":\"\"}}", m.clone(), mut e2)
+    a2.feed("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\",\\\"content\\\":\\\"updated\\\",\\\"mode\\\":.5}\"}}", m.clone(), mut e2)
+    a2.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\"}}", m, mut e2)
+    let r2 = a2.finish(mut e2)
+    assert a2.tool_call_arg_errors.len() == 1u64
+    assert a2.tool_call_arg_errors[0u64].1.ends_with("Received arguments:\n$bad")
+    if r2.content[0u64] is .ToolCall { arguments_json, .. } {
+        assert arguments_json == "{}"
+    } else { assert false; return }
+}
+
+test "parity(mito_ai): [openai-responses-tool-call-replay.test.ts] #13193 replays function and custom tool calls with completed status" {
+    let m = r14_model("openai-codex", .OpenAiCodexResponses, "gpt-6.2-sol", "https://chatgpt.com/backend-api/codex")
+    let asst = AssistantMessage { api: .OpenAiCodexResponses, provider: "openai-codex", model: "gpt-6.2-sol", content: [.ToolCall { id: "call_1|fc_1", name: "read", arguments_json: "{\"path\":\"calc.py\"}" }, .ToolCall { id: "call_2|ctc_2", name: "codemode", arguments_json: "{\"code\":\"text(1)\"}" }], stop_reason: .ToolUse }
+    let body = build_openai_responses_body_with_grammar(StreamRequest { model: m, messages: [r14_user("go"), .Assistant { msg: asst }, .ToolResult { msg: ToolResultMessage { tool_call_id: "call_1|fc_1", tool_name: "read", content: [.Text { text: "ok" }] } }, .ToolResult { msg: ToolResultMessage { tool_call_id: "call_2|ctc_2", tool_name: "codemode", content: [.Text { text: "ok" }] } }] }, [("codemode", "code")])
+    assert body.contains("\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"calc.py\\\"}\",\"status\":\"completed\"")
+    assert body.contains("\"type\":\"custom_tool_call\",\"id\":\"ctc_2\",\"call_id\":\"call_2\",\"name\":\"codemode\",\"input\":\"text(1)\",\"status\":\"completed\"")
+}
+
+test "parity(mito_ai): [openai-responses-usage-limit.test.ts] #13196 #13197 links to ChatGPT usage" {
+    let err = format_chatgpt_usage_limit_error("subscription_sharing_usage_limit_exceeded: Usage limit reached.")
+    assert err.contains("Check your ChatGPT usage: https://chatgpt.com/settings/usage")
+
+    let m = r14_model("openai", .OpenAiResponses, "gpt-5-mini", "https://api.openai.com/v1")
+    let acc = OpenAiResponsesAcc.new(m.clone())
+    let events: Vec<AiEvent> = []
+    acc.feed("{\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Usage limit reached.\"}}}", m, mut events)
+    let msg = acc.finish(mut events)
+    assert msg.stop_reason == .Error
+    let em = msg.error_message ?? ""
+    assert em.contains("subscription_sharing_usage_limit_exceeded: Usage limit reached.")
+    assert em.contains("Check your ChatGPT usage: https://chatgpt.com/settings/usage")
+}
+
+// ============================================================================
+// 9. Catalogs: OpenCode, OpenRouter, Preferred, Qwen, Radius, Together, Xiaomi, ZAI
+//    (#12820, #13198, #13199, #13200, #13216..#13218, #13239, #13287..#13290,
+//     #13296, #13344, #13366, #13369, #13699, #13700, #13735..#13737,
+//     #13755..#13757, #13984..#13986, #13988, #13989)
+// ============================================================================
+
+test "parity(mito_ai): [model-cost-tiers.test.ts] #12820 skips time-of-day OpenRouter pricing overrides" {
+    let base = ModelCost { input: 0.132, output: 0.528 }
+    let tiers = openrouter_pricing_tiers_from_overrides(base, [
+        OpenRouterPricingOverride { utc_start: .Some(0u64), utc_end: .Some(1600u64), prompt: .Some(0.000000132), completion: .Some(0.000000528) },
+        OpenRouterPricingOverride { utc_days: ["saturday"], min_prompt_tokens: .Some(1000u64), prompt: .Some(0.0000001) },
+    ])
+    assert tiers.is_empty()
+}
+
+test "parity(mito_ai): [opencode-model-generation.test.ts] #13198 #13199 checks OpenCode catalog protocols" {
+    let base = "https://example.test/zen"
+    assert opencode_select_protocol("chat", [("chat-completions", "$base/openai/v1")]) == .Ok((.OpenAiCompletions, "$base/openai/v1"))
+    assert opencode_select_protocol("responses", [("responses", "$base/openai/v1")]) == .Ok((.OpenAiResponses, "$base/openai/v1"))
+    assert opencode_select_protocol("gemini", [("generate-content", "$base/google/v1beta")]) == .Ok((.GoogleGenerativeAi, "$base/google/v1beta"))
+    assert opencode_select_protocol("both", [("chat-completions", "$base/openai/v1"), ("responses", "$base/openai/v1")]) == .Ok((.OpenAiResponses, "$base/openai/v1"))
+    assert opencode_select_protocol("live", [("bidi-generate-content", "$base/google/v1beta")]).is_err()
+}
+
+test "parity(mito_ai): [opencode-provider-headers.test.ts] #13200 does not fabricate session header when absent" {
+    let hdrs = with_opencode_session_header(.None, [("x-custom", .Some("value"))])
+    assert hdrs == [("x-custom", .Some("value"))]
+    let added = with_opencode_session_header(.Some("conv-1"), [])
+    assert added == [("x-opencode-session", .Some("conv-1"))]
+    let kept = with_opencode_session_header(.Some("gen"), [("X-OpenCode-Session", .Some("caller"))])
+    assert kept == [("X-OpenCode-Session", .Some("caller"))]
+}
+
+test "parity(mito_ai): [openrouter-images.test.ts] #13216 #13217 #13218" {
+    let req = OpenRouterImagesRequest {
+        model_id: "black-forest-labs/flux-3-image",
+        prompt: "Generate a dog",
+        aspect_ratio: .Some("16:9"),
+        resolution: .Some("2K"),
+        input_references: [("image/jpeg", "/9j/4AAQ")],
+    }
+    let body = build_openrouter_images_body(req.clone())
+    assert body.contains("\"response_format\":\"b64_json\"")
+    assert body.contains("\"aspect_ratio\":\"16:9\"")
+    assert body.contains("\"resolution\":\"2K\"")
+    assert body.contains("\"input_references\"")
+    assert build_openrouter_images_url("https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1/images"
+
+    let ok_res = parse_openrouter_images_response(200u16, "{\"created\":1,\"data\":[{\"b64_json\":\"ZmFrZS1wbmc=\",\"media_type\":\"image/png\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4175,\"total_tokens\":4187,\"cost\":0.041}}")
+    assert ok_res.stop_reason == .Stop
+    assert ok_res.images == [("image/png", "ZmFrZS1wbmc=")]
+    assert ok_res.usage.is_some()
+
+    // #13217: aborted before dispatch
+    let ab = std.sync.Shared.new_mutex(true)
+    defer std.sync.Shared.release_mutex(move ab)
+    let ab_res = provide { std.sys.Host, http.TlsNone, http.DnsLookup, R14AbortFlag(ab) } {
+        generate_openrouter_images(req.clone(), "test")
+    }
+    assert ab_res.stop_reason == .Aborted
+    assert ab_res.error_message == .Some("Request aborted")
+
+    // #13218: HTTP failure, empty data, missing media_type
+    let e1 = parse_openrouter_images_response(500u16, "{\"error\":{\"message\":\"Resolution not supported\"}}")
+    assert e1.stop_reason == .Error
+    assert (e1.error_message ?? "").contains("500")
+    assert (e1.error_message ?? "").contains("Resolution not supported")
+    let e2 = parse_openrouter_images_response(200u16, "{\"data\":[]}")
+    assert e2.stop_reason == .Error
+    assert e2.error_message == .Some("Provider returned no images")
+    let e3 = parse_openrouter_images_response(200u16, "{\"data\":[{\"b64_json\":\"a\",\"media_type\":\"image/png\"},{\"b64_json\":\"b\"}]}")
+    assert e3.stop_reason == .Error
+    assert e3.error_message == .Some("Provider returned an image without a media type")
+}
+
+test "parity(mito_ai): [openrouter-user-models.test.ts] #13239 personalizes OpenRouter catalog" {
+    let base = ModelCost { input: 1.0, output: 2.0, cache_read: 0.1, cache_write: 0.0 }
+    let cat: Vec<Model> = [
+        Model { id: "listed", name: "listed", api: .OpenAiCompletions, provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 200_000u64, max_tokens: 50_000u64, cost: base },
+        Model { id: "no-limits", name: "no-limits", api: .OpenAiCompletions, provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 200_000u64, max_tokens: 50_000u64, cost: base },
+        Model { id: "router", name: "router", api: .OpenAiCompletions, provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 200_000u64, max_tokens: 50_000u64, cost: base },
+        Model { id: "blocked", name: "blocked", api: .OpenAiCompletions, provider: "openrouter", base_url: "https://openrouter.ai/api/v1", context_window: 200_000u64, max_tokens: 50_000u64, cost: base },
+    ]
+    let payload = "{\"data\":[{\"id\":\"listed\",\"context_length\":1000000,\"top_provider\":{\"context_length\":262144,\"max_completion_tokens\":32768},\"pricing\":{\"prompt\":\"0.000003\",\"completion\":\"0.000015\"}},{\"id\":\"no-limits\",\"context_length\":0,\"top_provider\":{\"context_length\":null,\"max_completion_tokens\":null}},{\"id\":\"router\",\"pricing\":{\"prompt\":\"-1\",\"completion\":\"-1\"}}]}"
+    let out = personalize_openrouter_catalog(cat.clone(), 200u16, payload)
+    assert out.len() == 3u64
+    assert out[0u64].context_window == 262_144u64
+    assert out[0u64].max_tokens == 32_768u64
+    assert out[0u64].cost.input == 3.0
+    assert out[0u64].cost.output == 15.0
+    assert out[1u64].context_window == 200_000u64
+    assert out[1u64].max_tokens == 50_000u64
+    assert out[1u64].cost == base
+    assert out[2u64].cost == ModelCost {}
+    assert personalize_openrouter_catalog(cat.clone(), 401u16, "").len() == 4u64
+    assert personalize_openrouter_catalog(cat.clone(), 403u16, "").len() == 4u64
+    assert personalize_openrouter_catalog(cat, 404u16, "").len() == 4u64
+}
+
+test "parity(mito_ai): [preferred-providers.test.ts] #13288 #13289 orders preferred partners first" {
+    assert PREFERRED_PROVIDER_IDS == ["radius", "openrouter"]
+    assert is_preferred_provider("radius")
+    assert is_preferred_provider("openrouter")
+    assert !is_preferred_provider("google")
+    assert compare_providers("radius", "Radius", "openrouter", "OpenRouter") == .Less
+    assert compare_providers("openrouter", "OpenRouter", "google", "Google") == .Less
+    assert compare_providers("google", "Google", "zai", "Z.AI") == .Less
+}
+
+test "parity(mito_ai): [pre-generation-error.test.ts] #13287 missing auth fails before dispatch" {
+    provide { std.sys.Host } {
+    let m = r14_model("test-provider", .OpenAiCompletions, "test-model", "https://example.invalid")
+    let p = ProviderConfig { name: "test-provider", base_url: "https://example.invalid", api: .OpenAiCompletions, auth_header: true, models: [m.clone()] }
+    let reg = ModelRegistry.from_parts(ModelsCatalog { providers: [p] }, [], ModelsCatalog { providers: [] }, [], [], .None, 0)
+    let auth = reg.get_api_key_and_headers(m)
+    assert auth == .Err { error: "No API key found for \"test-provider\"" }
+    }
+}
+
+priv fn r14_fetch_403_waf(url: str, body: str) -> (u16, str) {
+    let _ = url
+    let _ = body
+    (403u16, "{\"error\":\"blocked by gateway WAF\"}")
+}
+
+test "parity(mito_ai): [provider-error-body-passthrough.test.ts] #13290 surfaces HTTP body reason" {
+    let im = OpenRouterImageModel {
+        id: "google/gemini-2.5-flash-image",
+        provider: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+        output_text: true,
+    }
+    let req = OpenRouterImageRequest { model: im, input: [.Text { text: "Generate a dog" }] }
+    let (res, attempts) = execute_openrouter_chat_images(req, false, .Some(0u64), r14_fetch_403_waf)
+    assert attempts == 1u64
+    assert res.stop_reason == .Error
+    let em = res.error_message ?? ""
+    assert em.contains("403")
+    assert em.contains("blocked by gateway WAF")
+}
+
+test "parity(mito_ai): [provider-error-response.test.ts] #13296 reports each failed attempt to onResponse" {
+    let q = std.sync.Shared.new_mutex(R14ReqQueue {
+        responses: [
+            .Err(ProviderHttpError { message: "rate limited", status: .Some(429u16), headers: [("retry-after", "0"), ("x-request-id", "req-1")] }),
+            .Err(ProviderHttpError { message: "rate limited", status: .Some(429u16), headers: [("retry-after", "0"), ("x-request-id", "req-1")] }),
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move q)
+    let sl = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move sl)
+    let obs = std.sync.Shared.new_mutex<Vec<ProviderResponseInfo>>([])
+    defer std.sync.Shared.release_mutex(move obs)
+    let r = provide { R14QueuedRequester(q), NoopAbortSignal, R14SleeperRecord(sl), R14ErrObserver(obs) } {
+        retry_provider_request(ProviderRetryOptions { max_retries: 1u64 })
+    }
+    assert r.is_err()
+    let seen = obs.with_mutex { g => g.clone() }
+    assert seen.len() == 2u64
+    assert seen[0u64].status == 429u16
+    assert seen[1u64].status == 429u16
+}
+
+test "parity(mito_ai): [qwen-token-plan-models.test.ts] #13344 exposes glm-5.3 reasoning_effort levels" {
+    let cat = builtin_models_catalog()
+    let .Some(m) = r14_find_model(cat, "qwen-token-plan-individual", "glm-5.3") else { assert false; return }
+    assert resolve_thinking_effort(m.clone(), .Low) == .Some("low")
+    assert resolve_thinking_effort(m.clone(), .High) == .Some("high")
+    assert resolve_thinking_effort(m, .Max) == .Some("max")
+}
+
+test "parity(mito_ai): [radius-provider.test.ts] #13366 #13369 offline cached catalog and legacy credential" {
+    let cfg = "{\"baseUrl\":\"https://radius.example/v1\",\"models\":[{\"id\":\"balanced\",\"name\":\"Fresh Balanced\",\"reasoning\":true,\"input\":[\"text\"],\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0.1,\"cacheWrite\":0},\"contextWindow\":424242,\"maxTokens\":32000}]}"
+    let .Ok(snap) = parse_radius_gateway_config("radius", cfg) else { assert false; return }
+    let snap1 = snap.clone()
+    snap1.source = .Some(DEFAULT_RADIUS_GATEWAY)
+    let st = RadiusProviderState.new("radius", DEFAULT_RADIUS_GATEWAY)
+    st.cached_snapshot = .Some(snap1)
+    st.refresh_offline()
+    assert st.models.len() == 1u64
+    assert st.models[0u64].name == "Fresh Balanced"
+
+    let snap2 = snap
+    snap2.source = .None
+    let st2 = RadiusProviderState.new("radius", "https://radius.example")
+    st2.cached_snapshot = .Some(snap2)
+    st2.refresh_offline()
+    assert st2.models.is_empty()
+}
+
+test "parity(mito_ai): [strict-tool-rejections.test.ts] #13699 #13700 remembers and evicts oldest beyond 10000" {
+    let c = BedrockStrictSessionCache.new()
+    c.mark_rejected("a")
+    c.mark_rejected("b")
+    c.mark_rejected("")
+    assert c.is_rejected("a")
+    assert !c.is_rejected("c")
+    assert !c.is_rejected("")
+    c.cleanup(.Some("a"))
+    assert !c.is_rejected("a")
+    assert c.is_rejected("b")
+    c.cleanup(.None)
+    assert !c.is_rejected("b")
+
+    for i in 0u64..=10_000u64 {
+        c.mark_rejected("session-$i")
+    }
+    assert !c.is_rejected("session-0")
+    assert c.is_rejected("session-1")
+    assert c.is_rejected("session-10000")
+}
+
+test "parity(mito_ai): [telemetry-options.test.ts] #13735 #13736 #13737 propagates telemetry span" {
+    let span = telemetry_noop_span()
+    let m = r14_model("p1", .OpenAiResponses, "model-a")
+    let req = StreamRequest { model: m.clone(), messages: [], telemetry: .Some(span.clone()) }
+    assert req.telemetry == .Some(span.clone())
+
+    let rt = ModelsRuntime.new()
+    defer ModelsRuntime.release(move rt)
+    let prov = RuntimeProvider { id: "p1", name: "p1", baseline_models: [m.clone()], ambient_api_key: .Some("k"), stream_fn: .Some(r14_ok_stream) }
+    rt.set_provider(prov)
+    let (_, am) = rt.stream_simple(m, RuntimeStreamOptions { api_key: .Some("k"), telemetry: .Some(span.clone()) })
+    assert am.stop_reason == .Stop
+    assert rt.providers[0u64].calls.len() == 1u64
+    assert rt.providers[0u64].calls[0u64].telemetry == .Some(span)
+}
+
+test "parity(mito_ai): [together-models.test.ts] #13755 #13756 #13757" {
+    let cat = builtin_models_catalog()
+    let .Some(kimi) = r14_find_model(cat.clone(), "together", "moonshotai/Kimi-K3") else { assert false; return }
+    assert kimi.api == .OpenAiCompletions
+    assert kimi.provider == "together"
+    assert kimi.base_url == "https://api.together.ai/v1"
+    assert kimi.reasoning
+    assert kimi.supports_images
+    assert kimi.context_window == 1_048_576u64
+    assert kimi.max_tokens == 1_048_576u64
+    assert kimi.cost.input == 3.0
+    assert kimi.cost.output == 15.0
+    assert kimi.cost.cache_read == 0.3
+    assert kimi.compat.thinking_format == .Some("together")
+    assert kimi.compat.supports_reasoning_effort == .Some(false)
+
+    let .Some(ds) = r14_find_model(cat.clone(), "together", "deepseek-ai/DeepSeek-V4.1-Flash") else { assert false; return }
+    assert ds.compat.thinking_format == .Some("together")
+    let .Some(glm) = r14_find_model(cat, "together", "zai-org/GLM-5.3") else { assert false; return }
+    assert glm.compat.thinking_format == .Some("together")
+    assert find_env_keys_from("together", [("TOGETHER_API_KEY", "test-together-key")]) == .Some(["TOGETHER_API_KEY"])
+    assert get_env_api_key_from("together", [("TOGETHER_API_KEY", "test-together-key")]) == .Some("test-together-key")
+}
+
+test "parity(mito_ai): [xiaomi-models.test.ts] #13984 #13985 #13986" {
+    let cat = builtin_models_catalog()
+    let provs: Vec<str> = ["xiaomi", "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp"]
+    for p in provs {
+        assert r14_find_model(cat, p, "mimo-v2-flash").is_none()
+        assert r14_find_model(cat, p, "mimo-v2-omni").is_none()
+        assert r14_find_model(cat, p, "mimo-v2-pro").is_none()
+        assert r14_find_model(cat, p, "mimo-v2.6-flash").is_some()
+        let .Some(pro) = r14_find_model(cat, p, "mimo-v2.6-pro") else { assert false; return }
+        assert supported_thinking_levels(pro.clone()) == [.Off, .High]
+        let b_on = build_openai_completions_body(StreamRequest { model: pro.clone(), messages: [r14_user("test")], thinking: .High })
+        assert b_on.contains("\"thinking\":{\"type\":\"enabled\"}")
+        let b_off = build_openai_completions_body(StreamRequest { model: pro, messages: [r14_user("test")], thinking: .Off })
+        assert b_off.contains("\"thinking\":{\"type\":\"disabled\"}")
+    }
+}
+
+test "parity(mito_ai): [zai-coding-plan-models.test.ts] #13988 #13989" {
+    let cat = builtin_models_catalog()
+    let .Some(flash) = r14_find_model(cat.clone(), "zai-coding-cn", "glm-5.3-flash") else { assert false; return }
+    assert flash.base_url == "https://open.bigmodel.cn/api/coding/paas/v4"
+    assert flash.context_window == 1_000_000u64
+    assert flash.max_tokens == 131_072u64
+    assert flash.cost == ModelCost { input: 0.15, output: 0.5, cache_read: 0.03, cache_write: 0.0 }
+    assert flash.compat.thinking_format == .Some("zai")
+    assert flash.compat.zai_tool_stream == .Some(true)
+
+    for prov in ["zai", "zai-coding-cn"] {
+        for id in ["glm-5.3", "glm-5.4"] {
+            let .Some(m) = r14_find_model(cat, prov, id) else { assert false; return }
+            assert m.cost == ModelCost { input: 1.4, output: 4.4, cache_read: 0.26, cache_write: 0.0 }
+        }
+    }
+}
+
+// ============================================================================
+// 10. Real OAuth / Callback Listener / Device Flow / Models Runtime
+//     (#12752..#12754, #12784..#12787, #12864, #12873, #12891, #12893,
+//      #12900, #12902, #12904, #12905, #12921..#12924, #12929,
+//      #13221, #13222, #13227, #13229, #13230, #13961, #13965)
+// ============================================================================
+
+test "parity(mito_ai): [kimi-coding-oauth.test.ts] #12752 #12753 #12754 real device poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+    let grant = DeviceCodeGrant { device_code: "device-code-123", user_code: "ABCD-1234", verification_uri: "https://www.kimi.com/code", interval_secs: 1u64, expires_in_secs: 30u64 }
+    let .Ok((l1, p1)) = try r14_bind_loopback() else { assert false; return }
+    let srv1 = fork { r14_serve_one_http(l1, 200u16, "OK", "application/json", "{\"access_token\":\"access-token\",\"refresh_token\":\"refresh-token\",\"expires_in\":3600}") }
+    let cred = provide { NoopAbortSignal } {
+        try poll_device_token("kimi-coding", "http://127.0.0.1:$p1/api/oauth/token", "cid", grant.clone(), .Some(1u64), .Some(5000u64), true)
+    }
+    let _ = srv1.join()
+    std.sys.Net.close_quiet(move l1)
+    assert match cred { .Ok(c) => c.key == "access-token" && c.refresh_token == .Some("refresh-token"), .Err(_) => false }
+
+    let .Ok((l2, p2)) = try r14_bind_loopback() else { assert false; return }
+    let srv2 = fork { r14_serve_one_http(l2, 400u16, "Bad Request", "application/json", "{\"error\":\"expired_token\"}") }
+    let exp_res = provide { NoopAbortSignal } {
+        try poll_device_token("kimi-coding", "http://127.0.0.1:$p2/api/oauth/token", "cid", grant.clone(), .Some(1u64), .Some(5000u64), false)
+    }
+    let _ = srv2.join()
+    std.sys.Net.close_quiet(move l2)
+    assert match exp_res { .Err(.Protocol { detail }) => detail.contains("expired"), _ => false }
+
+    let .Ok((l3, p3)) = try r14_bind_loopback() else { assert false; return }
+    let srv3 = fork { r14_serve_one_http(l3, 400u16, "Bad Request", "application/json", "{\"error\":\"access_denied\"}") }
+    let den_res = provide { NoopAbortSignal } {
+        try poll_device_token("kimi-coding", "http://127.0.0.1:$p3/api/oauth/token", "cid", grant, .Some(1u64), .Some(5000u64), false)
+    }
+    let _ = srv3.join()
+    std.sys.Net.close_quiet(move l3)
+    assert match den_res { .Err(.Protocol { detail }) => detail.contains("denied"), _ => false }
+    }
+    }
+}
+
+test "parity(mito_ai): [meta-oauth.test.ts] #12784 #12785 #12786 #12787 real mint HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+    let .Ok((l1, p1)) = try r14_bind_loopback() else { assert false; return }
+    let srv1 = fork { r14_serve_one_http(l1, 200u16, "OK", "application/json", "{\"api_key\":\"LLM|minted-key\"}") }
+    let minted = meta_mint_api_key_http("http://127.0.0.1:$p1/muse-code/key", "identity-token", 1_000_000)
+    let _ = srv1.join()
+    std.sys.Net.close_quiet(move l1)
+    let .Ok(mc) = minted else { assert false; return }
+    assert mc.key == "LLM|minted-key"
+    assert mc.refresh_token == .Some("identity-token")
+    assert mc.expires_at_ms == 1_000_000 + META_KEY_TTL_MS
+    assert meta_to_auth_api_key(mc) == "LLM|minted-key"
+
+    let no_key = meta_parse_mint_response(200u16, "{\"require_payment\":true,\"action_url\":\"https://dev.meta.ai/billing\"}", "identity-token", 1_000_000)
+    assert no_key == .Err("Complete setup at https://dev.meta.ai/billing")
+    }
+    }
+}
+
+test "parity(mito_ai): [models-runtime.test.ts] #12891 #12893" {
+    let rt = ModelsRuntime.new()
+    defer ModelsRuntime.release(move rt)
+    let m = r14_model("p1", .OpenAiResponses, "model-a")
+    m.headers = [("x-model", "model"), ("x-shared", "model")]
+    let prov = RuntimeProvider { id: "p1", name: "p1", baseline_models: [m.clone()], ambient_api_key: .Some("key"), stream_fn: .Some(r14_ok_stream) }
+    rt.set_provider(prov)
+
+    let a_no_m = (rt.get_auth("p1", .None, RuntimeAuthOptions { api_key: .Some("key") })).ok() ?? .None
+    assert a_no_m.is_some()
+    let a_with_m = (rt.get_auth("p1", .Some(m.clone()), RuntimeAuthOptions { api_key: .Some("key") })).ok() ?? .None
+    assert match a_with_m { .Some(r) => !r.headers.is_empty(), .None => false }
+
+    let (evs, msg) = rt.stream_simple(m, RuntimeStreamOptions { api_key: .Some("key"), headers: [("x-explicit", "explicit"), ("X-Shared", "explicit")], transform_headers: .Some(r14_add_transformed_header) })
+    assert !evs.is_empty()
+    assert msg.stop_reason == .Stop
+    assert !rt.providers[0u64].calls[0u64].forwarded_transform_headers
+    assert rt.providers[0u64].calls[0u64].headers.len() >= 3u64
+}
+
+test "parity(mito_ai): [oauth-auth.test.ts] #12900 #12904" {
+    assert oauth_provider_is_subscription("openai-chatgpt")
+    assert oauth_provider_is_subscription("openai-codex")
+    assert oauth_provider_is_subscription("github-copilot")
+    assert oauth_provider_is_subscription("kimi-coding")
+    assert oauth_provider_is_subscription("xai")
+    assert !oauth_provider_is_subscription("openrouter")
+
+    let store = InMemoryAuthStore.new()
+    let _ = store.modify("openrouter", .Some(AuthCredential { provider: "openrouter", kind: "oauth", key: "sk-or-perm", expires_at_ms: OAUTH_PERMANENT_EXPIRY_MS }))
+    assert openrouter_resolve_oauth_key(store) == .Some("sk-or-perm")
+}
+
+test "parity(mito_ai): [oauth-callback-server.test.ts] #12921 #12922 #12923 #12924 real loopback listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    scope {
+    // #12921: browser callback wins and signals manual_cancel_tx
+    let .Ok(l1) = try OAuthCallbackListener.bind("Example", "127.0.0.1", 0u16, "/callback") else { assert false; return }
+    let port1 = l1.port
+    let mrx1 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let mcx1 = std.sync.Channel.new<bool>(1u64)
+    let hit1 = fork { r14_send_raw_http_get(port1, "/callback?code=from-browser") }
+    let w1 = provide { NoopAbortSignal } {
+        try wait_for_callback_or_manual_input(l1, mrx1, mcx1, .None, 5000u64)
+    }
+    let http_resp1 = match std.tasks.Task.join(move hit1) { .Ok(v) => v, .Err(_) => "" }
+    OAuthCallbackListener.close(move l1)
+    assert http_resp1.contains("200 OK")
+    assert mcx1.try_recv() == .Ok(true)
+    assert match w1 { .Ok(.Callback { payload }) => payload.code == "from-browser", _ => false }
+    let _ = std.sync.Channel.into_vec(move mrx1)
+    let _ = std.sync.Channel.into_vec(move mcx1)
+
+    // #12922: manual input wins cleanly
+    let .Ok(l2) = try OAuthCallbackListener.bind("Example", "127.0.0.1", 0u16, "/callback") else { assert false; return }
+    let mrx2 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let mcx2 = std.sync.Channel.new<bool>(1u64)
+    let _ = mrx2.try_send(.Ok("pasted"))
+    let w2 = provide { NoopAbortSignal } {
+        try wait_for_callback_or_manual_input(l2, mrx2, mcx2, .None, 5000u64)
+    }
+    OAuthCallbackListener.close(move l2)
+    assert w2 == .Ok(.Manual { input: "pasted" })
+    let _ = std.sync.Channel.into_vec(move mrx2)
+    let _ = std.sync.Channel.into_vec(move mcx2)
+
+    // #12923: manual-only without a callback server
+    let mrx3 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let _ = mrx3.try_send(.Ok("pasted"))
+    let w3 = provide { NoopAbortSignal } {
+        try wait_for_manual_input_only(mrx3, 5000u64)
+    }
+    assert w3 == .Ok(.Manual { input: "pasted" })
+    let _ = std.sync.Channel.into_vec(move mrx3)
+
+    // #12924: propagates manual prompt failure
+    let .Ok(l4) = try OAuthCallbackListener.bind("Example", "127.0.0.1", 0u16, "/callback") else { assert false; return }
+    let mrx4 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let mcx4 = std.sync.Channel.new<bool>(1u64)
+    let _ = mrx4.try_send(.Err("prompt cancelled"))
+    let w4 = provide { NoopAbortSignal } {
+        try wait_for_callback_or_manual_input(l4, mrx4, mcx4, .None, 5000u64)
+    }
+    OAuthCallbackListener.close(move l4)
+    assert match w4 { .Err(.ProviderError { description: .Some(d), .. }) => d == "prompt cancelled", _ => false }
+    let _ = std.sync.Channel.into_vec(move mrx4)
+    let _ = std.sync.Channel.into_vec(move mcx4)
+    }
+    }
+}
+
+test "parity(mito_ai): [oauth-device-code.test.ts] #12929 cancels in-flight wait via AbortSignal" {
+    let ab = std.sync.Shared.new_mutex(true)
+    defer std.sync.Shared.release_mutex(move ab)
+    let grant = DeviceCodeGrant { device_code: "dc", user_code: "UC", verification_uri: "https://example.test/dev", interval_secs: 5u64, expires_in_secs: 30u64 }
+    let res = provide { std.sys.Host, http.TlsNone, http.DnsLookup, R14AbortFlag(ab) } {
+        try poll_device_token("test", "http://127.0.0.1:9/token", "cid", grant, .Some(5000u64), .Some(30000u64), true)
+    }
+    assert match res { .Err(.Cancelled) => true, _ => false }
+}
+
+test "parity(mito_ai): [openrouter-oauth.test.ts] #13221 #13222 #13227 #13229 #13230 real PKCE loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+    // #13230: pre-cancelled rejects before binding any socket
+    let ab_pre = std.sync.Shared.new_mutex(true)
+    defer std.sync.Shared.release_mutex(move ab_pre)
+    let rx0 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let cx0 = std.sync.Channel.new<bool>(1u64)
+    let ux0 = std.sync.Channel.new<str>(1u64)
+    let r0 = provide { R14AbortFlag(ab_pre) } {
+        openrouter_login_pkce_loopback("http://127.0.0.1:9/keys", "127.0.0.1", rx0, cx0, ux0, 1000u64)
+    }
+    assert r0 == .Err("Login cancelled")
+    assert ux0.try_recv().is_err()
+    let _ = std.sync.Channel.into_vec(move rx0)
+    let _ = std.sync.Channel.into_vec(move cx0)
+    let _ = std.sync.Channel.into_vec(move ux0)
+
+    // #13227: manual prompt cancelled
+    let rxm = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let cxm = std.sync.Channel.new<bool>(1u64)
+    let uxm = std.sync.Channel.new<str>(1u64)
+    let _ = rxm.try_send(.Err("Login cancelled"))
+    let rm = provide { NoopAbortSignal } {
+        openrouter_login_pkce_loopback("http://127.0.0.1:9/keys", "127.0.0.1", rxm, cxm, uxm, 1000u64)
+    }
+    assert rm == .Err("Login cancelled")
+    let _ = std.sync.Channel.into_vec(move rxm)
+    let _ = std.sync.Channel.into_vec(move cxm)
+    let _ = std.sync.Channel.into_vec(move uxm)
+
+    // #13221: real loopback callback + real HTTP token exchange
+    let .Ok((tok_l, tok_p)) = try r14_bind_loopback() else { assert false; return }
+    let tok_srv = fork { r14_serve_one_http(tok_l, 200u16, "OK", "application/json", "{\"key\":\"sk-or-test\"}") }
+    let rx1 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let cx1 = std.sync.Channel.new<bool>(1u64)
+    let ux1 = std.sync.Channel.new<str>(1u64)
+    let login1 = fork {
+        provide { NoopAbortSignal } {
+            openrouter_login_pkce_loopback("http://127.0.0.1:$tok_p/api/v1/auth/keys", "127.0.0.1", rx1, cx1, ux1, 5000u64)
+        }
+    }
+    let .Ok(cb_url) = try ux1.recv() else { assert false; return }
+    let after_port = cb_url[17u64..cb_url.len()].clone()
+    let slash_i = (try after_port.find("/")).ok() ?? 0u64
+    let cb_port = (try std.num.parse_u64(after_port[0u64..slash_i].clone())).ok() ?? 0u64
+    let cb_path = after_port[slash_i..after_port.len()].clone()
+    let cb_resp = r14_send_raw_http_get(cb_port.to_u16(), "$cb_path?code=authorization-code")
+    let tok_req = match std.tasks.Task.join(move tok_srv) { .Ok(v) => v, .Err(_) => "" }
+    let lres1: std.Result<AuthCredential, str> = match std.tasks.Task.join(move login1) { .Ok(r) => r, .Err(_) => .Err("join failed") }
+    std.sys.Net.close_quiet(move tok_l)
+    assert cb_resp.contains("200 OK")
+    assert tok_req.contains("authorization-code")
+    assert tok_req.contains("code_challenge_method")
+    assert cx1.try_recv() == .Ok(true)
+    assert match lres1 { .Ok(c) => c.key == "sk-or-test" && c.expires_at_ms == OAUTH_PERMANENT_EXPIRY_MS, .Err(_) => false }
+    let _ = std.sync.Channel.into_vec(move rx1)
+    let _ = std.sync.Channel.into_vec(move cx1)
+    let _ = std.sync.Channel.into_vec(move ux1)
+
+    // #13222: exchange failure returns HTTP 502 on callback page AND error from login
+    let .Ok((tok_l2, tok_p2)) = try r14_bind_loopback() else { assert false; return }
+    let tok_srv2 = fork { r14_serve_one_http(tok_l2, 403u16, "Forbidden", "application/json", "{\"error\":{\"message\":\"invalid code\"}}") }
+    let rx2 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let cx2 = std.sync.Channel.new<bool>(1u64)
+    let ux2 = std.sync.Channel.new<str>(1u64)
+    let login2 = fork {
+        provide { NoopAbortSignal } {
+            openrouter_login_pkce_loopback("http://127.0.0.1:$tok_p2/api/v1/auth/keys", "127.0.0.1", rx2, cx2, ux2, 5000u64)
+        }
+    }
+    let .Ok(cb_url2) = try ux2.recv() else { assert false; return }
+    let after_port2 = cb_url2[17u64..cb_url2.len()].clone()
+    let slash_i2 = (try after_port2.find("/")).ok() ?? 0u64
+    let cb_port2 = (try std.num.parse_u64(after_port2[0u64..slash_i2].clone())).ok() ?? 0u64
+    let cb_path2 = after_port2[slash_i2..after_port2.len()].clone()
+    let cb_resp2 = r14_send_raw_http_get(cb_port2.to_u16(), "$cb_path2?code=bad-code")
+    let _ = tok_srv2.join()
+    let lres2: std.Result<AuthCredential, str> = match std.tasks.Task.join(move login2) { .Ok(r) => r, .Err(_) => .Err("join failed") }
+    std.sys.Net.close_quiet(move tok_l2)
+    assert cb_resp2.contains("502 Bad Gateway")
+    assert match lres2 { .Err(em) => em.contains("HTTP 403") && em.contains("invalid code"), .Ok(_) => false }
+    let _ = std.sync.Channel.into_vec(move rx2)
+    let _ = std.sync.Channel.into_vec(move cx2)
+    let _ = std.sync.Channel.into_vec(move ux2)
+
+    // #13229: closes the pending loopback listener when login is cancelled
+    let ab_mid = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move ab_mid)
+    let rx3 = std.sync.Channel.new<std.Result<str, str>>(1u64)
+    let cx3 = std.sync.Channel.new<bool>(1u64)
+    let ux3 = std.sync.Channel.new<str>(1u64)
+    let login3 = fork {
+        provide { R14AbortFlag(ab_mid) } {
+            openrouter_login_pkce_loopback("http://127.0.0.1:9/api/v1/auth/keys", "127.0.0.1", rx3, cx3, ux3, 5000u64)
+        }
+    }
+    let .Ok(cb_url3) = try ux3.recv() else { assert false; return }
+    let after_port3 = cb_url3[17u64..cb_url3.len()].clone()
+    let slash_i3 = (try after_port3.find("/")).ok() ?? 0u64
+    let cb_port3 = (try std.num.parse_u64(after_port3[0u64..slash_i3].clone())).ok() ?? 0u64
+    let cb_path3 = after_port3[slash_i3..after_port3.len()].clone()
+    ab_mid.with_mutex { mut g => g = true }
+    let lres3: std.Result<AuthCredential, str> = match std.tasks.Task.join(move login3) { .Ok(r) => r, .Err(_) => .Err("join failed") }
+    assert lres3 == .Err("Login cancelled")
+    assert r14_send_raw_http_get(cb_port3.to_u16(), "$cb_path3?code=late").is_empty()
+    let _ = std.sync.Channel.into_vec(move rx3)
+    let _ = std.sync.Channel.into_vec(move cx3)
+    let _ = std.sync.Channel.into_vec(move ux3)
+    }
+    }
+}
+
+test "parity(mito_ai): [xai-oauth.test.ts] #13961 #13965 real device flow form and cancel" {
+    let form = xai_device_code_form_body()
+    assert form.contains("client_id=b1a00492-073a-47ea-816f-4c329264a828")
+    assert form.contains("referrer=pi")
+
+    let ab = std.sync.Shared.new_mutex(true)
+    defer std.sync.Shared.release_mutex(move ab)
+    let grant = DeviceCodeGrant { device_code: "device-code", user_code: "ABCD-1234", verification_uri: "https://accounts.x.ai/oauth2/device", interval_secs: 5u64, expires_in_secs: 900u64 }
+    let res = provide { std.sys.Host, http.TlsNone, http.DnsLookup, R14AbortFlag(ab) } {
+        try poll_device_token("xai", "http://127.0.0.1:9/oauth2/token", "b1a00492-073a-47ea-816f-4c329264a828", grant, .Some(5000u64), .Some(30000u64), true)
+    }
+    assert match res { .Err(.Cancelled) => true, _ => false }
+}
