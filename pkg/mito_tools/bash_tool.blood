@@ -557,10 +557,76 @@ pub fn exec_bash_with_ops(
     ToolOutcome.ok_text(out_text)
 }
 
+/// Serializes bash truncation metadata and optional `fullOutputPath` matching upstream `BashToolDetails`.
+pub fn format_bash_details_json(trunc: TruncationResult, full_output_path: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        write_truncation_field(mut w, trunc)
+        if full_output_path is .Some(fp) {
+            w.field_str("fullOutputPath", fp)
+        }
+    }
+    w.finish()
+}
+
 pub fn exec_bash(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
-    exec_bash_with_options(args_json, cwd, timeout_ms, BashExecOptions {})
+    provide { marrow.mito_ai.NoopAbortSignal } {
+        exec_bash_abortable(args_json, cwd, timeout_ms)
+    }
+}
+
+priv struct BashCaptureState {
+    tail_ring: std.bytes.Bytes
+    total_bytes: u64 = 0u64
+    total_newlines: u64 = 0u64
+    last_byte: u8 = 0u8
+    trimmed_front: bool = false
+    spilled: bool = false
+    spill_path_opt: Option<str> = .None
+    spill_fd_opt: Option<std.os.Fd> = .None
+}
+
+priv fn ingest_bash_chunk(mut cap: BashCaptureState, view_chunk: [u8]) -> ()
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let n = view_chunk.len()
+    if n == 0u64 {
+        return
+    }
+    cap.total_bytes = cap.total_bytes + n
+    cap.total_newlines = cap.total_newlines + count_newlines_in_slice(view_chunk)
+    cap.last_byte = view_chunk[n - 1u64]
+
+    if !cap.spilled && (cap.total_bytes > DEFAULT_MAX_BYTES || cap.total_newlines > DEFAULT_MAX_LINES) {
+        if open_spill_file() is .Some((sp_path, sp_fd)) {
+            if cap.tail_ring.len() > 0u64 {
+                let _ = (try std.sys.Fs.write_all(sp_fd, cap.tail_ring.view_of())).ok()
+            }
+            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
+            cap.spilled = true
+            cap.spill_path_opt = .Some(sp_path)
+            let prev_fd = std.mem.replace(mut cap.spill_fd_opt, .Some(move sp_fd))
+            close_spill_fd(move prev_fd)
+        }
+    } else if cap.spilled {
+        if cap.spill_fd_opt is .Some(sp_fd) {
+            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
+        }
+    }
+
+    cap.tail_ring.push_bytes(view_chunk)
+    if cap.spilled && cap.tail_ring.len() > TAIL_RING_TRIM_AT {
+        trim_tail_ring(mut cap.tail_ring, TAIL_RING_KEEP_BYTES)
+        cap.trimmed_front = true
+    }
+}
+
+pub fn exec_bash_abortable(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
+{
+    exec_bash_with_after_spawn_abortable(args_json, cwd, timeout_ms, BashExecOptions {}, { _pid => () })
 }
 
 pub fn exec_bash_with_options(
@@ -571,7 +637,9 @@ pub fn exec_bash_with_options(
 ) -> ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
-    exec_bash_with_after_spawn(args_json, cwd, timeout_ms, exec_opts, { _pid => () })
+    provide { marrow.mito_ai.NoopAbortSignal } {
+        exec_bash_with_after_spawn_abortable(args_json, cwd, timeout_ms, exec_opts, { _pid => () })
+    }
 }
 
 @inline
@@ -584,6 +652,24 @@ pub fn exec_bash_with_after_spawn(
 ) -> ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
+    provide { marrow.mito_ai.NoopAbortSignal } {
+        exec_bash_with_after_spawn_abortable(args_json, cwd, timeout_ms, exec_opts, after_spawn)
+    }
+}
+
+@inline
+pub fn exec_bash_with_after_spawn_abortable(
+    args_json: str,
+    cwd: str,
+    timeout_ms: u64,
+    exec_opts: BashExecOptions,
+    after_spawn: (u32) -> (),
+) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
+{
+    if marrow.mito_ai.AbortSignal.is_aborted() {
+        return ToolOutcome.err_text("Command aborted")
+    }
     let raw_args = std.bytes.of_str(args_json)
     let cur = std.json.Cursor.new(raw_args.view_of())
     let cmd_res = try cur.opt_str("command")
@@ -637,21 +723,22 @@ pub fn exec_bash_with_after_spawn(
     let deadline_ns = start_ns + effective_timeout_ms * 1_000_000u64
     let grace_ns = exec_opts.exit_stdio_grace_ns
 
-    let tail_ring = std.bytes.Bytes.with_capacity(TAIL_RING_KEEP_BYTES)
+    let cap = BashCaptureState {
+        tail_ring: std.bytes.Bytes.with_capacity(TAIL_RING_KEEP_BYTES),
+    }
     let chunk = std.bytes.Bytes.with_capacity(8192u64)
-    let total_bytes: u64 = 0u64
-    let total_newlines: u64 = 0u64
-    let last_byte: u8 = 0u8
-    let trimmed_front = false
-    let spilled = false
-    let spill_path_opt: Option<str> = .None
-    let spill_fd_opt: Option<std.os.Fd> = .None
     let timed_out = false
+    let aborted = false
+    let stdout_eof = false
     let shell_exit_opt: Option<std.sys.Exit> = .None
     let shell_exit_ns: u64 = 0u64
     let post_exit_deadline_ns: u64 = 0u64
 
     loop {
+        if marrow.mito_ai.AbortSignal.is_aborted() {
+            aborted = true
+            break
+        }
         let now = std.sys.Clock.now()
         if shell_exit_opt.is_none() {
             if (try child.try_wait()) is .Ok(.Some(ex)) {
@@ -664,7 +751,7 @@ pub fn exec_bash_with_after_spawn(
             timed_out = true
             break
         }
-        if shell_exit_opt.is_some() && now >= post_exit_deadline_ns {
+        if shell_exit_opt.is_some() && (stdout_eof || now >= post_exit_deadline_ns) {
             break
         }
 
@@ -679,44 +766,36 @@ pub fn exec_bash_with_after_spawn(
         }
         if slice_ns == 0u64 { slice_ns = 1_000_000u64 }
 
+        if stdout_eof {
+            // Stdout/stderr closed while the shell is still running (e.g. `exec >/dev/null 2>&1; sleep 30`):
+            // poll `wait_within` so abort and timeout still fire promptly instead of blocking in `child.wait()`.
+            match try child.wait_within(slice_ns) {
+                .Ok(.Some(ex)) => {
+                    shell_exit_opt = .Some(ex)
+                    shell_exit_ns = std.sys.Clock.now()
+                    break
+                }
+                .Ok(.None) => continue
+                .Err(_) => break
+            }
+        }
+
         chunk.clear()
         let rd = try child.read_stdout_within(mut chunk, slice_ns)
         match rd {
             .Ok(n) => {
                 if n == 0u64 {
-                    break
+                    stdout_eof = true
+                    if shell_exit_opt.is_some() {
+                        break
+                    }
+                    continue
                 }
-                let view_chunk = chunk.view_of()[0..n]
-                total_bytes = total_bytes + n
-                total_newlines = total_newlines + count_newlines_in_slice(view_chunk)
-                last_byte = view_chunk[n - 1u64]
+                ingest_bash_chunk(mut cap, chunk.view_of()[0..n])
 
                 // Re-arm the post-exit idle grace on every received chunk (#5303).
                 if shell_exit_opt.is_some() {
                     post_exit_deadline_ns = std.sys.Clock.now() + grace_ns
-                }
-
-                if !spilled && (total_bytes > DEFAULT_MAX_BYTES || total_newlines > DEFAULT_MAX_LINES) {
-                    if open_spill_file() is .Some((sp_path, sp_fd)) {
-                        if tail_ring.len() > 0u64 {
-                            let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
-                        }
-                        let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                        spilled = true
-                        spill_path_opt = .Some(sp_path)
-                        let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
-                        close_spill_fd(move prev_fd)
-                    }
-                } else if spilled {
-                    if spill_fd_opt is .Some(sp_fd) {
-                        let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-                    }
-                }
-
-                tail_ring.push_bytes(view_chunk)
-                if spilled && tail_ring.len() > TAIL_RING_TRIM_AT {
-                    trim_tail_ring(mut tail_ring, TAIL_RING_KEEP_BYTES)
-                    trimmed_front = true
                 }
             }
             .Err(io_err) => {
@@ -737,42 +816,69 @@ pub fn exec_bash_with_after_spawn(
                         break
                     }
                 } else {
-                    break
+                    stdout_eof = true
+                    if shell_exit_opt.is_some() {
+                        break
+                    }
                 }
             }
         }
     }
 
-    let total_lines_exact: u64 = if total_bytes == 0u64 {
-        0u64
-    } else if last_byte == 10u8 {
-        total_newlines
-    } else {
-        total_newlines + 1u64
-    }
-
-    // Handle 2001 lines with no trailing newline (total_newlines == 2000, total_lines_exact == 2001)
-    if !spilled && total_lines_exact > DEFAULT_MAX_LINES {
-        if open_spill_file() is .Some((sp_path, sp_fd)) {
-            if tail_ring.len() > 0u64 {
-                let _ = (try std.sys.Fs.write_all(sp_fd, tail_ring.view_of())).ok()
-            }
-            spilled = true
-            spill_path_opt = .Some(sp_path)
-            let prev_fd = std.mem.replace(mut spill_fd_opt, .Some(move sp_fd))
-            close_spill_fd(move prev_fd)
-        }
-    }
-
-    close_spill_fd(move spill_fd_opt)
-
     let exit_code: i64 = 0
-    if timed_out {
-        // Kill entire process group: SIGTERM -> brief grace -> SIGKILL so grandchildren never leak
+    if timed_out || aborted {
+        // Kill entire process group: SIGTERM -> drain queued/TERM-handler bytes -> SIGKILL -> final drain
         if pgid > 0u32 {
             let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
-            let _ = (try child.wait_within(TIMEOUT_GRACE_NS)).ok()
+            if !stdout_eof {
+                let term_deadline = std.sys.Clock.now() + TIMEOUT_GRACE_NS
+                while std.sys.Clock.now() < term_deadline {
+                    if shell_exit_opt.is_none() {
+                        if (try child.try_wait()) is .Ok(.Some(ex)) {
+                            shell_exit_opt = .Some(ex)
+                        }
+                    }
+                    let dnow = std.sys.Clock.now()
+                    if dnow >= term_deadline { break }
+                    let drem = term_deadline - dnow
+                    let dslice = if drem < 25_000_000u64 { drem } else { 25_000_000u64 }
+                    chunk.clear()
+                    match try child.read_stdout_within(mut chunk, dslice) {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                stdout_eof = true
+                                break
+                            }
+                            ingest_bash_chunk(mut cap, chunk.view_of()[0..n])
+                        }
+                        .Err(io_err) => {
+                            if io_err.kind != std.sys.IoKind.TimedOut {
+                                stdout_eof = true
+                                break
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = (try child.wait_within(TIMEOUT_GRACE_NS)).ok()
+            }
             let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+        }
+        // Final short drain of any bytes already buffered in the pipe before closing the spill fd.
+        if !stdout_eof {
+            for _ in 0..64u64 {
+                chunk.clear()
+                match try child.read_stdout_within(mut chunk, 1_000_000u64) {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            stdout_eof = true
+                            break
+                        }
+                        ingest_bash_chunk(mut cap, chunk.view_of()[0..n])
+                    }
+                    .Err(_) => break
+                }
+            }
         }
         let _ = (try child.wait()).ok()
     } else if shell_exit_opt is .Some(exit_val) {
@@ -796,13 +902,56 @@ pub fn exec_bash_with_after_spawn(
         }
     }
 
-    let raw_tail_text = decode_utf8_lossy_bytes(tail_ring.view_of(), trimmed_front)
+    let total_bytes = cap.total_bytes
+    let total_newlines = cap.total_newlines
+    let last_byte = cap.last_byte
+    let total_lines_exact: u64 = if total_bytes == 0u64 {
+        0u64
+    } else if last_byte == 10u8 {
+        total_newlines
+    } else {
+        total_newlines + 1u64
+    }
+
+    // Handle 2001 lines with no trailing newline (total_newlines == 2000, total_lines_exact == 2001)
+    if !cap.spilled && total_lines_exact > DEFAULT_MAX_LINES {
+        if open_spill_file() is .Some((sp_path, sp_fd)) {
+            if cap.tail_ring.len() > 0u64 {
+                let _ = (try std.sys.Fs.write_all(sp_fd, cap.tail_ring.view_of())).ok()
+            }
+            cap.spilled = true
+            cap.spill_path_opt = .Some(sp_path)
+            let prev_fd = std.mem.replace(mut cap.spill_fd_opt, .Some(move sp_fd))
+            close_spill_fd(move prev_fd)
+        }
+    }
+
+    close_spill_fd(move cap.spill_fd_opt)
+
+    let raw_tail_text = decode_utf8_lossy_bytes(cap.tail_ring.view_of(), cap.trimmed_front)
     let trunc = truncate_tail(raw_tail_text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
 
-    let was_truncated = trunc.truncated || trimmed_front || spilled || total_bytes > DEFAULT_MAX_BYTES || total_lines_exact > DEFAULT_MAX_LINES
+    let was_truncated = trunc.truncated || cap.trimmed_front || cap.spilled || total_bytes > DEFAULT_MAX_BYTES || total_lines_exact > DEFAULT_MAX_LINES
     let out_text = trunc.content.clone()
+    let details_opt: Option<str> = .None
+    let spill_path_opt = cap.spill_path_opt
 
     if was_truncated {
+        let final_trunc = TruncationResult {
+            content: trunc.content.clone(),
+            truncated: true,
+            truncated_by: trunc.truncated_by,
+            total_lines: total_lines_exact,
+            total_bytes,
+            output_lines: trunc.output_lines,
+            output_bytes: trunc.output_bytes,
+            last_line_partial: trunc.last_line_partial,
+            first_line_exceeds_limit: false,
+            max_lines: trunc.max_lines,
+            max_bytes: trunc.max_bytes,
+        }
+        details_opt = .Some(format_bash_details_json(final_trunc, spill_path_opt))
+
         let start_line: u64 = if total_lines_exact >= trunc.output_lines {
             total_lines_exact - trunc.output_lines + 1u64
         } else {
@@ -821,6 +970,21 @@ pub fn exec_bash_with_after_spawn(
             out_text.push("\n\n[Showing lines ${start_line}-${end_line} of ${total_lines_exact} (${lim_sz} limit). ${full_note}]")
         } else {
             out_text.push("\n\n[Showing lines ${start_line}-${end_line} of ${total_lines_exact}. ${full_note}]")
+        }
+    }
+
+    if aborted {
+        if out_text.is_empty() {
+            out_text = "Command aborted"
+        } else {
+            out_text.push("\n\nCommand aborted")
+        }
+        return ToolOutcome {
+            content: [marrow.mito_ai.ContentBlock.Text { text: out_text }],
+            is_error: true,
+            truncated: was_truncated,
+            spill_path: spill_path_opt,
+            details_json: details_opt,
         }
     }
 
@@ -849,6 +1013,7 @@ pub fn exec_bash_with_after_spawn(
             is_error: true,
             truncated: was_truncated,
             spill_path: spill_path_opt,
+            details_json: details_opt,
         }
     }
 
@@ -863,6 +1028,7 @@ pub fn exec_bash_with_after_spawn(
             is_error: true,
             truncated: was_truncated,
             spill_path: spill_path_opt,
+            details_json: details_opt,
         }
     }
 
@@ -871,5 +1037,6 @@ pub fn exec_bash_with_after_spawn(
         is_error: false,
         truncated: was_truncated,
         spill_path: spill_path_opt,
+        details_json: details_opt,
     }
 }
